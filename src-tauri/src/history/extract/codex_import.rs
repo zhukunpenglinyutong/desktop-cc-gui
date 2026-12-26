@@ -3,8 +3,8 @@
 //! literal user/model text. Never infer an import from the message body.
 
 use super::{
-    extract_codex_line, type_str, wrapped_tag_only, ImageMode, LineExtractor, LineRow, LineRows,
-    COMPACT_SUMMARY_ROLE,
+    extract_codex_line, type_str, valid_context_window, wrapped_tag_only, CodexUsageKey, ImageMode,
+    LineExtractor, LineRow, LineRows, COMPACT_SUMMARY_ROLE,
 };
 use crate::history::tagged_body;
 use serde_json::{json, Value};
@@ -58,6 +58,17 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
     })
 }
 
+/// A record and its adjacent token_count snapshots describe one response.
+/// Keep the record even without counters: some rollouts supply those only in
+/// last_token_usage. A foreign record also identifies its untagged snapshots.
+enum UsageRecord {
+    Foreign,
+    Current {
+        key: CodexUsageKey,
+        usage: Option<Value>,
+    },
+}
+
 /// A local summarizer writes an ordinary assistant response immediately
 /// before its usage record and the structural `compacted` entry. Hold at most
 /// one possible summary. A different record, abort or EOF releases it intact.
@@ -69,7 +80,8 @@ struct Compaction {
     request_scope: usize,
     public_message: bool,
     pending: Option<LineRow>,
-    response_id: Option<String>,
+    summary_response_id: Option<String>,
+    record: Option<UsageRecord>,
 }
 
 impl Compaction {
@@ -82,39 +94,45 @@ impl Compaction {
             ""
         };
         if event == "token_count" {
-            // Some clients include an explicit turn on late reports.
-            if let (Some(expected), Some(actual)) =
-                (self.turn_id.as_deref(), payload["turn_id"].as_str())
-            {
-                if actual != expected {
-                    return Vec::new();
-                }
-            }
-            if let Some(usage) = rows.first_mut() {
-                if let Some(pending) = &mut self.pending {
-                    pending.usage = usage.usage.take();
-                    return Vec::new();
-                }
-                usage.request_scope = self.request_scope;
-            }
-            return rows;
+            self.observe_count(payload, rows.pop().and_then(|row| row.usage));
+            return Vec::new();
         }
-        if self.pending.is_some()
-            && kind == "token_usage_record"
-            && self.response_id.is_none()
-            && payload["turn_id"].as_str() == self.turn_id.as_deref()
-        {
-            self.response_id = record_id(&payload["response_id"]);
-            return rows;
-        }
+
+        // Finish the preceding response before advancing the task, emitting a
+        // marker or flushing a deferred assistant (including the EOF sentinel).
+        let previous_usage = self.finish_record();
         if kind == "compacted" && payload.is_object() {
-            return self.marker(value);
+            return self.marker(value, previous_usage);
+        }
+        if kind == "token_usage_record" {
+            let id = record_id(&payload["response_id"]);
+            self.record = Some(if self.foreign_turn(payload) {
+                UsageRecord::Foreign
+            } else {
+                UsageRecord::Current {
+                    key: id.as_ref().map_or(CodexUsageKey::Ambiguous, |id| {
+                        CodexUsageKey::Response(id.clone())
+                    }),
+                    usage: payload.get("usage")
+                        .filter(|u| crate::engine::codex_usage::has_response_counters(u))
+                        .cloned(),
+                }
+            });
+            // Only an adjacent, same-turn record can confirm a local summary.
+            // A second record must first release the earlier response intact.
+            if self.pending.as_ref().is_some_and(|row| row.usage.is_none())
+                && self.summary_response_id.is_none()
+                && payload["turn_id"].as_str() == self.turn_id.as_deref()
+            {
+                self.summary_response_id = id;
+                return rows;
+            }
         }
 
         // A deferred answer retains its original scope even if the current
         // record opens the next request.
         let previous = self.pending.take();
-        self.response_id = None;
+        self.summary_response_id = None;
         self.advance_request(kind, event, payload);
         for row in &mut rows {
             row.request_scope = self.request_scope;
@@ -122,10 +140,67 @@ impl Compaction {
         if kind == "response_item" && turn == Turn::Native {
             self.observe_message(payload, &mut rows);
         }
-        if let Some(row) = previous {
+        if let Some(row) = previous.or(previous_usage) {
             rows.insert(0, row);
         }
         rows
+    }
+
+    fn foreign_turn(&self, payload: &Value) -> bool {
+        self.turn_id
+            .as_deref()
+            .zip(payload["turn_id"].as_str())
+            .is_some_and(|(a, b)| a != b)
+    }
+
+    fn observe_count(&mut self, payload: &Value, last: Option<Value>) {
+        if self.foreign_turn(payload) {
+            return;
+        }
+        if matches!(self.record, Some(UsageRecord::Foreign)) && payload["turn_id"].is_string() {
+            // An explicitly current count cannot be the foreign record's echo.
+            self.record = None;
+        }
+        let record = self.record.get_or_insert(UsageRecord::Current {
+            key: CodexUsageKey::Snapshot,
+            usage: None,
+        });
+        let UsageRecord::Current { usage, .. } = record else {
+            return;
+        };
+        // The extracted row contains only last_token_usage. A cumulative-only
+        // report can still tell us the window for the preceding response.
+        let window = valid_context_window(&payload["info"])
+            .or_else(|| usage.as_ref().and_then(valid_context_window));
+        if last.is_some() {
+            *usage = last;
+        }
+        if let (Some(window), Some(reading)) = (window, usage) {
+            reading["model_context_window"] = window;
+        }
+    }
+
+    fn finish_record(&mut self) -> Option<LineRow> {
+        let UsageRecord::Current { key, usage } = self.record.take()?
+        else {
+            return None;
+        };
+        // An identified but unmeasured response still has a place in the
+        // turn. An unkeyed, window-only token_count is not a new response.
+        if usage.is_none() && key == CodexUsageKey::Snapshot {
+            return None;
+        }
+        if let Some(pending) = &mut self.pending {
+            pending.usage = usage;
+            pending.codex_usage_key = Some(key);
+            return None;
+        }
+        Some(LineRow {
+            request_scope: self.request_scope,
+            codex_usage_key: Some(key),
+            usage,
+            ..LineRow::new("__usage__", String::new(), None)
+        })
     }
 
     fn advance_request(&mut self, kind: &str, event: &str, payload: &Value) {
@@ -171,11 +246,11 @@ impl Compaction {
     /// Only collapse a response positively paired by the CLI. The CLI's
     /// wrapper text can change, but the summary itself must match exactly.
     /// Missing or contradictory evidence leaves the original answer intact.
-    fn marker(&mut self, value: &Value) -> LineRows {
+    fn marker(&mut self, value: &Value, report: Option<LineRow>) -> LineRows {
         let payload = &value["payload"];
         let message = payload["message"].as_str().unwrap_or_default();
         let ts = value["timestamp"].as_str().map(str::to_owned);
-        let response_id = self.response_id.take();
+        let response_id = self.summary_response_id.take();
         let compact_id = payload["compaction_response_id"].as_str();
         let latest = &payload["latest_token_usage_record"];
         let turns = [payload["turn_id"].as_str(), latest["turn_id"].as_str()];
@@ -198,6 +273,7 @@ impl Compaction {
             {
                 row.role = COMPACT_SUMMARY_ROLE.into();
                 row.confirmed_compact = true;
+                row.codex_usage_key = row.usage.as_ref().map(|_| CodexUsageKey::Snapshot);
                 row.ts = ts.or(row.ts);
                 return vec![row];
             }
@@ -208,6 +284,21 @@ impl Compaction {
         // Remote or textless compaction has no response row to pair. Require
         // explicit turn evidence before linking it to a command.
         marker.confirmed_compact = consistent && turns.iter().any(Option::is_some);
+        if let Some(reading) = report {
+            // A remote compaction can follow a real answer in the same task.
+            // Its own identified reading belongs on the marker, not the answer.
+            if marker.confirmed_compact
+                && matches!(
+                    &reading.codex_usage_key,
+                    Some(CodexUsageKey::Response(id)) if Some(id.as_str()) == compact_id
+                )
+            {
+                marker.usage = reading.usage;
+                marker.codex_usage_key = Some(CodexUsageKey::Snapshot);
+            } else {
+                rows.push(reading);
+            }
+        }
         rows.push(marker);
         rows
     }
@@ -438,7 +529,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        ).unwrap();
+        )
+        .unwrap();
         let scan = acc.finish();
         assert_eq!(scan.preview, "真正的回复");
         assert_eq!(scan.message_count, 4);
@@ -519,7 +611,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        ).unwrap();
+        )
+        .unwrap();
         acc.finish()
     }
 
@@ -576,6 +669,257 @@ mod tests {
         let mut line = codex_message(role, text);
         line["payload"]["internal_chat_message_metadata_passthrough"] = json!({"turn_id": turn});
         line
+    }
+
+    fn response_record(turn: &str, response: &str) -> Value {
+        json!({"type":"token_usage_record","payload":{"turn_id":turn,"response_id":response}})
+    }
+
+    fn response_count(output: i64, cached: i64, window: i64) -> Value {
+        let mut count = codex_turn_usage(100, output);
+        let info = &mut count["payload"]["info"];
+        info["last_token_usage"]["cached_input_tokens"] = json!(cached);
+        info["model_context_window"] = json!(window);
+        info["total_token_usage"] = json!({"input_tokens":9000,"output_tokens":8000});
+        count
+    }
+
+    fn assert_two_responses(lines: &[Value]) {
+        let parsed = collect_session(
+            codex_log(lines).as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        );
+        let answer = parsed.messages.last().unwrap();
+        assert_eq!(answer.role, "assistant");
+        let usage = answer.usage.as_ref().unwrap();
+        assert_eq!(usage["output_tokens"], 30, "{usage}");
+        assert_eq!(usage["input_tokens"], 200);
+        assert_eq!(usage["total_tokens"], 230);
+        let cached = usage["cached_input_tokens"].as_u64().unwrap();
+        assert_eq!(100 * cached / usage["input_tokens"].as_u64().unwrap(), 50);
+        assert_eq!(usage["context_usage"]["output_tokens"], 20);
+        assert_eq!(usage["model_context_window"], 128_000);
+    }
+
+    #[test]
+    fn codex_empty_snapshot_does_not_erase_billing_or_rewind_occupancy() {
+        let mut record = response_record("t", "B");
+        record["payload"]["usage"] = json!({
+            "input_tokens": 100, "output_tokens": 20, "cached_input_tokens": 10, "total_tokens": 120
+        });
+        let empty = json!({"type":"event_msg","payload":{
+            "type":"token_count","info":{"model_context_window":128_000,"last_token_usage":{}}
+        }});
+        assert_two_responses(&[
+            codex_event("task_started", "t"), codex_message("user", "question"),
+            response_record("t", "A"), response_count(10, 90, 64_000),
+            codex_message("assistant", "done"), record, empty,
+        ]);
+    }
+
+    #[test]
+    fn codex_combines_mixed_explicit_and_implicit_totals() {
+        let mut a = response_count(10, 90, 64_000);
+        a["payload"]["info"]["last_token_usage"].as_object_mut().unwrap().remove("total_tokens");
+        assert_two_responses(&[
+            codex_event("task_started", "t"), codex_message("user", "question"),
+            response_record("t", "A"), a, codex_message("assistant", "done"),
+            response_record("t", "B"), response_count(20, 10, 128_000),
+        ]);
+    }
+
+    #[test]
+    fn codex_missing_response_counters_invalidate_the_rate_until_repaired() {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"read","call_id":"c"}}),
+            response_record("t", "A"),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"ok"}}),
+            codex_turn_message("assistant", "done", "t"),
+            response_record("t", "B"),
+            response_count(20, 10, 128_000),
+        ];
+        let parsed = collect_session(
+            codex_log(&lines).as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        );
+        let usage = parsed.messages.last().unwrap().usage.as_ref().unwrap();
+        assert!(usage.get("cached_input_tokens").is_none(), "{usage}");
+        assert_eq!(usage["output_tokens"], 20);
+        lines.extend([response_record("t", "A"), response_count(10, 90, 64_000)]);
+        assert_two_responses(&lines);
+        lines.insert(4, response_count(10, 90, 64_000));
+        lines.push(codex_event("task_complete", "t"));
+        assert_two_responses(&lines);
+    }
+
+    #[test]
+    fn codex_distinct_responses_survive_plain_and_deferred_replies() {
+        for reply in [
+            codex_message("assistant", "done"),
+            codex_turn_message("assistant", "done", "t"),
+        ] {
+            for before_reply in [true, false] {
+                let mut lines = vec![
+                    codex_event("task_started", "t"),
+                    codex_message("user", "question"),
+                    response_record("t", "A"),
+                    response_count(10, 90, 64_000),
+                    response_record("t", "B"),
+                    response_count(20, 10, 128_000),
+                ];
+                // A tool-only response can precede the visible reply. Both
+                // readings can also follow it, including at a live EOF.
+                lines.insert(if before_reply { 4 } else { 2 }, reply.clone());
+                assert_two_responses(&lines);
+                if before_reply {
+                    lines.insert(2, codex_turn_message("assistant", "working", "t"));
+                    assert_two_responses(&lines);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_response_records_and_replayed_snapshots_bill_each_response_once() {
+        let a = response_count(10, 90, 64_000);
+        let b = response_count(20, 10, 128_000);
+        let mut first = response_record("t", "A");
+        let mut second = response_record("t", "B");
+        first["payload"]["usage"] = a["payload"]["info"]["last_token_usage"].clone();
+        second["payload"]["usage"] = b["payload"]["info"]["last_token_usage"].clone();
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            codex_turn_message("assistant", "done", "t"),
+            first.clone(),
+            response_count(9, 88, 64_000),
+            a.clone(),
+            second,
+            b.clone(),
+            b,
+        ];
+        assert_two_responses(&lines);
+        // A replay of A must not displace B as the latest context reading.
+        lines.extend([first, a, codex_event("task_complete", "t")]);
+        assert_two_responses(&lines);
+    }
+
+    #[test]
+    fn codex_record_only_usage_survives_eof_and_cumulative_reports() {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            codex_turn_message("assistant", "done", "t"),
+        ];
+        for (id, output, cached) in [("A", 10, 90), ("B", 20, 10)] {
+            let mut record = response_record("t", id);
+            let count = response_count(output, cached, 128_000);
+            record["payload"]["usage"] = count["payload"]["info"]["last_token_usage"].clone();
+            lines.push(record);
+        }
+        lines.push(
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":9000,"output_tokens":8000},
+                "model_context_window":128_000
+            }}}),
+        );
+        assert_two_responses(&lines);
+    }
+
+    #[test]
+    fn codex_identified_usage_cannot_cross_background_abort_or_user_boundaries() {
+        for boundary in [
+            codex_event("task_started", "background"),
+            codex_event("turn_aborted", "t"),
+            codex_event("task_complete", "t"),
+            codex_message("user", "next"),
+            json!({"type":"turn_context","payload":{"turn_id":"background"}}),
+        ] {
+            let source = if boundary["type"] == "response_item" {
+                "t"
+            } else {
+                "background"
+            };
+            let lines = [
+                codex_event("task_started", "t"),
+                codex_message("user", "question"),
+                codex_turn_message("assistant", "first", "t"),
+                response_record("t", "A"),
+                response_count(10, 90, 64_000),
+                boundary.clone(),
+                response_record(source, "B"),
+                response_count(99, 99, 256_000),
+                codex_event("task_started", "new"),
+                codex_message("assistant", "second"),
+                response_record("new", "A"),
+                response_count(20, 10, 128_000),
+            ];
+            let parsed = collect_session(
+                codex_log(&lines).as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let outputs: Vec<_> = parsed
+                .messages
+                .iter()
+                .filter_map(|row| row.usage.as_ref())
+                .map(|usage| usage["output_tokens"].as_i64().unwrap())
+                .collect();
+            assert_eq!(outputs, [10, 20], "{boundary}");
+        }
+    }
+
+    #[test]
+    fn codex_foreign_records_and_their_unlabelled_counts_do_not_replace_a_reply() {
+        let mut stale = response_count(99, 99, 256_000);
+        stale["payload"]["turn_id"] = json!("older");
+        assert_two_responses(&[
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            response_record("t", "A"),
+            response_count(10, 90, 64_000),
+            codex_turn_message("assistant", "done", "t"),
+            response_record("t", "B"),
+            stale,
+            response_count(20, 10, 128_000),
+            response_record("older", "C"),
+            response_count(99, 99, 256_000),
+        ]);
+    }
+
+    #[test]
+    fn codex_identified_compaction_does_not_bill_adjacent_answers() {
+        for with_summary in [true, false] {
+            let mut lines = vec![
+                codex_event("task_started", "b"),
+                codex_message("user", "question"),
+                codex_message("assistant", "before"),
+                response_record("b", "r1"),
+                response_count(10, 90, 64_000),
+            ];
+            let compact = compact_turn();
+            lines.extend_from_slice(&compact[if with_summary { 1 } else { 2 }..=4]);
+            lines.extend([
+                codex_turn_message("assistant", "after", "b"),
+                response_record("b", "r3"),
+                response_count(20, 10, 128_000),
+            ]);
+            let parsed = collect_session(
+                codex_log(&lines).as_bytes(),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let rows = parsed.messages;
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[1].usage.as_ref().unwrap()["total_tokens"], 110);
+            assert_eq!(rows[2].role, COMPACT_SUMMARY_ROLE);
+            assert_eq!(rows[2].usage.as_ref().unwrap()["total_tokens"], 4200);
+            assert_eq!(rows[3].usage.as_ref().unwrap()["total_tokens"], 120);
+        }
     }
 
     /// 维护者复核 #1631 给出的记录顺序：压缩发生在上一轮 `task_complete` 之后，
@@ -977,7 +1321,8 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        ).unwrap();
+        )
+        .unwrap();
         let summary = acc.finish();
         assert_eq!(summary.message_count, rows.len() as i64);
         assert_eq!(summary.title, "请构建");

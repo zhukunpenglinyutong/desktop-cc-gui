@@ -116,6 +116,8 @@ export interface Message {
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
+  /** Runtime owner of a streamed/snapshot row; history rows have no run id. */
+  runId?: string;
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
@@ -146,6 +148,12 @@ export interface Message {
   } | null;
   /** Turn duration in milliseconds (measured from prompt send to turn completion) */
   durationMs?: number | null;
+  /** Host-measured model generation span for this turn; absent from CLI history. */
+  generationMs?: number | null;
+  /** Output tokens measured in the same usage report(s) as generationMs. */
+  generationOutputTokens?: number | null;
+  /** False when the active engine explicitly did not report cache-read counters. */
+  cacheReadReported?: boolean;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
   /** Runtime-only grouping for output received without a local prompt.

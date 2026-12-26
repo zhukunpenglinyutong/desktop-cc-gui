@@ -1,8 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import {
+  hasReportedCacheRead,
+  hasReportedInput,
+  hasReportedOutput,
+  historyOccupancy,
+  mergeUsage,
+  parseUsage,
+  reportedContextWindow,
+} from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
+  it.each([
+    { input_tokens: 0, output_tokens: 0 },
+    { input: 0, output: 0 },
+    { inputTokens: 0, outputTokens: 0 },
+    { info: { last_token_usage: { input_tokens: 0, output_tokens: 0 } } },
+  ])("recognizes reported zero counters without confusing absence with zero: %j", (usage) => {
+    expect(hasReportedInput(usage)).toBe(true);
+    expect(hasReportedOutput(usage)).toBe(true);
+  });
+
+  it.each([undefined, null, -1, NaN, Infinity])("rejects absent or invalid metric counters: %s", (count) => {
+    expect(hasReportedInput({ input_tokens: count })).toBe(false);
+    expect(hasReportedOutput({ output_tokens: count })).toBe(false);
+    expect(hasReportedCacheRead({ cache_read: count })).toBe(false);
+  });
   it("recognizes 1M metadata before tokens arrive and rejects invalid capacities", () => {
     expect(reportedContextWindow({ contextWindow: "1M" })).toBe(1_000_000);
     for (const value of [0, -1, Infinity, "-1M", "unknown"]) {
@@ -63,6 +86,13 @@ describe("parseUsage", () => {
     });
   });
 
+  it("recognizes MiniMax historical cache_read while preserving absent versus zero", () => {
+    expect(parseUsage({ input_tokens: 100, output_tokens: 20, cache_read: 60 })?.cacheRead).toBe(60);
+    expect(parseUsage({ input_tokens: 100, output_tokens: 20, cache_read: 0 })?.cacheRead).toBe(0);
+    expect(hasReportedCacheRead({ input_tokens: 100, cache_read: 0 })).toBe(true);
+    expect(hasReportedCacheRead({ input_tokens: 100 })).toBe(false);
+  });
+
   it("reads DSH's camelCase counters as disjoint buckets", () => {
     // DSH reports TokenUsage in camelCase, and its counts are disjoint:
     // inputTokens is uncached input only, cache read/write are separate (billed
@@ -109,9 +139,88 @@ describe("parseUsage", () => {
     expect(parsed?.contextWindow).toBe(475_000);
     expect(parsed?.total).toBe(34_745);
   });
+
+  it("keeps an explicit all-zero report distinct from window-only metadata", () => {
+    const previous = {
+      input_tokens: 900,
+      output_tokens: 30,
+      total_tokens: 930,
+      model_context_window: 1_000,
+    };
+    const zero = {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      total_tokens: 0,
+      model_context_window: 1_000,
+    };
+    expect(parseUsage(zero)).toMatchObject({ input: 0, output: 0, cacheRead: 0, total: 0 });
+    expect(mergeUsage(zero, previous)).toEqual(zero);
+    expect(mergeUsage({ model_context_window: 2_000 }, previous)).toEqual({
+      ...previous,
+      model_context_window: 2_000,
+    });
+  });
+
+  it.each([
+    {
+      name: "OpenCode fresh plus cache",
+      usage: { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 100, total_tokens: 230 },
+    },
+    {
+      name: "Codex inclusive input",
+      usage: { input_tokens: 200, output_tokens: 30, cached_input_tokens: 100, total_tokens: 230 },
+    },
+  ])("normalizes $name to the same disjoint billing buckets", ({ usage }) => {
+    expect(parseUsage(usage)).toMatchObject({
+      input: 100, output: 30, cacheRead: 100, cacheWrite: 0, total: 230,
+    });
+  });
+});
+
+describe("historyOccupancy", () => {
+  it("selects message occupancy and preserves the newest valid window", () => {
+    const billed = {
+      input_tokens: 100,
+      output_tokens: 30,
+      cache_read_input_tokens: 100,
+      total_tokens: 230,
+      model_context_window: 1_000,
+      context_usage: { input_tokens: 120, total_tokens: 120 },
+    };
+    const occupancy = historyOccupancy(
+      [{ usage: billed }],
+      { input_tokens: 999, total_tokens: 999 },
+      { input_tokens: 10, model_context_window: 500 },
+    );
+    expect(occupancy).toEqual({ input_tokens: 120, total_tokens: 120, model_context_window: 1_000 });
+  });
+
+  it("retains the latest valid window across rows and handles a window-only update", () => {
+    const rows = [
+      { usage: { total_tokens: 110, model_context_window: 1_000 } },
+      { usage: { total_tokens: 120, model_context_window: 0 } },
+    ];
+    expect(parseUsage(historyOccupancy(rows, null, null))).toMatchObject({ total: 120, contextWindow: 1_000 });
+    const updated = historyOccupancy([...rows, { usage: { contextWindow: "2k" } }], null, null);
+    expect(parseUsage(updated)).toMatchObject({ total: 120, contextWindow: 2_000 });
+  });
+
+  it("clears absent history but preserves previous counters for explicit window metadata", () => {
+    const previous = { total_tokens: 110, model_context_window: 500 };
+    expect(historyOccupancy([], null, previous)).toBeNull();
+    expect(historyOccupancy([], { model_context_window: 1_000 }, previous)).toEqual({
+      total_tokens: 110, model_context_window: 1_000,
+    });
+  });
 });
 
 describe("mergeUsage", () => {
+  it("does not erase occupancy with an empty terminal report", () => {
+    const previous = { total_tokens: 120, model_context_window: 1000 };
+    expect(mergeUsage({}, previous)).toEqual(previous);
+  });
+
   it("keeps a previously reported context window", () => {
     const merged = mergeUsage(
       { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
@@ -122,7 +231,7 @@ describe("mergeUsage", () => {
       total_tokens: 12,
       model_context_window: 475_000,
     });
-});
+  });
 
   it("folds a window-only report into the previous tokens instead of replacing them", () => {
     const merged = mergeUsage(
@@ -135,6 +244,7 @@ describe("mergeUsage", () => {
       model_context_window: 1_000_000,
     });
   });
+});
 
 describe("usageBreakdown", () => {
   /** 验证空用量安全返回 null */
@@ -163,6 +273,5 @@ describe("usageBreakdown", () => {
       200000,
     );
     expect(breakdown?.pct).toBe(0);
-  });
   });
 });

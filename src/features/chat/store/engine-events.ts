@@ -33,6 +33,7 @@ import {
   bufferStreamPart,
   cancelPendingQuestions,
   drainPending,
+  drainPendingRun,
   stoppingRuns,
   hasUnackedSend,
   noteSessionActivity,
@@ -48,6 +49,7 @@ import {
   settledRuns,
   scheduleDeltaFlush,
   setSessionFlag,
+  settleLiveRowsForRun,
   settleLiveRows,
   touchRun,
   untrackRun,
@@ -65,6 +67,9 @@ import {
   type AskLoop,
 } from "./ask-loop";
 import {
+  hasReportedCacheRead,
+  hasReportedInput,
+  hasReportedOutput,
   mergeUsage,
   occupancyUsageOf,
   parseUsage,
@@ -247,6 +252,19 @@ export function bindRunLifecycle(
   sessionId?: string | null,
 ): void {
   const pending = pendingRuns.get(placeholderId);
+  if (placeholderId !== runId) {
+    // The send ACK owns route and activity migration. Preserve any early
+    // terminal under the returned id before it decides whether to route it.
+    const provisionalTerminal = settledRuns.get(placeholderId);
+    if (provisionalTerminal && !settledRuns.has(runId)) {
+      settledRuns.set(runId, provisionalTerminal);
+    }
+    if (pending || runLifecycles.has(runId)) {
+      rebindPendingSessionMetadata(placeholderId, runId);
+    } else {
+      clearPendingSessionMetadata(placeholderId);
+    }
+  }
   if (!pending) {
     // An early event already bound it (or the lifecycle is gone). Still record
     // the native session so later internal-message events carry it.
@@ -364,6 +382,7 @@ export function unregisterRunLifecycle(runId: string): void {
   captureBuffers.delete(runId);
   pendingRuns.delete(runId);
   bufferedEarlyEvents.delete(runId);
+  clearPendingSessionMetadata(runId);
 }
 
 function frameOpen(nonce: string): string {
@@ -885,6 +904,7 @@ function onDelta(
     text,
     display.model,
     display.effort,
+    event.runId,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -903,6 +923,7 @@ function onThinking(
     event.data as string,
     display.model,
     display.effort,
+    event.runId,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -931,7 +952,7 @@ function onMessage(
   const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(applyPendingStream(prev, pending));
+    const settled = settleLiveRowsForRun(applyPendingStream(prev, pending), event.runId);
     if (!text) {
       return {
         bySession: {
@@ -953,6 +974,7 @@ function onMessage(
             ...settled,
             {
               role: "assistant",
+              runId: event.runId,
               ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
               text,
               ts: new Date().toISOString(),
@@ -983,24 +1005,41 @@ const pendingSessionEfforts = new Map<string, string>();
 const pendingSessionProviders = new Map<string, string>();
 
 export function rememberModelForRun(
-  key: string,
+  runId: string,
   model: string | null | undefined,
 ) {
-  if (model) pendingSessionModels.set(key, model);
+  if (model) pendingSessionModels.set(runId, model);
 }
 
 export function rememberEffortForRun(
-  key: string,
+  runId: string,
   effort: string | null | undefined,
 ) {
-  if (effort) pendingSessionEfforts.set(key, effort);
+  if (effort) pendingSessionEfforts.set(runId, effort);
 }
 
 export function rememberProviderForRun(
-  key: string,
+  runId: string,
   provider: string | null | undefined,
 ) {
-  if (provider) pendingSessionProviders.set(key, provider);
+  if (provider) pendingSessionProviders.set(runId, provider);
+}
+
+export function clearPendingSessionMetadata(runId: string) {
+  pendingSessionModels.delete(runId);
+  pendingSessionEfforts.delete(runId);
+  pendingSessionProviders.delete(runId);
+}
+
+export function rebindPendingSessionMetadata(fromRunId: string, toRunId: string) {
+  if (fromRunId === toRunId) return;
+  const model = pendingSessionModels.get(fromRunId);
+  const effort = pendingSessionEfforts.get(fromRunId);
+  const provider = pendingSessionProviders.get(fromRunId);
+  if (model !== undefined) pendingSessionModels.set(toRunId, model);
+  if (effort !== undefined) pendingSessionEfforts.set(toRunId, effort);
+  if (provider !== undefined) pendingSessionProviders.set(toRunId, provider);
+  clearPendingSessionMetadata(fromRunId);
 }
 
 function onSession(
@@ -1075,29 +1114,21 @@ function onSession(
       ? pendingKey
       : key;
 
-  const sentModel =
-    pendingSessionModels.get(fromKey) ?? pendingSessionModels.get(key);
+  const sentModel = pendingSessionModels.get(event.runId);
   if (sentModel) {
-    pendingSessionModels.delete(fromKey);
-    pendingSessionModels.delete(key);
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
       ?.catch(() => {});
   }
-  const sentEffort =
-    pendingSessionEfforts.get(fromKey) ?? pendingSessionEfforts.get(key);
+  const sentEffort = pendingSessionEfforts.get(event.runId);
   if (sentEffort) {
-    pendingSessionEfforts.delete(fromKey);
-    pendingSessionEfforts.delete(key);
     void ipc
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  const sentProvider =
-    pendingSessionProviders.get(fromKey) ?? pendingSessionProviders.get(key);
+  const sentProvider = pendingSessionProviders.get(event.runId);
+  clearPendingSessionMetadata(event.runId);
   if (sentProvider) {
-    pendingSessionProviders.delete(fromKey);
-    pendingSessionProviders.delete(key);
     void ipc
       .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
       ?.catch(() => {});
@@ -1258,15 +1289,87 @@ function onSession(
   );
 }
 
-/** Running token totals for the reply in flight, keyed by run. `usage` keeps
- *  the newest report (the context meter needs occupancy, not a sum), while
- *  the tail indicator and the settled row show this total: what the reply has
- *  spent so far. Claude reports nothing until the end, so it never appears. */
-const turnUsageTotals = new Map<string, ParsedUsage>();
-/** Drop a run's usage bookkeeping (settled, interrupted, or swept). */
-export function dropRunUsage(runId: string) {
-  turnUsageTotals.delete(runId);
+/** A revision replaces its step's counters and evidence. The reader consumes
+ * disjoint generation windows, so their durations belong to the whole run. */
+interface UsageStep {
+  billing: ParsedUsage | null;
+  timed: boolean;
+  untimedOutput: boolean;
+  outputReported: boolean;
+  cacheComplete: boolean;
+}
+
+interface TurnMetrics {
+  steps: Map<string, UsageStep>;
+  latestStepId?: string;
+  occupancy?: unknown;
+  totals: ParsedUsage;
+  reportedSteps: number;
+  generationMs: number;
+  untimedSteps: number;
+  missingOutputs: number;
+  incompleteCaches: number;
+  published?: { snapshot: Record<string, number>; get: EngineEventDeps["get"]; set: EngineEventDeps["set"] };
+}
+
+const turnMetrics = new Map<string, TurnMetrics>();
+export function hasRunGenerationMetrics(runId: string): boolean {
+  return turnMetrics.has(runId);
+}
+
+function assistantRowIndexForRun(
+  messages: Message[],
+  runId: string,
+): number {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index];
+    if (message.role === "assistant" && message.runId === runId) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function releaseRunMetrics(runId: string) {
+  const published = turnMetrics.get(runId)?.published;
+  turnMetrics.delete(runId);
   dropStreamDisplayContext(runId);
+  return published;
+}
+
+/** A legacy ACK can change the id after the first chunks and usage already
+ * arrived under the requested id. Drain before relabeling to keep frame order. */
+export function migrateRunOutput(from: string, to: string, key: string, deps: EngineEventDeps) {
+  const metrics = turnMetrics.get(from);
+  if (metrics) {
+    turnMetrics.delete(from);
+    turnMetrics.set(to, metrics);
+  }
+  const display = streamDisplayContexts.get(from);
+  if (display) {
+    streamDisplayContexts.delete(from);
+    streamDisplayContexts.set(to, display);
+  }
+  const session = deps.get().bySession[key];
+  if (!session) return;
+  const rows = applyPendingStream(session, drainPending(key));
+  if (rows.some(row => row.runId === from)) {
+    patchSession(deps.set, key, {
+      messages: rows.map(row => row.runId === from ? { ...row, runId: to } : row),
+    });
+  } else if (rows !== session.messages) {
+    patchSession(deps.set, key, { messages: rows });
+  }
+}
+
+/** Stop may have retired the route already, and session adoption may have
+ * moved the strip. Only clear the exact snapshot this run last published. */
+export function dropRunUsage(runId: string) {
+  const published = releaseRunMetrics(runId);
+  if (!published) return;
+  const { bySession } = published.get();
+  const key = Object.keys(bySession).find(key => bySession[key].turnUsage === published.snapshot);
+  if (key) patchSession(published.set, key, { turnUsage: null });
 }
 
 /** Settle the stale runs routeRun reported, but only those the host no
@@ -1314,6 +1417,7 @@ export function settleOrphanedRuns(
   for (const [runId, key] of orphaned) {
     runRouting.delete(runId);
     untrackRun(runId);
+    clearPendingSessionMetadata(runId);
     recordTerminal(runId, "error", true);
     if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     const ids = byKey.get(key);
@@ -1325,7 +1429,7 @@ export function settleOrphanedRuns(
   for (const [runId, key] of orphaned) {
     dropRunUsage(runId);
     const buffered = flushInternalFrameDelta(runId);
-    if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
+    if (buffered) bufferStreamPart(key, "delta", buffered, null, null, runId);
     finishRunLifecycle(runId, "failed");
   }
   let releaseComputerUse = false;
@@ -1334,8 +1438,31 @@ export function settleOrphanedRuns(
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
     for (const [key, ids] of byKey) {
+      if (runningKeys.has(key)) {
+        const cur = bySession[key];
+        if (!cur) {
+          for (const runId of ids) drainPendingRun(EMPTY_SESSION, key, runId);
+          continue;
+        }
+        let messages = cur.messages;
+        for (const runId of ids) {
+          messages = settleLiveRowsForRun(drainPendingRun({ ...cur, messages }, key, runId), runId);
+        }
+        messages = cancelPendingQuestions(messages, ids);
+        const nextSettled = rememberSettledRun(cur, ...ids);
+        if (messages !== cur.messages || nextSettled !== cur.settledRunIds) {
+          if (bySession === s.bySession) bySession = { ...s.bySession };
+          bySession[key] = {
+            ...cur,
+            messages,
+            settledRunIds: nextSettled,
+          };
+        }
+        if (ids.some(id => ownsComputerUse(cur, id))) releaseComputerUse = true;
+        continue;
+      }
       const cur = bySession[key];
-      const idle = !runningKeys.has(key) && !hasUnackedSend(key);
+      const idle = !hasUnackedSend(key);
       if (idle) {
         retryingKeys.delete(key);
         streamingByKey = setSessionFlag(streamingByKey, key, false);
@@ -1361,50 +1488,211 @@ export function settleOrphanedRuns(
   if (releaseComputerUse) setComputerUseShortcut(false);
 }
 
+function usageStepIdOf(event: ChatEngineEvent): string | undefined {
+  const top = event as unknown as { usage_step_id?: unknown; usageStepId?: unknown };
+  if (typeof top.usage_step_id === "string" && top.usage_step_id) return top.usage_step_id;
+  if (typeof top.usageStepId === "string" && top.usageStepId) return top.usageStepId;
+  const data = event.data as {
+    usage_step_id?: unknown;
+    usageStepId?: unknown;
+    usage?: { usage_step_id?: unknown; usageStepId?: unknown } | null;
+  } | null | undefined;
+  if (typeof data?.usage_step_id === "string" && data.usage_step_id) return data.usage_step_id;
+  if (typeof data?.usageStepId === "string" && data.usageStepId) return data.usageStepId;
+  if (typeof data?.usage?.usage_step_id === "string" && data.usage.usage_step_id) {
+    return data.usage.usage_step_id;
+  }
+  if (typeof data?.usage?.usageStepId === "string" && data.usage.usageStepId) {
+    return data.usage.usageStepId;
+  }
+  return undefined;
+}
+
 function onUsage(
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
 ) {
-  const parsed = parseUsage(event.data);
-  const totals = parsed ? addTurnUsage(event.runId, parsed) : null;
-  // Context meter reads occupancy, not a multi-step billing sum: when an
-  // engine carries both (OMP ACP's `context_usage`), feed only occupancy to
-  // `session.usage` while `turnUsage` keeps the billed total for the message
-  // row. A compaction report carries only the new occupancy, so the window is
-  // taken from the last snapshot that had one (see mergeUsage).
-  const prev = deps.get().bySession[key]?.usage;
+  const billing = parseUsage(event.data);
+  const previous = deps.get().bySession[key]?.usage;
   const occupancy = occupancyUsageOf(event.data);
+  if (!billing && occupancy !== event.data) {
+    // A context update is not a response boundary. The host may have
+    // closed a real generation span on this event before sending the bill.
+    const turn = metricsForRun(event.runId);
+    turn.generationMs += generationSpan(event);
+    turn.occupancy = mergeUsage(occupancy, previous);
+    patchSession(deps.set, key, { usage: turn.occupancy });
+    return;
+  }
+  const turn = recordUsageStep(event, event.data, billing, generationSpan(event));
+  const usage = stepOccupancy(turn, event, event.data, previous);
+  if (usage !== previous || !("occupancy" in turn)) turn.occupancy = usage;
+  // Keep the latest occupancy for the meter and whole-turn billing for the strip.
+  const turnUsage = turn.reportedSteps ? usageSnapshot(turn.totals, turn.incompleteCaches === 0) : null;
+  turn.published = turnUsage ? { snapshot: turnUsage, get: deps.get, set: deps.set } : undefined;
   patchSession(deps.set, key, {
-    usage: mergeUsage(occupancy, prev),
-    ...(totals ? { turnUsage: usageSnapshot(totals) } : {}),
+    usage,
+    turnUsage,
   });
 }
 
-/** Fold one report into its run's running total. */
-function addTurnUsage(runId: string, parsed: ParsedUsage): ParsedUsage {
-  const prev = turnUsageTotals.get(runId);
-  const totals: ParsedUsage = {
-    input: (prev?.input ?? 0) + parsed.input,
-    output: (prev?.output ?? 0) + parsed.output,
-    cacheRead: (prev?.cacheRead ?? 0) + parsed.cacheRead,
-    cacheWrite: (prev?.cacheWrite ?? 0) + parsed.cacheWrite,
-    total: 0,
-    // A later report may omit the window; the last one that reported it wins.
-    contextWindow: parsed.contextWindow ?? prev?.contextWindow,
+/** A tokenless boundary affects completeness, not the last known occupancy.
+ * An update for an earlier id may revise billing without moving the gauge. */
+function stepOccupancy(turn: TurnMetrics, event: ChatEngineEvent, data: unknown, previous: unknown) {
+  const occupancy = occupancyUsageOf(data);
+  if (usageStepIdOf(event) !== turn.latestStepId) return previous;
+  if (!parseUsage(occupancy)) {
+    const window = reportedContextWindow(occupancy);
+    return window ? mergeUsage({ model_context_window: window }, previous) : previous;
+  }
+  return mergeUsage(occupancy, previous);
+}
+
+function generationSpan(event: ChatEngineEvent): number {
+  const ms = event.genMs;
+  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+/** Keep the running sum and completeness counts in sync without rescanning
+ * all earlier steps. Unkeyed reports contribute once and need no retention. */
+function applyUsageStep(turn: TurnMetrics, step: UsageStep, sign: 1 | -1) {
+  const { billing } = step;
+  if (billing) {
+    turn.reportedSteps += sign;
+    turn.totals.input += sign * billing.input;
+    turn.totals.output += sign * billing.output;
+    turn.totals.cacheRead += sign * billing.cacheRead;
+    turn.totals.cacheWrite += sign * billing.cacheWrite;
+    turn.totals.total += sign * billing.total;
+  }
+  if (!step.timed) turn.untimedSteps += sign;
+  if (!step.outputReported) turn.missingOutputs += sign;
+  if (!step.cacheComplete) turn.incompleteCaches += sign;
+}
+
+function metricsForRun(runId: string): TurnMetrics {
+  let turn = turnMetrics.get(runId);
+  if (!turn) {
+    turn = {
+      steps: new Map(),
+      totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      reportedSteps: 0,
+      generationMs: 0,
+      untimedSteps: 0,
+      missingOutputs: 0,
+      incompleteCaches: 0,
+    };
+    turnMetrics.set(runId, turn);
+  }
+  return turn;
+}
+
+function recordUsageStep(
+  event: ChatEngineEvent,
+  data: unknown,
+  billing: ParsedUsage | null,
+  span: number,
+): TurnMetrics {
+  const turn = metricsForRun(event.runId);
+  const id = usageStepIdOf(event);
+  const previous = id ? turn.steps.get(id) : undefined;
+  // A cache-only correction can retain the same output's timing. A later
+  // disjoint span cannot account for output already produced without timing.
+  const sameOutput = previous?.timed && previous.billing?.output === billing?.output;
+  const untimedOutput = !!previous?.untimedOutput || (!span && !sameOutput && !!billing?.output);
+  const step: UsageStep = {
+    billing,
+    timed: !untimedOutput && (span > 0 || !!sameOutput),
+    untimedOutput,
+    outputReported: hasReportedOutput(data),
+    cacheComplete: hasReportedCacheRead(data) && hasReportedInput(data),
   };
-  totals.total = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
-  turnUsageTotals.set(runId, totals);
-  return totals;
+  if (previous) applyUsageStep(turn, previous, -1);
+  else turn.latestStepId = id;
+  if (id) turn.steps.set(id, step);
+  applyUsageStep(turn, step, 1);
+  turn.generationMs += span;
+  if (turn.latestStepId === id) {
+    turn.totals.contextWindow = reportedContextWindow(data) ?? turn.totals.contextWindow;
+  }
+  return turn;
+}
+
+/** Settle billing independently of session occupancy. Only the window size
+ * may carry over from a previous turn to the reply. */
+function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
+  const usage = (event.data as { usage?: unknown } | null)?.usage;
+  const doneBilling = parseUsage(usage);
+  const turn = turnMetrics.get(event.runId);
+  let doneMs = generationSpan(event);
+  // These adapters can supply an authoritative whole-turn output count.
+  // Codex app-server and OpenCode instead repeat the last response at done.
+  const hasTurnTotal = ["claude", "omp", "qoder", "qoder-cn", "minimax", "grok", "agy", "kimi"]
+    .includes(event.engine) && doneBilling != null && hasReportedOutput(usage);
+  const stepId = usageStepIdOf(event);
+  if (turn && !hasTurnTotal && doneBilling && stepId) {
+    // A keyed terminal can finish a step. An untimed echo of an existing
+    // snapshot contributes neither new counters nor a missing timing window.
+    recordUsageStep(event, usage, doneBilling, doneMs);
+    doneMs = 0;
+  }
+  const totals = turn?.reportedSteps ? turn.totals : null;
+  const billing = hasTurnTotal ? doneBilling : totals ?? doneBilling;
+  const elapsed = (turn?.generationMs ?? 0) + doneMs;
+  // Without an authoritative total, every timed span needs its own output
+  // counter. A trailing unassigned span makes the response sum incomplete.
+  const timingComplete = !turn || (turn.untimedSteps === 0 &&
+    (hasTurnTotal || (turn.missingOutputs === 0 && doneMs === 0)));
+  const measured = billing && billing.output > 0 && elapsed > 0 && timingComplete;
+
+  // Only reuse a missing terminal cache read if it covers exactly the same
+  // billing scope. An explicit zero always wins over an earlier cache hit.
+  const reuseCache = hasTurnTotal && !hasReportedCacheRead(usage) && hasReportedInput(usage)
+    && turn?.incompleteCaches === 0 && totals && doneMs === 0
+    && totals.input === doneBilling.input && totals.output === doneBilling.output
+    && totals.cacheWrite === doneBilling.cacheWrite;
+  const cacheReadReported = !!billing && (hasTurnTotal || !turn
+    ? !!reuseCache || (hasReportedCacheRead(usage) && hasReportedInput(usage))
+    : turn.incompleteCaches === 0);
+
+  // A dedicated context_usage can update the meter even after step reports.
+  // Otherwise keep the latest step's occupancy, never the multi-step sum.
+  const occupancy = occupancyUsageOf(usage);
+  // An older run can finish after another run has published its occupancy,
+  // even after that other run has already settled. Keep the bill run-local.
+  const superseded = turn && "occupancy" in turn && turn.occupancy !== previousUsage;
+  let settledUsage = superseded ? previousUsage : turn && stepId && !hasTurnTotal
+    ? stepOccupancy(turn, event, usage, previousUsage)
+    : mergeUsage(totals && occupancy === usage ? null : occupancy, previousUsage);
+  const window = turn && stepId && stepId !== turn.latestStepId && !hasTurnTotal
+    ? reportedContextWindow(settledUsage)
+    : reportedContextWindow(usage) ?? reportedContextWindow(settledUsage);
+  if (!superseded && window && settledUsage && typeof settledUsage === "object") {
+    settledUsage = { ...settledUsage, model_context_window: window };
+  }
+  const finalUsage = billing ? usageSnapshot(billing, cacheReadReported) : null;
+  if (finalUsage && reuseCache) finalUsage.cache_read_input_tokens = totals.cacheRead;
+  if (finalUsage && window) finalUsage.model_context_window = window;
+
+  return {
+    settledUsage,
+    finalUsage,
+    cacheReadReported,
+    generationMs: measured ? elapsed : undefined,
+    generationOutputTokens: measured ? billing.output : undefined,
+  };
 }
 
 /** Engine-shaped snapshot of a running total: parseUsage reads it back, and
  *  every consumer downstream (strip, row, breakdown) stays engine-agnostic. */
-function usageSnapshot(totals: ParsedUsage): Record<string, number> {
+function usageSnapshot(totals: ParsedUsage, cacheReadReported: boolean): Record<string, number> {
   return {
     input_tokens: totals.input,
     output_tokens: totals.output,
-    cache_read_input_tokens: totals.cacheRead,
+    ...(totals.total !== totals.input + totals.output + totals.cacheRead + totals.cacheWrite
+      ? { total_tokens: totals.total } : {}),
+    ...(cacheReadReported || totals.cacheRead > 0 ? { cache_read_input_tokens: totals.cacheRead } : {}),
     cache_creation_input_tokens: totals.cacheWrite,
     ...(totals.contextWindow ? { model_context_window: totals.contextWindow } : {}),
   };
@@ -1439,6 +1727,7 @@ function onError(
       buffered,
       stampedModel(deps, event.engine, key),
       stampedEffort(deps, event.engine, key),
+      event.runId,
     );
   }
   clearRetry(key, deps);
@@ -1448,19 +1737,30 @@ function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const anotherRunIsActive = [...runRouting.entries()].some(
+    ([runId, routedKey]) => runId !== event.runId && routedKey === key,
+  );
   const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
+  const liveContinuation = anotherRunIsActive || continuing;
+  const published = releaseRunMetrics(event.runId);
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    let messages = settleLiveRows(applyPendingStream(
-      cur, pending, s.models[event.engine],
-      pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
-    ));
+    let messages = applyPendingStream(
+      cur, pending, deps.get().models[event.engine] || null,
+      stampedEffort(deps, event.engine, key),
+    );
+    messages = settleLiveRowsForRun(messages, event.runId);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
-    if (durationMs != null && cur.streaming) {
-      messages = stampReply(messages, turnStartIndex(messages, cur.observedTurn), { durationMs });
+    const assistantIndex = assistantRowIndexForRun(messages, event.runId);
+    if (durationMs != null && assistantIndex >= 0) {
+      messages = [
+        ...messages.slice(0, assistantIndex),
+        { ...messages[assistantIndex], durationMs },
+        ...messages.slice(assistantIndex + 1),
+      ];
     }
     return {
       bySession: {
@@ -1470,13 +1770,13 @@ function onError(
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
           resumedRunId: undefined,
-          streaming: continuing,
-          turnStartedAt: continuing ? cur.turnStartedAt : null,
-          turnUsage: null,
+          streaming: liveContinuation,
+          turnStartedAt: liveContinuation ? cur.turnStartedAt : null,
+          turnUsage: liveContinuation && cur.turnUsage !== published?.snapshot ? cur.turnUsage : null,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, liveContinuation),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -1484,12 +1784,12 @@ function onError(
   // maps cannot grow forever.
   runRouting.delete(event.runId);
   untrackRun(event.runId);
-  dropRunUsage(event.runId);
   // Failed turns can still create a transcript; index it just as onDone does.
   ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
+  clearPendingSessionMetadata(event.runId);
   if (!prev.interrupted) {
     if (looksLikeDisconnection(rawError)) {
       void notifyInterrupted(key, errorMessage);
@@ -1502,7 +1802,7 @@ function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  if (!prev.interrupted && !liveContinuation && !prev.deliveryUncertain) deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
@@ -1855,7 +2155,7 @@ function updateLiveMessages(
       ? { ...EMPTY_SESSION, historyEvicted: true }
       : EMPTY_SESSION);
     const base = applyPendingStream(cur, pending, s.models[event.engine]);
-    const next = transform(settleLiveRows(base));
+    const next = transform(settleLiveRowsForRun(base, event.runId));
     if (!next && !pending) return s;
     return {
       bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },
@@ -2043,18 +2343,6 @@ function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEventDeps
   }
 }
 
-/** A tool-only or failed turn has no reply to stamp. Never search past its
- * start, even when the prompt is missing on an observing client. */
-function stampReply(messages: Message[], start: number, fields: Partial<Message>): Message[] {
-  for (let i = messages.length - 1; i >= start; i--) {
-    if (messages[i].role !== "assistant") continue;
-    const next = messages.slice();
-    next[i] = { ...messages[i], ...fields };
-    return next;
-  }
-  return messages;
-}
-
 function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
@@ -2065,8 +2353,13 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
+  const anotherRunIsActive = [...runRouting.entries()].some(
+    ([runId, routedKey]) => runId !== event.runId && routedKey === key,
+  );
   const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
-  const data = event.data as { usage: unknown };
+  const liveContinuation = anotherRunIsActive || continuing;
+  const { settledUsage, finalUsage, cacheReadReported, generationMs, generationOutputTokens } =
+    settleTurnMetrics(event, prev.usage);
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
     bufferStreamPart(
@@ -2075,54 +2368,47 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
       buffered,
       stampedModel(deps, event.engine, key),
       stampedEffort(deps, event.engine, key),
+      event.runId,
     );
   }
-  // Occupancy for the context meter: the newest single report (claude's one
-  // payload carries the turn's totals; OMP ACP separates `context_usage` from
-  // the top-level multi-step billing sum).
-  const turnTotals = turnUsageTotals.get(event.runId);
-  const doneOccupancy = occupancyUsageOf(data.usage);
-  let settledUsage = mergeUsage(turnTotals ? prev.usage : doneOccupancy, prev.usage);
-  const finalWindow = reportedContextWindow(data.usage);
-  if (finalWindow && settledUsage && typeof settledUsage === "object") {
-    settledUsage = { ...settledUsage, model_context_window: finalWindow };
-  }
-  // The row tells the reader what the reply cost: every report of this run
-  // summed (or the top-level billing payload in `done` when no `usage` event
-  // preceded it), which for a multi-request reply is more than its last request.
-  turnUsageTotals.delete(event.runId);
-  dropStreamDisplayContext(event.runId);
-  // A missing or window-only report can reuse the session's occupancy for
-  // the meter, but cannot tell us what this reply cost.
-  const billing = turnTotals ?? parseUsage(data.usage);
-  const finalUsage = !billing
-    ? null
-    : !turnTotals && doneOccupancy === data.usage
-      ? settledUsage
-      : mergeUsage(usageSnapshot(billing), settledUsage);
+  const published = releaseRunMetrics(event.runId);
   // Fold the turn's last unflushed chunks (the final sink batch can arrive
-  // in the same frame as done), then settle every live row: the streamed
+  // in the same frame as done), then settle this run's live rows: the streamed
   // text the user watched arrive *is* the final message.
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
+    let messages = applyPendingStream(
+      cur, pending, deps.get().models[event.engine] || null,
+      stampedEffort(deps, event.engine, key),
+    );
+    messages = settleLiveRowsForRun(messages, event.runId);
     const turnStart = cur.turnStartedAt ?? prev.turnStartedAt;
     const durationMs = turnStart ? Math.max(0, Date.now() - turnStart) : null;
     const model = stampedModel(deps, event.engine, key);
     const effort = stampedEffort(deps, event.engine, key);
-    const settled = settleLiveRows(applyPendingStream(cur, pending, s.models[event.engine], effort));
-    // Stamp usage, durationMs, effort, and model onto the turn's last assistant message.
+    // A tool-only turn must not rewrite the assistant reply from an earlier turn.
     // The response check rides along so the settled row keeps the record
     // after the tail indicator (and its badge) unmounts.
     const settledCheck = cur.responseCheck ?? null;
-    const start = cur.streaming ? turnStartIndex(settled, cur.observedTurn) : settled.length;
-    const messages = stampReply(settled, start, {
-      ...(finalUsage ? { usage: finalUsage } : {}),
-      ...(durationMs != null ? { durationMs } : {}),
-      ...(effort ? { effort } : {}),
-      ...(model ? { model } : {}),
-      ...(settledCheck ? { responseCheck: settledCheck } : {}),
-    });
+    const assistantIndex = assistantRowIndexForRun(messages, event.runId);
+    if (assistantIndex >= 0) {
+      messages = [
+        ...messages.slice(0, assistantIndex),
+        {
+          ...messages[assistantIndex],
+          ...(finalUsage ? { usage: finalUsage } : {}),
+          ...(durationMs != null ? { durationMs } : {}),
+          ...(generationMs != null ? { generationMs } : {}),
+          ...(generationOutputTokens != null ? { generationOutputTokens } : {}),
+          cacheReadReported,
+          ...(effort ? { effort } : {}),
+          ...(model ? { model } : {}),
+          ...(settledCheck ? { responseCheck: settledCheck } : {}),
+        },
+        ...messages.slice(assistantIndex + 1),
+      ];
+    }
     return {
       bySession: {
         ...s.bySession,
@@ -2131,15 +2417,15 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
           messages,
           error: cur.deliveryUncertain ? cur.error : null,
           resumedRunId: undefined,
-          streaming: continuing,
-          turnStartedAt: continuing ? cur.turnStartedAt : null,
+          streaming: liveContinuation,
+          turnStartedAt: liveContinuation ? cur.turnStartedAt : null,
           usage: settledUsage,
-          turnUsage: null,
+          turnUsage: liveContinuation && cur.turnUsage !== published?.snapshot ? cur.turnUsage : null,
           interrupted: false,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, continuing),
+      streamingByKey: setSessionFlag(s.streamingByKey, key, liveContinuation),
       retryingByKey: setSessionFlag(s.retryingByKey, key, false),
     };
   });
@@ -2148,6 +2434,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const cancelled = prev.interrupted;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
+  clearPendingSessionMetadata(event.runId);
   untrackRun(event.runId);
   scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
@@ -2158,7 +2445,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   deps.turnSettled?.(key);
   // An interrupted turn settles here too: keep the queue parked — the user
   // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  if (!prev.interrupted && !anotherRunIsActive) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
@@ -2174,7 +2461,11 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
     if (event.engine === "claude" || event.engine === "omp" || compactTurn) {
+      const settledIds = deps.get().bySession[key]?.settledRunIds;
       setTimeout(() => {
+        const current = deps.get().bySession[key];
+        if (!current || current.streaming || current.usage !== settledUsage ||
+            current.settledRunIds !== settledIds) return;
         deps.refreshSessionUsage?.(key)?.catch(() => {});
       }, 400);
     }
@@ -2187,22 +2478,30 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
  *  forget the terminal fact and re-adopt it as running — the follow-up's
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
+  // The first resume installs live routing. Replayed resume notifications for
+  // that same run must not clear rows or metrics produced since then.
+  if (runRouting.has(event.runId)) return;
   const state = deps.get();
-  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
+  const terminal = settledRuns.get(event.runId);
+  const evictedKey = terminal?.evictedKey;
   const key =
-    runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
-      state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    ) ?? evictedKey;
-  if (key) noteSessionActivity(key);
+      state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+      state.bySession[candidate]?.messages.some((message) => message.runId === event.runId),
+    ) ?? evictedKey ?? (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
   if (!key || state.archivedSessionKeys?.[key]) return;
+  // A closed session retains its route on eviction. Deleting it explicitly
+  // forgets that route. Only an unseen run may create a new observer here.
+  if (terminal && !evictedKey && !state.bySession[key]) return;
+  noteSessionActivity(key);
+  dropRunUsage(event.runId);
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
+    if (!cur) return {};
     // Only the follow-up will be in memory. A later tab selection must
     // still read the missing transcript, even after new messages arrive.
-    const partial = key === evictedKey && cur?.loading;
-    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
+    const partial = key === evictedKey && cur.loading;
     return {
       bySession: {
         ...s.bySession,
@@ -2210,7 +2509,12 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
           ...cur,
           ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
           resumedRunId: event.runId,
-          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
+          settledRunIds: (cur.settledRunIds ?? []).filter((id) => id !== event.runId),
+          messages: cur.messages.map((message) => {
+            if (message.runId !== event.runId) return message;
+            const { runId: _previousRun, ...settledMessage } = message;
+            return settledMessage;
+          }),
         },
       },
     };
@@ -2238,6 +2542,7 @@ function adoptObservedRun(
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
       ...(cur ? {} : { historyEvicted: true }),
+      ...(event.kind === "turn_resumed" && { resumedRunId: event.runId }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
       responseCheck: null,
@@ -2259,6 +2564,58 @@ function adoptObservedRun(
 // tests would otherwise leak the previous test's terminal state.
 export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
+// Keep a fixed-size, no-false-negative history after the detailed terminal
+// registries evict old runs. A Bloom filter bounds memory for the process
+// lifetime; its rare false positives can only suppress an event whose opaque
+// run id collides, while an explicit turn_resumed installs live routing and
+// takes precedence over the tombstone.
+const SETTLED_TOMBSTONE_BITS = 1 << 23;
+const SETTLED_TOMBSTONE_MASK = SETTLED_TOMBSTONE_BITS - 1;
+const settledRunTombstones = new WeakMap<EngineEventDeps["set"], Uint8Array>();
+const SETTLED_TOMBSTONE_HASHES = 7;
+
+function settledTombstoneIndexes(runId: string): number[] {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < runId.length; index++) {
+    const code = runId.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + index), 0x85ebca6b);
+  }
+  first ^= first >>> 16;
+  second ^= second >>> 13;
+  return Array.from({ length: SETTLED_TOMBSTONE_HASHES }, (_, index) =>
+    (first + Math.imul(index, second | 1)) & SETTLED_TOMBSTONE_MASK,
+  );
+}
+
+export function rememberSettledRunTombstone(runId: string, deps: EngineEventDeps): void {
+  let tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) {
+    tombstones = new Uint8Array(SETTLED_TOMBSTONE_BITS >>> 3);
+    settledRunTombstones.set(deps.set, tombstones);
+  }
+  for (const bit of settledTombstoneIndexes(runId)) {
+    tombstones[bit >>> 3] |= 1 << (bit & 7);
+  }
+}
+
+function hasSettledRunTombstone(runId: string, deps: EngineEventDeps): boolean {
+  const tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) return false;
+  return settledTombstoneIndexes(runId).every((bit) =>
+    (tombstones[bit >>> 3] & (1 << (bit & 7))) !== 0,
+  );
+}
+
+/** Shared by event dispatch and late send ACKs. An explicit resume clears
+ * the terminal and installs a live route over the retained tombstone. */
+export function isRunSettled(runId: string, deps: EngineEventDeps): boolean {
+  if (settledRuns.has(runId)) return true;
+  if (runRouting.has(runId)) return false;
+  return hasSettledRunTombstone(runId, deps) ||
+    Object.values(deps.get().bySession).some(session => session.settledRunIds?.includes(runId));
+}
 
 function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
   settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
@@ -2281,7 +2638,7 @@ export function handleEngineEvents(
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key), event.runId);
   };
   for (const event of events) {
     const data = event.kind === "message"
@@ -2328,7 +2685,7 @@ export function handleEngineEvents(
       continue;
     }
     const terminal = settledRuns.get(event.runId);
-    const settled = terminal?.kind;
+    const settled = isRunSettled(event.runId, deps) ? terminal?.kind ?? "done" : undefined;
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2346,6 +2703,9 @@ export function handleEngineEvents(
       )
     )
       continue;
+    // A usage event may refresh the session's persisted context occupancy
+    // after settlement, but it must not re-enter onUsage and recreate the
+    // run's in-memory billing/generation tracking.
     if (!settled && !isCardSettlement && awaitingOwner(event) &&
         !(event.sessionId && deps.get().bySession[
           sessionKey(event.engine, event.sessionId, "")
@@ -2355,7 +2715,8 @@ export function handleEngineEvents(
     }
     const state = deps.get();
     let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
-      (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
+      (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+        Boolean(settled && state.bySession[candidate]?.messages.some((message) => message.runId === event.runId)),
     );
     if (key) touchRun(event.runId);
     if (!key && event.sessionId) {
@@ -2372,6 +2733,7 @@ export function handleEngineEvents(
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);
+      rememberSettledRunTombstone(event.runId, deps);
       const recorded = settledRuns.get(event.runId)!;
       if (event.sessionId) recorded.sessionId = event.sessionId;
       if (event.kind === "error" && typeof event.data === "string") recorded.error = event.data;
@@ -2387,7 +2749,9 @@ export function handleEngineEvents(
       // retries briefly for exactly that.
       if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
-        void deps.refreshSessionUsage?.(key)?.catch(() => {});
+        if (!state.bySession[key].streaming) {
+          void deps.refreshSessionUsage?.(key)?.catch(() => {});
+        }
       } else if (
         (event.kind === "warn" || event.kind === "error") &&
         !state.bySession[key]?.streaming
@@ -2399,7 +2763,7 @@ export function handleEngineEvents(
       continue;
     }
 
-    if (event.kind !== "done" && event.kind !== "error") {
+    if (event.kind !== "done" && event.kind !== "error" && !(settled && event.kind === "usage")) {
       dispatchNormalized(event);
     }
     // Engine events reach every attached client, but the running flag is set

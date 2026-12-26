@@ -93,6 +93,47 @@ describe("a CLI turn that follows a background task", () => {
     expect(assistantText).toContain("BGFINISHED");
   });
 
+  it.each([
+    ["codex first", ["codex", "claude"]],
+    ["claude first", ["claude", "codex"]],
+    ["only the foreign engine present", ["codex"]],
+  ] as const)("routes a resume by exact engine and session with %s", (label, engines) => {
+    const ownKey = sessionKey("claude", "same", "");
+    const foreignKey = sessionKey("codex", "same", "");
+    const bySession = Object.fromEntries(engines.map(engine => [sessionKey(engine, "same", ""), { ...EMPTY_SESSION }]));
+    useChatStore.setState({ bySession });
+    const resume = { ...ev("turn_resumed", 1, null), sessionId: "same", runId: `resume-${label}` };
+    handleEngineEvents([resume], deps());
+    expect(runRouting.get(resume.runId)).toBe(ownKey);
+    expect(useChatStore.getState().bySession[ownKey]?.streaming).toBe(true);
+    expect(useChatStore.getState().streamingByKey[foreignKey]).toBeUndefined();
+
+    handleEngineEvents([
+      { ...resume, seq: 2, kind: "delta", data: "follow-up" },
+      { ...resume, seq: 3, kind: "done", data: { usage: null } },
+    ], deps());
+    const state = useChatStore.getState();
+    expect(state.bySession[ownKey].messages.at(-1)?.text).toBe("follow-up");
+    expect(state.bySession[foreignKey]).toBe(bySession[foreignKey]);
+  });
+
+  it.each(["history", "evicted"] as const)("prefers the confirmed %s owner over the event session", (source) => {
+    const runId = `resume-${source}`;
+    const eventKey = sessionKey("claude", "other", "");
+    useChatStore.setState({
+      bySession: {
+        [eventKey]: { ...EMPTY_SESSION },
+        ...(source === "history" && { [KEY]: { ...EMPTY_SESSION, settledRunIds: [runId] } }),
+      },
+    });
+    if (source === "evicted") settledRuns.set(runId, { kind: "done", evictedKey: KEY });
+    const resume = { ...ev("turn_resumed", 1, null), runId, sessionId: "other" };
+    handleEngineEvents([resume], deps());
+    expect(runRouting.get(runId)).toBe(KEY);
+    expect(useChatStore.getState().bySession[eventKey].streaming).toBe(false);
+    handleEngineEvents([{ ...resume, seq: 2, kind: "done", data: { usage: null } }], deps());
+  });
+
   it.each(["done", "error"] as const)("settles a new insertion on %s before any text", (kind) => {
     handleEngineEvents([ev("done", 1, {})], deps());
     runRouting.set("insert", KEY);

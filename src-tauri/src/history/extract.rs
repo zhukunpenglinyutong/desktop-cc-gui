@@ -463,30 +463,69 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
-    let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
+    let mut request_scope = 0;
+    let mut usage_target: Option<usize> = None;
+    let mut turn_usage = TurnUsage::default();
+    let mut pending_usage = None;
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
-    for row in rows {
-        // A request with no output can still report usage. An older turn's
-        // reply must never receive that report, even after filtering a row.
-        if row.role == "__usage__" {
-            if let Some((_, index)) = usage_target.filter(|(scope, _)| *scope == row.request_scope) {
+    for mut row in rows {
+        // A compaction owns its own readings, even within a native task. With
+        // no prior answer, pre-marker readings belong to the marker itself.
+        let is_reply = matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE);
+        let separate_compaction = is_reply
+            && usage_target.is_some_and(|index| {
+                row.role == COMPACT_SUMMARY_ROLE || messages[index].role == COMPACT_SUMMARY_ROLE
+            });
+        if row.request_scope != request_scope
+            || (row.role == "user" && row.has_content())
+            || separate_compaction
+        {
+            turn_usage.finish(&mut messages, usage_target.take());
+            pending_usage = None;
+            request_scope = row.request_scope;
+        }
+        // A Claude post-compaction reading is occupancy, never another
+        // prompt. It cannot be added to the last or the following reply.
+        if row.occupancy_only {
+            if let (Some(index), Some(snapshot)) = (usage_target, row.usage) {
                 let last = &mut messages[index];
-                let mut new_usage = row.usage;
-                if let (Some(prev), Some(next)) = (last.usage.as_ref(), new_usage.as_mut()) {
-                    if let (Some(mcw), Some(obj)) =
-                        (prev.get("model_context_window"), next.as_object_mut())
-                    {
-                        if !obj.contains_key("model_context_window") {
-                            obj.insert("model_context_window".to_string(), mcw.clone());
-                        }
-                    }
+                if !last.usage.as_ref().is_some_and(Value::is_object) {
+                    last.usage = Some(serde_json::json!({}));
                 }
-                last.usage = new_usage;
+                if let Some(usage) = last.usage.as_mut() {
+                    usage["context_usage"] = snapshot;
+                }
             }
+            continue;
+        }
+        if row.role == "__opencode_step__" {
+            turn_usage.opencode_step(row.usage);
+            continue;
+        }
+        // A confirmed local summary carries its own usage, detached from the
+        // response it replaced. A later post-compaction snapshot supersedes it.
+        let usage_key = if row.confirmed_compact && row.role == COMPACT_SUMMARY_ROLE {
+            Some(CodexUsageKey::Snapshot)
+        } else {
+            row.codex_usage_key.take()
+        };
+        if let Some(key) = usage_key {
+            turn_usage.codex_reading(key, row.usage.take());
+        } else if row.role == "__usage__" {
+            // Other engines' standalone markers still belong to the nearest
+            // reply, not to the last assistant message in the whole turn.
+            if let Some(index) = usage_target {
+                let last = &mut messages[index];
+                last.usage = combine_turn_usage(last.usage.take(), row.usage.take());
+            } else {
+                pending_usage = combine_turn_usage(pending_usage, row.usage.take());
+            }
+        }
+        if row.role == "__usage__" {
             continue;
         }
         // Tool result marker: fold onto its named call when the transcript
@@ -531,16 +570,17 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         let duration_ms = row.duration_ms.or_else(|| {
             if row.role == "assistant" {
                 if let (Some(u_ts), Some(a_ts)) = (last_user_ts, parsed_ts) {
-                    if a_ts >= u_ts && a_ts - u_ts < 24 * 3600 * 1000 {
-                        return Some(a_ts - u_ts);
-                    }
+                    return a_ts.checked_sub(u_ts).filter(|ms| (0..86_400_000).contains(ms));
                 }
             }
             None
         });
         seq += 1;
-        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
-            usage_target = Some((row.request_scope, messages.len()));
+        if is_reply {
+            usage_target = Some(messages.len());
+            if pending_usage.is_some() {
+                row.usage = combine_turn_usage(pending_usage.take(), row.usage);
+            }
         }
         // Keep both records for forks and pagination. Only the immediately
         // preceding, identified command can own this marker.
@@ -575,7 +615,187 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             images: row.images,
         });
     }
+    turn_usage.finish(&mut messages, usage_target);
     ParsedSession { messages }
+}
+
+/// Source reports can precede or follow the visible reply. Keep each step
+/// until the request ends so an updated Codex reading can replace its own
+/// counters and cache evidence without moving it past a later response.
+#[derive(Default)]
+struct TurnUsage {
+    steps: Vec<Option<Value>>,
+    responses: HashMap<String, usize>,
+    incomplete: bool,
+}
+
+impl TurnUsage {
+    fn opencode_step(&mut self, usage: Option<Value>) {
+        self.steps.push(usage);
+    }
+
+    fn codex_reading(&mut self, key: CodexUsageKey, mut usage: Option<Value>) {
+        // Some records omit the total but the adjacent response supplies
+        // one. Complete each before summing, since Codex input includes cache.
+        if let Some(reading) = &mut usage {
+            if !reading["total_tokens"].is_u64() {
+                if let (Some(input), Some(output)) = (
+                    reading["input_tokens"].as_u64(), reading["output_tokens"].as_u64(),
+                ) {
+                    reading["total_tokens"] = Value::from(input.saturating_add(output));
+                }
+            }
+        }
+        let index = match key {
+            CodexUsageKey::Response(id) => {
+                // An initial unkeyed snapshot is not an additional response.
+                let next = self.responses.len();
+                *self.responses.entry(id).or_insert(next)
+            }
+            CodexUsageKey::Snapshot | CodexUsageKey::Ambiguous => {
+                self.incomplete |= key == CodexUsageKey::Ambiguous;
+                self.steps.len().saturating_sub(1)
+            }
+        };
+        if index == self.steps.len() {
+            self.steps.push(usage);
+        } else if let Some(mut reading) = usage {
+            let previous = &mut self.steps[index];
+            if valid_context_window(&reading).is_none() {
+                if let Some(window) = previous.as_ref().and_then(valid_context_window) {
+                    reading["model_context_window"] = window;
+                }
+            }
+            *previous = Some(reading);
+        }
+    }
+
+    fn finish(&mut self, messages: &mut [Message], target: Option<usize>) {
+        let turn = std::mem::take(self);
+        let Some(index) = target else { return };
+        let mut incomplete = turn.incomplete;
+        let mut aggregate = None;
+        for step in turn.steps {
+            let Some(step) = step else {
+                incomplete = true;
+                continue;
+            };
+            incomplete |= !step["input_tokens"].is_u64()
+                || !(step["cache_read_input_tokens"].is_u64()
+                    || step["cached_input_tokens"].is_u64());
+            aggregate = combine_turn_usage(aggregate, Some(step));
+        }
+        if let Some(mut usage) = aggregate {
+            // Keep the actual last step intact for the context meter. Only
+            // the whole-turn percentage requires evidence from every step.
+            if let Some(object) = usage.as_object_mut().filter(|_| incomplete) {
+                // OpenCode reads are outside fresh input. Keep their known
+                // contribution to the prompt even when the rate is unknown.
+                if let Some(read) = object.remove("cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                    let fresh = object.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    object.insert("input_tokens".into(), Value::from(fresh.saturating_add(read)));
+                }
+                object.remove("cached_input_tokens");
+            }
+            messages[index].usage = Some(usage);
+        }
+    }
+}
+
+const USAGE_METADATA_KEYS: [&str; 2] = ["context_usage", "model_context_window"];
+
+/// Combine counters from separate source steps in one user turn. Only additive
+/// token counts are summed; the context window and latest occupancy snapshot
+/// are metadata and must never be summed.
+fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let (previous, next) = match (previous, next) {
+        (Some(previous), Some(next)) => (previous, next),
+        (previous, next) => return previous.or(next),
+    };
+    let (Some(mut previous), Some(next)) = (previous.as_object().cloned(), next.as_object()) else {
+        return Some(next.clone());
+    };
+    for (key, value) in next {
+        if USAGE_METADATA_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(count) = value.as_i64() else {
+            previous.insert(key.clone(), value.clone());
+            continue;
+        };
+        match previous.get(key).and_then(Value::as_i64) {
+            Some(total) => {
+                previous.insert(key.clone(), Value::from(total.saturating_add(count)));
+            }
+            None => {
+                previous.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Some(Value::Object(previous))
+}
+
+/// Combine one step with the whole-turn aggregate. The top-level counters stay
+/// additive for the message row, while `context_usage` keeps the latest valid
+/// single-step snapshot for the context meter. The window is retained from the
+/// latest report that actually supplied one.
+fn combine_turn_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
+    let window = next
+        .as_ref()
+        .and_then(valid_context_window)
+        .or_else(|| occupancy.as_ref().and_then(valid_context_window))
+        .or_else(|| previous.as_ref().and_then(valid_context_window));
+    let mut combined = add_historical_usage(previous, next);
+    let Some(object) = combined.as_mut().and_then(Value::as_object_mut) else {
+        return combined;
+    };
+    if let Some(window) = window {
+        object.insert("model_context_window".to_string(), window);
+    }
+    if let Some(occupancy) = occupancy {
+        object.insert("context_usage".to_string(), occupancy);
+    }
+    combined
+}
+
+/// Latest non-empty single-step snapshot, ignoring an aggregate that already
+/// carries its own nested occupancy.
+fn latest_occupancy(previous: Option<&Value>, next: Option<&Value>) -> Option<Value> {
+    next.filter(|value| value.is_object())
+        .map(|value| {
+            value
+                .get("context_usage")
+                .filter(|nested| nested.is_object())
+                .unwrap_or(value)
+                .clone()
+        })
+        .or_else(|| {
+            previous.filter(|value| value.is_object()).map(|value| {
+                value
+                    .get("context_usage")
+                    .filter(|nested| nested.is_object())
+                    .unwrap_or(value)
+                    .clone()
+            })
+        })
+}
+
+fn valid_context_window(value: &Value) -> Option<Value> {
+    let window = value.get("model_context_window")?;
+    if let Some(number) = window.as_i64() {
+        return (number > 0).then(|| Value::from(number));
+    }
+    if let Some(number) = window.as_u64() {
+        return (number > 0).then(|| Value::from(number));
+    }
+    let text = window.as_str()?.trim();
+    let digits = text.strip_suffix(['k', 'K']).or_else(|| text.strip_suffix(['m', 'M']));
+    let (number, multiplier) = match digits {
+        Some(number) => (number.trim().parse::<i64>().ok()?, text.ends_with(['k', 'K']).then_some(1000).unwrap_or(1_000_000)),
+        None => (text.parse::<i64>().ok()?, 1),
+    };
+    (number > 0).then(|| Value::from(number.saturating_mul(multiplier)))
 }
 
 /// Bounded scan accumulator: keeps only what the sessions table stores.
@@ -796,16 +1016,15 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
 /// cumulative and must not fill the context bar.
 fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
     let info = info?;
-    let mut usage = info
-        .get("last_token_usage")
-        .or_else(|| info.get("total_token_usage"))?
-        .clone();
-    if let Some(window) = info.get("model_context_window") {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), window.clone());
-        }
+    let last = info.get("last_token_usage")?;
+    if !crate::engine::codex_usage::has_response_counters(last) {
+        return None;
     }
-    Some(usage)
+    let mut usage = last.as_object()?.clone();
+    if let Some(window) = info.get("model_context_window") {
+        usage.insert("model_context_window".to_string(), window.clone());
+    }
+    Some(Value::Object(usage))
 }
 
 fn image_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
@@ -849,12 +1068,21 @@ struct CodexCall {
     output: Option<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexUsageKey {
+    Response(String),
+    Snapshot,
+    Ambiguous,
+}
+
 /// One extracted row from a native session line.
 struct LineRow {
     role: String,
     /// The Codex adapter separates requests before normalization hides boundaries.
     /// Other formats retain their existing transcript-wide usage association.
     request_scope: usize,
+    codex_usage_key: Option<CodexUsageKey>,
+    occupancy_only: bool,
     /// The native turn identity agrees with this command or compaction marker.
     confirmed_compact: bool,
     text: String,
@@ -883,6 +1111,8 @@ impl LineRow {
         Self {
             role: role.to_string(),
             request_scope: 0,
+            codex_usage_key: None,
+            occupancy_only: false,
             confirmed_compact: false,
             text,
             ts,
@@ -1149,12 +1379,9 @@ fn extract_minimax_line(value: &Value) -> LineRows {
                     .get("model")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-            }
-            if let Some(usage) = minimax_usage(message.get("usage")) {
-                out.push(LineRow {
-                    usage: Some(usage),
-                    ..LineRow::new("__usage__", String::new(), ts)
-                });
+                // Usage belongs to this source message. A tool-only message
+                // has no reply badge and must not rewrite an earlier reply.
+                row.usage = minimax_usage(message.get("usage"));
             }
             out
         }
@@ -1196,17 +1423,20 @@ fn minimax_text_of_content(content: Option<&Value>) -> String {
 /// minimax usage `{input, output, totalTokens, cacheRead…}` → the snake_case
 /// keys the history ledger stores.
 fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
-    let usage = usage?.as_object()?;
-    let get = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let input = get("input")?;
-    let output = get("output")?;
-    let total = usage.get("totalTokens").and_then(Value::as_u64)?;
-    Some(serde_json::json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": total,
-        "cache_read": get("cacheRead"),
-    }))
+    let source = crate::engine::minimax::normalize_exec_usage(usage)?;
+    let mut normalized = serde_json::Map::new();
+    for (from, to) in [
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("totalTokens", "total_tokens"),
+        ("cacheRead", "cache_read"),
+        ("cacheWrite", "cache_creation_input_tokens"),
+    ] {
+        if let Some(value) = source.get(from) {
+            normalized.insert(to.into(), value.clone());
+        }
+    }
+    Some(Value::Object(normalized))
 }
 
 // ==================== Codex ====================
@@ -1767,7 +1997,7 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
                 .get("compactMetadata")
                 .and_then(|m| m.get("postTokens").or_else(|| m.get("post_tokens")))
                 .and_then(Value::as_i64);
-            if let Some(tokens) = post_tokens {
+            if let Some(tokens) = post_tokens.filter(|tokens| *tokens >= 0) {
                 let ts = ts_string(value, &["timestamp"]);
                 let usage = serde_json::json!({
                     "input_tokens": tokens,
@@ -1775,6 +2005,7 @@ fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
                 });
                 return vec![LineRow {
                     usage: Some(usage),
+                    occupancy_only: true,
                     ..LineRow::new("__usage__", String::new(), ts)
                 }];
             }
@@ -2296,27 +2527,9 @@ fn opencode_ts(value: &Value, keys: &[&str]) -> Option<String> {
 
 /// `step-finish` tokens → the claude-shaped usage object the context bar reads.
 fn opencode_usage(part: &Value) -> Option<Value> {
-    let tokens = part.get("tokens")?;
-    let input = tokens.get("input").and_then(Value::as_i64).unwrap_or(0);
-    let output = tokens.get("output").and_then(Value::as_i64).unwrap_or(0);
-    let reasoning = tokens.get("reasoning").and_then(Value::as_i64).unwrap_or(0);
-    let cache_read = tokens
-        .get("cache")
-        .and_then(|c| c.get("read"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let cache_write = tokens
-        .get("cache")
-        .and_then(|c| c.get("write"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    Some(serde_json::json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning,
-    }))
+    let usage = crate::engine::opencode::normalize_usage(part.get("tokens")?);
+    usage.get("total_tokens")?;
+    Some(usage)
 }
 
 /// Walk one OpenCode session into extracted rows. `part_byte_cap` bounds
@@ -2466,7 +2679,7 @@ fn opencode_message_rows(
         .and_then(|t| t.get("completed"))
         .and_then(Value::as_i64)
         .zip(created_ms)
-        .and_then(|(completed, created)| (completed >= created).then_some(completed - created));
+        .and_then(|(completed, created)| completed.checked_sub(created).filter(|ms| *ms >= 0));
     // Tree files nest `model.modelID`; the db stores a flat `modelID`.
     let model = message
         .get("model")
@@ -2480,10 +2693,6 @@ fn opencode_message_rows(
     let mut text = String::new();
     let mut collected_images = RowImages::default();
     let mut message_rows: Vec<LineRow> = Vec::new();
-    // step-finish usage lands after the message's own text row exists;
-    // buffered here and attached below (a mid-loop __usage__ row would
-    // fold onto the *previous* message's assistant row).
-    let mut pending_usage: Option<Value> = None;
     for part in parts {
         let part_ts = part
             .get("time")
@@ -2532,11 +2741,12 @@ fn opencode_message_rows(
                     ..LineRow::new("tool", name, part_ts)
                 });
             }
-            Some("step-finish") => {
-                if let Some(usage) = opencode_usage(part) {
-                    pending_usage = Some(usage);
-                }
-            }
+            // Keep even a tokenless finish: it makes a whole-turn cache
+            // percentage unknowable. Reasoning and tool parts never own it.
+            Some("step-finish") if role == "assistant" => message_rows.push(LineRow {
+                usage: opencode_usage(part),
+                ..LineRow::new("__opencode_step__", String::new(), part_ts)
+            }),
             // [INFERENCE] shape from upstream opencode: image attachments
             // arrive as `{type:"file", mime, url}` with a data URL.
             Some("file") => {
@@ -2559,21 +2769,6 @@ fn opencode_message_rows(
             duration_ms,
             ..collected_images.into_row(role, text, created)
         });
-    }
-    if let Some(usage) = pending_usage {
-        // Attach to this message's own last content row (the flushed text
-        // when present); fall back to the shared __usage__ fold.
-        match message_rows
-            .iter_mut()
-            .rev()
-            .find(|row| row.role == role || row.role == "thinking")
-        {
-            Some(row) => row.usage = Some(usage),
-            None => message_rows.push(LineRow {
-                usage: Some(usage),
-                ..LineRow::new("__usage__", String::new(), None)
-            }),
-        }
     }
     for row in message_rows {
         let Some(row) = normalize_extracted_row(row, accepted_internal_frames) else {
@@ -2615,6 +2810,137 @@ fn scan_opencode_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimax_history_usage_stays_with_its_source_reply_across_tools_and_users() {
+        for next_user in [false, true] {
+            let mut lines = vec![
+                serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"first"}]}}),
+                serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"first reply"}],"usage":{"input":80,"output":20,"cacheRead":20,"totalTokens":120}}}),
+            ];
+            if next_user {
+                lines.push(serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"next"}]}}));
+            }
+            lines.push(serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"searching"},{"type":"toolCall","id":"call","name":"search","arguments":{}}],"usage":{"input":10,"output":5,"cacheRead":90,"totalTokens":105}}}));
+            lines.push(serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"second reply"}],"usage":{"input":30,"output":10,"cacheRead":70,"totalTokens":110}}}));
+            let source = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+            let parsed = collect_session(
+                std::io::Cursor::new(source),
+                &extractor_for("minimax", ImageMode::Collect),
+                &HashSet::new(),
+            );
+            let replies = parsed.messages.iter().filter(|message| message.role == "assistant").collect::<Vec<_>>();
+            assert_eq!(replies.len(), 2);
+            let first = replies[0].usage.as_ref().unwrap();
+            assert_eq!(first["input_tokens"], 80);
+            assert_eq!(first["cache_read"], 20);
+            let second = replies[1].usage.as_ref().unwrap();
+            assert_eq!(second["input_tokens"], 30);
+            assert_eq!(second["cache_read"], 70);
+            assert!(parsed.messages.iter().filter(|message| message.role != "assistant").all(|message| message.usage.is_none()));
+        }
+    }
+
+    #[test]
+    fn minimax_hidden_source_reply_does_not_move_its_usage_to_visible_history() {
+        let frame = "<CCGUI_INTERNAL_hidden>{\"ok\":true}</CCGUI_INTERNAL_hidden>";
+        let lines = [
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"visible"}],"usage":{"input":80,"output":20,"cacheRead":20,"totalTokens":120}}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":frame},{"type":"toolCall","id":"call","name":"search","arguments":{}}],"usage":{"input":10,"output":5,"cacheRead":90,"totalTokens":105}}}),
+        ];
+        let source = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(
+            std::io::Cursor::new(source),
+            &extractor_for("minimax", ImageMode::Collect),
+            &HashSet::from([internal_frame_hash(frame)]),
+        );
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].text, "visible");
+        assert_eq!(parsed.messages[0].usage.as_ref().unwrap()["cache_read"], 20);
+        assert_eq!(parsed.messages[1].role, "tool");
+        assert!(parsed.messages[1].usage.is_none());
+    }
+
+    #[test]
+    fn opencode_history_normalizes_nested_cache_for_a_fifty_percent_badge() {
+        let usage = opencode_usage(&serde_json::json!({
+            "tokens": {"input":40,"output":20,"cache":{"read":50,"write":10}}
+        })).unwrap();
+        assert_eq!(usage["input_tokens"], 40);
+        assert_eq!(usage["cache_read_input_tokens"], 50);
+        assert_eq!(usage["cache_creation_input_tokens"], 10);
+        assert_eq!(usage["total_tokens"], 120);
+        let prompt = usage["input_tokens"].as_u64().unwrap()
+            + usage["cache_read_input_tokens"].as_u64().unwrap()
+            + usage["cache_creation_input_tokens"].as_u64().unwrap();
+        assert_eq!(usage["cache_read_input_tokens"].as_u64().unwrap() * 100 / prompt, 50);
+    }
+
+    #[test]
+    fn minimax_partial_history_preserves_read_write_and_output_without_a_total() {
+        let usage = minimax_usage(Some(&serde_json::json!({
+            "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
+        }))).unwrap();
+        assert_eq!(usage["input_tokens"], 40);
+        assert_eq!(usage["output_tokens"], 20);
+        assert_eq!(usage["cache_read"], 50);
+        assert_eq!(usage["cache_creation_input_tokens"], 10);
+        assert!(usage.get("total_tokens").is_none());
+    }
+
+    #[test]
+    fn historical_cache_normalizers_preserve_missing_and_explicit_zero() {
+        let minimax_missing = minimax_usage(Some(&serde_json::json!(
+            { "input": 10, "output": 5, "totalTokens": 15 }
+        ))).unwrap();
+        assert!(minimax_missing.get("cache_read").is_none());
+        let minimax_zero = minimax_usage(Some(&serde_json::json!(
+            { "input": 10, "output": 5, "totalTokens": 15, "cacheRead": 0 }
+        ))).unwrap();
+        assert_eq!(minimax_zero["cache_read"], 0);
+
+        let opencode_missing = opencode_usage(&serde_json::json!({
+            "tokens": { "input": 10, "output": 5 }
+        })).unwrap();
+        assert!(opencode_missing.get("cache_read_input_tokens").is_none());
+        let opencode_incomplete = opencode_usage(&serde_json::json!({
+            "tokens": { "cache": { "read": 50 } }
+        })).unwrap();
+        assert!(opencode_incomplete.get("input_tokens").is_none());
+        assert!(opencode_incomplete.get("output_tokens").is_none());
+        let opencode_zero = opencode_usage(&serde_json::json!({
+            "tokens": { "input": 10, "output": 5, "cache": { "read": 0, "write": 0 } }
+        })).unwrap();
+        assert_eq!(opencode_zero["cache_read_input_tokens"], 0);
+        assert_eq!(opencode_zero["cache_creation_input_tokens"], 0);
+    }
+
+    #[test]
+    fn historical_usage_stays_with_its_question_and_combines_tool_steps() {
+        let usage = |input, cache| LineRow {
+            usage: Some(serde_json::json!({
+                "input_tokens": input, "cache_read_input_tokens": cache
+            })),
+            ..LineRow::new("__usage__", String::new(), None)
+        };
+        let parsed = fold_rows(vec![
+            LineRow::new("user", "first question".into(), None),
+            LineRow {
+                usage: Some(serde_json::json!({"input_tokens":100,"cache_read_input_tokens":20})),
+                ..LineRow::new("assistant", "first answer".into(), None)
+            },
+            LineRow::new("user", "second question".into(), None),
+            usage(100, 90),
+            LineRow::new("tool", "search".into(), None),
+            usage(100, 10),
+            LineRow::new("assistant", "second answer".into(), None),
+        ]);
+        let replies: Vec<_> = parsed.messages.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(replies[0].usage.as_ref().unwrap()["cache_read_input_tokens"], 20);
+        assert_eq!(replies[1].usage.as_ref().unwrap()["input_tokens"], 200);
+        assert_eq!(replies[1].usage.as_ref().unwrap()["cache_read_input_tokens"], 100);
+        assert_eq!(100 * 100 / 200, 50);
+    }
 
     #[test]
     fn normalization_hides_internal_prompt_contributions_from_user_history() {
@@ -4446,6 +4772,28 @@ mod tests {
     }
 
     #[test]
+    fn claude_compaction_does_not_inflate_the_billed_prompt_or_change_cache_rate() {
+        use serde_json::json;
+        let boundary = || extract_claude_line(&json!({
+            "type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens": 8}
+        }), ImageMode::Collect);
+        let answer = || LineRow {
+            usage: Some(json!({"input_tokens":10, "cache_read_input_tokens":10, "output_tokens":2})),
+            ..LineRow::new("assistant", "reply".into(), None)
+        };
+        let mut rows = boundary();
+        rows.push(answer());
+        rows.extend(boundary());
+        rows.push(answer());
+        let messages = fold_rows(rows).messages;
+        let first = messages[0].usage.as_ref().unwrap();
+        assert_eq!(first["input_tokens"], 10);
+        assert_eq!(first["cache_read_input_tokens"], 10);
+        assert_eq!(first["context_usage"]["total_tokens"], 8);
+        assert_eq!(messages[1].usage.as_ref().unwrap()["input_tokens"], 10);
+    }
+
+    #[test]
     fn claude_compact_boundary_extracts_post_tokens_into_usage() {
         let line: Value = serde_json::json!({
             "type": "system",
@@ -4765,13 +5113,13 @@ mod tests {
         );
         assert_eq!(
             rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
-            ["thinking", "assistant", "tool", "__usage__"]
+            ["thinking", "assistant", "tool"]
         );
         assert_eq!(rows[1].text, "答案是 42");
         assert_eq!(rows[1].model.as_deref(), Some("minimax/MiniMax-M2.7"));
         assert_eq!(rows[2].text, "read_file");
         assert_eq!(rows[2].tool_call_id.as_deref(), Some("call-9"));
-        assert_eq!(rows[3].usage.as_ref().unwrap()["total_tokens"], 15);
+        assert_eq!(rows[1].usage.as_ref().unwrap()["total_tokens"], 15);
 
         let rows = extract_line_messages(
             "minimax",
@@ -4868,6 +5216,39 @@ mod tests {
     }
 
     #[test]
+    fn opencode_sqlite_preserves_integer_floats_and_context_window() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let first = serde_json::json!({"type":"step-finish","tokens":{
+            "input":10.0,"output":10.0,"cache":{"read":90.0},"model_context_window":1000
+        }});
+        conn.execute("INSERT INTO part VALUES('prt_035','msg_2000',3,?1)", [first.to_string()]).unwrap();
+        drop(conn);
+        let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let usage = parsed.messages.last().unwrap().usage.as_ref().unwrap();
+        assert_eq!(usage["total_tokens"], 128);
+        assert_eq!(usage["context_usage"]["total_tokens"], 18);
+        assert_eq!(usage["model_context_window"], 1000);
+        assert_eq!(usage["cache_read_input_tokens"], 91);
+    }
+
+    #[test]
+    fn opencode_bad_timestamps_cannot_panic_or_create_a_negative_duration() {
+        use serde_json::json;
+        for (created, completed) in [(10, 5), (i64::MIN, i64::MAX), (i64::MAX, -2)] {
+            let rows = opencode_message_rows(
+                &json!({"role":"assistant","time":{"created":created,"completed":completed}}),
+                &[json!({"type":"text","text":"answer"})],
+                ImageMode::Collect,
+                &HashSet::new(),
+            );
+            assert_eq!(fold_rows(rows).messages[0].duration_ms, None);
+        }
+    }
+
+    #[test]
     fn opencode_db_parse_reads_sqlite_rows() {
         let (dir, db) = opencode_db_fixture();
         let address = super::super::opencode_db_session_path(&db, "ses_db");
@@ -4899,5 +5280,209 @@ mod tests {
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn combine_turn_usage_keeps_window_and_latest_occupancy_while_adding_counters() {
+        let usage = combine_turn_usage(
+            Some(serde_json::json!({"input_tokens": 110, "model_context_window": 128000, "context_usage": {"occupancy": 110}})),
+            Some(serde_json::json!({"input_tokens": 120, "model_context_window": 128000, "context_usage": {"occupancy": 120}})),
+        )
+        .unwrap();
+        assert_eq!(usage["model_context_window"], 128000);
+        assert_eq!(usage["context_usage"]["occupancy"], 120);
+        assert_eq!(usage["input_tokens"], 230);
+    }
+
+    #[test]
+    fn pending_usage_precedes_usage_attached_to_the_reply() {
+        let rows = [("__usage__", 110), ("assistant", 120)]
+            .into_iter()
+            .map(|(role, total)| LineRow {
+                usage: Some(serde_json::json!({"total_tokens": total})),
+                ..LineRow::new(role, "answer".into(), None)
+            })
+            .collect();
+        let parsed = fold_rows(rows);
+        let usage = parsed.messages[0].usage.as_ref().unwrap();
+        assert_eq!(usage["total_tokens"], 230);
+        assert_eq!(usage["context_usage"]["total_tokens"], 120);
+    }
+
+    fn codex_reading(scope: usize, key: CodexUsageKey, output: i64, cached: i64) -> LineRow {
+        LineRow {
+            request_scope: scope,
+            codex_usage_key: Some(key),
+            usage: Some(serde_json::json!({
+                "input_tokens": 100, "cached_input_tokens": cached,
+                "output_tokens": output, "total_tokens": 100 + output
+            })),
+            ..LineRow::new("__usage__", String::new(), None)
+        }
+    }
+
+    #[test]
+    fn codex_replaces_each_response_in_place_and_isolates_scopes() {
+        use CodexUsageKey::Response;
+        let mut a = codex_reading(1, Response("a".into()), 9, 88);
+        a.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+        let mut b = codex_reading(1, Response("b".into()), 20, 10);
+        b.role = "assistant".into();
+        b.text = "done".into();
+        b.usage.as_mut().unwrap()["model_context_window"] = Value::from(128_000);
+        let messages = fold_rows(vec![
+            a,
+            b,
+            codex_reading(1, Response("b".into()), 20, 10),
+            codex_reading(1, Response("a".into()), 10, 90),
+            codex_reading(2, Response("a".into()), 5, 0),
+            LineRow {
+                request_scope: 2,
+                ..LineRow::new("assistant", "next".into(), None)
+            },
+        ]).messages;
+        let first = messages[0].usage.as_ref().unwrap();
+        assert_eq!(first["input_tokens"], 200);
+        assert_eq!(first["cached_input_tokens"], 100);
+        assert_eq!(first["output_tokens"], 30);
+        assert_eq!(first["context_usage"]["total_tokens"], 120);
+        assert_eq!(first["model_context_window"], 128_000);
+        let next = messages[1].usage.as_ref().unwrap();
+        assert_eq!(next["total_tokens"], 105);
+        assert_eq!(next["cached_input_tokens"], 0);
+        assert!(next.get("model_context_window").is_none());
+    }
+
+    #[test]
+    fn codex_legacy_snapshots_replace_and_ambiguous_usage_cannot_claim_cache() {
+        use CodexUsageKey::{Ambiguous, Snapshot};
+        for (key, expected) in [(Snapshot, Some(10)), (Ambiguous, None)] {
+            let mut first = codex_reading(0, Snapshot, 10, 90);
+            first.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+            let messages = fold_rows(vec![
+                first,
+                LineRow::new("assistant", "done".into(), None),
+                codex_reading(0, key, 20, 10),
+            ]).messages;
+            let usage = messages[0].usage.as_ref().unwrap();
+            assert_eq!(usage["total_tokens"], 120);
+            assert_eq!(usage["model_context_window"], 64_000);
+            assert_eq!(usage.get("cached_input_tokens").and_then(Value::as_i64), expected);
+        }
+    }
+
+    #[test]
+    fn codex_session_totals_are_never_a_response() {
+        let rows = extract_codex_line(
+            &serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":9000,"output_tokens":8000}
+            }}}),
+            ImageMode::Collect,
+        );
+        assert!(rows.is_empty());
+    }
+
+    fn opencode_test_rows(role: &str, parts: &[Value]) -> LineRows {
+        opencode_message_rows(
+            &serde_json::json!({"role": role}),
+            parts,
+            ImageMode::Collect,
+            &HashSet::new(),
+        )
+    }
+
+    fn opencode_tool_turn(first: Value, split_messages: bool) -> Value {
+        use serde_json::json;
+        let mut rows = opencode_test_rows("user", &[json!({"type":"text","text":"question"})]);
+        let mut parts = vec![
+            json!({"type":"reasoning","text":"check"}),
+            json!({"type":"tool","tool":"read"}),
+            first,
+        ];
+        if split_messages {
+            rows.extend(opencode_test_rows("assistant", &parts));
+            parts.clear();
+        }
+        parts.extend([
+            json!({"type":"text","text":"answer"}),
+            json!({"type":"step-finish","tokens":{"input":90,"cache":{"read":10},"output":20}}),
+        ]);
+        rows.extend(opencode_test_rows("assistant", &parts));
+        let mut messages = fold_rows(rows).messages;
+        let answer = messages.pop().unwrap();
+        assert_eq!(answer.role, "assistant");
+        assert_eq!(answer.text, "answer");
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|row| row.usage.is_none()));
+        answer.usage.unwrap()
+    }
+
+    #[test]
+    fn opencode_tool_step_usage_is_included_in_final_reply_cache_rate() {
+        use serde_json::json;
+        for split in [true, false] {
+            let usage = opencode_tool_turn(
+                json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":90},"output":10}}),
+                split,
+            );
+            assert_eq!(usage["input_tokens"], 100);
+            assert_eq!(usage["cache_read_input_tokens"], 100);
+            assert_eq!(usage["output_tokens"], 30);
+            assert_eq!(usage["total_tokens"], 230);
+            assert_eq!(usage["context_usage"]["total_tokens"], 120);
+            let read = usage["cache_read_input_tokens"].as_u64().unwrap();
+            let prompt = usage["input_tokens"].as_u64().unwrap()
+                + read
+                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            assert_eq!(100 * read / prompt, 50);
+        }
+    }
+
+    #[test]
+    fn opencode_incomplete_steps_suppress_only_the_aggregate_cache_reading() {
+        use serde_json::json;
+        for first in [
+            json!({"type":"step-finish","tokens":{"cache":{"read":90},"output":10}}),
+            json!({"type":"step-finish","tokens":{"input":10,"output":10}}),
+            json!({"type":"step-finish"}),
+        ] {
+            for split in [true, false] {
+                let usage = opencode_tool_turn(first.clone(), split);
+                assert!(usage.get("cache_read_input_tokens").is_none(), "{first}");
+                let known_prompt = match first.pointer("/tokens/cache/read") {
+                    Some(_) => 190,
+                    None if first.get("tokens").is_some() => 110,
+                    None => 100,
+                };
+                assert_eq!(usage["input_tokens"], known_prompt);
+                assert_eq!(usage["context_usage"]["total_tokens"], 120);
+                assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+                assert_eq!(usage["output_tokens"], if first.get("tokens").is_some() { 30 } else { 20 });
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_usage_follows_the_last_visible_reply_and_stops_at_a_new_user() {
+        use serde_json::json;
+        let mut rows = opencode_test_rows("assistant", &[json!({"type":"text","text":"starting"})]);
+        rows.extend(opencode_test_rows("assistant", &[
+            json!({"type":"tool","tool":"read"}),
+            json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":0},"output":10}}),
+        ]));
+        rows.extend(opencode_test_rows("assistant", &[json!({"type":"text","text":"done"})]));
+        rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"next"})]));
+        rows.extend(opencode_test_rows("assistant", &[json!({"type":"step-finish"})]));
+        rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"retry"})]));
+        rows.extend(opencode_test_rows("assistant", &[
+            json!({"type":"text","text":"retry done"}),
+            json!({"type":"step-finish","tokens":{"input":4,"cache":{"read":1},"output":2}}),
+        ]));
+        let messages = fold_rows(rows).messages;
+        assert_eq!(messages.len(), 6);
+        assert!(messages[0].usage.is_none());
+        assert!(messages[1].usage.is_none());
+        assert_eq!(messages[2].usage.as_ref().unwrap()["cache_read_input_tokens"], 0);
+        assert_eq!(messages[5].usage.as_ref().unwrap()["cache_read_input_tokens"], 1);
     }
 }

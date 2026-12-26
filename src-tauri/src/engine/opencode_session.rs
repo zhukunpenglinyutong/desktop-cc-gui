@@ -16,6 +16,7 @@
 //!   same net outcome; config denies never reach us.
 //! - Interrupt sends `POST /session/:id/abort`.
 
+use super::opencode::normalize_usage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,6 +41,9 @@ struct TurnView {
     part_types: HashMap<(String, String), String>,
     /// Usage from the latest finished assistant message (Done snapshot).
     last_usage: Option<Value>,
+    /// Latest emitted usage snapshot per assistant message. OpenCode can replay
+    /// `message.updated`, and may also update token counts for the same message.
+    usage_message_snapshots: HashMap<String, Value>,
     /// `"provider/model"` → effective context window, read once per turn from
     /// the server's merged config. opencode's usage payload carries only token
     /// counts, so the window has to be attached from here or the gauge falls
@@ -342,11 +346,18 @@ async fn handle_v2_event(
             }
         }
         "session.step.ended" => {
-            if let Some(tokens) = data.get("tokens").filter(|tokens| !tokens.is_null()) {
-                let usage = attach_v2_context(v2_usage(tokens), view, &view.context_windows);
+            // Preserve each finished step as a usage boundary, even when
+            // OpenCode omits its token report. The consumer uses the empty
+            // report to mark timing/output pairs incomplete for this turn.
+            let usage = data
+                .get("tokens")
+                .filter(|tokens| !tokens.is_null())
+                .map(|tokens| attach_v2_context(normalize_usage(tokens), view, &view.context_windows))
+                .unwrap_or_else(|| json!({}));
+            if usage.get("total_tokens").is_some() {
                 view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
             }
+            core.dispatch_event(state, EngineEvent::Usage(usage));
         }
         "session.step.failed" => {
             if let Some(message) = extract_error_message(&data) {
@@ -396,32 +407,6 @@ async fn handle_v2_event(
         }
         _ => {}
     }
-}
-
-fn v2_usage(tokens: &Value) -> Value {
-    // The schema types token counts as `number`; accept integer-valued floats.
-    fn count(value: Option<&Value>) -> u64 {
-        value
-            .and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
-            })
-            .unwrap_or(0)
-    }
-    let input = count(tokens.get("input"));
-    let output = count(tokens.get("output"));
-    let reasoning = count(tokens.get("reasoning"));
-    let cache_read = count(tokens.pointer("/cache/read"));
-    let cache_write = count(tokens.pointer("/cache/write"));
-    json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "reasoning_tokens": reasoning,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning + cache_read + cache_write,
-    })
 }
 
 fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u64>) -> Value {
@@ -920,10 +905,35 @@ async fn handle_server_event(
                 return;
             }
             // Finished assistant messages carry the authoritative token usage.
-            if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-                let usage = attach_context_window(tokens.clone(), &info, &view.context_windows);
-                view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
+            // A finished v1 step may lack counters. Emit that boundary once
+            // unless we already received the message's measured snapshot.
+            let message_id = info.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+            let finished = info["time"]["completed"].is_number() || info["finish"].is_string();
+            let known = message_id.is_some_and(|id| view.usage_message_snapshots.contains_key(id));
+            let tokens = &info["tokens"];
+            if tokens.is_object() || (finished && !known) {
+                let mut usage =
+                    attach_context_window(normalize_usage(tokens), &info, &view.context_windows);
+                if let Some(id) = message_id {
+                    if let Some(object) = usage.as_object_mut() {
+                        object.insert("usage_step_id".to_string(), Value::from(id));
+                    }
+                }
+                let should_emit = message_id.is_none_or(|id| {
+                    if view.usage_message_snapshots.get(id) == Some(&usage) {
+                        false
+                    } else {
+                        view.usage_message_snapshots
+                            .insert(id.to_string(), usage.clone());
+                        true
+                    }
+                });
+                if should_emit {
+                    if usage.get("total_tokens").is_some() {
+                        view.last_usage = Some(usage.clone());
+                    }
+                    core.dispatch_event(state, EngineEvent::Usage(usage));
+                }
             }
             // A model/API error embedded in the assistant message fails the
             // turn when nothing else recovers it.
@@ -1330,6 +1340,221 @@ mod stream_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn v1_message_updated_normalizes_nested_cache_and_preserves_missing_output() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore {
+            sink: EventSink::new(sink.clone()),
+            registry: Arc::default(),
+            engine_id: "opencode".into(),
+            run_id: "test".into(),
+            db: None,
+            followup: None,
+        };
+        let server = ServerHandle::from_json(&json!({
+            "origin":"http://127.0.0.1:1", "api":"v1"
+        }))
+        .unwrap();
+        let mut state = TurnState::new(Some("ses_1".into()));
+        let mut view = TurnView::default();
+        for (index, tokens) in [
+            json!({"input":40,"output":20,"cache":{"read":50,"write":10}}),
+            json!({"input":40}),
+            json!({"input":40,"output":0,"cache":{"read":0}}),
+            json!({"output":20,"cache":{"read":50}}),
+        ].into_iter().enumerate() {
+            handle_server_event(
+                &core,
+                &mut state,
+                &mut view,
+                &json!({"type":"message.updated","properties":{"info":{
+                    "id":format!("msg_{index}"),"role":"assistant","tokens":tokens
+                }}}),
+                &server,
+                "",
+                "once",
+            )
+            .await;
+        }
+        for _ in 0..2 {
+            handle_server_event(
+                &core, &mut state, &mut view,
+                &json!({"type":"message.updated","properties":{"info":{
+                    "id":"missing","role":"assistant","time":{"completed":123}
+                }}}),
+                &server, "", "once",
+            ).await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events
+            .iter()
+            .filter(|event| event["kind"] == "usage")
+            .map(|event| &event["data"])
+            .collect::<Vec<_>>();
+        assert_eq!(usages.len(), 5);
+        assert_eq!(usages[4], &json!({"usage_step_id":"missing"}));
+        assert_eq!(usages[0]["input_tokens"], 40);
+        assert_eq!(usages[0]["cache_read_input_tokens"], 50);
+        assert_eq!(usages[0]["cache_creation_input_tokens"], 10);
+        assert_eq!(usages[0]["total_tokens"], 120);
+        assert!(usages[1].get("cache_read_input_tokens").is_none());
+        assert!(usages[1].get("output_tokens").is_none());
+        assert_eq!(usages[2]["cache_read_input_tokens"], 0);
+        assert_eq!(usages[2]["output_tokens"], 0);
+        assert!(usages[3].get("input_tokens").is_none());
+        assert_eq!(view.last_usage.as_ref(), Some(usages[3]));
+    }
+
+    #[tokio::test]
+    async fn v2_step_ended_without_tokens_emits_boundary_without_replacing_last_usage() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore {
+            sink: EventSink::new(sink.clone()),
+            registry: Arc::default(),
+            engine_id: "opencode".into(),
+            run_id: "test".into(),
+            db: None,
+            followup: None,
+        };
+        let server =
+            ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v2"})).unwrap();
+        let mut state = TurnState::new(Some("ses_1".into()));
+        let mut view = TurnView::default();
+        handle_server_event(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type":"session.step.ended"}),
+            &server,
+            "",
+            "once",
+        )
+        .await;
+        handle_server_event(&core, &mut state, &mut view, &json!({"type":"session.step.ended","data":{"tokens":{"input":100,"output":30,"cache":{"read":10}}}}), &server, "", "once").await;
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events
+            .iter()
+            .filter(|event| event["kind"] == "usage")
+            .collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"], json!({}));
+        assert_eq!(usages[1]["data"]["output_tokens"], 30);
+        assert_eq!(usages[1]["data"]["cache_read_input_tokens"], 10);
+        assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
+    }
+
+    #[tokio::test]
+    async fn v1_replayed_message_usage_is_deduplicated_by_message_id() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for (id, input) in [("msg_a", 50), ("msg_a", 50), ("msg_b", 63)] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"]["input_tokens"], 50);
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
+    }
+
+    #[tokio::test]
+    async fn v1_updated_message_usage_replaces_earlier_snapshot() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for input in [50, 63] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":"msg_a","role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0]["data"]["input_tokens"], 50);
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
+        assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
+    }
+
+    #[tokio::test]
+    async fn v1_usage_reports_carry_the_assistant_message_id_as_usage_step_id() {
+        use crate::event_sink::{Emit, EventSink};
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Sink(Mutex<Vec<Value>>);
+        impl Emit for Sink {
+            fn emit_json(&self, _: &str, raw: &str) {
+                self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+            }
+        }
+        let sink = Arc::new(Sink::default());
+        let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+            engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+        let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+        for (id, input) in [("msg_a", 50), ("msg_a", 63), ("msg_b", 70)] {
+            handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+        }
+        core.sink.flush();
+        let events = sink.0.lock().unwrap();
+        let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+        assert_eq!(usages.len(), 3);
+        assert_eq!(usages[0]["data"]["usage_step_id"], "msg_a");
+        assert_eq!(usages[1]["data"]["usage_step_id"], "msg_a");
+        assert_eq!(usages[1]["data"]["input_tokens"], 63);
+        assert_eq!(usages[2]["data"]["usage_step_id"], "msg_b");
+    }
 
     fn asked() -> Value {
         json!({
@@ -1885,7 +2110,7 @@ mod tests {
 
     #[test]
     fn v2_usage_sums_token_buckets() {
-        let usage = v2_usage(&json!({
+        let usage = normalize_usage(&json!({
             "input": 10, "output": 5, "reasoning": 2,
             "cache": { "read": 3, "write": 1 }
         }));
@@ -1895,6 +2120,27 @@ mod tests {
         assert_eq!(usage["cache_read_input_tokens"], 3);
         assert_eq!(usage["cache_creation_input_tokens"], 1);
         assert_eq!(usage["total_tokens"], 21);
+    }
+
+    #[test]
+    fn malformed_token_buckets_cannot_fabricate_zero_or_overflow() {
+        let usage = normalize_usage(&json!({"input": 1, "output": 10, "cache":{"read": -1}}));
+        assert!(usage.get("cache_read_input_tokens").is_none());
+        let usage = normalize_usage(&json!({"input": u64::MAX, "output": 10}));
+        assert_eq!(usage["total_tokens"], 10);
+        assert_eq!(normalize_usage(&json!({})), json!({}));
+    }
+
+    #[test]
+    fn v2_usage_preserves_absent_and_explicit_zero_cache_counters() {
+        let absent = normalize_usage(&json!({ "input": 10, "output": 5 }));
+        assert!(absent.get("cache_read_input_tokens").is_none());
+
+        let reported_zero = normalize_usage(&json!({
+            "input": 10, "output": 5, "cache": { "read": 0 }
+        }));
+        assert_eq!(reported_zero["cache_read_input_tokens"], 0);
+        assert!(reported_zero.get("cache_creation_input_tokens").is_none());
     }
 
     #[test]

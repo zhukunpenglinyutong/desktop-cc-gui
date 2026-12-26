@@ -4,10 +4,12 @@ import { handleEngineEvents, type ChatEngineEvent, type EngineEventDeps } from "
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { parseUsage } from "./usage";
+import { ipc, type Message } from "@/lib/ipc";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     rescanSessions: vi.fn(async () => {}),
+    loadSessionPage: vi.fn(),
   },
 }));
 vi.mock("@/lib/events", () => ({
@@ -43,6 +45,55 @@ function session() {
 }
 
 describe("usage accounting", () => {
+  it.each(["done", "error"] as const)("does not rewrite older replies fetched by loadEarlier during a tool-only run ending with %s", async (kind) => {
+    const tab = { engine: "codex", sessionId: "s-1", workspacePath: "/tmp/ws" };
+    const oldReply: Message = {
+      seq: 2, role: "assistant", text: "old page reply", ts: "2",
+      usage: { input_tokens: 80, output_tokens: 90, cache_read_input_tokens: 20 },
+      generationMs: 500, durationMs: 700, cacheReadReported: true,
+    };
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      messages: [{ seq: 1, role: "user", text: "old", ts: "1" }, oldReply],
+      nextBefore: null, subagentHistory: [],
+    });
+    useChatStore.setState({
+      active: tab, openTabs: [tab],
+      bySession: { [KEY]: { ...EMPTY_SESSION, streaming: true, turnStartedAt: Date.now() - 100, nextBefore: 10, messages: [
+        { seq: 10, role: "user", text: "current", ts: "3" },
+      ] } },
+    });
+    handleEngineEvents([event("message", 1, { role: "tool", text: "search" })], deps());
+    await useChatStore.getState().loadEarlier(KEY);
+    expect(ipc.loadSessionPage).toHaveBeenCalledWith("codex", "s-1", 100, 10);
+    const loaded = session().messages.find(message => message.seq === 2);
+    expect(loaded).toEqual(oldReply);
+    handleEngineEvents([{ ...event(kind, 2, kind === "done" ? { usage: { output_tokens: 10 } } : "interrupted"), genMs: 100 }], deps());
+    expect(session().messages.find(message => message.seq === 2)).toBe(loaded);
+    expect(loaded).toEqual(oldReply);
+  });
+
+  it.each(["delta", "message"] as const)("stamps only the %s reply created after loadEarlier completes", async (kind) => {
+    const tab = { engine: "codex", sessionId: "s-1", workspacePath: "/tmp/ws" };
+    const oldReply: Message = { seq: 2, role: "assistant", text: "old", ts: "2", usage: { output_tokens: 90 }, generationMs: 500 };
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ messages: [oldReply], nextBefore: null, subagentHistory: [] });
+    useChatStore.setState({
+      active: tab, openTabs: [tab],
+      bySession: { [KEY]: { ...EMPTY_SESSION, streaming: true, nextBefore: 10, messages: [
+        { seq: 10, role: "user", text: "current", ts: "3" },
+      ] } },
+    });
+    handleEngineEvents([event("message", 1, { role: "tool", text: "search" })], deps());
+    await useChatStore.getState().loadEarlier(KEY);
+    const loaded = session().messages[0];
+    handleEngineEvents([
+      event(kind, 2, kind === "delta" ? "new reply" : { role: "assistant", text: "new reply" }),
+      { ...event("done", 3, { usage: { output_tokens: 10 } }), genMs: 100 },
+    ], deps());
+    expect(session().messages[0]).toBe(loaded);
+    expect(loaded).toEqual(oldReply);
+    expect(session().messages.at(-1)).toMatchObject({ text: "new reply", runId, generationMs: 100, generationOutputTokens: 10 });
+  });
+
   beforeEach(() => {
     runId = `usage-run-${++runCounter}`;
     localStorage.clear();
@@ -56,7 +107,7 @@ describe("usage accounting", () => {
         [KEY]: {
           ...EMPTY_SESSION,
           streaming: true,
-          messages: [{ seq: 2, role: "assistant", text: "…", live: true, ts: null }],
+          messages: [{ seq: 2, role: "assistant", text: "…", live: true, ts: null, runId }],
         },
       },
       streamingByKey: {},
@@ -143,7 +194,7 @@ describe("usage accounting", () => {
         [ompKey]: {
           ...EMPTY_SESSION,
           streaming: true,
-          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null }],
+          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null, runId: ompRun }],
         },
       },
     });
@@ -204,7 +255,7 @@ describe("usage accounting", () => {
         [ompKey]: {
           ...EMPTY_SESSION,
           streaming: true,
-          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null }],
+          messages: [{ seq: 2, role: "assistant", text: "done", live: true, ts: null, runId: ompRun }],
         },
       },
     });

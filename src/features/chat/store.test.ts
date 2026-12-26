@@ -10,6 +10,9 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { COMPACT_SUMMARY_ROLE } from "./internal-rows";
+import { usageBreakdown } from "./components/usage-breakdown";
+import { turnPerformance } from "./components/turn-performance";
+import { parseUsage } from "./usage";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
@@ -32,6 +35,7 @@ vi.mock("@/lib/ipc", () => ({
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
@@ -153,7 +157,9 @@ describe("thinking preferences during startup", () => {
 describe("joining a running session during history loading", () => {
   beforeEach(resetStore);
 
-  it.each([false, true])("keeps the new turn's matching prefix after compaction (model update=%s)", async (updateModel) => {
+  it.each([
+    [false, "done"], [true, "done"], [false, "error"], [true, "error"],
+  ] as const)("keeps the new turn's matching prefix after compaction (model update=%s, terminal=%s)", async (updateModel, terminal) => {
     const event = { engine: "claude", sessionId: "review", runId: "r1644" };
     const page = Promise.withResolvers<SessionPage>();
     vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
@@ -173,7 +179,7 @@ describe("joining a running session during history loading", () => {
     if (updateModel) handleEngineEvents([{ ...event, seq: 2, kind: "model", data: "new" }], engineDeps());
     handleEngineEvents([
       { ...event, seq: 3, kind: "delta", data: "，第二问已完成🙂" },
-      { ...event, seq: 4, kind: "done", data: { usage: null } },
+      { ...event, seq: 4, kind: terminal, data: terminal === "done" ? { usage: null } : "request failed" },
     ], engineDeps());
     const rows = useChatStore.getState().bySession["claude/review"].messages;
     expect(rows.map(m => m.text)).toEqual(["第一问", "OK", "上轮已压缩", "OK，第二问已完成🙂"]);
@@ -321,6 +327,46 @@ describe("per-session composer selection", () => {
     );
   });
 
+  it("does not persist pending metadata from a failed draft send on the next run", async () => {
+    useChatStore.setState({ activeEngine: "omp", providers: { omp: "default-channel" } });
+    useChatStore.getState().startNewChat(WS);
+    await useChatStore.getState().setModel("omp", "picked-model");
+    await useChatStore.getState().setEffort("omp", "high");
+    const draft = useChatStore.getState().active!;
+    useChatStore.setState({
+      active: { ...draft, provider: "picked-channel" },
+      openTabs: [{ ...draft, provider: "picked-channel" }],
+    });
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("launch failed"));
+    await useChatStore.getState().send("first", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ model: "picked-model", effort: "high", providerId: "picked-channel" }));
+
+    useChatStore.getState().closeTab("omp", null, WS);
+    useChatStore.setState({ providers: {} });
+    useChatStore.getState().startNewChat(WS, "omp");
+    await useChatStore.getState().setModel("omp", "second-model");
+    await useChatStore.getState().setEffort("omp", "low");
+    const secondDraft = useChatStore.getState().active!;
+    useChatStore.setState({
+      active: { ...secondDraft, provider: "second-channel" },
+      openTabs: [{ ...secondDraft, provider: "second-channel" }],
+    });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "backend-clean-run", sessionId: null });
+    await useChatStore.getState().send("second", []);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ model: "second-model", effort: "low", providerId: "second-channel" }));
+    handleEngineEvents([{
+      engine: "omp", runId: "backend-clean-run", sessionId: null, seq: 1, kind: "session", data: "native-session",
+    }], engineDeps());
+
+    expect(useChatStore.getState().bySession["omp/native-session"]).toBeDefined();
+    expect(ipc.rememberSessionModel).not.toHaveBeenCalledWith("omp", "native-session", "picked-model");
+    expect(ipc.rememberSessionEffort).not.toHaveBeenCalledWith("omp", "native-session", "high");
+    expect(ipc.rememberSessionProvider).not.toHaveBeenCalledWith("omp", "native-session", "picked-channel");
+    expect(ipc.rememberSessionModel).toHaveBeenCalledWith("omp", "native-session", "second-model");
+    expect(ipc.rememberSessionEffort).toHaveBeenCalledWith("omp", "native-session", "low");
+    expect(ipc.rememberSessionProvider).toHaveBeenCalledWith("omp", "native-session", "second-channel");
+  });
+
   it("retargeting a pending tab to another engine drops the old overrides", async () => {
     useChatStore.setState({ activeEngine: "omp" });
     useChatStore.getState().startNewChat(WS);
@@ -408,10 +454,12 @@ describe("closing a CodeBuddy tab", () => {
 describe("closed history budget after asynchronous updates", () => {
   const engine = "codex";
   const sessionId = "cache-native";
-  const runId = "cache-run";
   const key = sessionKey(engine, sessionId, WS);
-  const event = { engine, sessionId, runId };
-  const done = { ...event, seq: 1, kind: "done" as const, data: { usage: null } };
+  // The listener retains terminal tombstones even after the detailed cache
+  // is cleared. Independent launches need independent ids, as on the host.
+  let runId: string;
+  let event: { engine: string; sessionId: string; runId: string };
+  let done: typeof event & { seq: number; kind: "done"; data: { usage: null } };
   // One tool result exceeds the entire closed-tab budget.
   const largeRow = { seq: 1, role: "tool", text: "", result: "x".repeat(8_000_000), ts: null };
   let emit: Parameters<typeof listenEngineEvents>[0];
@@ -421,7 +469,12 @@ describe("closed history budget after asynchronous updates", () => {
     await useChatStore.getState().init();
     emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
   });
-  beforeEach(resetStore);
+  beforeEach(({ task }) => {
+    resetStore();
+    runId = `cache-run-${task.id}`;
+    event = { engine, sessionId, runId };
+    done = { ...event, seq: 1, kind: "done", data: { usage: null } };
+  });
   afterEach(() => {
     runRouting.delete(runId);
     untrackRun(runId);
@@ -1843,6 +1896,89 @@ describe("reloadSession renders the edited native history", () => {
     useChatStore.setState({ sessions: [target], actionError: null });
   });
 
+  const billed = {
+    input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30, total_tokens: 230,
+    model_context_window: 1_000,
+    context_usage: { input_tokens: 90, cache_read_input_tokens: 10, output_tokens: 20, total_tokens: 120 },
+  };
+  const latest = { ...row(2, "Answer"), usage: billed };
+  const page = { messages: [latest], nextBefore: null, subagentHistory: [] };
+
+  it.each(["initial", "reload", "refresh"] as const)(
+    "keeps 230 billed tokens separate from 120 occupied on %s", async (action) => {
+      const load = vi.mocked(ipc.loadSessionPage);
+      if (action === "initial") {
+        load.mockResolvedValueOnce(page);
+        await useChatStore.getState().selectSession(target.engine, target.sessionId, WS);
+      } else if (action === "reload") {
+        load.mockResolvedValueOnce({ ...page, nextBefore: 2 }).mockResolvedValueOnce({
+          ...page, messages: [{ ...row(1, "Earlier"), usage: { total_tokens: 110 } }],
+        });
+        await useChatStore.getState().reloadSession(target);
+        expect(load).toHaveBeenCalledTimes(2);
+      } else {
+        useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [latest] } } });
+        load.mockResolvedValueOnce({ ...page, messages: [], latestUsage: billed });
+        await useChatStore.getState().refreshSessionUsage(key);
+      }
+      const session = useChatStore.getState().bySession[key];
+      const reply = session.messages.at(-1)?.usage;
+      expect(reply).toEqual(billed);
+      expect(parseUsage(reply)).toMatchObject({ input: 100, cacheRead: 100, output: 30, total: 230 });
+      expect(turnPerformance(reply, null).cacheHitPercent).toBe(50);
+      expect(parseUsage(session.usage)).toMatchObject({ total: 120, contextWindow: 1_000 });
+      expect(usageBreakdown(session.usage, 1_000)?.pct).toBe(12);
+    },
+  );
+
+  it.each(["same", "edited prompt", "edited reply", "recount"] as const)(
+    "retains measured speed only for an unchanged turn on reload (%s)", async change => {
+      const prompt = { ...row(1, "Question"), role: "user" };
+      const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
+      useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [prompt, measured] } } });
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+        ...page,
+        messages: [
+          change === "edited prompt" ? { ...prompt, text: "Another question" } : prompt,
+          { ...latest, ...(change === "edited reply" && { text: "Edited" }),
+            ...(change === "recount" && { usage: { ...billed, output_tokens: 20 } }) },
+        ],
+      });
+      await useChatStore.getState().reloadSession(target);
+      const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+      expect(reply.generationMs).toBe(change === "same" ? 300 : undefined);
+      expect(reply.generationOutputTokens).toBe(change === "same" ? 30 : undefined);
+    },
+  );
+
+  it("keeps measured speed when native history omits the launch provider prefix", async () => {
+    const prompt = { ...row(1, "Question"), role: "user" };
+    const measured = { ...latest, model: "channel/model-x", generationMs: 300, generationOutputTokens: 30 };
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [prompt, measured] } } });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      ...page, messages: [prompt, { ...latest, model: "model-x" }],
+    });
+    await useChatStore.getState().reloadSession(target);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)).toMatchObject({
+      generationMs: 300, generationOutputTokens: 30,
+    });
+  });
+
+  it.each(["initial", "reload"] as const)("preserves newer occupancy during the %s read", async (action) => {
+    const pending = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);
+    const loading = action === "initial"
+      ? useChatStore.getState().selectSession(target.engine, target.sessionId, WS)
+      : useChatStore.getState().reloadSession(target);
+    const current = useChatStore.getState().bySession[key];
+    const usage = { total_tokens: 145, model_context_window: 2_000 };
+    useChatStore.setState({ bySession: { [key]: { ...current, usage } } });
+    pending.resolve(page);
+    await loading;
+    expect(useChatStore.getState().bySession[key].usage).toBe(usage);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)?.usage).toEqual(billed);
+  });
+
   it("replaces edited and deleted rows across all already-visible pages without disturbing another session", async () => {
     const otherTab = { engine: "codex", sessionId: "other", workspacePath: WS };
     const other = { ...EMPTY_SESSION, messages: [row(1, "Other conversation")] };
@@ -3154,9 +3290,11 @@ describe("插件续接原生会话", () => {
 
   it.each([true, false])("待发键共享时只停止插件轮次（终态早于回执：%s）", async (early) => {
     const pendingKey = `new:${target.engine}:${WS}`;
+    const userRun = `user-pending-run-${early}`;
+    const pluginRun = `plugin-pending-run-${early}`;
     vi.mocked(ipc.sendMessage)
-      .mockResolvedValueOnce({ runId: "user-pending-run", sessionId: null })
-      .mockResolvedValueOnce({ runId: "plugin-pending-run", sessionId: null });
+      .mockResolvedValueOnce({ runId: userRun, sessionId: null })
+      .mockResolvedValueOnce({ runId: pluginRun, sessionId: null });
     useChatStore.getState().startNewChat(WS);
     await useChatStore.getState().send("用户的新聊天", []);
     const scope = { engine: target.engine, workspacePath: WS };
@@ -3165,9 +3303,9 @@ describe("插件续接原生会话", () => {
     const ack = Promise.withResolvers<boolean>();
     vi.mocked(ipc.interruptSession).mockReturnValueOnce(ack.promise);
     const stop = interruptPluginChatRun("pending-owner", scope);
-    await vi.waitFor(() => expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([["plugin-pending-run"]]));
+    await vi.waitFor(() => expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[pluginRun]]));
     const deliverTerminal = () => handleEngineEvents([{
-      engine: target.engine, runId: "plugin-pending-run", kind: "done", sessionId: null, seq: 1, data: {},
+      engine: target.engine, runId: pluginRun, kind: "done", sessionId: null, seq: 1, data: {},
     }], engineDeps());
     if (early) {
       deliverTerminal();
@@ -3179,7 +3317,7 @@ describe("插件续接原生会话", () => {
     expect(useChatStore.getState().streamingByKey[pendingKey]).toBe(true);
     expect(useChatStore.getState().bySession[pendingKey].interrupted).toBeFalsy();
     await useChatStore.getState().interrupt({ ...scope, sessionId: null });
-    expect(ipc.interruptSession).toHaveBeenLastCalledWith("user-pending-run");
+    expect(ipc.interruptSession).toHaveBeenLastCalledWith(userRun);
   });
 
   it("Bot 解析期间开始刷新历史时拒绝续接，不追加消息", async () => {

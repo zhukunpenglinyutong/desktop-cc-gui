@@ -515,9 +515,114 @@ describe("assistant message actions", () => {
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
 
+  it("shows per-turn generation speed and cache hit metrics in the reply footer", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).toContain("生成 200 tok/s");
+    expect(container.textContent).toContain("缓存 60% · 600");
+  });
+
+  it("keeps a settled historical reply's metrics visible when the next turn starts", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            // A prior live marker can remain on a historical row while the
+            // session is already streaming a later turn.
+            live: true,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+          turnLive
+          turnStartSeq={3}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("生成 200 tok/s");
+    expect(container.textContent).toContain("缓存 60% · 600");
+  });
+
+  it("hides metrics for the unsettled reply in the current turn", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+          turnLive
+          turnStartSeq={2}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("生成 200 tok/s");
+    expect(container.textContent).not.toContain("缓存 60% · 600");
+  });
+
+  it("omits an epoch outside the Date range without losing valid metrics", async () => {
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, ts: "9223372036854775807", usage: { output_tokens: 30 }, generationMs: 300,
+      }} workspacePath="/ws" turnFinal />);
+    });
+    expect(container.textContent).toContain("100 tok/s");
+    expect(container.textContent).not.toMatch(/NaN|Infinity/);
+  });
+
+  it("keeps a long provider/model identifier wrap-safe alongside both badges", async () => {
+    const model = "tenant/" + "x".repeat(180);
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, model, generationMs: 300,
+        usage: { input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30 },
+      }} workspacePath="/ws" turnFinal />);
+    });
+    const footer = container.querySelector('[class*="overflow-wrap:anywhere"]');
+    expect(footer?.classList.contains("max-w-full")).toBe(true);
+    expect(footer?.textContent).toContain("↑200 ↓30");
+    expect(footer?.textContent).toContain("100 tok/s");
+    expect(footer?.textContent).toContain("50%");
+    expect(footer?.textContent).toContain("x".repeat(180));
+  });
+
+  it("hides unsupported metrics instead of presenting fabricated zeros", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{ ...reply, usage: { input_tokens: 400, output_tokens: 300 }, cacheReadReported: false }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("tok/s");
+    expect(container.textContent).not.toContain("缓存");
+  });
+
   it.each([false, true])("keeps observed tool pauses separate from history (history=%s)", async (history) => {
     const key = "codex/observer";
-    const event = { engine: "codex", sessionId: "observer", runId: "remote-turn" };
+    // Terminal tombstones outlive routing cleanup; each case is a distinct run.
+    const event = { engine: "codex", sessionId: "observer", runId: `remote-turn-${history}` };
     const previous = useChatStore.getState();
     const messages = history ? [
       { seq: 1, role: "user", text: "问题", ts: null },

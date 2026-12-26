@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, settledRuns, untrackRun } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -42,6 +42,14 @@ const KEY = sessionKey("claude", "s-1", WS);
 const TAB = { engine: "claude", sessionId: "s-1", workspacePath: WS };
 let runCounter = 0;
 let runId: string;
+
+beforeEach(() => {
+  // A drained send can still be running when the test ends. Reset its
+  // routing and activity together with the session snapshot.
+  for (const id of runRouting.keys()) untrackRun(id);
+  runRouting.clear();
+  settledRuns.clear();
+});
 
 /** Deliver a terminal event; sending may still wait on asynchronous plugin
  * preparation, so positive send assertions wait for the IPC boundary. */
@@ -123,6 +131,23 @@ describe("queued messages after a turn settles", () => {
 
     expect(ipc.sendMessage).not.toHaveBeenCalled();
     expect(queueOf()).toHaveLength(1);
+  });
+
+  it("waits for the last concurrent run before draining after an error", async () => {
+    routeRun(runId, KEY);
+    const other = `concurrent-${++runCounter}`;
+    routeRun(other, KEY);
+    await settle("error");
+
+    expect(runRouting.get(other)).toBe(KEY);
+    expect(useChatStore.getState().bySession[KEY].streaming).toBe(true);
+    expect(queueOf()).toHaveLength(1);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+
+    runId = other;
+    await settle("done");
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    expect(queueOf()).toHaveLength(0);
   });
 
   /** Jumping the queue: the chosen row goes first, and the turn in flight is

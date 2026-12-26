@@ -169,7 +169,7 @@ pub fn parse_ts_ms_str(text: &str) -> Option<i64> {
         return None;
     }
     if let Ok(n) = trimmed.parse::<i64>() {
-        return Some(if n.abs() < 10_000_000_000 {
+        return Some(if n.unsigned_abs() < 10_000_000_000 {
             n * 1000
         } else {
             n
@@ -200,6 +200,13 @@ fn chrono_like_rfc3339_ms(s: &str) -> Option<i64> {
     let minute: i64 = ti.next()?.parse().ok()?;
     let second: i64 = ti.next().unwrap_or("0").parse().ok()?;
 
+    // Bound every component before doing signed epoch arithmetic on log data.
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day) || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute) || !(0..=60).contains(&second)
+    {
+        return None;
+    }
     let offset_minutes: i64 = if offset_part.starts_with('Z') || offset_part.is_empty() {
         0
     } else {
@@ -208,6 +215,9 @@ fn chrono_like_rfc3339_ms(s: &str) -> Option<i64> {
         let mut oi = body.split(':');
         let oh: i64 = oi.next()?.parse().ok()?;
         let om: i64 = oi.next().unwrap_or("0").parse().ok()?;
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
         sign * (oh * 60 + om)
     };
 

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
 import {
-  appendToolMessages, applyStreamParts, settleLiveRows, EMPTY_SESSION, type BySessionSlice,
-  setSessionFlag, moveSessionFlag,
+  appendToolMessages, applyStreamParts, settleLiveRows, settleLiveRowsForRun, EMPTY_SESSION, type BySessionSlice,
+  setSessionFlag, moveSessionFlag, bufferStreamPart, drainPendingRun,
 } from "./stream";
 
 describe("session flags", () => {
@@ -30,6 +30,66 @@ function harness() {
 }
 
 describe("single tool events across flushes", () => {
+  it("flushes and settles only a stopped run while another run remains buffered", () => {
+    const session = { ...EMPTY_SESSION, messages: [] };
+    bufferStreamPart("k", "delta", "A text", null, null, "A");
+    bufferStreamPart("k", "delta", "B text", null, null, "B");
+
+    const afterStop = settleLiveRowsForRun(drainPendingRun(session, "k", "A"), "A");
+    expect(afterStop).toHaveLength(1);
+    expect(afterStop[0]).toMatchObject({ text: "A text", runId: "A", live: false });
+
+    const afterB = applyStreamParts(afterStop, [{ kind: "delta", text: "B text", runId: "B" }], null);
+    expect(afterB).toHaveLength(2);
+    expect(afterB[1]).toMatchObject({ text: "B text", runId: "B", live: true });
+    expect(settleLiveRowsForRun(afterB, "B").every((message) => !message.live)).toBe(true);
+    expect(afterB.map((message) => message.text).join("")).toContain("A textB text");
+    drainPendingRun({ ...session, messages: afterB }, "k", "B");
+  });
+
+  it("settles only the tool's run while preserving concurrent and history rows", () => {
+    const history: Message = Object.freeze({ seq: 1, role: "assistant", text: "history", live: true, ts: null });
+    const other: Message = Object.freeze({ seq: 2, role: "assistant", text: "other", runId: "other", live: true, ts: null });
+    const current: Message = Object.freeze({ seq: 3, role: "assistant", text: "current", runId: "current", live: true, ts: null });
+    const original = [history, other, current];
+    Object.freeze(original);
+    const h = harness();
+    h.set(() => ({ bySession: { k: { ...EMPTY_SESSION, messages: original } } }));
+
+    appendToolMessages(h.set, "k", [{ text: "Read" }], null, "current");
+
+    expect(h.messages()[0]).toBe(history);
+    expect(h.messages()[1]).toBe(other);
+    expect(h.messages()[2]).toMatchObject({ text: "current", runId: "current", live: false });
+    expect(h.messages()[3]).toMatchObject({ role: "tool", text: "Read", runId: "current", seq: 4 });
+    expect(current.live).toBe(true);
+  });
+
+  it("scopes same-name and same-id receipts to their concurrent run", () => {
+    const h = harness();
+    for (const id of ["a", "b"]) {
+      appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "call" }], null, id);
+    }
+    appendToolMessages(h.set, "k", [{ text: "Read", patch: true, result: "first" }], null, "a");
+    expect(h.messages()[0].result).toBe("first");
+    expect(h.messages()[1].result).toBeUndefined();
+    appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "call", patch: true, result: "updated" }], null, "a");
+    expect(h.messages()[0].result).toBe("updated");
+    expect(h.messages()[1].result).toBeUndefined();
+  });
+
+  it("never folds per-file receipts onto another run's Codex patch", () => {
+    const h = harness();
+    const parent = { text: "apply_patch", toolCallId: "call" };
+    const child = { ...parent, toolCallId: "codex:file:call:0" };
+    appendToolMessages(h.set, "k", [parent], null, "a");
+    appendToolMessages(h.set, "k", [child], null, "b");
+    const result = { status: "completed", details: { path: "b.md" } };
+    appendToolMessages(h.set, "k", [{ ...child, patch: true, result }], null, "b");
+    expect(h.messages()[0].result).toBeUndefined();
+    expect(h.messages()[1]).toMatchObject({ runId: "b", result });
+  });
+
   it("stores args on a new tool row", () => {
     const h = harness();
     appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);
@@ -110,6 +170,24 @@ describe("single tool events across flushes", () => {
 });
 
 describe("applyStreamParts / settleLiveRows contract", () => {
+  it("never merges or settles live history and another run into the current reply", () => {
+    const history: Message = { seq: 1, role: "assistant", text: "history", live: true, ts: null };
+    const other: Message = { seq: 2, role: "assistant", text: "other", live: true, ts: null, runId: "other" };
+    const messages = [history, other];
+    const streamed = applyStreamParts(messages, [
+      { kind: "delta", text: "new", runId: "current" },
+      { kind: "thinking", text: "思考 🙂", runId: "current" },
+      { kind: "delta", text: " reply", runId: "current" },
+    ], null);
+    expect(streamed[0]).toBe(history);
+    expect(streamed[1]).toBe(other);
+    expect(streamed[2]).toMatchObject({ role: "assistant", text: "new reply", runId: "current" });
+    const settled = settleLiveRowsForRun(streamed, "current");
+    expect(settled[0]).toBe(history);
+    expect(settled[1]).toBe(other);
+    expect(settled.slice(2).every(m => m.live === false)).toBe(true);
+    expect(settleLiveRowsForRun(settled, "current")).toBe(settled);
+  });
   it("preserves immutable history, sequence and mixed-role order", () => {
     const original: Message[] = [
       Object.freeze({ seq: 1, role: "user", text: "question", ts: null }),

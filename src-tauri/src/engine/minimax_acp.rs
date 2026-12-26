@@ -220,7 +220,7 @@ async fn handshake_and_prompt(
             &mut router,
         )
         .await?;
-    if let Some(usage) = prompt_usage(&result) {
+    if let Some(usage) = prompt_usage_with_context(&result, view.last_usage.as_ref()) {
         view.last_usage = Some(usage.clone());
         core.dispatch_event(state, EngineEvent::Usage(usage));
     }
@@ -656,30 +656,38 @@ fn usage_update(params: &Value) -> Option<Value> {
     if update["sessionUpdate"] != "usage_update" {
         return None;
     }
-    Some(
-        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
-    )
+    let size = update["size"].as_u64()?;
+    Some(json!({
+        "model_context_window": size,
+        "context_usage": {"input_tokens": update["used"].as_u64()?, "model_context_window": size}
+    }))
+}
+
+/// Only the ACP update knows how much context is still occupied.
+fn prompt_usage_with_context(result: &Value, update: Option<&Value>) -> Option<Value> {
+    let mut usage = prompt_usage(result)?;
+    if let Some(context) = update.and_then(|u| u.get("context_usage")) {
+        usage["context_usage"] = context.clone();
+        usage["model_context_window"] = context["model_context_window"].clone();
+    }
+    Some(usage)
 }
 
 /// The prompt result's `_meta` token totals, projected onto the names the
 /// frontend's usage parser reads (same convention as grok).
 fn prompt_usage(result: &Value) -> Option<Value> {
     let meta = result.get("_meta").filter(|meta| meta.is_object())?;
-    let input = meta.get("inputTokens").and_then(Value::as_u64);
-    let output = meta.get("outputTokens").and_then(Value::as_u64);
-    let total = match meta.get("totalTokens").and_then(Value::as_u64) {
-        Some(total) => total,
-        None => input? + output?,
-    };
-    let mut usage = Map::new();
-    usage.insert("totalTokens".to_string(), json!(total));
-    if let Some(input) = input {
-        usage.insert("inputTokens".to_string(), json!(input));
+    let mut usage = super::minimax::normalize_exec_usage(Some(meta))?;
+    if let (None, Some(input), Some(output)) = (
+        usage.get("totalTokens"), usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64(),
+    ) {
+        let mut total = input.checked_add(output)?;
+        for name in ["cacheRead", "cacheWrite"] {
+            total = total.checked_add(usage[name].as_u64().unwrap_or(0))?;
+        }
+        usage["totalTokens"] = json!(total);
     }
-    if let Some(output) = output {
-        usage.insert("outputTokens".to_string(), json!(output));
-    }
-    Some(Value::Object(usage))
+    Some(usage)
 }
 
 /// Live model catalog via a throwaway `mcode acp` handshake in the temp
@@ -1182,6 +1190,20 @@ mod tests {
     }
 
     #[test]
+    fn context_updates_do_not_report_the_entire_window_as_billed_input() {
+        let usage = usage_update(&json!({"update":{
+            "sessionUpdate":"usage_update","used":120,"size":1000
+        }})).unwrap();
+        assert_eq!(usage["context_usage"]["input_tokens"], 120);
+        assert!(usage.get("input_tokens").is_none());
+        let result = json!({"_meta":{"inputTokens":100,"cacheRead":100,"outputTokens":30}});
+        let bill = prompt_usage_with_context(&result, Some(&usage)).unwrap();
+        assert_eq!(bill["context_usage"]["input_tokens"], 120);
+        assert_eq!(bill["model_context_window"], 1000);
+        assert_eq!(bill["totalTokens"], 230);
+    }
+
+    #[test]
     fn usage_and_updates_project_onto_frontend_keys() {
         let usage = prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } }))
             .unwrap();
@@ -1193,6 +1215,15 @@ mod tests {
         );
         assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
         assert!(prompt_usage(&json!({})).is_none());
+        let partial = prompt_usage(&json!({"_meta":{"outputTokens": 7}})).unwrap();
+        assert_eq!(partial["outputTokens"], 7);
+        assert!(partial.get("totalTokens").is_none());
+        let cached = prompt_usage(&json!({"_meta":{
+            "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
+        }})).unwrap();
+        assert_eq!(cached["totalTokens"], 120);
+        assert_eq!(cached["cacheRead"], 50);
+        assert_eq!(cached["cacheWrite"], 10);
     }
 
     #[tokio::test]

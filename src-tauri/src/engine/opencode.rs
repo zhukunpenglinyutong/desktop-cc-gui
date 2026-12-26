@@ -12,6 +12,40 @@ use super::{BuiltCommand, Engine, EngineEvent, SendRequest};
 
 pub struct OpenCodeEngine;
 
+/// The SSE and SQLite/tree schemas both use JSON numbers. Accept integral
+/// floats, but never turn a malformed bucket into evidence of a measured zero.
+pub(crate) fn normalize_usage(tokens: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    fn count(value: &Value) -> Option<u64> {
+        let n = value.as_f64()?;
+        (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
+    }
+
+    let mut usage = Map::new();
+    let mut total = 0;
+    for (name, raw) in [
+        ("input_tokens", &tokens["input"]),
+        ("output_tokens", &tokens["output"]),
+        ("reasoning_tokens", &tokens["reasoning"]),
+        ("cache_read_input_tokens", &tokens["cache"]["read"]),
+        ("cache_creation_input_tokens", &tokens["cache"]["write"]),
+    ] {
+        if let Some(n) = count(raw) {
+            usage.insert(name.into(), Value::from(n));
+            total += n;
+        }
+    }
+    // Each of the five buckets is at most 2^53 - 1, so the sum fits u64.
+    if !usage.is_empty() {
+        usage.insert("total_tokens".into(), Value::from(total));
+    }
+    if let Some(window) = tokens.get("model_context_window").filter(|w| !w.is_null()) {
+        usage.insert("model_context_window".into(), window.clone());
+    }
+    Value::Object(usage)
+}
+
 impl Engine for OpenCodeEngine {
     fn id(&self) -> &'static str {
         "opencode"

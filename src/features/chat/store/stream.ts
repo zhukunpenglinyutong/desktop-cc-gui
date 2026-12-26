@@ -275,6 +275,12 @@ export function untrackRun(runId: string) {
   runActivity.delete(runId);
 }
 
+/** Retire a route and its orphan-sweep timestamp as a single operation. */
+export function retireRunRoute(runId: string) {
+  runRouting.delete(runId);
+  untrackRun(runId);
+}
+
 /** Runs silent past the TTL. One whose routing is already gone has nothing
  * left to settle and is forgotten here. */
 function staleRuns(): Array<[string, string]> {
@@ -389,6 +395,7 @@ export function cancelPendingQuestions(messages: Message[], runIds?: readonly st
 interface StreamPart {
   kind: "delta" | "thinking";
   text: string;
+  runId?: string;
 }
 interface PendingStream {
   model: string | null;
@@ -461,7 +468,8 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].live && out[i].observedTurn === observedTurn) {
+      if (out[i].live && (observedTurn == null || out[i].observedTurn === observedTurn) &&
+          (part.runId == null || out[i].runId === part.runId)) {
         if (out[i].role === role) {
           target = i;
           break;
@@ -473,7 +481,7 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      out[target] = { ...last, text: last.text + part.text, ...(part.runId ? { runId: part.runId } : {}) };
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
@@ -484,6 +492,7 @@ export function applyStreamParts(
       text: part.text,
       ts: new Date().toISOString(),
       live: true,
+      ...(part.runId ? { runId: part.runId } : {}),
       ...(observedTurn != null && { observedTurn }),
       ...(role === "assistant" ? { model, effort } : {}),
     });
@@ -513,19 +522,28 @@ export function settleLiveRows(messages: Message[]): Message[] {
   return messages.map((m) => (m.live ? { ...m, live: false } : m));
 }
 
+/** Settle only the live rows owned by one run, preserving concurrent/history rows. */
+export function settleLiveRowsForRun(messages: Message[], runId: string): Message[] {
+  if (!messages.some((message) => message.live && message.runId === runId)) return messages;
+  return messages.map((message) =>
+    message.live && message.runId === runId ? { ...message, live: false } : message,
+  );
+}
+
 export function bufferStreamPart(
   key: string,
   kind: StreamPart["kind"],
   text: string,
   model: string | null,
   effort: string | null = null,
+  runId?: string,
 ) {
   const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
   if (!pending.model && model) pending.model = model;
   if (!pending.effort && effort) pending.effort = effort;
   const last = pending.parts[pending.parts.length - 1];
-  if (last?.kind === kind) last.text += text;
-  else pending.parts.push({ kind, text });
+  if (last?.kind === kind && last.runId === runId) last.text += text;
+  else pending.parts.push({ kind, text, ...(runId ? { runId } : {}) });
   pendingStreams.set(key, pending);
 }
 
@@ -546,6 +564,19 @@ export function drainPending(key: string): PendingStream | null {
   return pending;
 }
 
+/** Flush one run's buffered text while leaving concurrent runs queued. */
+export function drainPendingRun(session: SessionState, key: string, runId: string): Message[] {
+  const pending = pendingStreams.get(key);
+  if (!pending) return session.messages;
+  const owned = pending.parts.filter((part) => part.runId === runId);
+  const remaining = pending.parts.filter((part) => part.runId !== runId);
+  if (remaining.length) pendingStreams.set(key, { ...pending, parts: remaining });
+  else pendingStreams.delete(key);
+  return owned.length
+    ? applyPendingStream(session, { ...pending, parts: owned })
+    : session.messages;
+}
+
 /** Move unflushed stream chunks when a session's key changes (pending tab
  * adopts its native id), or the next flush resurrects the old key with
  * orphaned content. */
@@ -563,6 +594,7 @@ export function migratePendingStream(fromKey: string, toKey: string) {
 }
 
 export interface ToolMessageInput {
+  runId?: string;
   text: string;
   path?: string | null;
   todos?: TodosPayload | null;
@@ -581,7 +613,7 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
   rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
-    if (!receipt) return row;
+    if (!receipt || (row.runId && receipt.runId && row.runId !== receipt.runId)) return row;
     return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
   });
 }
@@ -624,13 +656,14 @@ export function appendToolMessages<T extends BySessionSlice>(
   key: string,
   batch: ToolMessageInput[],
   model: string | null,
+  runId?: string,
 ) {
   if (batch.length === 0) return;
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
-    const joined = joinCodexPatches(messages, batch);
+    const joined = joinCodexPatches(messages, batch, undefined, runId);
     if (joined) messages = joined.messages;
     const tools = joined?.remaining ?? batch;
     let receipts: Map<string, ToolMessageInput> | undefined;
@@ -668,7 +701,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         indexSeq(seq, index);
       }
       lastSeq = seq;
-      if (message.role !== "tool") return;
+      if (message.role !== "tool" || (runId && message.runId && runId !== message.runId)) return;
       if (hasResults) toolIndices.push(index);
       if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
       if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
@@ -677,7 +710,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = 0; i < messages.length; i++) {
       const message = messages[i];
-      if (message.live) {
+      if (message.live && (!runId || message.runId === runId)) {
         writable();
         messages[i] = { ...message, live: false };
       }
@@ -693,6 +726,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           path: path ?? null,
           ts: new Date().toISOString(),
           seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
+          ...(runId ? { runId } : {}),
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),
@@ -711,7 +745,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         if (target < 0) {
           if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
             receipts ??= new Map(prev.historyReceipts);
-            receipts.set(toolCallId, tool);
+            receipts.set(toolCallId, runId ? { ...tool, runId } : tool);
             // A normal history read fetches at most 100 rows.
             if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
           }
@@ -744,6 +778,7 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (target < 0) continue;
       for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
+        if (runId && message.runId && message.runId !== runId) continue;
         // Legacy histories with duplicate sequence numbers share argument
         // patches and plain text that fills an empty row. Never copy a
         // structured receipt across ids or overwrite another call's result.

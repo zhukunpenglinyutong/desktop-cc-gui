@@ -145,6 +145,12 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
+    /// Token report snapshots emitted this turn, in emission order. Comparing
+    /// the whole tokenUsage report (both `total` and `last`) rejects non-adjacent
+    /// replays while keeping distinct steps whose per-step counts happen to match.
+    /// The last entry is the newest emitted report, whose window metadata may
+    /// still refresh without billing the same tokens twice.
+    usage_reports: Vec<Value>,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -558,9 +564,39 @@ fn handle_notification(
         // statuses), not the proposed plan body: it must never trigger a
         // review, and it has no timeline row of its own.
         "thread/tokenUsage/updated" => {
+            // App-server can replay a notification from the preceding turn
+            // after this run has already learned its current turn id.
+            if let (Some(current), Some(notified)) = (
+                view.turn_id.as_deref(),
+                params.get("turnId").and_then(Value::as_str),
+            ) {
+                if notified != current {
+                    return Handled::Ignore;
+                }
+            }
             if let Some(usage) = params.get("tokenUsage") {
-                if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
-                    view.last_usage = Some(payload);
+                let context_window = usage
+                    .get("modelContextWindow")
+                    .filter(|window| !window.is_null())
+                    .or_else(|| params.get("modelContextWindow").filter(|window| !window.is_null()))
+                    .or_else(|| view.last_usage.as_ref()?.get("model_context_window"));
+                if let Some(payload) = usage_payload(usage, context_window) {
+                    let counters = usage_without_context_window(usage);
+                    if !view.usage_reports.contains(&counters) {
+                        view.usage_reports.push(counters);
+                        view.last_usage = Some(payload.clone());
+                        core.dispatch_event(state, EngineEvent::Usage(payload));
+                    } else if view.usage_reports.last() == Some(&counters) {
+                        // Context-window metadata can change while the counters
+                        // remain identical. Keep the newest payload for Done
+                        // without emitting another usage report.
+                        view.last_usage = Some(payload);
+                    }
+                } else if let Some(window) = context_window.cloned() {
+                    // A capacity-only update must not consume a generation
+                    // window, erase the last response or bill a phantom step.
+                    let latest = view.last_usage.get_or_insert_with(|| json!({}));
+                    latest["model_context_window"] = window;
                 }
             }
         }
@@ -1410,15 +1446,28 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
             out.insert(to.to_string(), field.clone());
         }
     }
-    if let Some(window) = context_window.filter(|window| !window.is_null()) {
-        out.insert("model_context_window".to_string(), window.clone());
-    }
     if out.is_empty() {
         return None;
+    }
+    if let Some(window) = context_window.filter(|window| !window.is_null()) {
+        out.insert("model_context_window".to_string(), window.clone());
     }
     Some(Value::Object(out))
 }
 
+/// Context-window metadata is orthogonal to token counters and must not make
+/// a repeated billing report look new.
+fn usage_without_context_window(usage: &Value) -> Value {
+    let mut counters = usage.clone();
+    if let Some(object) = counters.as_object_mut() {
+        object.remove("modelContextWindow");
+    }
+    counters
+}
+
+/// Tool rows are keyed by name — a result patch updates the newest row with the
+/// same name — so both halves of one execution must derive it identically. The
+/// command string is the only stable handle the protocol gives a command.
 /// An item id identifies a batch, not an individual file. Pair the starts
 /// and receipts by that id plus the original index, never by completion order.
 fn handle_file_change(
@@ -3956,7 +4005,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[tokio::test]
-    async fn a_token_usage_notification_is_held_for_the_turn_end() {
+    async fn token_usage_notifications_are_reported_with_their_response_scope() {
         let (core, _registry, emitter) = test_core();
         let mut state = TurnState::new(None);
         let mut view = TurnView::default();
@@ -3978,9 +4027,183 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             view.last_usage,
             Some(json!({ "total_tokens": 42, "model_context_window": 1000 }))
         );
-        // The run reports usage once, with its Done: a mid-turn frame would
-        // make the UI's context meter jump between turns.
-        assert!(flushed(&core, &emitter).is_empty());
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "usage");
+        assert_eq!(events[0].1["total_tokens"], 42);
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_deduplicate_notifications_using_session_totals() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.turn_id = Some("turn-current".into());
+        for (turn_id, total, output) in [
+            ("turn-current", 42, 12),
+            ("turn-current", 84, 25),
+            ("turn-old", 42, 12),
+        ] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "turnId": turn_id,
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": output, "totalTokens": total },
+                            "total": { "totalTokens": total }
+                        }
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, _)| kind == "usage"));
+        assert_eq!(events[0].1["total_tokens"], 42);
+        assert_eq!(events[1].1["total_tokens"], 84);
+        assert_eq!(view.last_usage.as_ref().unwrap()["total_tokens"], 84);
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_deduplicate_non_adjacent_replays() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.turn_id = Some("turn-current".into());
+        // A + B bill 30 output at 50% cache; replaying A would inflate them to
+        // 40 output and ~63% cache if its non-adjacent duplicate were emitted.
+        let step_a = json!({
+            "last": { "inputTokens": 50, "cachedInputTokens": 45, "outputTokens": 10, "totalTokens": 60 },
+            "total": { "inputTokens": 50, "cachedInputTokens": 45, "outputTokens": 10, "totalTokens": 60 }
+        });
+        let step_b = json!({
+            "last": { "inputTokens": 50, "cachedInputTokens": 5, "outputTokens": 20, "totalTokens": 70 },
+            "total": { "inputTokens": 100, "cachedInputTokens": 50, "outputTokens": 30, "totalTokens": 130 }
+        });
+        for token_usage in [step_a.clone(), step_b.clone(), step_a.clone()] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": { "turnId": "turn-current", "tokenUsage": token_usage }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, _)| kind == "usage"));
+        assert_eq!(events[0].1["output_tokens"], 10);
+        assert_eq!(events[1].1["output_tokens"], 20);
+        assert_eq!(view.last_usage, Some(events[1].1.clone()));
+    }
+
+    #[tokio::test]
+    async fn token_usage_reports_keep_distinct_steps_with_matching_last_counts() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        view.turn_id = Some("turn-current".into());
+        for total in [
+            json!({ "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 }),
+            json!({ "inputTokens": 60, "outputTokens": 24, "totalTokens": 84 }),
+        ] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "turnId": "turn-current",
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "total": total
+                        }
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events.iter().all(|(kind, data)| kind == "usage" && data["output_tokens"] == 12));
+    }
+
+    #[tokio::test]
+    async fn context_window_changes_refresh_metadata_without_rebilling_tokens() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for window in [1000, 128_000] {
+            route(
+                &core, &mut state, &mut view,
+                &json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "tokenUsage": {
+                            "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
+                            "total": { "totalTokens": 42 },
+                            "modelContextWindow": window
+                        }
+                    }
+                }),
+            );
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].1["model_context_window"], 1000);
+        assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 128_000);
+        settle(
+            &core, &mut state, &view, Ok(()),
+            &Arc::new(AtomicBool::new(false)), 4_000_000_099, None,
+        ).await;
+        let events = flushed(&core, &emitter);
+        let done = events.iter().find(|(kind, _)| kind == "done").unwrap();
+        assert_eq!(done.1["usage"]["model_context_window"], 128_000);
+        assert_eq!(done.1["usage"]["output_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn empty_last_updates_the_window_without_erasing_the_response() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for usage in [
+            json!({"last":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":0}}),
+            json!({"modelContextWindow":128_000,"last":{}}),
+        ] {
+            route(&core, &mut state, &mut view, &json!({
+                "method":"thread/tokenUsage/updated","params":{"tokenUsage":usage}
+            }));
+        }
+        assert_eq!(flushed(&core, &emitter).len(), 1);
+        let latest = view.last_usage.unwrap();
+        assert_eq!(latest["output_tokens"], 5);
+        assert_eq!(latest["model_context_window"], 128_000);
+    }
+
+    #[tokio::test]
+    async fn nested_context_window_wins_and_survives_a_later_counter_only_report() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for token_usage in [
+            json!({"last":{"inputTokens":30,"outputTokens":12},"total":{"totalTokens":42},"modelContextWindow":128_000}),
+            json!({"last":{"inputTokens":40,"outputTokens":20},"total":{"totalTokens":102}}),
+        ] {
+            route(&core, &mut state, &mut view, &json!({
+                "method":"thread/tokenUsage/updated",
+                "params":{"tokenUsage":token_usage,"modelContextWindow":1000}
+            }));
+        }
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].1["model_context_window"], 128_000);
+        assert_eq!(events[1].1["model_context_window"], 1000);
+        route(&core, &mut state, &mut view, &json!({
+            "method":"thread/tokenUsage/updated",
+            "params":{"tokenUsage":{"last":{"inputTokens":50,"outputTokens":25},"total":{"totalTokens":177}}}
+        }));
+        assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 1000);
     }
 
     #[tokio::test]

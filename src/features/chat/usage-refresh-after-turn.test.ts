@@ -67,6 +67,22 @@ describe("a settled turn re-reads the live occupancy from session history", () =
     vi.useRealTimers();
   });
 
+  it("does not refresh from an older turn after a newer live report arrived", () => {
+    const refresh = vi.fn(async () => {});
+    handleEngineEvents([ev("old-report", 1, { usage: TURN_SUM })], deps(refresh));
+    handleEngineEvents([{
+      runId: "new-report", engine: "claude", sessionId: "sess-1", seq: 1,
+      kind: "usage", data: { input_tokens: 200 },
+    }], deps(refresh));
+    handleEngineEvents([{
+      runId: "old-report", engine: "claude", sessionId: "sess-1", seq: 2,
+      kind: "usage", data: { input_tokens: 10 },
+    }], deps(refresh));
+    vi.advanceTimersByTime(400);
+    expect(refresh).not.toHaveBeenCalled();
+    handleEngineEvents([ev("new-report", 2, {})], deps());
+  });
+
   it("re-reads the latest usage snapshot once a claude turn settles", () => {
     const refresh = vi.fn(async () => {});
 
