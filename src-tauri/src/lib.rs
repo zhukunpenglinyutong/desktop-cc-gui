@@ -111,11 +111,6 @@ pub fn run() {
         }
         return;
     }
-    engine::images::sweep_pasted_images();
-    // Restore workspace .omp/mcp.json files left injected by a crash
-    // (computer use writes them per send and restores on run exit).
-    computer_use::sweep_mcp_injections();
-    config::import_legacy_config_once();
     // A .app launched from Finder/Launchpad gets the launchd PATH
     // (/usr/bin:/bin:…), so `which::which` can't see CLIs installed via
     // homebrew/npm/nvm and every engine greys out. Adopt the login shell's
@@ -159,6 +154,12 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // Only the primary process can treat shared files as crash leftovers.
+            // A secondary launch must not discard pending uploads or live MCP entries.
+            engine::images::sweep_pasted_images();
+            computer_use::sweep_mcp_injections();
+            config::import_legacy_config_once();
+            history::codex_image_budget::recover_interrupted_writes();
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
             engine::snapshot::prune_at_start(&db);
             tauri::async_runtime::spawn_blocking(|| {
@@ -262,6 +263,7 @@ pub fn run() {
                 });
             }
             // Initial history scan, non-blocking.
+            app.manage(history::codex_titles::watch(scan_db.clone(), scan_sink.clone()));
             history::scanner::spawn_scan(scan_db, scan_sink);
             // DSH host autostart: adopt-or-spawn in the background only when
             // the switch is on, the engine is enabled and `dsh` is installed
@@ -748,6 +750,9 @@ pub fn run() {
                 slash_commands::snapshot::flush();
                 if let Some(metrics) = app.try_state::<metrics::MetricsState>() {
                     metrics.stop();
+                }
+                if let Some(watcher) = app.try_state::<history::codex_titles::TitleWatcher>() {
+                    watcher.stop();
                 }
             }
         });

@@ -1,5 +1,9 @@
+import i18n from "i18next";
+import { REMOTE_PROTOCOL } from "./remote-wire";
+import { receiveRemoteFrames } from "./remote-receiver";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { RemoteHistoryCache } from "./remote-history-cache";
 
 /**
  * Transport layer: identical invoke/listen surface as the Tauri IPC API, but
@@ -41,7 +45,7 @@ function takeWebToken(): string | null {
 
 export const webToken: string | null = takeWebToken();
 
-type Listener = (payload: unknown) => void;
+type Listener = (payload: unknown) => unknown;
 
 interface PendingReq {
   resolve: (v: unknown) => void;
@@ -49,85 +53,117 @@ interface PendingReq {
 }
 
 const RETRY_MAX_MS = 10_000;
+const HISTORY_TIMEOUT_MS = 60_000;
+
+function disconnected() {
+  return new Error(i18n.t("common.webDisconnected") || "web bridge disconnected");
+}
+
+function invalidResponse() {
+  return new Error(i18n.t("common.webInvalidResponse") || "Invalid web bridge response");
+}
+
+function reportListenerError(error: unknown) {
+  console.error("Remote event listener failed", error);
+}
 
 class WebBridge {
   private ws: WebSocket | null = null;
   private openGate: Promise<void> | null = null;
   private openResolve: (() => void) | null = null;
+  private closeGate: Promise<void> | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingReq>();
   private listeners = new Map<string, Set<Listener>>();
   private retryMs = 1000;
   private versionValue: string | null = null;
   private versionWaiters: ((v: string | null) => void)[] = [];
+  private allowGzip = true;
 
   /** Connect if needed; resolves once the socket is open. */
   private ensure(): Promise<void> {
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return this.openGate!;
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+        return this.openGate!;
+      }
+      return this.closeGate!.then(() => this.ensure());
     }
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(
-      `${proto}://${window.location.host}/ws?token=${encodeURIComponent(webToken ?? "")}`,
-    );
+    const params = new URLSearchParams({ token: webToken ?? "" });
+    const offerGzip = this.allowGzip && typeof DecompressionStream === "function";
+    if (offerGzip) {
+      params.set("protocol", String(REMOTE_PROTOCOL));
+      params.set("encoding", "gzip");
+    }
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws?${params}`);
     this.ws = ws;
     const { promise, resolve } = Promise.withResolvers<void>();
+    const { promise: closeGate, resolve: resolveClose } = Promise.withResolvers<void>();
     this.openGate = promise;
     this.openResolve = resolve;
-    ws.onopen = () => {
-      this.retryMs = 1000;
-      resolve();
-    };
-    // Frames arrive as text through the relay only after the Worker learns the
-    // frame type; until then they come back as bytes, and String(blob) is
-    // "[object Blob]" — every response was being dropped on the floor.
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = (e) =>
-      this.onMessage(
-        typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data as ArrayBuffer),
-      );
-    ws.onclose = () => this.onClose(ws);
-    ws.onerror = () => {
-      // onclose follows and handles the retry.
-    };
+    this.closeGate = closeGate;
+    receiveRemoteFrames(ws, offerGzip, {
+      onOpen: () => {
+        this.retryMs = 1000;
+        resolve();
+      },
+      onMessage: (text) => this.onMessage(text),
+      disableGzip: () => { this.allowGzip = false; },
+      onClose: () => {
+        try {
+          this.onClose(ws);
+        } finally {
+          resolveClose();
+        }
+      },
+    });
     return promise;
   }
 
-  private onMessage(text: string) {
-    let msg: {
+  private onMessage(text: string): boolean | undefined {
+    const msg: {
       type?: string;
       version?: string;
+      protocol?: number;
+      encoding?: string;
       id?: unknown;
       ok?: boolean;
       payload?: unknown;
       error?: unknown;
       name?: string;
-    };
-    try {
-      msg = JSON.parse(text);
-    } catch {
-      return;
-    }
+    } = JSON.parse(text);
+    if (!msg || typeof msg !== "object") throw invalidResponse();
     if (msg.type === "hello") {
       this.versionValue = typeof msg.version === "string" ? msg.version : null;
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
-      return;
+      return msg.protocol === REMOTE_PROTOCOL && msg.encoding === "gzip";
     }
-    if (msg.type === "response") {
-      const id = Number(msg.id);
+    if (msg.type === "response" || "id" in msg) {
+      // The bridge echoes our numeric id. Never coerce true, arrays or null
+      // into the id of a different request.
+      const id = msg.id;
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || id >= this.nextId) {
+        throw invalidResponse();
+      }
       const entry = this.pending.get(id);
-      if (!entry) return;
-      this.pending.delete(id);
-      if (msg.ok) entry.resolve(msg.payload);
-      else entry.reject(new Error(String(msg.error ?? "unknown error")));
+      if (!entry) return; // Duplicate or late response to a timed-out read.
+      if (msg.type !== "response") entry.reject(invalidResponse());
+      else if (msg.ok === true && "payload" in msg) entry.resolve(msg.payload);
+      else if (msg.ok === false && typeof msg.error === "string") entry.reject(new Error(msg.error));
+      else entry.reject(invalidResponse());
       return;
     }
-    if (msg.type === "event" && typeof msg.name === "string") {
-      const subs = this.listeners.get(msg.name);
-      if (subs) for (const cb of subs) cb(msg.payload);
+    if (msg.type !== "event" || typeof msg.name !== "string") throw invalidResponse();
+    const subs = this.listeners.get(msg.name);
+    if (!subs) return;
+    for (const cb of subs) {
+      try {
+        // Never await subscribers here: one may be waiting for a later frame.
+        const result = cb(msg.payload);
+        if (result != null) void Promise.resolve(result).catch(reportListenerError);
+      } catch (error) {
+        reportListenerError(error);
+      }
     }
   }
 
@@ -135,11 +171,12 @@ class WebBridge {
     if (this.ws !== ws) return;
     this.ws = null;
     this.openGate = null;
+    this.closeGate = null;
     // Release waiters parked in ensure(); invoke re-checks readyState and
     // throws instead of hanging when the socket never opened.
     this.openResolve?.();
     this.openResolve = null;
-    const error = new Error("web bridge disconnected");
+    const error = disconnected();
     for (const entry of this.pending.values()) entry.reject(error);
     this.pending.clear();
     // If no hello ever arrived (e.g. wrong token → 403), release version
@@ -159,7 +196,7 @@ class WebBridge {
   async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
     await this.ensure();
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error("web bridge disconnected");
+      throw disconnected();
     }
     const id = this.nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
@@ -167,8 +204,20 @@ class WebBridge {
       resolve: resolve as (v: unknown) => void,
       reject,
     });
-    this.ws.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
-    return promise;
+    // A long-running command can legitimately wait for user input. Only
+    // history reads have a response deadline, and nothing is auto-replayed.
+    const timer = cmd === "load_session_page" || cmd === "load_remote_session_page"
+      ? setTimeout(() => {
+          reject(new Error(i18n.t("chat.webHistoryTimeout") || "History request timed out"));
+        }, HISTORY_TIMEOUT_MS)
+      : undefined;
+    try {
+      this.ws.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    }
   }
 
   async listen(name: string, cb: Listener): Promise<UnlistenFn> {
@@ -197,11 +246,13 @@ class WebBridge {
 }
 
 let bridge: WebBridge | null = null;
+const historyCache = new RemoteHistoryCache();
 
 /** Drop-in for @tauri-apps/api/core invoke. */
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isWeb) return tauriInvoke<T>(cmd, args);
-  return (bridge ??= new WebBridge()).invoke<T>(cmd, args);
+  const connection = bridge ??= new WebBridge();
+  return historyCache.request<T>(cmd, args, (command, parameters) => connection.invoke(command, parameters));
 }
 
 /** Drop-in for @tauri-apps/api/event listen (same payload-wrapped shape). */

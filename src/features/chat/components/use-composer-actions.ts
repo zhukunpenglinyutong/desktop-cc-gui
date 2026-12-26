@@ -14,6 +14,7 @@ import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import { MAX_SEND_IMAGES, promptFits } from "../store/rewind-context";
 import type { SendOptions } from "../store/types";
+import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS } from "./use-composer-images";
 
 /** Composer submit/draft/attach/stop handlers plus the pending-@mention
@@ -27,7 +28,9 @@ export function useComposerActions({
   importImageFiles,
   supportsImages,
   composerInputRef,
-}: {  active: ActiveSession | null;
+  prepareFollow,
+}: {
+  active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
   images: string[];
@@ -35,6 +38,7 @@ export function useComposerActions({
   importImageFiles: (paths: string[], supported: boolean) => void;
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
+  prepareFollow?: PrepareFollow;
 }) {
   const { t } = useTranslation();
   const submitting = useRef(new Set<string>());
@@ -80,12 +84,14 @@ export function useComposerActions({
         clearImages();
       };
       const dispatch = (prompt: string, options?: SendOptions) => {
+        if (!streaming && submitting.current.has(sessionKey)) return;
+        const resume = prepareFollow?.();
         if (streaming) {
           queueMessage(prompt, images, options, active);
           consume();
+          resume?.();
           return;
         }
-        if (submitting.current.has(sessionKey)) return;
         submitting.current.add(sessionKey);
         const { drafts, composerAttachments } = useChatStore.getState();
         const draft = drafts[sessionKey];
@@ -99,7 +105,9 @@ export function useComposerActions({
             if (state.drafts[sessionKey] === draft) setDraft(sessionKey, "");
             if (state.composerAttachments[sessionKey]?.images === paths) clearImages();
           },
-        }, active).finally(() => submitting.current.delete(sessionKey));
+        }, active).then((accepted) => {
+          if (accepted) resume?.();
+        }).finally(() => submitting.current.delete(sessionKey));
       };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
@@ -148,7 +156,7 @@ export function useComposerActions({
       }
       dispatch(value);
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
 
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是

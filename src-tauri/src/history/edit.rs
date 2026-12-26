@@ -242,6 +242,7 @@ fn read_local(db: &crate::db::Db, engine: &str, session_id: &str) -> Result<Sess
     validate_source_shape(engine, session_id, &source)?;
     let physical = physical_source(engine, session_id, &source)?;
     regular_source(&physical)?;
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(&source)).transpose()?;
     let (text, version) = match engine {
         "opencode" => opencode::read(&source, session_id)?,
         _ => {
@@ -286,6 +287,7 @@ fn write_local_document(db: &crate::db::Db, engine: &str, session_id: &str, cont
     let source = local_source(db, engine, session_id)?;
     let physical = physical_source(engine, session_id, &source)?;
     let name = source_name(engine, &physical, session_id)?;
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(&source)).transpose()?;
     let result = write_local_source(engine, session_id, &source, content, expected_version);
     // Even a failed save may have changed files (an OpenCode rollback can fail).
     super::reader::forget_parsed_session(&source);
@@ -991,6 +993,7 @@ fn external_text_source(db: &crate::db::Db, engine: &str, session_id: &str) -> R
         return Err("native session uses compressed or database storage; use software supporting its format, not a text editor".into());
     }
     let source = local_source(db, engine, session_id)?;
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(&source)).transpose()?;
     regular_source(&source)?;
     Ok(source)
 }

@@ -1,3 +1,4 @@
+import { joinCodexPatches } from "../codex-patches";
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
@@ -40,6 +41,9 @@ export interface SessionState {
   historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
+  /** An oversized pre-ACK batch lost deltas. Retry when the session is idle,
+   * even if a queued send took over before the recovery microtask ran. */
+  recoverEarlyHistory?: boolean;
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
@@ -578,6 +582,7 @@ export interface ToolMessageInput {
 
 export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
   if (!receipts?.size) return rows;
+  rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
     if (!receipt) return row;
@@ -621,14 +626,17 @@ export function sameToolValue(left: unknown, right: unknown): boolean {
 export function appendToolMessages<T extends BySessionSlice>(
   set: SetFn<T>,
   key: string,
-  tools: ToolMessageInput[],
+  batch: ToolMessageInput[],
   model: string | null,
 ) {
-  if (tools.length === 0) return;
+  if (batch.length === 0) return;
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
+    const joined = joinCodexPatches(messages, batch);
+    if (joined) messages = joined.messages;
+    const tools = joined?.remaining ?? batch;
     let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();

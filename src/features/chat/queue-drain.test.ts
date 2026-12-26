@@ -268,7 +268,7 @@ describe("queued messages after a turn settles", () => {
       },
     }));
 
-    await useChatStore.getState().sendQueuedNow("q-2");
+    expect(await useChatStore.getState().sendQueuedNow("q-2")).toBe(true);
 
     expect(ipc.interruptSession).toHaveBeenCalled();
     await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
@@ -282,12 +282,31 @@ describe("queued messages after a turn settles", () => {
       bySession: { ...s.bySession, [KEY]: { ...s.bySession[KEY], streaming: false } },
     }));
 
-    await useChatStore.getState().sendQueuedNow("q-1");
+    expect(await useChatStore.getState().sendQueuedNow("q-1")).toBe(true);
 
     expect(ipc.interruptSession).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ prompt: "继续" }),
     ));
+  });
+
+  it("does not send a replacement if the selected item is removed during Stop", async () => {
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const chat = useChatStore.getState();
+    chat.queueMessage("leave queued", []);
+    const sending = chat.sendQueuedNow("q-1");
+    chat.removeQueued("q-1");
+    stop.resolve(true);
+    expect(await sending).toBe(false);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queueOf()).toMatchObject([{ text: "leave queued" }]);
+  });
+
+  it("does not report a rejected manual queue launch as accepted", async () => {
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("CCGUI_FOLLOWUP_CHANGED"));
+    expect(await useChatStore.getState().sendQueuedNow("q-1")).toBe(false);
+    expect(useChatStore.getState().drafts[KEY]).toContain("继续");
   });
 
   /** A send that never becomes a turn reports no engine event, so the queue

@@ -26,12 +26,16 @@ pub(super) static SCAN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(()
 /// v12：原生标题状态独立存储；迁移时保留已有 GUI 自定义名。
 /// v13：纯图片消息也能使会话可见，升级自 v12 时只需复核原先计数为零的记录。
 /// v14：Codex 导入轮次中的工具和通知不再参与标题、预览和正文搜索。
-pub(super) const TITLE_VERSION: &str = "14";
+/// v15：清除嵌套指令、BOM 和截断环境信息，重建受影响的 Codex 标题和搜索正文。
+/// 使用独立标识，避免与已经在本地将版本号加到 15 的修补版冲突。
+pub(super) const TITLE_VERSION: &str = "15-codex-1673";
 
 /// Compaction rows affect the sidebar count, timestamp and last real reply
 /// even when the title and source file have not changed. Migrate only engines
 /// with changed extraction, independently of the older title migrations.
-const COMPACTION_VERSION: &str = "1";
+/// v2 changes only Codex's turn matching. Earlier upgrades still need the
+/// original Pi/OMP/Claude migration, including installs without a stamp.
+const COMPACTION_VERSION: &str = "2";
 
 // ==================== Scan ====================
 
@@ -302,14 +306,14 @@ fn stat_all(
 struct Tier1 {
     signature: String,
     title_version: Option<String>,
-    refresh_compactions: bool,
-    codex_imports: HashSet<String>,
+    compaction_version: Option<String>,
+    codex_reindex: HashSet<String>,
 }
 
-/// Use the old trigram index to avoid reopening every Codex rollout. With
-/// no index, a single row can only affect the title or preview; a longer
-/// transcript may also have tool pairs that change the message count.
-fn possible_codex_imports(conn: &rusqlite::Connection) -> rusqlite::Result<HashSet<String>> {
+/// Find stale titles directly, and use the old trigram index for affected
+/// messages hidden behind a clean title. Retain the v14 import migration
+/// when upgrading from an older release.
+fn possible_codex_reindex(conn: &rusqlite::Connection, before_v14: bool) -> rusqlite::Result<HashSet<String>> {
     let mut stmt = conn.prepare(
         r#"SELECT s.session_id FROM sessions s
            LEFT JOIN fts_state f ON f.engine=s.engine AND f.session_id=s.session_id
@@ -317,15 +321,20 @@ fn possible_codex_imports(conn: &rusqlite::Connection) -> rusqlite::Result<HashS
                s.session_id IN (
                    SELECT m.session_id FROM messages_fts
                    CROSS JOIN session_messages m ON m.id=messages_fts.rowid
-                   WHERE messages_fts MATCH '"[external_agent_tool_" OR "<task-notification>"'
-                     AND m.engine='codex'
+                   WHERE messages_fts MATCH ?1 AND m.engine='codex'
                )
-               OR s.title LIKE '<task-notification>%'
-               OR instr(s.preview, '[external_agent_tool_') = 1
+               OR s.title='' OR s.title LIKE '<%' OR s.title LIKE '# AGENTS.md instructions%'
+               OR instr(s.title, char(65279)) > 0 OR instr(s.title, '</INSTRUCTIONS>') > 0
+               OR s.title LIKE '[Image #%' OR s.file_path LIKE '%.jsonl.zst'
+               OR (?2 AND instr(s.preview, '[external_agent_tool_') = 1)
                OR (s.message_count > 1 AND (f.version IS NULL OR f.version LIKE 'failed:%'))
            )"#,
     )?;
-    let rows = stmt.query_map([], |row| row.get(0))?;
+    let mut terms = r##""INSTRUCTIONS>" OR "<environment_context>" OR "# AGENTS.md instructions""##.to_string();
+    if before_v14 {
+        terms.push_str(r#" OR "[external_agent_tool_" OR "<task-notification>""#);
+    }
+    let rows = stmt.query_map(rusqlite::params![terms, before_v14], |row| row.get(0))?;
     rows.collect()
 }
 
@@ -341,31 +350,31 @@ fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option<Tier1>, St
     let row_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap_or(0);
-    let (title_version, refresh_compactions): (Option<String>, bool) = conn
+    let (title_version, compaction_version): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT (SELECT value FROM meta WHERE key='title_version'),
-                    NOT EXISTS (SELECT 1 FROM meta WHERE key='compaction_version' AND value=?1)",
-            [COMPACTION_VERSION],
+                    (SELECT value FROM meta WHERE key='compaction_version')",
+            [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|e| e.to_string())?;
     if previous.as_deref() == Some(signature.as_str())
         && row_count > 0
         && title_version.as_deref() == Some(TITLE_VERSION)
-        && !refresh_compactions
+        && compaction_version.as_deref() == Some(COMPACTION_VERSION)
     {
         return Ok(None);
     }
-    let codex_imports = if title_version.as_deref() == Some(TITLE_VERSION) || row_count == 0 {
+    let codex_reindex = if title_version.as_deref() == Some(TITLE_VERSION) || row_count == 0 {
         HashSet::new()
     } else {
-        possible_codex_imports(&conn).map_err(|e| e.to_string())?
+        possible_codex_reindex(&conn, !matches!(title_version.as_deref(), Some("14" | "15"))).map_err(|e| e.to_string())?
     };
     Ok(Some(Tier1 {
         signature,
         title_version,
-        refresh_compactions,
-        codex_imports,
+        compaction_version,
+        codex_reindex,
     }))
 }
 
@@ -420,16 +429,22 @@ fn prefetch_stat_keys(
             Ok((path, indexed, count)) => {
                 // Earlier title migrations require rebuilding every summary.
                 let needs_refresh = match (tier1.title_version.as_deref(), TITLE_VERSION) {
-                    (Some(previous @ ("12" | "13")), "14") => {
+                    (Some(previous @ ("12" | "13" | "14" | "15")), "15-codex-1673") => {
                         (previous == "12" && count == 0)
-                            || (indexed.engine == "codex" && tier1.codex_imports.contains(&indexed.session_id))
+                            || (indexed.engine == "codex" && tier1.codex_reindex.contains(&indexed.session_id))
                     }
                     (previous, current) => previous != Some(current),
                 };
-                let stale_compaction = tier1.refresh_compactions
-                    && (matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
-                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()));
-                if needs_refresh || stale_compaction {
+                let stale_compaction = match tier1.compaction_version.as_deref() {
+                    Some(COMPACTION_VERSION) => false,
+                    Some("1") => indexed.engine == "codex",
+                    _ => matches!(indexed.engine.as_str(), "pi" | "omp" | "codex")
+                        || (indexed.engine == "claude" && !indexed.accepted_signature.is_empty()),
+                };
+                // An upgrade sets -1 until this individual rollout has been read.
+                // Do not publish the global fast-path signature if that read fails.
+                let pending_tools = indexed.engine == "codex" && indexed.mtime_ms == -1;
+                if needs_refresh || stale_compaction || pending_tools {
                     stale.insert(path.clone());
                 }
                 stats.insert(path, indexed);
@@ -806,6 +821,19 @@ fn is_remote_path(path: &str) -> bool {
     path.starts_with("\\\\")
 }
 
+/// Codex can compress a closed rollout or expand it again when resumed.
+/// Until the replacement is readable, keep the old index and its user data.
+pub(super) fn alternate_rollout(engine: &str, path: &Path) -> Option<PathBuf> {
+    if engine != "codex" {
+        return None;
+    }
+    if crate::engine::codex_usage::compressed_rollout(path) {
+        Some(path.with_extension(""))
+    } else {
+        (path.extension()? == "jsonl").then(|| path.with_extension("jsonl.zst"))
+    }
+}
+
 /// Phase B follow-up: drop rows whose transcript file is definitely gone.
 /// Files deleted outside the app (CLI-side cleanup, engine-home migration,
 /// leftovers from older versions) used to stay in `sessions` forever, listed
@@ -860,6 +888,7 @@ fn prune_missing_file_sessions(
     for (engine, session_id, file_path, workspace_path) in rows {
         let path = PathBuf::from(&file_path);
         if live.contains(&path)
+            || alternate_rollout(&engine, &path).is_some_and(|other| live.contains(&other))
             || is_remote_path(&file_path)
             || super::split_opencode_db_path(&path).is_some()
         {
@@ -906,7 +935,7 @@ fn prune_stale_sessions(db: &crate::db::Db) -> Result<bool, String> {
 fn upsert_rows(
     db: &crate::db::Db,
     rows: &[PreparedUpsert],
-    codex_imports: &HashSet<String>,
+    codex_reindex: &HashSet<String>,
     signature: Option<&str>,
     advance_title_version: bool,
     refresh_compactions: bool,
@@ -927,7 +956,9 @@ fn upsert_rows(
                 file_path=excluded.file_path,
                 file_size=excluded.file_size,
                 file_mtime_ms=excluded.file_mtime_ms,
-                title=excluded.title,
+                title=CASE WHEN excluded.engine='codex' AND sessions.file_path=excluded.file_path
+                           THEN COALESCE(sessions.native_title, excluded.title)
+                           ELSE excluded.title END,
                 preview=excluded.preview,
                 created_at=COALESCE(sessions.created_at, excluded.created_at),
                 updated_at=excluded.updated_at,
@@ -936,7 +967,8 @@ fn upsert_rows(
                     WHEN ?15 OR excluded.engine <> 'claude' OR sessions.native_title IS ?13 THEN sessions.custom_title
                     WHEN sessions.native_title_signature = '' AND sessions.custom_title IS NOT NULL THEN sessions.custom_title
                     ELSE NULLIF(?13, '') END,
-                native_title=CASE WHEN ?15 THEN sessions.native_title ELSE excluded.native_title END,
+                native_title=CASE WHEN ?15 OR (excluded.engine='codex' AND sessions.file_path=excluded.file_path)
+                                  THEN sessions.native_title ELSE excluded.native_title END,
                 native_title_signature=CASE WHEN ?15 THEN sessions.native_title_signature ELSE excluded.native_title_signature END,
                 accepted_frames_signature=excluded.accepted_frames_signature",
             rusqlite::params![
@@ -958,7 +990,7 @@ fn upsert_rows(
             ],
         )
         .map_err(|e| e.to_string())?;
-        if row.engine == "codex" && codex_imports.contains(&row.session_id) {
+        if row.engine == "codex" && codex_reindex.contains(&row.session_id) {
             // The source stat didn't change. Let the regular indexer replace
             // old message roles and remove superseded seqs after this commit.
             tx.execute(
@@ -1058,7 +1090,10 @@ fn scan_inner(
             });
         }
         let path_str = cand.path.to_string_lossy().to_string();
-        let stale = stale_paths.contains(&path_str);
+        let stale = stale_paths.contains(&path_str)
+            || (!stat_keys.contains_key(&path_str)
+                && alternate_rollout(cand.engine, &cand.path)
+                    .is_some_and(|other| stat_keys.contains_key(other.to_string_lossy().as_ref())));
         let Some(sig) = sig else {
             if stale {
                 retitle_complete = false;
@@ -1098,10 +1133,10 @@ fn scan_inner(
     upsert_rows(
         db,
         &rows,
-        &tier1.codex_imports,
+        &tier1.codex_reindex,
         (retitle_complete && native_titles_complete).then_some(tier1.signature.as_str()),
         retitle_complete,
-        tier1.refresh_compactions,
+        tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION),
     )?;
     prune_missing_file_sessions(db, &candidates)?;
     prune_stale_sessions(db)?;
@@ -2671,6 +2706,329 @@ pub(super) mod tests {
             + "\n";
         std::fs::write(&path, text).map_err(|e| e.to_string())?;
         Ok(path)
+    }
+
+    #[test]
+    fn codex_tool_upgrade_retries_unreadable_header_without_a_stat_change() -> Result<(), String> {
+        let home = scratch_dir("codex-tool-retry");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let path = write_codex_rollout(&codex, &workspace, "audit-session")?;
+        let bytes = format!(
+            "{}{}",
+            std::fs::read_to_string(&path).unwrap(),
+            include_str!("../../tests/fixtures/codex-tool-history/sample.jsonl")
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        db.0.lock()
+            .execute_batch(
+                "UPDATE sessions SET message_count=2;
+             DELETE FROM meta WHERE key='codex_history_tool_rows_v1';",
+            )
+            .unwrap();
+        drop(db);
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        let replace = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        replace(&vec![0; bytes.len()]);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        let last_good = crate::history::search::search(&db, "auditfinalword", None, None)?;
+        assert_eq!(last_good.hits.len(), 1);
+        assert_eq!(last_good.pending, 0);
+        drop(db);
+        let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+        replace(bytes.as_bytes());
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        assert_eq!(
+            crate::history::reader::session_meta_by_id(&db, "codex", "audit-session")?
+                .unwrap()
+                .message_count,
+            3
+        );
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_tool_history_upgrade_rebuilds_one_existing_index_once() {
+        check_codex_tool_upgrade(None);
+        check_codex_tool_upgrade(Some("4"));
+    }
+
+    fn check_codex_tool_upgrade(previous_version: Option<&str>) {
+        use crate::db::Db;
+        use crate::history::{reader, search};
+        use std::io::Write;
+
+        let home = scratch_dir("codex-tools-upgrade");
+        let _guard = HomeGuard::set(&home);
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let rollout = write_codex_rollout(&home.join(".codex"), &workspace, "audit-session").unwrap();
+        std::fs::OpenOptions::new().append(true).open(&rollout).unwrap()
+            .write_all(include_bytes!("../../tests/fixtures/codex-tool-history/sample.jsonl")).unwrap();
+        let signature = stat_signature(&rollout).unwrap();
+        let other_file = home.join("peer.jsonl");
+        std::fs::write(&other_file, b"unchanged").unwrap();
+
+        // The old program indexed the same four Codex records as two rows.
+        let database = home.join("app.db");
+        let old = include_bytes!("../../tests/fixtures/codex-tool-history/pre-tool-index.db.zst");
+        std::fs::write(&database, zstd::stream::decode_all(&old[..]).unwrap()).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&database).unwrap();
+            let workspace_path = workspace.to_string_lossy().into_owned();
+            conn.execute("INSERT INTO workspaces(id, path, name) VALUES('w', ?1, 'ws')", [&workspace_path]).unwrap();
+            conn.execute(
+                "UPDATE sessions SET workspace_path=?1, file_path=?2, file_size=?3, file_mtime_ms=?4,
+                    pinned=1, custom_title='保留自定义标题' WHERE engine='codex'",
+                rusqlite::params![workspace_path, rollout.to_string_lossy(), signature.0, signature.1],
+            ).unwrap();
+            conn.execute(
+                "UPDATE fts_state SET file_size=?1, file_mtime_ms=?2 WHERE engine='codex'",
+                rusqlite::params![signature.0, signature.1],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,message_count)
+                 VALUES('claude','peer',?1,?2,9,101,1)",
+                rusqlite::params![workspace_path, other_file.to_string_lossy()],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO fts_state VALUES ('claude','peer',9,101,?1,12345)",
+                [search::INDEX_VERSION],
+            ).unwrap();
+            conn.execute_batch(
+                "INSERT INTO session_messages(engine,session_id,seq,role,text)
+                 VALUES('claude','peer',1,'assistant','peersearchterm');
+                 INSERT INTO session_models(engine,session_id,model,updated_at)
+                 VALUES('codex','audit-session','saved-model',1);"
+            ).unwrap();
+            if let Some(version) = previous_version {
+                conn.execute("UPDATE fts_state SET version=?1", [version]).unwrap();
+            }
+            let workspaces = vec![workspace_path];
+            // gather_candidates only uses the handle for the CodeBuddy cache.
+            // A scratch DB keeps the pre-upgrade fixture byte-identical.
+            let scratch = Db::open_at(&home.join("scratch.db")).unwrap();
+            let candidates = gather_candidates(&workspaces, &scratch).unwrap();
+            let (_, scan_signature) = stat_all(&workspaces, &candidates, "");
+            conn.execute("INSERT INTO meta(key,value) VALUES('title_version',?1),('stat_signature',?2)",
+                rusqlite::params![TITLE_VERSION, scan_signature]).unwrap();
+            let old_counts: (i64, i64, i64) = conn.query_row(
+                "SELECT (SELECT message_count FROM sessions WHERE engine='codex'),
+                        (SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'auditpainttool'),
+                        (SELECT count(*) FROM messages_fts WHERE messages_fts MATCH 'auditfinalword')",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).unwrap();
+            assert_eq!(old_counts, (2, 0, 1));
+        }
+
+        for expected_updates in [1, 0] {
+            let db = Db::open_at(&database).unwrap();
+            let before = search::search(&db, "auditpainttool", None, None).unwrap();
+            assert_eq!(before.pending, expected_updates as i64);
+            assert_eq!(scan_with(&db, || {}).unwrap().reparsed, expected_updates);
+            assert_eq!(search::index_pending(&db).unwrap(), expected_updates);
+            assert_eq!(stat_signature(&rollout), Some(signature));
+            let catalog = reader::session_meta_by_id(&db, "codex", "audit-session").unwrap().unwrap();
+            assert_eq!(catalog.message_count, 3);
+            assert_eq!(catalog.model.as_deref(), Some("saved-model"));
+            assert_eq!(catalog.custom_title.as_deref(), Some("保留自定义标题"));
+            assert!(catalog.pinned);
+            let page = reader::load_session_page_blocking(&db, "codex", "audit-session", None, None, true).unwrap();
+            assert_eq!(page.messages.len(), 3);
+            assert_eq!(page.messages[1].text, "auditpainttool");
+            assert_eq!(page.messages[1].result, Some(serde_json::json!("success")));
+            for (query, session, role) in [
+                ("auditpainttool", "audit-session", "tool"),
+                ("auditfinalword", "audit-session", "assistant"),
+                ("peersearchterm", "peer", "assistant"),
+            ] {
+                let result = search::search(&db, query, None, None).unwrap();
+                assert_eq!((result.hits.len(), result.total_messages, result.pending), (1, 4, 0));
+                assert_eq!(result.hits[0].session_id, session);
+                assert_eq!(result.hits[0].role, role);
+            }
+            let peer_stamp: i64 = db.read().query_row(
+                "SELECT indexed_at FROM fts_state WHERE engine='claude' AND session_id='peer'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(peer_stamp, 12345);
+        }
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn codex_zst_incomplete_replacement_keeps_pin_and_retries_same_stat() -> Result<(), String> {
+        let home = scratch_dir("codex-zst-retry");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let path = write_codex_rollout(&codex, &workspace, "compressed")?;
+        let bytes = zstd::encode_all(std::fs::File::open(&path).unwrap(), 0).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        db.0.lock().execute("UPDATE sessions SET pinned=1, custom_title='keep'", []).unwrap();
+        let compressed = path.with_extension("jsonl.zst");
+        std::fs::write(&compressed, vec![0; bytes.len()]).unwrap();
+        let modified = compressed.metadata().unwrap().modified().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        let meta = || super::super::reader::session_meta_by_id(&db, "codex", "compressed").unwrap().unwrap();
+        assert!(meta().pinned);
+        assert_eq!(meta().custom_title.as_deref(), Some("keep"));
+        std::fs::write(&compressed, &bytes).unwrap();
+        std::fs::File::options().write(true).open(&compressed).unwrap().set_modified(modified).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(Path::new(&meta().file_path), compressed);
+        assert_eq!(meta().custom_title.as_deref(), Some("keep"));
+        assert!(meta().pinned);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_injected_titles_are_rebuilt_once_without_losing_local_metadata() -> Result<(), String> {
+        let home = scratch_dir("codex-title-upgrade");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        for (id, text) in [
+            ("dirty", "\u{feff}# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>A<INSTRUCTIONS>B</INSTRUCTIONS></INSTRUCTIONS><environment_context>cwd</environment_context>真正问题😀"),
+            ("clean", "existing title"),
+        ] {
+            let path = write_codex_rollout(&codex, &workspace, id)?;
+            let user = serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":text}]}});
+            std::fs::write(&path, format!("{}{user}\n", std::fs::read_to_string(&path).unwrap())).unwrap();
+        }
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(crate::history::search::index_pending(&db)?, 2);
+        db.0.lock().execute_batch(
+            "UPDATE meta SET value='14' WHERE key='title_version';
+             UPDATE sessions SET title='</INSTRUCTIONS><environment_context>', pinned=1, custom_title='local'
+             WHERE session_id='dirty';
+             UPDATE session_messages SET text='</INSTRUCTIONS><environment_context>' WHERE session_id='dirty';"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        let meta = super::super::reader::session_meta_by_id(&db, "codex", "dirty")?.unwrap();
+        assert_eq!(meta.title, "真正问题😀");
+        assert!(meta.pinned);
+        assert_eq!(meta.custom_title.as_deref(), Some("local"));
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let body: String = db.0.lock().query_row(
+            "SELECT text FROM session_messages WHERE session_id='dirty'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(body, "真正问题😀");
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(crate::history::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_state_rename_beats_old_index_without_touching_rollout() -> Result<(), String> {
+        let home = scratch_dir("codex-name-wal");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let file = write_codex_rollout(&codex, &workspace, "test")?;
+        std::fs::write(codex.join("session_index.jsonl"), "{\"id\":\"test\",\"thread_name\":\"legacy\"}\n").unwrap();
+        for version in [9, 10] {
+            let state = rusqlite::Connection::open(codex.join(format!("state_{version}.sqlite"))).unwrap();
+            state.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT)").unwrap();
+            state.execute("INSERT INTO threads VALUES ('test', ?1, 'auto')", [format!("name-{version}")]).unwrap();
+        }
+        let path = codex.join("state_10.sqlite");
+        let state = rusqlite::Connection::open(&path).unwrap();
+        state.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;").unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        let current = || super::super::reader::session_meta_by_id(&db, "codex", "test").unwrap().unwrap();
+        let old = current();
+        assert_eq!(old.title, "name-10");
+        let stamp = stat_signature(&path);
+        state.execute_batch("UPDATE threads SET name='外部更新😀'").unwrap();
+        assert_eq!(stat_signature(&path), stamp, "only WAL changed");
+        let changed = std::cell::Cell::new(0);
+        let on_changed = || changed.set(changed.get() + 1);
+        assert_eq!(scan_with(&db, on_changed)?.reparsed, 0);
+        assert_eq!(current().title, "外部更新😀");
+        assert_eq!(current().updated_at, old.updated_at);
+        assert_eq!(scan_with(&db, on_changed)?.reparsed, 0);
+        assert_eq!(changed.get(), 1);
+        std::fs::write(&file, format!("{}\n", std::fs::read_to_string(&file).unwrap())).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(current().title, "外部更新😀");
+        drop(state);
+        drop(db);
+        std::fs::remove_dir_all(home).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn codex_v130_compaction_upgrade_rebuilds_only_codex_once() -> Result<(), String> {
+        let home = scratch_dir("codex-v130-compaction");
+        let codex = home.join(".codex");
+        let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+        let path = write_codex_rollout(&codex, &workspace, "compact")?;
+        let header = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, header + r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"/compact"}]}}
+{"type":"response_item","payload":{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"keptanswer"}],"internal_chat_message_metadata_passthrough":{"turn_id":"B"}}}
+{"type":"token_usage_record","payload":{"turn_id":"B","response_id":"r2"}}
+{"type":"compacted","payload":{"turn_id":"other","message":"contextprefix\nkeptanswer","compaction_response_id":"r2","latest_token_usage_record":{"turn_id":"B","response_id":"r2"}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"nextquestion"}]}}
+"#).unwrap();
+        let pi = home.join(".pi/agent/sessions/ws");
+        std::fs::create_dir_all(&pi).unwrap();
+        let pi_header = serde_json::json!({"type":"session","id":"pi","cwd":workspace});
+        let pi_summary = serde_json::json!({"type":"compaction","summary":"unaffectedsummary"});
+        std::fs::write(pi.join("pi.jsonl"), format!("{pi_header}\n{pi_summary}\n")).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        assert_eq!(super::super::search::index_pending(&db)?, 2);
+        // Seed v1.3.0 state without touching either native file or stat stamp.
+        db.0.lock().execute_batch(
+            "UPDATE meta SET value='1' WHERE key='compaction_version';
+             UPDATE sessions SET message_count=3, preview='', custom_title='custom' WHERE engine='codex';
+             DELETE FROM session_messages WHERE engine='codex' AND seq=3;
+             UPDATE session_messages SET role='__compact_summary__' WHERE engine='codex' AND seq=2;
+             UPDATE session_messages SET seq=3 WHERE engine='codex' AND seq=4;
+             UPDATE fts_state SET version='3';"
+        ).unwrap();
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        assert_eq!(super::super::search::index_pending(&db)?, 1);
+        let meta = super::super::reader::session_meta_by_id(&db, "codex", "compact")?.unwrap();
+        assert_eq!((meta.message_count, meta.preview.as_str()), (4, "keptanswer"));
+        assert_eq!(meta.custom_title.as_deref(), Some("custom"));
+        // Search returns one best row per session. Check each role separately.
+        for (query, role) in [("keptanswer", "assistant"), ("contextprefix", "__compact_summary__")] {
+            let page = super::super::search::search(&db, query, None, None)?;
+            assert_eq!(page.hits.len(), 1);
+            assert_eq!(page.hits[0].role, role);
+        }
+        let seq: i64 = db.0.lock().query_row(
+            "SELECT seq FROM session_messages WHERE engine='codex' AND text='nextquestion'",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(seq, 4);
+        assert_eq!(scan_with(&db, || {})?.reparsed, 0);
+        assert_eq!(super::super::search::index_pending(&db)?, 0);
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+        Ok(())
     }
 
     #[test]

@@ -150,6 +150,7 @@ export function createMessagingActions(
   ChatStore,
   | "send"
   | "respondToGrant"
+  | "respondToToolPermission"
   | "respondToPlanReview"
   | "resumePlanReview"
   | "respondToQuestion"
@@ -198,8 +199,8 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
-  ) {
-    if (!prompt.trim() && images.length === 0) return;
+  ): Promise<boolean> {
+    if (!prompt.trim() && images.length === 0) return false;
     const composerText = prompt;
     prompt = normalizeWindowsFileMentions(prompt);
     // A pinned bot's assembled prompt rides along as a tail block the
@@ -238,7 +239,7 @@ export function createMessagingActions(
         // send the bare text.
         try {
           const resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
           const block = buildBotBlock({
             name: resolved.name,
             icon: resolved.icon ?? undefined,
@@ -249,7 +250,7 @@ export function createMessagingActions(
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
           prompt += `\n\n${block}`;
         } catch {
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
           clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
           agentResolveError = i18n.t("chat.agentUnavailable");
         }
@@ -257,7 +258,7 @@ export function createMessagingActions(
         const bot = botById(selectedBot.id);
         if (bot) {
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
-          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return;
+          if (!selectionIsCurrent() || (options?.isCurrent && !options.isCurrent())) return false;
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block, tab.engine);
           prompt += `\n\n${block}`;
         } else {
@@ -268,7 +269,7 @@ export function createMessagingActions(
         }
       }
     }
-    if (options?.isCurrent && !options.isCurrent()) return;
+    if (options?.isCurrent && !options.isCurrent()) return false;
     const engine = tab.engine;
     // A plugin's fresh run must never share the composer's pending state,
     // even while the backend has not assigned its native id.
@@ -276,7 +277,7 @@ export function createMessagingActions(
     const isolatedId = independent ? newId() : null;
     const key = isolatedId ? `run:${isolatedId}` : sessionKey(engine, tab.sessionId, tab.workspacePath);
     const session = get().bySession[key];
-    if (get().forkingByKey[key]) return;
+    if (get().forkingByKey[key]) return false;
     const useRewind = options?.allowRewindContext !== false;
     const continuation = useRewind && tab.sessionId === null ? session?.continuation : undefined;
     const rewindAttachments = useRewind && Boolean(session?.rewindAttachments);
@@ -286,7 +287,7 @@ export function createMessagingActions(
       const error = i18n.t(sizeError);
       patchSession(set, key, { error });
       if (options?.onStarted) throw new Error(error);
-      return;
+      return false;
     }
     if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
       throw new Error("session_busy: the session is already running or loading");
@@ -300,7 +301,7 @@ export function createMessagingActions(
       : null;
     if (cuaRefusal) {
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
-      return;
+      return false;
     }
     options?.onAccepted?.();
     // Resolve BEFORE the optimistic rows land: the patch below writes
@@ -457,7 +458,7 @@ export function createMessagingActions(
         occurredAt: new Date().toISOString(),
       };
       await runBeforeSwitch(switchEvent);
-      if (abandonedDuringPreparation()) return;
+      if (abandonedDuringPreparation()) return false;
     }
     const scope = sessionContributionScope(engine, isolatedId ?? tab.sessionId, tab.workspacePath);
     const beforeTurn = await collectBeforeTurnContributions({
@@ -468,7 +469,7 @@ export function createMessagingActions(
       workspace,
       occurredAt: new Date().toISOString(),
     });
-    if (abandonedDuringPreparation()) return;
+    if (abandonedDuringPreparation()) return false;
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -587,10 +588,10 @@ export function createMessagingActions(
       if (evictedPending && result.sessionId) {
         terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
       }
-      if (terminal && pendingSends.get(key) !== pendingSend) return;
+      if (terminal && pendingSends.get(key) !== pendingSend) return false;
       if (evictedPending && get().openTabs.some(t =>
         sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return;
+      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return false;
       // A turn that settled while invoke was pending still needs the adoption
       // when its session announcement never arrived (an older backend, or a
       // done that carried the id silently): without it the tab stays pending
@@ -764,27 +765,30 @@ export function createMessagingActions(
         // A replacement may already own the same native session. Only the
         // immutable run id belongs to this late acknowledgement.
         await ipc.interruptSession(result.runId).catch(() => false);
+        return false;
       }
+      return pendingSends.get(key) === pendingSend;
     } catch (error) {
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
-      if (settledRuns.has(requestedRunId)) return;
+      if (settledRuns.has(requestedRunId)) return false;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
       const detail = errorText(error);
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
         : conflict ? i18n.t("chat.followupChanged")
         : detail === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
         : detail === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge")
-        : String(error);
+        : recoveryFailed ? detail : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);
@@ -798,7 +802,7 @@ export function createMessagingActions(
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+          if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
@@ -806,6 +810,7 @@ export function createMessagingActions(
         }
       }
       if (options?.onStarted) throw error;
+      return false;
     } finally {
       releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
@@ -829,7 +834,9 @@ export function createMessagingActions(
     messageId: string;
     openTabGeneration: number;
   };
-  const drainRequested = new Map<string, DeferredSendNow>();
+  const drainRequested = new Map<string, DeferredSendNow & {
+    resolve: (result: boolean | PromiseLike<boolean>) => void;
+  }>();
 
   /** A deferred send-now belongs to one queued message and one open-tab
    *  generation. closeTab bumps queuePreparationVersions, while a focus switch
@@ -845,19 +852,22 @@ export function createMessagingActions(
   }
 
   /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string) {
+  function drainQueue(key: string, expectedId?: string): false | Promise<boolean> {
     const s = get();
     const session = s.bySession[key];
-    if (drainingQueue.has(key) || !session || session.streaming || session.queue.length === 0) return;
+    if (drainingQueue.has(key) || !session || session.streaming || session.queue.length === 0) return false;
+    // Stop awaits native IPC. A removal or reorder during that wait must
+    // never turn a specific "send now" click into a different send.
+    if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
-    if (!tab) return;
+    if (!tab) return false;
     const [head] = session.queue;
     const preparationVersion = queuePreparationVersions.get(key) ?? 0;
     drainingQueue.add(key);
     let accepted = false;
-    void sendPrompt(tab, head.text, head.images, {
+    return sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
       isCurrent: () => {
         if (accepted) return true;
@@ -872,6 +882,8 @@ export function createMessagingActions(
       onAccepted: () => {
         accepted = true;
         drainingQueue.delete(key);
+        drainRequested.get(key)?.resolve(false);
+        drainRequested.delete(key);
         set((prev) => {
           const current = prev.bySession[key] ?? EMPTY_SESSION;
           return { bySession: { ...prev.bySession, [key]: {
@@ -880,15 +892,12 @@ export function createMessagingActions(
         });
       },
     }).finally(() => {
-      if (accepted) {
-        drainRequested.delete(key);
-        return;
-      }
+      if (accepted) return;
       drainingQueue.delete(key);
       const request = drainRequested.get(key);
       drainRequested.delete(key);
-      if (request && deferredSendNowIsCurrent(key, request)) {
-        drainQueue(key);
+      if (request) {
+        request.resolve(deferredSendNowIsCurrent(key, request) && drainQueue(key, request.messageId));
       }
     });
   }
@@ -1052,7 +1061,7 @@ const acceptedSession = await sessionStop;
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
-      if (session) await sendPrompt(session, prompt, images, options);
+      return session ? sendPrompt(session, prompt, images, options) : false;
     },
 
     respondToGrant: async (key, seq, accept) => {
@@ -1140,6 +1149,21 @@ const acceptedSession = await sessionStop;
       });
     },
 
+    respondToToolPermission: async (key, runId, requestId, allow) => {
+      const pending = () => get().bySession[key]?.messages.some(({ question }) =>
+        question?.permission && question.runId === runId &&
+        question.requestId === requestId && question.status === "pending",
+      );
+      if (!pending()) return;
+      // Only the host's settlement confirms a decision, including replies
+      // from another window and timeouts while this client was submitting.
+      try {
+        await ipc.answerQuestion(runId, requestId, allow === true ? { decision: "allow" } : null);
+      } catch (error) {
+        if (pending()) patchSession(set, key, { error: errorText(error) });
+      }
+    },
+
     respondToQuestion: async (key, seq, answers) => {
       const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
@@ -1147,17 +1171,9 @@ const acceptedSession = await sessionStop;
         !message ||
         message.role !== "question" ||
         !question ||
+        question.permission ||
         question.status !== "pending"
       ) {
-        return;
-      }
-      if (question.permission) {
-        try {
-          await ipc.answerQuestion(question.runId, question.requestId, answers);
-        } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
-          if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
-        }
         return;
       }
       // A multi-select round is answered through the CLI's free-form row, whose
@@ -1189,18 +1205,18 @@ const acceptedSession = await sessionStop;
 
     resendLastUser: async (key) => {
       const s = get();
-      if (s.streamingByKey[key]) return; // a turn is already running
+      if (s.streamingByKey[key]) return false; // a turn is already running
       const messages = s.bySession[key]?.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
-      if (!lastUser) return;
+      if (!lastUser) return false;
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-        ) ?? s.active;
-      if (tab)
-        await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: computerUseRows.has(lastUser),
-        });
+        ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
+      if (!tab) return false;
+      return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
+        computerUse: computerUseRows.has(lastUser),
+      });
     },
 
     queueMessage: (text, images, options, target) => {
@@ -1297,10 +1313,10 @@ const acceptedSession = await sessionStop;
      *  settle. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
-      if (!targetKey) return;
+      if (!targetKey) return false;
       const session = get().bySession[targetKey];
       const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session) return;
+      if (!item || !session) return false;
       // A drain may be preparing an older head (for example resolving its
       // assistant preset) while streaming is already false. Preserve this
       // explicit send-now request, bound to the selected message and the
@@ -1311,7 +1327,6 @@ const acceptedSession = await sessionStop;
         messageId: id,
         openTabGeneration: queuePreparationVersions.get(targetKey) ?? 0,
       };
-      if (drainingQueue.has(targetKey)) drainRequested.set(targetKey, request);
       const running = session.streaming;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
@@ -1327,7 +1342,14 @@ const acceptedSession = await sessionStop;
         };
       });
       if (running) await interruptByKey(targetKey);
-      if (deferredSendNowIsCurrent(targetKey, request)) drainQueue(targetKey);
+      if (!deferredSendNowIsCurrent(targetKey, request)) return false;
+      if (drainingQueue.has(targetKey)) {
+        const { promise, resolve } = Promise.withResolvers<boolean>();
+        drainRequested.get(targetKey)?.resolve(false);
+        drainRequested.set(targetKey, { ...request, resolve });
+        return promise;
+      }
+      return drainQueue(targetKey, id);
     },
 
     interrupt: async (target, runId) => {

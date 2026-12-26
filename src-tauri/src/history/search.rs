@@ -22,12 +22,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{parse_session_file, parse_ts_ms_str};
+use super::parse_ts_ms_str;
+#[cfg(test)]
+use super::parse_session_file;
 
 /// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
-/// and filters accepted internal frames from summaries. Old stamps stay
-/// valid for unaffected sessions (see PENDING_FROM).
-const INDEX_VERSION: &str = "3";
+/// and filters accepted internal frames from summaries. v4 corrects Codex
+/// summary/answer pairing across turn boundaries. v5 restores Codex
+/// function/custom tool calls, whose rows the old extractor dropped.
+/// Old stamps stay valid for unaffected sessions (see PENDING_FROM).
+pub(super) const INDEX_VERSION: &str = "5";
 
 /// Stamp written when a session's file cannot be parsed. Bound to
 /// INDEX_VERSION, so an index-format upgrade retries every failure once;
@@ -100,14 +104,16 @@ const PENDING_FROM: &str = "
     FROM sessions s
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
-       OR (f.version NOT IN (?1, ?2) AND (
-              f.version NOT IN ('1', 'failed:1', '2', 'failed:2')
-              OR s.engine IN ('pi', 'omp', 'codex')
-              OR (s.engine='claude' AND EXISTS (
-                  SELECT 1 FROM accepted_internal_frames a
-                  WHERE a.engine=s.engine AND a.session_id=s.session_id
-              ))
-          ))
+       OR (f.version NOT IN (?1, ?2) AND CASE
+              WHEN f.version IN ('4', 'failed:4') THEN s.engine='codex'
+              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
+                  s.engine IN ('pi', 'omp', 'codex')
+                  OR (s.engine='claude' AND EXISTS (
+                      SELECT 1 FROM accepted_internal_frames a
+                      WHERE a.engine=s.engine AND a.session_id=s.session_id
+                  ))
+              ELSE 1 END)
        OR f.file_size != s.file_size
        OR f.file_mtime_ms != s.file_mtime_ms";
 
@@ -229,6 +235,13 @@ fn stamp_failure(db: &crate::db::Db, row: &PendingSession) -> Result<(), String>
 /// (e.g. deleted transcript) neither retries nor counts as pending until
 /// its stat moves.
 fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
+    // Until the scanner can identify this rollout, a damaged header could
+    // parse as an empty session and erase the last good index. Its real
+    // mtime will requeue the session as soon as a scan succeeds.
+    if row.engine == "codex" && row.file_mtime_ms == -1 {
+        stamp_failure(db, row)?;
+        return Ok(false);
+    }
     // Index the same text the reader shows: parse with this session's accepted
     // internal frames, so hidden frames stay out of the index (an empty set
     // would re-reveal every frame the capture validator hid). The signature
@@ -241,7 +254,7 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // summary (#1618). Other engines keep the cheap empty-session guard.
     let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
     let parsed = if parse_file {
-        match parse_session_file(&row.engine, Path::new(&row.file_path), &accepted_frames) {
+        match super::extract::parse_for_index(&row.engine, Path::new(&row.file_path), &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
                 eprintln!(
@@ -611,7 +624,7 @@ const VISIBLE_INDEXED_ROW: &str = "(
     OR EXISTS (
         SELECT 1 FROM fts_state f
         WHERE f.engine=m.engine AND f.session_id=m.session_id
-          AND (f.version=?1 OR (m.role='assistant' AND f.version IN ('1', '2')))
+          AND (f.version=?1 OR (f.version IN ('3', '4') AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
     )
     OR instr(m.text, '<CCGUI_INTERNAL_')=0
 )";

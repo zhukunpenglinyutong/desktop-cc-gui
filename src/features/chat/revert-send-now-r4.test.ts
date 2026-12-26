@@ -88,8 +88,9 @@ function resetStore() {
 }
 
 async function startPendingHead() {
-  await useChatStore.getState().sendQueuedNow("A", KEY);
+  const sending = useChatStore.getState().sendQueuedNow("A", KEY);
   await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledTimes(1));
+  return { sending };
 }
 
 function resolvedPreset() {
@@ -102,8 +103,8 @@ describe("deferred sendQueuedNow ownership", () => {
   it("does not send B after the session tab is closed and reopened", async () => {
     const pending = pendingPreset();
     try {
-      await startPendingHead();
-      await useChatStore.getState().sendQueuedNow("B", KEY);
+      const { sending } = await startPendingHead();
+      const deferred = useChatStore.getState().sendQueuedNow("B", KEY);
       expect(useChatStore.getState().bySession[KEY].queue.map((item) => item.id)).toEqual(["B", "A", "C"]);
 
       useChatStore.getState().closeTab(TAB.engine, TAB.sessionId, WS);
@@ -112,6 +113,8 @@ describe("deferred sendQueuedNow ownership", () => {
       expect(useChatStore.getState().openTabs).toContainEqual(TAB);
 
       pending.resolve(resolvedPreset());
+      expect(await sending).toBe(false);
+      expect(await deferred).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 0));
       await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -126,13 +129,15 @@ describe("deferred sendQueuedNow ownership", () => {
   it("does not fall through to C after B and A are removed", async () => {
     const pending = pendingPreset();
     try {
-      await startPendingHead();
-      await useChatStore.getState().sendQueuedNow("B", KEY);
+      const { sending } = await startPendingHead();
+      const deferred = useChatStore.getState().sendQueuedNow("B", KEY);
       useChatStore.getState().removeQueued("B", KEY);
       useChatStore.getState().removeQueued("A", KEY);
       expect(useChatStore.getState().bySession[KEY].queue.map((item) => item.id)).toEqual(["C"]);
 
       pending.resolve(resolvedPreset());
+      expect(await sending).toBe(false);
+      expect(await deferred).toBe(false);
       await new Promise((resolve) => setTimeout(resolve, 0));
       await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -148,11 +153,13 @@ describe("deferred sendQueuedNow ownership", () => {
     const pending = pendingPreset();
     const otherTab = { engine: "claude", sessionId: "s-2", workspacePath: WS };
     try {
-      await startPendingHead();
-      await useChatStore.getState().sendQueuedNow("B", KEY);
+      const { sending } = await startPendingHead();
+      const deferred = useChatStore.getState().sendQueuedNow("B", KEY);
       useChatStore.setState({ openTabs: [TAB, otherTab], active: otherTab });
 
       pending.resolve(resolvedPreset());
+      expect(await sending).toBe(false);
+      expect(await deferred).toBe(true);
       await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
       await new Promise((resolve) => setTimeout(resolve, 0));
 

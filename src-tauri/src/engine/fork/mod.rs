@@ -252,7 +252,7 @@ const MAX_FORK_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 /// 明文转录本（Claude / Codex）直接看 `metadata().len()`——基本不碰文件内容，是最
 /// 廉价的入口检查；拿不到元信息时不放行也不误拒，报错让人看到问题。
 ///
-/// **压缩转录本（dsh 的 zstd）必须看解码后的字节数**：`metadata()` 给的是压缩后
+/// **压缩转录本（dsh 和 Codex 的 zstd）必须看解码后的字节数**：`metadata()` 给的是压缩后
 /// 大小（实测压缩比约 2.7×），拿它比 64 MiB 等于把真实上限放宽到 ~170 MiB，而这条
 /// 路径上会把源文件解码好几遍（解析、数锚点、找 `turn/end`、复制前缀）。
 /// 这里流式解码到上限即停，代价是一次**有界**读取，不是整份解码。
@@ -265,22 +265,24 @@ fn ensure_fork_source_within_limit(
     if let Some(source) = crate::history::reader::session_meta_by_id(db, engine, session_id)?
         .filter(|source| crate::history::stat_signature(Path::new(&source.file_path)).is_some())
     {
-        return validate_fork_source_size(Path::new(&source.file_path), for_revert);
+        return validate_fork_source_size(engine, Path::new(&source.file_path), for_revert);
     }
     crate::history::scanner::index_discovered_session(db, engine, session_id, None, |path| {
-        validate_fork_source_size(path, for_revert)
+        validate_fork_source_size(engine, path, for_revert)
     })?.ok_or_else(|| {
         if for_revert { NATIVE_UNAVAILABLE.into() } else { format!("session not found: {engine}/{session_id}") }
     })?;
     Ok(())
 }
 
-fn validate_fork_source_size(path: &Path, for_revert: bool) -> Result<(), String> {
+fn validate_fork_source_size(engine: &str, path: &Path, for_revert: bool) -> Result<(), String> {
     let compressed_bytes = std::fs::metadata(path)
         .map_err(|e| format!("读取源会话大小失败({}): {e}", path.display()))?
         .len();
-    let bytes = if path.extension().is_some_and(|ext| ext == "zstd") {
-        decompressed_len_bounded(path).unwrap_or(compressed_bytes)
+    let bytes = if engine == "dsh"
+        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path))
+    {
+        decompressed_len_bounded(engine, path)?
     } else {
         compressed_bytes
     };
@@ -296,25 +298,11 @@ fn validate_fork_source_size(path: &Path, for_revert: bool) -> Result<(), String
 }
 
 /// 流式解码到上限就停的字节计数（只给压缩转录本用，见调用处）。
-///
-/// 返回 `None` 表示解码不出来（文件损坏 / 编码器不认识）——调用方退回按压缩后
-/// 大小判断，并让真正的解析去报具体错误，而不是在这里武断拒绝。
-fn decompressed_len_bounded(path: &std::path::Path) -> Option<u64> {
-    let mut reader = crate::history::open_line_reader("dsh", path).ok()?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        match std::io::Read::read(&mut reader, &mut buf) {
-            Ok(0) => return Some(total),
-            Ok(n) => {
-                total += n as u64;
-                if total > MAX_FORK_SOURCE_BYTES {
-                    return Some(total);
-                }
-            }
-            Err(_) => return None,
-        }
-    }
+fn decompressed_len_bounded(engine: &str, path: &std::path::Path) -> Result<u64, String> {
+    use std::io::Read;
+    let reader = crate::history::open_line_reader(engine, path)?;
+    std::io::copy(&mut reader.take(MAX_FORK_SOURCE_BYTES + 1), &mut std::io::sink())
+        .map_err(|e| format!("读取源会话大小失败({}): {e}", path.display()))
 }
 
 /// `at` 为 `None` 表示 tip 分叉（分叉点是来源会话末尾的完整轮次边界）。
