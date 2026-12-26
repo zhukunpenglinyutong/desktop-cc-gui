@@ -179,7 +179,7 @@ describe("ConversationFooter 附件编辑", () => {
 describe("ConversationFooter 自动压缩续接", () => {
   it("阈值压缩后的继续消息明确标记为自动发送", async () => {
     useChatStore.setState({ compactContext: vi.fn(async () => {}) });
-    const sendSpy = vi.spyOn(useChatStore.getState(), "send").mockResolvedValue(undefined);
+    const sendSpy = vi.spyOn(useChatStore.getState(), "send").mockResolvedValue(true);
     await act(async () => root.render(<ConversationFooter {...footerProps()} />));
     expect(sendSpy).toHaveBeenCalledWith(
       i18n.t("chat.autoCompactResume"), [], { sendSource: "autoResume" }, TAB_A,

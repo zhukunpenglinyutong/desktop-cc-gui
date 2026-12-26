@@ -231,6 +231,8 @@ export interface Workspace {
 export interface WorktreeMeta {
   branch: string;
   baseRef?: string;
+  /** 创建时实际检出的提交。旧记录和 PR 工作区没有此字段。 */
+  baseCommit?: string;
   prNumber?: number;
   prTitle?: string;
   prUrl?: string;
@@ -665,6 +667,7 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  thinkingDefaultCollapsed?: boolean | null;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
    *  (default), true = keep per-reply metadata visible under completed replies. */
   alwaysShowReplyDetails?: boolean | null;
@@ -1300,6 +1303,10 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
+  /** Local Codex executable selected for this probe. */
+  executablePath?: string | null;
+  bundled?: boolean;
+  probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
   installed: boolean;
   localVersion: string | null;
   latestVersion: string | null;
@@ -2384,8 +2391,8 @@ export const ipc = {
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
   dshHostStop: () => invoke<{ ok: boolean }>("dsh_host_stop"),
   // managed-CLI lifecycle (CLI 管理 header: version probe + install/update)
-  cliVersionStatus: (engine: string) =>
-    invoke<CliVersionStatus>("cli_version_status", { engine }),
+  cliVersionStatus: (engine: string, refreshPaths = false) =>
+    invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>

@@ -1516,6 +1516,11 @@ function onError(
 }
 
 function localizedEngineError(message: string): string {
+  if (message.startsWith("CCGUI_CODEX_CLI_NOT_FOUND:")) return i18n.t("chat.codexCliNotFound");
+  const codexSpawn = "failed to spawn codex app-server: ";
+  if (message.startsWith(codexSpawn)) {
+    return i18n.t("chat.codexLaunchFailed", { detail: message.slice(codexSpawn.length) });
+  }
   if (message.startsWith("CCGUI_CODEX_MANUAL_UNAVAILABLE")) return i18n.t("chat.codexManualUnavailable");
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");

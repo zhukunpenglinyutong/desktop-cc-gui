@@ -146,6 +146,8 @@ function useGeneralSettingsState() {
   // screen values with the older snapshot it sent.
   const save = (patch: Partial<AppSettings>) => {
     const revision = patch.alwaysShowReplyDetails == null ? null : ++replyDetailsRevision;
+    const thinkingRevision = patch.thinkingDefaultCollapsed == null ? null : useChatStore.getState().thinkingDefaultRevision;
+    const autoRevision = patch.thinkingAutoCollapse == null ? null : useChatStore.getState().thinkingAutoRevision;
     generalWrites = generalWrites.then(async () => {
       let latest = settings;
       try {
@@ -155,7 +157,7 @@ function useGeneralSettingsState() {
         return true;
       } catch (e) {
         setError(String(e));
-        if (revision != null) {
+        if (revision != null || thinkingRevision != null || autoRevision != null) {
           // Native validation can report a warning after committing the
           // sanitized settings. Re-read before rolling back the chat view.
           try {
@@ -167,6 +169,16 @@ function useGeneralSettingsState() {
             const value = latest?.alwaysShowReplyDetails === true;
             setSettings((current) => current && { ...current, alwaysShowReplyDetails: value });
             useChatStore.getState().setAlwaysShowReplyDetails(value);
+          }
+          if (thinkingRevision === useChatStore.getState().thinkingDefaultRevision) {
+            const value = latest?.thinkingDefaultCollapsed === true;
+            setSettings((current) => current && { ...current, thinkingDefaultCollapsed: value });
+            useChatStore.getState().setThinkingDefaultCollapsed(value);
+          }
+          if (autoRevision === useChatStore.getState().thinkingAutoRevision) {
+            const value = latest?.thinkingAutoCollapse ?? true;
+            setSettings((current) => current && { ...current, thinkingAutoCollapse: value });
+            useChatStore.getState().setThinkingAutoCollapse(value);
           }
         }
         return false;
@@ -257,6 +269,12 @@ function useGeneralSettingsState() {
     setSettings({ ...settings, thinkingAutoCollapse: autoCollapse });
     useChatStore.getState().setThinkingAutoCollapse(autoCollapse);
     void save({ thinkingAutoCollapse: autoCollapse });
+  };
+  const onThinkingDefaultCollapsedChange = (collapsed: boolean) => {
+    if (!settings) return;
+    setSettings({ ...settings, thinkingDefaultCollapsed: collapsed });
+    useChatStore.getState().setThinkingDefaultCollapsed(collapsed);
+    void save({ thinkingDefaultCollapsed: collapsed });
   };
   const onAlwaysShowReplyDetailsChange = (alwaysShow: boolean) => {
     if (!settings) return;
@@ -395,6 +413,7 @@ function useGeneralSettingsState() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onThinkingDefaultCollapsedChange,
     onAlwaysShowReplyDetailsChange,
     typographyBusy,
     onTypographyChange,
@@ -886,6 +905,7 @@ function BehaviorCard({
   settings,
   onSendShortcutChange,
   onThinkingAutoCollapseChange,
+  onThinkingDefaultCollapsedChange,
   onAlwaysShowReplyDetailsChange,
   onNotificationPrefChange,
   onPromptSuggestionsChange,
@@ -894,6 +914,7 @@ function BehaviorCard({
   settings: AppSettings;
   onSendShortcutChange: (key: Key | null) => void;
   onThinkingAutoCollapseChange: (autoCollapse: boolean) => void;
+  onThinkingDefaultCollapsedChange: (collapsed: boolean) => void;
   onAlwaysShowReplyDetailsChange: (alwaysShow: boolean) => void;
   onNotificationPrefChange: (patch: Partial<AppSettings>) => void;
   onPromptSuggestionsChange: (value: boolean) => Promise<void>;
@@ -920,6 +941,19 @@ function BehaviorCard({
                 : "settings.sendShortcutCmdEnterCtrl")}
             </SelectItem>
           </Select>
+        </SettingsRow>
+
+        <SettingsRow
+          anchor="thinkingDefaultCollapsed"
+          label={t("settings.thinkingDefaultCollapsed")}
+          description={t("settings.thinkingDefaultCollapsedDesc")}
+        >
+          <Switch
+            size="sm"
+            aria-label={t("settings.thinkingDefaultCollapsed")}
+            isSelected={settings.thinkingDefaultCollapsed ?? false}
+            onChange={onThinkingDefaultCollapsedChange}
+          />
         </SettingsRow>
 
         <SettingsRow
@@ -1064,6 +1098,7 @@ export function GeneralSection() {
     onThreadLimitKeyDown,
     onSendShortcutChange,
     onThinkingAutoCollapseChange,
+    onThinkingDefaultCollapsedChange,
     onAlwaysShowReplyDetailsChange,
     onWideLayoutChange,
     fontBusy,
@@ -1109,6 +1144,7 @@ export function GeneralSection() {
           settings={settings}
           onSendShortcutChange={onSendShortcutChange}
           onThinkingAutoCollapseChange={onThinkingAutoCollapseChange}
+          onThinkingDefaultCollapsedChange={onThinkingDefaultCollapsedChange}
           onAlwaysShowReplyDetailsChange={onAlwaysShowReplyDetailsChange}
           onNotificationPrefChange={onNotificationPrefChange}
           onPromptSuggestionsChange={onPromptSuggestionsChange}

@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import ArrowUp from "lucide-react/dist/esm/icons/arrow-up";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import { Button } from "@/components/base/buttons/button";
+import { useImeComposition } from "@/hooks/use-ime-composition";
 import { cx } from "@/utils/cx";
 import { sendMissionMessage } from "../ai-orchestrator";
 import { usesOnlySimulatedCapabilities } from "../engine/validator";
@@ -26,6 +27,7 @@ export function ConversationPane() {
     }),
   );
   const [input, setInput] = useState("");
+  const { ownsKey, inputProps } = useImeComposition();
   const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -166,12 +168,14 @@ export function ConversationPane() {
             </label>
             <textarea
               id="mission-chat-input"
+              {...inputProps}
               value={input}
               maxLength={1600}
               rows={3}
               disabled={generating}
               onChange={(event) => setInput(event.target.value)}
               onKeyDown={(event) => {
+                if (ownsKey(event.nativeEvent)) return;
                 if (event.key === "Enter" && !event.shiftKey) {
                   event.preventDefault();
                   submit();
