@@ -334,7 +334,7 @@ impl ClaudeEngine {
                         }
                         if let Some(name) = block["name"].as_str() {
                             let file = block.pointer("/input/file_path").and_then(Value::as_str);
-                            out.push(super::events::agent_activity(parent, name, file));
+                            out.push(super::events::agent_activity(parent.trim(), name, file));
                         }
                     }
                 }
@@ -2567,14 +2567,11 @@ mod tests {
             .any(|w| w == ["--permission-mode", "acceptEdits"]));
     }
 
-    /// 子代理（`parent_tool_use_id` 非空）的流事件不属于主轮次：不得产出
-    /// delta / 工具行 / 模型报告，否则后台 subagent 会把已落定的主轮次重新
-    /// 拉回 streaming，并把它的工具输出混进主时间线（issue #1641）。
     #[test]
     fn subagent_activity_only_exposes_tool_and_basename() {
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&serde_json::json!({
-            "type":"assistant","parent_tool_use_id":"parent",
+            "type":"assistant","parent_tool_use_id":" parent ",
             "message":{"content":[{"type":"tool_use","name":"Read",
                 "input":{"file_path":"/private/example.ts"}}]}
         }).to_string(), &mut out);
@@ -2582,6 +2579,9 @@ mod tests {
             if call_id == "parent" && action == "Read · example.ts"));
     }
 
+    /// 子代理（`parent_tool_use_id` 非空）的流事件不属于主轮次：不得产出
+    /// delta / 工具行 / 模型报告，否则后台 subagent 会把已落定的主轮次重新
+    /// 拉回 streaming，并把它的工具输出混进主时间线（issue #1641）。
     #[test]
     fn subagent_stream_lines_are_ignored() {
         let agent = "toolu_subagent_parent";

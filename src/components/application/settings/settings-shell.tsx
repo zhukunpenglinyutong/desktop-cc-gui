@@ -27,7 +27,7 @@ import {
   needsWindowsCaptionControls,
   useTitlebarStyle,
 } from "@/features/settings/titlebar";
-import { IS_MAC } from "@/lib/platform";
+import { IS_MAC, isWeb } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
 import { isImeKey, useImeComposition } from "@/hooks/use-ime-composition";
@@ -871,7 +871,7 @@ export function SettingsShell({
   const titlebarStyle = useTitlebarStyle();
   const customControls = needsWindowControls(titlebarStyle);
   const windowsCaption = needsWindowsCaptionControls(titlebarStyle);
-  const trafficLightInset = IS_MAC || customControls;
+  const trafficLightInset = (IS_MAC && !isWeb) || customControls;
   const { t, i18n } = useTranslation();
   const firstKey = groups[0]?.items[0]?.key ?? "general";
   // The page renders above any surface, including the native browser
@@ -1012,10 +1012,18 @@ export function SettingsShell({
       aria-label={ariaLabel}
       className={cx(
         "fixed inset-0 z-100 m-0 flex h-full max-h-none w-full max-w-none flex-col border-0 bg-background-full p-0 md:flex-row",
+        // Desktop zoom can put the window below md. Reserve the caption
+        // strip above the horizontal navigation instead of covering its tabs.
+        (windowsCaption || trafficLightInset) && "max-md:pt-9",
         "transition-opacity duration-200 ease-out",
         entered ? "opacity-100" : "opacity-0",
       )}
     >
+      {(windowsCaption || trafficLightInset) && (
+        <div data-tauri-drag-region="deep" className="absolute inset-x-0 top-0 flex h-9 items-center px-3 md:hidden">
+          {customControls && <WindowControls />}
+        </div>
+      )}
       <SettingsRail
         ariaLabel={ariaLabel}
         customControls={customControls}

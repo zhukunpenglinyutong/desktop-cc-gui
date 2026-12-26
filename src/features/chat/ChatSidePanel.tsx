@@ -39,6 +39,7 @@ export function ChatSidePanel({
   return (
     <div
       ref={panelRef}
+      {...(panelCollapsed || panelWidth === 0 ? { inert: "" } : {})}
       className={cx(
         overlay
           ? "absolute inset-y-0 right-0 z-20 max-w-full rounded-l-2xl shadow-xl"

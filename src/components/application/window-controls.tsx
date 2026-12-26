@@ -14,23 +14,33 @@ function useWindowCaptions() {
     let win: ReturnType<typeof getCurrentWindow>;
     try {
       win = getCurrentWindow();
-    } catch {
+    } catch (error) {
+      console.error("Failed to access the current window", error);
       return;
     }
     let alive = true;
+    let revision = 0;
     const refresh = () => {
+      const current = ++revision;
       win
         .isMaximized()
         .then((max) => {
-          if (alive) setMaximized(max);
+          if (alive && current === revision) setMaximized(max);
         })
-        .catch(() => {});
+        .catch((error) => console.error("Failed to read window state", error));
     };
-    refresh();
-    const unlisten = win.onResized(refresh);
+    let unlisten: (() => void) | undefined;
+    void win.onResized(refresh).then((stop) => {
+      if (!alive) return stop();
+      unlisten = stop;
+      refresh();
+    }).catch((error) => {
+      console.error("Failed to subscribe to window resize", error);
+      if (alive) refresh();
+    });
     return () => {
       alive = false;
-      unlisten.then((fn) => fn()).catch(() => {});
+      unlisten?.();
     };
   }, []);
 

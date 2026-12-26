@@ -165,18 +165,22 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
       preview = resizedWidth(target, startWidth, e.clientX - startX, { min: dragMin, max: dragMax });
       paint(preview);
     };
-    const onEnd = (e: PointerEvent) => {
-      if (e.pointerId !== pointerId) return;
-      if (separator.isConnected) {
-        if (e.type === "pointercancel") paint(currentWidth);
-        else commitWidth(target, currentWidth, preview);
-      }
+    const cancel = () => {
+      if (separator.isConnected) paint(currentWidth);
       setDrag(null);
     };
+    const onEnd = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      if (e.type === "pointercancel") return cancel();
+      if (separator.isConnected) commitWidth(target, currentWidth, preview);
+      setDrag(null);
+    };
+    window.addEventListener("blur", cancel);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);
     return () => {
+      window.removeEventListener("blur", cancel);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);

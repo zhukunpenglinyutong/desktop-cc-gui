@@ -173,6 +173,31 @@ describe("applied titlebar", () => {
     expect(ipc.restartApp).not.toHaveBeenCalled();
   });
 
+  it("includes a revert queued while Restart Now is waiting for an earlier save", async () => {
+    startup("native");
+    await openGeneral();
+    const saving = Promise.withResolvers<void>();
+    const reverting = Promise.withResolvers<void>();
+    ipc.updateAppSettings.mockImplementationOnce(async (next) => {
+      await saving.promise;
+      saved = next;
+    }).mockImplementationOnce(async (next) => {
+      await reverting.promise;
+      saved = next;
+    });
+    try {
+      await choose("mac");
+      await press(buttons().restart);
+      await choose("native");
+      await act(async () => saving.resolve());
+      expect(ipc.restartApp).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => { saving.resolve(); reverting.resolve(); });
+    }
+    expect(buttons().restart.disabled).toBe(true);
+    expect(ipc.restartApp).not.toHaveBeenCalled();
+  });
+
   it("rolls back a failed write but recognizes a committed write with a warning", async () => {
     startup("integrated");
     await openGeneral();

@@ -78,7 +78,10 @@ export function ChatPanelHeader({
         // mounted so width animates in sync with the panel; stays put in
         // changes mode so its pills remain reachable.
       }
-      <div className="hidden h-full min-w-0 items-center xl:flex">
+      <div
+        className="hidden h-full min-w-0 items-center xl:flex"
+        {...(panelCollapsed ? { inert: "" } : {})}
+      >
         <div
           ref={panelHeaderRef}
           className={cx(

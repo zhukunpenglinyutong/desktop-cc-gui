@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key, KeyboardEvent } from "react";
 import { normalizeTitlebarStyle, useTitlebarStyle, type TitlebarStyle } from "./titlebar";
@@ -189,17 +189,27 @@ function useGeneralSettingsState() {
     });
   };
 
+  const restarting = useRef(false);
   const onTitlebarRestart = async () => {
+    if (restarting.current) return;
+    restarting.current = true;
     try {
-      if (pendingTitlebar) {
-        // A queued revert can make an already enabled restart unnecessary.
-        await generalWrites;
+      // A newer save can join the queue during either await, including a
+      // revert that makes this restart unnecessary.
+      for (;;) {
+        const writes = generalWrites;
+        await writes;
+        if (writes !== generalWrites) continue;
         const saved = await ipc.getAppSettings();
+        if (writes !== generalWrites) continue;
         if (normalizeTitlebarStyle(saved.titlebar) === appliedTitlebar) return;
+        break;
       }
       await ipc.restartApp();
     } catch (e) {
       setError(String(e));
+    } finally {
+      restarting.current = false;
     }
   };
 

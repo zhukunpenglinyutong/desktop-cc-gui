@@ -427,10 +427,9 @@ export function deriveAgentTaskSteps(
 ): AgentTaskStep[] {
   const turnStart = turnStartIndex(messages, observedTurn ?? latestObservedTurn(messages));
   const blockingSpawn = engine === "claude";
-  // A Codex sub-agent lives on the app-server of its turn, which the host
-  // tears down when the turn ends: a state still "running" after that is the
-  // last report before the teardown, not a live agent.
-  const turnScopedAgents = engine === "codex";
+  // Claude calls block their turn and Codex tears down its app-server on
+  // completion. Only engines with persistent agents can outlive this boundary.
+  const turnScopedAgents = blockingSpawn || engine === "codex";
 
   // Pass 1 — one state per allocated agent. Dispatch progress supplies the
   // identity; later tool and hidden snapshots advance that identity's state.
@@ -616,10 +615,10 @@ export function deriveAgentTaskSteps(
     const isCurrentTurn = i >= turnStart;
     const turnEnded = !isCurrentTurn || !streaming;
     const explicitlySettled = message.agentSettled === true;
-    // Concurrent Claude Agent calls have distinct ids. Another tool starting
-    // settles only legacy calls without ids. A denial may have no result.
+    // An identified Claude call ends on its own result, denial or turn
+    // boundary. A sibling's output can interleave with a still-running call.
     const settled = explicitlySettled || turnEnded || message.result != null ||
-      (blockingSpawn && !message.toolCallId ? i + 1 < messages.length : nextSettleRow[i] !== -1);
+      (blockingSpawn ? !message.toolCallId && i + 1 < messages.length : nextSettleRow[i] !== -1);
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
 
     const info = extractSubagentTaskInfo(message);
@@ -652,10 +651,11 @@ export function deriveAgentTaskSteps(
           // A dispatch with no later reply may still be running after its turn
           // settles; only that fallback outranks the settle inference.
           : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
-      const finalState = explicitlySettled || (turnScopedAgents && turnEnded)
+      const finalState = explicitlySettled || (turnScopedAgents && turnEnded) || (blockingSpawn && settled)
         ? "complete"
         : reportedState ?? state;
-      const pending = !explicitlySettled && !previousRun && isCurrentTurn && !observed.has(runtimeId);
+      const pending = !explicitlySettled && !previousRun && isCurrentTurn && !observed.has(runtimeId)
+        && !(turnScopedAgents && finalState === "complete");
       steps.push({
         key: `${message.seq}:${runtimeId}`,
         label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,

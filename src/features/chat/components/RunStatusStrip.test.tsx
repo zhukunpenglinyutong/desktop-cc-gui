@@ -168,6 +168,20 @@ describe("RunStatusStrip", () => {
     expect(pill("子代理").textContent).toContain("1/1");
   });
 
+  it("uses the new local prompt immediately after Stop within the coalescing window", async () => {
+    const rows = [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), toolCallId: "alpha" }];
+    seed([], false);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    await act(async () => seed(rows, true));
+    expect(container.querySelector("aside")).not.toBeNull();
+    await act(async () => seed(rows, false));
+    await act(async () => seed([...rows, msg(3, "user", "next")], true));
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {

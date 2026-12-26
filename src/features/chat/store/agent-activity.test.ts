@@ -73,6 +73,18 @@ describe("applyAgentActivityBatch", () => {
     expect(applyAgentActivityBatch(next, [activity(506, "b")])[1].agentActionSeqs).toEqual([506]);
   });
 
+  it("accepts a delayed denial even after a busy sibling has rolled its receipts over", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const rows = applyAgentActivityBatch([dispatch, other], Array.from({ length: 200 }, (_, i) => activity(6 + i * 2)));
+    const denial = { ...activity(7), data: { callId: "b", settled: true } };
+    const next = applyAgentActivityBatch(rows, [denial]);
+    expect(next[0]).toBe(rows[0]);
+    expect(next[1].agentSettled).toBe(true);
+    expect(applyAgentActivityBatch(next, [
+      denial, { ...denial, data: { callId: "a", settled: true } }, activity(407, "b"),
+    ])).toBe(next);
+  });
+
   it("rejects missing ownership, stale starts, wrong calls and malformed envelopes without copying", () => {
     const rows = [dispatch];
     expect(applyAgentActivityBatch(rows, [
@@ -106,6 +118,8 @@ describe("applyAgentActivityBatch", () => {
       ...dispatch, text: "spawn_agent", result: { details: { progress: [{ index: 0, id: "child", status }] } },
     });
     const action = { ...activity(6), engine: "codex" };
+    const claude = [{ ...spawn("running"), text: "Agent" }];
+    expect(applyAgentActivityBatch(claude, [activity(6)])).toBe(claude);
     for (const status of ["completed", "stopped", "errored"]) {
       const closed = [spawn(status)];
       expect(applyAgentActivityBatch(closed, [action])).toBe(closed);

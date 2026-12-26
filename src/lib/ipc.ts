@@ -131,10 +131,12 @@ export interface Message {
   toolStartSeq?: number;
   /** Explicit end without a timeline result. */
   agentSettled?: true;
+  /** Terminal receipt, retained independently of the rolling action history. */
+  agentSettledSeq?: number;
   /** Recent child labels and their matching engine seqs, only retained in memory. */
   agentActions?: string[];
   agentActionSeqs?: number[];
-  /** Bounded replay receipts for settlements and labels that have rolled off. */
+  /** Bounded replay receipts for labels that have rolled off. */
   agentRetiredSeqs?: number[];
   todos?: TodosPayload;
   ts: string | null;

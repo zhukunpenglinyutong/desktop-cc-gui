@@ -175,6 +175,22 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalWrite).not.toHaveBeenCalled();
   });
 
+  it("keeps the current editor draft when another script fails late", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    const pending = Promise.withResolvers<void>();
+    mocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    await act(async () => rightClick(buttonByLabel("检查")!));
+    await act(async () => typeInto(theTextarea(), "npm test --watch"));
+    await act(async () => pending.reject(new Error("terminal unavailable")));
+    expect(theTextarea().value).toBe("npm test --watch");
+    expect(document.body.textContent).toContain("terminal unavailable");
+  });
+
   it("persists the optional label when creating the first script", async () => {
     await render();
 

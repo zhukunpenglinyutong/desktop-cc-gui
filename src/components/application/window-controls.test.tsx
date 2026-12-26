@@ -37,6 +37,16 @@ describe.each([
     await i18n.changeLanguage(originalLanguage);
   });
 
+  it("ignores a slow initial maximization read after a resize has already reported restore", async () => {
+    await i18n.changeLanguage("en");
+    const initial = Promise.withResolvers<boolean>();
+    win.isMaximized.mockReturnValueOnce(initial.promise).mockResolvedValueOnce(true);
+    await act(async () => root.render(<Controls />));
+    await act(async () => win.onResized.mock.calls[0][0]());
+    await act(async () => initial.resolve(false));
+    expect(host.querySelector('[aria-label="Restore"]')).not.toBeNull();
+  });
+
   it.each([
     ["en", "Minimize", "Maximize", "Restore", "Close"],
     ["zh", "最小化", "最大化", "还原", "关闭"],

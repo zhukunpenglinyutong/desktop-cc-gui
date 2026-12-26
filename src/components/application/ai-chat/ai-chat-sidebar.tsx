@@ -228,6 +228,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
     <aside
       ref={rootRef}
       style={{ width }}
+      {...(width === 0 ? { inert: "" } : {})}
       className={cx(
         "flex h-full shrink-0 flex-col overflow-hidden select-none",
         flat
@@ -236,7 +237,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
         className,
       )}
     >
-      {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
+      {!flat && width > 0 && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
       <div className="flex min-h-0 w-full flex-1 flex-col gap-2 px-2 py-1.5">
         {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
 

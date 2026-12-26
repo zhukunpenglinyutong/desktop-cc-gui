@@ -189,6 +189,17 @@ describe("chat dividers", () => {
     expectRange(panel, 300, 420, 420);
   });
 
+  it("releases the divider and rolls back on window blur even if pointerup is lost", () => {
+    const [sidebar] = render();
+    pointer(sidebar, "pointerdown", 228);
+    pointer(window, "pointermove", 340);
+    act(() => { window.dispatchEvent(new Event("blur")); });
+    expectRange(sidebar, 200, 228, 480);
+    pointer(window, "pointerup", 340);
+    key(sidebar, "ArrowRight");
+    expectRange(sidebar, 200, 244, 480);
+  });
+
   it("clamps the sidebar to its available space and rolls back a cancelled drag", () => {
     localStorage.setItem(sidebarKey, "440");
     const [sidebar] = render();

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
 import { ComposerEditable } from "@/components/application/ai-chat/composer-editable";
 import { RepoItem } from "@/components/application/ai-chat/repo-tree";
+import { AiChatSidebar } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { MessageRow } from "./components/MessageTimeline";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -60,6 +61,13 @@ describe("chat typography", () => {
     expectStyle(".composer-editable", "text-body-regular");
     expectStyle(".bg-bubble-user", "text-body-regular");
     expect(container.querySelector(".bg-bubble-user")!.textContent).toBe(text);
+  });
+
+  it("removes the collapsed sidebar's duplicate caption strip from keyboard navigation", () => {
+    act(() => root.render(<AiChatSidebar width={0} repos={[]} />));
+    const sidebar = container.querySelector("aside")!;
+    expect(sidebar.hasAttribute("inert")).toBe(true);
+    expect(sidebar.querySelector("[data-tauri-drag-region]")).toBeNull();
   });
 
   it("moves the medium body-2 style with the selected session", () => {

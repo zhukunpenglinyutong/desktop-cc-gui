@@ -74,7 +74,7 @@ describe("Windows titlebar", () => {
     vi.unstubAllGlobals();
   });
 
-  async function render(sidebarCollapsed = false) {
+  async function render(sidebarCollapsed = false, panelCollapsed = false) {
     await act(async () => root.render(
       <SessionTabStrip
         tabs={[]}
@@ -88,7 +88,7 @@ describe("Windows titlebar", () => {
             workspacePath={workspace}
             panelTab="plugin:test"
             onPanelTabChange={vi.fn()}
-            panelCollapsed={false}
+            panelCollapsed={panelCollapsed}
             onTogglePanelCollapsed={vi.fn()}
             panelWidth={300}
             panelHeaderRef={{ current: null }}
@@ -115,6 +115,9 @@ describe("Windows titlebar", () => {
     expect(button("更多")).toBeTruthy();
     expect(button("收起侧边栏")).toBeTruthy();
     expect(button("Plugin")).toBeTruthy();
+    await render(false, true);
+    expect(button("Plugin")?.closest("[inert]")).toBeTruthy();
+    expect(button("更多")?.closest("[inert]")).toBeNull();
   });
 
   it("moves long scripts and extra pins into More and restores them without losing an edit", async () => {

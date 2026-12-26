@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import Play from "lucide-react/dist/esm/icons/play";
 import { Button } from "@/components/base/buttons/button";
@@ -65,9 +65,11 @@ export function LaunchScriptActions({
   );
 
   const dialogOpen = editIndex !== false;
+  const editorOpen = useRef(false);
 
   const openEditor = useCallback(
     (index: number | null) => {
+      editorOpen.current = true;
       // Read from storage (not render state) so the 更多 menu's editor request
       // can call this without depending on a possibly stale closure.
       const stored = readLaunchScripts(workspacePath);
@@ -98,17 +100,21 @@ export function LaunchScriptActions({
   }, [workspacePath, openEditor]);
 
   const closeDialog = useCallback(() => {
+    editorOpen.current = false;
     setEditIndex(false);
     setShowNew(false);
     setError(null);
   }, []);
 
   const runEntry = useCallback(
-    (entry: LaunchScriptEntry, index: number) => {
+    (entry: LaunchScriptEntry) => {
       setError(null);
       void runLaunchScript(workspacePath, entry.script).catch((e: unknown) => {
-        // Surface the failure in the editor so a rejected run is never silent.
-        openEditor(index);
+        // A different draft may be open, or deletion may have shifted indices.
+        if (!editorOpen.current) {
+          const index = readLaunchScripts(workspacePath).findIndex(item => item.id === entry.id);
+          openEditor(index < 0 ? null : index);
+        }
         setError(t("launchScript.runFailed", { message: String(e) }));
       });
     },
@@ -141,7 +147,7 @@ export function LaunchScriptActions({
     ? entries.map((entry, index) => ({
         id: entry.id,
         label: entry.label || (index === 0 ? t("launchScript.title") : entry.script),
-        run: () => runEntry(entry, index),
+        run: () => runEntry(entry),
         edit: () => openEditor(index),
       }))
     : [];

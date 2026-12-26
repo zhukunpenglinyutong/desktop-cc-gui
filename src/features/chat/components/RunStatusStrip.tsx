@@ -896,19 +896,20 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   // Every fold below walks the whole loaded session. Stream flushes replace
   // the array per frame, so the summary republishes at most four times a
   // second instead of re-reading a long transcript on every token.
-  // Keyed by session: switching tabs shows the new session at once instead of
-  // the previous session's summary for up to one refresh window.
+  // Never pair a new streaming flag with a stale transcript. A quick local
+  // send after Stop has a new prompt but no observedTurn to fence old calls.
+  const summaryKey = useMemo(() => ({ sessionKey, streaming, observedTurn }), [sessionKey, streaming, observedTurn]);
   const messages = useCoalescedValue(
     liveMessages,
     STRIP_REFRESH_MS,
     sameSummaryHistory,
-    sessionKey,
+    summaryKey,
   );
   const subagentHistory = useCoalescedValue(
     liveSubagentHistory,
     STRIP_REFRESH_MS,
     sameSummaryHistory,
-    sessionKey,
+    summaryKey,
   );
   const allHistory = useMemo(
     () => (subagentHistory.length ? [...subagentHistory, ...messages] : messages),

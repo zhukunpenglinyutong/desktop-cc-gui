@@ -64,6 +64,18 @@ describe("Claude agent lifecycle", () => {
     ]);
   });
 
+  it("does not close an identified sibling on interleaved parent output", () => {
+    const rows = [user, { ...alpha, agentSettled: true as const }, beta,
+      { seq: 4, role: "thinking", text: "continuing", ts: null }];
+    expect(deriveAgentTaskSteps(rows, true, "claude").map(s => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("keeps a named Claude dispatch settled when its parent turn ends", () => {
+    const dispatch = { ...alpha, args: { tasks: [{ name: "worker" }] } };
+    expect(deriveAgentTaskSteps([user, dispatch], false, "claude")[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps([user, dispatch], true, "claude", 8)[0].state).toBe("complete");
+  });
+
   it("does not keep polling a named dispatch after explicit settlement", () => {
     const dispatch: Message = {
       ...tool(2, "task", { tasks: [{ name: "worker" }] }),
