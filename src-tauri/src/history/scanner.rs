@@ -1,7 +1,8 @@
 use super::discovery::{
-    codebuddy_transcripts, codex_candidates, discover_agy, discover_claude, discover_codebuddy_in,
-    discover_grok, discover_kimi, discover_minimax, discover_opencode, discover_qoder,
-    dsh_candidates, identify_head, is_codex_subagent_file, is_dsh_subagent_file,
+    codebuddy_transcripts, codex_candidates, codex_rollout_owner, discover_agy, discover_claude,
+    discover_codebuddy_in, discover_grok, discover_kimi, discover_minimax, discover_opencode,
+    discover_qoder, dsh_candidates, dsh_session_owner, identify_head, is_codex_subagent_file,
+    is_dsh_subagent_file,
     qoder_transcript_conflicts_with_workspace,
     opencode_db_updated_times, opencode_db_visible_sessions, opencode_tree_file_superseded,
     opencode_tree_root, path_is_under, pi_family_candidates,
@@ -394,6 +395,7 @@ fn prepare_candidate(
     workspaces: &[String],
     pi_aliases: &std::collections::BTreeMap<String, String>,
     accepted: &crate::db::AcceptedFrameIndex,
+    candidate_paths: &HashSet<PathBuf>,
 ) -> Result<Option<PreparedUpsert>, String> {
     let (size, mtime_ms) = sig;
     let path_str = cand.path.to_string_lossy().to_string();
@@ -405,6 +407,18 @@ fn prepare_candidate(
             .get(indexed.engine.as_str())
             .and_then(|sessions| sessions.get(indexed.session_id.as_str()))
             .map_or("", |set| set.signature.as_str());
+        // 两份副本同时进入候选，说明它们不是同一条会话的旧快照（同 id 的旧压缩
+        // 副本会被 discovery 让位隐藏），而是两条身份不同的文件：同名同大小同
+        // mtime 的复用判断必须核对当前文件自己的身份，不能把刚换成 B 的明文继续
+        // 当成 A 跳过（评审实测：换格式后连扫两次只有 A）。
+        let codex_replaced = cand.engine == "codex"
+            && super::reader::codex_rollout_copies(&cand.path)
+                .iter()
+                .any(|copy| copy != &cand.path && candidate_paths.contains(copy))
+            && !matches!(
+                identify_head("codex", &cand.path),
+                Some((id, _)) if id == indexed.session_id
+            );
         if (indexed.size, indexed.mtime_ms) == sig
             && !(cand.engine == "pi" && pi_aliases.contains_key(&indexed.workspace_path))
             && indexed.accepted_signature == current
@@ -413,6 +427,7 @@ fn prepare_candidate(
                 .as_ref()
                 .is_none_or(|workspace| workspace == &indexed.workspace_path)
             && indexed.native_title_signature == native_title_signature(cand)
+            && !codex_replaced
             && !stale_paths.contains(&path_str)
         {
             return Ok(None);
@@ -461,16 +476,29 @@ fn prepare_candidate(
 
 /// Drop Codex / DSH subagent sessions that were indexed as top-level chats.
 /// Returns true when any row was removed.
+///
+/// 判据是"这条**会话**的文件是不是子代理转录本"，不是"这个**路径**现在是不是"：
+/// 评审实测给明文 A 改名、置顶后，把同一路径换成不同 id 的子会话，重扫按路径判
+/// 就把 A 整行删了——再扫回来时自定义标题与置顶都丢了。归属不符（别人的文件占了
+/// 老路径）时留着行，A 的内容还在另一份副本里。
 fn prune_hidden_subagent_sessions(db: &crate::db::Db) -> Result<bool, String> {
-    let a = prune_engine_subagent_sessions(db, "codex", is_codex_subagent_file)?;
-    let b = prune_engine_subagent_sessions(db, "dsh", is_dsh_subagent_file)?;
+    let a = prune_engine_subagent_sessions(db, "codex", |path, session_id| {
+        is_codex_subagent_file(path)
+            && matches!(
+                codex_rollout_owner(path),
+                Ok(Some(owner)) if owner == session_id
+            )
+    })?;
+    let b = prune_engine_subagent_sessions(db, "dsh", |path, session_id| {
+        is_dsh_subagent_file(path) && dsh_session_owner(path).as_deref() == Some(session_id)
+    })?;
     Ok(a || b)
 }
 
 fn prune_engine_subagent_sessions(
     db: &crate::db::Db,
     engine: &str,
-    is_subagent: fn(&Path) -> bool,
+    is_subagent: impl Fn(&Path, &str) -> bool,
 ) -> Result<bool, String> {
     let paths: Vec<(String, String)> = {
         let conn = db.0.lock();
@@ -493,7 +521,7 @@ fn prune_engine_subagent_sessions(
     };
     let dead: Vec<String> = paths
         .into_iter()
-        .filter(|(_, path)| is_subagent(Path::new(path)))
+        .filter(|(id, path)| is_subagent(Path::new(path), id))
         .map(|(id, _)| id)
         .collect();
     if dead.is_empty() {
@@ -660,6 +688,43 @@ fn definitely_missing(path: &Path, attached: &mut HashMap<PathBuf, bool>) -> boo
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// Codex 在明文与压缩之间换格式：登记的路径没了，但同一条 rollout 的另一个副本
+/// 还在（哪怕它现在读不出来）——这时**不能**删索引行。
+///
+/// 自定义标题、置顶、评审记录只存在 `sessions` 表里，删掉再扫回来就找不回了
+/// （评审实测：明文设了标题，换成末尾缺 2 字节的压缩版并移走明文后重扫，标题变
+/// NULL）。这里区分三种状态：副本属于**别的**会话 → 这条会话真没了，照常清理；
+/// 副本属于它或读不出归属 → 保留元数据等它恢复。
+fn codex_copy_still_present(engine: &str, session_id: &str, path: &Path) -> bool {
+    if engine != "codex" {
+        return false;
+    }
+    let ours = |candidate: &Path| {
+        std::fs::symlink_metadata(candidate).is_ok()
+            && !matches!(
+                super::discovery::codex_rollout_owner(candidate),
+                Ok(Some(owner)) if owner != session_id
+            )
+    };
+    super::reader::codex_rollout_copies(path)
+        .into_iter()
+        .any(|copy| copy != path && ours(&copy))
+        // 半路失败时原件可能已经删掉、只剩某个 `.ccgui-backup`。它同样属于这条会话，
+        // 而且只有数据库行还记着路径才删得掉：评审实测行被清掉后，解锁重试报成功、
+        // 旧正文仍在备份里。留着行就是留下清理残留所需的信息。
+        || super::reader::codex_backup_files(path)
+            .into_iter()
+            .any(|backup| ours(&backup))
+        // 认领改名后停在删除前（或删除失败还原冲突）留下的 `.…deleting-UUID`：
+        // 内容仍能解压出全文，是这条会话尚未处理完的残留。留着行才能让重试删除
+        // 找到它；清掉行会变成“重试报成功、正文还在隐藏文件里”（评审实测）。
+        // 列不了目录也一样：查不清就当还没清完，丢掉行就永远找不到那份文件了。
+        || match super::reader::codex_pending_delete_files(path) {
+            Ok(pending) => pending.into_iter().any(|file| ours(&file)),
+            Err(_) => true,
+        }
+}
+
 /// A detached volume answers NotFound too: Rust maps Windows
 /// ERROR_INVALID_DRIVE / ERROR_BAD_NETPATH / ERROR_BAD_NET_NAME to NotFound,
 /// and an unmounted macOS volume leaves `/Volumes/<name>` absent. Dropping
@@ -815,7 +880,9 @@ fn prune_missing_file_sessions(
             dead.push((engine, session_id));
             continue;
         }
-        if definitely_missing(&path, &mut attached) {
+        if definitely_missing(&path, &mut attached)
+            && !codex_copy_still_present(&engine, &session_id, &path)
+        {
             dead.push((engine, session_id));
         }
     }
@@ -975,6 +1042,7 @@ fn scan_inner(
         });
     };
     let (stat_keys, stale_paths) = prefetch_stat_keys(db, &tier1)?;
+    let candidate_paths: HashSet<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
 
     // Phase A (lock-free): parse changed files, collect rows to upsert.
     let total = candidates.len();
@@ -1010,7 +1078,16 @@ fn scan_inner(
             }
             continue;
         };
-        match prepare_candidate(cand, *sig, &stat_keys, &stale_paths, &workspaces, &pi_aliases, &accepted) {
+        match prepare_candidate(
+            cand,
+            *sig,
+            &stat_keys,
+            &stale_paths,
+            &workspaces,
+            &pi_aliases,
+            &accepted,
+            &candidate_paths,
+        ) {
             Ok(Some(row)) => {
                 if let Some(error) = &row.summary.native_title_error {
                     native_titles_complete = false;
@@ -2001,6 +2078,795 @@ pub(super) mod tests {
         Ok(())
     }
 
+    /// Codex may write a rollout compressed (`rollout-*.jsonl.zst`, issue
+    /// #1611). The candidate filter only accepted `.jsonl`, so those sessions
+    /// never reached the sessions table and never opened.
+    #[test]
+    fn scan_indexes_compressed_codex_rollout() -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-zst-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("11");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let head = |id: &str| {
+            serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})
+                .to_string()
+        };
+        let user = |text: &str| {
+            serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}})
+            .to_string()
+        };
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-11T00-00-00-plain.jsonl"),
+            format!("{}\n{}\n", head("plain"), user("明文会话")),
+        )
+        .map_err(|e| e.to_string())?;
+        let zst = rollout_dir.join("rollout-2026-12-11T00-00-01-packed.jsonl.zst");
+        write_zstd_jsonl(&zst, &[&head("packed"), &user("压缩会话")]);
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        assert_eq!(scan_with(&db, || {})?.reparsed, 2);
+        for (id, title) in [("plain", "明文会话"), ("packed", "压缩会话")] {
+            let stored: String = db
+                .0
+                .lock()
+                .query_row(
+                    "SELECT title FROM sessions WHERE engine='codex' AND session_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| format!("{id}: {e}"))?;
+            assert_eq!(stored, title);
+        }
+        // Opening the session reads the same file: the compressed rollout must
+        // decode to the same message list, not binary noise.
+        let parsed = crate::history::parse_session_file("codex", &zst, &HashSet::new())?;
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "压缩会话");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 压缩 A 旁放着**同名空明文**：空文件没有身份，不能让压缩副本让位（评审实测：
+    /// 从空库连扫两次仍是 0 条）。同名明文属于 B 时两条会话都要在，A 不能丢。
+    #[test]
+    fn scan_keeps_a_compressed_rollout_next_to_a_same_stem_plaintext_of_another_session()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-shadow-mix-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":text}]}})
+            )
+        };
+        let stem = "rollout-2026-12-12T00-00-11-mix";
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[&lines("packed", "压缩 A 的提问")],
+        );
+        std::fs::write(&plain, "").map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        // 从空库走完整扫描，连扫两次都要有这一条。
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+
+        // 同名明文换成属于 B 的正文：A 与 B 各一条。
+        std::fs::write(&plain, lines("plain", "明文 B 的提问")).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1, "A must not be lost");
+        assert_eq!(session_count(&db, "codex", "plain"), 1);
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 4 轮）：压缩 A 正常，同名明文只有相同 ID、缺 `cwd`。这种明文
+    /// 格式/身份不可用，不能让压缩副本让位；扫描、打开、搜索都必须选可用的压缩副本。
+    #[test]
+    fn scan_and_open_prefer_a_compressed_rollout_over_a_plaintext_without_cwd()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-nocwd-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-13-nocwd";
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+                .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":"压缩里的提问"}]}})
+            .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":"压缩里的回答"}]}})
+            .to_string(),
+        ];
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[&lines[0], &lines[1], &lines[2]],
+        );
+        std::fs::write(
+            rollout_dir.join(format!("{stem}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"packed"}})
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "packed", None, None, true,
+        )?;
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩里的回答"), "messages: {texts:?}");
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let hits = crate::history::search::search(&db, "压缩里的回答", None, None)?;
+        assert!(!hits.hits.is_empty(), "the compressed copy must be searchable");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 5 轮 · 问题 1 · 打开与搜索）：压缩 A 有 2 条消息，同名明文只写了
+    /// 一行**完整**的 `session_meta`（id / cwd 都对，后面没有消息）。这份明文能确认
+    /// 归属，却没有正文；优先它会用空页面顶掉压缩副本（评审实测：打开 0 条、建索引
+    /// 0 条）。归属与“有正文”必须分开判。
+    #[test]
+    fn scan_and_open_prefer_a_compressed_rollout_over_a_header_only_plaintext()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-headeronly-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-14-headeronly";
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[
+                &serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+                    .to_string(),
+                &serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":"压缩里的提问"}]}})
+                    .to_string(),
+                &serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"assistant","content":[{"type":"output_text","text":"压缩里的回答"}]}})
+                    .to_string(),
+            ],
+        );
+        std::fs::write(
+            rollout_dir.join(format!("{stem}.jsonl")),
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "packed", None, None, false,
+        )?;
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩里的回答"), "messages: {texts:?}");
+        assert_eq!(crate::history::search::index_pending(&db)?, 1);
+        let hits = crate::history::search::search(&db, "压缩里的回答", None, None)?;
+        assert!(!hits.hits.is_empty(), "the compressed copy must be searchable");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 4 轮）：先收录压缩 A，再把相同压缩字节复制到明文名下。这个
+    /// `.jsonl` 不是可用明文（字节是压缩的），重扫前后打开与扫描都必须仍选压缩
+    /// 副本，不能读出 0 条消息或把记录弄丢。
+    #[test]
+    fn scan_and_open_prefer_a_compressed_rollout_over_compressed_bytes_named_plaintext()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-mixed-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-14-mixed";
+        let lines = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"packed","cwd":cwd}})
+                .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":"压缩里的提问"}]}})
+            .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":"压缩里的回答"}]}})
+            .to_string(),
+        ];
+        let compressed = rollout_dir.join(format!("{stem}.jsonl.zst"));
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        write_zstd_jsonl(&compressed, &[&lines[0], &lines[1], &lines[2]]);
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        // 把相同压缩字节复制到明文名下（评审的第二个场景）。
+        std::fs::copy(&compressed, &plain).map_err(|e| e.to_string())?;
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "packed", None, None, true,
+        )
+        .map_err(|e| format!("opening before the rescan fell back to the plaintext name: {e}"))?;
+        assert_eq!(page.messages.len(), 2, "opening before rescan");
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "packed"), 1);
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "packed", None, None, true,
+        )
+        .map_err(|e| format!("opening after the rescan fell back to the plaintext name: {e}"))?;
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"压缩里的回答"), "messages: {texts:?}");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 4 轮）：zstd 首个帧是空帧，后面拼正常帧。`zstd_prefix` 不能
+    /// 因为零输出就停；归属、打开、全文索引都要按后面那帧读出 2 条消息。
+    #[test]
+    fn scan_opens_and_indexes_a_compressed_rollout_whose_first_frame_is_empty()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-emptyframe-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let body = [
+            serde_json::json!({"type":"session_meta","payload":{"id":"emptyframe","cwd":cwd}})
+                .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"user","content":[{"type":"input_text","text":"空帧后的提问"}]}})
+            .to_string(),
+            serde_json::json!({"type":"response_item","payload":{"type":"message",
+                "role":"assistant","content":[{"type":"output_text","text":"空帧后的回答"}]}})
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let mut bytes = zstd::stream::encode_all(&[][..] as &[u8], 0).map_err(|e| e.to_string())?;
+        bytes.extend(zstd::stream::encode_all(body.as_bytes(), 0).map_err(|e| e.to_string())?);
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-12T00-00-15-emptyframe.jsonl.zst"),
+            bytes,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "emptyframe"), 1);
+
+        let page = crate::history::reader::load_session_page_blocking(
+            &db, "codex", "emptyframe", None, None, true,
+        )?;
+        let texts: Vec<&str> = page.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(page.messages.len(), 2, "messages: {texts:?}");
+        assert!(texts.contains(&"空帧后的回答"), "messages: {texts:?}");
+        assert_eq!(
+            crate::history::search::index_pending(&db)?,
+            1,
+            "the session after the empty frame must be indexed"
+        );
+        let hits = crate::history::search::search(&db, "空帧后的回答", None, None)?;
+        assert!(!hits.hits.is_empty());
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 评审复现（第 4 轮）：换格式时，原明文位置换成等长的另一条会话 B 并恢复原
+    /// 修改时间。旧复用判断只看 (size, mtime)，把 B 当成未变的 A 跳过；两轮扫描后
+    /// B 仍不在列表。复用判断要在两份副本都进入候选时核对当前文件自己的身份。
+    #[test]
+    fn scan_indexes_a_same_stat_plaintext_after_the_rollout_switches_format()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-switchstat-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":text}]}})
+            )
+        };
+        let stem = "rollout-2026-12-12T00-00-16-switch";
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        let compressed = rollout_dir.join(format!("{stem}.jsonl.zst"));
+        std::fs::write(&plain, lines("session-a", "A-question")).map_err(|e| e.to_string())?;
+        let original_modified = std::fs::metadata(&plain)
+            .map_err(|e| e.to_string())?
+            .modified()
+            .map_err(|e| e.to_string())?;
+        let original_stat = crate::history::stat_signature(&plain);
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(session_count(&db, "codex", "session-a"), 0);
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "session-a"), 1);
+
+        // A 转为压缩版（原明文位置稍后换成等长 B，并恢复原修改时间）。
+        let body_a = lines("session-a", "A-question");
+        let body_b = lines("session-b", "B-question");
+        assert_eq!(body_a.len(), body_b.len());
+        write_zstd_jsonl(&compressed, &[&body_a]);
+        std::fs::write(&plain, body_b).map_err(|e| e.to_string())?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&plain)
+            .map_err(|e| e.to_string())?
+            .set_times(
+                std::fs::FileTimes::new().set_modified(original_modified),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(
+            crate::history::stat_signature(&plain),
+            original_stat,
+            "the fixture must keep the same size and mtime"
+        );
+
+        scan_with(&db, || {})?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "session-a"), 1);
+        assert_eq!(
+            session_count(&db, "codex", "session-b"), 1,
+            "B has the old file's size and mtime and must not be skipped"
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 给 A 改名、置顶之后，把它的明文路径换成**不同 id 的子会话**：重扫不能因为
+    /// 那个**路径**现在是子代理转录本就把 A 整行删掉（评审实测：行被删后 A 从压缩
+    /// 副本扫回来，自定义标题和置顶都丢了）。归属不符时留着行。
+    #[test]
+    fn scan_keeps_a_renamed_codex_session_when_its_path_is_taken_by_a_subagent()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-swap-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let stem = "rollout-2026-12-12T00-00-12-swap";
+        let plain = rollout_dir.join(format!("{stem}.jsonl"));
+        write_zstd_jsonl(
+            &rollout_dir.join(format!("{stem}.jsonl.zst")),
+            &[&format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":"main","cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":"主会话的提问"}]}})
+            )],
+        );
+        // 同一个名字下换成了另一条会话的子代理转录本。
+        std::fs::write(
+            &plain,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session_meta","payload":{
+                    "id":"child","cwd":cwd,
+                    "source":{"subagent":{"thread_spawn":{
+                        "parent_thread_id":"main","depth":1}}}}})
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,
+                     file_size,file_mtime_ms,title,pinned,custom_title)
+                 VALUES('codex','main',?1,?2,0,0,'主会话的提问',1,'我的标题')",
+                rusqlite::params![workspace.to_string_lossy(), plain.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "main"), 1, "the row must survive");
+        let (title, pinned): (Option<String>, i64) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, pinned FROM sessions
+                 WHERE engine='codex' AND session_id='main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title.as_deref(), Some("我的标题"));
+        assert_eq!(pinned, 1);
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 同名明文与旧压缩副本并存时，重扫不得让同一条会话的标题在两者之间来回跳：
+    /// 旧压缩副本是压缩功能留下的快照，收它会让首句变成「旧 → 新 → 旧」。
+    #[test]
+    fn scan_keeps_the_plain_rollout_when_a_stale_compressed_copy_appears() -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-shadow-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}}),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":text}]}})
+            )
+        };
+        let plain = rollout_dir.join("rollout-2026-12-12T00-00-00-same.jsonl");
+        std::fs::write(&plain, lines("same", "新内容")).map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+
+        // 压缩功能留下的旧快照（同一会话 id）+ 另一条新会话，逼出一次重扫。
+        write_zstd_jsonl(
+            &rollout_dir.join("rollout-2026-12-12T00-00-00-same.jsonl.zst"),
+            &[&lines("same", "旧内容")],
+        );
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-12T00-00-01-extra.jsonl"),
+            lines("extra", "另一条"),
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1, "only the new session is new");
+
+        let stored: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT title FROM sessions WHERE engine='codex' AND session_id='same'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(stored, "新内容", "the stale compressed copy must not win");
+        let indexed_path: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT file_path FROM sessions WHERE engine='codex' AND session_id='same'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert!(indexed_path.ends_with("same.jsonl"), "indexed path: {indexed_path}");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 换格式期间另一份暂时读不出来，**不是删除**：索引行连同自定义标题、置顶
+    /// 都只存在 sessions 表里，删掉再扫回来就找不回了（报者实测：明文设了标题，
+    /// 换成末尾缺 2 字节的压缩版并移走明文后重扫，标题变 NULL）。
+    #[test]
+    fn scan_keeps_custom_title_while_the_rollout_copy_is_temporarily_unreadable()
+    -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-retitle-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let lines = |id: &str, text: &str| {
+            vec![
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})
+                    .to_string(),
+                serde_json::json!({"type":"response_item","payload":{"type":"message",
+                    "role":"user","content":[{"type":"input_text","text":text}]}})
+                .to_string(),
+            ]
+        };
+        let plain = rollout_dir.join("rollout-2026-12-12T00-00-06-e.jsonl");
+        let compressed = rollout_dir.join("rollout-2026-12-12T00-00-06-e.jsonl.zst");
+        let body = lines("sid", "标题里的第一句");
+        std::fs::write(&plain, format!("{}\n", body.join("\n"))).map_err(|e| e.to_string())?;
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        db.0.lock()
+            .execute(
+                "UPDATE sessions SET custom_title='我的自定义名', pinned=1
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+        // 换成末尾缺 2 字节的压缩版，并移走明文：这张"另一格式暂时读不出来"。
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 0).unwrap();
+        use std::io::Write as _;
+        enc.write_all(format!("{}\n", body.join("\n")).as_bytes())
+            .map_err(|e| e.to_string())?;
+        let bytes = enc.finish().map_err(|e| e.to_string())?;
+        std::fs::write(&compressed, &bytes[..bytes.len() - 2]).map_err(|e| e.to_string())?;
+        std::fs::remove_file(&plain).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+
+        let (title, pinned): (Option<String>, i64) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, pinned FROM sessions
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("the row must survive an unreadable other-format copy: {e}"))?;
+        assert_eq!(title.as_deref(), Some("我的自定义名"));
+        assert_eq!(pinned, 1);
+
+        // 修好压缩文件后再扫：会话回到列表，元数据还在。
+        std::fs::write(&compressed, bytes).map_err(|e| e.to_string())?;
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+        let (title, path): (Option<String>, String) = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT custom_title, file_path FROM sessions
+                 WHERE engine='codex' AND session_id='sid'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title.as_deref(), Some("我的自定义名"));
+        assert!(path.ends_with(".jsonl.zst"), "indexed path: {path}");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 压缩会话被截断（帧尾少 2 字节）后重扫：必须**返回**且保留已有索引、继续
+    /// 收录其它文件，不能卡在 `walk_lines` 里自旋——修前这个用例扫不完。
+    #[test]
+    fn scan_keeps_the_index_when_a_compressed_rollout_is_truncated() -> Result<(), String> {
+        let home = scratch_dir(&format!("scan-codex-truncated-{}", uuid::Uuid::new_v4()));
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let rollout_dir = home
+            .join(".codex")
+            .join("sessions")
+            .join("2026")
+            .join("12")
+            .join("12");
+        std::fs::create_dir_all(&rollout_dir).map_err(|e| e.to_string())?;
+        let cwd = workspace.display().to_string();
+        let rollout = |id: &str| {
+            vec![
+                serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":cwd}})
+                    .to_string(),
+                serde_json::json!({"type":"response_item","payload":{
+                    "type":"message","role":"user",
+                    "content":[{"type":"input_text","text":format!("{id}的话题")}]}})
+                .to_string(),
+            ]
+        };
+        let packed = rollout_dir.join("rollout-2026-12-12T00-00-00-packed.jsonl.zst");
+        let lines = rollout("packed");
+        write_zstd_jsonl(&packed, &[&lines[0], &lines[1]]);
+
+        let _guard = HomeGuard::set(&home);
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+                [workspace.to_string_lossy().to_string()],
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(scan_with(&db, || {})?.reparsed, 1);
+
+        // 截掉帧尾 2 字节，文件头仍可识别；另加一条明文让扫描必须真的重跑。
+        let bytes = std::fs::read(&packed).map_err(|e| e.to_string())?;
+        std::fs::write(&packed, &bytes[..bytes.len() - 2]).map_err(|e| e.to_string())?;
+        let later = rollout("later");
+        std::fs::write(
+            rollout_dir.join("rollout-2026-12-12T00-00-01-later.jsonl"),
+            format!("{}\n{}\n", later[0], later[1]),
+        )
+        .map_err(|e| e.to_string())?;
+
+        let report = scan_with(&db, || {})?;
+        assert_eq!(report.reparsed, 1, "only the healthy rollout is reparsed");
+        assert_eq!(
+            session_count(&db, "codex", "later"),
+            1,
+            "the truncated file must not stop the rest of the scan"
+        );
+        let kept: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT title FROM sessions WHERE engine='codex' AND session_id='packed'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("the previous index must survive a truncated file: {e}"))?;
+        assert_eq!(kept, "packed的话题");
+
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
     /// Spawned Codex subagent rollouts share the parent's first user line.
     /// They must not become extra sidebar rows, and a previously indexed
     /// child must be pruned on the next scan.
@@ -2469,6 +3335,60 @@ pub(super) mod tests {
         // Deleting again (already gone) is harmless.
         scan_with(&db, || {})?;
         assert_eq!(session_count(&db, "codex", "keep"), 1);
+        drop(db);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
+    /// 删除到一半停下的形状：原件已经被删掉，只剩明文时代留下的 `.ccgui-backup`。
+    /// 重扫**不能**清掉行——行是"还有残留要清"的唯一线索（评审实测：行被清掉
+    /// 后解锁重试报成功，旧正文仍能从那份备份里读出来）。备份属于别的会话时
+    /// 不算残留，行照常清掉。
+    #[test]
+    fn scan_keeps_a_codex_row_whose_only_remnant_is_its_backup() -> Result<(), String> {
+        let home = scratch_dir(&format!("codex-residual-{}", uuid::Uuid::new_v4()));
+        let _guard = HomeGuard::set(&home);
+        let workspace = home.join("ws");
+        std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
+        let dir = home.join(".codex/sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let copy = dir.join("rollout-2026-12-12T00-00-00-r.jsonl.zst");
+        let backup = dir.join("rollout-2026-12-12T00-00-00-r.jsonl.ccgui-backup");
+        let head = |id: &str| {
+            serde_json::json!({"type":"session_meta","payload":{
+                "id":id,"cwd":workspace.to_string_lossy()}})
+            .to_string()
+        };
+        std::fs::write(&backup, format!("{}\n", head("r"))).map_err(|e| e.to_string())?;
+
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        db.0.lock()
+            .execute(
+                "INSERT INTO sessions(engine,session_id,workspace_path,file_path,
+                     file_size,file_mtime_ms,title)
+                 VALUES('codex','r',?1,?2,0,0,'自定义标题')",
+                rusqlite::params![workspace.to_string_lossy(), copy.to_string_lossy()],
+            )
+            .map_err(|e| e.to_string())?;
+
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "r"), 1);
+        let title: String = db
+            .0
+            .lock()
+            .query_row(
+                "SELECT title FROM sessions WHERE engine='codex' AND session_id='r'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        assert_eq!(title, "自定义标题", "the row keeps its custom title");
+
+        // 同名的备份属于**另一条**会话：不是这条会话的残留，行照常清掉。
+        std::fs::write(&backup, format!("{}\n", head("other"))).map_err(|e| e.to_string())?;
+        scan_with(&db, || {})?;
+        assert_eq!(session_count(&db, "codex", "r"), 0);
+
         drop(db);
         std::fs::remove_dir_all(&home).ok();
         Ok(())

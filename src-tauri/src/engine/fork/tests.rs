@@ -1930,6 +1930,125 @@ fn codex_branch_path_uses_local_time_and_falls_back_to_the_source_dir() {
     );
 }
 
+/// Codex rollout 的一行 `session_meta` + 一行 user 提问。
+fn codex_rollout_body(session_id: &str, cwd: &str, text: &str) -> String {
+    [
+        serde_json::json!({"type":"session_meta","payload":{"id":session_id,"cwd":cwd}}).to_string(),
+        serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":[{"type":"input_text","text":text}]}})
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+/// 检查（体积护栏 / 切点）与复制之间源文件换了格式：复制必须**当场**发现并中止，
+/// 不能把压缩字节当明文搬进分支——那份分支能登记成功，但读出 0 条消息（报者实测：
+/// 先按明文通过检查，转压缩并重扫后 materialize_trimmed_fork 仍然成功）。
+
+/// 压缩字节落在明文名下（`.jsonl` 里装 zstd）：归属识别按魔数认得出它，分叉的
+/// 后缀检查却当明文，于是“成功”落盘一个读出 0 条消息的分支（评审实测）。两者
+/// 矛盾时必须在落盘与登记之前明确拒绝。
+
+/// 索引路径过期（明文改名成压缩版后还没重扫）：分叉要在**量体积之前**就认出
+/// "现在只剩压缩副本"，统一报压缩源，而不是 "读取源会话大小失败" 这类指错方向的错。
+
+/// 评审建议（第 6 轮 · 细节）：登记的文件其实是**另一条**会话的明文、或者根本读不出
+/// 归属时，分叉要把真实原因说出来，不能一律翻成“压缩会话暂不支持分叉”——排查时那会
+/// 指向错误的方向。
+#[test]
+fn forking_a_source_file_of_another_session_reports_the_real_reason() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-foreign-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = dir.join("rollout-2026-12-12T00-00-09-foreign.jsonl");
+    std::fs::write(
+        &foreign,
+        codex_rollout_body("someone-else", &dir.to_string_lossy(), "别人的提问"),
+    )
+    .unwrap();
+    let error = fork_source_path("codex", "src-id", foreign.to_str().unwrap()).unwrap_err();
+    assert!(
+        !error.contains("CCGUI_FORK_COMPRESSED_SOURCE"),
+        "the real reason must survive: {error}"
+    );
+    assert!(error.contains("其他会话"), "{error}");
+
+    // 打不开/读不出身份（这里用目录占位）：同样保留真实原因。
+    let unreadable = dir.join("rollout-2026-12-12T00-00-10-unreadable.jsonl");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    let error = fork_source_path("codex", "src-id", unreadable.to_str().unwrap()).unwrap_err();
+    assert!(
+        !error.contains("CCGUI_FORK_COMPRESSED_SOURCE"),
+        "the real reason must survive: {error}"
+    );
+    assert!(error.contains("无法确认"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 评审复现（第 5 轮）：已索引的压缩会话原有 2 条消息，移走压缩版，只放回同 id、
+/// 同 cwd 的**完整明文头**。这种明文能确认归属，却一条消息也读不出来；旧实现从末尾
+/// 分叉照旧报成功，登记出一条 `message_count=0` 的分支（评审实测）。登记前要校验
+/// 已算出的摘要，异常为空时回滚。
+#[test]
+fn forking_a_codex_session_whose_only_copy_is_a_header_is_refused() {
+    let dir = std::env::temp_dir().join(format!("ccgui-fork-header-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = crate::db::Db::open_at(&dir.join("app.db")).unwrap();
+    let src_id = "77777777-7777-4777-8777-777777777777";
+    let stem = format!("rollout-2026-12-12T00-00-11-{src_id}");
+    let compressed = dir.join(format!("{stem}.jsonl.zst"));
+    let body = codex_rollout_body(src_id, &dir.to_string_lossy(), "分叉前的提问");
+    std::fs::write(
+        &compressed,
+        zstd::stream::encode_all(body.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+    db.0.lock()
+        .execute(
+            "INSERT INTO sessions(engine, session_id, workspace_path, file_path,
+                 file_size, file_mtime_ms, title, preview, message_count)
+             VALUES('codex', ?1, ?2, ?3, 0, 0, '分叉前的提问', '', 2)",
+            rusqlite::params![src_id, dir.to_string_lossy(), compressed.to_string_lossy()],
+        )
+        .unwrap();
+
+    // 移走压缩版，只放回同 id / 同 cwd 的完整明文头（后面没有消息）。
+    std::fs::remove_file(&compressed).unwrap();
+    let plain = dir.join(format!("{stem}.jsonl"));
+    std::fs::write(
+        &plain,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session_meta","payload":{"id":src_id,"cwd":dir.to_string_lossy()}})
+        ),
+    )
+    .unwrap();
+
+    let error = fork_session_blocking(&db, "codex", src_id, None)
+        .expect_err("a branch with no readable message must not be registered");
+    assert!(error.contains("没有可读消息"), "{error}");
+
+    let rows: i64 = db
+        .0
+        .lock()
+        .query_row("SELECT COUNT(*) FROM sessions WHERE engine='codex'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "no branch row may be registered");
+    let branch_files: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|name| name.starts_with("rollout-") && name != &format!("{stem}.jsonl"))
+        .collect();
+    assert!(
+        branch_files.is_empty(),
+        "the written branch file must be rolled back: {branch_files:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 同一来源并发分叉：编号是「读标题快照 → 写文件 → 登记」三步，不串行就会读到
 /// 同一份快照、拿到同一个 `#N`。桌面端与局域网网页端驱动的是同一个进程，所以
 /// 由 `fork_session_blocking` 在进程内逐个执行。

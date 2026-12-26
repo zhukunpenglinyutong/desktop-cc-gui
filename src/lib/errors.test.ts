@@ -14,6 +14,15 @@ it("localizes provider migration conflicts from native and web errors", async ()
   expect(errorText(new Error(message))).toContain(backup);
 });
 
+it("localizes a refused edit of a compressed transcript", async () => {
+  await i18n.changeLanguage("zh");
+  expect(errorText("CCGUI_SESSION_EDIT_COMPRESSED")).toContain("暂不支持编辑");
+  await i18n.changeLanguage("en");
+  expect(errorText(new Error("CCGUI_SESSION_EDIT_COMPRESSED"))).toContain(
+    "cannot be edited",
+  );
+});
+
 it("preserves unknown and malformed errors", () => {
   expect(errorText("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid")).toBe("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid");
   expect(errorText(new Error("disk full"))).toBe("disk full");
