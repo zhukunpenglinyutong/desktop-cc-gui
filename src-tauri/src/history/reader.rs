@@ -920,34 +920,131 @@ pub(crate) fn is_plausible_remote_session_path(engine: &str, path: &str) -> bool
     markers.iter().any(|m| path.contains(m))
 }
 
-/// 远程转录本拉取上限(base64 前)。
+/// 远端压缩文件传输与本地解码后转录本共用的字节上限。
 const MAX_REMOTE_SESSION_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 只读传输原始文件字节;压缩转录本在本地解压,远端不依赖 zstd CLI。
+/// `stat -L` 跟随符号链接核对真实文件大小;读取端再用 `head -c` 硬截到上限 + 1
+/// 字节,即使文件在 stat 之后增长,远端也不会输出超过上限的载荷。
+fn remote_session_fetch_script(remote_path: &str) -> String {
+    let quoted = crate::engine::wsl_transport::sh_quote(remote_path);
+    let read_cap = MAX_REMOTE_SESSION_BYTES + 1;
+    format!(
+        "set -o pipefail; sz=$(stat -L -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
+         [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
+         head -c {read_cap} -- {quoted} | base64 -w0"
+    )
+}
+
+/// 远端脚本最多输出 `limit + 1` 个原始字节的 base64(标准字母表、无换行),每 3 字节
+/// 编成 4 个字符。接收端按这个长度封顶,并留少量余量给传输层补的换行符。
+fn remote_transfer_receive_cap(limit: u64) -> usize {
+    let raw = limit.saturating_add(1);
+    let encoded = raw.saturating_add(2) / 3 * 4;
+    let with_slack = encoded.saturating_add(16);
+    usize::try_from(with_slack).unwrap_or(usize::MAX)
+}
+
+/// 验证 Codex 身份。压缩记录必须读到最后一帧，截断或解压超限都不能发布。
+/// 只保留与 discovery 相同范围的会话头，磁盘缓存仍是原始字节。
+fn validate_remote_codex(
+    bytes: &[u8],
+    compressed: bool,
+    session_id: &str,
+    limit: u64,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Read};
+    let decode_error = |e| {
+        if compressed {
+            format!("远程转录本解压失败: {e}")
+        } else {
+            format!("远程转录本读取失败: {e}")
+        }
+    };
+    let reader: Box<dyn Read + '_> = if compressed {
+        Box::new(zstd::stream::read::Decoder::new(bytes).map_err(decode_error)?)
+    } else {
+        Box::new(bytes)
+    };
+    let mut decoded = BufReader::new(reader.take(limit + 1));
+    let mut id = None;
+    for line in decoded.by_ref().take(1024 * 1024).lines().take(8) {
+        let line = line.map_err(decode_error)?;
+        let text = line.trim_start_matches('\u{feff}').trim();
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+            continue;
+        };
+        if value["type"] == "session_meta" {
+            id = value["payload"]["id"].as_str().map(|s| s.trim().to_owned());
+            break;
+        }
+    }
+    if compressed {
+        std::io::copy(&mut decoded, &mut std::io::sink()).map_err(decode_error)?;
+        if decoded.get_ref().limit() == 0 {
+            return Err(format!("远程转录本解压后过大(超过 {limit}B)"));
+        }
+    }
+    match id.as_deref() {
+        None | Some("") => Err("远程转录本缺少 Codex session_meta 会话标识".into()),
+        Some(id) if id == session_id.trim() => Ok(()),
+        Some(id) => Err(format!("远程转录本会话身份不匹配: 请求 {session_id}, 实际 {id}")),
+    }
+}
 
 async fn fetch_remote_transcript(
     db: &crate::db::Db,
     workspace_path: &str,
     engine: &str,
     remote_path: &str,
-) -> Result<Vec<u8>, String> {
+) -> Result<String, String> {
     if !is_plausible_remote_session_path(engine, remote_path) {
         return Err(format!("远程会话路径不合法: {remote_path}"));
     }
     let transport =
         crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
             .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
-    // 先远端 stat 卡住字节上限再 base64,超限/不可读直接非零退出,
-    // 避免超大转录本经 1.33× 膨胀后全量进内存。
-    let quoted = crate::engine::wsl_transport::sh_quote(remote_path);
-    let script = format!(
-        "sz=$(stat -c %s -- {quoted} 2>/dev/null) || {{ echo '远程会话文件不可读' >&2; exit 3; }}; \
-         [ \"$sz\" -le {MAX_REMOTE_SESSION_BYTES} ] || {{ echo \"远程会话文件过大(${{sz}}B,上限 {MAX_REMOTE_SESSION_BYTES}B)\" >&2; exit 4; }}; \
-         base64 -w0 -- {quoted}"
-    );
-    // run_script_output 已剥传输层噪声;载荷是单行 base64。
-    let raw = crate::engine::wsl_transport::run_script_output(&transport, &script).await?;
+    let script = remote_session_fetch_script(remote_path);
+    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
+    crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap).await
+}
+
+fn decode_remote_transcript(raw: String) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(raw.trim())
         .map_err(|e| format!("远程转录本解码失败: {e}"))
+}
+
+fn validate_remote_transcript(
+    engine: &str,
+    session_id: &str,
+    compressed: bool,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
+        return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+    }
+    if engine == "codex" {
+        validate_remote_codex(bytes, compressed, session_id, MAX_REMOTE_SESSION_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The export parser expects plain JSONL for Codex. Only expand the same
+/// immutable frames whose decoded size and identity have been verified.
+fn remote_export_bytes(
+    engine: &str,
+    session_id: &str,
+    compressed_codex: bool,
+    raw: String,
+) -> Result<Vec<u8>, String> {
+    let bytes = decode_remote_transcript(raw)?;
+    validate_remote_transcript(engine, session_id, compressed_codex, &bytes)?;
+    if compressed_codex {
+        zstd::stream::decode_all(bytes.as_slice()).map_err(|e| format!("远程转录本解压失败: {e}"))
+    } else {
+        Ok(bytes)
+    }
 }
 
 /// Export pages share one immutable parse. A live history refresh can replace
@@ -959,11 +1056,13 @@ pub(super) async fn remote_markdown_snapshot(
     session_id: &str,
     remote_path: &str,
 ) -> Result<Arc<CachedSession>, String> {
-    let bytes = fetch_remote_transcript(db, workspace_path, engine, remote_path).await?;
+    let raw = fetch_remote_transcript(db, workspace_path, engine, remote_path).await?;
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
     let db = Arc::clone(db);
     let engine = engine.to_string();
     let session_id = session_id.to_string();
     tauri::async_runtime::spawn_blocking(move || {
+        let bytes = remote_export_bytes(&engine, &session_id, compressed_codex, raw)?;
         let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
         let dir = crate::paths::app_home().join("remote-sessions");
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
@@ -1004,41 +1103,55 @@ pub(super) fn markdown_snapshot_from_bytes(
     Ok(Arc::new(CachedSession { parsed, fold: SubagentFold::default(), footprint: 0 }))
 }
 
-/// Preserve the compression suffix so the local reader can stream the cached
-/// bytes. Validate the expanded size once on arrival, before publishing it.
-fn cache_remote_transcript(
-    dir: &Path,
-    name: &str,
-    compressed_codex: bool,
-    bytes: &[u8],
-) -> Result<PathBuf, String> {
-    use std::io::Read;
-    if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
-        return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+/// 同一路径在途的请求共享最后一次成功落盘的票号。取消或失败会释放引用，
+/// 最后一个请求结束后，不需要再为这个路径保留票号。
+struct RemoteFetch {
+    path: PathBuf,
+    ticket: u64,
+    newest: Arc<Mutex<u64>>,
+}
+
+impl RemoteFetch {
+    fn begin(path: PathBuf) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Weak;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static ACTIVE: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<u64>>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let mut active = ACTIVE.lock();
+        active.retain(|_, state| state.strong_count() > 0);
+        let newest = active.get(&path).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let state = Arc::new(Mutex::new(0));
+            active.insert(path.clone(), Arc::downgrade(&state));
+            state
+        });
+        Self { path, ticket: NEXT.fetch_add(1, Ordering::Relaxed), newest }
     }
-    let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
-    let cache_path = dir.join(format!("{name}.{suffix}"));
-    if std::fs::read(&cache_path).is_ok_and(|old| old == bytes) {
-        return Ok(cache_path);
-    }
-    if compressed_codex {
-        let decoder = zstd::stream::read::Decoder::new(bytes).map_err(|e| format!("zstd: {e}"))?;
-        let expanded = std::io::copy(
-            &mut decoder.take(MAX_REMOTE_SESSION_BYTES + 1),
-            &mut std::io::sink(),
-        )
-        .map_err(|e| format!("zstd: {e}"))?;
-        if expanded > MAX_REMOTE_SESSION_BYTES {
-            return Err(format!("远程会话解压后超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+
+    fn store(&self, engine: &str, session_id: &str, bytes: &[u8]) -> Result<(), String> {
+        let compressed = crate::engine::codex_usage::compressed_rollout(&self.path);
+        validate_remote_transcript(engine, session_id, compressed, bytes)?;
+
+        // 只串行化同一缓存文件的比较和替换。内容相同也要推进票号。
+        let mut newest = self.newest.lock();
+        if self.ticket < *newest {
+            return Ok(());
         }
+        if !std::fs::read(&self.path).is_ok_and(|old| old == bytes) {
+            let tmp = self.path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+            if let Err(error) = std::fs::write(&tmp, bytes)
+                .and_then(|_| std::fs::rename(&tmp, &self.path))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("写缓存失败: {error}"));
+            }
+            // 等长替换可能与旧文件落在同一毫秒，不能沿用旧解析。
+            forget_parsed_session(&self.path);
+        }
+        *newest = self.ticket;
+        Ok(())
     }
-    // Concurrent page requests must not truncate one another's staged file.
-    let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
-    if let Err(error) = std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, &cache_path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("写缓存失败: {error}"));
-    }
-    Ok(cache_path)
 }
 
 /// 远程工作区会话的历史回放:插件会话源把远端 jsonl 绝对路径随 `remotePath`
@@ -1057,23 +1170,27 @@ pub async fn load_remote_session_page(
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
     use sha2::Digest as _;
-    let bytes = fetch_remote_transcript(&state.db, &workspace_path, &engine, &remote_path).await?;
-
     let dir = crate::paths::app_home().join("remote-sessions");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     let digest = sha2::Sha256::digest(format!(
         "{workspace_path}|{engine}|{session_id}|{remote_path}"
     ));
     let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
     let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
+    // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
+    let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
+    let raw = fetch_remote_transcript(&state.db, &workspace_path, &engine, &remote_path).await?;
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let cache_path = cache_remote_transcript(&dir, &name, compressed_codex, &bytes)?;
+        let bytes = decode_remote_transcript(raw)?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
+        fetch.store(&engine, &session_id, &bytes)?;
+        drop(bytes);
         remote_session_page_blocking(
             &db,
             &engine,
             &session_id,
-            &cache_path,
+            &fetch.path,
             limit,
             before_seq,
             force_reload.unwrap_or(false),
@@ -4022,14 +4139,19 @@ mod tests {
         let scratch = Scratch::new();
         let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
         let body = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"remote"}]}}"#;
-        let bytes = zstd::encode_all(body.as_bytes(), 0).unwrap();
-        let cache = cache_remote_transcript(&scratch.0, "digest", true, &bytes).unwrap();
+        let bytes = zstd_rollout(&[b"\xef\xbb\xbf".as_slice(), &codex_rollout("abc", body)].concat());
+        let cache = scratch.0.join("digest.jsonl.zst");
+        let save = |data: &[u8]| RemoteFetch::begin(cache.clone()).store("codex", "abc", data);
+        save(&bytes).unwrap();
         let page = remote_session_page_blocking(&db, "codex", "abc", &cache, None, None, false).unwrap();
         assert_eq!(page.messages[0].text, "remote");
         let incomplete = &bytes[..bytes.len() - 1];
-        assert!(cache_remote_transcript(&scratch.0, "digest", true, incomplete).is_err());
-        let large = zstd::encode_all(std::io::repeat(0).take(MAX_REMOTE_SESSION_BYTES + 1), 0).unwrap();
-        assert!(cache_remote_transcript(&scratch.0, "digest", true, &large).is_err());
+        assert!(save(incomplete).unwrap_err().contains("解压失败"));
+        let large = std::io::Cursor::new(codex_rollout("abc", "")).chain(
+            std::io::repeat(0).take(MAX_REMOTE_SESSION_BYTES + 1),
+        );
+        let large = zstd::encode_all(large, 0).unwrap();
+        assert!(save(&large).unwrap_err().contains("解压后过大"));
         assert_eq!(std::fs::read(&cache).unwrap(), bytes);
 
         // Local reads must not turn a failed decoder into a partial success.
@@ -4093,6 +4215,299 @@ mod tests {
             "codex",
             "/home/dev/.claude/projects/p/s.jsonl"
         ));
+    }
+
+    const COMPRESSED_ROLLOUT: &str = "/home/dev/.codex/sessions/2026/12/16/rollout-abc.jsonl.zst";
+    const PLAIN_ROLLOUT: &str = "/home/dev/.codex/sessions/2026/12/16/rollout-abc.jsonl";
+    const SESSION_A: &str = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+
+    fn zstd_rollout(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 1).unwrap()
+    }
+
+    /// 带 session_meta 头的合法 Codex rollout;body 区分不同次拉取的内容。
+    fn codex_rollout(session_id: &str, body: &str) -> Vec<u8> {
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{session_id}\",\"cwd\":\"/ws\"}}}}\n{body}"
+        )
+        .into_bytes()
+    }
+
+    /// 缓存目录里除目标文件外的残留(临时文件等)。
+    fn stray_cache_files(dir: &Path, cache_name: &str) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != cache_name)
+            .collect()
+    }
+
+    #[test]
+    fn remote_compressed_rollout_keeps_existing_delete_guards() {
+        assert!(is_plausible_remote_session_path("codex", COMPRESSED_ROLLOUT));
+        assert!(!is_plausible_remote_session_path("claude", COMPRESSED_ROLLOUT));
+        for path in [PLAIN_ROLLOUT, COMPRESSED_ROLLOUT] {
+            let script = remote_session_delete_script("codex", path).unwrap();
+            assert!(script.contains("CCGUI_SESSION_DELETE_REFUSED"));
+        }
+        let invalid = "/home/dev/.codex/sessions/other.jsonl.zst";
+        assert!(remote_session_delete_script("codex", invalid).is_err());
+    }
+
+    #[test]
+    fn remote_fetch_script_follows_links_and_hard_caps_the_read() {
+        let script = remote_session_fetch_script(COMPRESSED_ROLLOUT);
+        assert!(script.starts_with("set -o pipefail; "));
+        // -L:符号链接按真实文件大小判断,而不是链接本身的长度。
+        assert!(script.contains(&format!("stat -L -c %s -- '{COMPRESSED_ROLLOUT}'")));
+        assert!(script.contains(&format!("-le {MAX_REMOTE_SESSION_BYTES}")));
+        // 读取本身封顶在上限 + 1 字节:stat 之后文件再增长也不会无限输出。
+        assert!(script.contains(&format!(
+            "head -c {} -- '{COMPRESSED_ROLLOUT}' | base64 -w0",
+            MAX_REMOTE_SESSION_BYTES + 1
+        )));
+        // 远端只做有界读取和编码,解压留在本地。
+        assert!(!script.contains("zstd"));
+        assert!(!script.contains("cat "));
+    }
+
+    #[test]
+    fn remote_transfer_receive_cap_bounds_encoded_payload() {
+        use base64::Engine as _;
+        // base64(64 MiB + 1) = 89_478_488 字符,再加 16 字节换行余量。
+        assert_eq!(remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES), 89_478_488 + 16);
+
+        let at_limit = vec![0u8; 65];
+        let encoded_at_limit = base64::engine::general_purpose::STANDARD.encode(&at_limit);
+        assert!(encoded_at_limit.len() <= remote_transfer_receive_cap(64));
+
+        let beyond = vec![0u8; 100];
+        let encoded_beyond = base64::engine::general_purpose::STANDARD.encode(&beyond);
+        assert!(encoded_beyond.len() > remote_transfer_receive_cap(64));
+    }
+
+    #[test]
+    fn remote_zstd_transcript_is_decoded_locally() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let body = concat!(
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"中文 🚀"}}"#,
+            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"回答"}}"#,
+        );
+        let header = codex_rollout(SESSION_A, "");
+        let packed = [zstd_rollout(&header), zstd_rollout(body.as_bytes())].concat();
+        let plain = [header.as_slice(), body.as_bytes()].concat();
+        for (name, bytes) in [("chat.jsonl.zst", packed), ("chat.jsonl", plain)] {
+            let fetch = RemoteFetch::begin(scratch.0.join(name));
+            fetch.store("codex", SESSION_A, &bytes).unwrap();
+            assert_eq!(std::fs::read(&fetch.path).unwrap(), bytes);
+            let page = |before| remote_session_page_blocking(
+                &db, "codex", SESSION_A, &fetch.path, Some(1), before, false,
+            ).unwrap();
+            let recent = page(None);
+            assert_eq!(recent.messages[0].text, "回答");
+            let earlier = page(Some(recent.next_before.unwrap()));
+            assert_eq!(earlier.messages[0].text, "中文 🚀");
+            assert!(earlier.next_before.is_none());
+        }
+    }
+
+    #[test]
+    fn remote_codex_markdown_export_validates_and_expands_the_requested_rollout() {
+        use base64::Engine as _;
+        let scratch = Scratch::new();
+        let plain = codex_rollout(SESSION_A, CODEX_USER_RECORD);
+        for compressed in [false, true] {
+            let bytes = if compressed { zstd_rollout(&plain) } else { plain.clone() };
+            let read = |id| {
+                let raw = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                remote_export_bytes("codex", id, compressed, raw)
+            };
+            assert!(read("other").unwrap_err().contains("身份不匹配"));
+            let decoded = read(SESSION_A).unwrap();
+            assert_eq!(decoded, plain);
+            let snapshot = markdown_snapshot_from_bytes(
+                &scratch.0, "codex", &HashSet::new(), &decoded,
+            ).unwrap();
+            assert_eq!(page_from_cached(&snapshot, None, None).messages[0].text, "hello");
+        }
+    }
+
+    #[test]
+    fn remote_zstd_transcript_rejects_truncated_frame() {
+        let mut bytes = zstd_rollout(&codex_rollout(SESSION_A, ""));
+        bytes.extend(zstd_rollout(b"{\"type\":\"response_item\",\"payload\":\"hello\"}\n"));
+        bytes.pop();
+        let error = validate_remote_codex(&bytes, true, SESSION_A, MAX_REMOTE_SESSION_BYTES)
+            .unwrap_err();
+        assert!(error.contains("解压失败"), "{error}");
+    }
+
+    #[test]
+    fn remote_zstd_transcript_enforces_decoded_output_limit() {
+        assert_eq!(MAX_REMOTE_SESSION_BYTES, 64 * 1024 * 1024);
+        let within = codex_rollout(SESSION_A, &"a".repeat(200));
+        let limit = within.len() as u64;
+        validate_remote_codex(&zstd_rollout(&within), true, SESSION_A, limit).unwrap();
+        let over = codex_rollout(SESSION_A, &"a".repeat(201));
+        let error = validate_remote_codex(&zstd_rollout(&over), true, SESSION_A, limit)
+            .unwrap_err();
+        assert!(error.contains("解压后过大"), "{error}");
+
+        let scratch = Scratch::new();
+        let fetch = RemoteFetch::begin(scratch.0.join("session.jsonl.zst"));
+        let error = fetch.store("codex", SESSION_A, &vec![0; MAX_REMOTE_SESSION_BYTES as usize + 1])
+            .unwrap_err();
+        assert!(error.contains("远程会话文件超过上限"), "{error}");
+        assert!(!fetch.path.exists());
+    }
+
+    #[test]
+    fn failed_remote_transcript_decode_preserves_cached_transcript() {
+        let scratch = Scratch::new();
+        let fetch = RemoteFetch::begin(scratch.0.join("session.jsonl.zst"));
+        let good = zstd_rollout(&codex_rollout(SESSION_A, "previous\n"));
+        std::fs::write(&fetch.path, &good).unwrap();
+        let replacement = zstd_rollout(&codex_rollout(SESSION_A, "replacement\n"));
+        let truncated = &replacement[..replacement.len() / 2];
+        let error = fetch.store("codex", SESSION_A, truncated).unwrap_err();
+        assert!(error.contains("解压失败"), "{error}");
+        assert_eq!(std::fs::read(&fetch.path).unwrap(), good);
+        assert!(stray_cache_files(&scratch.0, "session.jsonl.zst").is_empty());
+
+        fetch.store("codex", SESSION_A, &replacement).unwrap();
+        assert_eq!(std::fs::read(&fetch.path).unwrap(), replacement);
+        assert!(stray_cache_files(&scratch.0, "session.jsonl.zst").is_empty());
+    }
+
+    #[test]
+    fn remote_codex_transcript_with_other_session_identity_is_rejected() {
+        for compressed in [true, false] {
+            let scratch = Scratch::new();
+            let name = if compressed { "session.jsonl.zst" } else { "session.jsonl" };
+            let path = scratch.0.join(name);
+            let encode = |bytes: &[u8]| if compressed { zstd_rollout(bytes) } else { bytes.to_vec() };
+            let save = |bytes: &[u8]| RemoteFetch::begin(path.clone()).store("codex", SESSION_A, bytes);
+            let requested = encode(&codex_rollout(SESSION_A, "A\n"));
+            save(&requested).unwrap();
+            let other = encode(&codex_rollout("other", "B\n"));
+            let error = save(&other).unwrap_err();
+            assert!(error.contains("身份不匹配"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), requested);
+
+            let anonymous = encode(b"{\"type\":\"response_item\",\"payload\":\"B\"}\n");
+            assert!(save(&anonymous).unwrap_err().contains("session_meta"));
+            assert_eq!(std::fs::read(&path).unwrap(), requested);
+            // A pre-upgrade cache hit must also prove its identity.
+            std::fs::write(&path, &other).unwrap();
+            assert!(save(&other).unwrap_err().contains("身份不匹配"));
+            let grown = encode(&codex_rollout(SESSION_A, "A2\n"));
+            save(&grown).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), grown);
+            assert!(stray_cache_files(&scratch.0, name).is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_non_codex_transcript_skips_codex_identity_check() {
+        let scratch = Scratch::new();
+        let fetch = RemoteFetch::begin(scratch.0.join("session.jsonl"));
+        let bytes = b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        fetch.store("claude", "session-1", bytes).unwrap();
+        assert_eq!(std::fs::read(&fetch.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn concurrent_remote_transcript_saves_all_succeed_and_leave_only_the_cache() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl.zst");
+        let mut handles = Vec::new();
+        let start = Arc::new(std::sync::Barrier::new(4));
+        for worker in 0..4 {
+            let path = path.clone();
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                let mut saved = Vec::new();
+                for round in 0..5 {
+                    let fetch = RemoteFetch::begin(path.clone());
+                    let body = format!("worker {worker} round {round}\n");
+                    let bytes = zstd_rollout(&codex_rollout(SESSION_A, &body));
+                    start.wait();
+                    let result = fetch.store("codex", SESSION_A, &bytes);
+                    saved.push((fetch.ticket, bytes, result));
+                }
+                saved
+            }));
+        }
+        let mut saved = Vec::new();
+        for handle in handles {
+            saved.extend(handle.join().unwrap());
+        }
+        assert_eq!(saved.len(), 20);
+        for (ticket, _, result) in &saved {
+            assert!(result.is_ok(), "ticket {ticket} 保存失败: {result:?}");
+        }
+        let newest = saved.iter().max_by_key(|(ticket, ..)| *ticket).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), newest.1);
+        assert!(stray_cache_files(&scratch.0, "session.jsonl.zst").is_empty());
+    }
+
+    #[test]
+    fn late_remote_transcript_response_does_not_overwrite_newer_cache() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl.zst");
+        let other = RemoteFetch::begin(scratch.0.join("other.jsonl.zst"));
+        let newer = zstd_rollout(&codex_rollout(SESSION_A, "newer\n"));
+        let older = zstd_rollout(&codex_rollout(SESSION_A, "older\n"));
+        // Repeat with unchanged bytes. The cache hit must advance the ticket too.
+        for _ in 0..2 {
+            let late = RemoteFetch::begin(path.clone());
+            RemoteFetch::begin(path.clone()).store("codex", SESSION_A, &newer).unwrap();
+            late.store("codex", SESSION_A, &older).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), newer);
+        }
+        other.store("codex", SESSION_A, &older).unwrap();
+        assert_eq!(std::fs::read(&other.path).unwrap(), older);
+    }
+
+    #[test]
+    fn failed_or_cancelled_remote_fetch_does_not_block_an_earlier_success() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("session.jsonl.zst");
+        let earlier = RemoteFetch::begin(path.clone());
+        let failed = RemoteFetch::begin(path.clone());
+        assert!(failed.store("codex", SESSION_A, b"broken").is_err());
+        drop(RemoteFetch::begin(path.clone()));
+        let valid = zstd_rollout(&codex_rollout(SESSION_A, "answer\n"));
+        earlier.store("codex", SESSION_A, &valid).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), valid);
+    }
+
+    #[test]
+    fn remote_cache_replacement_invalidates_equal_size_same_mtime_page() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let path = scratch.0.join("session.jsonl");
+        let save = |text: &str| {
+            let body = serde_json::json!({
+                "type":"response_item","payload":{"type":"message","role":"assistant","content":text}
+            });
+            RemoteFetch::begin(path.clone())
+                .store("codex", SESSION_A, &codex_rollout(SESSION_A, &body.to_string())).unwrap();
+        };
+        let page = || remote_session_page_blocking(
+            &db, "codex", SESSION_A, &path, None, None, false,
+        ).unwrap();
+        save("old");
+        let original = super::super::stat_signature(&path).unwrap();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(assistant_text(&page()), "old");
+        save("new");
+        restore_modified(&path, time);
+        assert_eq!(super::super::stat_signature(&path).unwrap(), original);
+        assert_eq!(assistant_text(&page()), "new");
     }
 
     #[test]
