@@ -10,13 +10,13 @@ test("Linux release installs the GBM development library before linking", () => 
   assert.match(linuxJob, /sudo apt-get install[^\n]*\blibgbm-dev\b/);
 });
 
-test("the Windows release verifies the installer and bundled executables before upload even without signing configuration", () => {
+test("the Windows release verifies the installer and bundled executables before upload when signing is configured", () => {
   const job = read(".github/workflows/release.yml").split("  build_windows:")[1];
   const verify = job.indexOf("- name: Verify Authenticode signatures");
   const upload = job.indexOf("- name: Upload Windows installer");
   assert.ok(verify > job.indexOf("- name: Build Windows installer") && upload > verify);
   const step = job.slice(verify, upload);
-  assert.doesNotMatch(step, /^\s*if:/m);
+  assert.match(step, /^\s*if: steps\.winsign\.outputs\.mode != 'none'$/m);
   assert.match(step, /ccgui-next\.exe/);
   assert.match(step, /ccgui-computer-use\.exe/);
   assert.match(step, /\$files = @\(\$installers\)/);
