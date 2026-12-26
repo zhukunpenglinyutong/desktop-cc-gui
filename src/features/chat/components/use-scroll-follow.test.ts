@@ -193,6 +193,25 @@ describe("useScrollFollow touch intent", () => {
     expect(follow.isFollowing()).toBe(false);
   });
 
+  it("honors Page Up even in the same frame as a send pin", () => {
+    mount();
+    follow.resumeFollow();
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp" }));
+    scrollTo(3500);
+    expect(follow.isFollowing()).toBe(false);
+  });
+
+  it("ignores the pin itself, then measures touch movement from the pinned position", () => {
+    mount();
+    geometry.scrollTop = 2000;
+    el.dispatchEvent(pointerEvent("pointerdown", { pointerType: "touch" }));
+    follow.resumeFollow();
+    el.dispatchEvent(new Event("scroll"));
+    expect(follow.isFollowing()).toBe(true);
+    scrollTo(3700);
+    expect(follow.isFollowing()).toBe(false);
+  });
+
   it("pauses on Page Up and resumes after End reaches the tail", () => {
     mount();
     el.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp" }));

@@ -869,7 +869,13 @@ function useTimelineSearch({
   // 搜索跳转即用户阅读意图：暂停尾部跟随，流式追加不再把视口拽回底部
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
-    if (!navigateSearch || currentSearchRow == null) return;
+    if (!navigateSearch) return;
+    // A query with no results must not turn a later stream or remote
+    // message into a navigation command. Next/previous re-arms it.
+    if (currentSearchRow == null) {
+      setNavigateSearch(false);
+      return;
+    }
     clearTurnSelection();
     userPausedRef.current = true;
     atBottomRef.current = false;
@@ -1169,6 +1175,8 @@ export const MessageTimeline = memo(function MessageTimeline({
     const prepare: PrepareFollow = () => {
       // Block passive search jumps before the optimistic row is inserted.
       setNavigateSearch(false);
+      // Only the initiating pane can resume. Observed runs, automatic
+      // compaction and optimistic rows also set turnStartedAt.
       const request = ++navigation.current;
       return () => {
         if (navigation.current !== request) return;

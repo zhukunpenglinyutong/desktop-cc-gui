@@ -466,7 +466,11 @@ are unaffected by removing the live 2,000-character window.
 Open `/tests/browser/send-follow.html?case=send` in a browser at 1024×800 or
 larger. Each case runs automatically and reports PASS or FAIL below the chat.
 Repeat with `queue`, `manual`, `grant`, `reject`, `toc`, `search`, `prepend`,
-`late` and `tabs`. These exercise the real composer, store and virtual list
+`late`, `tabs`, `empty`, `remote`, `resumed`, `compact`, `cancel` and `keyboard`.
+The last six cover a first send after scrolling an empty conversation, an
+observed remote turn, a background continuation, automatic compaction and
+its hidden follow-up, cancellation before acknowledgement and Page Up.
+These exercise the real composer, store and virtual list
 with simulated send acknowledgements and streaming events. They check
 the bottom gap after layout changes, search and directory navigation, and
 preservation of reading position after rejection, scrolling or a tab switch.

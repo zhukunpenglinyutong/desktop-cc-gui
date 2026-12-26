@@ -46,7 +46,7 @@ export function prefersReducedMotion(): boolean {
 
 /** Stick-to-bottom intent model (ported from the reference chat UI): wheel-up
  * pauses following, scrolling back down to the bottom resumes it; programmatic
- * scrolls are tagged and ignored. */
+ * pins update the baseline without changing intent. */
 export function useScrollFollow({
   scrollRef,
   onNavigate,
@@ -58,11 +58,13 @@ export function useScrollFollow({
   // list: a freshly mounted tool row still has the estimated height,
   // so scrollHeight is stale and a "near bottom" check reads wrong. Track
   // user intent instead: wheel-up pauses following, scrolling back down to
-  // the bottom resumes it; programmatic scrolls are tagged and ignored.
+  // the bottom resumes it; programmatic pins reset the gesture baseline.
   const atBottomRef = useRef(true);
   const userPausedRef = useRef(false);
-  const autoScrollingRef = useRef(false);
-  // down until it settles, or one stream flush mid-animation would hard-jump
+  // Use the actual programmatic landing position as the gesture baseline.
+  // Ignoring a whole frame would also discard a newer Page Up or touch drag.
+  const lastScrollTop = useRef(0);
+  // Let a smooth jump finish, or one stream flush mid-animation would hard-jump
   // the viewport and cut the transition short.
   const smoothPinRef = useRef(false);
   const smoothPinTokenRef = useRef(0);
@@ -90,22 +92,16 @@ export function useScrollFollow({
     if (!el) return;
     // A user-initiated smooth slide owns the viewport until it settles.
     if (smoothPinRef.current) return;
-    autoScrollingRef.current = true;
     el.scrollTop = el.scrollHeight - el.clientHeight;
-    requestAnimationFrame(() => {
-      autoScrollingRef.current = false;
-    });
+    lastScrollTop.current = el.scrollTop;
   }, [scrollRef]);
   const restoreScrollTop = useCallback(
     (top: number) => {
       const el = scrollRef.current;
       if (!el) return;
       cancelSmoothPin();
-      autoScrollingRef.current = true;
       el.scrollTop = Math.max(0, top);
-      requestAnimationFrame(() => {
-        autoScrollingRef.current = false;
-      });
+      lastScrollTop.current = el.scrollTop;
     },
     [cancelSmoothPin, scrollRef],
   );
@@ -184,7 +180,6 @@ export function useScrollFollow({
     let trackedGesture: "touch" | "keyboard" | null = null;
     let endTarget: number | null = null;
     let gestureIdle = 0;
-    let lastScrollTop = el.scrollTop;
     const isTouch = (e: PointerEvent) =>
       e.pointerType === "touch" || e.pointerType === "pen";
     const clearGestureIdle = () => {
@@ -212,14 +207,14 @@ export function useScrollFollow({
       // measure taller while it glides, leaving that target above the tail.
       endTarget = e.key === "End" ? el.scrollHeight - el.clientHeight : null;
       trackedGesture = "keyboard";
-      lastScrollTop = el.scrollTop;
+      lastScrollTop.current = el.scrollTop;
       armGestureIdle();
     };
     const handlePointerDown = (e: PointerEvent) => {
       if (isTouch(e)) {
         clearGestureIdle();
         trackedGesture = "touch";
-        lastScrollTop = el.scrollTop;
+        lastScrollTop.current = el.scrollTop;
         return;
       }
       // Scrollbar chrome sits outside the padding box: a press with offsets
@@ -227,16 +222,16 @@ export function useScrollFollow({
       scrollbarDrag = e.target === el && (e.offsetX >= el.clientWidth || e.offsetY >= el.clientHeight);
       if (scrollbarDrag) {
         trackedGesture = null;
-        lastScrollTop = el.scrollTop;
+        lastScrollTop.current = el.scrollTop;
       }
     };
     const handleScroll = () => {
-      if ((!trackedGesture && !scrollbarDrag) || autoScrollingRef.current) return;
-      if (trackedGesture) armGestureIdle();
+      if (!trackedGesture && !scrollbarDrag) return;
       const top = el.scrollTop;
-      const delta = top - lastScrollTop;
-      lastScrollTop = top;
+      const delta = top - lastScrollTop.current;
+      lastScrollTop.current = top;
       if (delta === 0) return;
+      if (trackedGesture) armGestureIdle();
       onNavigate?.();
       if (delta < 0) {
         userPausedRef.current = true;

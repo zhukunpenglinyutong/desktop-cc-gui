@@ -13,13 +13,14 @@ import { startShortcutRuntime } from "@/features/shortcuts/runtime";
 const tab = { engine: "claude", sessionId: "fixture", workspacePath: "/fixture" };
 const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
 const scenario = new URLSearchParams(location.search).get("case") ?? "send";
-const messages = Array.from({ length: 80 }, (_, i): Message => ({
+const messages = Array.from({ length: scenario === "empty" ? 0 : 80 }, (_, i): Message => ({
   seq: i + 1, role: i % 2 ? "assistant" : "user", ts: null,
   text: i % 2 ? "Reply\n\n历史记录 🙂\n\nMore" : "Prompt " + i,
 }));
 if (scenario === "grant") {
   messages[69] = { seq: 70, role: "grant", grant: { status: "granted" }, path: "/fixture", ts: null, text: "Grant" };
 }
+const delayed = ["late", "tabs", "cancel"].includes(scenario);
 const ack = Promise.withResolvers<void>();
 const runs: string[] = [];
 // Isolate the fixture from the desktop and web-access transports.
@@ -30,7 +31,7 @@ Object.assign(ipc, Object.fromEntries(Object.keys(ipc).map(name => [name, async 
   sendMessage: async ({ runId }: { runId: string }) => {
     runs.push(runId);
     if (scenario === "reject") throw new Error("CCGUI_FOLLOWUP_CHANGED");
-    if (scenario === "late" || scenario === "tabs") await ack.promise;
+    if (delayed) await ack.promise;
     return { runId, sessionId: tab.sessionId };
   },
 });
@@ -49,7 +50,10 @@ function check(ok: boolean, reason: string) {
 }
 
 async function run() {
-  check(["send", "queue", "reject", "grant", "manual", "toc", "search", "prepend", "late", "tabs"].includes(scenario), "unknown case");
+  check([
+    "send", "queue", "reject", "grant", "manual", "toc", "search", "prepend", "late", "tabs",
+    "empty", "remote", "resumed", "compact", "cancel", "keyboard",
+  ].includes(scenario), "unknown case");
   await i18n.changeLanguage("en");
   startShortcutRuntime();
   const root = createRoot(document.getElementById("fixture")!);
@@ -81,14 +85,15 @@ async function run() {
     input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
     await frames();
   };
-  const delta = async (seq: number) => {
+  const deps = {
+    set: store.setState, get: store.getState, drainQueue: () => {},
+    markUnseenIfBackground: () => {}, upsertSessionMeta: () => {},
+  };
+  const event = (runId: string, seq: number) => ({ runId, seq, engine: tab.engine, sessionId: tab.sessionId });
+  const delta = async (seq: number, runId = runs.at(-1)!) => {
     handleEngineEvents([{
-      runId: runs.at(-1)!, engine: tab.engine, sessionId: tab.sessionId,
-      seq, kind: "delta", data: "**中文🙂**\n\n".repeat(18),
-    }], {
-      set: store.setState, get: store.getState, drainQueue: () => {},
-      markUnseenIfBackground: () => {}, upsertSessionMeta: () => {},
-    });
+      ...event(runId, seq), kind: "delta", data: "**中文🙂**\n\n".repeat(scenario === "empty" ? 40 : 18),
+    }], deps);
     await frames(20);
   };
 
@@ -111,10 +116,40 @@ async function run() {
     document.querySelectorAll<HTMLButtonElement>("nav li button")[4].click();
     await frames(75);
     check(gap() > 1000, "directory jump failed");
+  } else if (scenario === "empty") {
+    el.dispatchEvent(new WheelEvent("wheel", { deltaY: -900 }));
   } else {
     await up();
   }
   const before = el.scrollTop;
+  if (scenario === "remote" || scenario === "resumed") {
+    await delta(1, "remote");
+    check(store.getState().bySession[key].streaming, "remote turn did not start");
+    check(el.scrollTop === before, "remote turn interrupted reading");
+    if (scenario === "resumed") {
+      handleEngineEvents([{ ...event("remote", 2), kind: "done", data: { usage: null } }], deps);
+      await frames();
+      check(!store.getState().bySession[key].streaming, "turn did not settle");
+      handleEngineEvents([{ ...event("remote", 3), kind: "turn_resumed", data: null }], deps);
+      await delta(4, "remote");
+      check(store.getState().bySession[key].streaming, "turn did not resume");
+      check(el.scrollTop === before, "background continuation interrupted reading");
+    }
+    return;
+  }
+  if (scenario === "compact") {
+    const compact = store.getState().compactContext(key, { trigger: "threshold" });
+    await frames();
+    check(runs.length === 1 && store.getState().bySession[key].streaming, "compaction did not start");
+    check(el.scrollTop === before, "compaction interrupted reading");
+    handleEngineEvents([{ ...event(runs[0], 1), kind: "done", data: { usage: null } }], deps);
+    await compact;
+    await store.getState().send(i18n.t("chat.autoCompactResume"), [], {}, tab);
+    await delta(1);
+    check(runs.length === 2, "missing automatic continuation");
+    check(el.scrollTop === before, "hidden nudge interrupted reading");
+    return;
+  }
   if (scenario === "grant") {
     const resend = [...el.querySelectorAll("button")].find(b => b.textContent?.includes("Resend last message"))!;
     resend.click();
@@ -126,6 +161,15 @@ async function run() {
   if (scenario === "reject") {
     check(store.getState().drafts[key] === "Follow me", "expected restored draft");
     check(el.scrollTop === before, "rejected send moved viewport");
+    return;
+  }
+  if (delayed) check(el.scrollTop === before, "optimistic send interrupted reading");
+  if (scenario === "cancel") {
+    await store.getState().interrupt(tab);
+    ack.resolve();
+    await frames();
+    check(store.getState().bySession[key].interrupted, "stop did not cancel the send");
+    check(el.scrollTop === before, "cancelled send interrupted reading");
     return;
   }
   if (scenario === "late") {
@@ -187,6 +231,16 @@ async function run() {
     document.querySelector<HTMLButtonElement>(`[role="search"] button[aria-label="${next}"]`)!.click();
     await frames(20);
     check(gap() > 1000, "explicit search could not navigate after send");
+  }
+  if (scenario === "keyboard") {
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "PageUp", bubbles: true }));
+    el.scrollTop -= 600;
+    await frames();
+    check(gap() > 300, "page up did not scroll");
+    const top = el.scrollTop;
+    await delta(2);
+    check(el.scrollTop === top, "new output overrode Page Up");
+    return;
   }
   const paused = await up();
   await delta(2);
