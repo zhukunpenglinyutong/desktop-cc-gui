@@ -180,10 +180,34 @@ export function createMessagingActions(
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
-  // Only the newest user turn per cached session is retryable. Bound originals
-  // independently of transcript length, and let eviction release them.
+  // Keep the last accepted turn retryable while a new send is in flight.
+  // Evicting a row also releases its originals.
   const pasteRecovery = new WeakMap<Message, NonNullable<SendOptions["pastedTexts"]>>();
   const MAX_RETRY_PASTE_BYTES = 2 * 1024 * 1024;
+
+  function acceptUserRow(key: string, row: Message, forkText?: string) {
+    // An early session event can move the row, and another turn can already
+    // have been accepted. A late ACK may retire only rows before its own.
+    const sessions = get().bySession;
+    const owner = sessions[key]?.messages.includes(row)
+      ? key
+      : Object.keys(sessions).find(candidate => sessions[candidate].messages.includes(row));
+    if (!owner) return;
+    const messages = sessions[owner].messages;
+    for (const predecessor of messages) {
+      if (predecessor === row) break;
+      pasteRecovery.delete(predecessor);
+    }
+    if (forkText === undefined) return;
+    const updated = { ...row, forkText };
+    const recovery = pasteRecovery.get(row);
+    if (recovery) {
+      pasteRecovery.delete(row);
+      pasteRecovery.set(updated, recovery);
+    }
+    if (computerUseRows.delete(row)) computerUseRows.add(updated);
+    patchSession(set, owner, { messages: messages.map(message => message === row ? updated : message) });
+  }
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -378,27 +402,35 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
-    const optimisticRow = get().bySession[key]?.messages.at(-1);
-    const userRow = optimisticRow;
-    if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
+    const userRow = get().bySession[key]?.messages.at(-1);
+    if (userRow && options?.computerUse) computerUseRows.add(userRow);
+
+    function referencedPastes(text: string) {
+      return Object.entries(options?.pastedTexts ?? {}).filter(([mention]) => text.includes(mention));
+    }
+
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
     function withdrawUnsent(target: string) {
-      if (pendingSend.cancelled || !optimisticRow) return;
+      if (pendingSend.cancelled || !userRow) return;
       const state = get();
       const session = state.bySession[target];
-      if (!session?.messages.includes(optimisticRow)) return;
+      if (!session?.messages.includes(userRow)) return;
       patchSession(set, target, {
-        messages: session.messages.filter(row => row !== optimisticRow),
-        ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
+        messages: session.messages.filter(row => row !== userRow),
+        ...(session.messages.findLast(row => row.role === "user") === userRow && {
           activeComputerUse: false, computerUseRunId: undefined,
         }),
       });
       if (options?.onStarted) return; // Host prompts never belong to the composer.
+      // A newer ACK may have retired the retry snapshot. Restore from this
+      // request's own attachments, including pastes above the retry budget.
+      const originals = referencedPastes(composerText);
       state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
-      if (images.length) {
+      if (images.length || originals.length) {
         state.setComposerAttachments(target, mergeAttachments(
-          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+          { ...EMPTY_ATTACHMENTS, images, ...(originals.length ? { pastedTexts: Object.fromEntries(originals) } : {}) },
+          get().composerAttachments[target] ?? EMPTY_ATTACHMENTS,
         ));
       }
     }
@@ -482,14 +514,15 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       setComputerUseShortcut(true);
     }
+    let pasteInFlight = false;
     try {
-      for (const row of get().bySession[key].messages) pasteRecovery.delete(row);
       if (userRow && options?.pastedTexts) {
-        const originals = Object.entries(options.pastedTexts).filter(([mention]) => prompt.includes(mention));
+        const originals = referencedPastes(prompt);
         const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
-        if (bytes <= MAX_RETRY_PASTE_BYTES) {
+        if (originals.length && bytes <= MAX_RETRY_PASTE_BYTES) {
           pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
         }
+        pasteInFlight = originals.length > 0;
       }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
@@ -524,26 +557,11 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
-      if (userRow && result.forkText !== undefined) {
-        const recovery = pasteRecovery.get(userRow);
-        const hadComputerUse = computerUseRows.has(userRow);
-        const forkText = (hostAppendedBot ? stripAppendedAgentBlock(result.forkText) : result.forkText).trim();
-        set((s) => {
-          // Early session events may already have moved this row to a native key.
-          const owner = Object.keys(s.bySession).find((candidate) => s.bySession[candidate].messages.includes(userRow));
-          if (!owner) return {};
-          const current = s.bySession[owner];
-          const updated = { ...userRow, forkText };
-          if (recovery) {
-            pasteRecovery.delete(userRow);
-            pasteRecovery.set(updated, recovery);
-          }
-          if (hadComputerUse) {
-            computerUseRows.delete(userRow);
-            computerUseRows.add(updated);
-          }
-          return { bySession: { ...s.bySession, [owner]: { ...current, messages: current.messages.map((row) => row === userRow ? updated : row) } } };
-        });
+      pasteInFlight = false;
+      if (userRow) {
+        const forkText = result.forkText === undefined ? undefined
+          : (hostAppendedBot ? stripAppendedAgentBlock(result.forkText) : result.forkText).trim();
+        acceptUserRow(key, userRow, forkText);
       }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
@@ -759,7 +777,7 @@ export function createMessagingActions(
       }
       return pendingSends.get(key) === pendingSend;
     } catch (error) {
-if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
+      if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch?.();
       // An authoritative terminal event already completed this turn. Its
@@ -774,7 +792,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      if (!uncertain && (pasteInFlight || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);

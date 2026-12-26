@@ -98,12 +98,19 @@ describe("exportSessionMarkdown", () => {
     expect(useChatStore.getState().actionError).toBe("Could not export Markdown. Read failed");
   });
 
-  it.each(["pi", "omp"])("does not call exportMarkdownFile when a %s export snapshot fails completeness checks", async (engine) => {
-    vi.mocked(ipc.loadMarkdownPage).mockRejectedValueOnce(new Error(`incomplete ${engine} transcript line 2`));
+  it.each([
+    ["pi", "incomplete pi transcript remote line 2: text block requires a string text payload"],
+    ["omp", "incomplete omp transcript remote line 2: text block requires a string text payload"],
+    ["claude", "incomplete Claude transcript remote line 2: text block requires a string text payload"],
+    ["codex", "incomplete Codex transcript session.jsonl: source changed during read; retry export"],
+    ["agy", "incomplete agy transcript session.db step 2: malformed protobuf payload"],
+    ["opencode", "Incomplete OpenCode read session.db: missing or invalid message parts"],
+  ])("discards the token without writing when a %s snapshot is incomplete", async (engine, reason) => {
+    vi.mocked(ipc.loadMarkdownPage).mockRejectedValueOnce(new Error(reason));
     await exportSessionMarkdown({ ...session, engine });
     expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
     expect(ipc.discardMarkdownExport).toHaveBeenCalledExactlyOnceWith(token);
-    expect(useChatStore.getState().actionError).toContain(`incomplete ${engine} transcript`);
+    expect(useChatStore.getState().actionError).toContain(reason);
   });
 
   it("fails when the history cursor stops making progress", async () => {
@@ -111,6 +118,7 @@ describe("exportSessionMarkdown", () => {
     await exportSessionMarkdown(session);
     expect(ipc.loadMarkdownPage).toHaveBeenCalledTimes(2);
     expect(ipc.exportMarkdownFile).not.toHaveBeenCalled();
+    expect(ipc.discardMarkdownExport).toHaveBeenCalledExactlyOnceWith(token);
     expect(useChatStore.getState().actionError).toContain("complete conversation history");
   });
 });

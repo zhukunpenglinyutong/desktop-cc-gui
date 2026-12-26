@@ -139,14 +139,14 @@ function containFence(text: string): string {
     const quoted = /^(?: {0,3}>[ \t]?)*([\s\S]*)$/.exec(line)!;
     const quotePrefix = line.slice(0, line.length - quoted[1].length);
     const body = quoted[1];
-    const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)(.*)$/.exec(body);
+    const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)([\s\S]*)$/.exec(body);
     if (list) listIndent = list[1].length;
     else if (body.trim() && body.search(/\S/) < listIndent) listIndent = 0;
     const continuationIndent = !list && listIndent > 0 && body.startsWith(" ".repeat(listIndent))
       ? listIndent
       : 0;
     const markerBody = continuationIndent ? body.slice(continuationIndent) : list ? list[2] : body;
-    const marker = /^ {0,3}(\x60{3,}|~{3,})(.*)$/.exec(markerBody);
+    const marker = /^ {0,3}(\x60{3,}|~{3,})([\s\S]*)$/.exec(markerBody);
     if (!marker || (marker[1][0] === "\x60" && marker[2].includes("\x60"))) continue;
     fence = marker[1];
     indent = list ? list[1].length : continuationIndent;

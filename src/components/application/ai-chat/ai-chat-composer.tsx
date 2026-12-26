@@ -281,7 +281,7 @@ export function Composer({
     [replaceEditableText, emitChange, syncTags],
   );
 
-  // ArrowUp/ArrowDown recall of previously submitted prompts. Bind any
+  // ArrowUp/ArrowDown recall and Tab completion of submitted prompts. Bind any
   // in-memory long-paste attachments directly onto the draft so subsequent
   // edits around the chip keep the original text attached.
   const recallEditableText = useCallback(
@@ -406,7 +406,7 @@ export function Composer({
           promptOpen={prompt != null}
           completionSuffix={completion.suffix}
           acceptCompletion={completion.accept}
-          setEditableText={setEditableText}
+          setEditableText={recallEditableText}
           handleHistoryKeyDown={handleHistoryKeyDown}
           resetHistoryNavigation={resetHistoryNavigation}
           mentionMenuRef={mentionMenuRef}

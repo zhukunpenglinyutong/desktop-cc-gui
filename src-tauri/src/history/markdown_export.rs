@@ -26,16 +26,8 @@ struct SelectedTarget {
 
 #[cfg(windows)]
 fn target_identity(path: &Path) -> Result<(u32, u32, u32), String> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
     let file = fs::File::open(path).map_err(|e| format!("Open export identity: {e}"))?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // Only the user-selected destination is inspected; no other process or
-    // system store is involved.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .map_err(|e| format!("Inspect export identity: {e}"))?;
-    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    super::edit::windows_file_identity(&file).map_err(|e| format!("Inspect export identity: {e}"))
 }
 
 fn target_hash(path: &Path) -> Result<String, String> {
@@ -453,7 +445,6 @@ mod tests {
         let export = exports.snapshot_export(&token).unwrap();
         let result = export.snapshot_page(None, async {
             reader::markdown_snapshot_from_bytes(
-                &scratch.0,
                 "claude",
                 &Default::default(),
                 br#"{\"type\":\"assistant\",\"message\":{"#,
@@ -478,7 +469,6 @@ mod tests {
                 let export = exports.snapshot_export(&token).unwrap();
                 let result = export.snapshot_page(None, async {
                     reader::markdown_snapshot_from_bytes(
-                        &scratch.0,
                         engine,
                         &Default::default(),
                         transcript.as_bytes(),
@@ -506,7 +496,6 @@ mod tests {
         );
         let result = export.snapshot_page(None, async {
             reader::markdown_snapshot_from_bytes(
-                &scratch.0,
                 "claude",
                 &Default::default(),
                 transcript.as_bytes(),
@@ -650,7 +639,7 @@ mod tests {
         loop {
             let page = export.snapshot_page(before, async {
                 reads.set(reads.get() + 1);
-                reader::markdown_snapshot_from_bytes(&scratch.0, "claude", &Default::default(), &fs::read(&transcript).unwrap())
+                reader::markdown_snapshot_from_bytes("claude", &Default::default(), &fs::read(&transcript).unwrap())
             }).await.unwrap();
             fs::write(&transcript, "changed after first page").unwrap();
             pages.push(page.messages.into_iter().map(|m| m.text).collect::<Vec<_>>());
@@ -685,7 +674,6 @@ mod tests {
                 .snapshot_page(before, async {
                     transfers.set(transfers.get() + 1);
                     reader::markdown_snapshot_from_bytes(
-                        &scratch.0,
                         "claude",
                         &Default::default(),
                         transcript.as_bytes(),

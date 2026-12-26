@@ -1064,42 +1064,20 @@ pub(super) async fn remote_markdown_snapshot(
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = remote_export_bytes(&engine, &session_id, compressed_codex, raw)?;
         let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
-        let dir = crate::paths::app_home().join("remote-sessions");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
-        markdown_snapshot_from_bytes(&dir, &engine, &accepted_frames, &bytes)
+        markdown_snapshot_from_bytes(&engine, &accepted_frames, &bytes)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 pub(super) fn markdown_snapshot_from_bytes(
-    dir: &Path,
     engine: &str,
     accepted_frames: &HashSet<String>,
     bytes: &[u8],
 ) -> Result<Arc<CachedSession>, String> {
-    use std::io::Write;
-    let path = dir.join(format!("export-{}.jsonl", uuid::Uuid::new_v4()));
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(|e| format!("创建导出快照失败: {e}"))?;
-    let written = file.write_all(bytes);
-    drop(file);
-    let parsed = written.map_err(|e| format!("写入导出快照失败: {e}"))
-        .and_then(|()| {
-            let mut parsed = parse_export_snapshot(engine, &path, accepted_frames)?;
-            parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
-            super::images::externalize_messages(&mut parsed.messages);
-            Ok(parsed)
-        });
-    let removed = std::fs::remove_file(&path);
-    let parsed = parsed?;
-    removed.map_err(|e| format!("删除导出快照失败: {e}"))?;
+    let mut parsed = super::extract::parse_session_bytes_for_export(engine, bytes, accepted_frames)?;
+    parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
+    super::images::externalize_messages(&mut parsed.messages);
     Ok(Arc::new(CachedSession { parsed, fold: SubagentFold::default(), footprint: 0 }))
 }
 
@@ -3438,7 +3416,6 @@ mod tests {
                     .expect("corrupt/partial transcript export must fail closed");
                 assert!(error.contains(&format!("incomplete {engine} transcript")), "{error}");
                 let remote_error = markdown_snapshot_from_bytes(
-                    &scratch.0,
                     engine,
                     &HashSet::new(),
                     content.as_bytes(),
@@ -3450,20 +3427,45 @@ mod tests {
                 let page = load_session_page_blocking(&db, engine, &id, None, None, true).unwrap();
                 assert_eq!(page.messages.len(), expected_browse_rows);
             }
-            let empty = markdown_snapshot_from_bytes(&scratch.0, engine, &HashSet::new(), b"")
+            let empty = markdown_snapshot_from_bytes(engine, &HashSet::new(), b"")
                 .expect("genuinely empty snapshot stays exportable");
             assert!(page_from_cached(&empty, None, None).messages.is_empty());
         }
     }
 
     #[test]
-    fn codex_remote_markdown_export_snapshot_rejects_truncated_assistant_records() {
+    fn remote_export_snapshot_never_stages_a_transcript_during_parsing() {
+        use crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK;
+
         let scratch = Scratch::new();
-        let dir = scratch.0.join("remote-snapshots");
+        let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = crate::paths::app_home().join("remote-sessions");
+        assert!(dir.starts_with(&scratch.0));
         std::fs::create_dir_all(&dir).unwrap();
+        for (tail, valid) in [
+            (CODEX_COMPLETE_ASSISTANT_RECORD, true),
+            (CODEX_TRUNCATED_ASSISTANT_RECORD, false),
+        ] {
+            let during_parse = dir.clone();
+            EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(std::fs::read_dir(during_parse).unwrap().count(), 0);
+                }));
+            });
+            let transcript = format!("{CODEX_USER_RECORD}\n{tail}\n");
+            let result = markdown_snapshot_from_bytes("codex", &HashSet::new(), transcript.as_bytes());
+            EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+                assert!(hook.borrow_mut().take().is_none(), "first line hook did not run");
+            });
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn codex_remote_markdown_export_snapshot_rejects_truncated_assistant_records() {
         for transcript in truncated_codex_transcripts() {
             let error = markdown_snapshot_from_bytes(
-                &dir,
                 "codex",
                 &HashSet::new(),
                 transcript.as_bytes(),
@@ -3473,14 +3475,13 @@ mod tests {
             assert!(error.contains("incomplete Codex transcript"), "{error}");
         }
         let complete = markdown_snapshot_from_bytes(
-            &dir,
             "codex",
             &HashSet::new(),
             format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n").as_bytes(),
         )
         .expect("a complete Codex snapshot stays exportable");
         assert_eq!(page_from_cached(&complete, None, None).messages.len(), 2);
-        let empty = markdown_snapshot_from_bytes(&dir, "codex", &HashSet::new(), b"")
+        let empty = markdown_snapshot_from_bytes("codex", &HashSet::new(), b"")
             .expect("a genuinely empty Codex snapshot stays exportable");
         assert!(page_from_cached(&empty, None, None).messages.is_empty());
     }
@@ -4317,7 +4318,6 @@ mod tests {
     #[test]
     fn remote_codex_markdown_export_validates_and_expands_the_requested_rollout() {
         use base64::Engine as _;
-        let scratch = Scratch::new();
         let plain = codex_rollout(SESSION_A, CODEX_USER_RECORD);
         for compressed in [false, true] {
             let bytes = if compressed { zstd_rollout(&plain) } else { plain.clone() };
@@ -4328,9 +4328,7 @@ mod tests {
             assert!(read("other").unwrap_err().contains("身份不匹配"));
             let decoded = read(SESSION_A).unwrap();
             assert_eq!(decoded, plain);
-            let snapshot = markdown_snapshot_from_bytes(
-                &scratch.0, "codex", &HashSet::new(), &decoded,
-            ).unwrap();
+            let snapshot = markdown_snapshot_from_bytes("codex", &HashSet::new(), &decoded).unwrap();
             assert_eq!(page_from_cached(&snapshot, None, None).messages[0].text, "hello");
         }
     }

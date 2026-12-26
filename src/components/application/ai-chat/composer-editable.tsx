@@ -72,6 +72,7 @@ export function ComposerEditable({
   completionSuffix: string;
   /** Accept the ghost suggestion: returns the full text, or null. */
   acceptCompletion: () => string | null;
+  /** Restore the suggestion's history attachments before emitting its text. */
   setEditableText: (text: string) => void;
   handleHistoryKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => boolean;
   /** Editing a recalled prompt ends history navigation without changing text. */

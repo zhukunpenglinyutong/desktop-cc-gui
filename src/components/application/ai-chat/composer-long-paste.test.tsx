@@ -296,9 +296,10 @@ it("carries the original paste from its draft through a queued send", async () =
   });
 });
 
-it("keeps recovered long-paste payload after ArrowUp recall and editing surrounding text", async () => {
+it.each(["ArrowUp", "Tab"])("keeps the original long paste after %s recall and editing surrounding text", async (key) => {
   const active: ActiveSession = { engine: "claude", sessionId: "tab-recall", workspacePath: "C:/ws" };
   const draftKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+  const prefix = "Read this ";
   vi.spyOn(ipc, "sendMessage").mockImplementation(async ({ runId }) => ({ runId: runId!, sessionId: active.sessionId }));
   vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
   useChatStore.setState({ active, openTabs: [active], bySession: { [draftKey]: EMPTY_SESSION } });
@@ -320,12 +321,28 @@ it("keeps recovered long-paste payload after ArrowUp recall and editing surround
 
   await act(async () => root.render(<HashRouter><QueuingComposer /></HashRouter>));
   editable = container.querySelector(".composer-editable")!;
+  if (key === "Tab") {
+    await act(async () => useChatStore.getState().setDraft(draftKey, prefix));
+    select(prefix.length, prefix.length);
+  }
   await paste(original);
   await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
   expect(useChatStore.getState().bySession[draftKey].queue).toHaveLength(1);
 
-  // Recall with ArrowUp, append " again", and submit into the queue.
-  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true })));
+  if (key === "Tab") {
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        editable.append("Read");
+        editable.dispatchEvent(new InputEvent("input", { bubbles: true }));
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(editable.dataset.completionSuffix).toBe(" this " + mention);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
   expect(useChatStore.getState().drafts[draftKey]).toContain(mention);
   expect(useChatStore.getState().composerAttachments[draftKey]?.pastedTexts?.[mention]?.original).toBe(original);
 
@@ -341,5 +358,6 @@ it("keeps recovered long-paste payload after ArrowUp recall and editing surround
   expect(sessionState.error ?? null).toBeNull();
   expect(sessionState.queue).toHaveLength(2);
   expect(sessionState.queue[1].text).toContain("again");
+  if (key === "Tab") expect(sessionState.queue[1].text).toBe(prefix + mention + " again");
   expect(sessionState.queue[1].pastedTexts?.[mention]?.original).toBe(original);
 });

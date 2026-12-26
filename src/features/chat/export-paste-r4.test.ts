@@ -28,13 +28,17 @@ function row(role: string, text: string): Message {
 }
 
 describe("Markdown conversation Unicode line separator fences", () => {
-  it.each(["\u2028", "\u2029"])("keeps the next speaker outside a fence opened with %s", (separator) => {
-    const userText = "~~~js" + separator + "line\nconst a=5";
+  it.each([
+    ["~~~", "\u2028"], ["~~~", "\u2029"],
+    ["```", "\u2028"], ["```", "\u2029"],
+  ])("keeps the next speaker outside a %s fence opened with %s", (marker, separator) => {
+    const userText = marker + "js" + separator + "line\nconst a=5";
     const turns = [
       markdownTurn(row("user", userText))!,
       markdownTurn(row("assistant", "Next reply"))!,
     ];
     const markdown = formatConversationMarkdown(session, turns, labels);
+    expect(markdown).toContain(userText + "\n" + marker);
     const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
     expect(html).toContain('class="language-js"');
     expect(html).toContain("const a=5");

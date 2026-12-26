@@ -47,6 +47,23 @@ describe("Markdown conversation", () => {
     expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Next reply<\/p>/);
   });
 
+  it.each(["\u2028", "\u2029"])("closes ordinary, list, quote and continuation fences containing %s before the next speaker", (separator) => {
+    const snippets = [
+      ["ordinary", `~~~js${separator}const ordinary = 1`],
+      ["list", `- ~~~js${separator}const list = 1`],
+      ["quote", `> ~~~js${separator}const quote = 1`],
+      ["continuation", `- item\n  ~~~js${separator}const continuation = 1`],
+    ] as const;
+
+    for (const [kind, snippet] of snippets) {
+      const turns = [row("user", snippet), row("assistant", "Next reply")].map((message) => markdownTurn(message)!);
+      const markdown = formatConversationMarkdown(session, turns, labels);
+      const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+      expect(html, kind).toContain('class="language-js"');
+      expect(html, kind).toMatch(/<h2>Assistant<\/h2>\s*<p>Next reply<\/p>/);
+    }
+  });
+
   it.each([
     "- ~~~js\n  const x=1;\n  ~~~",
     "- ~~~js\n  > literal\n  ~~~",
