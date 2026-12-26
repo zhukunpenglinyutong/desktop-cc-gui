@@ -92,6 +92,23 @@ fn builtin() -> Value {
             }
         },
         {
+            "name": "create_worktree",
+            "description": "Create and register a worktree under a clean repository open in CC GUI. Specify base_ref for a new branch, or existing_branch=true for an existing local branch. Returns workspace_id, workspace_path (use directly with start_session), branch and base_commit.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repo_path": { "type": "string", "description": "Exact absolute path of the parent repository in CC GUI, not a child worktree." },
+                    "branch": { "type": "string", "description": "Local branch name, e.g. fix/issue42. Slashes become hyphens in the directory name only." },
+                    "existing_branch": { "type": "boolean", "default": false, "description": "Check out an existing local branch without creating one." },
+                    "base_ref": { "type": "string", "description": "Required starting ref or commit for a new branch, e.g. release/1.0.3 or origin/main. Omit for existing branches." }
+                },
+                "required": ["repo_path", "branch"],
+                "if": { "required": ["existing_branch"], "properties": { "existing_branch": { "const": true } } },
+                "then": { "not": { "required": ["base_ref"] } },
+                "else": { "required": ["base_ref"] }
+            }
+        },
+        {
             "name": "start_session",
             "description": "Start a new CC GUI session in a workspace or worktree and send it the first prompt. It shows in the CC GUI sidebar, where the user can watch it. Returns a run_id at once: call wait_session with it for the answer, and keep the session_id it reports to follow up with send_message.",
             "inputSchema": {
@@ -176,6 +193,10 @@ async fn run(app: &tauri::AppHandle, name: &str, arguments: Value) -> Result<Val
                 json!({ "repoPath": repo_path, "pr": pr }),
             )
             .await
+        }
+        "create_worktree" => {
+            let request = create_worktree_request(&arguments)?;
+            ask_desktop(app, "create_worktree", request).await
         }
         "start_session" => {
             let args: StartSession = parse(arguments)?;
@@ -313,6 +334,46 @@ struct OpenPrWorktree {
     pr: Value,
 }
 
+fn create_worktree_request(args: &Value) -> Result<Value, String> {
+    let repo_path = args["repo_path"].as_str().unwrap_or_default().trim();
+    if !std::path::Path::new(repo_path).is_absolute() {
+        return Err("repo_path 必须是 CC GUI 中已添加仓库的绝对路径".into());
+    }
+    let branch = args["branch"].as_str().unwrap_or_default().trim();
+    // These are literal names. In particular, don't let check-ref-format
+    // expand @{-1} or a remote base supply options/refspecs to git fetch.
+    let valid_ref = |name: &str| {
+        !name.contains('\0')
+            && !name.starts_with('-')
+            && git2::Reference::is_valid_name(&format!("refs/heads/{name}"))
+    };
+    if !valid_ref(branch) || branch == "HEAD" {
+        return Err("branch 必须是有效的 Git 分支名".into());
+    }
+    let existing = match args.get("existing_branch") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("existing_branch 必须是布尔值".into()),
+    };
+    let base = match (existing, args.get("base_ref")) {
+        (true, None) => None,
+        (true, Some(_)) => return Err("使用已有分支时请省略 base_ref".into()),
+        (false, value) => {
+            let base = value.and_then(Value::as_str).unwrap_or_default().trim();
+            if !valid_ref(base) || base.contains("/-") || base.contains("/+") {
+                return Err("新建分支必须显式指定有效的 base_ref，例如 release/1.0.3".into());
+            }
+            Some(base)
+        }
+    };
+    Ok(json!({
+        "repoPath": repo_path,
+        "branch": branch,
+        "existingBranch": existing,
+        "baseRef": base,
+    }))
+}
+
 #[derive(Deserialize)]
 struct StartSession {
     workspace_path: String,
@@ -392,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn lists_five_tools_with_their_required_inputs() {
+    fn lists_six_builtin_tools_with_their_required_inputs() {
         let tools = list(&McpServerState::default());
         let names: Vec<&str> = tools
             .as_array()
@@ -404,12 +465,75 @@ mod tests {
             names,
             [
                 "open_pr_worktree",
+                "create_worktree",
                 "start_session",
                 "send_message",
                 "wait_session",
                 "stop_session"
             ]
         );
+        let schema = &tools[1]["inputSchema"];
+        assert_eq!(schema["required"], json!(["repo_path", "branch"]));
+        assert_eq!(schema["properties"]["existing_branch"]["default"], false);
+        assert_eq!(schema["properties"]["base_ref"]["type"], "string");
+        assert!(exists(&McpServerState::default(), "create_worktree"));
+    }
+
+    #[test]
+    fn create_worktree_requires_an_explicit_base_for_new_branches_only() {
+        let path = std::env::temp_dir();
+        let mut args = json!({ "repo_path": path, "branch": "fix/issue42" });
+        for base in [
+            None,
+            Some(json!("  ")),
+            Some(json!("--help")),
+            Some(json!("origin/--option")),
+            Some(json!("origin/main:refs/heads/other")),
+            Some(json!("bad\u{0}ref")),
+        ] {
+            if let Some(value) = base {
+                args["base_ref"] = value;
+            }
+            assert!(create_worktree_request(&args)
+                .unwrap_err()
+                .contains("base_ref"));
+        }
+        args["base_ref"] = json!(" release/1.0.3 ");
+        assert_eq!(
+            create_worktree_request(&args).unwrap(),
+            json!({ "repoPath": path, "branch": "fix/issue42", "existingBranch": false,
+                    "baseRef": "release/1.0.3" })
+        );
+        args["existing_branch"] = json!(true);
+        assert!(create_worktree_request(&args)
+            .unwrap_err()
+            .contains("base_ref"));
+        args.as_object_mut().unwrap().remove("base_ref");
+        assert_eq!(
+            create_worktree_request(&args).unwrap(),
+            json!({ "repoPath": path, "branch": "fix/issue42", "existingBranch": true, "baseRef": null })
+        );
+    }
+
+    #[test]
+    fn create_worktree_rejects_malformed_inputs_before_dispatch() {
+        let path = std::env::temp_dir();
+        let args = json!({ "repo_path": path, "branch": "fix/test", "base_ref": "origin/main" });
+        for (field, value) in [
+            ("repo_path", json!("relative")),
+            ("branch", json!("  ")),
+            ("branch", json!("@{-1}")),
+            ("branch", json!("../outside")),
+            ("branch", json!("-bad")),
+            ("existing_branch", json!("false")),
+            ("base_ref", json!(true)),
+        ] {
+            let mut invalid = args.clone();
+            invalid[field] = value;
+            assert!(create_worktree_request(&invalid)
+                .unwrap_err()
+                .contains(field));
+        }
     }
 
     #[test]
@@ -438,8 +562,9 @@ mod tests {
 
         let tools = list(&state);
 
-        assert_eq!(tools[5]["name"], "github-tasks__mark_pr");
-        assert_eq!(tools[5]["inputSchema"], json!({ "type": "object" }));
+        let plugin = tools.as_array().unwrap().last().unwrap();
+        assert_eq!(plugin["name"], "github-tasks__mark_pr");
+        assert_eq!(plugin["inputSchema"], json!({ "type": "object" }));
         assert!(exists(&state, "github-tasks__mark_pr"));
     }
 

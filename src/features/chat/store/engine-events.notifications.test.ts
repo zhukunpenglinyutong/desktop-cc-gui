@@ -213,6 +213,18 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
   });
 
+  it.each([
+    ["CCGUI_CODEX_CLI_NOT_FOUND: program not found", "未检测到 Codex CLI"],
+    ["failed to spawn codex app-server: permission denied", "permission denied"],
+  ])("explains Codex launch errors (%s)", (data, expected) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error", data,
+    }], deps);
+    expect(state.bySession[KEY].error).toContain(expected);
+    expect(state.bySession[KEY].error).toContain("CLI 管理");
+  });
+
   it("localizes Qoder login and unsafe model errors before displaying them", () => {
     const { state, deps } = createDeps(false);
     const loginMessage = i18n.t("chat.qoderMcpLoginIncomplete");

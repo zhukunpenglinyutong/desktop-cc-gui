@@ -21,6 +21,7 @@ import {
 } from "../store";
 import type { SessionState } from "../store/stream";
 
+import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
@@ -435,6 +436,8 @@ export const ChatConversation = memo(function ChatConversation({
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t, i18n } = useTranslation();
+  const sendFollow = useRef<PrepareFollow | null>(null);
+  const prepareFollow = useCallback(() => sendFollow.current?.(), []);
   const conversationMode = useConversationMode(active);
   // 互斥:计划等待中且 run 活跃时不得切入插件会话模式(会搁置原生等待点);
   // 插件模式激活时整个普通会话区(含计划 dock)本就不挂载。
@@ -597,8 +600,11 @@ export const ChatConversation = memo(function ChatConversation({
     [moveQueued, key],
   );
   const handleSendQueuedNow = useCallback(
-    (id: string) => void sendQueuedNow(id, key),
-    [sendQueuedNow, key],
+    async (id: string) => {
+      const resume = prepareFollow();
+      if (await sendQueuedNow(id, key)) resume?.();
+    },
+    [sendQueuedNow, key, prepareFollow],
   );
   const handleClearQueue = useCallback(
     () => clearQueue(key),
@@ -621,6 +627,7 @@ export const ChatConversation = memo(function ChatConversation({
     importImageFiles,
     supportsImages,
     composerInputRef,
+    prepareFollow,
   });
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
@@ -673,19 +680,21 @@ export const ChatConversation = memo(function ChatConversation({
 
   return (
     <SessionScope session={active}>
-      <ConversationBody
-        active={active}
-        hasSession={hasSession}
-        sessionError={sessionError}
-        sessionKey={key}
-        onDismissError={handleDismissSessionError}
-        onRetryLoad={
-          historyLoadFailed && active?.sessionId
-            ? () => void selectSession(active.engine, active.sessionId!, active.workspacePath)
-            : undefined
-        }
-        onLoadEarlier={handleLoadEarlier}
-      />
+      <SendFollowContext.Provider value={sendFollow}>
+        <ConversationBody
+          active={active}
+          hasSession={hasSession}
+          sessionError={sessionError}
+          sessionKey={key}
+          onDismissError={handleDismissSessionError}
+          onRetryLoad={
+            historyLoadFailed && active?.sessionId
+              ? () => void selectSession(active.engine, active.sessionId!, active.workspacePath)
+              : undefined
+          }
+          onLoadEarlier={handleLoadEarlier}
+        />
+      </SendFollowContext.Provider>
 
       <ConversationFooter
         active={active}

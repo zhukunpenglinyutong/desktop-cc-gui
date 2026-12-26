@@ -23,6 +23,7 @@ import { listen } from "@/lib/transport";
 /** The tools the server offers, in its order (src-tauri/src/mcp_server/tools.rs). */
 const TOOLS = [
   "open_pr_worktree",
+  "create_worktree",
   "start_session",
   "send_message",
   "wait_session",
