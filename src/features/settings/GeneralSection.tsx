@@ -83,7 +83,6 @@ function fontPreferencesOf(settings: AppSettings): FontPreferences {
 // including across a close/reopen of General while a save is outstanding.
 let generalWrites = Promise.resolve(true);
 let replyDetailsRevision = 0;
-let thinkingDefaultRevision = 0;
 
 /** App-settings state + persistence for the General page. Kept JSX-free so
  *  the component below only composes the cards. */
@@ -123,7 +122,8 @@ function useGeneralSettingsState() {
   // screen values with the older snapshot it sent.
   const save = (patch: Partial<AppSettings>) => {
     const revision = patch.alwaysShowReplyDetails == null ? null : ++replyDetailsRevision;
-    const thinkingRevision = patch.thinkingDefaultCollapsed == null ? null : ++thinkingDefaultRevision;
+    const thinkingRevision = patch.thinkingDefaultCollapsed == null ? null : useChatStore.getState().thinkingDefaultRevision;
+    const autoRevision = patch.thinkingAutoCollapse == null ? null : useChatStore.getState().thinkingAutoRevision;
     generalWrites = generalWrites.then(async () => {
       let latest = settings;
       try {
@@ -133,7 +133,7 @@ function useGeneralSettingsState() {
         return true;
       } catch (e) {
         setError(String(e));
-        if (revision != null || thinkingRevision != null) {
+        if (revision != null || thinkingRevision != null || autoRevision != null) {
           // Native validation can report a warning after committing the
           // sanitized settings. Re-read before rolling back the chat view.
           try {
@@ -146,10 +146,15 @@ function useGeneralSettingsState() {
             setSettings((current) => current && { ...current, alwaysShowReplyDetails: value });
             useChatStore.getState().setAlwaysShowReplyDetails(value);
           }
-          if (thinkingRevision === thinkingDefaultRevision) {
+          if (thinkingRevision === useChatStore.getState().thinkingDefaultRevision) {
             const value = latest?.thinkingDefaultCollapsed === true;
             setSettings((current) => current && { ...current, thinkingDefaultCollapsed: value });
             useChatStore.getState().setThinkingDefaultCollapsed(value);
+          }
+          if (autoRevision === useChatStore.getState().thinkingAutoRevision) {
+            const value = latest?.thinkingAutoCollapse ?? true;
+            setSettings((current) => current && { ...current, thinkingAutoCollapse: value });
+            useChatStore.getState().setThinkingAutoCollapse(value);
           }
         }
         return false;

@@ -117,6 +117,38 @@ function engineDeps(): EngineEventDeps {
   };
 }
 
+describe("thinking preferences during startup", () => {
+  beforeEach(resetStore);
+
+  it.each([true, false])("keeps a newer default of %s while the engine list is loading", async (value) => {
+    const engines = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listEngines>>>();
+    vi.mocked(ipc.listEngines).mockReturnValueOnce(engines.promise);
+    vi.mocked(ipc.getAppSettings).mockResolvedValueOnce({
+      ...await ipc.getAppSettings(), thinkingDefaultCollapsed: !value, thinkingAutoCollapse: false,
+    });
+    useChatStore.setState({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true });
+    const ready = useChatStore.getState().init();
+    useChatStore.getState().setThinkingDefaultCollapsed(true);
+    useChatStore.getState().setThinkingDefaultCollapsed(value);
+    engines.resolve([]);
+    await ready;
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(value);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(false);
+  });
+
+  it("loads the saved default while keeping a newer end-of-turn preference", async () => {
+    vi.mocked(ipc.getAppSettings).mockResolvedValueOnce({
+      ...await ipc.getAppSettings(), thinkingDefaultCollapsed: true, thinkingAutoCollapse: true,
+    });
+    useChatStore.setState({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true });
+    const ready = useChatStore.getState().init();
+    useChatStore.getState().setThinkingAutoCollapse(false);
+    await ready;
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(true);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(false);
+  });
+});
+
 describe("joining a running session during history loading", () => {
   beforeEach(resetStore);
 

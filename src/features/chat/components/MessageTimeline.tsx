@@ -53,6 +53,7 @@ import {
   clearSearchHighlights,
   findTimelineMatches,
   paintSearchHighlights,
+  processMatchRange,
   scrollMatchIntoView,
   searchHighlightSupported,
 } from "./timeline-search";
@@ -795,19 +796,13 @@ function useTimelineSearch({
     while (end < searchMatches.length && searchMatches[end].rowIndex === currentSearchRow) end++;
     return { occurrence: safeCursor - first, total: end - first };
   }, [currentSearchRow, searchMatches, safeCursor]);
-  const currentSearchItem = useMemo(() => {
+  const processMatch = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
     if (row.kind !== "process") return undefined;
-    const match = searchMatches[safeCursor];
-    if (!match) return undefined;
-    let itemEnd = 0;
-    for (let index = 0; index < row.items.length; index++) {
-      itemEnd += row.items[index].text.length + 1;
-      if (match.start < itemEnd) return index;
-    }
-    return undefined;
+    return processMatchRange(row.items, searchMatches[safeCursor]);
   }, [currentSearchRow, rows, safeCursor, searchMatches]);
+  const currentSearchItem = processMatch?.first;
   const processSearchTarget = useMemo<ProcessSearchTarget | undefined>(
     () => currentSearchItem === undefined ? undefined : {
       itemIndex: currentSearchItem,
@@ -847,6 +842,17 @@ function useTimelineSearch({
         (safeCursor - 1 + searchMatches.length) % searchMatches.length,
       );
   };
+  // A growing regexp match may reach another thought. Keep navigation stable
+  // on ordinary text deltas, even when the in-item offsets change.
+  const lastItemIndex = processMatch?.last;
+  const processRangeTarget = useMemo(() => {
+    if (!processSearchTarget || lastItemIndex === processSearchTarget.itemIndex) return processSearchTarget;
+    return {
+      ...processSearchTarget,
+      lastItemIndex,
+      requestKey: `${processSearchTarget.requestKey}:${lastItemIndex}`,
+    };
+  }, [processSearchTarget, lastItemIndex]);
   // 搜索跳转即用户阅读意图：暂停尾部跟随，流式追加不再把视口拽回底部
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
@@ -890,6 +896,7 @@ function useTimelineSearch({
           },
           currentRowOccurrence,
           currentRowTotal,
+          processMatch,
         );
         // 行刚被虚拟器挂载时 Range 还不存在；MutationObserver 会再画一次。
         if (lastScrolledSearchKeyRef.current !== searchKey) {
@@ -925,6 +932,7 @@ function useTimelineSearch({
     currentSearchRow,
     currentRowOccurrence,
     currentRowTotal,
+    processMatch,
     safeCursor,
     searchRevision,
     searchCaseSensitive,
@@ -959,7 +967,7 @@ function useTimelineSearch({
     safeCursor,
     matchCount: searchMatches.length,
     currentSearchRow,
-    processSearchTarget,
+    processSearchTarget: processRangeTarget,
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,

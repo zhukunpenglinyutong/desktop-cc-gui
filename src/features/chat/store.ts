@@ -196,6 +196,8 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     sendShortcut: "enter",
     thinkingAutoCollapse: true,
     thinkingDefaultCollapsed: false,
+    thinkingAutoRevision: 0,
+    thinkingDefaultRevision: 0,
     alwaysShowReplyDetails: false,
     wideLayout: false,
     bySession: {},

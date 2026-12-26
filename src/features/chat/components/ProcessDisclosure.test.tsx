@@ -163,6 +163,51 @@ describe("thinking collapsed by default", () => {
     await render(ITEMS, { ...prefs, answered: true });
     expect(headerExpanded()).toBe(false);
   });
+
+  it.each(["answer", "stop"])("does not pin the group after reopening and closing a lone thought before %s", async (end) => {
+    const prefs = { thinkingDefaultCollapsed: true };
+    await render([ITEMS[0]], prefs);
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    await render(ITEMS, prefs);
+    expect(headerExpanded()).toBe(true);
+    expect(container.textContent).not.toContain("先读文件");
+    expect(container.textContent).toContain("a.ts");
+    await render(ITEMS, { ...prefs, turnLive: end === "answer", answered: end === "answer" });
+    expect(headerExpanded()).toBe(false);
+  });
+
+  it("keeps a manually closed historical thought closed when the default changes", async () => {
+    const history = { turnLive: false, answered: true };
+    await render([ITEMS[0]], { ...history, thinkingDefaultCollapsed: true });
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    expect(headerExpanded()).toBe(true);
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    await render([ITEMS[0]], history);
+    expect(headerExpanded()).toBe(false);
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    expect(headerExpanded()).toBe(true);
+  });
+
+  it("keeps the selected thinking text when the first tool arrives", async () => {
+    await render([{ ...ITEMS[0], live: true }], enabled);
+    await clickButton(i18n.t("chat.thinkingProcess"));
+    const text = container.querySelector(".whitespace-pre-wrap")!.firstChild!;
+    const selection = window.getSelection()!;
+    const range = new Range();
+    range.setStart(text, 1);
+    range.setEnd(text, 4);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    try {
+      expect(selection.toString()).toBe("读文件");
+      await render(ITEMS, enabled);
+      expect(selection.toString()).toBe("读文件");
+      expect(container.textContent).toContain("a.ts");
+    } finally {
+      selection.removeAllRanges();
+    }
+  });
 });
 
 describe("ProcessDisclosure bounded history", () => {

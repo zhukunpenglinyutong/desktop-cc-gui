@@ -957,7 +957,7 @@ export const ko: Messages = {
     thinkingDefaultCollapsed: "기본적으로 사고 내용 접기",
     thinkingDefaultCollapsedDesc: "사고 내용을 처음부터 접고 도구 호출은 그대로 표시합니다. 직접 펼칠 수 있습니다",
     thinkingAutoCollapse: "생각이 끝나면 접기",
-    thinkingAutoCollapseDesc: "끄면 생각이 끝난 뒤에도 사고 과정을 펼쳐 둡니다(레이아웃 변동 없음). 제목을 눌러 직접 접을 수 있습니다",
+    thinkingAutoCollapseDesc: "켜면 답변이 시작되거나 이번 턴이 끝날 때 사고 내용과 도구 호출을 한꺼번에 접습니다. 각 사고 내용을 처음부터 접을지는 위의 스위치로 설정합니다.",
     alwaysShowReplyDetails: "응답 세부 정보 항상 표시",
     alwaysShowReplyDetailsDesc:
       "켜면 완료된 모든 응답 아래에 시간, 소요 시간, 사용량 및 모델을 항상 표시합니다. 끄면 응답에 마우스를 올릴 때만 표시됩니다",

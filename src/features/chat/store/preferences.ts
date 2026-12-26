@@ -146,10 +146,10 @@ export function createPreferenceActions(
       set({ sendShortcut: shortcut });
     },
     setThinkingAutoCollapse: (autoCollapse) => {
-      set({ thinkingAutoCollapse: autoCollapse });
+      set((s) => ({ thinkingAutoCollapse: autoCollapse, thinkingAutoRevision: s.thinkingAutoRevision + 1 }));
     },
     setThinkingDefaultCollapsed: (collapsed) => {
-      set({ thinkingDefaultCollapsed: collapsed });
+      set((s) => ({ thinkingDefaultCollapsed: collapsed, thinkingDefaultRevision: s.thinkingDefaultRevision + 1 }));
     },
     setAlwaysShowReplyDetails: (alwaysShow) => {
       set({ alwaysShowReplyDetails: alwaysShow });

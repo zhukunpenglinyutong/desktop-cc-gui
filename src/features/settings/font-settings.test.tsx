@@ -729,6 +729,26 @@ describe("General section rows", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
   });
 
+  it("keeps the latest thinking choice across a late warning and a failed end-fold save", async () => {
+    const first = Promise.withResolvers<null>();
+    updateAppSettings.mockImplementationOnce(() => first.promise);
+    await press(switchInput("thinkingDefaultCollapsed"));
+    await press(switchInput("thinkingDefaultCollapsed"));
+    getAppSettings.mockResolvedValue({ ...SETTINGS, thinkingDefaultCollapsed: true });
+    first.reject(new Error("committed with warning"));
+    await flush();
+    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ thinkingDefaultCollapsed: false }));
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+
+    getAppSettings.mockResolvedValue({ ...SETTINGS, thinkingDefaultCollapsed: false });
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(switchInput("thinkingAutoCollapse"));
+    expect(switchInput("thinkingAutoCollapse").checked).toBe(true);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(true);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+  });
+
   it("始终显示回复明细 switch updates the chat store and persists the app setting", async () => {
     const toggle = row("alwaysShowReplyDetails").querySelector<HTMLElement>(
       'input[type="checkbox"]',

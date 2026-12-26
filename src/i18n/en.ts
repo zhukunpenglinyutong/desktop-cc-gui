@@ -1009,10 +1009,10 @@ export const en: Messages = {
     sendShortcutCmdEnter: "Cmd+Enter",
     sendShortcutCmdEnterCtrl: "Ctrl+Enter",
     thinkingDefaultCollapsed: "Collapse thinking by default",
-    thinkingDefaultCollapsedDesc: "Keep thinking collapsed from the start without hiding tool calls; click to expand manually",
+    thinkingDefaultCollapsedDesc: "Start with each thought collapsed and tool calls visible. Click a thought to expand it.",
     thinkingAutoCollapse: "Fold thinking when it finishes",
     thinkingAutoCollapseDesc:
-      "Turn off to keep the thinking process expanded during the turn; click the header to fold it manually",
+      "Collapse the whole group of thoughts and tool calls when the answer starts or the turn ends. The switch above controls how each thought starts.",
     alwaysShowReplyDetails: "Always show reply details",
     alwaysShowReplyDetailsDesc:
       "Keep time, duration, token usage and model visible under every completed reply; when off, hover a reply to reveal them",

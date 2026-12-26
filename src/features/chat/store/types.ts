@@ -85,6 +85,10 @@ export interface ChatStore {
    *  app settings. */
   thinkingAutoCollapse: boolean;
   thinkingDefaultCollapsed: boolean;
+  /** Per-switch edit counters. A late settings read must not undo a newer click,
+   *  even when the user has toggled back to the initial value. */
+  thinkingAutoRevision: number;
+  thinkingDefaultRevision: number;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
    *  (default), true = keep completed replies' metadata visible. Persisted in
    *  app settings. */
