@@ -661,15 +661,32 @@ fn read_file_blocking(
     encoding_override: Option<&str>,
 ) -> Result<FileContent, String> {
     let file = ensure_allowed(path, db)?;
-    let meta = std::fs::metadata(&file).map_err(|e| format!("stat {}: {e}", file.display()))?;
-    if is_image(&file) {
+    let reader = std::fs::File::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
+    read_open_file(reader, &file, encoding_override)
+}
+
+/// Content decoding shared by the normal and workspace-scoped editor openers.
+/// The scoped opener passes the same handle it validated, not a new path read.
+fn read_open_file(
+    reader: std::fs::File,
+    file: &Path,
+    encoding_override: Option<&str>,
+) -> Result<FileContent, String> {
+    use std::io::Read;
+    let meta = reader.metadata().map_err(|e| format!("stat {}: {e}", file.display()))?;
+    if is_image(file) {
         if meta.len() > MAX_IMAGE_BYTES as u64 {
             return Err("image exceeds 5MB preview limit".to_string());
         }
-        let bytes = std::fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+        let mut bytes = Vec::new();
+        reader.take((MAX_IMAGE_BYTES + 1) as u64).read_to_end(&mut bytes)
+            .map_err(|e| format!("read {}: {e}", file.display()))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("image exceeds 5MB preview limit".to_string());
+        }
         let data_url = format!(
             "data:{};base64,{}",
-            image_mime(&file),
+            image_mime(file),
             base64::engine::general_purpose::STANDARD.encode(bytes)
         );
         return Ok(FileContent {
@@ -685,9 +702,7 @@ fn read_file_blocking(
     }
     let mut bytes = Vec::new();
     {
-        use std::io::Read;
-        let f = std::fs::File::open(&file).map_err(|e| format!("open {}: {e}", file.display()))?;
-        let mut limited = f.take((MAX_READ_BYTES + 1) as u64);
+        let mut limited = reader.take((MAX_READ_BYTES + 1) as u64);
         limited
             .read_to_end(&mut bytes)
             .map_err(|e| format!("read {}: {e}", file.display()))?;
@@ -742,6 +757,41 @@ pub async fn read_file(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+mod chat_link;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFileDocument {
+    path: String,
+    content: FileContent,
+}
+
+/// Desktop IPC only (not a web bridge command or navigable protocol).
+#[tauri::command]
+pub async fn read_chat_file_link(
+    db: tauri::State<'_, Arc<crate::db::Db>>,
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    uri: String,
+) -> Result<ChatFileDocument, String> {
+    #[cfg(windows)]
+    {
+        let db = Arc::clone(db.inner());
+        tauri::async_runtime::spawn_blocking(move || {
+            chat_link::read_document(&db, &engine, &session_id, &workspace_path, &uri)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (db, engine, session_id, workspace_path, uri);
+        Err("Windows desktop file link required".into())
+    }
 }
 
 #[tauri::command]

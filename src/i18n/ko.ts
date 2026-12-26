@@ -487,6 +487,7 @@ export const ko: Messages = {
     effortXhigh: "매우 높음",
     effortMax: "최대",
     effortUltra: "초고강도",
+    scopedFileUnavailable: "이 로컬 대화의 작업 공간에서 파일을 열 수 없습니다.",
     effortFaster: "더 빠르게",
     effortSmarter: "더 똑똑하게",
     proxyOn: "프록시: 켜짐 - 클릭하여 끄기",

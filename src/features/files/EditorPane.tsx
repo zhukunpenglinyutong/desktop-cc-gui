@@ -86,7 +86,7 @@ export function EditorPane({ path }: { path: string }) {
   const [wordWrap, setWordWrap] = useState(false);
   const [viewMode, setViewMode] = useState<EditorViewMode | null>(null);
   const name = entry?.name ?? fileName(path);
-  const defaultViewMode = canPreviewFile(name, !isWeb) && opensInPreview(name) ? "preview" : "edit";
+  const defaultViewMode = !entry?.chatFileLink && canPreviewFile(name, !isWeb) && opensInPreview(name) ? "preview" : "edit";
 
   useEffect(() => {
     if (entry?.content) setViewMode((current) => current ?? defaultViewMode);
@@ -228,7 +228,7 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
   // HTML gets the preview toggle only where the preview protocol exists
   // (desktop), and opens as code: rendering runs the page's scripts, so it
   // waits for an explicit click (see editor-view-mode.ts).
-  const canPreview = canPreviewFile(name, !isWeb);
+  const canPreview = !entry?.chatFileLink && canPreviewFile(name, !isWeb);
 
   const [draft, setDraft] = useState(content.text ?? "");
   const [savedText, setSavedText] = useState(content.text ?? "");
