@@ -2,6 +2,7 @@ import { useFilesStore } from "@/features/files/store";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { formatDuration } from "./format-duration";
 import { MessageRow, MessageTimeline, resolveForkAnchors } from "./MessageTimeline";
 import { buildBotBlock } from "./agent-block";
@@ -184,8 +185,13 @@ describe("timeline search within bounded process history", () => {
     const itemKey = searchHarness.itemKey!;
     expect(itemKey(1)).toBe(2);
     await search("新内容");
+    searchHarness.scrollToIndex.mockClear();
     await render("开头新内容🙂", true);
     expect(container.textContent).toContain("1/1");
+    // The first passive hit must not steal the viewport. Explicit navigation still works.
+    expect(searchHarness.scrollToIndex).not.toHaveBeenCalled();
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(searchHarness.scrollToIndex).toHaveBeenCalledWith(1, { align: "auto" });
     expect(searchHarness.itemKey).toBe(itemKey);
     await render("开头新内容🙂新内容", false);
     expect(container.textContent).toContain("1/2");
@@ -278,6 +284,7 @@ describe("timeline search word scrolling", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    useChatStore.setState({ thinkingDefaultCollapsed: false });
     vi.unstubAllGlobals();
     vi.stubGlobal("ResizeObserver", ResizeObserverStub);
     vi.stubGlobal("IntersectionObserver", ResizeObserverStub);
@@ -293,6 +300,87 @@ describe("timeline search word scrolling", () => {
     await act(async () => button!.click());
     await nextFrames();
   }
+
+  async function searchProcess(messages: Message[], query: string, regex = false) {
+    useChatStore.setState({ thinkingDefaultCollapsed: true });
+    await act(async () => {
+      root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={false} onLoadEarlier={() => {}} workspacePath="/ws" />);
+    });
+    await act(async () => searchHarness.handlers.get("chatSearch")!());
+    if (regex) await click(i18n.t("files.editorSearch.regex"));
+    const input = container.querySelector<HTMLInputElement>('[role="search"] input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await nextFrames();
+  }
+
+  const currentRange = () => searchHarness.scrollMatchIntoView.mock.calls.at(-1)?.[1] as Range | undefined;
+
+  it("targets the matching thinking text even when a file chip replaces a hidden hit in the DOM count", async () => {
+    await searchProcess([
+      { seq: 1, role: "tool", text: "Read", path: "src/a.ts", ts: null },
+      { seq: 2, role: "thinking", text: "校对 a.ts", ts: null },
+      { seq: 3, role: "tool", text: "Read", ts: null },
+      { seq: 4, role: "thinking", text: "修改 a.ts", ts: null },
+    ], "a.ts");
+    expect(container.textContent).toContain("1/2");
+    expect(container.textContent).not.toContain("修改 a.ts");
+    expect(currentRange()?.startContainer.textContent).toBe("校对 a.ts");
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(currentRange()?.startContainer.textContent).toBe("修改 a.ts");
+  });
+
+  it("scrolls to a second occurrence within a thought while another thought is hidden", async () => {
+    const prefix = "目标🙂" + "长段落\n".repeat(140);
+    await searchProcess([
+      { seq: 1, role: "thinking", text: prefix + "目标🙂", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null },
+      { seq: 3, role: "thinking", text: "另一个目标🙂", ts: null },
+    ], "目标🙂");
+    expect(currentRange()?.startOffset).toBe(0);
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(container.textContent).toContain("2/3");
+    expect(currentRange()?.startOffset).toBe(prefix.length);
+    expect(currentRange()?.toString()).toBe("目标🙂");
+    expect(container.textContent).not.toContain("另一个目标🙂");
+  });
+
+  it("reveals and highlights both parts of a match spanning a tool and a thought", async () => {
+    await searchProcess([
+      { seq: 1, role: "thinking", text: "前段", ts: null },
+      { seq: 2, role: "tool", text: "Read", path: "src/a.ts", ts: null },
+      { seq: 3, role: "thinking", text: "再做检查", ts: null },
+      { seq: 4, role: "thinking", text: "后段", ts: null },
+    ], "Read\\s+再做", true);
+    expect(container.textContent).toContain("1/1");
+    expect(container.textContent).toContain("再做检查");
+    expect(container.textContent).not.toContain("前段");
+    expect(container.textContent).not.toContain("后段");
+    const active = CSS.highlights.get("ccgui-chat-search-current") as unknown as { ranges: Range[] };
+    expect(active.ranges.map(String)).toEqual(["Read", "再做"]);
+  });
+
+  it("opens the rest of a cross-page match without mounting two pages at once", async () => {
+    const messages = Array.from({ length: 42 }, (_, i): Message => ({
+      seq: i + 1, role: "thinking", text: `段落${i}`, ts: null,
+    }));
+    await searchProcess(messages, "段落39\\s+段落40", true);
+    expect(container.querySelectorAll("[data-process-item-index]")).toHaveLength(40);
+    expect(currentRange()?.toString()).toBe("段落39");
+    expect(container.textContent).not.toContain("段落40");
+    const nextPage = [...container.querySelectorAll("button")].find(
+      button => button.textContent === i18n.t("chat.processNextPage"),
+    );
+    await act(async () => nextPage!.click());
+    await nextFrames();
+    expect(container.querySelectorAll("[data-process-item-index]")).toHaveLength(2);
+    expect(container.textContent).toContain("段落40");
+    expect(container.textContent).not.toContain("段落41");
+    const active = CSS.highlights.get("ccgui-chat-search-current") as unknown as { ranges: Range[] };
+    expect(active.ranges.map(String)).toEqual(["段落40"]);
+  });
 
   it("scrolls back to an earlier word after a row it could only locate by row", async () => {
     const messages: Message[] = [
@@ -1647,10 +1735,62 @@ describe("scroll position preservation and modal dialog cleanup across tab switc
       ts: null,
     }));
 
-  function configureScrollBox(el: HTMLDivElement, scrollHeight: number, clientHeight = 500) {
+  function configureScrollBox(el: HTMLElement, scrollHeight: number, clientHeight = 500) {
     Object.defineProperty(el, "scrollHeight", { configurable: true, value: scrollHeight });
     Object.defineProperty(el, "clientHeight", { configurable: true, value: clientHeight });
   }
+
+  it("only resumes for the current local acknowledgement, even when a turn starts in a hidden tab", () => {
+    const follow = { current: null as PrepareFollow | null };
+    const messages = makeMessages(8);
+    const render = (started: number | null, visible = true, rows = messages) => {
+      act(() => root.render(
+        <SendFollowContext.Provider value={follow}>
+          <MessageTimeline
+            session={{ ...EMPTY_SESSION, messages: rows, turnStartedAt: started }}
+            streaming={started !== null}
+            visible={visible}
+            onLoadEarlier={() => {}}
+            workspacePath="/ws"
+          />
+        </SendFollowContext.Provider>,
+      ));
+    };
+    render(null);
+    const el = container.querySelector("[data-virtual-inner]")!.parentElement!;
+    configureScrollBox(el, 3000);
+    act(() => { el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 })); });
+    el.scrollTop = 420;
+    render(10); // Observed activity, no local send.
+    expect(el.scrollTop).toBe(420);
+    render(null);
+    render(null, false);
+    render(20, false);
+    render(20);
+    expect(el.scrollTop).toBe(420);
+
+    render(null);
+    let accept: ReturnType<PrepareFollow>;
+    act(() => { accept = follow.current!(); });
+    render(30, true, makeMessages(9)); // Optimistic row.
+    expect(el.scrollTop).toBe(420);
+    render(null); // Rejected and withdrawn.
+    expect(el.scrollTop).toBe(420);
+    let retry: ReturnType<PrepareFollow>;
+    act(() => { retry = follow.current!(); });
+    render(40, true, makeMessages(9));
+    act(() => accept?.()); // Stale completion.
+    expect(el.scrollTop).toBe(420);
+    act(() => retry!());
+    expect(el.scrollTop).toBe(2500);
+    configureScrollBox(el, 3400);
+    render(40, true, makeMessages(10));
+    expect(el.scrollTop).toBe(2900);
+    act(() => { el.dispatchEvent(new WheelEvent("wheel", { deltaY: -100 })); });
+    el.scrollTop = 1850;
+    render(40, true, makeMessages(11));
+    expect(el.scrollTop).toBe(1850);
+  });
 
   it("preserves a scrolled-up reading position across keep-alive hide/reveal and starts at tail after LRU unmount", async () => {
     const session: SessionState = { ...EMPTY_SESSION, messages: makeMessages(20) };

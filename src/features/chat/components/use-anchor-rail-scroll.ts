@@ -18,6 +18,7 @@ function hasReachedTurn(
 export function useAnchorRailScroll({
   scrollRef,
   anchors,
+  onNavigate,
   virtualizer,
   rowCount,
   visible,
@@ -29,6 +30,7 @@ export function useAnchorRailScroll({
   virtualizer: Virtualizer<HTMLDivElement, Element>;
   rowCount: number;
   visible: boolean;
+  onNavigate: () => void;
   atBottomRef: MutableRefObject<boolean>;
   userPausedRef: MutableRefObject<boolean>;
 }) {
@@ -124,6 +126,7 @@ export function useAnchorRailScroll({
       if (!visible) return;
       const anchor = anchors.find((entry) => entry.id === anchorId);
       if (!anchor) return;
+      onNavigate();
       // An explicit TOC jump stays on the prompt, even when it is the last
       // row and the next streaming append would otherwise pull it away.
       const isTail = behavior === undefined && anchor.rowIndex >= rowCount - 1;
@@ -137,7 +140,7 @@ export function useAnchorRailScroll({
       setActiveAnchorId(anchorId);
       virtualizer.scrollToIndex(anchor.rowIndex, { align: "start", behavior });
     },
-    [anchors, visible, rowCount, virtualizer, scrollRef, atBottomRef, userPausedRef],
+    [anchors, visible, rowCount, virtualizer, scrollRef, atBottomRef, userPausedRef, onNavigate],
   );
 
   return { activeAnchorId: selectedTurnId ?? activeAnchorId, handleScrollToAnchor, clearTurnSelection };

@@ -1,3 +1,4 @@
+import { useContext } from "react";
 import { useTranslation } from "react-i18next";
 import FolderLock from "lucide-react/dist/esm/icons/folder-lock";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -6,6 +7,7 @@ import RotateCcw from "lucide-react/dist/esm/icons/rotate-ccw";
 import type { Message } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { useChatStore } from "../store";
+import { SendFollowContext } from "./send-follow";
 import { useScopedSessionKey } from "../split/session-scope";
 import { runStatusAnchorId } from "./RunStatusStrip";
 
@@ -24,6 +26,7 @@ type GrantState = NonNullable<Message["grant"]>;
 export function GrantCard({ message }: { message: Message }) {
   const { t } = useTranslation();
   const respondToGrant = useChatStore((s) => s.respondToGrant);
+  const sendFollow = useContext(SendFollowContext);
   const resendLastUser = useChatStore((s) => s.resendLastUser);
   // 卡片渲染在所属栏位的对话里，会话 key 也跟着那一栏（分屏后不能再用全局
   // active，否则非聚焦格子里的授权卡会授到别的会话上）。
@@ -64,7 +67,11 @@ export function GrantCard({ message }: { message: Message }) {
           grant={grant}
           path={path}
           streaming={streaming}
-          onResend={() => key && void resendLastUser(key)}
+          onResend={async () => {
+            if (!key) return;
+            const resume = sendFollow?.current?.();
+            if (await resendLastUser(key)) resume?.();
+          }}
         />
       )}
       {grant.status === "declined" && (

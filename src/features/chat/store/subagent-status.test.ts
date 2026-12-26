@@ -8,6 +8,13 @@ import { EMPTY_SESSION } from "./stream";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
+// IPC registers listeners at import time. A real jsdom socket would leave a
+// reconnect timer among the status polling timers asserted below.
+vi.mock("@/lib/transport", async original => ({
+  ...(await original<typeof import("@/lib/transport")>()),
+  listen: vi.fn(async () => () => {}),
+}));
+
 const KEY = "omp/session-status";
 const TAB = { engine: "omp", sessionId: "session-status", workspacePath: "/tmp/workspace" };
 const META = {

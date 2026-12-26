@@ -1,3 +1,4 @@
+import { joinCodexPatches } from "../codex-patches";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import {
   AGENT_STATUS_ROLE,
@@ -212,14 +213,18 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
 function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
-  const tail = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const arrivals = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
+  const joined = joinCodexPatches(history, arrivals, matchesTranscriptRow);
+  if (joined) history = joined.messages;
+  const tail = joined?.remaining ?? arrivals;
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
   if (!incoming.length) return appendAfterHistory(history, tail);
   // A compaction marker exists only on disk. Compare the surrounding messages
   // in order, retaining their original positions so we can restore every marker.
+  const alreadySaved = (row: Message) => isCompactSummaryRow(row) || joined?.matched.has(row);
   const positions: number[] = [];
   for (let i = 0; i < history.length; i++) {
-    if (!isCompactSummaryRow(history[i])) positions.push(i);
+    if (!alreadySaved(history[i])) positions.push(i);
   }
   let overlap = Math.min(positions.length, incoming.length);
   for (; overlap > 0; overlap--) {
@@ -246,7 +251,7 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
     // Keep runtime-only fields (live segments, tool ids) for future patches.
     const saved = history[index++];
     merged.push({ ...saved, ...row, seq: saved.seq });
-    while (index < history.length && isCompactSummaryRow(history[index])) {
+    while (index < history.length && alreadySaved(history[index])) {
       merged.push(history[index++]);
     }
   }
@@ -646,6 +651,11 @@ export function createSessionActions(
     turnSettled,
   } = deps;
   let historyReloadId = 0;
+  // A scan or native rename can finish while startup or a plugin source is
+  // still loading. Only successful reads supersede older snapshots.
+  let listRequest = 0;
+  let appliedList = 0;
+  let appliedEngines = 0;
 
   const ownsRead = (key: string, id: number) =>
     get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
@@ -941,6 +951,7 @@ export function createSessionActions(
 
     init: async () => {
       if (get().initialized) return;
+      const { thinkingAutoRevision, thinkingDefaultRevision } = get();
       set({ initialized: true });
       // Remember revisions changed live until the startup database snapshot is applied.
       let changedPlans: Set<string> | null = new Set();
@@ -993,7 +1004,8 @@ export function createSessionActions(
       eventTeardowns.push(() =>
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
-      const [workspaces, sessions, archivedSessions, engines, settings, pendingPlans] = await Promise.all([
+      const request = ++listRequest;
+      const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
         ipc.listSessions().catch(() => [] as SessionMeta[]),
         ipc.listArchivedSessions().catch(() => [] as SessionMeta[]),
@@ -1006,7 +1018,11 @@ export function createSessionActions(
       // 此会话”被清掉。
       setSessionSourcesChangedCallback(() => void get().refreshSessions());
       const external = await listExternalSessionMetas();
-      const archivedSessionKeys = archivedKeyMap(archivedSessions);
+      const stale = request < appliedList;
+      const engines = request < appliedEngines ? get().engines : initialEngines;
+      const sessions = stale ? get().sessions : initialSessions;
+      const archivedSessionKeys = stale ? get().archivedSessionKeys : archivedKeyMap(archivedSessions);
+      if (!stale) appliedList = request;
       const allSessions = withoutArchived(
         mergeExternalSessions(sessions, external, workspaces.map((w) => w.path)),
         archivedSessionKeys,
@@ -1083,26 +1099,33 @@ export function createSessionActions(
           workspaceAliases: settings.workspaceAliases ?? {},
           archivedWorkspaces: settings.archivedWorkspaces ?? [],
           sendShortcut: settings.composerSendShortcut ?? "enter",
-          thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          ...(get().thinkingAutoRevision === thinkingAutoRevision && {
+            thinkingAutoCollapse: settings.thinkingAutoCollapse ?? true,
+          }),
+          ...(get().thinkingDefaultRevision === thinkingDefaultRevision && {
+            thinkingDefaultCollapsed: settings.thinkingDefaultCollapsed ?? false,
+          }),
           alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {
-          if (config) set({ providers: engineCurrents(config) });
+          if (config && request >= appliedEngines) set({ providers: engineCurrents(config) });
         })
         .catch(() => {});
       if (activeTab) activateTab(activeTab);
     },
 
     refreshSessions: async () => {
+      const request = ++listRequest;
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
         ipc.listArchivedSessions().catch(() => null),
       ]);
-      if (!sessions || !archivedSessions) return;
+      if (!sessions || !archivedSessions || request < appliedList) return;
+      appliedList = request;
       const archivedSessionKeys = archivedKeyMap(archivedSessions);
       const merged = withoutArchived(
         mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)),
@@ -1193,6 +1216,7 @@ export function createSessionActions(
     },
 
     refreshEngines: async () => {
+      const request = ++listRequest;
       const [engines, sessions, external, archivedSessions, config] = await Promise.all([
         ipc.listEngines().catch(() => null),
         ipc.listSessions().catch(() => null),
@@ -1200,9 +1224,13 @@ export function createSessionActions(
         ipc.listArchivedSessions().catch(() => null),
         ipc.getCliConfig?.().catch(() => null) ?? Promise.resolve(null),
       ]);
-      if (!engines) return;
+      if (!engines || request < appliedEngines) return;
+      appliedEngines = request;
+      const useList = request >= appliedList && sessions && archivedSessions;
+      const previousEngines = get().engines;
+      if (useList) appliedList = request;
       set((s) => {
-        const keys = archivedSessions
+        const keys = useList
           ? archivedKeyMap(archivedSessions)
           : s.archivedSessionKeys;
         return {
@@ -1210,7 +1238,7 @@ export function createSessionActions(
           archivedSessionKeys: keys,
           ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
-          ...(sessions
+          ...(useList
             ? {
                 sessions: visibleSessions(
                   withoutArchived(
@@ -1233,6 +1261,11 @@ export function createSessionActions(
         };
       });
       ensureUsableEngine(engines);
+      // A newer list may have been filtered using the previous engine set.
+      if (!useList && (previousEngines.length !== engines.length ||
+        engines.some((e) => !previousEngines.some((old) => old.id === e.id && old.enabled === e.enabled)))) {
+        await get().refreshSessions();
+      }
     },
 
     selectSession: async (engine, sessionId, requestedWorkspace) => {
@@ -1369,6 +1402,7 @@ export function createSessionActions(
           messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
           historyReceipts: undefined,
           historyEvicted: false,
+          recoverEarlyHistory: undefined,
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
@@ -1452,7 +1486,11 @@ export function createSessionActions(
       // A status append replaces `messages`, which would make every `unchanged`
       // check below fail and drop this refresh without any feedback.
       cancelStatusRefresh(key);
-      patchSession(set, key, { loading: true, error: null, historyReadId: undefined, historyReloadId: ++historyReloadId });
+      patchSession(set, key, {
+        loading: true, historyReadId: undefined, historyReloadId: ++historyReloadId,
+        // Recovering missing deltas must not dismiss the terminal error.
+        error: existing?.recoverEarlyHistory ? existing.error : null,
+      });
       set({ actionError: null });
       const snapshot = get().bySession[key];
       options?.onAccepted?.();
@@ -1505,7 +1543,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
-                loading: false, historyEvicted: false, historyReceipts: undefined,
+                loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },
             pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),
