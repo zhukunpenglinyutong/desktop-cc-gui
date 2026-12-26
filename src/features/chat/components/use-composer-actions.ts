@@ -114,7 +114,10 @@ export function useComposerActions({
       }
       const computerUse = appCommand?.command === "cua";
       const prompt = computerUse ? appCommand.arg : value;
-      const options = computerUse ? { computerUse: true } : undefined;
+      // Preserve the built-in command's source through the queue and new tabs.
+      const options = computerUse
+        ? { computerUse: true }
+        : appCommand?.command === "compact" ? { sendSource: "compact" as const } : undefined;
       const resume = prepareFollow?.();
       if (streaming) {
         // Queue acceptance is synchronous. Automatic drain is not a second

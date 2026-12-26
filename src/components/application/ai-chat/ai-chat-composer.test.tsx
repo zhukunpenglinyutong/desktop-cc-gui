@@ -392,3 +392,87 @@ describe("输入框占位提示的前提改口", () => {
     expect(box?.getAttribute("data-placeholder")).toBe(i18n.t("chat.inputPlaceholder"));
   });
 });
+
+
+describe("Composer 原生下一句建议", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+  const suggestion = "继续修复并运行测试😀";
+  const onSubmit = vi.fn();
+  const onDismiss = vi.fn();
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    onSubmit.mockClear(); onDismiss.mockClear();
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+  async function render(value = "", streaming = false) {
+    await act(async () => root.render(<HashRouter><Composer value={value} streaming={streaming}
+      promptSuggestion={suggestion} onDismissPromptSuggestion={onDismiss}
+      onSubmit={onSubmit} onValueChange={vi.fn()} /></HashRouter>));
+    return container.querySelector<HTMLElement>(".composer-editable")!;
+  }
+  async function key(el: HTMLElement, key: string, extra: KeyboardEventInit = {}) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...extra });
+    await act(async () => el.dispatchEvent(event));
+    return event;
+  }
+  it("空输入显示预测但不进入复制正文，Tab 仅填入而不发送", async () => {
+    const el = await render();
+    expect(el.getAttribute("data-completion-suffix")).toBe(suggestion);
+    expect(extractText(el)).toBe("");
+    const event = await key(el, "Tab");
+    expect(event.defaultPrevented).toBe(true);
+    expect(extractText(el)).toBe(suggestion);
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+  it("Esc 忽略，不填入也不发送", async () => {
+    const el = await render();
+    expect((await key(el, "Escape")).defaultPrevented).toBe(true);
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(extractText(el)).toBe("");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+  it.each([{ shiftKey: true }, { ctrlKey: true }, { altKey: true }, { metaKey: true }])("带修饰键的 Tab 保留原快捷键行为 %j", async (extra) => {
+    const el = await render();
+    expect((await key(el, "Tab", extra)).defaultPrevented).toBe(false);
+    expect(extractText(el)).toBe("");
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+  it("已有草稿或正在回复时不显示预测", async () => {
+    const el = await render("我自己的草稿😀");
+    expect(el.getAttribute("data-completion-suffix")).toBeNull();
+    expect(extractText(el)).toBe("我自己的草稿😀");
+    await render("", true);
+    expect(el.getAttribute("data-completion-suffix")).toBeNull();
+  });
+  it("中文输入法组字阶段不接受预测，组字结束后恢复", async () => {
+    const el = await render();
+    await act(async () => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+    expect(el.getAttribute("data-completion-suffix")).toBeNull();
+    await key(el, "Tab");
+    expect(extractText(el)).toBe("");
+    await act(async () => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+    await key(el, "Tab");
+    expect(extractText(el)).toBe(suggestion);
+  });
+  it("预测尚未到达时，外部草稿也使本回合的建议失效", async () => {
+    await act(async () => {
+      root.render(<HashRouter><Composer value="外部填入的草稿" promptSuggestion={null}
+        onDismissPromptSuggestion={onDismiss} onValueChange={vi.fn()} onSubmit={onSubmit} /></HashRouter>);
+    });
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+  it("React 尚未回写时，Tab 也不能用预测覆盖刚输入的正文", async () => {
+    const el = await render();
+    el.textContent = "刚输入的内容";
+    await key(el, "Tab");
+    expect(extractText(el)).toBe("刚输入的内容");
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+});

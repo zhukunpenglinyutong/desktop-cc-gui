@@ -3,6 +3,7 @@ import { REMOTE_PROTOCOL } from "./remote-wire";
 import { receiveRemoteFrames } from "./remote-receiver";
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { WEB_BRIDGE_RECONNECTED_EVENT } from "./settings-events";
 import { RemoteHistoryCache } from "./remote-history-cache";
 
 /**
@@ -106,6 +107,7 @@ class WebBridge {
       onOpen: () => {
         this.retryMs = 1000;
         resolve();
+        window.dispatchEvent(new Event(WEB_BRIDGE_RECONNECTED_EVENT));
       },
       onMessage: (text) => this.onMessage(text),
       disableGzip: () => { this.allowGzip = false; },

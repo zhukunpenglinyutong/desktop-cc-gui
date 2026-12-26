@@ -142,8 +142,14 @@ struct UpdateSettingsArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SetPromptSuggestionsArgs {
+    enabled: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
     run_id: Option<String>,
+    send_source: Option<String>,
     engine: String,
     workspace_path: String,
     session_id: Option<String>,
@@ -820,6 +826,10 @@ pub(super) async fn dispatch(
                 Some(keep_desktop_owned_settings),
             ))
         }
+        "set_prompt_suggestions" => {
+            let a: SetPromptSuggestionsArgs = parse_args(&raw)?;
+            ser(crate::settings::set_prompt_suggestions(app.clone(), a.enabled))
+        }
         // engine
         "send_message" => {
             let a: SendMessageArgs = parse_args(&raw)?;
@@ -839,6 +849,7 @@ pub(super) async fn dispatch(
                 a.run_id,
                 remote_computer_use(a.computer_use),
                 a.memory_bot,
+                a.send_source,
             )
             .await)
         }
@@ -1660,6 +1671,7 @@ mod tests {
         current.web_access_port = Some(8765);
         current.web_access_token = Some("lan-token".into());
         current.analytics_enabled = Some(false);
+        current.prompt_suggestions = Some(false);
 
         let mut incoming = crate::settings::AppSettings::default();
         incoming.language = "en".into();
@@ -1672,6 +1684,7 @@ mod tests {
         incoming.web_access_port = Some(1);
         incoming.web_access_token = Some("attacker".into());
         incoming.analytics_enabled = Some(true);
+        incoming.prompt_suggestions = Some(true);
 
         let merged = keep_desktop_owned_settings(incoming, &current);
         assert_eq!(merged.language, "en", "ordinary fields still follow the client");
@@ -1684,6 +1697,11 @@ mod tests {
         assert_eq!(merged.web_access_port, Some(8765));
         assert_eq!(merged.web_access_token.as_deref(), Some("lan-token"));
         assert_eq!(merged.analytics_enabled, Some(false));
+        // Remote full-object updates keep the dedicated prompt switch for
+        // set_prompt_suggestions; see settings::preserve_dedicated_settings.
+        let mut normalized = merged;
+        crate::settings::preserve_dedicated_settings(&mut normalized, &current);
+        assert_eq!(normalized.prompt_suggestions, Some(false));
     }
 
     #[test]

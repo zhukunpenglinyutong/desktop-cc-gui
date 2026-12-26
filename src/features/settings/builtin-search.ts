@@ -148,6 +148,12 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "promptSuggestions",
+    labelKey: "settings.promptSuggestions",
+    sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
     anchor: "alwaysShowReplyDetails",
     labelKey: "settings.alwaysShowReplyDetails",
     sectionKey: "settings.behavior",

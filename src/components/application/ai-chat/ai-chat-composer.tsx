@@ -127,6 +127,8 @@ export interface ComposerProps {
    *  a missing prerequisite, so the field stops advertising an Enter that is
    *  swallowed in that state. */
   placeholder?: string;
+  promptSuggestion?: string | null;
+  onDismissPromptSuggestion?: () => void;
 }
 
 export function Composer({
@@ -148,6 +150,8 @@ export function Composer({
   workspacePath,
   engine,
   placeholder,
+  promptSuggestion,
+  onDismissPromptSuggestion,
 }: ComposerProps = {}) {
   const editableRef = useRef<HTMLDivElement>(null);
   // Track active IME composition synchronously; ComposerEditable also checks
@@ -173,8 +177,9 @@ export function Composer({
     const text = extractText(el);
     if (text === "" && el.innerHTML !== "") el.innerHTML = "";
     lastEmittedRef.current = text;
+    if (text) onDismissPromptSuggestion?.();
     onValueChange?.(text);
-  }, [onValueChange]);
+  }, [onValueChange, onDismissPromptSuggestion]);
 
   const syncTags = useCallback(() => {
     const el = editableRef.current;
@@ -213,6 +218,16 @@ export function Composer({
   // Ghost-text completion from prompt history (desktop-cc-gui parity):
   // suffix is painted via data-completion-suffix and accepted with Tab.
   const completion = usePromptCompletion(isComposing ? "" : (value ?? ""));
+  const prediction = !isComposing && !streaming && !value ? promptSuggestion : null;
+  // 外部草稿可能早于预测到达；用户开始编辑后，本回合建议不能再复活。
+  useEffect(() => {
+    if (value) onDismissPromptSuggestion?.();
+  }, [value, onDismissPromptSuggestion]);
+  const acceptCompletion = () => {
+    if (!prediction) return completion.accept();
+    if (editableRef.current && extractText(editableRef.current) !== "") return null;
+    return prediction;
+  };
 
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
@@ -322,8 +337,9 @@ export function Composer({
           slashOpen={slash != null}
           botOpen={bot != null}
           promptOpen={prompt != null}
-          completionSuffix={completion.suffix}
-          acceptCompletion={completion.accept}
+          completionSuffix={prediction ?? completion.suffix}
+          acceptCompletion={acceptCompletion}
+          dismissCompletion={prediction ? onDismissPromptSuggestion : undefined}
           setEditableText={setEditableText}
           handleHistoryKeyDown={handleHistoryKeyDown}
           resetHistoryNavigation={resetHistoryNavigation}

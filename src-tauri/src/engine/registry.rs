@@ -54,6 +54,8 @@ pub struct ChildEntry {
 /// Launch-time settings of a run parked for a background follow-up turn.
 /// A live process cannot accept new launch flags, so a send whose settings
 /// differ must not be written into it — it falls back to a fresh process.
+/// Prompt suggestions are intentionally not part of this comparison: they are
+/// gated per turn and toggling them must not kill a live background task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FollowupPrefs {
     pub workspace: std::path::PathBuf,
@@ -72,6 +74,18 @@ pub(crate) struct AwaitingFollowup {
     session_id: String,
     pub run_id: String,
     pub prefs: FollowupPrefs,
+    /// Whether the live process was initialized with Claude prediction
+    /// capability. A reused process cannot take new launch flags, so a turn
+    /// is allowed to receive suggestions only when both this capability and
+    /// the current send's per-turn gate are true.
+    pub prompt_suggestions: bool,
+}
+
+/// 已完成、只等待预测的本应用子进程，附带会话 id 以便同会话新发送或按会话停止时清理。
+struct ParkedPrediction {
+    entry: ChildEntry,
+    engine: String,
+    session_id: Option<String>,
 }
 
 struct ParkedTurn {
@@ -79,7 +93,14 @@ struct ParkedTurn {
     input: Option<oneshot::Sender<FollowupRequest>>,
 }
 
+#[derive(Default)]
+struct PredictionGate {
+    generation: u64,
+    allowed: HashSet<String>,
+}
+
 pub(crate) struct FollowupRequest {
+    pub prediction_generation: Option<u64>,
     pub run_id: String,
     pub payload: Option<String>,
     pub stdin: Option<tokio::sync::OwnedMutexGuard<Option<tokio::process::ChildStdin>>>,
@@ -100,6 +121,11 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
+    /// 已完成、只等待预测的本应用子进程；不占聊天并发槽，不保留会话别名。
+    Mutex<HashMap<String, ParkedPrediction>>,
+    /// Claude / Codex 当前回合允许转发预测的 run id；关闭开关时整体清空，
+    /// 活跃回复因此不会被杀，但 Done 后不会再停靠等待或转发迟到建议。
+    Mutex<PredictionGate>,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -223,7 +249,128 @@ impl ProcessRegistry {
 
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
-        self.0.lock().ok().and_then(|map| map.get(key).cloned())
+        self.0
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).cloned())
+            .or_else(|| self.prediction(key))
+    }
+
+    pub(crate) fn prediction(&self, run_id: &str) -> Option<ChildEntry> {
+        self.6.lock().unwrap_or_else(|e| e.into_inner())
+            .get(run_id).map(|parked| parked.entry.clone())
+    }
+
+    /// 有界分离辅助阶段，释放活跃会话别名，避免用户下一次发送被旧预测占用。
+    /// 同时记住会话 id，便于同会话新发送或按会话停止时及时终止旧预测进程。
+    pub(crate) fn park_prediction(&self, engine: &str, run_id: &str, session_id: Option<&str>) -> bool {
+        const MAX_PREDICTION_RUNS: usize = 16;
+        let Ok(mut active) = self.0.lock() else { return false; };
+        let Some(entry) = active.values().find(|entry| entry.run_id == run_id).cloned() else { return false; };
+        let session_id = session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                active
+                    .iter()
+                    .find(|(k, e)| e.run_id == run_id && k.as_str() != run_id)
+                    .map(|(k, _)| k.clone())
+            });
+        // Lock order: active -> gate -> parked. Keep the gate until insertion
+        // so cancellation either prevents parking or sees the parked process.
+        let gate = self.7.lock().unwrap_or_else(|e| e.into_inner());
+        if !gate.allowed.contains(run_id) || entry.killed.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        let Ok(mut predictions) = self.6.lock() else { return false; };
+        if predictions.len() >= MAX_PREDICTION_RUNS || predictions.contains_key(run_id) {
+            return false;
+        }
+        predictions.insert(run_id.to_string(), ParkedPrediction {
+            entry, engine: engine.to_string(), session_id,
+        });
+        active.retain(|_, entry| entry.run_id != run_id);
+        true
+    }
+
+    /// Capture before reading settings. A disable invalidates in-flight sends
+    /// even if the user enables predictions again before stdin is writable.
+    pub(crate) fn prediction_generation(&self) -> u64 {
+        self.7.lock().unwrap_or_else(|e| e.into_inner()).generation
+    }
+
+    pub(crate) fn activate_prediction(&self, run_id: &str, generation: Option<u64>) -> bool {
+        let mut gate = self.7.lock().unwrap_or_else(|e| e.into_inner());
+        let allowed = generation == Some(gate.generation);
+        if allowed {
+            gate.allowed.insert(run_id.to_owned());
+        } else {
+            gate.allowed.remove(run_id);
+        }
+        allowed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_prompt_suggestions(&self, run_id: &str, allowed: bool) {
+        self.activate_prediction(run_id, allowed.then(|| self.prediction_generation()));
+    }
+
+    pub(crate) fn prompt_suggestions_allowed(&self, run_id: &str) -> bool {
+        self.7.lock().unwrap_or_else(|e| e.into_inner()).allowed.contains(run_id)
+    }
+
+    fn prune_prompt_suggestions_gate(&self, run_id: &str) {
+        let active = self.0.lock().map(|map| map.values().any(|entry| entry.run_id == run_id));
+        if !matches!(active, Ok(false)) {
+            return;
+        }
+        let parked = self.6.lock().map(|predictions| predictions.contains_key(run_id));
+        if !matches!(parked, Ok(false)) {
+            return;
+        }
+        self.activate_prediction(run_id, None);
+    }
+
+    /// 保存关闭开关时同步撤销所有活跃回合的预测权限，并标记取消已停靠的预测尾部；
+    /// 进程清理在锁外处理，不能按会话别名误停正常聊天。
+    pub(crate) fn cancel_predictions(self: &Arc<Self>) {
+        let mut gate = self.7.lock().unwrap_or_else(|e| e.into_inner());
+        gate.generation = gate.generation.wrapping_add(1);
+        gate.allowed.clear();
+        let entries: Vec<_> = self.6.lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|parked| {
+                parked.entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+                parked.entry.clone()
+            })
+            .collect();
+        drop(gate);
+        if entries.is_empty() {
+            return;
+        }
+        let registry = Arc::clone(self);
+        tauri::async_runtime::spawn_blocking(move || {
+            for entry in entries {
+                registry.stop_prediction_if_current(entry);
+            }
+        });
+    }
+
+    /// 只快照同引擎同会话的旧预测，不按可能已被复用的会话别名终止活跃运行。
+    pub(crate) async fn stop_predictions_for_session(self: &Arc<Self>, engine: &str, session_id: &str) {
+        let entries: Vec<_> = self.6.lock().unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|p| p.engine == engine && p.session_id.as_deref() == Some(session_id))
+            .map(|p| p.entry.clone())
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let registry = Arc::clone(self);
+        if let Err(error) = tokio::task::spawn_blocking(move || registry.kill_entries(entries)).await {
+            eprintln!("[engine] stopping previous prompt predictions failed: {error}");
+        }
     }
 
     /// Number of in-flight runs, ignoring the run-id/session-id alias
@@ -391,6 +538,7 @@ impl ProcessRegistry {
         session_id: &str,
         run_id: &str,
         prefs: FollowupPrefs,
+        prompt_suggestions: bool,
     ) -> oneshot::Receiver<FollowupRequest> {
         let (sender, receiver) = oneshot::channel();
         if let Ok(mut map) = self.2.lock() {
@@ -399,9 +547,10 @@ impl ProcessRegistry {
                 ParkedTurn {
                     input: Some(sender),
                     identity: Arc::new(AwaitingFollowup {
-                    session_id: session_id.to_string(),
-                    run_id: run_id.to_string(),
-                    prefs,
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        prefs,
+                        prompt_suggestions,
                     }),
                 },
             );
@@ -611,16 +760,29 @@ impl ProcessRegistry {
                 map.retain(|_, entry| entry.run_id != key || entry.pid != 0 || entry.child.is_some());
             }
         }
+        self.prune_prompt_suggestions_gate(key);
     }
 
     /// Remove only if the entry is still the same child (pid match): a run
     /// that lost its session key to nothing must not evict another run's
     /// entry that now lives under that key.
     pub(crate) fn remove_if_pid(&self, key: &str, pid: u32) {
+        let mut removed_run = None;
+        if let Ok(mut predictions) = self.6.lock() {
+            if predictions.get(key).map(|parked| parked.entry.pid) == Some(pid) {
+                predictions.remove(key);
+                removed_run = Some(key.to_string());
+            }
+        }
         if let Ok(mut map) = self.0.lock() {
             if map.get(key).map(|entry| entry.pid) == Some(pid) {
-                map.remove(key);
+                if let Some(entry) = map.remove(key) {
+                    removed_run = Some(entry.run_id);
+                }
             }
+        }
+        if let Some(run_id) = removed_run {
+            self.prune_prompt_suggestions_gate(&run_id);
         }
     }
     /// Backstop for the abort path in `kill`: an aborted reader never
@@ -630,9 +792,13 @@ impl ProcessRegistry {
     /// retry that reused the run id, or an OS-recycled pid, must not evict
     /// the live successor.
     pub(crate) fn remove_run_if_pid(&self, run_id: &str, pid: u32) {
+        if let Ok(mut predictions) = self.6.lock() {
+            if predictions.get(run_id).map(|parked| parked.entry.pid) == Some(pid) { predictions.remove(run_id); }
+        }
         if let Ok(mut map) = self.0.lock() {
             map.retain(|_, entry| entry.run_id != run_id || entry.pid != pid);
         }
+        self.prune_prompt_suggestions_gate(run_id);
     }
 
     /// Kill one entry (pid-reuse guarded). Returns false when the child was
@@ -672,13 +838,7 @@ impl ProcessRegistry {
     /// several parallel runs must all die on a single stop, or the survivors
     /// keep streaming and fight the next run over the session file.
     pub fn kill(self: &Arc<Self>, key: &str) -> bool {
-        let mut entries: Vec<(
-            u32,
-            String,
-            Option<Arc<TokioMutex<tokio::process::Child>>>,
-            Arc<std::sync::atomic::AtomicBool>,
-            Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
-        )> = match self.0.lock() {
+        let entries = match self.0.lock() {
             Ok(map) => {
                 let mut idle = self.4.lock().unwrap_or_else(|e| e.into_inner());
                 let parked = idle.iter_mut().filter_map(|(session, process)| {
@@ -688,41 +848,41 @@ impl ProcessRegistry {
                     process.resume.take();
                     Some(&process.entry)
                 });
+                let predictions = self.6.lock().unwrap_or_else(|e| e.into_inner());
+                let predicted = predictions.values().filter_map(|parked| {
+                    if parked.entry.run_id == key || parked.session_id.as_deref() == Some(key) {
+                        Some(&parked.entry)
+                    } else {
+                        None
+                    }
+                });
                 let mut seen_pids = std::collections::HashSet::new();
                 map.iter()
                     .filter(|(k, e)| *k == key || e.run_id == key)
                     .map(|(_, entry)| entry)
                     .chain(parked)
+                    .chain(predicted)
                     .filter(|entry| {
                         // A parked child may be handing off to a pid-0 reservation.
                         // Mark both before releasing the registry locks.
                         entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
                         seen_pids.insert(entry.pid)
                     })
-                    .map(|e| {
-                        (
-                            e.pid,
-                            e.run_id.clone(),
-                            e.child.clone(),
-                            Arc::clone(&e.killed),
-                            Arc::clone(&e.reader_abort),
-                        )
-                    })
+                    .cloned()
                     .collect()
             }
             Err(_) => Vec::new(),
         };
-        // The registry keys one child under BOTH its session id and run id
-        // (rekey copies): de-duplicate by pid so one stop fires one
-        // taskkill, not one per key.
-        entries.sort_by_key(|(pid, _, _, _, _)| *pid);
-        entries.dedup_by_key(|(pid, _, _, _, _)| *pid);
+        self.kill_entries(entries)
+    }
+
+    fn kill_entries(self: &Arc<Self>, entries: Vec<ChildEntry>) -> bool {
         // No Iterator::any here: it short-circuits on the first true, which
         // would leave every later parallel run alive — the exact bug this
         // aggregate kill exists to fix.
         let mut killed_any = false;
-        for (pid, _, child, killed, _) in &entries {
-            killed_any |= Self::kill_entry(child.as_ref(), *pid, killed);
+        for entry in &entries {
+            killed_any |= Self::kill_entry(entry.child.as_ref(), entry.pid, &entry.killed);
         }
         // Backstop for a child that ignores SIGKILL (uninterruptible
         // sleep): its reader parks on wait() after EOF, pinning the Arcs it
@@ -731,15 +891,15 @@ impl ProcessRegistry {
         // on an already-finished task abort is a no-op, so normal stop
         // semantics are unchanged. kill() only runs inside a runtime
         // (spawn_blocking callers), so tokio::spawn is safe here.
-        for (pid, run_id, _, _, reader_abort) in &entries {
-            if let Some(handle) = reader_abort.get() {
+        for entry in entries {
+            if let Some(handle) = entry.reader_abort.get() {
                 let handle = handle.clone();
                 // The abort skips the reader's own remove_if_pid cleanup:
                 // drain the run's entries here or its slots stay pinned
                 // until app exit. On a healthy settle this is a no-op.
                 let registry = Arc::clone(self);
-                let run_id = run_id.clone();
-                let pid = *pid;
+                let run_id = entry.run_id;
+                let pid = entry.pid;
                 tokio::spawn(async move {
                     tokio::time::sleep(READER_SETTLE_GRACE).await;
                     handle.abort();
@@ -748,6 +908,13 @@ impl ProcessRegistry {
             }
         }
         killed_any
+    }
+
+    /// EOF 宽限期结束后只处理原来的预测实例，正常退出或已经换代时直接返回。
+    pub(crate) fn stop_prediction_if_current(self: &Arc<Self>, entry: ChildEntry) {
+        if self.prediction(&entry.run_id).is_some_and(|current| Arc::ptr_eq(&current.killed, &entry.killed)) {
+            self.kill_entries(vec![entry]);
+        }
     }
 
     pub fn kill_all(&self) {
@@ -759,8 +926,10 @@ impl ProcessRegistry {
             for entry in map.values() {
                 entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
             }
+            let mut predictions = self.6.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, entry)| entry)
                 .chain(idle.drain().map(|(_, process)| process.entry))
+                .chain(predictions.drain().map(|(_, parked)| parked.entry))
                 .collect()
         };
         // rekey keys one child under BOTH its session id and run id:
@@ -769,6 +938,7 @@ impl ProcessRegistry {
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -794,13 +964,16 @@ impl Drop for ProcessRegistry {
         // kill sweep either (a panicked run leaves live children).
         let map = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         let idle = self.4.get_mut().unwrap_or_else(|e| e.into_inner());
+        let predictions = self.6.get_mut().unwrap_or_else(|e| e.into_inner());
         let mut entries: Vec<ChildEntry> = map.drain().map(|(_, entry)| entry)
             .chain(idle.drain().map(|(_, process)| process.entry))
+            .chain(predictions.drain().map(|(_, parked)| parked.entry))
             .collect();
         // Same double-keying as kill_all: signal each process group once.
         entries.sort_by_key(|e| e.pid);
         entries.dedup_by_key(|e| e.pid);
         for entry in entries {
+            entry.killed.store(true, std::sync::atomic::Ordering::SeqCst);
             // Virtual runs own no process group; their task aborts below/via
             // the abort handle.
             if let Some(child) = entry.child.as_ref() {
@@ -889,8 +1062,8 @@ mod registry_tests {
             signature: Some([0; 32]),
             provider_id: None,
         };
-        registry.set_awaiting_followup("s-1", "run-1", prefs());
-        registry.set_awaiting_followup("s-2", "run-2", prefs());
+        registry.set_awaiting_followup("s-1", "run-1", prefs(), true);
+        registry.set_awaiting_followup("s-2", "run-2", prefs(), true);
 
         let waiting = registry.awaiting_followup("s-1").unwrap();
         assert_eq!(waiting.run_id, "run-1");
@@ -1203,7 +1376,7 @@ mod registry_tests {
             signature: Some([0; 32]),
             provider_id: None,
         };
-        registry.set_awaiting_followup("session-b", "run-b", prefs);
+        registry.set_awaiting_followup("session-b", "run-b", prefs, true);
         assert!(registry.live_run_ids(&asked).is_empty());
         registry.clear_awaiting_followup("run-b");
         assert_eq!(registry.live_run_ids(&asked), ["run-b"]);
@@ -1323,4 +1496,143 @@ mod registry_tests {
         registry.remove_run_if_pid("run-1", 999);
         assert!(registry.get("run-1").is_some());
     }
+    #[test]
+    fn prediction_revoked_after_done_check_cannot_park() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let entry = stub_entry("just-done", 42);
+        registry.insert(entry.run_id.clone(), entry.clone());
+        registry.allow_prompt_suggestions(&entry.run_id, true);
+        assert!(registry.prompt_suggestions_allowed(&entry.run_id));
+        // Done passed its early check, then the settings write won the race.
+        registry.cancel_predictions();
+        assert!(!registry.park_prediction("claude", &entry.run_id, Some("session")));
+        assert!(registry.prediction(&entry.run_id).is_none());
+        assert!(!entry.killed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn delayed_prediction_stop_cannot_kill_a_replacement() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let old = stub_entry("reused", 42);
+        registry.insert("reused".into(), old.clone());
+        registry.allow_prompt_suggestions("reused", true);
+        assert!(registry.park_prediction("claude", "reused", Some("session")));
+        registry.remove_run_if_pid("reused", old.pid);
+        let new = stub_entry("reused", 42);
+        registry.insert("reused".into(), new.clone());
+        registry.allow_prompt_suggestions("reused", true);
+        assert!(registry.park_prediction("claude", "reused", Some("session")));
+        registry.stop_prediction_if_current(old);
+        assert!(!new.killed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn prediction_tail_releases_chat_slot_and_alias_but_remains_controllable() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let entry = stub_entry("predicting", 9);
+        let killed = entry.killed.clone();
+        registry.insert("predicting".into(), entry.clone());
+        registry.insert_alias("session".into(), entry);
+        registry.allow_prompt_suggestions("predicting", true);
+        assert!(registry.park_prediction("claude", "predicting", Some("session")));
+        assert_eq!(registry.active_run_count(), 0);
+        assert!(registry.get("session").is_none());
+        assert!(registry.get("predicting").is_some());
+        assert!(registry.live_run_ids(&["predicting".into()]).is_empty());
+        assert!(registry.kill("predicting"));
+        assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+        registry.remove_if_pid("predicting", 8);
+        assert!(registry.get("predicting").is_some());
+        registry.remove_if_pid("predicting", 9);
+        assert!(registry.get("predicting").is_none());
+        assert!(registry.prediction("predicting").is_none());
+    }
+
+    #[tokio::test]
+    async fn prediction_tail_can_be_preempted_by_session_without_touching_active_runs() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let old = stub_entry("predicting-old", 11);
+        let old_killed = old.killed.clone();
+        registry.insert("predicting-old".into(), old.clone());
+        registry.insert_alias("session-1".into(), old);
+        registry.allow_prompt_suggestions("predicting-old", true);
+        assert!(registry.park_prediction("claude", "predicting-old", None));
+
+        let active = stub_entry("active-new", 12);
+        let active_killed = active.killed.clone();
+        registry.insert("active-new".into(), active.clone());
+        // 旧 run id 即使恰好成为新会话别名，也不能被当作会话中断来查找。
+        registry.insert_alias("predicting-old".into(), active.clone());
+        registry.insert_alias("session-1".into(), active);
+
+        registry.stop_predictions_for_session("codex", "session-1").await;
+        assert!(!old_killed.load(std::sync::atomic::Ordering::SeqCst));
+        registry.stop_predictions_for_session("claude", "session-1").await;
+        assert!(old_killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!active_killed.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 按会话停止也能命中已泊车的预测进程。
+        let parked2 = stub_entry("predicting-2", 13);
+        let parked2_killed = parked2.killed.clone();
+        registry.insert("predicting-2".into(), parked2);
+        registry.allow_prompt_suggestions("predicting-2", true);
+        assert!(registry.park_prediction("codex", "predicting-2", Some("session-2")));
+        assert!(registry.kill("session-2"));
+        assert!(parked2_killed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn disabling_prediction_cancels_only_parked_tails() {
+        let registry = Arc::new(ProcessRegistry::default());
+        let claude = stub_entry("claude-tail", 21);
+        let codex = stub_entry("codex-tail", 22);
+        let active = stub_entry("active", 23);
+        for (engine, entry) in [("claude", &claude), ("codex", &codex)] {
+            registry.insert(entry.run_id.clone(), entry.clone());
+            registry.allow_prompt_suggestions(&entry.run_id, true);
+            assert!(registry.park_prediction(engine, &entry.run_id, Some("session")));
+        }
+        registry.insert(active.run_id.clone(), active.clone());
+        registry.insert_alias("session".into(), active.clone());
+        registry.allow_prompt_suggestions(&active.run_id, true);
+        registry.cancel_predictions();
+        assert!(claude.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(codex.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!active.killed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!registry.prompt_suggestions_allowed(&active.run_id));
+        assert_eq!(registry.active_run_count(), 1);
+    }
+
+    #[test]
+    fn prompt_suggestion_gate_is_per_run_and_pruned_with_the_process() {
+        let registry = Arc::new(ProcessRegistry::default());
+        registry.insert("run-a".into(), stub_entry("run-a", 31));
+        registry.allow_prompt_suggestions("run-a", true);
+        registry.allow_prompt_suggestions("run-b", false);
+        assert!(registry.prompt_suggestions_allowed("run-a"));
+        assert!(!registry.prompt_suggestions_allowed("run-b"));
+
+        registry.remove_run_if_pid("run-a", 31);
+        assert!(!registry.prompt_suggestions_allowed("run-a"));
+        registry.allow_prompt_suggestions("run-b", true);
+        registry.cancel_predictions();
+        assert!(!registry.prompt_suggestions_allowed("run-b"));
+    }
+
+    #[test]
+    fn prediction_tails_are_bounded_and_keep_normal_launch_accounting() {
+        let registry = ProcessRegistry::default();
+        for i in 0..16 {
+            let run = format!("prediction-{i}");
+            registry.insert(run.clone(), stub_entry(&run, i + 1));
+            registry.allow_prompt_suggestions(&run, true);
+            assert!(registry.park_prediction("claude", &run, None));
+        }
+        registry.insert("overflow".into(), stub_entry("overflow", 99));
+        registry.allow_prompt_suggestions("overflow", true);
+        assert!(!registry.park_prediction("claude", "overflow", None));
+        assert_eq!(registry.active_run_count(), 1);
+        assert!(registry.get("overflow").is_some());
+    }
+
 }

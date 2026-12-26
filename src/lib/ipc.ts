@@ -2,6 +2,10 @@
 import { invoke, isWeb, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
+import {
+  APP_SETTINGS_CHANGED_EVENT,
+  WEB_BRIDGE_RECONNECTED_EVENT,
+} from "./settings-events";
 
 // Async Tauri commands can start out of call order. Preserve the caller's
 // order for writes that could overwrite a newer choice and permission reads
@@ -508,6 +512,8 @@ export interface RunActivitySnapshot {
   nowMs: number;
 }
 
+export type ChatSendSource = "user" | "plugin" | "compact" | "autoResume";
+
 export interface SendResult {
   runId: string;
   sessionId: string | null;
@@ -681,6 +687,9 @@ export interface AppSettings {
   /** 宽幕布 (设置 → 通用 → 外观): true = the chat content column fills its
    *  pane instead of the centered column (750px / 48rem by default). */
   chatWideLayout?: boolean | null;
+  /** 原生下一句预测：缺省关闭，不影响历史输入补全；只由
+   *  set_prompt_suggestions 命令写入，整份设置更新会保留磁盘值。 */
+  promptSuggestions?: boolean | null;
   /** File tree entries Git ignores (设置 → 通用 → 行为): absent/false = listed
    *  and drawn faded, true = hidden from the tree. */
   fileTreeHideIgnored?: boolean | null;
@@ -1327,12 +1336,23 @@ export interface CliUpdatePlan {
 // Shared in-flight/cached app-settings promise: startup, the settings page
 // and the chat store all read the same settings, so fetch once.
 let settingsPromise: Promise<AppSettings> | null = null;
-// Backend writes that bypass update_app_settings (pet scale / position /
-// visibility) broadcast this event; drop the shared cache in every window so
-// a later read-modify-write save cannot resurrect the pre-write values.
+// Every persisted settings change broadcasts this event; drop the shared cache
+// and notify in-window subscribers (prompt-suggestion cache, open settings UI)
+// so a later read-modify-write cannot resurrect pre-write values.
 void listen("settings://changed", () => {
   settingsPromise = null;
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  }
 });
+// The Web socket may have been down while the desktop persisted settings. A
+// reconnect is the browser's first chance to learn about that offline change.
+if (isWeb && typeof window !== "undefined") {
+  window.addEventListener(WEB_BRIDGE_RECONNECTED_EVENT, () => {
+    settingsPromise = null;
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+  });
+}
 // Cold-start DSH autostart finishes asynchronously after the window mounts;
 // bridge the backend event onto the DOM event that useEngineModels listens to.
 void listen<boolean>("dsh-host://changed", (event) => {
@@ -1344,11 +1364,21 @@ void listen<boolean>("dsh-host://changed", (event) => {
 });
 
 function fetchAppSettings(): Promise<AppSettings> {
-  return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
-    // Allow retry after a failed fetch instead of caching the rejection.
-    settingsPromise = null;
-    throw e;
-  }));
+  return settingsPromise ?? fetchLatestAppSettings();
+}
+
+/** Initial reads and refreshes share one ordered chain. A superseded read
+ * follows the newer wrapped promise, even if that read is superseded too. */
+function fetchLatestAppSettings(): Promise<AppSettings> {
+  const read: Promise<AppSettings> = invoke<AppSettings>("get_app_settings").then(
+    (value) => settingsPromise === read ? value : fetchAppSettings(),
+    (error) => {
+      if (settingsPromise === read) settingsPromise = null;
+      throw error;
+    },
+  );
+  settingsPromise = read;
+  return read;
 }
 
 // ---- pi-family (pi/omp) provider auth & custom providers (供应商认证) ----
@@ -1614,10 +1644,7 @@ export const ipc = {
   /** De-cached read: settings the backend changed on its own (the pairing key
    *  rotates after a pairing and on a timer) never pass through a write here,
    *  so the cached copy would keep showing the retired code. */
-  refreshAppSettings: () => {
-    settingsPromise = null;
-    return fetchAppSettings();
-  },
+  refreshAppSettings: () => fetchLatestAppSettings(),
   setWorkspaceDefaultEngine: async (workspaceId: string, engine: string) => {
     const engines = await invoke<Record<string, string>>("set_workspace_default_engine", { workspaceId, engine });
     settingsPromise = null;
@@ -1630,6 +1657,14 @@ export const ipc = {
     // write must never seed the shared copy with something the backend did
     // not answer — one bad value here blanks every settings page.
     settingsPromise = null;
+  },
+  setPromptSuggestions: async (enabled: boolean) => {
+    try {
+      await invoke<void>("set_prompt_suggestions", { enabled });
+    } finally {
+      // A committed-with-warning error still changed the stored setting.
+      settingsPromise = null;
+    }
   },
   listPets: () => invoke<PetSummary[]>("pet_list"),
   /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
@@ -1685,6 +1720,7 @@ export const ipc = {
      *  原生 compact RPC 命令。用户自定义的同名目录命令不会带这个标记，
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
+    sendSource: ChatSendSource;
     imagePaths: string[] | null;
     model: string | null;
     effort: string | null;

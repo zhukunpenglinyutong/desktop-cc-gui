@@ -1,5 +1,5 @@
 import { joinCodexPatches } from "../codex-patches";
-import type { Message, TodosPayload } from "@/lib/ipc";
+import type { ChatSendSource, Message, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
 /**
@@ -13,6 +13,7 @@ export interface QueuedMessage {
   text: string;
   images: string[];
   queuedAt: number;
+  sendSource?: ChatSendSource;
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
   computerUse?: boolean;

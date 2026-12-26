@@ -126,6 +126,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .expect("send_message must succeed");
@@ -251,6 +252,7 @@ done
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 Some(model.into()), None, None, None, Some(run.into()), None, None,
+                None, // send_source
             ).await.unwrap();
             assert_eq!(result.run_id, run);
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -354,6 +356,7 @@ sleep 0.3
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 None, None, None, None, Some(run.into()), None, None,
+                None, // send_source
             ).await.map(|result| result.run_id)
         }
     };
@@ -410,6 +413,7 @@ sleep 60
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -637,6 +641,7 @@ done
             None,
             None,
             None,
+            None, // send_source
         )
         .await
         .unwrap();
@@ -745,6 +750,7 @@ async fn codebuddy_question_round(
         Some(run_id.clone()),
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -838,6 +844,7 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -1104,6 +1111,7 @@ async fn start_approval_run(
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap()
@@ -1188,6 +1196,7 @@ async fn parked_claude_rechecks_engine_and_directory_grants() {
             None,
             None,
             None,
+            None, // send_source
         )
     };
     let mut run = send(None).await.unwrap().run_id;
@@ -1255,6 +1264,7 @@ async fn default_settings_reuse_parked_claude_process() {
         None,
         None,
         None,
+        None, // send_source
     )
     .await
     .unwrap();
@@ -1272,6 +1282,131 @@ async fn default_settings_reuse_parked_claude_process() {
     })
     .await
     .expect("empty reply must settle the new turn");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn claude_prediction_reuse_initializes_once_and_honors_handoff_cancellation() {
+    use ccgui_next_lib::settings::set_prompt_suggestions;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, initially_on, disable_during_write, rejected) in [
+        ("prediction-on", true, false, false),
+        ("prediction-off", false, false, false),
+        ("prediction-cancel", true, true, false),
+        ("prediction-rejected", true, false, true),
+    ] {
+        // Read one byte, then block a payload larger than the pipe until
+        // the test has finished changing the setting.
+        let body = [
+            r#"printf '%s\n' "$prompt" > frames
+case "$prompt" in
+  *initialize*) read -r first; printf '%s\n' "$first" >> frames ;;
+esac
+"#,
+            if rejected {
+                r#"echo '{"type":"control_response","response":{"request_id":"ccgui-prompt-suggestions","subtype":"error"}}'
+"#
+            } else {
+                ""
+            },
+            APPROVAL_INIT,
+            APPROVAL_BACKGROUND_TASK,
+            APPROVAL_RESULT,
+            r#"dd bs=1 count=1 > started 2>/dev/null
+for i in $(seq 1 500); do
+  [ -f release ] && break
+  sleep 0.01
+done
+read -r next
+printf '%s%s\n' "$(cat started)" "$next" >> frames
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+"#,
+            APPROVAL_RESULT,
+            r#"echo '{"type":"prompt_suggestion","suggestion":"next step"}'
+"#,
+        ]
+        .concat();
+        let (app, events, ws) = fake_claude_app(tag, &body);
+        assert!(ccgui_next_lib::paths::app_home().starts_with(ws.parent().unwrap()));
+        std::fs::create_dir_all(ccgui_next_lib::paths::app_home()).unwrap();
+        set_prompt_suggestions(app.handle().clone(), initially_on).unwrap();
+        let send = |session, prompt| {
+            engine::send_message(
+                app.state(),
+                "claude".into(),
+                ws.to_string_lossy().into(),
+                session,
+                prompt,
+                vec![],
+                None,
+                None,
+                None,
+                None,
+                Some("auto".into()),
+                None,
+                None,
+                None,
+                None,
+                Some("user".into()),
+            )
+        };
+        let old = send(None, "go".into()).await.unwrap().run_id;
+        eventually(|| position(&events, "done")).await.unwrap();
+        assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+        if !initially_on {
+            set_prompt_suggestions(app.handle().clone(), true).unwrap();
+        }
+        let next = send(Some("bg-1".into()), "x".repeat(256 * 1024));
+        let release = async {
+            eventually(|| (std::fs::metadata(ws.join("started")).ok()?.len() == 1).then_some(()))
+                .await
+                .expect("follow-up write started");
+            if disable_during_write {
+                set_prompt_suggestions(app.handle().clone(), false).unwrap();
+            }
+            std::fs::write(ws.join("release"), "").unwrap();
+        };
+        let (result, _) = tokio::join!(next, release);
+        let run = result.unwrap().run_id;
+        let expected = initially_on && !disable_during_write && !rejected;
+        let suggested = || {
+            events.lock().unwrap().iter().any(|e| {
+                e["runId"] == run
+                    && e["kind"] == "prompt_suggestion"
+                    && e["data"]["text"] == "next step"
+            })
+        };
+        eventually(|| {
+            let finished = app
+                .state::<AppState>()
+                .processes
+                .live_run_ids(std::slice::from_ref(&run))
+                .is_empty();
+            let done = events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["runId"] == run && e["kind"] == "done");
+            (finished && done && (!expected || suggested())).then_some(())
+        })
+        .await
+        .expect("second turn must settle");
+        let frames = std::fs::read_to_string(ws.join("frames")).unwrap();
+        let kinds: Vec<_> = frames
+            .lines()
+            .map(|line| {
+                let frame: Value = serde_json::from_str(line).unwrap();
+                frame["type"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        if initially_on {
+            assert_eq!(kinds, ["control_request", "user", "user"]);
+        } else {
+            assert_eq!(kinds, ["user", "user"]);
+        }
+        assert_eq!(suggested(), expected, "{tag}");
+    }
 }
 
 #[cfg(unix)]
@@ -1299,6 +1434,7 @@ async fn interject(
         Some(id.into()),
         None,
         None,
+        None, // send_source
     )
     .await
     .map(|result| result.run_id)
@@ -2264,6 +2400,7 @@ done
             None,
             None,
             None,
+            None, // send_source
         )
     };
     let first = send().await.unwrap();
@@ -2403,6 +2540,7 @@ echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":
         app.state(), "codex".into(), workspace.to_string_lossy().into(),
         None, "check".into(), Vec::new(), None, None, None, None,
         Some("manual".into()), None, None, None, None,
+        None, // send_source
     ).await.unwrap();
     let request = |item: &str| {
         events.lock().unwrap().iter()

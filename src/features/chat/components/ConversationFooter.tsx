@@ -1,3 +1,4 @@
+import { dismissPromptSuggestion, usePromptSuggestion } from "../prompt-suggestions";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -192,10 +193,21 @@ function FooterComposer({
       : undefined;
   // 占位提示用输入框口吻的那句「再在这里输入」；其余情形沿用发送键的原因。
   const blockedPlaceholder = !active ? t("chat.inputBlockedNoSession") : blockedReason;
+  const suggestionKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const suggestion = usePromptSuggestion(suggestionKey);
+  const handleDismissPromptSuggestion = useCallback(
+    () => dismissPromptSuggestion(suggestionKey),
+    [suggestionKey],
+  );
+  useEffect(() => {
+    if (images.length > 0) handleDismissPromptSuggestion();
+  }, [images.length, handleDismissPromptSuggestion]);
   return (
     <Composer
       className={centerColumnClass(wide)}
       value={draft}
+      promptSuggestion={!blockedReason && images.length === 0 ? suggestion : null}
+      onDismissPromptSuggestion={handleDismissPromptSuggestion}
       onValueChange={onDraftChange}
       onSubmit={onSubmit}
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
@@ -208,8 +220,14 @@ function FooterComposer({
       addMenu={<>{addMenu}<ComposerSlotExtras slot="addMenu" /></>}
       cliMenu={<>{cliMenu}<ComposerSlotExtras slot="cliMenu" /></>}
       permissionMenu={<>{permissionMenu}<ComposerSlotExtras slot="permissionMenu" /></>}
-      onPasteImages={supportsImages ? onPasteImages : undefined}
-      onPastePaths={onPastePaths}
+      onPasteImages={supportsImages ? (files) => {
+        if (files.length) handleDismissPromptSuggestion();
+        onPasteImages(files);
+      } : undefined}
+      onPastePaths={onPastePaths && ((paths) => {
+        if (paths.length) handleDismissPromptSuggestion();
+        onPastePaths(paths);
+      })}
       workspacePath={active?.workspacePath}
       engine={active?.engine}
     />
@@ -310,7 +328,7 @@ function FooterStatusBar({
         .send(
           t("chat.autoCompactResume"),
           [],
-          {},
+          { sendSource: "autoResume" },
           {
             engine: tab.engine,
             sessionId: tab.sessionId,

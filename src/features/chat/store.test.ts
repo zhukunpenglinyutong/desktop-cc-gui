@@ -1161,7 +1161,7 @@ describe("compactContext and refreshSessionUsage", () => {
 
     // Verify /compact message was sent
     await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ prompt: "/compact" }),
+      expect.objectContaining({ prompt: "/compact", nativeCompact: true, sendSource: "compact" }),
     ));
 
     // Simulate completion by clearing streamingByKey
@@ -3235,6 +3235,29 @@ describe("插件续接原生会话", () => {
     expect(ipc.interruptSession).not.toHaveBeenCalledWith("replacement-user");
     expect(useChatStore.getState().streamingByKey[key]).toBe(true);
   });
+});
+
+it("聊天初始化晚于设置变更时不恢复旧的预测缓存", async () => {
+  resetStore();
+  const { APP_SETTINGS_CHANGED_EVENT } = await import("@/lib/settings-events");
+  const suggestions = await import("./prompt-suggestions");
+  const initial = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getAppSettings>>>();
+  const settings = await ipc.getAppSettings();
+  vi.mocked(ipc.getAppSettings).mockReturnValueOnce(initial.promise);
+  const initialization = useChatStore.getState().init();
+  try {
+    window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
+    await Promise.resolve();
+    initial.resolve({ ...settings, promptSuggestions: true });
+    await initialization;
+    const event = { engine: "claude", sessionId: "s1", runId: "r1", seq: 1, data: { text: "旧建议" } };
+    suggestions.beginPromptSuggestionTurn("claude/s1", "r1");
+    suggestions.observePromptSuggestion("claude/s1", { ...event, kind: "done" });
+    suggestions.observePromptSuggestion("claude/s1", { ...event, kind: "prompt_suggestion" });
+    expect(suggestions.getPromptSuggestion("claude/s1")).toBeNull();
+  } finally {
+    suggestions.resetPromptSuggestions();
+  }
 });
 
 describe("workspace default engine", () => {
