@@ -299,6 +299,13 @@ the totals summed. A cache-bearing turn is seeded too, so the summary row must
 read 累计 = 输入 + 输出 (输入 being the whole prompt side: fresh + cache). It
 also replays a live report (`usage://changed`) to show the page growing
 mid-turn. No app, no database, no saved state.
+Open `/tests/browser/palette-ime.html` in WebKit and Chromium with the Vite
+dev server running. The title changes to `PASS` when IME Escape leaves the
+command palette and Settings open and the next plain Escape closes only
+the palette. The fixture uses a native dialog, synthetic composition events
+and a local IPC stub. For a desktop check, open the palette above Settings,
+type `shezhi` with Pinyin and cancel the candidates before closing the palette.
+
 Open `/tests/browser/plan-review.html` for the plan preview & approval UI:
 timeline cards in every lifecycle state (draft / awaiting / superseded /
 approved / expired) with accessible status text, the approval dock over the
