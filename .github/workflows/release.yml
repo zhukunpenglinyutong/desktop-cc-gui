@@ -443,8 +443,8 @@ jobs:
       # as untrusted, so with a provider configured (Azure Trusted Signing or
       # a certificate — see scripts/windows-sign.ps1 for the secrets/vars)
       # tauri signs the exe, every extra binary, the installer and the
-      # uninstaller through that script. With none configured the installer
-      # still builds, unsigned, and the run says so.
+      # uninstaller through that script. A build without a provider is useful
+      # for diagnostics, but must pass the same signature checks before upload.
       - name: Configure Windows code signing
         id: winsign
         shell: pwsh
@@ -459,7 +459,7 @@ jobs:
           if ($env:AZURE_SIGNING_ENDPOINT) { $mode = 'azure' }
           "mode=$mode" >> $env:GITHUB_OUTPUT
           if ($mode -eq 'none') {
-            Write-Output "::warning::Windows installer is UNSIGNED: no Authenticode provider configured (see scripts/windows-sign.ps1)"
+            Write-Output "::warning::No Authenticode provider configured. Unsigned builds cannot be published (see scripts/windows-sign.ps1)"
             exit 0
           }
           if ($mode -eq 'pfx') {
@@ -532,9 +532,11 @@ jobs:
             7z x -y "-o$out" $installer.FullName | Out-Null
             if ($LASTEXITCODE -ne 0) { Write-Output "::error::7-Zip could not unpack $($installer.Name)"; exit 1 }
             $inner = @(Get-ChildItem -LiteralPath $out -Recurse -Filter *.exe)
-            if (-not ($inner | Where-Object Name -eq 'ccgui-computer-use.exe')) {
-              Write-Output "::error::$($installer.Name) does not contain ccgui-computer-use.exe"
-              exit 1
+            foreach ($required in @('ccgui-next.exe', 'ccgui-computer-use.exe')) {
+              if (-not ($inner | Where-Object Name -eq $required)) {
+                Write-Output "::error::$($installer.Name) does not contain $required"
+                exit 1
+              }
             }
             $files += $inner
           }

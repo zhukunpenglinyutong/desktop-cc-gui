@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { safeRandomUUID } from "@/lib/id";
 import {
   ipc,
+  type WorktreeInfo,
   type WorktreeRemoveResult,
   type WorktreeCreateArgs,
   type WorktreeCreateProgress,
@@ -11,13 +12,18 @@ import {
 import { listen } from "@/lib/transport";
 import { randomBranchSuffix, sanitizeDirName } from "./pr-input";
 
+interface CreationOptions {
+  parentPath: string;
+  openSessionAfter: boolean;
+  /** 成功回调等工作区列表刷新后再发，调用方可以立即在新工作区开会话。 */
+  onResult?: (result: WorktreeCreateProgress) => void;
+}
+
 /** 进行中的创建阶段（后端 validate/fetch/add/register）之外，前端只关心
  *  「还在跑」；failed/canceled 是终态，行保留到用户关闭。 */
-export interface PendingCreation {
+export interface PendingCreation extends CreationOptions {
   creationId: string;
   parentWorkspaceId: string;
-  /** 父工作区路径（重试与「创建后开会话」用）。 */
-  parentPath: string;
   branch: string;
   stage: WorktreeCreateStage;
   /** 后端阶段细节（如 pull/1842/head），进度文案的参数。 */
@@ -26,7 +32,6 @@ export interface PendingCreation {
   error?: string;
   /** 重试快照：参数原样重放，仅换新的 creationId。 */
   args: WorktreeCreateArgs;
-  openSessionAfter: boolean;
 }
 
 interface WorktreePrefs {
@@ -88,13 +93,8 @@ interface WorktreeStore {
   /** 侧栏「WORKTREES · n」分组的折叠集（key = 父工作区 id），持久化。 */
   collapsedGroups: Record<string, true>;
   toggleGroupCollapsed: (parentWorkspaceId: string) => void;
-  /** git 层面 locked 的 worktree（路径 → 锁定原因，可为空串）；右键菜单
-   *  据它禁用「删除 Worktree…」。 */
-  lockedPaths: Record<string, string>;
-  /** git 判定目录已丢失的 worktree（prunable）；子行渲染「目录已丢失」态。 */
-  missingPaths: Record<string, true>;
-  /** 一次 worktree list 刷新同时更新锁定/丢失两集（同源数据，一次 set）。 */
-  setGitStates: (locked: Record<string, string>, missing: Record<string, true>) => void;
+  /** 侧栏与创建窗口共享同一份 Git 清单，按父工作区隔离。 */
+  gitByParent: Record<string, { entries: WorktreeInfo[]; error?: string } | undefined>;
   /** 后台直接删除：确认框即关，git worktree remove 在后台跑，成功后从
    *  侧栏移除登记；失败走 chat store 的 actionError 横幅。
    *  插件调用时传 silent + onResult：错误与非致命尾巴由调用方自己呈现
@@ -105,6 +105,7 @@ interface WorktreeStore {
     repoPath: string;
     branch: string | null;
     deleteBranch: boolean;
+    reviewedRevision?: string;
     silent?: boolean;
     onResult?: (
       outcome: { ok: true; value: WorktreeRemoveResult } | { ok: false; error: unknown },
@@ -113,7 +114,7 @@ interface WorktreeStore {
   /** 创建完成后的后续动作（刷新工作区列表/开新会话）。对话框提交即返回，
    *  后续的 git 进度全靠事件驱动。返回本次创建的 creationId：进度事件、
    *  取消与终态都以它为准（插件 bridge 据此等待注册完成）。 */
-  start: (args: WorktreeCreateArgs, opts: { parentPath: string; openSessionAfter: boolean }) => string;
+  start: (args: WorktreeCreateArgs, opts: CreationOptions) => string;
   cancel: (creationId: string) => void;
   retry: (creationId: string) => void;
   dismiss: (creationId: string) => void;
@@ -121,14 +122,16 @@ interface WorktreeStore {
   applyProgress: (progress: WorktreeCreateProgress) => void;
 }
 
-let eventsReady: Promise<unknown> | null = null;
+let eventsReady: Promise<boolean> | null = null;
 
-/** 进度事件订阅只挂一次（模块级单例）；ChatPage 挂载与 store 首次使用
- *  都会触发，重复调用复用同一个 Promise。 */
-export function ensureWorktreeEvents(): void {
-  eventsReady ??= listen<WorktreeCreateProgress>("worktree://create-progress", (e) => {
+/** 需要等待终态的调用方可以先等订阅就绪。订阅失败不缓存，下次允许重试。 */
+export function ensureWorktreeEvents(): Promise<boolean> {
+  return eventsReady ??= listen<WorktreeCreateProgress>("worktree://create-progress", (e) => {
     useWorktreeStore.getState().applyProgress(e.payload);
-  }).catch(() => undefined);
+  }).then(() => true, () => {
+    eventsReady = null;
+    return false;
+  });
 }
 
 function newCreationId(): string {
@@ -137,20 +140,14 @@ function newCreationId(): string {
 
 export const useWorktreeStore = create<WorktreeStore>((set, get) => {
   const launch = (pending: PendingCreation) => {
-    ensureWorktreeEvents();
+    void ensureWorktreeEvents();
     set((s) => ({ pending: [...s.pending, pending] }));
     void ipc.gitWorktreeCreate(pending.creationId, pending.args).catch(() => {
       // invoke 本身的失败（非 git 失败）也会以 failed 事件到达；什么都没
       // 到时兜底成行内失败，不留永远转圈的行。
       const current = get().pending.find((p) => p.creationId === pending.creationId);
       if (current && current.stage !== "failed" && current.stage !== "canceled" && current.stage !== "done") {
-        set((s) => ({
-          pending: s.pending.map((p) =>
-            p.creationId === pending.creationId
-              ? { ...p, stage: "failed" as const, errorKind: "unknown" as const }
-              : p,
-          ),
-        }));
+        get().applyProgress({ creationId: pending.creationId, stage: "failed", errorKind: "unknown" });
       }
     });
   };
@@ -172,22 +169,9 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
       }
     },
 
-    lockedPaths: {},
-    missingPaths: {},
-    setGitStates: (locked, missing) => {
-      const current = get();
-      const lockedSame =
-        Object.keys(locked).length === Object.keys(current.lockedPaths).length &&
-        Object.entries(locked).every(([k, v]) => current.lockedPaths[k] === v);
-      const missingSame =
-        Object.keys(missing).length === Object.keys(current.missingPaths).length &&
-        Object.keys(missing).every((k) => current.missingPaths[k]);
-      if (!lockedSame || !missingSame) {
-        set({ lockedPaths: locked, missingPaths: missing });
-      }
-    },
+    gitByParent: {},
 
-    remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, silent, onResult }) => {
+    remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult }) => {
       void (async () => {
         const [{ useChatStore }, { useTerminalStore }, i18n] = await Promise.all([
           import("@/features/chat/store"),
@@ -195,7 +179,10 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
           import("@/lib/i18n"),
         ]);
         try {
-          const result = await ipc.gitWorktreeRemove(repoPath, worktreePath, branch, deleteBranch);
+          const result = await ipc.gitWorktreeRemove(
+            repoPath, worktreePath, branch, deleteBranch,
+            ...(reviewedRevision ? [reviewedRevision] : []),
+          );
           useTerminalStore.getState().removeWorkspace(worktreePath);
           await useChatStore.getState().removeWorkspace(workspaceId);
           // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
@@ -209,7 +196,9 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
           if (notes.length > 0 && !silent) useChatStore.setState({ actionError: notes.join(" ") });
           onResult?.({ ok: true, value: result });
         } catch (error) {
-          if (!silent) useChatStore.setState({ actionError: String(error) });
+          if (!silent) useChatStore.setState({
+            actionError: error === "WORKTREE_CHANGED" ? i18n.default.t("worktree.deleteChanged") : String(error),
+          });
           onResult?.({ ok: false, error });
         }
       })();
@@ -218,13 +207,12 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
     start: (args, opts) => {
       const creationId = newCreationId();
       launch({
+        ...opts,
         creationId,
         parentWorkspaceId: args.parentWorkspaceId,
-        parentPath: opts.parentPath,
         branch: args.branch,
         stage: "validate",
         args,
-        openSessionAfter: opts.openSessionAfter,
       });
       return creationId;
     },
@@ -271,6 +259,7 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
             void store.setWorkspaceArchived(target.parentWorkspaceId, false);
           }
           void store.refreshWorkspaces().then(() => {
+            target.onResult?.(progress);
             if (!target.openSessionAfter) return;
             void import("@/features/chat/center-surfaces").then((surfaces) => {
               chat.useChatStore
@@ -281,11 +270,13 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
         });
         return;
       }
+      const terminal = progress.stage === "failed" || progress.stage === "canceled";
       set((s) => ({
         pending: s.pending.map((p) =>
           p.creationId === progress.creationId
             ? {
                 ...p,
+                onResult: terminal ? undefined : p.onResult,
                 stage: progress.stage,
                 detail: progress.message,
                 errorKind: progress.errorKind,
@@ -294,6 +285,7 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
             : p,
         ),
       }));
+      if (terminal) target.onResult?.(progress);
     },
   };
 });

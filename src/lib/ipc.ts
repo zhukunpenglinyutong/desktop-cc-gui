@@ -175,7 +175,8 @@ export interface Message {
     questions: QuestionSpec[];
     /** Approval choices presented through the regular question controls. */
     kind?: "permission";
-    permission?: { toolName: string; input?: Record<string, unknown> };
+    /** A native approval. A turn-scoped grant applies until the current turn ends. */
+    permission?: { toolName: string; input?: Record<string, unknown>; scope?: "turn" };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
   };
@@ -226,6 +227,8 @@ export interface Workspace {
 export interface WorktreeMeta {
   branch: string;
   baseRef?: string;
+  /** 创建时实际检出的提交。旧记录和 PR 工作区没有此字段。 */
+  baseCommit?: string;
   prNumber?: number;
   prTitle?: string;
   prUrl?: string;
@@ -658,6 +661,7 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  thinkingDefaultCollapsed?: boolean | null;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
    *  (default), true = keep per-reply metadata visible under completed replies. */
   alwaysShowReplyDetails?: boolean | null;
@@ -1290,6 +1294,10 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
+  /** Local Codex executable selected for this probe. */
+  executablePath?: string | null;
+  bundled?: boolean;
+  probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
   installed: boolean;
   localVersion: string | null;
   latestVersion: string | null;
@@ -1918,8 +1926,9 @@ export const ipc = {
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", { path, meta: meta ?? null }),
-  /** Register a git worktree as a child workspace of `parentId`. The Rust
-   *  side validates the parent row exists. */
+  /** Attach a discovered local checkout. The host verifies the parent, link
+   *  and expected meta.worktree.branch (absent for detached HEAD), then inserts
+   *  without overwriting an existing workspace. */
   addWorktreeWorkspace: (path: string, parentId: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", {
       path,
@@ -2161,13 +2170,19 @@ export const ipc = {
     invoke<void>("git_worktree_create", { creationId, args }),
   gitWorktreeCreateCancel: (creationId: string) =>
     invoke<boolean>("git_worktree_create_cancel", { creationId }),
+  gitWorktreeRemovalStatus: (repoPath: string, worktreePath: string) =>
+    invoke<GitStatus & { head: string; headSaved: boolean; revision: string }>(
+      "git_worktree_removal_status", { repoPath, worktreePath },
+    ),
   gitWorktreeRemove: (
     repoPath: string,
     worktreePath: string,
     branch: string | null,
     deleteBranch: boolean,
+    reviewedRevision?: string,
   ) =>
     invoke<WorktreeRemoveResult>("git_worktree_remove", {
+      reviewedRevision,
       repoPath,
       worktreePath,
       branch,
@@ -2347,8 +2362,8 @@ export const ipc = {
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
   dshHostStop: () => invoke<{ ok: boolean }>("dsh_host_stop"),
   // managed-CLI lifecycle (CLI 管理 header: version probe + install/update)
-  cliVersionStatus: (engine: string) =>
-    invoke<CliVersionStatus>("cli_version_status", { engine }),
+  cliVersionStatus: (engine: string, refreshPaths = false) =>
+    invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>

@@ -2367,3 +2367,71 @@ async fn omp_workspace_extension_prewarm_leaves_mcp_file_untouched() {
     let _ = std::fs::remove_dir_all(home);
     assert_eq!(final_doc, original);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn codex_manual_approval_uses_native_rpc_id_and_expires_without_consent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _env_guard = ENV_LOCK.lock().unwrap();
+    let home = temp_home("codex-manual");
+    let bin_dir = home.join("bin");
+    let workspace = home.join("ws");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    let bin = bin_dir.join("codex");
+    std::fs::write(&bin, r#"#!/bin/sh
+read -r init
+echo '{"id":1,"result":{}}'
+read -r thread
+echo '{"id":2,"result":{"thread":{"id":"fake-codex"},"sandbox":{"type":"readOnly"},"approvalPolicy":"on-request","approvalsReviewer":"user"}}'
+read -r turn
+echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+echo '{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"fake-codex","turnId":"turn","itemId":"one","command":"echo check","cwd":"/tmp"}}'
+read -r reply
+printf '%s\n' "$reply" > reply.json
+echo '{"id":"timeout","method":"item/commandExecution/requestApproval","params":{"threadId":"fake-codex","turnId":"turn","itemId":"two","command":"echo timeout","cwd":"/tmp"}}'
+read -r expired
+printf '%s\n' "$expired" > expired.json
+echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":"turn","status":"completed"}}}'
+"#).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    let (app, events) = build_app(&home);
+    let result = engine::send_message(
+        app.state(), "codex".into(), workspace.to_string_lossy().into(),
+        None, "check".into(), Vec::new(), None, None, None, None,
+        Some("manual".into()), None, None, None, None,
+    ).await.unwrap();
+    let request = |item: &str| {
+        events.lock().unwrap().iter()
+            .find(|e| e["kind"] == "question" && e["data"]["toolUseId"] == item)
+            .and_then(|e| e["data"]["requestId"].as_str().map(str::to_owned))
+    };
+    let id = eventually(|| request("one")).await.expect("command approval");
+    assert!(id.starts_with("codex-approval-"));
+    engine::answer_question(
+        app.state(), result.run_id.clone(), id, Some(serde_json::json!({"decision":"allow"})),
+    ).await.unwrap();
+    let expired = eventually(|| request("two")).await.expect("second approval");
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(301)).await;
+    tokio::time::resume();
+    eventually(|| position(&events, "done")).await.expect("completion after timeout");
+    let first = recorded_reply(&workspace).unwrap();
+    assert_eq!(first["id"], 0);
+    assert_eq!(first["result"], serde_json::json!({"decision":"accept"}));
+    let second: Value = serde_json::from_str(
+        &std::fs::read_to_string(workspace.join("expired.json")).unwrap(),
+    ).unwrap();
+    assert_eq!(second["id"], "timeout");
+    assert_eq!(second["result"], serde_json::json!({"decision":"decline"}));
+    assert!(events.lock().unwrap().iter().any(|e| e["kind"] == "question_settled"
+        && e["data"] == serde_json::json!({"requestId":expired})));
+    assert!(engine::answer_question(
+        app.state(), result.run_id, expired, Some(serde_json::json!({"decision":"allow"})),
+    ).await.is_err());
+    drop(app);
+    let _ = std::fs::remove_dir_all(home);
+}

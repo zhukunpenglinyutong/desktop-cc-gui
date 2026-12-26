@@ -26,6 +26,36 @@ const FIRST_LINE_READ_LIMIT: u64 = 256 * 1024;
 /// Private replay versions are addressable by history_base, never by thread.
 pub(crate) const REPLAY_DIR: &str = ".ccgui-replay";
 
+/// Historical readers accept compressed rollouts. The live tail and in-place
+/// rewrites below still require a seekable, uncompressed JSONL file.
+pub(crate) fn rollout_stem(name: &str) -> Option<&str> {
+    let name = name.strip_prefix("rollout-")?;
+    name.strip_suffix(".jsonl")
+        .or_else(|| name.strip_suffix(".jsonl.zst"))
+        .filter(|stem| !stem.is_empty())
+}
+
+pub(crate) fn compressed_rollout(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".jsonl.zst"))
+}
+
+/// During in-place compression both files can be visible. Only suppress the
+/// compressed sibling of a discovered plain log in the exact same directory.
+pub(crate) fn prefer_plain_rollouts<T>(files: &mut Vec<T>, path: impl Fn(&T) -> &Path) {
+    if !files.iter().any(|f| compressed_rollout(path(f))) {
+        return;
+    }
+    let plain: std::collections::HashSet<_> = files
+        .iter()
+        .map(&path)
+        .filter(|p| !compressed_rollout(p))
+        .map(Path::to_owned)
+        .collect();
+    files.retain(|f| !compressed_rollout(path(f)) || !plain.contains(&path(f).with_extension("")));
+}
+
 /// One run's rollout tail: the byte offset already read plus the newest
 /// context window seen (records do not carry one themselves).
 #[derive(Debug)]
@@ -406,7 +436,7 @@ fn state_db_rollout_path(home: &Path, thread_id: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn state_databases(home: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
+pub(crate) fn state_databases(home: &Path) -> std::io::Result<Vec<(u64, PathBuf)>> {
     let mut databases = Vec::new();
     for entry in std::fs::read_dir(home)? {
         let entry = entry?;

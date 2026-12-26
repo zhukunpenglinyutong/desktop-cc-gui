@@ -134,6 +134,33 @@ export function InfoTip({
    *  green once it went through. "hint" is the ordinary muted ⓘ. */
   tone?: "hint" | "error" | "success";
 }) {
+  return (
+    <PinnableTooltipButton
+      label={label}
+      className={cx(
+        "inline-flex shrink-0 cursor-help items-center justify-center transition-colors",
+        tone === "error"
+          ? "text-text-error-primary"
+          : tone === "success"
+            ? "text-notification-success-foreground"
+            : "text-foreground-icon-quaternary hover:text-text-secondary",
+      )}
+    >
+      <Icon className="size-3.5" aria-hidden />
+    </PinnableTooltipButton>
+  );
+}
+
+/** Share InfoTip's pin and dismissal behavior with compact status badges. */
+export function PinnableTooltipButton({
+  label, description = label, placement, className, children,
+}: {
+  label: string;
+  description?: string;
+  placement?: TooltipContentProps["placement"];
+  className: string;
+  children: ReactNode;
+}) {
   const [hoverOpen, setHoverOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -172,19 +199,14 @@ export function InfoTip({
             e.stopPropagation();
             setPinned((p) => !p);
           }}
-          className={cx(
-            "inline-flex shrink-0 cursor-help items-center justify-center transition-colors",
-            tone === "error"
-              ? "text-text-error-primary"
-              : tone === "success"
-                ? "text-notification-success-foreground"
-                : "text-foreground-icon-quaternary hover:text-text-secondary",
-          )}
+          className={className}
         >
-          <Icon className="size-3.5" aria-hidden />
+          {children}
         </button>
       </Focusable>
-      <TooltipContent className="max-w-[320px] whitespace-pre-line">{label}</TooltipContent>
+      <TooltipContent placement={placement} className="max-w-[320px] whitespace-pre-line [overflow-wrap:anywhere]">
+        {description}
+      </TooltipContent>
     </Tooltip>
   );
 }

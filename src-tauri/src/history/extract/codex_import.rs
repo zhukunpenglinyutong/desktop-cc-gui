@@ -31,6 +31,21 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
         let payload = &value["payload"];
         match type_str(value) {
             "event_msg" => match type_str(payload) {
+                "item_completed"
+                    if images == ImageMode::Collect
+                        && turn.get() == Turn::Native
+                        && type_str(&payload["item"]) == "FileChange" =>
+                {
+                    let scope = compact.borrow();
+                    if scope.turn_id.is_none()
+                        || scope.turn_id.as_deref() != payload["turn_id"].as_str()
+                    {
+                        return vec![];
+                    }
+                    return file_change(&payload["item"], scope.request_scope)
+                        .into_iter()
+                        .collect();
+                }
                 "task_started" => {
                     let imported = payload["turn_id"]
                         .as_str()
@@ -55,6 +70,36 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
         compact
             .borrow_mut()
             .observe(value, extract_codex_line(value, images), turn.get())
+    })
+}
+
+// Only supply a receipt to the scoped call matcher. Never emit a second
+// history message or infer a successful edit from shell output.
+fn file_change(item: &Value, request_scope: usize) -> Option<LineRow> {
+    let id = crate::engine::tool_call_identity(item["id"].as_str())?;
+    let status = item["status"].as_str()?;
+    let mut files = Vec::new();
+    if status == "completed" {
+        for (path, change) in item["changes"].as_object()? {
+            if path.trim().is_empty() || !matches!(type_str(change), "add" | "update" | "delete") {
+                continue;
+            }
+            let mut file = json!({ "path": path, "status": "completed" });
+            if let Some(diff) = change["unified_diff"].as_str() {
+                file["diff"] = json!(diff);
+            }
+            files.push(file);
+        }
+    }
+    Some(LineRow {
+        request_scope,
+        codex_tool: Some(super::CodexTool::Function),
+        tool_call_id: Some(id),
+        result: Some(json!({
+            "status": status, "isError": status != "completed",
+            "details": {"perFileResults": files}
+        })),
+        ..LineRow::new("__codex_file_change__", String::new(), None)
     })
 }
 
@@ -438,7 +483,7 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        );
+        ).unwrap();
         let scan = acc.finish();
         assert_eq!(scan.preview, "真正的回复");
         assert_eq!(scan.message_count, 4);
@@ -519,8 +564,49 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &HashSet::new(),
             |_, row| acc.accept(row),
-        );
+        ).unwrap();
         acc.finish()
+    }
+
+    #[test]
+    fn codex_title_uses_only_the_first_clean_prompt_across_parts_and_rows() {
+        let mut context = codex_message(
+            "user",
+            "# AGENTS.md instructions for /tmp/ws\n\n<INSTRUCTIONS><INSTRUCTIONS>规则</INSTRUCTIONS></INSTRUCTIONS>",
+        );
+        context["payload"]["content"].as_array_mut().unwrap().push(json!({
+            "type": "input_text", "text": "<environment_context><cwd>/tmp/ws</cwd></environment_context>"
+        }));
+        let mut lines = vec![context, codex_message("user", " \u{feff}\n")];
+        let summary = codex_scan(&codex_log(&lines));
+        assert_eq!(summary.title, "");
+        assert_eq!(summary.message_count, 0);
+        lines.push(codex_message("user", "修复标题🙂"));
+        lines.push(codex_message("user", "下一条"));
+        let input = codex_log(&lines);
+        let summary = codex_scan(&input);
+        assert_eq!(summary.title, "修复标题🙂");
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(
+            user_row_lines("codex", input.as_bytes(), &HashSet::new()),
+            [2, 3, usize::MAX]
+        );
+    }
+
+    #[test]
+    fn codex_title_never_falls_back_to_raw_attachment_or_context_text() {
+        for text in [
+            "<file name=\"README.md\">private</file>",
+            "[Image #1, 800x600]",
+            "<environment_context>\n  <cwd>/tmp/ws</cwd>",
+        ] {
+            let mut lines = vec![codex_message("user", text)];
+            let summary = codex_scan(&codex_log(&lines));
+            assert_eq!(summary.message_count, 1);
+            assert_eq!(summary.title, "");
+            lines.push(codex_message("user", "第一条问题"));
+            assert_eq!(codex_scan(&codex_log(&lines)).title, "第一条问题");
+        }
     }
 
     fn codex_turn_usage(input: i64, output: i64) -> Value {
@@ -936,7 +1022,7 @@ mod tests {
             &extractor_for("codex", ImageMode::SkipDataUrls),
             &frames,
             |_, row| acc.accept(row),
-        );
+        ).unwrap();
         let summary = acc.finish();
         assert_eq!(summary.message_count, rows.len() as i64);
         assert_eq!(summary.title, "请构建");

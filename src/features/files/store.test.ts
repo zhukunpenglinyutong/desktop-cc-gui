@@ -709,6 +709,15 @@ describe("native session editor tabs", () => {
     expect(mocks.writeSessionFile).not.toHaveBeenCalled();
   });
 
+  it.each([false, true])("does not read compressed Codex files for editing (remote=%s)", async (remote) => {
+    await useFilesStore.getState().openSessionFile({
+      ...session, engine: "codex", remote, filePath: remote ? "" : "one.jsonl.zst",
+      remotePath: remote ? "/sessions/one.jsonl.zst" : undefined,
+    });
+    expect(mocks.readSessionFile).not.toHaveBeenCalled();
+    expect(useFilesStore.getState().openFiles).toEqual([]);
+  });
+
   it("does not open an agy editor", async () => {
     await useFilesStore.getState().openSessionFile({ ...session, engine: "agy" });
     expect(mocks.readSessionFile).not.toHaveBeenCalled();

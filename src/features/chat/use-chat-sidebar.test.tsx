@@ -280,7 +280,7 @@ describe("useChatSidebar repo mapping", () => {
       groupId: null,
       kind: "worktree",
       parentId: "w1",
-      meta: { worktree: { branch: "pr-1842-fix-crash", prNumber: 1842 } },
+      meta: { worktree: { branch: "pr-1842-fix-crash", prNumber: 1842, prTitle: "Fix crash" } },
     } as Workspace;
     await act(async () => {
       useChatStore.setState({
@@ -300,7 +300,7 @@ describe("useChatSidebar repo mapping", () => {
       path: WT.path,
       label: "pr-1842-fix-crash",
       originalLabel: "pr-1842",
-      worktree: { branch: "pr-1842-fix-crash", prNumber: 1842 },
+      worktree: { branch: "pr-1842-fix-crash", prNumber: 1842, prTitle: "Fix crash" },
     });
     expect(child?.threads.map((t) => t.id)).toEqual(["codex/s-wt"]);
   });

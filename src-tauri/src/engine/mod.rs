@@ -17,6 +17,7 @@ pub(crate) fn resolve_claude_channel_model(
 pub mod codex;
 pub mod codebuddy;
 mod codex_app;
+mod codex_approval;
 mod codex_provider_env;
 mod codex_read_only;
 pub(crate) mod codex_usage;
@@ -53,6 +54,7 @@ mod shell_env;
 pub mod wsl_transport;
 
 pub(crate) use resolve::command_for_binary;
+pub(crate) use codex_app::rename_codex_thread;
 
 // Event types and tool-call/todo payload helpers (events.rs).
 pub(crate) use events::{
@@ -444,9 +446,9 @@ fn codex_bin_from_home(settings: &crate::settings::AppSettings) -> Option<String
         return None;
     }
     let expanded = crate::open_app::expand_user_path(home).ok()?;
-    let candidate = expanded.join("bin").join("codex");
+    let candidate = resolve::upgrade_executable_variant(expanded.join("bin").join("codex"));
     candidate
-        .exists()
+        .is_file()
         .then(|| resolve::resolve_launchable_cli_binary(&candidate.to_string_lossy()))
 }
 /// CLI binary name behind an engine id, when they differ: qoder's engine ids
@@ -462,29 +464,26 @@ pub(crate) fn cli_binary_name(engine_id: &str) -> &str {
         _ => engine_id,
     }
 }
-pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &str) -> String {
-    // An explicit bin override always wins: it predates the codex-home row
-    // (hidden for codex in the UI), and a stale codexBin in an upgraded
-    // settings.json must not be silently overridden by $home/bin/codex.
-    if let Some(custom) = settings.bin_override(engine_id) {
-        let trimmed = custom.trim();
-        if !trimmed.is_empty() {
-            // Defense in depth: settings write validates too, but the file
-            // may have been hand-edited since.
-            match crate::settings::validate_bin_override(trimmed) {
-                Ok(path) => return resolve::resolve_launchable_cli_binary(&path.to_string_lossy()),
-                Err(reason) => {
-                    eprintln!("[engine] ignoring invalid {engine_id} bin override: {reason}");
-                }
-            }
+/// List and launch must agree even when a saved path disappeared in an upgrade.
+fn resolved_engine_bin(settings: &crate::settings::AppSettings, engine_id: &str) -> Option<String> {
+    if let Some(custom) = settings.bin_override(engine_id).filter(|s| !s.trim().is_empty()) {
+        // Revalidate on read: settings may be edited outside the app.
+        match crate::settings::validate_bin_override(custom) {
+            Ok(path) => return Some(resolve::resolve_launchable_cli_binary(&path.to_string_lossy())),
+            Err(reason) => eprintln!("[engine] ignoring invalid {engine_id} bin override: {reason}"),
         }
     }
     if engine_id == "codex" {
         if let Some(from_home) = codex_bin_from_home(settings) {
-            return from_home;
+            return Some(from_home);
         }
     }
-    resolve::resolve_launchable_cli_binary(cli_binary_name(engine_id))
+    resolve::find_cli_binary(cli_binary_name(engine_id), None)
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &str) -> String {
+    resolved_engine_bin(settings, engine_id).unwrap_or_else(|| cli_binary_name(engine_id).to_owned())
 }
 #[tauri::command]
 pub async fn list_engines() -> Result<Vec<EngineInfo>, String> {
@@ -500,13 +499,7 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
         .iter()
         .map(|id| {
             let engine = engine_by_id(id).expect("known engine");
-            let available = match settings.bin_override(id) {
-                Some(custom) if !custom.trim().is_empty() => {
-                    crate::settings::validate_bin_override(custom).is_ok()
-                }
-                _ if *id == "codex" && codex_bin_from_home(&settings).is_some() => true,
-                _ => resolve::find_cli_binary(cli_binary_name(id), None).is_some(),
-            };
+            let available = resolved_engine_bin(&settings, id).is_some();
             EngineInfo {
                 id: id.to_string(),
                 available,
@@ -744,7 +737,13 @@ fn prepare_launch(
         }
         LaunchPurpose::OmpPrewarm => {}
     }
-    let bin = engine_bin(&settings, engine);
+    // Remote Codex runs inside the distro. A local codex.exe or cmd wrapper
+    // would otherwise become the command name on the other side of SSH.
+    let bin = if wsl && engine == "codex" {
+        "codex".to_owned()
+    } else {
+        engine_bin(&settings, engine)
+    };
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
     // (channel flags and env land on it below, as for any child), while the
@@ -2060,7 +2059,7 @@ pub async fn answer_question(
             context, &entry.run_id, request_id, frame, answers.is_some(),
         ).await;
     }
-    if input.get("claudePermission").is_some() {
+    if input.get("claudePermission").is_some() || input.get("codexPermission").is_some() {
         return state.processes
             .answer_tool_permission(&entry.run_id, request_id, answers.as_ref())
             .await;
@@ -4684,8 +4683,13 @@ mod codex_home_bin_tests {
         let resolved = engine_bin(&settings, "codex");
         assert_eq!(PathBuf::from(&resolved), candidate);
 
-        // An explicit codexBin override (set before the home row existed, or
-        // hand-edited) still wins over $home/bin/codex.
+        // A vanished override must not hide the newly detected binary.
+        settings.bin_overrides.insert(
+            "codexBin".to_string(),
+            serde_json::Value::String(dir.join("gone.exe").to_string_lossy().into_owned()),
+        );
+        assert_eq!(resolved_engine_bin(&settings, "codex"), Some(resolved));
+        // An explicit codexBin override still wins over $home/bin/codex.
         #[cfg(unix)]
         {
             settings.bin_overrides.insert(

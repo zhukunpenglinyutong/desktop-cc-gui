@@ -1,4 +1,4 @@
-//! Codex rollouts: `<codex home>/{sessions,archived_sessions}/**/rollout-*.jsonl`.
+//! Codex rollouts under sessions and archived_sessions, plain or zstd-compressed.
 //!
 //! Two usage records exist:
 //! * `token_usage_record` (CLI ≥ 0.151): per-response `payload.usage` with a
@@ -297,7 +297,7 @@ fn signature(total: &Value) -> String {
 
 /// `rollout-<date>-<uuid>.jsonl` → `<uuid>`.
 fn session_from_file_name(name: &str) -> Option<String> {
-    let stem = name.strip_suffix(".jsonl")?;
+    let stem = crate::engine::codex_usage::rollout_stem(name)?;
     let tail = stem.get(stem.len().checked_sub(36)?..)?;
     let looks_like_uuid = tail.bytes().enumerate().all(|(i, b)| {
         matches!(i, 8 | 13 | 18 | 23) == (b == b'-') && (b == b'-' || b.is_ascii_hexdigit())

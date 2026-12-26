@@ -2,9 +2,8 @@
 Authenticode-signs one file for `tauri build`. release.yml merges this in as
 bundle.windows.signCommand only when a signing provider is configured; Tauri
 then calls it for the app exe, every extra binary, and the NSIS installer and
-uninstaller. An unsigned exe is the main reason endpoint security scores the
-installer as untrusted, so a release configured to sign fails instead of
-shipping anything unsigned.
+uninstaller. The release workflow verifies the packaged executables before
+upload even when no provider is configured. Unsigned packages cannot ship.
 
 Providers, picked from the environment (first match wins):
 

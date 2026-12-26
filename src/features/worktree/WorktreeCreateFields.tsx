@@ -15,8 +15,9 @@ import {
   DropdownPopover,
   DropdownTrigger,
 } from "@/components/base/dropdown/dropdown";
-import type { BranchInfo, PrPreview } from "@/lib/ipc";
+import type { BranchInfo, PrPreview, WorktreeInfo } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
+import { dirNameOf } from "./pr-input";
 
 /** Searchable branch picker mirroring the changes panel's branch dropdown
  *  (trigger + sticky search + scrollable rows). `blocked` names render as
@@ -27,7 +28,6 @@ export function BranchCombobox({
   onSelect,
   placeholder,
   blocked,
-  blockedReason,
   ariaLabel,
   remoteLabel,
 }: {
@@ -35,12 +35,12 @@ export function BranchCombobox({
   value: string | null;
   onSelect: (name: string) => void;
   placeholder: string;
-  blocked?: Set<string>;
-  blockedReason?: string;
+  blocked?: Map<string, WorktreeInfo>;
   ariaLabel: string;
   /** Trailing tag on remote-tracking rows (t("git.remoteBranch")). */
   remoteLabel: string;
 }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -69,7 +69,11 @@ export function BranchCombobox({
         </span>
         <ChevronDown aria-hidden className="ml-auto size-4 shrink-0 text-foreground-icon-tertiary" />
       </DropdownTrigger>
-      <DropdownPopover aria-label={ariaLabel} placement="bottom start" className="max-h-80!">
+      <DropdownPopover
+        aria-label={ariaLabel}
+        placement="bottom start"
+        className={cx("max-h-80!", blocked && "w-[min(var(--trigger-width,26rem),calc(100vw-2rem))]!")}
+      >
         <div className="sticky -top-2.5 z-10 -mx-2.5 -mt-2.5 bg-background-primary-default px-2.5 pt-2.5 pb-1">
           <div className="flex h-8 items-center gap-1.5 rounded-lg border border-border-button-default px-2">
             <Search aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
@@ -83,17 +87,21 @@ export function BranchCombobox({
           </div>
         </div>
         {filtered.map((b) => {
-          const isBlocked = blocked?.has(b.name) ?? false;
-          if (isBlocked) {
+          const checkout = blocked?.get(b.name);
+          if (checkout) {
+            const reason = checkout.isMain ? t("worktree.mainCheckout")
+              : checkout.prunable ? t("worktree.missingDirectory")
+              : t("worktree.existingBranchOccupied");
             return (
               <div
                 key={`${b.isRemote ? "r" : "l"}:${b.name}`}
-                className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg p-2 text-body-medium text-text-disabled"
-                title={blockedReason}
+                aria-disabled="true"
+                className="flex w-full min-w-0 cursor-not-allowed flex-col rounded-lg p-2 text-body-medium text-text-disabled"
+                title={`${b.name}\n${reason} · ${checkout.path}`}
               >
                 <span className="truncate">{b.name}</span>
-                <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
-                  {blockedReason}
+                <span className="truncate text-caption-1-regular text-text-tertiary">
+                  {reason} · {dirNameOf(checkout.path)}
                 </span>
               </div>
             );
@@ -310,7 +318,7 @@ export function ExistingBranchFields({
 }: {
   existing: string | null;
   branches: BranchInfo[];
-  occupied: Set<string>;
+  occupied: Map<string, WorktreeInfo>;
   onExistingSelect: (name: string) => void;
 }) {
   const { t } = useTranslation();
@@ -325,7 +333,6 @@ export function ExistingBranchFields({
         onSelect={onExistingSelect}
         placeholder={t("worktree.existingBranchPlaceholder")}
         blocked={occupied}
-        blockedReason={t("worktree.existingBranchOccupied")}
         ariaLabel={t("worktree.existingBranchLabel")}
         remoteLabel={t("git.remoteBranch")}
       />

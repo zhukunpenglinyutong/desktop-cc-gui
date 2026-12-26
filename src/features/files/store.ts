@@ -5,6 +5,7 @@ import { useGitStore } from "@/features/git/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
+import { isCompressedCodexSession } from "@/lib/session-file";
 import { useChatStore } from "@/features/chat/store";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
 import {
@@ -601,7 +602,7 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
   },
 
   openSessionFile: async (session) => {
-    if (session.engine === "agy") return;
+    if (session.engine === "agy" || isCompressedCodexSession(session)) return;
     const key = `session:${session.engine}/${session.sessionId}`;
     dismissNonFileSurfaces();
     const existing = get().fileStates[key];

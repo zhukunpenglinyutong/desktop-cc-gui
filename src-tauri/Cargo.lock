@@ -689,6 +689,7 @@ dependencies = [
  "dunce",
  "encoding_rs",
  "enigo",
+ "flate2",
  "fs2",
  "futures-util",
  "git2",

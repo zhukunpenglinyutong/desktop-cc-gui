@@ -1,13 +1,12 @@
 "use client";
 
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
-import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import Menu from "lucide-react/dist/esm/icons/menu";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Pin from "lucide-react/dist/esm/icons/pin";
@@ -17,10 +16,13 @@ import X from "lucide-react/dist/esm/icons/x";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { WorkspaceAvatar } from "@/components/application/ai-chat/workspace-avatar";
 import { paginateThreads } from "@/components/application/ai-chat/repo-pagination";
-import { ipc } from "@/lib/ipc";
+import type { WorktreeInfo } from "@/lib/ipc";
+import { worktreePathKey } from "@/features/worktree/use-worktree-list";
+import { ExternalWorktreeRow, useSidebarWorktrees, WORKTREE_NAME_CLASS, WORKTREE_ROW_CLASS } from "./worktree-discovery";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { WorktreeProgressRow } from "@/features/worktree/WorktreeProgressRow";
-import { WorktreeBadgeChips } from "@/components/application/ai-chat/worktree-badge-chips";
+import { WorktreeBadgeChips, WorktreeGitBadge, WorktreePrBadge } from "./worktree-badge-chips";
+import { useWorktreeBadges } from "@/features/plugins/runtime/worktree-badges";
 import type { AiChatRepo, AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
@@ -256,6 +258,7 @@ function ThreadItem({
  * the repo's folder icon with a rounded elbow into each thread row.
  */
 function TreeConnector({ count }: { count: number }) {
+  if (count === 0) return null;
   // Rows are 28px tall (py-[5px] + 18px line-height) with a 2px gap,
   // and the container's pt-0.5 pushes the first row down 2px.
   const rowPitch = 30; // 28px row + 2px gap
@@ -468,11 +471,14 @@ function RepoHeaderRow({
   );
 }
 
-/** A worktree child row: branch icon + branch label + optional PR badge;
- *  click toggles its own thread list, right-click opens the workspace menu
- *  (which renders worktree entries for it). */
+const WORKTREE_CHEVRON_CLASS =
+  "shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+
+/** The chevron and name toggle sessions. Keep other actions outside that button. */
 function WorktreeChildRow({
   repo,
+  checkout,
+  unlisted,
   expanded,
   active,
   onToggleOpen,
@@ -481,6 +487,8 @@ function WorktreeChildRow({
 }: {
   repo: AiChatRepo;
   expanded: boolean;
+  checkout?: WorktreeInfo;
+  unlisted: boolean;
   /** This worktree owns the active session. */
   active: boolean;
   onToggleOpen: () => void;
@@ -489,9 +497,23 @@ function WorktreeChildRow({
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
 }) {
   const { t } = useTranslation();
-  const missing = useWorktreeStore((s) =>
-    repo.path ? s.missingPaths[repo.path] === true : false,
-  );
+  const badges = useWorktreeBadges(repo.id);
+  const prNumber = repo.worktree?.prNumber;
+  const branch = checkout?.branch ?? repo.worktree?.branch ?? repo.label;
+  const hasAlias = repo.originalLabel && repo.label !== repo.worktree?.branch;
+  const label = hasAlias ? repo.label : branch;
+  const status = checkout?.prunable ? "missingDirectory" : unlisted ? "unlisted"
+    : checkout?.branch === null ? "detached" : undefined;
+  const title = [
+    branch,
+    label !== branch && label,
+    [prNumber != null && t("worktree.prBadge", { number: prNumber }), ...badges.map((badge) => badge.label)]
+      .filter(Boolean).join(" · "),
+    branch === repo.worktree?.branch && repo.worktree.prTitle,
+    status === "detached" ? `${t("worktree.detached")} · ${checkout?.head}` : status && t(`worktree.${status}`),
+    status && t(`worktree.${status}Hint`),
+    checkout?.path ?? repo.path ?? repo.originalLabel,
+  ].filter(Boolean).join("\n");
   // 收起时把线程运行状态聚合到本行（展开时各线程行自己带状态点）：任一
   // 线程流式中即显示呼吸点；全部流式线程都在退避重试时降为静态点，与会
   // 话行 / 页签同一套 `sidebar-thread-status` 视觉语言。更深的 worktree
@@ -503,26 +525,26 @@ function WorktreeChildRow({
     <div
       onContextMenu={onContextMenu}
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg pr-2 pl-4 transition-colors duration-150 ease",
+        WORKTREE_ROW_CLASS,
+        "group/worktree",
         active ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >
       <button
         type="button"
         aria-expanded={expanded}
-        aria-label={repo.worktree?.branch}
-        title={repo.originalLabel}
+        aria-label={branch}
+        title={title}
         onClick={onToggleOpen}
-        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-[5px] text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className={cx(
+          WORKTREE_NAME_CLASS,
+          "min-w-[30px] cursor-pointer rounded-lg py-[5px] text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring @min-[290px]:min-w-[24%]",
+        )}
       >
         <ChevronRight
           aria-hidden
-          className={cx(
-            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-            expanded && "rotate-90",
-          )}
+          className={cx(WORKTREE_CHEVRON_CLASS, "size-3.5", expanded && "rotate-90")}
         />
-        <GitBranch aria-hidden className="size-3.5 shrink-0 text-foreground-icon-tertiary" />
         {!expanded && running && (
           <ThreadStatusDot streaming retrying={retrying} unseen={false} />
         )}
@@ -532,26 +554,10 @@ function WorktreeChildRow({
             dimmed && "opacity-50",
           )}
         >
-          {repo.label}
+          {label}
         </span>
       </button>
-      {/* Chips are siblings of the toggle button, not children: a plugin badge
-          with onClick is a real <button>, and interactive content must not
-          nest inside one. Order stays label → plugin badges → PR# → 目录已丢失. */}
-      <WorktreeBadgeChips workspaceId={repo.id} />
-      {repo.worktree?.prNumber != null && (
-        <span className="shrink-0 rounded-sm bg-status-purple-background px-1 py-px text-caption-2-medium text-status-purple-text">
-          {t("worktree.prBadge", { number: repo.worktree.prNumber })}
-        </span>
-      )}
-      {missing && (
-        <span
-          className="shrink-0 rounded-sm bg-status-rose-background px-1 py-px text-caption-2-medium text-status-rose-text"
-          title={t("worktree.missingDirectoryHint")}
-        >
-          {t("worktree.missingDirectory")}
-        </span>
-      )}
+      {/* The + takes space from the name, keeping the status targets still. */}
       {repo.id && onNewSession && (
         <button
           type="button"
@@ -561,11 +567,14 @@ function WorktreeChildRow({
             event.stopPropagation();
             onNewSession(repo.id!);
           }}
-          className="hidden shrink-0 cursor-pointer items-center text-foreground-icon-secondary group-hover:inline-flex hover:text-foreground-icon-primary"
+          className="hidden shrink-0 cursor-pointer items-center rounded-sm text-foreground-icon-secondary group-hover/worktree:inline-flex group-focus-within/worktree:inline-flex hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         >
           <Plus className="size-4" aria-hidden />
         </button>
       )}
+      {(status || prNumber == null) && <WorktreeGitBadge status={status} details={title} />}
+      <WorktreeBadgeChips badges={badges} />
+      {prNumber != null && <WorktreePrBadge number={prNumber} details={title} />}
     </div>
   );
 }
@@ -577,6 +586,7 @@ function WorktreeChildRow({
  *  菜单。 */
 function WorktreeGroup({
   parent,
+  parentOpen,
   activeThreadId,
   isRepoExpanded,
   onToggleRepo,
@@ -588,6 +598,7 @@ function WorktreeGroup({
   onNewSession,
 }: {
   parent: AiChatRepo;
+  parentOpen: boolean;
   activeThreadId?: string;
   isRepoExpanded: (repo: AiChatRepo) => boolean;
   onToggleRepo: (repo: AiChatRepo) => void;
@@ -612,31 +623,11 @@ function WorktreeGroup({
   const collapsed = useWorktreeStore((s) => (parentId ? s.collapsedGroups[parentId] === true : false));
   const toggleGroupCollapsed = useWorktreeStore((s) => s.toggleGroupCollapsed);
 
-  // 采一次 worktree 列表拿 locked / prunable 状态（右键菜单禁用删除、
-  // 子行「目录已丢失」徽标用）。
-  const childPathsKey = children.map((c) => c.path ?? "").join("|");
-  useEffect(() => {
-    if (collapsed) return;
-    if (parent.path) {
-      void ipc
-        .gitWorktreeList(parent.path)
-        .then((list) => {
-          const locked: Record<string, string> = {};
-          const missing: Record<string, true> = {};
-          for (const w of list) {
-            if (w.locked) locked[w.path] = w.lockReason ?? "";
-            if (w.prunable && !w.isMain) missing[w.path] = true;
-          }
-          useWorktreeStore.getState().setGitStates(locked, missing);
-        })
-        .catch(() => undefined);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 用路径串代替数组引用
-  }, [childPathsKey, collapsed, parent.path]);
-
-  if (children.length === 0 && pending.length === 0) return null;
+  const { isRoot, byPath, external } = useSidebarWorktrees(parent, parentOpen && !collapsed, pending);
+  const count = children.length + external.length;
+  if (count === 0 && pending.length === 0) return null;
   return (
-    <div className="flex w-full flex-col gap-0.5 pt-0.5">
+    <div className={cx("@container flex w-full flex-col gap-0.5", parent.threads.length ? "pt-1.5" : "pt-0.5")}>
       <div className="group flex w-full items-center gap-1 rounded-2lg px-2">
         <button
           type="button"
@@ -646,13 +637,10 @@ function WorktreeGroup({
         >
           <ChevronRight
             aria-hidden
-            className={cx(
-              "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-              !collapsed && "rotate-90",
-            )}
+            className={cx(WORKTREE_CHEVRON_CLASS, "size-3", !collapsed && "rotate-90")}
           />
-          <span className="min-w-0 flex-1 truncate text-caption-1-medium text-text-tertiary">
-            {t("worktree.groupLabel", { count: children.length })}
+          <span className="min-w-0 flex-1 truncate text-caption-1-medium text-text-secondary">
+            {t("worktree.groupLabel", { count })}
           </span>
         </button>
         {parentId && onNewWorktree && (
@@ -672,12 +660,18 @@ function WorktreeGroup({
           {pending.map((p) => (
             <WorktreeProgressRow key={p.creationId} pending={p} />
           ))}
+          {parentId && external.map((entry) => (
+            <ExternalWorktreeRow key={entry.path} entry={entry} parentId={parentId} />
+          ))}
           {children.map((child) => {
             const expanded = isRepoExpanded(child);
+            const checkout = child.path ? byPath.get(worktreePathKey(child.path)) : undefined;
             return (
               <div key={child.id ?? child.label} className="flex w-full flex-col">
                 <WorktreeChildRow
                   repo={child}
+                  checkout={checkout}
+                  unlisted={isRoot && !!child.path && !checkout}
                   expanded={expanded}
                   active={child.threads.some((th) => th.id === activeThreadId)}
                   onToggleOpen={() => onToggleRepo(child)}
@@ -1164,6 +1158,7 @@ export function RepoItem({
           isRepoExpanded && onToggleRepo ? (
             <WorktreeGroup
               parent={repo}
+              parentOpen={expanded}
               activeThreadId={activeThreadId}
               isRepoExpanded={isRepoExpanded}
               onToggleRepo={onToggleRepo}

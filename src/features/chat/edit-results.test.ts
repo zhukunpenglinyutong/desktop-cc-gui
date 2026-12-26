@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { joinCodexPatches } from "./codex-patches";
 import { normalizeEngineEvent } from "./normalized-runtime-events";
 import { deriveEditedFiles } from "./components/agent-task-steps";
 import { createEditLineStatsBuilder } from "./components/edit-line-stats";
@@ -200,5 +201,48 @@ describe("settled edits across the timeline, edited-file counts and plugin event
     expect(files).toEqual([{ path: "x", preview: "-one\n+two" }]);
     expect(paths).toEqual(["x"]);
     expect([...stats.keys()]).toEqual(paths);
+  });
+});
+
+describe("Codex patch history", () => {
+  const patch = {
+    seq: 1, ts: null, role: "tool", text: "apply_patch", toolCallId: "call_a",
+    args: "*** Begin Patch\n*** Update File: a.md\n*** Add File: b.md\n*** End Patch",
+  };
+  const output = "Success. Updated the following files:\nM a.md\n";
+
+  it("counts only the files named in a successful native receipt", () => {
+    for (const result of [output, JSON.stringify({ output, metadata: { exit_code: 0 } })]) {
+      expect(deriveEditedFiles([{ ...patch, result }], "/work")).toEqual(["a.md"]);
+    }
+  });
+
+  it("does not infer changes from an unconfirmed or failed patch", () => {
+    for (const result of [undefined, "declined", JSON.stringify({ output, metadata: { exit_code: 1 } })]) {
+      expect(deriveEditedFiles([{ ...patch, result }], "/work")).toEqual([]);
+    }
+  });
+
+  it("uses the receipt when Codex wraps the patch input in function arguments", () => {
+    const wrapped = { ...patch, args: { input: patch.args } };
+    expect(deriveEditedFiles([{ ...wrapped, result: output }], "/work")).toEqual(["a.md"]);
+    expect(deriveEditedFiles([{ ...wrapped, result: "declined" }], "/work")).toEqual([]);
+    expect(deriveEditedFiles([{ ...wrapped, result: { output, metadata: { exit_code: 1 } } }], "/work")).toEqual([]);
+  });
+
+  it("does not count a proposed Codex file while approval is pending", () => {
+    const live = { ...patch, toolCallId: "codex:file:call_a:0", args: { path: "a.md" }, path: "a.md" };
+    expect(deriveEditedFiles([live], "/work")).toEqual([]);
+  });
+
+  it("does not fold an ambiguous or different turn's live edit into a history row", () => {
+    const first = { role: "user", text: "first", seq: 0, ts: null };
+    const next = { ...first, text: "next" };
+    const child = { ...patch, toolCallId: "codex:file:call_a:0" };
+    expect(joinCodexPatches([patch, patch], [child])).toBeNull();
+    expect(joinCodexPatches([patch, next], [child])).toBeNull();
+    const same = (a: { text: string }, b: { text: string }) => a.text === b.text;
+    expect(joinCodexPatches([first, patch], [next, child], same)).toBeNull();
+    expect(joinCodexPatches([first, patch], [first, child], same)?.remaining).toEqual([first]);
   });
 });
