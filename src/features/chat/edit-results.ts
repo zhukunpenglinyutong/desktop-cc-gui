@@ -1,3 +1,4 @@
+import { codexPatchPaths } from "./codex-patches";
 import type { Message } from "@/lib/ipc";
 
 type Fields = Record<string, unknown>;
@@ -231,7 +232,8 @@ export function editedFileRows(message: Message, workspacePath: string): Message
   // additional writes from an unconfirmed patch.
   const args = message.result === undefined ? undefined : object(message.args);
   const targets = { path: pathOf(args) ?? message.path, input: args?.input };
-  const files = resolveEditedFiles(message.result, workspacePath, targets);
+  const paths = codexPatchPaths(message);
+  const files = resolveEditedFiles(message.result, workspacePath, paths ? {} : targets, paths);
   const rows = files.map(({ path, diff, useRequest, oldText, newText }) => {
     const args = useRequest && !diff ? message.args : { diff, oldString: oldText, newString: newText };
     return path === message.path && args === message.args ? message : { ...message, path, args };

@@ -5,14 +5,14 @@
 // guards: on touch there is no wheel event and no scrollbar press, so the
 // intent model never marked the user as "not at bottom" and every content
 // growth yanked the viewport back to the tail.
-import { createElement, useCallback, useRef, useState, type ReactNode } from "react";
+import { createElement, useCallback, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
 import { useScrollFollow, useTailPin } from "../../src/features/chat/components/use-scroll-follow";
 
 const ROW_H = 72;
 
-function Harness({ children }: { children?: ReactNode }) {
+function Harness() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [rows, setRows] = useState(40);
   const { atBottomRef, userPausedRef, isFollowing, scrollToBottom } = useScrollFollow({ scrollRef });

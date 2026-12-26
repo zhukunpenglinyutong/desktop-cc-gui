@@ -75,11 +75,11 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-async function render() {
+async function render(onClose = () => {}) {
   await act(async () => {
     root.render(
       <SettingsShell
-        onClose={() => {}}
+        onClose={onClose}
         defaultPage="demo"
         ariaLabel="设置"
         groups={GROUPS}
@@ -138,6 +138,24 @@ async function click(element: HTMLElement) {
 }
 
 describe("SettingsShell search", () => {
+  it("leaves Escape to the IME and to dialogs above Settings", async () => {
+    const onClose = vi.fn();
+    await render(onClose);
+    const shell = container.querySelector("dialog")!;
+    const overlay = document.createElement("dialog");
+    overlay.open = true;
+    container.appendChild(overlay);
+    const escape = (target: Element, flags: KeyboardEventInit = {}) =>
+      target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, ...flags }));
+    escape(shell, { isComposing: true });
+    escape(shell, { keyCode: 229 });
+    escape(overlay.appendChild(document.createElement("input")));
+    expect(onClose).not.toHaveBeenCalled();
+    overlay.remove();
+    escape(shell);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("lists rows inside the page under the page title, as a path", async () => {
     await render();
     await typeQuery("宠物");
@@ -208,6 +226,30 @@ describe("SettingsShell search", () => {
     });
     await paintLatePage();
     expect(anchoredRow("petCharacter")).not.toBeNull();
+    expect(anchoredRow("petCharacter")!.className).toContain("ring-border-focus-ring");
+  });
+
+  it("keeps the search text and ignores Enter and Escape while composing", async () => {
+    const onClose = vi.fn();
+    await render(onClose);
+    await typeQuery("宠物");
+    const input = document.querySelector<HTMLInputElement>("nav input")!;
+    await act(async () => {
+      input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true }));
+    });
+    await paintLatePage();
+    expect(anchoredRow("petCharacter")!.className).not.toContain("ring-border-focus-ring");
+    expect(input.value).toBe("宠物");
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(input.value).toBe("");
+    expect(onClose).not.toHaveBeenCalled();
   });
 
   it("shows the empty line when neither lane matches", async () => {

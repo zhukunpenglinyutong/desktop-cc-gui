@@ -11,11 +11,12 @@ import {
   randomBranchSuffix,
   suggestPrBranch,
 } from "@/features/worktree/pr-input";
+import { createBranchWorktree } from "./create-worktree";
 
 /**
  * 设置 → MCP 服务 的桌面端执行者：后端 MCP 服务把建 worktree、开会话的请求
- * 只发给主窗口（`mcp-server://request`），这里走插件同款的宿主管线
- * （worktree-bridge / session-run-bridge）去做，再用 `mcp_server_reply` 回话。
+ * 只发给主窗口（`mcp-server://request`），这里经宿主的 worktree store 和
+ * session-run-bridge 执行，再用 `mcp_server_reply` 回话。
  * 所以 MCP 建的 worktree 有创建进度行，开的会话进侧栏、可看可停，和用户
  * 自己点出来的一样。
  */
@@ -85,6 +86,13 @@ export async function handle(request: McpRequest): Promise<unknown> {
   switch (request.kind) {
     case "open_pr_worktree":
       return openPrWorktree(text(args.repoPath), text(args.pr));
+    case "create_worktree":
+      return createBranchWorktree(
+        text(args.repoPath),
+        text(args.branch),
+        args.existingBranch === true,
+        optionalText(args.baseRef),
+      );
     case "run":
       return startRun(args);
     case "plugin_tool":

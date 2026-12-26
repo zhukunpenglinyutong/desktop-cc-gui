@@ -1829,9 +1829,17 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
     command.process_group(0);
     #[cfg(windows)]
     super::hide_console(command);
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("failed to spawn codex app-server: {error}"))?;
+    let mut child = command.spawn().map_err(|error| {
+        // NotFound also covers a vanished cwd and missing shim interpreters.
+        if error.kind() == std::io::ErrorKind::NotFound
+            && command.as_std().get_program() == "codex"
+            && workspace.is_dir()
+        {
+            format!("CCGUI_CODEX_CLI_NOT_FOUND: {error}")
+        } else {
+            format!("failed to spawn codex app-server: {error}")
+        }
+    })?;
     #[cfg(windows)]
     let tree_guard = super::job::assign_kill_on_close(&child);
     let (stdin, stdout, stderr) =
