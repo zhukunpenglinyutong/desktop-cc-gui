@@ -43,6 +43,7 @@ import {
   withoutPendingPlanReviews,
 } from "./plan-review";
 import { dropComposerState } from "./attachments";
+import { historyOccupancy } from "../usage";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -1360,7 +1361,7 @@ export function createSessionActions(
           // A late snapshot must not replace a newer live error or usage report.
           usage: current.usage !== (existing?.usage ?? null)
             ? current.usage
-            : [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
+            : historyOccupancy(page.messages, page.latestUsage, current.usage),
         });
         armStatusRetry(key);
         // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
@@ -1480,15 +1481,12 @@ export function createSessionActions(
           mergePlanReviewHistory(messages, reviews) ?? messages,
           snapshot.messages.filter(pendingControl),
         );
-        let usage: unknown = latestUsage;
-        for (let index = messages.length - 1; index >= 0; index--) {
-          if (messages[index].usage) {
-            usage = messages[index].usage;
-            break;
-          }
-        }
         set((s) => {
           const cur = s.bySession[key];
+          // A newer occupancy report can arrive without a message change.
+          const usage = cur.usage !== snapshot.usage
+            ? cur.usage
+            : historyOccupancy(messages, latestUsage, snapshot.usage);
           return {
             bySession: {
               ...s.bySession,

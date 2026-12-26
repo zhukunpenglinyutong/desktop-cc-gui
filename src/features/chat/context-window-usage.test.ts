@@ -4,6 +4,8 @@ import { useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { ASSUMED_CONTEXT_WINDOW, parseUsage } from "./usage";
+import { turnPerformance } from "./components/turn-performance";
+import { usageBreakdown } from "./components/usage-breakdown";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
@@ -61,6 +63,28 @@ describe("the context gauge holds its scale when a usage snapshot omits the wind
       streamingByKey: {},
       bySession: { [KEY]: { ...EMPTY_SESSION, usage: { ...WITH_WINDOW } } },
     });
+  });
+
+  it("shows the last OpenCode step in the gauge and bills both steps on the reply", () => {
+    const base = { engine: "opencode", sessionId: "live", runId: "live-steps" };
+    const first = {
+      usage_step_id: "a", input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 10,
+      model_context_window: 1_000,
+    };
+    const second = { usage_step_id: "b", input_tokens: 90, cache_read_input_tokens: 10, output_tokens: 20 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "Answer" },
+      { ...base, seq: 2, kind: "usage", data: first, genMs: 100 },
+      { ...base, seq: 3, kind: "usage", data: second, genMs: 200 },
+      { ...base, seq: 4, kind: "done", data: { usage: second } },
+    ], deps());
+    const session = useChatStore.getState().bySession["opencode/live"];
+    const reply = session.messages.at(-1)!;
+    expect(parseUsage(reply.usage)).toMatchObject({ input: 100, cacheRead: 100, output: 30, total: 230 });
+    expect(turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported, reply.generationOutputTokens))
+      .toMatchObject({ tokensPerSecond: 100, cacheHitPercent: 50 });
+    expect(parseUsage(session.usage)?.total).toBe(120);
+    expect(usageBreakdown(session.usage, contextMax("opencode/live"))?.pct).toBe(12);
   });
 
   it("keeps the window when a compaction usage report carries none", () => {

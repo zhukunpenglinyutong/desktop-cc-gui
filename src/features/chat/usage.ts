@@ -53,8 +53,17 @@ export function hasReportedOutput(usage: unknown): boolean {
   );
 }
 
-function num(u: Record<string, unknown>, k: string): number {
-  return typeof u[k] === "number" ? (u[k] as number) : 0;
+function reportedNumber(
+  u: Record<string, unknown>,
+  keys: readonly string[],
+): { present: boolean; value: number } {
+  for (const key of keys) {
+    const value = u[key];
+    if (typeof value === "number" && Number.isFinite(value)) {
+      return { present: true, value };
+    }
+  }
+  return { present: false, value: 0 };
 }
 
 function reportedWindow(...sources: Array<Record<string, unknown> | null>): number | undefined {
@@ -86,8 +95,8 @@ function cacheInsideInput(u: Record<string, unknown>): boolean {
 }
 
 /** Normalize the per-engine usage shapes (snake_case for claude/codex, bare
- * keys for pi/omp) into one token breakdown. Returns null when no tokens
- * were reported at all. */
+ * keys for pi/omp) into one token breakdown. Returns null when no counter was
+ * reported at all, while preserving explicit all-zero reports. */
 export function parseUsage(usage: unknown): ParsedUsage | null {
   const raw = asRecord(usage);
   if (!raw) return null;
@@ -101,31 +110,44 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // 的输入，缓存另计。缺这几个别名时四桶全为 0——只剩 totalTokens 撑起一个总量，
   // 于是弹层分桶退化成一行、每条消息的 token 读数不显示（formatUsage 全 0 时返回
   // null），台账更会把整行丢掉（后端在四桶和为 0 时不写行）。
-  const reportedInput = num(u, "input_tokens") || num(u, "input") || num(u, "inputTokens");
-  const output = num(u, "output_tokens") || num(u, "output") || num(u, "outputTokens");
+  const inputReport = reportedNumber(u, ["input_tokens", "input", "inputTokens"]);
+  const outputReport = reportedNumber(u, ["output_tokens", "output", "outputTokens"]);
+  const reportedInput = inputReport.value;
+  const output = outputReport.value;
   // Codex names its cache fields differently (cached_input_tokens /
   // cache_write_input_tokens): without them a codex report's cache hits land
   // in the ledger as zero.
-  const cacheRead =
-    num(u, "cache_read_input_tokens") ||
-    num(u, "cache_read") ||
-    num(u, "cacheRead") ||
-    num(u, "cached_input_tokens") ||
-    num(u, "cacheReadTokens");
-  const cacheWrite =
-    num(u, "cache_creation_input_tokens") ||
-    num(u, "cacheWrite") ||
-    num(u, "cache_write_input_tokens") ||
-    num(u, "cacheWriteTokens");
+  const cacheReadReport = reportedNumber(u, [
+    "cache_read_input_tokens",
+    "cache_read",
+    "cacheRead",
+    "cached_input_tokens",
+    "cacheReadTokens",
+  ]);
+  const cacheWriteReport = reportedNumber(u, [
+    "cache_creation_input_tokens",
+    "cacheWrite",
+    "cache_write_input_tokens",
+    "cacheWriteTokens",
+  ]);
+  const cacheRead = cacheReadReport.value;
+  const cacheWrite = cacheWriteReport.value;
   // Fold codex's cache counters out of its input so the four parts never
   // overlap. Adding them on top inflated every total by the whole cache
   // volume (a cache-heavy codex turn counted ~3x its real prompt).
   const input = cacheInsideInput(u)
     ? Math.max(0, reportedInput - cacheRead - cacheWrite)
     : reportedInput;
-  const total =
-    num(u, "total_tokens") || num(u, "totalTokens") || input + output + cacheRead + cacheWrite;
-  if (!total) return null;
+  const totalReport = reportedNumber(u, ["total_tokens", "totalTokens"]);
+  // A report with explicit zero counters is a real terminal snapshot. A
+  // window-only payload has none of these fields and remains unparseable so it
+  // can refine the gauge without inheriting a previous turn's billing.
+  const hasCounter = inputReport.present || outputReport.present || cacheReadReport.present ||
+    cacheWriteReport.present || totalReport.present;
+  if (!hasCounter) return null;
+  const total = totalReport.present
+    ? totalReport.value
+    : input + output + cacheRead + cacheWrite;
   return {
     input,
     output,
@@ -149,6 +171,40 @@ export function occupancyUsageOf(usage: unknown): unknown {
   return window && !reportedContextWindow(nested)
     ? { ...nested, model_context_window: window }
     : nested;
+}
+
+/** Select the newest persisted usage report and reduce it to context
+ * occupancy. The billing counters on a history row must not become the
+ * session gauge when the row carries a dedicated `context_usage` snapshot.
+ * A previously known window is retained when the selected report omits it. */
+export function historyOccupancy(
+  messages: readonly { usage?: unknown }[],
+  latestUsage: unknown,
+  previous: unknown,
+): unknown {
+  // A window update and the newest counters can be on different rows.
+  // Walk backwards only until both are known, without copying the transcript.
+  let counters: unknown;
+  let window: number | undefined;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].usage == null) continue;
+    const reading = occupancyUsageOf(messages[i].usage);
+    window ??= reportedContextWindow(reading);
+    if (!counters && parseUsage(reading)) counters = reading;
+    if (counters && window) break;
+  }
+  if (!counters || !window) {
+    const fallback = occupancyUsageOf(latestUsage);
+    window ??= reportedContextWindow(fallback);
+    if (!counters && parseUsage(fallback)) counters = fallback;
+  }
+  // An edited transcript may have lost its last report altogether. Only an
+  // explicit window-only report should carry forward the previous numerator.
+  if (!counters) return window ? mergeUsage({ model_context_window: window }, previous) : null;
+  if (window && window !== reportedContextWindow(counters)) {
+    return { ...asRecord(counters), model_context_window: window };
+  }
+  return mergeUsage(counters, previous);
 }
 
 /** Keep a previously reported context window when a later snapshot omits it. */

@@ -275,6 +275,12 @@ export function untrackRun(runId: string) {
   runActivity.delete(runId);
 }
 
+/** Retire a route and its orphan-sweep timestamp as a single operation. */
+export function retireRunRoute(runId: string) {
+  runRouting.delete(runId);
+  untrackRun(runId);
+}
+
 /** Runs silent past the TTL. One whose routing is already gone has nothing
  * left to settle and is forgotten here. */
 function staleRuns(): Array<[string, string]> {

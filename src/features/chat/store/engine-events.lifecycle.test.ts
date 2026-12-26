@@ -8,6 +8,7 @@ import {
   filterInternalFrameDelta,
   flushInternalFrameDelta,
   handleEngineEvents,
+  isRunSettled,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
   settleOrphanedRuns,
@@ -432,18 +433,38 @@ describe("binding a run that outran the send result", () => {
     ]) {
       unregisterRunLifecycle(id);
       runRouting.delete(id);
+      settledRuns.delete(id);
       untrackRun(id);
     }
   });
 
   it("rekeys a pre-registered lifecycle onto the send result's run id", async () => {
     await pending("placeholder-1");
+    routeRun("placeholder-1", "claude/sess-1");
     bindRunLifecycle("placeholder-1", "run-early", "sess-1");
+    expect(runRouting.get("placeholder-1")).toBe("claude/sess-1");
+    expect(runRouting.has("run-early")).toBe(false);
     // The capture buffer moved with the lifecycle.
     expect(filterInternalFrameDelta("run-early", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
     // The store's later bind is a no-op.
     bindRunLifecycle("placeholder-1", "run-early");
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
+  });
+
+  it("aliases an early terminal without creating a route or replacing a confirmed owner", () => {
+    const deps = fakeDeps();
+    settledRuns.set("placeholder-1", { kind: "error", sessionId: "sess-1" });
+    bindRunLifecycle("placeholder-1", "run-early");
+    expect(isRunSettled("run-early", deps)).toBe(true);
+    expect(settledRuns.get("run-early")).toBe(settledRuns.get("placeholder-1"));
+    expect(runRouting.has("run-early")).toBe(false);
+
+    routeRun("placeholder-2", "claude/sess-2");
+    routeRun("run-late", "claude/other");
+    bindRunLifecycle("placeholder-2", "run-late");
+    expect(runRouting.get("placeholder-2")).toBe("claude/sess-2");
+    expect(runRouting.get("run-late")).toBe("claude/other");
+    expect(isRunSettled("run-late", deps)).toBe(false);
   });
 
   it("waits for the ACK before binding a different id even with one candidate", async () => {

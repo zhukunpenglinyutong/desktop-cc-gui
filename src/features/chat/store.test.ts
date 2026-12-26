@@ -10,6 +10,9 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
 } from "@/features/plugins/runtime/events";
 import { COMPACT_SUMMARY_ROLE } from "./internal-rows";
+import { usageBreakdown } from "./components/usage-breakdown";
+import { turnPerformance } from "./components/turn-performance";
+import { parseUsage } from "./usage";
 import { setPluginSessionEffort, useChatStore } from "./store";
 import { OPEN_TABS_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
@@ -451,10 +454,12 @@ describe("closing a CodeBuddy tab", () => {
 describe("closed history budget after asynchronous updates", () => {
   const engine = "codex";
   const sessionId = "cache-native";
-  const runId = "cache-run";
   const key = sessionKey(engine, sessionId, WS);
-  const event = { engine, sessionId, runId };
-  const done = { ...event, seq: 1, kind: "done" as const, data: { usage: null } };
+  // The listener retains terminal tombstones even after the detailed cache
+  // is cleared. Independent launches need independent ids, as on the host.
+  let runId: string;
+  let event: { engine: string; sessionId: string; runId: string };
+  let done: typeof event & { seq: number; kind: "done"; data: { usage: null } };
   // One tool result exceeds the entire closed-tab budget.
   const largeRow = { seq: 1, role: "tool", text: "", result: "x".repeat(8_000_000), ts: null };
   let emit: Parameters<typeof listenEngineEvents>[0];
@@ -464,7 +469,12 @@ describe("closed history budget after asynchronous updates", () => {
     await useChatStore.getState().init();
     emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
   });
-  beforeEach(resetStore);
+  beforeEach(({ task }) => {
+    resetStore();
+    runId = `cache-run-${task.id}`;
+    event = { engine, sessionId, runId };
+    done = { ...event, seq: 1, kind: "done", data: { usage: null } };
+  });
   afterEach(() => {
     runRouting.delete(runId);
     untrackRun(runId);
@@ -1884,6 +1894,56 @@ describe("reloadSession renders the edited native history", () => {
     vi.mocked(ipc.loadSessionPage).mockReset();
     vi.mocked(ipc.listPlanReviews).mockResolvedValue([]);
     useChatStore.setState({ sessions: [target], actionError: null });
+  });
+
+  const billed = {
+    input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30, total_tokens: 230,
+    model_context_window: 1_000,
+    context_usage: { input_tokens: 90, cache_read_input_tokens: 10, output_tokens: 20, total_tokens: 120 },
+  };
+  const latest = { ...row(2, "Answer"), usage: billed };
+  const page = { messages: [latest], nextBefore: null, subagentHistory: [] };
+
+  it.each(["initial", "reload", "refresh"] as const)(
+    "keeps 230 billed tokens separate from 120 occupied on %s", async (action) => {
+      const load = vi.mocked(ipc.loadSessionPage);
+      if (action === "initial") {
+        load.mockResolvedValueOnce(page);
+        await useChatStore.getState().selectSession(target.engine, target.sessionId, WS);
+      } else if (action === "reload") {
+        load.mockResolvedValueOnce({ ...page, nextBefore: 2 }).mockResolvedValueOnce({
+          ...page, messages: [{ ...row(1, "Earlier"), usage: { total_tokens: 110 } }],
+        });
+        await useChatStore.getState().reloadSession(target);
+        expect(load).toHaveBeenCalledTimes(2);
+      } else {
+        useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [latest] } } });
+        load.mockResolvedValueOnce({ ...page, messages: [], latestUsage: billed });
+        await useChatStore.getState().refreshSessionUsage(key);
+      }
+      const session = useChatStore.getState().bySession[key];
+      const reply = session.messages.at(-1)?.usage;
+      expect(reply).toEqual(billed);
+      expect(parseUsage(reply)).toMatchObject({ input: 100, cacheRead: 100, output: 30, total: 230 });
+      expect(turnPerformance(reply, null).cacheHitPercent).toBe(50);
+      expect(parseUsage(session.usage)).toMatchObject({ total: 120, contextWindow: 1_000 });
+      expect(usageBreakdown(session.usage, 1_000)?.pct).toBe(12);
+    },
+  );
+
+  it.each(["initial", "reload"] as const)("preserves newer occupancy during the %s read", async (action) => {
+    const pending = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);
+    const loading = action === "initial"
+      ? useChatStore.getState().selectSession(target.engine, target.sessionId, WS)
+      : useChatStore.getState().reloadSession(target);
+    const current = useChatStore.getState().bySession[key];
+    const usage = { total_tokens: 145, model_context_window: 2_000 };
+    useChatStore.setState({ bySession: { [key]: { ...current, usage } } });
+    pending.resolve(page);
+    await loading;
+    expect(useChatStore.getState().bySession[key].usage).toBe(usage);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)?.usage).toEqual(billed);
   });
 
   it("replaces edited and deleted rows across all already-visible pages without disturbing another session", async () => {

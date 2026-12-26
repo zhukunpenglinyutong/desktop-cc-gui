@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { hasReportedCacheRead, hasReportedInput, hasReportedOutput, mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import {
+  hasReportedCacheRead,
+  hasReportedInput,
+  hasReportedOutput,
+  historyOccupancy,
+  mergeUsage,
+  parseUsage,
+  reportedContextWindow,
+} from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
@@ -131,6 +139,80 @@ describe("parseUsage", () => {
     expect(parsed?.contextWindow).toBe(475_000);
     expect(parsed?.total).toBe(34_745);
   });
+
+  it("keeps an explicit all-zero report distinct from window-only metadata", () => {
+    const previous = {
+      input_tokens: 900,
+      output_tokens: 30,
+      total_tokens: 930,
+      model_context_window: 1_000,
+    };
+    const zero = {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      total_tokens: 0,
+      model_context_window: 1_000,
+    };
+    expect(parseUsage(zero)).toMatchObject({ input: 0, output: 0, cacheRead: 0, total: 0 });
+    expect(mergeUsage(zero, previous)).toEqual(zero);
+    expect(mergeUsage({ model_context_window: 2_000 }, previous)).toEqual({
+      ...previous,
+      model_context_window: 2_000,
+    });
+  });
+
+  it.each([
+    {
+      name: "OpenCode fresh plus cache",
+      usage: { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 100, total_tokens: 230 },
+    },
+    {
+      name: "Codex inclusive input",
+      usage: { input_tokens: 200, output_tokens: 30, cached_input_tokens: 100, total_tokens: 230 },
+    },
+  ])("normalizes $name to the same disjoint billing buckets", ({ usage }) => {
+    expect(parseUsage(usage)).toMatchObject({
+      input: 100, output: 30, cacheRead: 100, cacheWrite: 0, total: 230,
+    });
+  });
+});
+
+describe("historyOccupancy", () => {
+  it("selects message occupancy and preserves the newest valid window", () => {
+    const billed = {
+      input_tokens: 100,
+      output_tokens: 30,
+      cache_read_input_tokens: 100,
+      total_tokens: 230,
+      model_context_window: 1_000,
+      context_usage: { input_tokens: 120, total_tokens: 120 },
+    };
+    const occupancy = historyOccupancy(
+      [{ usage: billed }],
+      { input_tokens: 999, total_tokens: 999 },
+      { input_tokens: 10, model_context_window: 500 },
+    );
+    expect(occupancy).toEqual({ input_tokens: 120, total_tokens: 120, model_context_window: 1_000 });
+  });
+
+  it("retains the latest valid window across rows and handles a window-only update", () => {
+    const rows = [
+      { usage: { total_tokens: 110, model_context_window: 1_000 } },
+      { usage: { total_tokens: 120, model_context_window: 0 } },
+    ];
+    expect(parseUsage(historyOccupancy(rows, null, null))).toMatchObject({ total: 120, contextWindow: 1_000 });
+    const updated = historyOccupancy([...rows, { usage: { contextWindow: "2k" } }], null, null);
+    expect(parseUsage(updated)).toMatchObject({ total: 120, contextWindow: 2_000 });
+  });
+
+  it("clears absent history but preserves previous counters for explicit window metadata", () => {
+    const previous = { total_tokens: 110, model_context_window: 500 };
+    expect(historyOccupancy([], null, previous)).toBeNull();
+    expect(historyOccupancy([], { model_context_window: 1_000 }, previous)).toEqual({
+      total_tokens: 110, model_context_window: 1_000,
+    });
+  });
 });
 
 describe("mergeUsage", () => {
@@ -144,7 +226,7 @@ describe("mergeUsage", () => {
       total_tokens: 12,
       model_context_window: 475_000,
     });
-});
+  });
 
   it("folds a window-only report into the previous tokens instead of replacing them", () => {
     const merged = mergeUsage(
@@ -157,6 +239,7 @@ describe("mergeUsage", () => {
       model_context_window: 1_000_000,
     });
   });
+});
 
 describe("usageBreakdown", () => {
   /** 验证空用量安全返回 null */
@@ -185,6 +268,5 @@ describe("usageBreakdown", () => {
       200000,
     );
     expect(breakdown?.pct).toBe(0);
-  });
   });
 });

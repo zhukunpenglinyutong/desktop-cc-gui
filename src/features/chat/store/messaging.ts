@@ -24,19 +24,19 @@ import {
   routeRun,
   routedRunsFor,
   rememberSettledRun,
+  retireRunRoute,
   runRouting,
   settledRuns,
   setSessionFlag,
   settleLiveRows,
   settleLiveRowsForRun,
   trackUnackedSend,
-  untrackRun,
 } from "./stream";
-import { mergeUsage, parseUsage } from "../usage";
+import { historyOccupancy, parseUsage } from "../usage";
 import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
-  rebindPendingSessionMetadata,
+  isRunSettled,
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
@@ -506,31 +506,43 @@ export function createMessagingActions(
         }));
         dispatchAfterSwitch({ ...switchEvent, occurredAt: new Date().toISOString() });
       }
-      // Rekey the pre-registered lifecycle to the real run id (a no-op when an
-      // early event already bound it) and adopt the native session id.
-      bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
-      rebindPendingSessionMetadata(hookRunId, result.runId);
-      settleLaunch(result.sessionId ?? tab.sessionId);
-      // Older backends choose their own id. Retire the provisional route.
-      if (result.runId !== requestedRunId) {
-        const ownerKey = runRouting.get(requestedRunId);
-        if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === requestedRunId) {
-          patchSession(set, ownerKey, { computerUseRunId: result.runId });
-        }
-        runRouting.delete(requestedRunId);
-        untrackRun(requestedRunId);
+      // A session event may already have moved this launch off the tab's
+      // original key. Never bind its lifecycle or settings over another owner.
+      const ownerKey = runRouting.get(requestedRunId);
+      const confirmedKey = runRouting.get(result.runId);
+      const changedId = result.runId !== requestedRunId;
+      if (changedId && confirmedKey !== undefined && confirmedKey !== ownerKey) {
+        throw new Error("CCGUI_FOLLOWUP_CHANGED");
       }
+      // Binding also moves the capture buffer, pending settings and any
+      // early terminal. Check settlement before giving the returned id a route.
+      bindRunLifecycle(requestedRunId, result.runId, result.sessionId ?? tab.sessionId);
+      const settled = isRunSettled(result.runId, replayDeps);
+      const terminal = settledRuns.get(result.runId);
+      const adoptedKey = result.sessionId && !tab.sessionId
+        ? sessionKey(engine, result.sessionId, tab.workspacePath)
+        : null;
+      pendingSend.runId = result.runId;
+      if (changedId) retireRunRoute(requestedRunId);
+      if (ownerKey && !settled && !pendingSend.cancelled) {
+        const destination = ownerKey === key && adoptedKey ? adoptedKey : ownerKey;
+        if (destination !== confirmedKey) {
+          void reapOrphanedRuns(set, routeRun(result.runId, destination));
+        }
+      }
+      if (changedId && ownerKey && ownsComputerUse(get().bySession[ownerKey], requestedRunId)) {
+        if (settled) releaseComputerUseIfIdle(get());
+        else patchSession(set, ownerKey, { computerUseRunId: result.runId });
+      }
+      settleLaunch(result.sessionId ?? tab.sessionId);
       // 宿主能力（插件轮次）靠这个钩子在 spawn 成功后拿到轮次身份；
       // 聊天发送不传，行为不变。
-      pendingSend.runId = result.runId;
       options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
       // A whole turn can finish while invoke is still pending. Its session
       // event has then moved the state and done has removed the routing entry.
-      const terminal = settledRuns.get(result.runId);
-      const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
+      const knownKey = confirmedKey ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
         (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
       );
-      const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
       // A closed first turn can settle and be evicted before invoke returns.
       // Its pending key is reusable. Retarget the old follow-up route, but
       // never move a replacement tab, its draft or its running turn.
@@ -538,7 +550,7 @@ export function createMessagingActions(
       if (evictedPending && result.sessionId) {
         terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
       }
-      if (terminal && pendingSends.get(key) !== pendingSend) return false;
+      if (settled && pendingSends.get(key) !== pendingSend && !pendingSend.cancelled) return false;
       if (evictedPending && get().openTabs.some(t =>
         sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
       ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return false;
@@ -548,15 +560,11 @@ export function createMessagingActions(
       // forever and no one clears its streaming flag. If onSession already
       // migrated the state, bySession[key] is gone and this stays a no-op.
       const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
-      if (result.sessionId && !tab.sessionId
+      if (result.sessionId && adoptedKey && (!ownerKey || ownerKey === key)
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
         // Preassigned native id (grok): adopt immediately.
         migrateSelectedBot(tab.workspacePath, result.sessionId);
-        const newKey = sessionKey(
-          engine,
-          result.sessionId,
-          tab.workspacePath,
-        );
+        const newKey = adoptedKey;
         adoptNativeContributions(set, engine, tab.workspacePath, result.sessionId);
         if (model) {
           void ipc
@@ -573,9 +581,7 @@ export function createMessagingActions(
             .rememberSessionProvider?.(engine, result.sessionId, provider)
             ?.catch(() => {});
         }
-        clearPendingSessionMetadata(hookRunId);
         clearPendingSessionMetadata(result.runId);
-        if (!settled) void reapOrphanedRuns(set, routeRun(result.runId, newKey));
         // Whether this set is the one that hands the active tab its native
         // id: when the session event beat this response, onSession already
         // adopted it and announced the activation.
@@ -683,26 +689,12 @@ export function createMessagingActions(
           }));
           dispatchSessionCreated(sessionLifecycleBase(get, createdTab));
         }
-      } else if (!runRouting.has(result.runId) && !settled && get().bySession[key]) {
-        // The engine can announce its session id while the invoke is in
-        // flight; onSession rekeys the run to the native key then, and
-        // routing it back to the pre-send key would strand the live turn
-        // there while the tab renders the native key. If the pending state
-        // is already gone the turn migrated (and possibly settled): routing
-        // the id back would resurrect a dead pending key on the next event.
-        void reapOrphanedRuns(set, routeRun(result.runId, key));
       }
       replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
       // the interrupt now that the backend has registered the child.
       // Session adoption may have moved the state, so read the live key.
-      const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
-        result.sessionId && !tab.sessionId
-          ? sessionKey(engine, result.sessionId, tab.workspacePath)
-          : key);
-      const adoptedKey = result.sessionId && !tab.sessionId
-        ? sessionKey(engine, result.sessionId, tab.workspacePath)
-        : null;
+      const liveKey = runRouting.get(result.runId) ?? knownKey ?? adoptedKey ?? ownerKey ?? key;
       const settledKey = get().bySession[liveKey]
         ? liveKey
         : adoptedKey && get().bySession[adoptedKey]
@@ -714,8 +706,9 @@ export function createMessagingActions(
       // acknowledgement retires both P and R; if no genuine run is still
       // routed, restore idle and release the queue exactly once.
       const lateAckKey =
-        result.runId !== requestedRunId &&
+        changedId &&
         settled &&
+        !runRouting.has(result.runId) &&
         settledKey &&
         pendingSends.get(key) === pendingSend &&
         !pendingSend.cancelled &&
@@ -723,8 +716,7 @@ export function createMessagingActions(
           ? settledKey
           : null;
       if (lateAckKey) {
-        runRouting.delete(result.runId);
-        untrackRun(result.runId);
+        finishRunLifecycle(result.runId, terminal?.kind === "error" ? "failed" : "completed", terminal?.error);
         if (routedRunsFor(lateAckKey).length === 0) {
           patchSession(set, lateAckKey, { streaming: false, turnStartedAt: null });
           set((s) => ({
@@ -734,14 +726,8 @@ export function createMessagingActions(
         }
       }
       if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-        clearPendingSessionMetadata(hookRunId);
-        clearPendingSessionMetadata(requestedRunId);
         clearPendingSessionMetadata(result.runId);
-        finishRunLifecycle(result.runId, "cancelled");
-        patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], result.runId) });
-        runRouting.delete(result.runId);
-        untrackRun(result.runId);
-        dropRunUsage(result.runId);
+        settleInterruptedRun(liveKey, result.runId);
         // A replacement may already own the same native session. Only the
         // immutable run id belongs to this late acknowledgement.
         await ipc.interruptSession(result.runId).catch(() => false);
@@ -749,7 +735,6 @@ export function createMessagingActions(
       }
       return pendingSends.get(key) === pendingSend;
     } catch (error) {
-      clearPendingSessionMetadata(hookRunId);
       clearPendingSessionMetadata(requestedRunId);
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
@@ -758,7 +743,7 @@ export function createMessagingActions(
       // late transport error must not fail another turn using the same key.
       if (settledRuns.has(requestedRunId)) return false;
       const failedKey = runRouting.get(requestedRunId) ?? key;
-      runRouting.delete(requestedRunId);
+      retireRunRoute(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
       const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
@@ -769,7 +754,6 @@ export function createMessagingActions(
       if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
-      untrackRun(requestedRunId);
       dropRunUsage(requestedRunId);
       if (ownsSend) {
         if (options?.computerUse) releaseComputerUseIfIdle(get());
@@ -862,8 +846,7 @@ export function createMessagingActions(
     finishRunLifecycle(runId, "cancelled");
     const session = get().bySession[key];
     if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
-    runRouting.delete(runId);
-    untrackRun(runId);
+    retireRunRoute(runId);
     dropRunUsage(runId);
   }
 
@@ -1403,14 +1386,13 @@ export function createMessagingActions(
             targetTab?.workspacePath ?? "",
             100,
           );
-          const latestUsage =
-            [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null;
-          if (!latestUsage) return;
           const current = get().bySession[targetKey]?.usage;
           // A report that landed while this read was in flight replaced the
           // usage object; anything else left it untouched (patches spread the
           // session and pass `usage` through by reference).
           if (current !== before.usage) return;
+          const latestUsage = historyOccupancy(page.messages, page.latestUsage, current);
+          if (!latestUsage) return;
           const latestTotal = parseUsage(latestUsage)?.total ?? null;
           if (beforeTotal !== null && latestTotal === beforeTotal && attempt < 2) {
             const wait = Promise.withResolvers<void>();
@@ -1418,12 +1400,7 @@ export function createMessagingActions(
             await wait.promise;
             continue;
           }
-          // The transcript carries the API's per-message usage and no window;
-          // only the live result line reports one. Keep the window already
-          // known for this session so the gauge holds its scale.
-          patchSession(set, targetKey, {
-            usage: mergeUsage(latestUsage, current),
-          });
+          patchSession(set, targetKey, { usage: latestUsage });
           return;
         }
       } catch (error) {

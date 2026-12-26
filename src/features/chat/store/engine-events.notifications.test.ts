@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { dropRunUsage, handleEngineEvents, hasRunGenerationMetrics, settledRuns, type EngineEventDeps } from "./engine-events";
+import { dropRunUsage, handleEngineEvents, hasRunGenerationMetrics, isRunSettled, settledRuns, type EngineEventDeps } from "./engine-events";
 import { ipc, type Message } from "@/lib/ipc";
 import { selectActiveMonitorStatuses } from "../active-monitor";
 import i18n from "@/lib/i18n";
@@ -147,7 +147,13 @@ describe("engine-events notifications", () => {
     expect(resumedRow).toMatchObject({ text: "new output", runId: "r-1" });
     expect(hasRunGenerationMetrics("r-1")).toBe(true);
     expect(state.bySession[KEY].streaming).toBe(true);
-    dropRunUsage("r-1");
+    expect(isRunSettled("r-1", deps)).toBe(false);
+    handleEngineEvents([{ ...resume, seq: 8, kind: "done", data: { usage: null } }], deps);
+    expect(state.bySession[KEY].messages.at(-1)).toMatchObject({
+      text: "new output", generationMs: 250, generationOutputTokens: 7, usage: { output_tokens: 7 },
+    });
+    expect(hasRunGenerationMetrics("r-1")).toBe(false);
+    expect(isRunSettled("r-1", deps)).toBe(true);
   });
 
   it("settles a late question by run and request after error without touching a newer run", () => {
@@ -381,6 +387,42 @@ describe("engine-events notifications", () => {
     expect(currentReply).not.toHaveProperty("generationMs");
   });
 
+  it("keeps previous occupancy off a reply with explicit all-zero billing and a window", () => {
+    const { state, deps } = createDeps();
+    const previous = { input_tokens: 40, output_tokens: 30, cache_read_input_tokens: 60 };
+    state.bySession[KEY].usage = previous;
+    const zero = {
+      input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0,
+      model_context_window: 128_000,
+    };
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "done", genMs: 100,
+      data: { usage: zero },
+    }], deps);
+    const session = state.bySession[KEY];
+    expect(session.usage).toEqual(zero);
+    const reply = session.messages.at(-1)!;
+    expect(reply.usage).toEqual(zero);
+    expect(reply.cacheReadReported).toBe(true);
+    expect(turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported, reply.generationOutputTokens))
+      .toMatchObject({ tokensPerSecond: null, cacheHitPercent: null });
+  });
+
+  it.each([
+    { read: { cache_read_input_tokens: 0 }, expected: 0 },
+    { read: {}, expected: null },
+  ])("distinguishes terminal cache evidence $read with positive input", ({ read, expected }) => {
+    const { state, deps } = createDeps();
+    state.bySession[KEY].usage = { input_tokens: 40, output_tokens: 30, cache_read_input_tokens: 60 };
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "claude", seq: 3, kind: "done",
+      data: { usage: { input_tokens: 50, output_tokens: 0, model_context_window: 128_000, ...read } },
+    }], deps);
+    const reply = state.bySession[KEY].messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ input_tokens: 50, output_tokens: 0 });
+    expect(turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported).cacheHitPercent).toBe(expected);
+  });
+
   it("does not stamp the previous assistant row when the current turn is tool-only", () => {
     const { state, deps } = createDeps();
     const previousReply: Message = {
@@ -474,6 +516,13 @@ describe("engine-events notifications", () => {
     });
   });
 
+  it("recognizes a retained session terminal without a global record or tombstone", () => {
+    const { state, deps } = createDeps();
+    state.bySession[KEY].settledRunIds = ["retained"];
+    expect(isRunSettled("retained", deps)).toBe(true);
+    expect(isRunSettled("unknown", deps)).toBe(false);
+  });
+
   it.each(["both", "global", "session"] as const)("keeps late plan/usage events settled with %s terminal tracking", (tracking) => {
     const { state, deps } = createDeps();
     const event = { runId: "r-1", sessionId: "s-1", engine: "codex" };
@@ -523,6 +572,7 @@ describe("engine-events notifications", () => {
     }
     expect(settledRuns.has(oldRunId)).toBe(false);
     expect(state.bySession[KEY].settledRunIds).not.toContain(oldRunId);
+    expect(isRunSettled(oldRunId, deps)).toBe(true);
 
     const settledReply = state.bySession[KEY].messages.at(-1);
     const refreshSessionUsage = vi.fn(async () => {});
@@ -543,6 +593,7 @@ describe("engine-events notifications", () => {
 
     handleEngineEvents([{ ...oldRun, seq: 8, kind: "turn_resumed", data: null }], deps);
     expect(runRouting.get(oldRunId)).toBe(KEY);
+    expect(isRunSettled(oldRunId, deps)).toBe(false);
     expect(state.bySession[KEY].streaming).toBe(true);
     handleEngineEvents([
       { ...oldRun, seq: 9, kind: "delta", data: "resumed reply" },

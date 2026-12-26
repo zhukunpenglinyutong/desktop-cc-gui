@@ -4,10 +4,17 @@ import { useChatStore } from "../store";
 import { reapOrphanedRuns, settledRuns } from "./engine-events";
 import { askLoops, openAskLoop } from "./ask-loop";
 import { sessionKey } from "./persistence";
-import { bufferStreamPart, drainPending, EMPTY_SESSION, routeRun, runRouting, touchRun, untrackRun } from "./stream";
+import { bufferStreamPart, drainPending, EMPTY_SESSION, routeRun as route, runRouting, staleRunKey, touchRun, untrackRun } from "./stream";
 
+vi.mock("@/lib/platform", async (original) => ({
+  ...(await original<typeof import("@/lib/platform")>()),
+  isWeb: false,
+}));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    sendMessage: vi.fn(async () => ({ runId: "acknowledged", sessionId: "s-silent" })),
+    computerUseSetActive: vi.fn(async () => {}),
+    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     liveRuns: vi.fn(),
     rescanSessions: vi.fn(async () => {}),
   },
@@ -23,26 +30,63 @@ const OTHER = sessionKey("claude", "s-other", "/tmp/ws");
 const STARTED = Date.UTC(2026, 9, 29);
 const PAST_TTL = STARTED + 31 * 60_000;
 const liveRuns = vi.mocked(ipc.liveRuns);
-const routed: string[] = [];
-
-/** Route a run and remember it, so afterEach can untrack it: the activity
- *  map is module state and would leak stale runs into the next test. */
-function route(runId: string, key: string) {
-  routed.push(runId);
-  return routeRun(runId, key);
-}
 
 const reap = (candidates: Array<[string, string]>) =>
   reapOrphanedRuns(useChatStore.setState, candidates);
 
 const streaming = (key: string) => useChatStore.getState().bySession[key]?.streaming;
 
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(STARTED);
+  liveRuns.mockReset();
+});
+
+afterEach(() => {
+  drainPending(SILENT);
+  askLoops.delete(SILENT);
+  settledRuns.clear();
+  for (const id of runRouting.keys()) untrackRun(id);
+  runRouting.clear();
+  vi.useRealTimers();
+});
+
+describe("computer-use acknowledgment", () => {
+  it("tracks the acknowledged computer-use run until the host confirms it is gone", async () => {
+    const tab = { engine: "codex", sessionId: "s-silent", workspacePath: "/tmp/ws" };
+    useChatStore.setState({
+      engines: [{ id: tab.engine, enabled: true, available: true, supportsComputerUse: true,
+        supportsImages: true, permissions: ["auto"] }],
+      active: tab, openTabs: [tab], models: {}, efforts: {}, providers: {},
+      bySession: { [SILENT]: { ...EMPTY_SESSION } }, streamingByKey: {},
+    });
+    expect(await useChatStore.getState().send("test", [], { computerUse: true })).toBe(true);
+    const provisional = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    expect(runRouting.has(provisional)).toBe(false);
+    expect(staleRunKey("acknowledged")).toBeUndefined();
+    vi.setSystemTime(PAST_TTL);
+    expect(staleRunKey(provisional)).toBeUndefined();
+    expect(staleRunKey("acknowledged")).toBe(SILENT);
+
+    const answer = Promise.withResolvers<string[]>();
+    liveRuns.mockReturnValueOnce(answer.promise);
+    const checking = reap(route("next", OTHER));
+    expect(liveRuns).toHaveBeenCalledWith(["acknowledged"]);
+    expect(streaming(SILENT)).toBe(true);
+    expect(ipc.computerUseSetActive).not.toHaveBeenCalledWith(false);
+    answer.resolve([]);
+    await checking;
+    expect(runRouting.has("acknowledged")).toBe(false);
+    expect(staleRunKey("acknowledged")).toBeUndefined();
+    expect(settledRuns.get("acknowledged")?.kind).toBe("error");
+    expect(streaming(SILENT)).toBe(false);
+    expect(vi.mocked(ipc.computerUseSetActive).mock.calls).toEqual([[true], [false]]);
+  });
+
+});
+
 describe("orphan sweep", () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(STARTED);
-    liveRuns.mockReset();
-    runRouting.clear();
     useChatStore.setState({
       bySession: {
         [SILENT]: { ...EMPTY_SESSION, streaming: true },
@@ -53,14 +97,6 @@ describe("orphan sweep", () => {
     });
     route("run-silent", SILENT);
     vi.setSystemTime(PAST_TTL);
-  });
-
-  afterEach(() => {
-    drainPending(SILENT);
-    askLoops.delete(SILENT);
-    settledRuns.clear();
-    for (const runId of routed.splice(0)) untrackRun(runId);
-    vi.useRealTimers();
   });
 
   it("keeps a run silent past 30 minutes routed while the host still runs it", async () => {

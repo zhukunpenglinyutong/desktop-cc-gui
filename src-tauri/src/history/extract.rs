@@ -463,50 +463,57 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
-    // Codex token_count and OpenCode tool-only steps may report usage without
-    // a visible assistant row. Keep such usage inside its source user turn and
-    // aggregate it independently of whatever row happens to be visible.
-    let mut turn_start = 0usize;
-    let mut pending_turn_usage: Option<Value> = None;
-    let mut pending_usage_scope = 0usize;
-    let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
+    let mut request_scope = 0;
+    let mut usage_target: Option<usize> = None;
+    let mut turn_usage = TurnUsage::default();
+    let mut pending_usage = None;
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
-    // Codex rows carry a request scope and report snapshots of one request;
-    // the newest snapshot replaces the previous one. Other formats leave every
-    // row at scope 0, where separate source steps in one turn add up.
-    let combine_usage: fn(Option<Value>, Option<Value>) -> Option<Value> = if rows
-        .iter()
-        .any(|row| row.request_scope != 0)
-    {
-        replace_request_usage
-    } else {
-        combine_turn_usage
-    };
-    for row in rows {
-        // A request with no output can still report usage. An older turn's
-        // reply must never receive that report, even after filtering a row.
-        if row.role == "__usage__" {
-            let target = usage_target
-                .filter(|(scope, index)| *scope == row.request_scope && *index >= turn_start);
-            if let Some((_, index)) = target {
-                let last = &mut messages[index];
-                // Add separate source steps, or replace a request-scoped
-                // Codex snapshot; `context_usage` keeps the latest occupancy.
-                last.usage = combine_usage(last.usage.take(), row.usage);
-            } else {
-                // No reply for this request or turn yet: keep the reading for
-                // the reply this turn produces instead of backfilling an older
-                // answer. A reading from another scope must not carry over.
-                if pending_usage_scope != row.request_scope {
-                    pending_turn_usage = None;
-                }
-                pending_usage_scope = row.request_scope;
-                pending_turn_usage = combine_usage(pending_turn_usage, row.usage);
+    for mut row in rows {
+        // A compaction owns its own readings, even within a native task. With
+        // no prior answer, pre-marker readings belong to the marker itself.
+        let is_reply = matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE);
+        let separate_compaction = is_reply
+            && usage_target.is_some_and(|index| {
+                row.role == COMPACT_SUMMARY_ROLE || messages[index].role == COMPACT_SUMMARY_ROLE
+            });
+        if row.request_scope != request_scope
+            || (row.role == "user" && row.has_content())
+            || separate_compaction
+        {
+            turn_usage.finish(&mut messages, usage_target.take());
+            pending_usage = None;
+            request_scope = row.request_scope;
+        }
+        if row.role == "__opencode_step__" {
+            turn_usage.opencode_step(row.usage);
+            continue;
+        }
+        // A confirmed local summary carries its own usage, detached from the
+        // response it replaced. A later post-compaction snapshot supersedes it.
+        let usage_key = if row.confirmed_compact && row.role == COMPACT_SUMMARY_ROLE {
+            Some(CodexUsageKey::Snapshot)
+        } else {
+            row.codex_usage_key.take()
+        };
+        if let Some(key) = usage_key {
+            if let Some(usage) = row.usage.take() {
+                turn_usage.codex_reading(key, usage);
             }
+        } else if row.role == "__usage__" {
+            // Other engines' standalone markers still belong to the nearest
+            // reply, not to the last assistant message in the whole turn.
+            if let Some(index) = usage_target {
+                let last = &mut messages[index];
+                last.usage = combine_turn_usage(last.usage.take(), row.usage.take());
+            } else {
+                pending_usage = combine_turn_usage(pending_usage, row.usage.take());
+            }
+        }
+        if row.role == "__usage__" {
             continue;
         }
         // Tool result marker: fold onto its named call when the transcript
@@ -546,10 +553,6 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         }
         let parsed_ts = row.ts.as_deref().and_then(super::parse_ts_ms_str);
         if row.role == "user" {
-            // Without a reply in this turn, attribution is unknown; discard at
-            // the next question instead of backfilling an older answer.
-            pending_turn_usage = None;
-            turn_start = messages.len();
             last_user_ts = parsed_ts;
         }
         let duration_ms = row.duration_ms.or_else(|| {
@@ -563,8 +566,11 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             None
         });
         seq += 1;
-        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
-            usage_target = Some((row.request_scope, messages.len()));
+        if is_reply {
+            usage_target = Some(messages.len());
+            if pending_usage.is_some() {
+                row.usage = combine_turn_usage(pending_usage.take(), row.usage);
+            }
         }
         // Keep both records for forks and pagination. Only the immediately
         // preceding, identified command can own this marker.
@@ -581,15 +587,6 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
                 call_rows.insert(id.clone(), messages.len());
             }
         }
-        let mut usage = row.usage;
-        if row.role == "assistant" || row.role == COMPACT_SUMMARY_ROLE {
-            if pending_turn_usage.is_some() && pending_usage_scope == row.request_scope {
-                usage = combine_usage(usage, pending_turn_usage.take());
-            } else {
-                // A reading from another request must not ride on this reply.
-                pending_turn_usage = None;
-            }
-        }
         messages.push(Message {
             seq,
             compact_command_seq,
@@ -601,14 +598,80 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             args: row.args,
             result: row.result,
             todos: row.todos,
-            usage,
+            usage: row.usage,
             model: row.model,
             effort: row.effort,
             duration_ms,
             images: row.images,
         });
     }
+    turn_usage.finish(&mut messages, usage_target);
     ParsedSession { messages }
+}
+
+/// Source reports can precede or follow the visible reply. Keep each step
+/// until the request ends so an updated Codex reading can replace its own
+/// counters and cache evidence without moving it past a later response.
+#[derive(Default)]
+struct TurnUsage {
+    steps: Vec<Value>,
+    responses: HashMap<String, usize>,
+    incomplete: bool,
+}
+
+impl TurnUsage {
+    fn opencode_step(&mut self, usage: Option<Value>) {
+        match usage {
+            Some(step) => self.steps.push(step),
+            None => self.incomplete = true,
+        }
+    }
+
+    fn codex_reading(&mut self, key: CodexUsageKey, mut usage: Value) {
+        let index = match key {
+            CodexUsageKey::Response(id) => {
+                // An initial unkeyed snapshot is not an additional response.
+                let next = self.responses.len();
+                *self.responses.entry(id).or_insert(next)
+            }
+            CodexUsageKey::Snapshot | CodexUsageKey::Ambiguous => {
+                self.incomplete |= key == CodexUsageKey::Ambiguous;
+                self.steps.len().saturating_sub(1)
+            }
+        };
+        if let Some(previous) = self.steps.get_mut(index) {
+            if valid_context_window(&usage).is_none() {
+                if let Some(window) = valid_context_window(previous) {
+                    usage["model_context_window"] = window;
+                }
+            }
+            *previous = usage;
+        } else {
+            self.steps.push(usage);
+        }
+    }
+
+    fn finish(&mut self, messages: &mut [Message], target: Option<usize>) {
+        let turn = std::mem::take(self);
+        let Some(index) = target else { return };
+        let mut incomplete = turn.incomplete;
+        let mut aggregate = None;
+        for step in turn.steps {
+            incomplete |= !step["input_tokens"].is_u64()
+                || !(step["cache_read_input_tokens"].is_u64()
+                    || step["cached_input_tokens"].is_u64());
+            aggregate = combine_turn_usage(aggregate, Some(step));
+        }
+        if let Some(mut usage) = aggregate {
+            // Keep the actual last step intact for the context meter. Only
+            // the whole-turn percentage requires evidence from every step.
+            if let Some(object) = usage.as_object_mut().filter(|_| incomplete) {
+                object.remove("cache_read_input_tokens");
+                object.remove("cached_input_tokens");
+            }
+            messages[index].usage = Some(usage);
+        }
+    }
 }
 
 const USAGE_METADATA_KEYS: [&str; 2] = ["context_usage", "model_context_window"];
@@ -663,11 +726,11 @@ fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<
 /// latest report that actually supplied one.
 fn combine_turn_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
     let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
-    let window = occupancy
+    let window = next
         .as_ref()
         .and_then(valid_context_window)
-        .or_else(|| previous.as_ref().and_then(valid_context_window))
-        .or_else(|| next.as_ref().and_then(valid_context_window));
+        .or_else(|| occupancy.as_ref().and_then(valid_context_window))
+        .or_else(|| previous.as_ref().and_then(valid_context_window));
     let mut combined = add_historical_usage(previous, next);
     let Some(object) = combined.as_mut().and_then(Value::as_object_mut) else {
         return combined;
@@ -679,29 +742,6 @@ fn combine_turn_usage(previous: Option<Value>, next: Option<Value>) -> Option<Va
         object.insert("context_usage".to_string(), occupancy);
     }
     combined
-}
-
-/// Codex request-scoped `token_count` readings are snapshots of one request:
-/// the newest reading replaces the counters instead of adding to them, while
-/// the latest valid context window survives a counter-only snapshot.
-fn replace_request_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
-    let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
-    let window = occupancy
-        .as_ref()
-        .and_then(valid_context_window)
-        .or_else(|| previous.as_ref().and_then(valid_context_window))
-        .or_else(|| next.as_ref().and_then(valid_context_window));
-    let mut replaced = match (previous, next) {
-        (_, Some(next)) => next,
-        (previous, None) => return previous,
-    };
-    let Some(object) = replaced.as_object_mut() else {
-        return Some(replaced);
-    };
-    if let Some(window) = window {
-        object.insert("model_context_window".to_string(), window);
-    }
-    Some(replaced)
 }
 
 /// Latest non-empty single-step snapshot, ignoring an aggregate that already
@@ -961,16 +1001,11 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
 /// cumulative and must not fill the context bar.
 fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
     let info = info?;
-    let mut usage = info
-        .get("last_token_usage")
-        .or_else(|| info.get("total_token_usage"))?
-        .clone();
+    let mut usage = info.get("last_token_usage")?.as_object()?.clone();
     if let Some(window) = info.get("model_context_window") {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), window.clone());
-        }
+        usage.insert("model_context_window".to_string(), window.clone());
     }
-    Some(usage)
+    Some(Value::Object(usage))
 }
 
 fn image_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
@@ -1014,12 +1049,20 @@ struct CodexCall {
     output: Option<Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexUsageKey {
+    Response(String),
+    Snapshot,
+    Ambiguous,
+}
+
 /// One extracted row from a native session line.
 struct LineRow {
     role: String,
     /// The Codex adapter separates requests before normalization hides boundaries.
     /// Other formats retain their existing transcript-wide usage association.
     request_scope: usize,
+    codex_usage_key: Option<CodexUsageKey>,
     /// The native turn identity agrees with this command or compaction marker.
     confirmed_compact: bool,
     text: String,
@@ -1048,6 +1091,7 @@ impl LineRow {
         Self {
             role: role.to_string(),
             request_scope: 0,
+            codex_usage_key: None,
             confirmed_compact: false,
             text,
             ts,
@@ -2461,34 +2505,25 @@ fn opencode_ts(value: &Value, keys: &[&str]) -> Option<String> {
 /// `step-finish` tokens → the claude-shaped usage object the context bar reads.
 fn opencode_usage(part: &Value) -> Option<Value> {
     let tokens = part.get("tokens")?;
-    let input = tokens.get("input").and_then(Value::as_i64).unwrap_or(0);
-    let output = tokens.get("output").and_then(Value::as_i64).unwrap_or(0);
-    let reasoning = tokens.get("reasoning").and_then(Value::as_i64).unwrap_or(0);
-    let cache_read = tokens
-        .get("cache")
-        .and_then(|c| c.get("read"))
-        .and_then(Value::as_i64);
-    let cache_write = tokens
-        .get("cache")
-        .and_then(|c| c.get("write"))
-        .and_then(Value::as_i64);
+    let count = |value: &Value| value.as_i64().filter(|n| *n >= 0);
+    let reasoning = count(&tokens["reasoning"]);
+    let mut total = reasoning.unwrap_or(0);
     let mut usage = serde_json::Map::new();
-    if tokens.get("input").is_some_and(Value::is_number) {
-        usage.insert("input_tokens".into(), serde_json::json!(input));
+    for (key, value) in [
+        ("input_tokens", &tokens["input"]),
+        ("output_tokens", &tokens["output"]),
+        ("cache_read_input_tokens", &tokens["cache"]["read"]),
+        ("cache_creation_input_tokens", &tokens["cache"]["write"]),
+    ] {
+        if let Some(n) = count(value) {
+            usage.insert(key.into(), Value::from(n));
+            total = total.saturating_add(n);
+        }
     }
-    if tokens.get("output").is_some_and(Value::is_number) {
-        usage.insert("output_tokens".into(), serde_json::json!(output));
+    if usage.is_empty() && reasoning.is_none() {
+        return None;
     }
-    if let Some(cache_read) = cache_read {
-        usage.insert("cache_read_input_tokens".into(), serde_json::json!(cache_read));
-    }
-    if let Some(cache_write) = cache_write {
-        usage.insert("cache_creation_input_tokens".into(), serde_json::json!(cache_write));
-    }
-    usage.insert(
-        "total_tokens".into(),
-        serde_json::json!(input + output + reasoning + cache_read.unwrap_or(0) + cache_write.unwrap_or(0)),
-    );
+    usage.insert("total_tokens".into(), Value::from(total));
     Some(Value::Object(usage))
 }
 
@@ -2653,10 +2688,6 @@ fn opencode_message_rows(
     let mut text = String::new();
     let mut collected_images = RowImages::default();
     let mut message_rows: Vec<LineRow> = Vec::new();
-    // step-finish usage lands after the message's own text row exists;
-    // buffered here and attached below (a mid-loop __usage__ row would
-    // fold onto the *previous* message's assistant row).
-    let mut pending_usage: Option<Value> = None;
     for part in parts {
         let part_ts = part
             .get("time")
@@ -2705,11 +2736,12 @@ fn opencode_message_rows(
                     ..LineRow::new("tool", name, part_ts)
                 });
             }
-            Some("step-finish") => {
-                if let Some(usage) = opencode_usage(part) {
-                    pending_usage = Some(usage);
-                }
-            }
+            // Keep even a tokenless finish: it makes a whole-turn cache
+            // percentage unknowable. Reasoning and tool parts never own it.
+            Some("step-finish") if role == "assistant" => message_rows.push(LineRow {
+                usage: opencode_usage(part),
+                ..LineRow::new("__opencode_step__", String::new(), part_ts)
+            }),
             // [INFERENCE] shape from upstream opencode: image attachments
             // arrive as `{type:"file", mime, url}` with a data URL.
             Some("file") => {
@@ -2732,21 +2764,6 @@ fn opencode_message_rows(
             duration_ms,
             ..collected_images.into_row(role, text, created)
         });
-    }
-    if let Some(usage) = pending_usage {
-        // Attach to this message's own last content row (the flushed text
-        // when present); fall back to the shared __usage__ fold.
-        match message_rows
-            .iter_mut()
-            .rev()
-            .find(|row| row.role == role || row.role == "thinking")
-        {
-            Some(row) => row.usage = Some(usage),
-            None => message_rows.push(LineRow {
-                usage: Some(usage),
-                ..LineRow::new("__usage__", String::new(), None)
-            }),
-        }
     }
     for row in message_rows {
         let Some(row) = normalize_extracted_row(row, accepted_internal_frames) else {
@@ -5206,18 +5223,188 @@ mod tests {
     }
 
     #[test]
-    fn opencode_tool_step_usage_is_included_in_final_reply_cache_rate() {
-        let first = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 90}}})).unwrap();
-        let second = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 10}}})).unwrap();
-        let usage = combine_turn_usage(Some(first), Some(second)).unwrap();
-        assert_eq!(usage["cache_read_input_tokens"].as_f64().unwrap() / usage["input_tokens"].as_f64().unwrap(), 0.5);
+    fn pending_usage_precedes_usage_attached_to_the_reply() {
+        let rows = [("__usage__", 110), ("assistant", 120)]
+            .into_iter()
+            .map(|(role, total)| LineRow {
+                usage: Some(serde_json::json!({"total_tokens": total})),
+                ..LineRow::new(role, "answer".into(), None)
+            })
+            .collect();
+        let parsed = fold_rows(rows);
+        let usage = parsed.messages[0].usage.as_ref().unwrap();
+        assert_eq!(usage["total_tokens"], 230);
+        assert_eq!(usage["context_usage"]["total_tokens"], 120);
+    }
+
+    fn codex_reading(scope: usize, key: CodexUsageKey, output: i64, cached: i64) -> LineRow {
+        LineRow {
+            request_scope: scope,
+            codex_usage_key: Some(key),
+            usage: Some(serde_json::json!({
+                "input_tokens": 100, "cached_input_tokens": cached,
+                "output_tokens": output, "total_tokens": 100 + output
+            })),
+            ..LineRow::new("__usage__", String::new(), None)
+        }
     }
 
     #[test]
-    fn opencode_tool_step_with_missing_cache_read_does_not_claim_cache_rate() {
-        let first = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10}})).unwrap();
-        let second = opencode_usage(&serde_json::json!({"type": "step-finish", "tokens": {"input": 100, "output": 10, "cache": {"read": 10}}})).unwrap();
-        let usage = combine_turn_usage(Some(first), Some(second)).unwrap();
-        assert!(usage.get("cache_read_input_tokens").is_none());
+    fn codex_replaces_each_response_in_place_and_isolates_scopes() {
+        use CodexUsageKey::Response;
+        let mut a = codex_reading(1, Response("a".into()), 9, 88);
+        a.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+        let mut b = codex_reading(1, Response("b".into()), 20, 10);
+        b.role = "assistant".into();
+        b.text = "done".into();
+        b.usage.as_mut().unwrap()["model_context_window"] = Value::from(128_000);
+        let messages = fold_rows(vec![
+            a,
+            b,
+            codex_reading(1, Response("b".into()), 20, 10),
+            codex_reading(1, Response("a".into()), 10, 90),
+            codex_reading(2, Response("a".into()), 5, 0),
+            LineRow {
+                request_scope: 2,
+                ..LineRow::new("assistant", "next".into(), None)
+            },
+        ]).messages;
+        let first = messages[0].usage.as_ref().unwrap();
+        assert_eq!(first["input_tokens"], 200);
+        assert_eq!(first["cached_input_tokens"], 100);
+        assert_eq!(first["output_tokens"], 30);
+        assert_eq!(first["context_usage"]["total_tokens"], 120);
+        assert_eq!(first["model_context_window"], 128_000);
+        let next = messages[1].usage.as_ref().unwrap();
+        assert_eq!(next["total_tokens"], 105);
+        assert_eq!(next["cached_input_tokens"], 0);
+        assert!(next.get("model_context_window").is_none());
+    }
+
+    #[test]
+    fn codex_legacy_snapshots_replace_and_ambiguous_usage_cannot_claim_cache() {
+        use CodexUsageKey::{Ambiguous, Snapshot};
+        for (key, expected) in [(Snapshot, Some(10)), (Ambiguous, None)] {
+            let mut first = codex_reading(0, Snapshot, 10, 90);
+            first.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+            let messages = fold_rows(vec![
+                first,
+                LineRow::new("assistant", "done".into(), None),
+                codex_reading(0, key, 20, 10),
+            ]).messages;
+            let usage = messages[0].usage.as_ref().unwrap();
+            assert_eq!(usage["total_tokens"], 120);
+            assert_eq!(usage["model_context_window"], 64_000);
+            assert_eq!(usage.get("cached_input_tokens").and_then(Value::as_i64), expected);
+        }
+    }
+
+    #[test]
+    fn codex_session_totals_are_never_a_response() {
+        let rows = extract_codex_line(
+            &serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":9000,"output_tokens":8000}
+            }}}),
+            ImageMode::Collect,
+        );
+        assert!(rows.is_empty());
+    }
+
+    fn opencode_test_rows(role: &str, parts: &[Value]) -> LineRows {
+        opencode_message_rows(
+            &serde_json::json!({"role": role}),
+            parts,
+            ImageMode::Collect,
+            &HashSet::new(),
+        )
+    }
+
+    fn opencode_tool_turn(first: Value, split_messages: bool) -> Value {
+        use serde_json::json;
+        let mut rows = opencode_test_rows("user", &[json!({"type":"text","text":"question"})]);
+        let mut parts = vec![
+            json!({"type":"reasoning","text":"check"}),
+            json!({"type":"tool","tool":"read"}),
+            first,
+        ];
+        if split_messages {
+            rows.extend(opencode_test_rows("assistant", &parts));
+            parts.clear();
+        }
+        parts.extend([
+            json!({"type":"text","text":"answer"}),
+            json!({"type":"step-finish","tokens":{"input":90,"cache":{"read":10},"output":20}}),
+        ]);
+        rows.extend(opencode_test_rows("assistant", &parts));
+        let mut messages = fold_rows(rows).messages;
+        let answer = messages.pop().unwrap();
+        assert_eq!(answer.role, "assistant");
+        assert_eq!(answer.text, "answer");
+        assert_eq!(messages.len(), 3);
+        assert!(messages.iter().all(|row| row.usage.is_none()));
+        answer.usage.unwrap()
+    }
+
+    #[test]
+    fn opencode_tool_step_usage_is_included_in_final_reply_cache_rate() {
+        use serde_json::json;
+        for split in [true, false] {
+            let usage = opencode_tool_turn(
+                json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":90},"output":10}}),
+                split,
+            );
+            assert_eq!(usage["input_tokens"], 100);
+            assert_eq!(usage["cache_read_input_tokens"], 100);
+            assert_eq!(usage["output_tokens"], 30);
+            assert_eq!(usage["total_tokens"], 230);
+            assert_eq!(usage["context_usage"]["total_tokens"], 120);
+            let read = usage["cache_read_input_tokens"].as_u64().unwrap();
+            let prompt = usage["input_tokens"].as_u64().unwrap()
+                + read
+                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            assert_eq!(100 * read / prompt, 50);
+        }
+    }
+
+    #[test]
+    fn opencode_incomplete_steps_suppress_only_the_aggregate_cache_reading() {
+        use serde_json::json;
+        for first in [
+            json!({"type":"step-finish","tokens":{"cache":{"read":90},"output":10}}),
+            json!({"type":"step-finish","tokens":{"input":10,"output":10}}),
+            json!({"type":"step-finish"}),
+        ] {
+            for split in [true, false] {
+                let usage = opencode_tool_turn(first.clone(), split);
+                assert!(usage.get("cache_read_input_tokens").is_none(), "{first}");
+                assert_eq!(usage["context_usage"]["total_tokens"], 120);
+                assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+                assert_eq!(usage["output_tokens"], if first.get("tokens").is_some() { 30 } else { 20 });
+            }
+        }
+    }
+
+    #[test]
+    fn opencode_usage_follows_the_last_visible_reply_and_stops_at_a_new_user() {
+        use serde_json::json;
+        let mut rows = opencode_test_rows("assistant", &[json!({"type":"text","text":"starting"})]);
+        rows.extend(opencode_test_rows("assistant", &[
+            json!({"type":"tool","tool":"read"}),
+            json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":0},"output":10}}),
+        ]));
+        rows.extend(opencode_test_rows("assistant", &[json!({"type":"text","text":"done"})]));
+        rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"next"})]));
+        rows.extend(opencode_test_rows("assistant", &[json!({"type":"step-finish"})]));
+        rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"retry"})]));
+        rows.extend(opencode_test_rows("assistant", &[
+            json!({"type":"text","text":"retry done"}),
+            json!({"type":"step-finish","tokens":{"input":4,"cache":{"read":1},"output":2}}),
+        ]));
+        let messages = fold_rows(rows).messages;
+        assert_eq!(messages.len(), 6);
+        assert!(messages[0].usage.is_none());
+        assert!(messages[1].usage.is_none());
+        assert_eq!(messages[2].usage.as_ref().unwrap()["cache_read_input_tokens"], 0);
+        assert_eq!(messages[5].usage.as_ref().unwrap()["cache_read_input_tokens"], 1);
     }
 }

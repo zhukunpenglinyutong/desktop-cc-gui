@@ -33,6 +33,29 @@ describe("turnPerformance", () => {
       cacheReadTokens: 0,
     });
   });
+  it.each([
+    {
+      name: "OpenCode fresh plus cache",
+      usage: { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 100, total_tokens: 230 },
+    },
+    {
+      name: "Codex inclusive input",
+      usage: { input_tokens: 200, output_tokens: 30, cached_input_tokens: 100, total_tokens: 230 },
+    },
+  ])("uses the shared 200-token prompt denominator for $name", ({ usage }) => {
+    expect(turnPerformance(usage, 300).cacheHitPercent).toBe(50);
+    expect(turnPerformance(usage, 300).cacheReadTokens).toBe(100);
+  });
+  it("keeps explicit zero cache reads at 0% and hides a missing read field", () => {
+    expect(turnPerformance({ input_tokens: 200, output_tokens: 30, cache_read_input_tokens: 0 }, 300)).toMatchObject({
+      cacheHitPercent: 0,
+      cacheReadTokens: 0,
+    });
+    expect(turnPerformance({ input_tokens: 200, output_tokens: 30 }, 300)).toMatchObject({
+      cacheHitPercent: null,
+      cacheReadTokens: null,
+    });
+  });
 
   it("uses only output tokens paired with the measured generation spans", () => {
     expect(turnPerformance({ output_tokens: 300 }, 500, false, 100)).toEqual({

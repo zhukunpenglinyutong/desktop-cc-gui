@@ -35,7 +35,8 @@ const { useChatStore } = await import("./store");
 const { sessionKey } = await import("./store/persistence");
 const { EMPTY_SESSION, rememberSettledRun, routeRun, runRouting, settledRuns, untrackRun } =
   await import("./store/stream");
-const { handleEngineEvents } = await import("./store/engine-events");
+const { handleEngineEvents, hasRunGenerationMetrics, settleOrphanedRuns } = await import("./store/engine-events");
+const { turnPerformance } = await import("./components/turn-performance");
 
 const WS = "/tmp/ws";
 const ENGINE = "claude";
@@ -148,16 +149,108 @@ describe("late backend acknowledgement after an early terminal", () => {
 describe("usage_step_id revision replacement", () => {
   beforeEach(resetStore);
 
+  const deps = {
+    get: useChatStore.getState,
+    set: useChatStore.setState,
+    drainQueue: () => {},
+    markUnseenIfBackground: () => {},
+    upsertSessionMeta: () => {},
+  };
+
+  it.each(["error", "interrupt", "orphan"] as const)("releases keyed metrics on %s", async (end) => {
+    const runId = `metrics-${end}`;
+    const base = { engine: ENGINE, runId, sessionId: SESSION };
+    handleEngineEvents([{
+      ...base, seq: 1, kind: "usage", genMs: 100,
+      data: { usage_step_id: "a", input_tokens: 10, output_tokens: 10 },
+    }], deps);
+    expect(hasRunGenerationMetrics(runId)).toBe(true);
+    if (end === "orphan") settleOrphanedRuns(deps.set, [[runId, KEY]]);
+    else if (end === "interrupt") await useChatStore.getState().interrupt(TAB, runId);
+    else handleEngineEvents([{ ...base, seq: 2, kind: "error", data: "failed" }], deps);
+    expect(hasRunGenerationMetrics(runId)).toBe(false);
+    expect(useChatStore.getState().bySession[KEY].turnUsage).toBeNull();
+  });
+
+  it.each(["done", "error", "interrupt", "orphan"] as const)(
+    "keeps a newer run's live usage when the previous run ends via %s", async (end) => {
+      const first = { engine: ENGINE, runId: `first-${end}`, sessionId: SESSION };
+      const second = { ...first, runId: `second-${end}` };
+      const data = { usage_step_id: "a", input_tokens: 10, output_tokens: 10 };
+      handleEngineEvents([
+        { ...first, seq: 1, kind: "usage", genMs: 100, data },
+        { ...second, seq: 1, kind: "usage", genMs: 200, data: { ...data, output_tokens: 30 } },
+      ], deps);
+      const live = useChatStore.getState().bySession[KEY].turnUsage;
+      expect(live).toMatchObject({ output_tokens: 30 });
+      if (end === "orphan") settleOrphanedRuns(deps.set, [[first.runId, KEY]]);
+      else if (end === "interrupt") await useChatStore.getState().interrupt(TAB, first.runId);
+      else handleEngineEvents([{ ...first, seq: 2, kind: end, data: end === "done" ? {} : "failed" }], deps);
+      expect(hasRunGenerationMetrics(first.runId)).toBe(false);
+      expect(hasRunGenerationMetrics(second.runId)).toBe(true);
+      expect(useChatStore.getState().bySession[KEY].turnUsage).toBe(live);
+      handleEngineEvents([{ ...second, seq: 2, kind: "done", data: {} }], deps);
+      expect(useChatStore.getState().bySession[KEY].turnUsage).toBeNull();
+    },
+  );
+
+  it.each([
+    { firstMs: 100, secondMs: 200, expected: 300 },
+    { firstMs: undefined, secondMs: 200, expected: undefined },
+    { firstMs: 100, secondMs: undefined, expected: undefined },
+  ])("requires timing for new output in each revision ($firstMs, $secondMs)", ({ firstMs, secondMs, expected }) => {
+    const base = { engine: "opencode", runId: `timing-${firstMs}-${secondMs}`, sessionId: SESSION };
+    const key = sessionKey(base.engine, SESSION, WS);
+    const first = { usage_step_id: "a", input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 90 };
+    const second = { usage_step_id: "a", input_tokens: 90, output_tokens: 20 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "reply" },
+      { ...base, seq: 2, kind: "usage", genMs: firstMs, data: first },
+      { ...base, seq: 3, kind: "usage", genMs: secondMs, data: second },
+      { ...base, seq: 4, kind: "done", data: { usage: second } },
+    ], deps);
+    const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+    expect(reply.generationMs).toBe(expected);
+    expect(reply.usage).toMatchObject({ output_tokens: 20 });
+    expect(reply.usage).not.toHaveProperty("cache_read_input_tokens");
+    expect(reply.cacheReadReported).toBe(false);
+  });
+
+  it.each([
+    { name: "revised", secondId: "a", initialRead: 90, output: 20, cache: 10 },
+    { name: "distinct", secondId: "b", initialRead: 90, output: 30, cache: 50 },
+    { name: "repaired cache", secondId: "a", initialRead: undefined, output: 20, cache: 10 },
+    { name: "incomplete cache", secondId: "b", initialRead: undefined, output: 30, cache: null },
+  ])("accounts for $name OpenCode steps and ignores the final untimed echo", ({
+    name, secondId, initialRead, output, cache,
+  }) => {
+    const base = { engine: "opencode", runId: `metrics-${name}`, sessionId: SESSION };
+    const key = sessionKey(base.engine, SESSION, WS);
+    const first = {
+      usage_step_id: "a", input_tokens: 10, output_tokens: 10,
+      ...(initialRead != null && { cache_read_input_tokens: initialRead }),
+    };
+    const second = { usage_step_id: secondId, input_tokens: 90, output_tokens: 20, cache_read_input_tokens: 10 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "reply" },
+      { ...base, seq: 2, kind: "usage", genMs: 100, data: first },
+      { ...base, seq: 3, kind: "usage", genMs: 200, data: second },
+    ], deps);
+    expect(useChatStore.getState().bySession[key].turnUsage).toMatchObject({ output_tokens: output });
+    expect(hasRunGenerationMetrics(base.runId)).toBe(true);
+    handleEngineEvents([{ ...base, seq: 4, kind: "done", data: { usage: second } }], deps);
+    const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ output_tokens: output });
+    expect(reply).toMatchObject({ generationOutputTokens: output, generationMs: 300 });
+    const metrics = turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported, reply.generationOutputTokens);
+    expect(metrics.tokensPerSecond).toBeCloseTo(output === 20 ? 66.7 : 100, 1);
+    expect(metrics.cacheHitPercent).toBe(cache);
+    expect(hasRunGenerationMetrics(base.runId)).toBe(false);
+  });
+
   it("replaces an earlier usage report with the same usage_step_id instead of double-counting", () => {
     const runId = "usage-rev-run";
     routeRun(runId, KEY);
-    const deps = {
-      get: () => useChatStore.getState(),
-      set: useChatStore.setState,
-      drainQueue: () => {},
-      markUnseenIfBackground: () => {},
-      upsertSessionMeta: () => {},
-    };
     const base = {
       engine: ENGINE,
       runId,
@@ -169,6 +262,7 @@ describe("usage_step_id revision replacement", () => {
           ...base,
           seq: 1,
           kind: "usage",
+          genMs: 100,
           data: {
             input_tokens: 100,
             output_tokens: 20,
@@ -181,6 +275,7 @@ describe("usage_step_id revision replacement", () => {
           ...base,
           seq: 2,
           kind: "usage",
+          genMs: 200,
           data: {
             input_tokens: 120,
             output_tokens: 30,
@@ -193,6 +288,7 @@ describe("usage_step_id revision replacement", () => {
           ...base,
           seq: 3,
           kind: "usage",
+          genMs: 100,
           data: {
             input_tokens: 50,
             output_tokens: 10,
@@ -216,10 +312,14 @@ describe("usage_step_id revision replacement", () => {
       deps,
     );
 
-    const lastUsage = useChatStore.getState().bySession[KEY]?.messages.at(-1)?.usage as Record<string, unknown> | undefined;
+    const reply = useChatStore.getState().bySession[KEY].messages.at(-1)!;
+    const lastUsage = reply.usage as Record<string, unknown> | undefined;
     expect(lastUsage?.input_tokens).toBe(170);
     expect(lastUsage?.output_tokens).toBe(40);
     expect(lastUsage?.cache_read_input_tokens).toBe(80);
     expect(lastUsage?.model_context_window).toBe(128000);
+    const metrics = turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported, reply.generationOutputTokens);
+    expect(metrics.tokensPerSecond).toBe(100);
+    expect(metrics.cacheHitPercent).toBe(32);
   });
 });
