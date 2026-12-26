@@ -42,6 +42,10 @@ struct Stamp {
     hash: String,
     modified: SystemTime,
     mode: u32,
+    // A copied file can have identical bytes, permissions and mtime. Old
+    // manifests without identity cannot prove that a name still belongs to us.
+    #[serde(default)]
+    identity: Option<(u64, u64)>,
 }
 
 struct FileState {
@@ -641,6 +645,7 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
             hash: hash(&bytes),
             modified: meta.modified()?,
             mode: permission_mode(&meta),
+            identity: Some(identity),
         },
         bytes,
     }))
@@ -889,7 +894,20 @@ fn restore_file(
         if after.is_some() {
             fs::rename(&temporary, path)
         } else {
-            // Publish a deleted file only if nothing has recreated the name.
+            // Publish only if nothing has recreated the name. On Windows a
+            // read-only staging link cannot be removed after publication.
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows::{core::PCWSTR, Win32::Storage::FileSystem::MoveFileW};
+                let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+                let from = wide(&temporary);
+                let to = wide(&path);
+                // SAFETY: both buffers are NUL-terminated and live for the call.
+                unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }
+                    .map_err(io::Error::other)
+            }
+            #[cfg(not(windows))]
             fs::hard_link(&temporary, path)
         }
     })();

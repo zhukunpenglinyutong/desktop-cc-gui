@@ -86,6 +86,7 @@ async function recoverLiveBoundary(load: PageLoader, anchor: TurnAnchor, selecte
     rewindBefore: {
       userTextSha256: selected.userTextSha256,
       transcriptTimestamp: target.ts,
+      transcriptSeq: target.seq,
       tailOccurrence: newer.filter((row) => row.text === target.text).length - 1,
     },
   };
@@ -118,6 +119,11 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: PageLo
     if (anchor.tailOccurrence !== undefined) {
       const tail = candidates[tailIndex];
       if (tail && (timestamped.length === 0 || tail.row.ts === anchor.transcriptTimestamp)) {
+        // An identical append can shift the tail onto a different row even
+        // when the two rows share a timestamp. Never use a drifted offset.
+        if (candidates.length > 1 && tail.row.seq !== anchor.seqHint) {
+          throw new Error(AMBIGUOUS_TARGET_ERROR);
+        }
         return tail.index;
       }
       return;
@@ -192,7 +198,10 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
         return await preview({ ...anchor, rewindBefore: {
           userTextSha256: turnAnchor.userTextSha256,
           ...(turnAnchor.tailOccurrence !== undefined ? { tailOccurrence: turnAnchor.tailOccurrence } : {}),
-          ...(turnAnchor.transcriptTimestamp ? { transcriptTimestamp: turnAnchor.transcriptTimestamp } : {}),
+          ...(turnAnchor.transcriptTimestamp ? {
+            transcriptTimestamp: turnAnchor.transcriptTimestamp,
+            transcriptSeq: turnAnchor.seqHint,
+          } : {}),
         } });
       } catch (error) {
         if (!turnAnchor.liveTurnId || turnAnchor.transcriptTimestamp || anchor.sourceRevision ||
@@ -248,8 +257,6 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const key = sessionKey(engine, sessionId, workspacePath);
     const pendingKey = sessionKey(engine, null, workspacePath);
     const sourceTabWasOpen = get().openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath));
-    const pendingBot = getSelectedBot(workspacePath, null, engine);
-    const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
     const tab = watchTab(key);
     const isCurrent = () => tab.isCurrent() && (!sourceTabWasOpen ||
       get().openTabs.some((item) => sameTab(item, engine, sessionId, workspacePath)));
@@ -261,8 +268,10 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       const isPending = context.kind !== "native";
       const state = get();
       if (isPending) {
+        const pending = state.bySession[pendingKey];
         if (state.streamingByKey[pendingKey] || state.forkingByKey[pendingKey]
-          || state.bySession[pendingKey]?.rewindAttachments) {
+          || pending?.streaming || pending?.loading || pending?.queue.length
+          || pending?.rewindAttachments || pending?.continuation) {
           set({ actionError: i18n.t("chat.revertPendingBusy") });
           return null;
         }
@@ -311,6 +320,9 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
       if (!isCurrent()) return null;
+      // Capture the assistants alongside the drafts, after all IPC awaits.
+      const pendingBot = getSelectedBot(workspacePath, null, engine);
+      const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
       set((s) => {
         const sourceTab: ActiveSession = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
           ?? { engine, sessionId, workspacePath };

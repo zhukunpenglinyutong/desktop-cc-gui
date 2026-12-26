@@ -2100,6 +2100,7 @@ fn rewind_repeated_prompts_require_independent_identity_after_an_append() {
         tail_occurrence: Some(0),
         source_revision: None,
         rewind_before: Some(anchor::RewindTarget {
+            transcript_seq: None,
             user_text_sha256: text_sha256_hex("continue"),
             transcript_timestamp: None,
             tail_occurrence: Some(1),
@@ -2171,6 +2172,7 @@ fn rewind_preview_rejects_a_stale_predecessor_before_any_branch_is_written() {
     let anchor = ForkAnchor {
         user_text_sha256: text_sha256_hex("continue"), seq_hint: None, tail_occurrence: Some(0),
         source_revision: None, rewind_before: Some(anchor::RewindTarget {
+            transcript_seq: None,
             user_text_sha256: text_sha256_hex("edit me"), transcript_timestamp: None,
             tail_occurrence: Some(0),
         }),
@@ -2203,6 +2205,7 @@ fn rewind_same_native_turn_followup_requires_summary_instead_of_retaining_the_ed
         let mut anchor = ForkAnchor {
             user_text_sha256: text_sha256_hex("original question"), seq_hint: None, tail_occurrence: Some(0),
             source_revision: None, rewind_before: Some(anchor::RewindTarget {
+                transcript_seq: None,
                 user_text_sha256: text_sha256_hex("followup to edit"), transcript_timestamp: None,
                 tail_occurrence: Some(0),
             }),

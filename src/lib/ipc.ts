@@ -523,7 +523,7 @@ export interface TurnAnchor {
   seqHint?: number;
   tailOccurrence?: number;
   sourceRevision?: string;
-  rewindBefore?: { userTextSha256: string; transcriptTimestamp?: string; tailOccurrence?: number };
+  rewindBefore?: { userTextSha256: string; transcriptTimestamp?: string; transcriptSeq?: number; tailOccurrence?: number };
   transcriptTimestamp?: string;
   liveTurnId?: string;
 }

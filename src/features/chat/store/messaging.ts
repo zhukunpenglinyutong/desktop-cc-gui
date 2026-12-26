@@ -96,7 +96,7 @@ import {
 } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { normalizeWindowsFileMentions } from "@/components/application/ai-chat/file-tags";
-import { watchTab } from "./ownership";
+import { watchDraft, watchTab } from "./ownership";
 import { sendSizeError, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
@@ -222,7 +222,12 @@ export function createMessagingActions(
     let agentResolveError: string | null = null;
     let presetBlock: string | undefined;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
-      // Store callers outside the composer also resolve presets asynchronously.
+      // Queue and plugin tasks own their inputs. A direct send belongs to
+      // the tab and draft that started resolving this preset.
+      const direct = !queued && !options?.onStarted;
+      const slot = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const owner = direct ? watchTab(slot) : undefined;
+      const draft = direct ? watchDraft(slot) : undefined;
       const selection = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
       try {
         if (selectedBot.block) {
@@ -249,9 +254,11 @@ export function createMessagingActions(
         } else {
           agentResolveError = i18n.t("chat.botUnavailable");
         }
-        if (!selection.isCurrent()) return false;
+        if (!selection.isCurrent() || (owner && !owner.isCurrent()) || (draft && !draft.isCurrent())) return false;
       } finally {
         selection.release();
+        draft?.release();
+        owner?.release();
       }
       if (presetBlock) prompt += `\n\n${presetBlock}`;
     }

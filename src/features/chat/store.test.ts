@@ -489,6 +489,32 @@ describe("assistant selection during send preparation", () => {
     } finally { clearSelectedBot(WS, tab.sessionId); }
   });
 
+  it.each(["reopen", "replace"])("cancels a direct store send on draft %s during preset resolution", async (change) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const chat = useChatStore.getState();
+    chat.setDraft(key, "original");
+    const accepted = vi.fn();
+    const sending = chat.send("original", ["original.png"], { onAccepted: accepted });
+    try {
+      if (change === "reopen") {
+        chat.closeTab(tab.engine, tab.sessionId, WS);
+        chat.focusTab(tab.engine, tab.sessionId, WS);
+      } else {
+        chat.setDraft(key, "new");
+        chat.setDraft(key, "original");
+      }
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "old instructions", promptHash: "a" });
+      expect(await sending).toBe(false);
+      expect(accepted).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(getSelectedBot(WS, tab.sessionId)?.block).toBeUndefined();
+    } finally {
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
   it("keeps the existing bare-send fallback when the unchanged preset is unavailable", async () => {
     const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
     vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
@@ -3600,7 +3626,7 @@ describe("universal edit and revert", () => {
     const own = { ...request.turnAnchor, transcriptTimestamp: "2026-12-12T02:00:00Z" };
     await useChatStore.getState().requestRevert({ ...request, turnAnchor: own });
     expect(ipc.previewRewindFork).toHaveBeenCalledWith("codex", request.sessionId, {
-      ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp, tailOccurrence: own.tailOccurrence },
+      ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp, transcriptSeq: own.seqHint, tailOccurrence: own.tailOccurrence },
     });
   });
 
@@ -3643,7 +3669,7 @@ describe("universal edit and revert", () => {
     const verified = {
       ...nativeAnchor, seqHint: 0,
       rewindBefore: {
-        userTextSha256: sha256Hex("continue"), transcriptTimestamp: "2026-12-12T00:01:00Z", tailOccurrence: 2,
+        userTextSha256: sha256Hex("continue"), transcriptTimestamp: "2026-12-12T00:01:00Z", transcriptSeq: 1, tailOccurrence: 2,
       },
     };
     expect(ipc.previewRewindFork).toHaveBeenLastCalledWith("codex", request.sessionId, verified);

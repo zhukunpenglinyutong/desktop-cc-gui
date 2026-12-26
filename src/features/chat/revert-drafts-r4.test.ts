@@ -362,6 +362,38 @@ describe("r4 draft and anchor regressions", () => {
     )).toBe(ompPending);
   });
 
+  it("parks the assistant that belongs to the draft when restoration finishes", async () => {
+    const key = sessionKey("omp", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    useChatStore.getState().setDraft(key, "ordinary");
+    openSource("omp", twoTurnMessages);
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValueOnce({
+      available: true, files: ["note"], conflicts: [], incomplete: false, otherRunning: false,
+    });
+    const wait = Promise.withResolvers<Awaited<ReturnType<typeof ipc.restoreTurnFiles>>>();
+    vi.mocked(ipc.restoreTurnFiles).mockReturnValueOnce(wait.promise);
+    await useChatStore.getState().requestRevert(editRequest("omp", twoTurnMessages));
+    const applying = useChatStore.getState().confirmPendingRevert();
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledOnce();
+    selectSelectedBot(WS, null, { id: "latest", name: "Latest", avatar: { type: "emoji", value: "A" } }, "omp");
+    wait.resolve({ reverted: ["note"], conflicts: [] });
+    await applying;
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.id).toBe("latest");
+    expect(getSelectedBot(WS, null, "omp")).toBeNull();
+  });
+
+  it("does not discard an ordinary queue when reusing its composer for a summary", async () => {
+    const key = sessionKey("omp", null, WS);
+    const queue = [{ id: "a", text: "keep me", queuedAt: 1, images: [] }];
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, queue } } });
+    openSource("omp", twoTurnMessages);
+    await useChatStore.getState().requestRevert(editRequest("omp", twoTurnMessages));
+    await useChatStore.getState().confirmPendingRevert();
+    expect(useChatStore.getState().active?.sessionId).toBe(SRC);
+    expect(useChatStore.getState().bySession[key].queue).toEqual(queue);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
   it("restores a parked ordinary draft when switching back from its migrated edit", async () => {
     const from = sessionKey("omp", null, WS);
     const to = sessionKey("codex", null, WS);

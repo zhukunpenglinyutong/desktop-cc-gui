@@ -51,6 +51,8 @@ pub struct RewindTarget {
     pub user_text_sha256: String,
     pub transcript_timestamp: Option<String>,
     #[serde(default)]
+    pub transcript_seq: Option<i64>,
+    #[serde(default)]
     pub tail_occurrence: Option<u32>,
 }
 
@@ -109,7 +111,10 @@ pub(super) fn verify_rewind_boundary(
                 // Timestamps collide; tail still indexes the full same-text
                 // list, then must land inside the timestamp subset.
                 let index = resolve_tail(target.tail_occurrence)?;
-                if !timestamp_hits.contains(&index) {
+                // Appending another identical prompt with the same timestamp
+                // shifts both tail offsets together. Only native history
+                // rows carry a transcript sequence that can check that drift.
+                if !timestamp_hits.contains(&index) || target.transcript_seq != Some(users[index].seq) {
                     return Err(
                         "rewind_source_changed: selected message is ambiguous; refresh history"
                             .into(),
@@ -649,6 +654,7 @@ mod codex_cut_tests {
             rewind_before: Some(RewindTarget {
                 user_text_sha256: text_sha256_hex("continue"),
                 transcript_timestamp: None,
+                transcript_seq: None,
                 tail_occurrence: Some(0),
             }),
         };
@@ -687,11 +693,19 @@ mod codex_cut_tests {
             rewind_before: Some(RewindTarget {
                 user_text_sha256: text_sha256_hex("continue"),
                 transcript_timestamp: Some(t1.into()),
+                transcript_seq: Some(parsed.iter().filter(|row| row.role == "user").nth(1).unwrap().seq),
                 tail_occurrence: Some(1),
             }),
         };
         verify_rewind_boundary("codex", &source, &anchor, 0, &parsed, &HashSet::new())
             .expect("second of three repeated prompts must resolve");
+        // Simulate a UI which knew only the first two identical prompts.
+        // The stale tail now hits the second rather than the first one.
+        let mut stale = anchor.clone();
+        stale.rewind_before.as_mut().unwrap().transcript_seq =
+            Some(parsed.iter().find(|row| row.role == "user").unwrap().seq);
+        assert!(verify_rewind_boundary("codex", &source, &stale, 0, &parsed, &HashSet::new())
+            .unwrap_err().starts_with("rewind_source_changed"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -723,6 +737,7 @@ mod codex_cut_tests {
             rewind_before: Some(RewindTarget {
                 user_text_sha256: text_sha256_hex("continue"),
                 transcript_timestamp: Some(t1.into()),
+                transcript_seq: None,
                 tail_occurrence: Some(0),
             }),
         };

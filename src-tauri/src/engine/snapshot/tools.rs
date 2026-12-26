@@ -229,6 +229,9 @@ enum CodexEdit {
 #[derive(Default)]
 pub(super) struct CodexPlans {
     by_item: HashMap<String, HashMap<String, CodexEdit>>,
+    // Retain digests until turn settlement. A repeated final notification
+    // must never be interpreted as a new, completion-only mutation.
+    settled: HashMap<String, HashMap<String, CodexEdit>>,
 }
 
 fn codex_edit(change: &Value) -> Option<(CodexEdit, Mutation<'_>)> {
@@ -260,16 +263,24 @@ fn codex_path(turn: &mut Turn, change: &Value) -> Option<String> {
         }
     };
     let kind = &change["kind"];
-    let destination = kind.get("movePath").or_else(|| kind.get("move_path"));
-    match destination {
-        None | Some(Value::Null) => return source,
-        Some(Value::String(raw)) if raw.trim().is_empty() => return source,
-        Some(Value::String(raw)) => {
-            if let Some(path) = turn.note_touch(raw) {
-                turn.skip(path);
+    let mut moved = false;
+    for destination in [kind, change].into_iter().flat_map(|record| {
+        ["movePath", "move_path"].into_iter().filter_map(move |key| record.get(key))
+    }) {
+        match destination {
+            Value::Null => continue,
+            Value::String(raw) if raw.trim().is_empty() => continue,
+            Value::String(raw) => {
+                if let Some(path) = turn.note_touch(raw) {
+                    turn.skip(path);
+                }
             }
+            _ => turn.mark_path_evidence_incomplete(),
         }
-        _ => turn.mark_path_evidence_incomplete(),
+        moved = true;
+    }
+    if !moved {
+        return source;
     }
     // A single-path snapshot cannot reverse a rename. Both ends still
     // invalidate earlier snapshots, even outside the backup budget.
@@ -282,14 +293,17 @@ fn codex_path(turn: &mut Turn, change: &Value) -> Option<String> {
 pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
     let id = item["id"].as_str().filter(|id| !id.trim().is_empty());
     let key = id.map(|id| format!("codex patch:{id}"));
-    let previous = id.and_then(|id| turn.codex_plans.by_item.remove(id));
-    let check_plan = completed && previous.is_some();
+    let settled = id.and_then(|id| turn.codex_plans.settled.remove(id));
+    let repeated = settled.is_some();
+    let previous = settled.or_else(|| id.and_then(|id| turn.codex_plans.by_item.remove(id)));
+    let check_plan = (completed || repeated) && previous.is_some();
     let mut plan = previous.unwrap_or_default();
-    let success = item["status"] == "completed" && !codex_item_failed(item);
+    let success = completed && item["status"] == "completed" && !codex_item_failed(item);
     let changes = item["changes"].as_array();
-    if changes.is_none() && !item["changes"].is_null() {
+    if changes.is_none() && (item.get("changes").is_some() || !check_plan) {
         turn.mark_path_evidence_incomplete();
     }
+    let mut accounted = std::collections::HashSet::new();
 
     // Do not truncate the event. Only the before-images and their plans
     // are bounded by PATH_LIMIT, not the set of paths this turn touched.
@@ -301,7 +315,7 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
             turn.skip(path);
             continue;
         };
-        if completed && !success {
+        if ((completed || repeated) && !success) || codex_item_failed(change) {
             turn.skip(path);
             continue;
         }
@@ -312,7 +326,7 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
         if check_plan {
             // A receipt cannot replace an existing proposal with a different
             // operation or introduce a new path as a late, unplanned write.
-            if plan.remove(&path) != Some(edit) {
+            if plan.get(&path) != Some(&edit) || !accounted.insert(path.clone()) {
                 turn.skip(path);
             }
         } else if let Some(original) = plan.get(&path) {
@@ -330,17 +344,20 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
     }
 
     if let (Some(id), Some(key)) = (id, key) {
-        if !completed {
+        if !completed && !repeated {
             turn.codex_plans.by_item.insert(id.to_owned(), plan);
             return;
         }
         // An absent changes list is a status-only receipt. An explicit
         // list (even an empty one) must account for each planned path.
-        if check_plan && (!success || !item["changes"].is_null()) {
-            for omitted in plan.into_keys() {
-                turn.skip(omitted);
+        if check_plan && (!success || item.get("changes").is_some()) {
+            for path in plan.keys() {
+                if !accounted.contains(path) {
+                    turn.skip(path.clone());
+                }
             }
         }
+        turn.codex_plans.settled.insert(id.to_owned(), plan);
         turn.complete(&key, success);
     }
 }
@@ -350,6 +367,7 @@ fn before_image(bytes: Vec<u8>, mode: u32) -> FileState {
         stamp: Stamp {
             hash: hash(&bytes),
             modified: std::time::UNIX_EPOCH,
+            identity: None,
             mode,
         },
         bytes,
@@ -364,6 +382,7 @@ fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
     let mut lines = diff.split_inclusive('\n').peekable();
     let mut result = String::new();
     let mut cursor = 0;
+    let mut output_lines = 0;
     let mut had_hunk = false;
     while let Some(&line) = lines.peek() {
         if line.starts_with("--- ")
@@ -376,18 +395,24 @@ fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
         }
         let captures = HUNK.captures(line)?;
         lines.next();
-        let (position, length) = if reverse { (3, 4) } else { (1, 2) };
-        let expected = captures
-            .get(length)
-            .map_or(Some(1), |value| value.as_str().parse::<usize>().ok())?;
-        let position = captures[position].parse::<usize>().ok()?;
-        let at = position.saturating_sub(usize::from(expected > 0));
+        let range = |index: usize| {
+            let length = captures.get(index + 1)
+                .map_or(Some(1), |value| value.as_str().parse::<usize>().ok())?;
+            let start = captures.get(index)?.as_str().parse::<usize>().ok()?;
+            Some((start.checked_sub(usize::from(length > 0))?, length))
+        };
+        let (at, expected) = range(if reverse { 3 } else { 1 })?;
+        let (output_at, output_length) = range(if reverse { 1 } else { 3 })?;
         if at < cursor || at > original.len() {
             return None;
         }
         for text in &original[cursor..at] {
             result.push_str(text);
         }
+        if output_at != output_lines + (at - cursor) {
+            return None;
+        }
+        output_lines = output_at;
         cursor = at;
         while let Some(&line) = lines.peek() {
             let mut sign = *line.as_bytes().first()?;
@@ -418,9 +443,10 @@ fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
             }
             if sign != b'-' {
                 result.push_str(body);
+                output_lines += 1;
             }
         }
-        if expected != cursor - at {
+        if expected != cursor - at || output_length != output_lines - output_at {
             return None;
         }
         had_hunk = true;
@@ -513,6 +539,37 @@ mod tests {
             transcript_timestamp: Some(timestamp.into()),
             live_turn_id: None,
         }
+    }
+
+    #[test]
+    fn failed_duplicate_and_malformed_receipts_cannot_authorize_removal() {
+        let ws = Workspace::new();
+        for (id, receipt) in [
+            ("duplicate", json!({"status":"failed"})),
+            ("numeric", json!({"status":"completed", "error":5})),
+            ("flag", json!({"status":"completed", "isError":true})),
+            ("nested", json!({"status":"completed","changes":[
+                {"path":"nested","diff":"same","kind":"add","success":false}]})),
+        ] {
+            let mut turn = ws.turn();
+            let start = json!({"id":id,"changes":[{"path":id,"kind":"add","diff":"same"}]});
+            codex_changes(&mut turn, &start, false);
+            fs::write(ws.0.join(id), "same").unwrap();
+            if id == "duplicate" {
+                codex_changes(&mut turn, &json!({"id":id,"status":"completed"}), true);
+                assert!(turn.files.contains_key(id));
+            }
+            let mut done = receipt;
+            done["id"] = json!(id);
+            codex_changes(&mut turn, &done, true);
+            assert!(turn.files.is_empty() && turn.skipped.contains(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_patch_with_a_false_output_length_cannot_claim_matching_content() {
+        assert!(super::apply_patch("old\n", "@@ -1 +1,2 @@\n-old\n+new\n", false).is_none());
+        assert!(super::apply_patch("new\n", "@@ -1,2 +1 @@\n-old\n+new\n", true).is_none());
     }
 
     #[test]

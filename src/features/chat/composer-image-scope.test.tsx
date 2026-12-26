@@ -355,6 +355,28 @@ describe("composer attachments are scoped to their session", () => {
     expect(useChatStore.getState().bySession[KEY_A].messages.filter((row) => row.role === "user")).toHaveLength(2);
   });
 
+  it("keeps reserved rewind markers out of ordinary plugin contributions", async () => {
+    const dispose = registerTurnHooks("test.reserved-contribution", {
+      beforeTurn: () => ({
+        promptContributions: ["ccgui:rewind-attachments", "ccgui:reverted-context"].map(id => ({
+          id, content: "plugin note", placement: "request-tail" as const,
+          visibility: "internal" as const, persistence: "turn" as const,
+        })),
+      }),
+    });
+    try {
+      const draft = "x".repeat(512 * 1024);
+      useChatStore.setState({ drafts: { [KEY_A]: draft } });
+      render(A);
+      await act(async () => footerState.onSubmit?.(draft));
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        prompt: draft, promptContributions: [],
+      }));
+    } finally {
+      dispose();
+    }
+  });
+
   it("sends a valid visible prompt with a separately budgeted plugin contribution", async () => {
     const draft = "u".repeat(60 * 1024);
     const contribution = "p".repeat(10 * 1024);

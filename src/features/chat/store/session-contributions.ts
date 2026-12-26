@@ -1,5 +1,5 @@
 import type { PromptContribution } from "@ccgui/plugin-sdk";
-import { promptStringBytes, REWIND_CONTEXT_ID } from "./rewind-context";
+import { promptStringBytes, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { isPromptContributionActive, isPromptContributionConfirmed, promptContributionOwner } from "@/features/plugins/runtime/hooks";
 
 interface ContributionScope {
@@ -135,7 +135,7 @@ export function prepareSessionContributions(
     ...contributed.filter((part) => freshSet.has(part)),
     ...contributed.filter((part) => !freshSet.has(part)).reverse(),
   ]) {
-    if (contribution.id === REWIND_CONTEXT_ID || !contribution.content.trim()
+    if (contribution.id === REWIND_CONTEXT_ID || contribution.id === REWIND_ATTACHMENTS_ID || !contribution.content.trim()
       || contribution.id.length + contribution.content.length > bytesLeft) continue;
     const bytes = 96 + promptStringBytes(contribution.id) + promptStringBytes(contribution.content);
     if (bytes > bytesLeft) continue;

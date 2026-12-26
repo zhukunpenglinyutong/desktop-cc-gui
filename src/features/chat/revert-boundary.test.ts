@@ -95,6 +95,18 @@ describe("rewind identity", () => {
     expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
   });
 
+  it("refuses a shifted summary boundary after a duplicate with the same timestamp", async () => {
+    open([previous, target, { ...target, seq: 3 }]);
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce("rewind_native_unavailable");
+    await store().requestRevert({
+      ...edit, turnAnchor: { ...edit.turnAnchor, transcriptTimestamp: target.ts! },
+    });
+    expect(store().revertPreview).toEqual({ error: ambiguous });
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
   it("rejects a live ID duplicated on an older page", async () => {
     open([previous, live]);
     vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce(changed);

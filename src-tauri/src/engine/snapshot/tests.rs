@@ -940,6 +940,32 @@ fn hard_link_added_after_preview_blocks_replacement_and_removal_at_final_check()
 }
 
 #[test]
+fn a_replacement_with_the_same_bytes_and_mtime_is_not_the_recorded_file() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    write(&mut turn, &ws.0, "created", "after");
+    ws.save(&mut turn, "source", FIRST);
+    let approved = preview_source(&ws, &turn).files;
+    let path = ws.0.join("created");
+    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::rename(&path, ws.0.join("original")).unwrap();
+    fs::write(&path, "after").unwrap();
+    File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+    assert_blocked(&ws, &turn, &approved);
+    assert_eq!(fs::read(path).unwrap(), b"after");
+}
+
+#[cfg(windows)]
+#[test]
+fn restoring_a_read_only_delete_leaves_only_one_link() {
+    let ws = Workspace::new();
+    restore_file(&ws.0, "readonly", Some((b"before".to_vec(), 1)), None).unwrap();
+    let path = ws.0.join("readonly");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(read_file(&ws.0, "readonly").unwrap().unwrap().bytes, b"before");
+}
+
+#[test]
 fn single_link_edit_remains_reversible() {
     let ws = Workspace::new();
     let mut turn = ws.turn();

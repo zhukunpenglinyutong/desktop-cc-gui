@@ -78,7 +78,7 @@ export const ko: Messages = {
     revertNoFiles: "복원할 수 있는 파일이 없습니다.",
     revertFilesUnverified: "셸 명령 등으로 인한 미기록 또는 미확인 변경 사항은 유지됩니다.",
     revertContextNotice: "위 기록은 원래 대화에서 가져왔습니다. 새 메시지는 요약에서 이어집니다.",
-    revertPendingBusy: "이 엔진에 편집 또는 되돌리기 초안이 있습니다. 먼저 보내거나 탭을 닫으세요.",
+    revertPendingBusy: "이 엔진의 새 대화를 사용 중입니다. 로드 또는 전송이 끝날 때까지 기다린 후 대기 중인 메시지나 편집 초안을 먼저 처리하세요.",
     revertUnavailableRemote: "원격 세션에서는 편집과 되돌리기를 사용할 수 없습니다",
     revertUnsaved: "세션을 저장한 뒤 편집하거나 되돌릴 수 있습니다",
     revertWorking: "편집 또는 되돌리기를 처리하는 중",

@@ -278,7 +278,7 @@ export const zh = {
     revertNoFiles: "当前没有可还原的文件。",
     revertFilesUnverified: "未记录或无法核实的改动会保留，例如通过终端命令完成的改动。",
     revertContextNotice: "此处之前是原会话记录，接下来的消息将从历史摘要继续。",
-    revertPendingBusy: "这个引擎已有待发送的编辑或撤回会话，请先发送或关闭该页签。",
+    revertPendingBusy: "这个引擎的新对话仍在使用中。请等待加载或发送完成，先处理排队消息或已有的编辑草稿。",
     revertUnavailableRemote: "远程会话暂不支持编辑或撤回",
     revertUnsaved: "会话保存后可以编辑或撤回",
     revertWorking: "正在处理编辑或撤回",

@@ -11,9 +11,7 @@ import {
   computerUseRefusalKey,
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
-import { watchSelectedBot } from "@/features/bots/selected-bot";
 import { recordPrompt } from "../prompt-history";
-import { watchDraft, watchTab } from "../store/ownership";
 import { sendSizeError } from "../store/rewind-context";
 import type { SendOptions } from "../store/types";
 import type { PrepareFollow } from "./send-follow";
@@ -93,17 +91,13 @@ export function useComposerActions({
           return;
         }
         submitting.current.add(sessionKey);
-        const tab = watchTab(sessionKey);
-        const draft = watchDraft(sessionKey);
-        const bot = watchSelectedBot(active.workspacePath, active.sessionId, active.engine);
         const text = state.drafts[sessionKey];
         const paths = state.composerAttachments[sessionKey]?.images;
         void send(prompt, images, {
           ...options,
           isCurrent: () => {
             const current = useChatStore.getState();
-            return tab.isCurrent() && draft.isCurrent() && bot.isCurrent()
-              && current.drafts[sessionKey] === text
+            return current.drafts[sessionKey] === text
               && current.composerAttachments[sessionKey]?.images === paths
               && !current.bySession[sessionKey]?.streaming && !current.streamingByKey[sessionKey];
           },
@@ -111,9 +105,6 @@ export function useComposerActions({
         }, active).then((accepted) => {
           if (accepted) resume?.();
         }).finally(() => {
-          bot.release();
-          draft.release();
-          tab.release();
           submitting.current.delete(sessionKey);
         });
       };

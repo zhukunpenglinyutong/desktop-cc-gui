@@ -1457,6 +1457,8 @@ fn handle_file_change(
                 .as_ref()
                 .and_then(|files| files.get(path.as_str()));
             if item["status"] == "completed"
+                && (item.get("changes").is_none() || final_changes.is_some())
+                && !change.is_some_and(|entry| codex_item_failed(entry))
                 && receipt["isError"] != true
                 && (final_changes.is_none() || change.is_some())
             {
@@ -1555,10 +1557,12 @@ fn mark_result_error(mut result: Value) -> Value {
 pub(super) fn codex_item_failed(item: &serde_json::Value) -> bool {
     matches!(
         item.get("status").and_then(Value::as_str),
-        Some("failed" | "declined")
+        Some("failed" | "declined" | "cancelled" | "canceled" | "error" | "rejected")
     ) || item.get("success").and_then(Value::as_bool) == Some(false)
-        || is_failure_payload(item.get("error"))
-        || is_failure_payload(item.get("failure"))
+        || item["isError"] == true
+        || item["is_error"] == true
+        || has_signal_value(item.get("error"))
+        || has_signal_value(item.get("failure"))
 }
 
 fn settled_item_result(item: &Value, picked: Value) -> Value {
@@ -1605,7 +1609,8 @@ fn settled_command_result(item: &Value) -> Value {
     }
 }
 
-// ==================== plan review (next_turn) =============
+// ==================== plan review (next_turn) ====================
+
 /// The fixed execution instruction carried by an approval: the decision
 /// itself transports no user text, so everything the model needs to start
 /// executing lives in this one constant — any user text on the approve path
@@ -1864,7 +1869,8 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
     })
 }
 
-// ==================== turn driver =============
+// ==================== turn driver ====================
+
 /// Run one app-server turn and settle it exactly like the sibling drivers: a
 /// question left parked by an interrupted run is resolved first, then the turn
 /// reports either the engine's error or its own Done.
@@ -4346,7 +4352,8 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert_eq!(state.native_session_id.as_deref(), Some("parent"));
     }
 
-    // ==================== plan approval (next_turn) =============
+    // ==================== plan approval (next_turn) ====================
+
     fn plan_view() -> TurnView {
         TurnView {
             plan_mode: true,
@@ -5010,6 +5017,9 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             ("a", json!({"success":false}), true),
             ("b", json!({"error":"denied"}), true),
             ("c", json!({"failure":{"message":"interrupted"}}), true),
+            ("numeric", json!({"error":1}), true),
+            ("flag", json!({"isError":true}), true),
+            ("zero", json!({"failure":0}), false),
             ("d", json!({"error":null, "failure":[]}), false),
             ("e", json!({"error":{}, "failure":"  "}), false),
         ] {

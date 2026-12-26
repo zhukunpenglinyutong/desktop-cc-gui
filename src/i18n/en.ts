@@ -284,7 +284,7 @@ export const en: Messages = {
     revertNoFiles: "There are no files available to restore.",
     revertFilesUnverified: "Unrecorded or unverified changes, including changes made by shell commands, stay in place.",
     revertContextNotice: "Rows above are from the original conversation. New messages continue from a bounded summary.",
-    revertPendingBusy: "This engine already has a pending edit or revert. Send it or close its tab first.",
+    revertPendingBusy: "This engine’s new chat is in use. Wait for loading or sending to finish and resolve any queued messages or pending edits first.",
     revertUnavailableRemote: "Edit and revert are unavailable for remote sessions",
     revertUnsaved: "Edit and revert are available once the session is saved",
     revertWorking: "Working on the edit or revert",
