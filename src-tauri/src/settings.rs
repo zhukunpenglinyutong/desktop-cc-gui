@@ -669,12 +669,43 @@ fn atomic_replace_with_mode(
     result
 }
 
-fn write_export_staged(
-    tmp: &std::path::Path,
-    content: &str,
-    existing: Option<&std::fs::File>,
-) -> Result<std::fs::File, String> {
-    use std::io::Write;
+#[cfg(windows)]
+fn staged_write_failure(tmp: &std::path::Path, file: std::fs::File, error: String) -> String {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    // A failure to reopen or identify the stage must not require another
+    // pathname open to clean it up. Delete only through our exclusive writer.
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the writer and disposition remain live for the entire call.
+    let removed = unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()), FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(), std::mem::size_of_val(&disposition) as u32,
+        )
+    };
+    drop(file);
+    match removed {
+        Ok(()) => error,
+        Err(e) => format!("{error}; remove partial export {}: {e}", tmp.display()),
+    }
+}
+
+#[cfg(not(windows))]
+fn staged_write_failure(tmp: &std::path::Path, file: std::fs::File, error: String) -> String {
+    match crate::history::edit::same_export_file(tmp, &file) {
+        Ok(true) => match std::fs::remove_file(tmp) {
+            Ok(()) => error,
+            Err(e) => format!("{error}; remove partial export {}: {e}", tmp.display()),
+        },
+        Ok(false) => format!("{error}; staging path changed, preserved {}", tmp.display()),
+        Err(e) => format!("{error}; cannot verify partial export {}: {e}", tmp.display()),
+    }
+}
+
+fn create_export_stage(tmp: &std::path::Path) -> Result<std::fs::File, String> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -685,10 +716,19 @@ fn write_export_staged(
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC
-        options.access_mode(0x8000_0000 | 0x4000_0000 | 0x0002_0000 | 0x0004_0000);
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE, WRITE_DAC};
+        options.share_mode(0).access_mode((FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC | DELETE).0);
     }
-    let mut file = options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    options.open(tmp).map_err(|e| format!("write {}: {e}", tmp.display()))
+}
+
+fn write_export_staged(
+    tmp: &std::path::Path,
+    content: &str,
+    existing: Option<&std::fs::File>,
+) -> Result<std::fs::File, String> {
+    use std::io::Write;
+    let mut file = create_export_stage(tmp)?;
     let write = (|| {
         // Clear inherited ACLs before writing, then restore source permissions.
         crate::history::edit::secure_private_file(&file)?;
@@ -703,14 +743,7 @@ fn write_export_staged(
     if let Err(error) = write {
         // A create_new failure never reaches here. Only clean up the file
         // we actually created if writing or permission preservation failed.
-        return match crate::history::edit::same_export_file(tmp, &file) {
-            Ok(true) => match std::fs::remove_file(tmp) {
-                Ok(()) => Err(error),
-                Err(e) => Err(format!("{error}; remove partial export {}: {e}", tmp.display())),
-            },
-            Ok(false) => Err(format!("{error}; staging path changed, preserved {}", tmp.display())),
-            Err(e) => Err(format!("{error}; cannot verify partial export {}: {e}", tmp.display())),
-        };
+        return Err(staged_write_failure(tmp, file, error));
     }
     #[cfg(windows)]
     {
@@ -718,14 +751,19 @@ fn write_export_staged(
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         // ReplaceFileW cannot open a replacement while any data handle is
         // live. Pin the same file ID before releasing our writer.
-        let identity = std::fs::OpenOptions::new().access_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(tmp)
-            .map_err(|e| format!("pin staged export {}: {e}", tmp.display()))?;
-        let file_id = crate::history::edit::windows_file_identity;
-        if file_id(&identity).map_err(|e| e.to_string())? != file_id(&file).map_err(|e| e.to_string())? {
-            return Err(format!("The staged export changed during writing: {}", tmp.display()));
-        }
-        Ok(identity)
+        let pin = (|| {
+            let identity = std::fs::OpenOptions::new().access_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(tmp)
+                .map_err(|e| format!("pin staged export {}: {e}", tmp.display()))?;
+            let file_id = crate::history::edit::windows_file_identity;
+            let pinned = file_id(&identity).map_err(|e| format!("inspect staged export: {e}"))?;
+            let writer = file_id(&file).map_err(|e| format!("inspect export writer: {e}"))?;
+            if pinned != writer {
+                return Err(format!("The staged export changed during writing: {}", tmp.display()));
+            }
+            Ok(identity)
+        })();
+        pin.map_err(|error| staged_write_failure(tmp, file, error))
     }
     #[cfg(not(windows))]
     Ok(file)
@@ -1520,6 +1558,69 @@ mod tests {
             .map(|entry| entry.unwrap().path())
             .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".ccgui-write-") && path.extension().is_some_and(|extension| extension == "tmp"))
             .expect("export staging file")
+    }
+
+    #[test]
+    fn failed_staged_write_removes_the_stage_still_owned_by_its_handle() {
+        let dir = write_scratch();
+        let tmp = dir.join(".ccgui-write-owned.tmp");
+        use std::io::Write;
+        let mut file = create_export_stage(&tmp).unwrap();
+        file.write_all(b"partial").unwrap();
+        #[cfg(windows)]
+        assert!(std::fs::File::open(&tmp).is_err(), "partial content must remain exclusive");
+        let detail = staged_write_failure(&tmp, file, "pin staged export failed".into());
+        assert_eq!(detail, "pin staged export failed");
+        assert!(!tmp.exists());
+        std::fs::File::create_new(&tmp).expect("staging name must be immediately reusable");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn export_never_overwrites_an_occupied_windows_backup_name() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "original").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let mut backup = None;
+        let result = atomic_export_checked(&target, "export", Some(&selected), || {
+            let path = crate::history::edit::export_displaced_path(&staged_path(&dir));
+            std::fs::write(&path, "concurrent writer").unwrap();
+            backup = Some(path);
+            Ok(())
+        });
+        assert!(result.is_err(), "occupied backup was overwritten");
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read(backup.unwrap()).unwrap(), b"concurrent writer");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn export_rollback_keeps_the_original_when_the_stage_name_is_reused() {
+        let dir = write_scratch();
+        let target = dir.join("report.md");
+        std::fs::write(&target, "original").unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        let error = atomic_export_checked(&target, "export", Some(&selected), || {
+            let temp = staged_path(&dir);
+            let published = target.clone();
+            crate::history::edit::EXPORT_AFTER_EXCHANGE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    std::fs::write(temp, "another writer").unwrap();
+                    std::fs::write(published, "changed").unwrap();
+                }));
+            });
+            Ok(())
+        }).unwrap_err();
+        assert!(error.contains("rollback failed"), "{error}");
+        assert!(error.contains("recovery record retained"), "{error}");
+        let temp = staged_path(&dir);
+        assert_eq!(std::fs::read(&temp).unwrap(), b"another writer");
+        assert_eq!(std::fs::read(crate::history::edit::export_displaced_path(&temp)).unwrap(), b"original");
+        assert_eq!(std::fs::read(&target).unwrap(), b"changed");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

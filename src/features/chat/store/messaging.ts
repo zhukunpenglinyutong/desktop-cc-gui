@@ -520,8 +520,17 @@ export function createMessagingActions(
       const originals = referencedPastes(prompt);
       pasteInFlight = originals.length > 0;
       if (userRow && pasteInFlight) {
-        const bytes = new TextEncoder().encode(JSON.stringify(originals)).length;
-        if (originals.length && bytes <= MAX_RETRY_PASTE_BYTES) {
+        // Budget every retained string, including the reference and its
+        // surrounding padding. The snapshot doesn't store JSON escapes.
+        const encoder = new TextEncoder();
+        let bytes = 0;
+        for (const [mention, paste] of originals) {
+          bytes += encoder.encode(mention).byteLength
+            + encoder.encode(paste.inserted).byteLength
+            + encoder.encode(paste.original).byteLength;
+          if (bytes > MAX_RETRY_PASTE_BYTES) break;
+        }
+        if (bytes <= MAX_RETRY_PASTE_BYTES) {
           pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
         }
       }

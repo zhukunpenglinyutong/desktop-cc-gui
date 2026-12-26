@@ -186,6 +186,16 @@ describe("Markdown conversation", () => {
     expect(html).not.toContain("hidden");
   });
 
+  it.each(["\uFEFFintro\r\n\r\n~~~js", "\uFEFF~~~js"])("handles a BOM inside a turn without shifting fence offsets (%s)", opening => {
+    const snippet = opening + "\r\nconst x = 1;";
+    const turns = [row("user", snippet), row("assistant", "Visible")].map(message => markdownTurn(message)!);
+    const markdown = formatConversationMarkdown(session, turns, labels);
+    expect(markdown).toContain(snippet.replace(/\r\n/g, "\n"));
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, null, markdown));
+    expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Visible<\/p>/);
+    expect(html.includes("<pre>")).toBe(opening.includes("intro"));
+  });
+
   it("shows image counts without serializing images and uses a history timestamp when needed", () => {
     const turn = markdownTurn(row("user", "", {
       images: ["data:image/png;base64,aSecretPayload", "ccgui-image:aFileRef.png"],

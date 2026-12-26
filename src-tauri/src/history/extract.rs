@@ -3014,7 +3014,14 @@ fn opencode_db_messages(
             }
             let id = row.get::<_, String>(0).map_err(|e| e.to_string())?;
             let data = row.get::<_, String>(1).map_err(|e| e.to_string())?;
-            raw.push((id, serde_json::from_str::<Value>(&data).map_err(|e| format!("message JSON: {e}"))?));
+            let message = serde_json::from_str::<Value>(&data)
+                .map_err(|e| format!("message JSON: {e}"))?;
+            if message.get("id").is_some_and(|value| value.as_str() != Some(id.as_str()))
+                || message.get("sessionID").is_some_and(|value| value.as_str() != Some(session_id))
+            {
+                return Err(format!("message {id} does not match its database row or session"));
+            }
+            raw.push((id, message));
         }
         drop(rows);
         let part_limit = if mode == OpenCodeReadMode::StrictExport {
@@ -3022,17 +3029,39 @@ fn opencode_db_messages(
         } else {
             MAX_OPENCODE_PARTS_PER_MESSAGE
         };
-        let mut parts_stmt = tx.prepare("SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2").map_err(|e| e.to_string())?;
+        // Older databases only link a part to its message. When a session
+        // column exists, check it even if the part JSON omits ownership or
+        // exceeds the scan budget. Filtering it out would hide corruption.
+        let has_session = tx.prepare("SELECT * FROM part LIMIT 0").map_err(|e| e.to_string())?
+            .column_names().iter().any(|name| name.eq_ignore_ascii_case("session_id"));
+        let part_sql = if has_session {
+            "SELECT id, data, session_id FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+        } else {
+            "SELECT id, data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+        };
+        let mut parts_stmt = tx.prepare(part_sql).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for (id, message) in raw {
-            let rows = parts_stmt.query_map(rusqlite::params![id, part_limit as i64], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+            let mut rows = parts_stmt.query(rusqlite::params![id, part_limit as i64]).map_err(|e| e.to_string())?;
             let mut parts = Vec::new();
-            for row in rows {
-                let data = row.map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let part_id = row.get::<_, String>(0).map_err(|e| e.to_string())?;
+                if has_session && row.get::<_, String>(2).map_err(|e| e.to_string())? != session_id {
+                    return Err(format!("part {part_id} does not match its message session"));
+                }
+                let data = row.get::<_, String>(1).map_err(|e| e.to_string())?;
                 if part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
                     parts.push(opencode_skipped_part());
                 } else {
-                    parts.push(serde_json::from_str::<Value>(&data).map_err(|e| format!("part JSON: {e}"))?);
+                    let part = serde_json::from_str::<Value>(&data)
+                        .map_err(|e| format!("part JSON: {e}"))?;
+                    if part.get("id").is_some_and(|value| value.as_str() != Some(part_id.as_str()))
+                        || part.get("sessionID").is_some_and(|value| value.as_str() != Some(session_id))
+                        || part.get("messageID").is_some_and(|value| value.as_str() != Some(id.as_str()))
+                    {
+                        return Err(format!("part {part_id} does not match its message or session"));
+                    }
+                    parts.push(part);
                 }
                 if mode == OpenCodeReadMode::StrictExport && parts.len() > MAX_OPENCODE_PARTS_PER_MESSAGE {
                     return Err("Incomplete OpenCode read: part budget exceeded".into());
@@ -5824,6 +5853,58 @@ mod tests {
         assert_eq!(summary.message_count, 4);
         assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_db_rejects_json_identity_redirects_in_scan_and_export() {
+        for (table, data) in [
+            ("message", serde_json::json!({"id": "msg_other", "role": "user"})),
+            ("message", serde_json::json!({"sessionID": "ses_other", "role": "user"})),
+            ("part", serde_json::json!({"id": "prt_other", "type": "text", "text": "wrong"})),
+            ("part", serde_json::json!({"sessionID": "ses_other", "type": "text", "text": "wrong"})),
+            ("part", serde_json::json!({"messageID": "msg_other", "type": "text", "text": "wrong"})),
+        ] {
+            let (dir, db) = opencode_db_fixture();
+            let address = super::super::opencode_db_session_path(&db, "ses_db");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            if table == "message" {
+                conn.execute("UPDATE message SET data=?1 WHERE id='msg_1000'", [data.to_string()]).unwrap();
+            } else {
+                conn.execute("UPDATE part SET data=?1 WHERE id='prt_01'", [data.to_string()]).unwrap();
+            }
+            drop(conn);
+            let export_error = parse_session_file_for_export("opencode", &address, &HashSet::new())
+                .err().expect("mismatched OpenCode JSON identity must fail export");
+            assert!(export_error.contains("does not match"), "{export_error}");
+            let scan_error = scan_summary_file("opencode", &address, &HashSet::new())
+                .err().expect("mismatched OpenCode JSON identity must fail scan");
+            assert!(scan_error.contains("does not match"), "{scan_error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn opencode_db_checks_part_session_column_even_without_json_ids() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("
+            ALTER TABLE part ADD COLUMN session_id TEXT NOT NULL DEFAULT 'ses_db';
+            UPDATE part SET session_id='ses_other' WHERE id='prt_01';
+        ").unwrap();
+        let frames = HashSet::new();
+        for error in [
+            parse_session_file_for_export("opencode", &address, &frames).err(),
+            scan_summary_file("opencode", &address, &frames).err(),
+            parse_session_file("opencode", &address, &frames).err(),
+        ] {
+            let error = error.expect("cross-session part must not enter history");
+            assert!(error.contains("does not match"), "{error}");
+        }
+        conn.execute("UPDATE part SET session_id='ses_db'", []).unwrap();
+        assert!(parse_session_file_for_export("opencode", &address, &frames).is_ok());
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

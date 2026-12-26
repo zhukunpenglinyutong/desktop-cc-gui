@@ -79,6 +79,12 @@ fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String>
     let name = path.file_name().ok_or("Missing export filename")?;
     #[cfg(windows)]
     {
+        use std::path::{Component, Prefix};
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(..) | Prefix::VerbatimUNC(..)))
+        {
+            return Err("Choose a drive or network path for the Markdown export".into());
+        }
         // Canonicalized Win32 paths use the verbatim prefix, bypassing normal
         // DOS name checks. Reject devices and alternate streams before joining.
         let name = name.to_str().ok_or("Invalid export filename")?;
@@ -108,6 +114,58 @@ fn export_target(path: &Path) -> Result<(PathBuf, Option<fs::Metadata>), String>
     Ok((target, existing))
 }
 
+#[cfg(windows)]
+type DirectoryId = (u32, u32, u32);
+#[cfg(unix)]
+type DirectoryId = (u64, u64);
+
+struct ExportDirectory {
+    id: DirectoryId,
+    #[cfg(windows)]
+    _pin: fs::File,
+}
+
+// A new file has no identity yet. Bind its parent to the selection as well.
+// Keep a Windows directory handle only during selection or publication, never
+// for the duration of the potentially long history read.
+fn export_directory(target: &Path) -> Result<ExportDirectory, String> {
+    let parent = target.parent().ok_or("Missing export directory")?;
+    #[cfg(windows)]
+    let pin = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        fs::File::options()
+            .access_mode((FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0)
+            // CreateHardLinkW opens the destination directory for writing.
+            // Deny delete sharing to prevent a rename while we publish.
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(parent).map_err(|e| format!("Pin export directory: {e}"))?
+    };
+    #[cfg(windows)]
+    let metadata = pin.metadata();
+    #[cfg(unix)]
+    let metadata = fs::symlink_metadata(parent);
+    let metadata = metadata.map_err(|e| format!("Inspect export directory: {e}"))?;
+    if !metadata.is_dir() || crate::paths::is_link_or_reparse_point(&metadata) {
+        return Err("The export directory changed after selection".into());
+    }
+    #[cfg(windows)]
+    {
+        let id = super::edit::windows_file_identity(&pin)
+            .map_err(|e| format!("Inspect export directory identity: {e}"))?;
+        Ok(ExportDirectory { id, _pin: pin })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(ExportDirectory { id: (metadata.dev(), metadata.ino()) })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSource {
@@ -119,6 +177,7 @@ pub struct ExportSource {
 
 struct PendingExport {
     target: PathBuf,
+    directory_id: DirectoryId,
     selected: Option<SelectedTarget>,
     expires_at: Instant,
     remote: Option<ExportSource>,
@@ -141,13 +200,17 @@ impl PendingExport {
         }
         let (target, _) = export_target(&self.target)
             .map_err(|error| target_changed_error(&self.target, error))?;
-        if target != self.target {
+        let directory = export_directory(&target)?;
+        if target != self.target || directory.id != self.directory_id {
             return Err("The export directory changed after selection".to_string());
         }
         crate::settings::atomic_export_checked(&target, content,
             self.selected.as_ref().map(|selected| &selected.metadata), || {
-                let (_, current) = export_target(&self.target)
+                let (resolved, current) = export_target(&self.target)
                     .map_err(|error| target_changed_error(&self.target, error))?;
+                if resolved != self.target || export_directory(&resolved)?.id != self.directory_id {
+                    return Err("The export directory changed after selection".into());
+                }
                 match (&self.selected, current) {
                     (None, None) => Ok(()),
                     (Some(selected), Some(current)) if same_target(&selected.metadata, &current)
@@ -187,6 +250,7 @@ impl MarkdownExports {
             return Ok(None);
         };
         let (target, existing) = export_target(&path)?;
+        let directory = export_directory(&target)?;
         let selected = existing.map(|metadata| -> Result<_, String> {
             #[cfg(windows)]
             let identity = target_identity(&target)?;
@@ -228,6 +292,7 @@ impl MarkdownExports {
             token.clone(),
             Arc::new(PendingExport {
                 target,
+                directory_id: directory.id,
                 selected,
                 expires_at: now + EXPORT_LIFETIME,
                 remote,
@@ -355,6 +420,41 @@ mod tests {
             let before = fs::read(&path).ok();
             assert!(exports.take(&token).unwrap().write("export").unwrap_err().contains("changed after selection"));
             assert_eq!(fs::read(&path).ok(), before);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn export_directory_pin_prevents_renames_only_during_publication() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let parent = scratch.path("selected");
+        let moved = scratch.path("moved");
+        fs::create_dir(&parent).unwrap();
+        let pin = export_directory(&parent.join("report.md")).unwrap();
+        assert!(fs::rename(&parent, &moved).is_err());
+        drop(pin);
+        fs::rename(&parent, &moved).unwrap();
+    }
+
+    #[test]
+    fn new_destination_rejects_a_replaced_parent_or_redirected_directory() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let other = scratch.path("other");
+        fs::create_dir(&other).unwrap();
+        for kind in ["redirect", "replace"] {
+            let parent = scratch.path(kind);
+            fs::create_dir(&parent).unwrap();
+            let exports = MarkdownExports::default();
+            let token = exports.authorize(Some(parent.join("new.md")), None).unwrap().unwrap();
+            fs::rename(&parent, scratch.path(&format!("original-{kind}"))).unwrap();
+            if kind == "redirect" {
+                assert!(crate::plugins::test_support::create_dir_link(&parent, &other));
+            } else {
+                fs::create_dir(&parent).unwrap();
+            }
+            let result = exports.take(&token).unwrap().write("report");
+            assert!(result.is_err(), "published to {kind} directory");
+            assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
         }
     }
 
@@ -563,7 +663,8 @@ mod tests {
         assert!(export_target(&child.join("../report.md")).is_err());
         #[cfg(windows)]
         for name in ["CON.md", "con .abc.md", "Nul.txt", "LPT².md", "CoM1.notes.md",
-                     "bad*.md", "a.md:stream.md", "CONOUT$.txt"] {
+                     "bad*.md", "a.md:stream.md", "CONOUT$.txt", "com¹ .md", "a:stream.txt",
+                     "nul .part.md", "Lpt9.notes.txt", "conin$.md"] {
             assert!(export_target(&scratch.path(name)).is_err(), "{name}");
         }
     }

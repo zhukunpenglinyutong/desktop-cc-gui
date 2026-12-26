@@ -3561,6 +3561,29 @@ describe("Claude parked send ownership", () => {
     expect(get().composerAttachments[key]?.pastedTexts).toEqual(largePaste);
   });
 
+  it.each([0, 1])("counts UTF-8 references and CRLF exactly at the 2 MiB retry budget + %i byte", async extra => {
+    const inserted = mention + " ";
+    const encoder = new TextEncoder();
+    const available = 2 * 1024 * 1024 - encoder.encode(mention + inserted).length + extra;
+    const original = "😀\r\n".repeat(Math.floor(available / 6)) + "a".repeat(available % 6);
+    expect(encoder.encode(mention + inserted + original)).toHaveLength(2 * 1024 * 1024 + extra);
+    const payload = { [mention]: { inserted, original } };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    await expect(get().send(mention, [], { pastedTexts: payload })).resolves.toBe(true);
+    if (extra) {
+      await expect(get().resendLastUser(key)).resolves.toBe(false);
+      expect(get().bySession[key].error).toBe(i18n.t("chat.longPasteReattach"));
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await expect(get().resendLastUser(key)).resolves.toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(ipc.sendMessage).mock.lastCall?.[0].pastedTexts?.[mention].original === original).toBe(true);
+  });
+
   it("retires the previous paste after a successful non-paste send", async () => {
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
       handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());

@@ -122,7 +122,12 @@ function markdownBlocks(text: string) {
   const code: { start: number; end: number }[] = [];
   let close = "";
   if (!/(?:\x60{3}|~{3}|<(?:[!?]|script|pre|style|textarea))/i.test(text)) return { code, close };
-  const events = postprocess(parse().document().write(preprocess()(text, undefined, true)));
+  // A turn starts after a heading or blank line in the exported document.
+  // Consume the preprocessor's document start separately so it won't strip
+  // a literal U+FEFF from the turn and shift every source offset by one.
+  const chunks = preprocess();
+  chunks("\n");
+  const events = postprocess(parse().document().write(chunks(text, undefined, true)));
   let finalFence = false;
   for (const [direction, token] of events) {
     if (direction !== "enter") continue;

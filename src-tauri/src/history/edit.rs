@@ -925,7 +925,9 @@ pub(crate) fn same_export_file(path: &Path, file: &File) -> std::io::Result<bool
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        let current = OpenOptions::new().access_mode(0).open(path)?;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let current = OpenOptions::new().access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
         Ok(windows_file_identity(file)? == windows_file_identity(&current)?)
     }
     #[cfg(not(any(unix, windows)))]
@@ -1187,6 +1189,20 @@ pub(crate) fn replace_existing_if_unchanged_macos(
 }
 
 #[cfg(windows)]
+fn check_export_backup_name(path: &Path) -> std::io::Result<()> {
+    // ReplaceFileW silently overwrites its backup argument. An occupied
+    // recovery name belongs to another writer, even if it is a broken link.
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Export backup already exists: {}", path.display()),
+        )),
+    }
+}
+
+#[cfg(windows)]
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path, path: &Path, expected: &Metadata, expected_hash: &str, staged: &StagedExport,
 ) -> Result<(), ReplaceExistingError> {
@@ -1201,6 +1217,7 @@ pub(crate) fn replace_existing_if_unchanged(
         .map_err(|error| replacement_error(std::io::Error::other(error), Some(temp)))?;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
     let target_w = wide(path); let staged_w = wide(temp); let backup_w = wide(&displaced);
+    check_export_backup_name(&displaced).map_err(|e| replacement_error(e, None))?;
     if unsafe { ReplaceFileW(target_w.as_ptr(), staged_w.as_ptr(), backup_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
         let error = std::io::Error::last_os_error();
         // ReplaceFileW can fail after moving the original into its backup.
@@ -1209,15 +1226,18 @@ pub(crate) fn replace_existing_if_unchanged(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound);
         return Err(replacement_error(error, preserved.then_some(displaced.as_path())));
     }
+    // The forward replacement consumes temp. Both rollback paths need its
+    // name again, and neither may overwrite a file created there since.
+    let rollback = || {
+        check_export_backup_name(temp)?;
+        if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), staged_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
     if let Err(error) = verify_published_export(path, staged) {
-        let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(temp);
-        return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
-            if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
+        return rollback_after_publication_failure(temp, path, error, &staged.sha256, rollback);
     }
     let matched = destination_matches(&displaced, expected, expected_hash).and_then(|matches| {
         if !matches {
@@ -1230,11 +1250,8 @@ pub(crate) fn replace_existing_if_unchanged(
     if matches!(&matched, Ok(true)) {
         std::fs::remove_file(&displaced).map_err(|e| replacement_error(e, Some(&displaced)))
     } else {
-        // Forward replacement consumed temp. Reuse its recorded path for the
-        // rejected export so the caller's common stage cleanup handles it.
-        let target_w = wide(path); let backup_w = wide(&displaced); let rejected_w = wide(temp);
-        if unsafe { ReplaceFileW(target_w.as_ptr(), backup_w.as_ptr(), rejected_w.as_ptr(), 1, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
-            return Err(replacement_error(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {}", displaced.display(), std::io::Error::last_os_error())), Some(&displaced)));
+        if let Err(error) = rollback() {
+            return Err(replacement_error(std::io::Error::other(format!("export conflict; displaced target preserved at {}: {error}", displaced.display())), Some(&displaced)));
         }
         verify_rolled_back_stage(temp, path, &staged.sha256)?;
         match matched {
