@@ -19,5 +19,11 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src"]
+  "include": [
+    "src",
+    "tests/browser/send-follow.tsx",
+    "tests/browser/tail-pin.tsx",
+    "tests/browser/thinking-layout.tsx",
+    "tests/browser/touch-scroll-follow.tsx"
+  ]
 }

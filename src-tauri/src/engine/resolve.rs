@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use tokio::process::Command;
 
+#[cfg(any(windows, test))]
+mod windows_codex;
+
 /// `npm config get prefix` probing is a blocking spawn; a process-level cache
 /// (30s TTL) keeps repeated detection rounds from re-probing. Worst-case
 /// staleness after a fresh CLI install is one TTL.
@@ -291,12 +294,11 @@ fn build_windows_extra_search_paths(
         }
         // User-scoped Node.js installs (common when not installed to Program Files).
         let programs_root = local_app_data.join("Programs");
+        // Keep the stable installer path even if Programs is created during
+        // this cache interval. The actual file is checked at resolution time.
+        paths.push(programs_root.join("OpenAI").join("Codex").join("bin"));
         if programs_root.is_dir() {
             paths.push(programs_root.join("nodejs"));
-            // Official OpenAI Codex Windows installer layout:
-            // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe. The installer
-            // only appends to User PATH, which a stale-PATH GUI process misses.
-            paths.push(programs_root.join("OpenAI\\Codex\\bin"));
             if let Ok(entries) = std::fs::read_dir(&programs_root) {
                 for entry in entries.flatten() {
                     let candidate = entry.path();
@@ -576,14 +578,14 @@ fn prefer_windows_executable_variant(path: PathBuf) -> PathBuf {
     };
     for preferred_ext in ["cmd", "exe", "bat", "com", "ps1"] {
         let candidate = parent.join(format!("{file_name}.{preferred_ext}"));
-        if candidate.exists() {
+        if candidate.is_file() {
             return candidate;
         }
     }
     path
 }
 
-fn upgrade_executable_variant(path: PathBuf) -> PathBuf {
+pub(super) fn upgrade_executable_variant(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         prefer_windows_executable_variant(path)
@@ -648,6 +650,16 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
+#[cfg(windows)]
+pub(crate) fn is_desktop_codex(bin: &str) -> bool {
+    windows_codex::is_bundled(Path::new(bin))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_desktop_codex(_bin: &str) -> bool {
+    false
+}
+
 /// Find a CLI binary using the `which` crate over PATH + the well-known
 /// install dirs. On Windows the known dirs are checked for `<name>.<ext>`
 /// directly first (more reliable than PATH/PATHEXT), and any extensionless
@@ -664,7 +676,15 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
 
     #[cfg(windows)]
     {
-        for search_path in cached_extra_search_paths() {
+        let extra = cached_extra_search_paths();
+        if name.eq_ignore_ascii_case("codex") {
+            let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let custom_parent = custom_bin.and_then(|bin| Path::new(bin).parent()).map(Path::to_owned);
+            let dirs = extra.into_iter().chain(custom_parent).chain(std::env::split_paths(&path));
+            return windows_codex::find(local.as_deref(), dirs);
+        }
+        for search_path in extra {
             for ext in ["cmd", "exe", "bat", "com", "ps1"] {
                 let candidate = search_path.join(format!("{name}.{ext}"));
                 if candidate.exists() {
@@ -694,13 +714,13 @@ pub(crate) fn resolve_launchable_cli_binary(name_or_path: &str) -> String {
         return String::new();
     }
     let path = Path::new(trimmed);
-    if path.exists() {
-        return strip_verbatim(upgrade_executable_variant(path.to_path_buf()))
-            .to_string_lossy()
-            .into_owned();
-    }
-    let looks_like_path = path.is_absolute() || trimmed.contains('/') || trimmed.contains('\\');
-    if looks_like_path {
+    // A same-named directory in the launcher's cwd is not a CLI override.
+    if path.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+        if path.is_file() {
+            return strip_verbatim(upgrade_executable_variant(path.to_path_buf()))
+                .to_string_lossy()
+                .into_owned();
+        }
         return trimmed.to_string();
     }
     find_cli_binary(trimmed, None)
@@ -1086,14 +1106,13 @@ mod tests {
 
     #[test]
     fn windows_extra_search_paths_cover_openai_codex_installer() {
-        // The Programs dir must exist for the installer path to be pushed;
-        // emulate %LOCALAPPDATA% with a temp dir.
+        // Emulate an existing installation under %LOCALAPPDATA%/Programs.
         let temp = std::env::temp_dir().join(format!("ccgui-openai-codex-{}", std::process::id()));
         let programs = temp.join("Programs");
         std::fs::create_dir_all(&programs).expect("create Programs dir");
 
         let paths = build_windows_extra_search_paths(None, None, Some(&temp), None, None);
-        let expected = programs.join("OpenAI\\Codex\\bin");
+        let expected = programs.join("OpenAI").join("Codex").join("bin");
         assert!(
             paths.iter().any(|p| p == &expected),
             "missing {} in {paths:?}",

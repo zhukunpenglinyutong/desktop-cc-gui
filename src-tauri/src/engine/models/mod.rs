@@ -572,7 +572,7 @@ pub async fn list_engine_models(
     };
     resolve_local_catalog_with(engine_ref, &cache_key, force, |last_good| async move {
         Ok(match engine_ref {
-            "codex" => cached(codex_catalog().await),
+            "codex" => cached(codex_catalog(bin_ref).await),
             "kimi" => cached(kimi_catalog().await),
             "grok" => cached((grok_catalog(), true)),
             "claude" => cached((claude_catalog(), true)),
@@ -824,10 +824,8 @@ fn flatten_llm_models(catalog: &serde_json::Value) -> Vec<EngineModel> {
     models
 }
 
-async fn codex_catalog() -> (EngineCatalog, bool) {
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = super::engine_bin(&settings, "codex");
-    if let Ok(mut models) = codex::run_codex_debug_models(&bin).await {
+async fn codex_catalog(bin: &str) -> (EngineCatalog, bool) {
+    if let Ok(mut models) = codex::run_codex_debug_models(bin).await {
         if !models.is_empty() {
             let configured = codex::codex_config_model();
             // The explicit CLI setting overrides its catalog default (e.g.

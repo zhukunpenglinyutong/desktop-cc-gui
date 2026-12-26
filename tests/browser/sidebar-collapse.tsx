@@ -80,12 +80,23 @@ function Harness() {
         const rowContainer = row.parentElement;
         const region = rowContainer?.nextElementSibling?.querySelector<HTMLElement>("div[aria-hidden]");
         if (!region) throw new Error("child disclosure region missing");
+        // A reload can restore the expanded row from the previous run.
+        if (row.getAttribute("aria-expanded") === "true") {
+          await sample(region, () => row.click(), "worktree thread A");
+        }
+        const finalWorktree = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
+        if (!finalWorktree) throw new Error("final worktree row missing");
+        // v1.3.0 at the default UI font size, without the optional group + button.
+        const headerHeight = header.parentElement?.getBoundingClientRect().height;
+        const rowHeight = rowContainer?.getBoundingClientRect().height;
+        const rowStep = finalWorktree.getBoundingClientRect().top - row.getBoundingClientRect().top;
+        if (headerHeight !== 26 || rowHeight !== 28 || rowStep !== 30) {
+          throw new Error(`Worktrees layout: header ${headerHeight}px, row ${rowHeight}px, row step ${rowStep}px`);
+        }
         const expansion = await sample(region, () => row.click(), "worktree thread A");
         if (!expansion.content.at(-1)) throw new Error("child threads missing after expand");
         const archive = document.querySelector<HTMLButtonElement>("#sidebar-archived-tab");
         if (!archive) throw new Error("archived header missing");
-        const finalWorktree = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
-        if (!finalWorktree) throw new Error("final worktree row missing");
         if (finalWorktree.getAttribute("aria-expanded") !== "true") finalWorktree.click();
         await new Promise((r) => setTimeout(r, 300));
         const scroll = document.querySelector<HTMLElement>("#sidebar-workspaces-panel");

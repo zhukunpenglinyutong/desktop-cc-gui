@@ -89,6 +89,10 @@ describe("McpServerSection", () => {
     expect(container.textContent).toContain("http://127.0.0.1:14300/mcp");
     expect(container.textContent).toContain("••••••••9f3c");
     expect(container.textContent).not.toContain(TOKEN);
+    expect([...container.querySelectorAll("code")].map((row) => row.textContent)).toEqual([
+      "open_pr_worktree", "create_worktree", "start_session", "send_message", "wait_session", "stop_session",
+    ]);
+    expect(container.textContent).toContain("base_ref");
   });
 
   it("copies the config with the token under the ccgui key", async () => {

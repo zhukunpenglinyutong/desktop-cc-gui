@@ -35,10 +35,12 @@ if (typeof HTMLDialogElement.prototype.showModal !== "function") {
   };
 }
 
-const keydown = (init: KeyboardEventInit) => {
+const keydown = (init: KeyboardEventInit, target: EventTarget = window) => {
+  const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
   act(() => {
-    window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }));
+    target.dispatchEvent(event);
   });
+  return event;
 };
 
 const typeQuery = (input: HTMLInputElement, value: string) => {
@@ -56,6 +58,11 @@ const openPalette = () => keydown({ key: "k", metaKey: true });
 // The native <dialog> stays mounted across open/close; its `open` property
 // is the observable open state.
 const dialog = () => document.querySelector("dialog");
+const cancelDialog = () => {
+  const event = new Event("cancel", { cancelable: true });
+  act(() => { dialog()!.dispatchEvent(event); });
+  return event;
+};
 const optionTexts = () =>
   [...document.querySelectorAll('[role="option"]')].map((el) => el.textContent);
 
@@ -142,6 +149,82 @@ describe("CommandPalette", () => {
 
     keydown({ key: "Enter" });
     expect(run).toHaveBeenCalledTimes(1);
+    expect(dialog()!.open).toBe(false);
+  });
+
+  it.each([
+    { isComposing: true, keyCode: 229 },
+    { isComposing: true },
+    { isComposing: false, keyCode: 229 },
+  ])("leaves candidate keys to the IME with %o", (flags) => {
+    const runs = [vi.fn(), vi.fn(), vi.fn()];
+    runs.forEach((run, i) => {
+      register({ id: `test:ime${i}`, title: () => `Runnable ${i}`, run });
+    });
+    openPalette();
+    const input = document.querySelector("input")!;
+    typeQuery(input, "runnable");
+    keydown({ key: "ArrowDown" }, input);
+    for (const key of ["ArrowDown", "ArrowUp", "Enter", "Escape"]) {
+      const event = keydown({ key, ...flags }, input);
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.querySelector('[aria-selected="true"]')?.textContent).toBe("Runnable 1");
+      expect(dialog()!.open).toBe(true);
+    }
+    for (const run of runs) expect(run).not.toHaveBeenCalled();
+    keydown({ key: "Enter" }, input);
+    expect(runs[1]).toHaveBeenCalledTimes(1);
+    expect(dialog()!.open).toBe(false);
+  });
+
+  it("tracks composition across unmarked keydowns and resumes immediately after commit", () => {
+    const run = vi.fn();
+    register({ id: "test:ime", title: () => "Runnable", run });
+    openPalette();
+    const input = document.querySelector("input")!;
+    typeQuery(input, "runnable");
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    expect(keydown({ key: "Enter", keyCode: 13 }, input).defaultPrevented).toBe(false);
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    expect(keydown({ key: "Enter", keyCode: 229 }, input).defaultPrevented).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    keydown({ key: "Enter" }, input);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels native dialog dismissal for IME Escape, then honors a new Escape", () => {
+    openPalette();
+    const input = document.querySelector("input")!;
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    expect(keydown({ key: "Escape" }, input).defaultPrevented).toBe(false);
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", bubbles: true }));
+    expect(cancelDialog().defaultPrevented).toBe(true);
+    expect(dialog()!.open).toBe(true);
+    keydown({ key: "Escape" }, input);
+    expect(dialog()!.open).toBe(false);
+  });
+
+  it("does not swallow an unrelated native cancel if IME Escape produced no cancel", async () => {
+    openPalette();
+    const input = document.querySelector("input")!;
+    keydown({ key: "Escape", keyCode: 229 }, input);
+    input.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", bubbles: true }));
+    await new Promise((resolve) => window.setTimeout(resolve, 0));
+    expect(cancelDialog().defaultPrevented).toBe(false);
+    expect(dialog()!.open).toBe(false);
+  });
+
+  it("drops unfinished composition when the palette closes and reopens", () => {
+    openPalette();
+    const input = document.querySelector("input")!;
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    keydown({ key: "Escape", isComposing: true }, input);
+    keydown({ key: "k", metaKey: true });
+    expect(dialog()!.open).toBe(false);
+    openPalette();
+    expect(dialog()!.open).toBe(true);
+    keydown({ key: "Escape" }, input);
     expect(dialog()!.open).toBe(false);
   });
 

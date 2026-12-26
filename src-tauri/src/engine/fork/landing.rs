@@ -112,7 +112,7 @@ mod artifact_tests {
         std::fs::write(&source, &bytes).unwrap();
 
         let dest = dir.join("branch.jsonl");
-        copy_plain_jsonl_prefix(&source, &dest, usize::MAX, |_| false).unwrap();
+        copy_plain_jsonl_prefix("claude", &source, &dest, usize::MAX, |_| false).unwrap();
 
         let mut expected = Vec::new();
         expected.extend_from_slice(b"{\"type\":\"x\"}\n");
@@ -226,6 +226,7 @@ pub(super) fn source_dir(source_path: &Path) -> Result<&Path, String> {
 /// 逐引擎不同，故意不统一**——Claude 逐行改 `sessionId`，Codex 只改第一条
 /// `session_meta`（见两个 `*_rewrite_identity` 的注释）。
 pub(super) fn copy_plain_jsonl_prefix(
+    engine: &str,
     source_path: &Path,
     dest: &Path,
     keep_records: usize,
@@ -240,8 +241,7 @@ pub(super) fn copy_plain_jsonl_prefix(
         return Err(format!("分支转录本路径已被占用: {}", dest.display()));
     }
 
-    let file = std::fs::File::open(source_path).map_err(|e| format!("打开源转录本失败: {e}"))?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = crate::history::open_line_reader(engine, source_path)?;
     use std::io::{BufRead, Write};
     let mut out = std::fs::OpenOptions::new()
         .write(true)
@@ -284,7 +284,7 @@ pub(super) fn copy_plain_jsonl_prefix(
             let rewritten: Vec<u8> = match std::str::from_utf8(&buffer) {
                 // 非 UTF-8：原样搬（无法解析 JSON，也就无从改写身份）。
                 Err(_) => buffer.clone(),
-                Ok(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
                     Ok(mut value) => {
                         if rewrite_identity(&mut value) {
                             serde_json::to_string(&value)
@@ -350,16 +350,16 @@ pub(super) fn claude_copy_prefix(
     keep_records: usize,
 ) -> Result<PathBuf, String> {
     let dest = claude_derive_landing(source_path, target_session_id)?;
-    copy_plain_jsonl_prefix(source_path, &dest, keep_records, |value| {
+    copy_plain_jsonl_prefix("claude", source_path, &dest, keep_records, |value| {
         claude_rewrite_identity(value, target_session_id)
     })
 }
 
 
-/// Codex 的前缀复制：明文 JSONL 按行搬，身份只改**第一条** `session_meta`
+/// Codex 的前缀复制：按解压后行号写出明文 JSONL，身份只改**第一条** `session_meta`
 /// （见 `codex_rewrite_identity`）。落盘位置与命名见 `codex_branch_path`。
 ///
-/// `discovery.rs` 的 `codex_candidates()` 只收 `rollout-*.jsonl`（按
+/// `discovery.rs` 的 `codex_candidates()` 只收 `rollout-*.jsonl[.zst]`（按
 /// `starts_with("rollout-")` 判断），写成 `<新id>.jsonl` 会被自己的扫描器永久忽略——
 /// 登记时也就拿不到路径、分支页签读不到历史。
 ///
@@ -373,6 +373,7 @@ pub(super) fn codex_copy_prefix(
     target_session_id: &str,
     keep_records: usize,
 ) -> Result<PathBuf, String> {
+    let _guard = crate::history::codex_image_budget::read_guard(source_path)?;
     let dest = codex_branch_path(source_path, target_session_id, chrono::Local::now())?;
     // 日期目录按需新建；回滚只删文件、**故意**留下可能空着的日期目录：Codex 自己也会
     // 建同样的目录，这里删它可能与 Codex 正要在其中写新 rollout 的那一刻撞上。
@@ -380,7 +381,7 @@ pub(super) fn codex_copy_prefix(
         std::fs::create_dir_all(dir).map_err(|e| format!("创建分支会话目录失败: {e}"))?;
     }
     let rewritten = std::cell::Cell::new(false);
-    copy_plain_jsonl_prefix(source_path, &dest, keep_records, |value| {
+    copy_plain_jsonl_prefix("codex", source_path, &dest, keep_records, |value| {
         if rewritten.get() || !codex_rewrite_identity(value, target_session_id) {
             return false;
         }

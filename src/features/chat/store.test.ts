@@ -1,3 +1,4 @@
+import { deriveEditedFiles } from "./components/agent-task-steps";
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
@@ -117,6 +118,38 @@ function engineDeps(): EngineEventDeps {
     upsertSessionMeta: () => {},
   };
 }
+
+describe("thinking preferences during startup", () => {
+  beforeEach(resetStore);
+
+  it.each([true, false])("keeps a newer default of %s while the engine list is loading", async (value) => {
+    const engines = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listEngines>>>();
+    vi.mocked(ipc.listEngines).mockReturnValueOnce(engines.promise);
+    vi.mocked(ipc.getAppSettings).mockResolvedValueOnce({
+      ...await ipc.getAppSettings(), thinkingDefaultCollapsed: !value, thinkingAutoCollapse: false,
+    });
+    useChatStore.setState({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true });
+    const ready = useChatStore.getState().init();
+    useChatStore.getState().setThinkingDefaultCollapsed(true);
+    useChatStore.getState().setThinkingDefaultCollapsed(value);
+    engines.resolve([]);
+    await ready;
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(value);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(false);
+  });
+
+  it("loads the saved default while keeping a newer end-of-turn preference", async () => {
+    vi.mocked(ipc.getAppSettings).mockResolvedValueOnce({
+      ...await ipc.getAppSettings(), thinkingDefaultCollapsed: true, thinkingAutoCollapse: true,
+    });
+    useChatStore.setState({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true });
+    const ready = useChatStore.getState().init();
+    useChatStore.getState().setThinkingAutoCollapse(false);
+    await ready;
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(true);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(false);
+  });
+});
 
 describe("joining a running session during history loading", () => {
   beforeEach(resetStore);
@@ -676,7 +709,7 @@ describe("stop during an in-flight send", () => {
     expect(vi.mocked(ipc.interruptSession)).not.toHaveBeenCalledWith("run-9");
 
     resolveSend({ runId: "run-9", sessionId: null });
-    await sending;
+    expect(await sending).toBe(false);
 
     // sendPrompt saw the interrupted flag once the ids materialized and
     // killed the run that Stop could not reach.
@@ -779,6 +812,29 @@ describe("compactContext and refreshSessionUsage", () => {
     await useChatStore.getState().refreshSessionUsage(key);
     expect(useChatStore.getState().bySession[key].usage).toEqual(latest);
   });
+
+  it.each(["CCGUI_CODEX_HISTORY_RECOVERY_FAILED", Error("CCGUI_CODEX_HISTORY_RECOVERY_FAILED")])(
+    "keeps draft, attachments and queue when Codex history recovery fails (%s)", async error => {
+      const tab = { engine: "codex", sessionId: "torn", workspacePath: WS };
+      const key = "codex/torn";
+      useChatStore.setState({ active: tab, openTabs: [tab], composerAttachments: {},
+        bySession: { [key]: { ...EMPTY_SESSION } } });
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        useChatStore.getState().queueMessage("later", [], undefined, tab);
+        throw error;
+      });
+      await useChatStore.getState().send("recover me", ["paste.png"]);
+      const state = useChatStore.getState();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(state.bySession[key].queue.map(item => item.text)).toEqual(["later"]);
+      expect(state.bySession[key].streaming).toBe(false);
+      expect(state.bySession[key].messages).toHaveLength(0);
+      expect(state.drafts[key]).toBe("recover me");
+      expect(state.composerAttachments[key].images).toEqual(["paste.png"]);
+      expect(state.bySession[key].error).toContain("Codex");
+      expect(state.bySession[key].error).not.toContain("CCGUI_");
+    },
+  );
 
   it("refreshes an existing session before sending without waiting for history", async () => {
     const tab = { engine: "codex", sessionId: "before-send", workspacePath: WS };
@@ -1325,6 +1381,51 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     customTitle: null,
   });
 
+  it.each(["init", "refreshSessions", "refreshEngines"] as const)(
+    "keeps the synchronized Codex name when an older %s snapshot arrives last",
+    async (action) => {
+      const original = { ...meta("thread", "旧名"), engine: "codex" };
+      const pending = Promise.withResolvers<SessionMeta[]>();
+      vi.mocked(ipc.listSessions)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([{ ...original, title: "新标题😀" }]);
+      const older = useChatStore.getState()[action]();
+      await useChatStore.getState().refreshSessions();
+      pending.resolve([original]);
+      await older;
+      expect(useChatStore.getState().sessions.map((s) => s.title)).toEqual(["新标题😀"]);
+    },
+  );
+
+  it.each(["init", "refreshEngines"] as const)(
+    "a late %s cannot hide newly enabled Codex sessions",
+    async (action) => {
+      const codex = { id: "codex", available: true, enabled: true, supportsImages: true, permissions: [] };
+      const pending = Promise.withResolvers<SessionMeta[]>();
+      vi.mocked(ipc.listSessions)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce([{ ...meta("thread", "新标题"), engine: "codex" }]);
+      vi.mocked(ipc.listEngines)
+        .mockResolvedValueOnce([{ ...codex, enabled: false }])
+        .mockResolvedValueOnce([codex]);
+      const older = useChatStore.getState()[action]();
+      await useChatStore.getState().refreshEngines();
+      pending.resolve([]);
+      await older;
+      expect(useChatStore.getState().engines).toEqual([codex]);
+      expect(useChatStore.getState().sessions.map((s) => s.title)).toEqual(["新标题"]);
+    },
+  );
+
+  it("preserves the current session list on a partial engine refresh", async () => {
+    const current = { ...meta("thread", "current"), engine: "codex" };
+    useChatStore.setState({ sessions: [current] });
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...current, title: "partial" }]);
+    vi.mocked(ipc.listArchivedSessions).mockRejectedValueOnce(new Error("unavailable"));
+    await useChatStore.getState().refreshEngines();
+    expect(useChatStore.getState().sessions).toEqual([current]);
+  });
+
   it.each(["none", "end", "empty", "double", "middle", "new-request"])(
     "merges a Pi reply exactly once when the first history page arrives late (%s)",
     async (mode) => {
@@ -1437,6 +1538,39 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     expect(session.messages.map(m => m.text)).toEqual(["past", "partial"]);
     expect(session).toMatchObject({ streaming: false, loading: false, error: "session failed" });
   });
+
+  it.each(["starts", "receipts", "late", "interleaved"])(
+    "reconciles one Codex patch with its per-file updates (%s)", async (order) => {
+      const event = { engine: "codex", sessionId: "patch-" + order, runId: "patch-run-" + order };
+      const page = Promise.withResolvers<SessionPage>();
+      vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+      const loading = useChatStore.getState().selectSession(event.engine, event.sessionId, WS);
+      const args = "*** Begin Patch\n*** Update File: a.md\n*** Add File: b.md\n*** End Patch";
+      const base = { role: "tool", text: "apply_patch" };
+      const start = (i: number) => ({ ...base, toolCallId: "codex:file:call:1:" + i, args: { path: i ? "b.md" : "a.md" } });
+      const ok = { ...start(0), patch: true, result: { status: "completed", details: { path: "a.md", diff: "+x" } } };
+      const rejected = { ...start(1), patch: true, result: { status: "declined", isError: true } };
+      let seq = 0;
+      const send = (...data: ReturnType<typeof start>[]) => handleEngineEvents(
+        data.map(item => ({ ...event, seq: ++seq, kind: "message" as const, data: item })), engineDeps());
+      if (order === "starts" || order === "interleaved") send(start(0), start(1));
+      if (order === "receipts") send(rejected, ok);
+      if (order === "interleaved") send(rejected);
+      page.resolve({ messages: [
+        { role: "user", text: "edit", ts: null, seq: 4 },
+        { ...base, args, toolCallId: "call:1", ts: null, seq: 5 },
+      ], nextBefore: null, subagentHistory: [] });
+      await loading;
+      if (order === "late") send(start(0), start(1));
+      if (order !== "receipts") send(rejected, ok, ok);
+      const rows = useChatStore.getState().bySession["codex/" + event.sessionId].messages;
+      expect(rows).toHaveLength(2);
+      expect(rows[1]).toMatchObject({ seq: 5, toolCallId: "call:1", args });
+      expect(deriveEditedFiles(rows, WS)).toEqual(["a.md"]);
+      expect(JSON.stringify(rows[1].result)).toContain("declined");
+      runRouting.delete(event.runId);
+    },
+  );
 
   it("keeps the live tool and subsequent patches when the initial snapshot arrives", async () => {
     const event = { engine: "codex", sessionId: "observed-tool", runId: "tool-history-run" };
@@ -2028,7 +2162,7 @@ describe("reloadSession on a session that still shows as running", () => {
         });
         const answer = Promise.withResolvers<string[]>();
         vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
-        let sending: Promise<void> | undefined;
+        let sending: Promise<boolean> | undefined;
         try {
           if (when === "before") {
             sending = useChatStore.getState().send("Replacement", []);
@@ -3742,6 +3876,51 @@ describe("Claude parked send ownership", () => {
     expect(get().bySession[key].historyEvicted).toBe(true);
   });
 
+  it.each(["before", "after", "queued"])("recovers oversized early replies on error (%s ACK / successor)", async timing => {
+    const event = { ...tab, runId: "large-error-" + timing };
+    const failure = { ...event, seq: 1, kind: "error" as const, data: "disconnected" };
+    const meta = { ...tab, title: "existing", updatedAt: 1, messageCount: 1 };
+    useChatStore.setState({ sessions: [meta] as SessionMeta[] });
+    const page = vi.mocked(ipc.loadSessionPage);
+    const reloads = () => page.mock.calls.filter(call => call[4] === true);
+    page.mockClear().mockResolvedValue({
+      messages: [{ seq: 1, role: "assistant", text: "补回的回答🙂", ts: null }],
+      nextBefore: null, subagentHistory: [],
+    });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...event, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
+        ...(timing === "before" ? [failure] : []),
+      ], engineDeps());
+      return { runId: event.runId, sessionId: event.sessionId };
+    });
+    await get().send("local", []);
+    if (timing !== "before") {
+      expect(get().bySession[key].historyEvicted).toBe(true);
+      expect(reloads()).toHaveLength(0);
+      const deps = engineDeps();
+      if (timing === "queued") {
+        deps.drainQueue = () => {
+          routeRun("queued-recovery", key);
+          useChatStore.setState(s => ({
+            streamingByKey: { [key]: true },
+            bySession: { [key]: { ...s.bySession[key], streaming: true } },
+          }));
+        };
+      }
+      handleEngineEvents([failure, failure], deps);
+      if (timing === "queued") {
+        await Promise.resolve();
+        expect(reloads()).toHaveLength(0);
+        handleEngineEvents([{ ...event, runId: "queued-recovery", seq: 2, kind: "done", data: {} }], engineDeps());
+      }
+    }
+    await vi.waitFor(() => expect(get().bySession[key].historyEvicted).toBe(false));
+    expect(reloads()).toHaveLength(1);
+    expect(get().bySession[key].messages.at(-1)?.text).toBe("补回的回答🙂");
+    if (timing !== "queued") expect(get().bySession[key].error).toBe("disconnected");
+  });
+
   it("reloads history after done when oversized early events arrived before ACK", async () => {
     const e = { ...tab, runId: "large-still-streaming" };
     const meta = {
@@ -3752,6 +3931,7 @@ describe("Claude parked send ownership", () => {
       updatedAt: new Date().toISOString(),
       messageCount: 1,
     };
+    const originalReload = get().reloadSession;
     const reloadSession = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ sessions: [meta] as never, reloadSession });
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
@@ -3771,6 +3951,7 @@ describe("Claude parked send ownership", () => {
     expect(get().bySession[key].streaming).toBe(false);
     expect(reloadSession).toHaveBeenCalledTimes(1);
     expect(reloadSession).toHaveBeenCalledWith(meta);
+    useChatStore.setState({ reloadSession: originalReload });
   });
 
   it("preserves alternating early thinking and text beyond the old event cap", async () => {
