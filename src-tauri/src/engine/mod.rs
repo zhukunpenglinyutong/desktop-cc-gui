@@ -507,7 +507,9 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
                     crate::settings::validate_bin_override(custom).is_ok()
                 }
                 _ if *id == "codex" && codex_bin_from_home(&settings).is_some() => true,
-                _ => resolve::find_cli_binary(cli_binary_name(id), None).is_some(),
+                // Startup waits for this list. A CLI that only a still-running
+                // link scan can find arrives with SEARCH_PATHS_CHANGED_EVENT.
+                _ => resolve::find_known_cli_binary(cli_binary_name(id)).is_some(),
             };
             EngineInfo {
                 id: id.to_string(),
