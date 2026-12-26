@@ -2843,7 +2843,7 @@ describe("session://selection-changed emissions", () => {
     }
   });
 
-  it("follows a default-channel edit made outside the picker (Settings)", async () => {
+  it("reports and sends B's own default after a channel edit outside the picker", async () => {
     useChatStore.setState({ activeEngine: "omp", providers: { omp: "chan-a" } });
     useChatStore.getState().startNewChat(WS);
     const changed = watch(SESSION_SELECTION_CHANGED_TOPIC);
@@ -2855,11 +2855,15 @@ describe("session://selection-changed emissions", () => {
       await useChatStore.getState().refreshEngines();
 
       expect(changed.seen).toEqual([
-        { engine: "omp", sessionId: null, provider: "chan-b", model: "kimi-k3" },
+        { engine: "omp", sessionId: null, provider: "chan-b", model: null },
       ]);
       expect(retained()).toEqual([
-        { engine: "omp", sessionId: null, provider: "chan-b", model: "kimi-k3" },
+        { engine: "omp", sessionId: null, provider: "chan-b", model: null },
       ]);
+      await useChatStore.getState().send("after settings change", []);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        providerId: "chan-b", model: null,
+      }));
     } finally {
       changed.dispose();
     }

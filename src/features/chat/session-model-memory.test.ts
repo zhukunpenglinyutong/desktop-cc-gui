@@ -84,6 +84,48 @@ describe("a session's provider and model memory", () => {
   });
 
   const baseline = { ...meta("old-model"), provider: "A", modelStamp: "9007199254740992" };
+
+  it.each(["refreshSessions", "refreshEngines"] as const)("ignores a %s snapshot predating a successful channel switch", async (method) => {
+    await chooseModel();
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const reading = useChatStore.getState()[method]();
+    try {
+      await useChatStore.getState().setProvider("omp", "B");
+    } finally {
+      list.resolve([{ ...baseline, title: "updated transcript" }]);
+      await reading;
+    }
+    const state = useChatStore.getState();
+    expect(state.sessions[0]).toMatchObject({ title: "updated transcript", provider: "B", model: "" });
+    await state.send("after switch", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
+  });
+
+  it("treats absent and null provider fields as the same unbound snapshot during a switch", async () => {
+    await chooseModel("chosen", { ...baseline, provider: undefined });
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const reading = useChatStore.getState().refreshSessions();
+    try {
+      await useChatStore.getState().setProvider("omp", "B");
+    } finally {
+      list.resolve([{ ...baseline, provider: null }]);
+      await reading;
+    }
+    const state = useChatStore.getState();
+    expect(state.sessions[0]).toMatchObject({ provider: "B", model: "" });
+    await state.send("after switch", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
+  });
+
+  it("uses a whitelist repair for a bound session even before its saved model refreshes", async () => {
+    await chooseModel("removed");
+    const state = useChatStore.getState();
+    state.resetTabModel(state.active!, "allowed", "A");
+    await state.send("after repair", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "A", model: "allowed" }));
+  });
   async function chooseModel(model = "new-model", saved: SessionMeta = baseline) {
     const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
     useChatStore.setState({

@@ -191,6 +191,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     models: {},
     workspaceModels: readWorkspaceModels(),
     providers: {},
+    providerRevisions: {},
     threadLimit: 10,
     workspaceGroups: [],
     workspaceAliases: {},

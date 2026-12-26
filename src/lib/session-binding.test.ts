@@ -25,6 +25,14 @@ beforeEach(async () => {
 });
 
 describe("first session provider binding", () => {
+  it("sends the expected owner even when clearing the saved selector", async () => {
+    invoke.mockResolvedValue(undefined);
+    await ipc.rememberSessionModel("codex", "s", "", "A");
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("remember_session_model", {
+      engine: "codex", sessionId: "s", model: "", providerId: "A",
+    });
+  });
+
   it("passes the insert-only contract and preserves the boolean result", async () => {
     invoke.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
 

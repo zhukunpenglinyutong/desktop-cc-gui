@@ -68,6 +68,9 @@ export interface ChatStore {
    *  that never recorded one fall back to this; spawn injects env, never
    *  writes the CLI's own config file. */
   providers: Record<string, string>;
+  /** Only local edits advance these counters. Overlapping config reads
+   *  must not mistake each other's results for a newer user choice. */
+  providerRevisions: Record<string, number>;
   /** Max sessions listed per workspace in the sidebar, persisted in app settings. */
   threadLimit: number;
   /** Sidebar workspace groups, persisted in app settings. The assignment

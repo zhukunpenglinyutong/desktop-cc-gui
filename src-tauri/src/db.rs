@@ -395,26 +395,59 @@ impl Db {
         model: &str,
         now: i64,
     ) -> Result<(), String> {
-        Self::write_session_model(&self.0.lock(), engine, session_id, model, now)
+        Self::write_session_model(&self.0.lock(), engine, session_id, model, now, false)?;
+        Ok(())
     }
 
+    /// A client may still see the previous channel while its session list is
+    /// refreshing. Check ownership under the same write lock as the upsert.
+    pub fn remember_model_for_provider(
+        &self,
+        engine: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        model: &str,
+        now: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.0.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let matches: bool = tx
+            .query_row(
+                "SELECT ?3 IS (SELECT provider_id FROM session_providers
+                                WHERE engine=?1 AND session_id=?2)",
+                rusqlite::params![engine, session_id, provider],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let written =
+            matches && Self::write_session_model(&tx, engine, session_id, model, now, false)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(written)
+    }
+
+    // Compare timestamps only within one channel. A delayed switch must
+    // replace both the old selector and its stamp, or a newer write by the
+    // previous owner could block the first valid pick on the new channel.
     fn write_session_model(
         conn: &Connection,
         engine: &str,
         session_id: &str,
         model: &str,
         now: i64,
-    ) -> Result<(), String> {
-        conn.execute(
+        replace_owner: bool,
+    ) -> Result<bool, String> {
+        let written = conn.execute(
             "INSERT INTO session_models(engine, session_id, model, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(engine, session_id) DO UPDATE
                 SET model=excluded.model, updated_at=excluded.updated_at
-              WHERE excluded.updated_at >= session_models.updated_at",
-            rusqlite::params![engine, session_id, model, now],
+              WHERE ?5 OR excluded.updated_at >= session_models.updated_at",
+            rusqlite::params![engine, session_id, model, now, replace_owner],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(written != 0)
     }
 
     /// Remember the reasoning effort a session ran, beside its model. The
@@ -465,7 +498,7 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
         if reset_model && written != 0 {
-            Self::write_session_model(&tx, engine, session_id, "", now)?;
+            Self::write_session_model(&tx, engine, session_id, "", now, true)?;
         }
         tx.commit().map_err(|e| e.to_string())
     }
@@ -495,7 +528,14 @@ impl Db {
             != 0;
         if inserted {
             if let Some(model) = model {
-                Self::write_session_model(&tx, engine, session_id, model, now)?;
+                Self::write_session_model(&tx, engine, session_id, model, now, true)?;
+            } else {
+                // An unbound legacy session may have a model from an old default.
+                tx.execute(
+                    "DELETE FROM session_models WHERE engine=?1 AND session_id=?2",
+                    rusqlite::params![engine, session_id],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -1645,6 +1685,120 @@ mod tests {
         assert!(db
             .bind_session_provider_if_absent("claude", "s1", "chan-b", None, 20)
             .unwrap());
+    }
+
+    #[test]
+    fn session_provider_rejects_stale_writers_and_resets_even_a_later_old_model() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let db = Db::open_at(&path).unwrap();
+        let other = Db::open_at(&path).unwrap();
+        assert!(db
+            .bind_session_provider_if_absent("omp", "s", "A", None, 10)
+            .unwrap());
+        assert!(db
+            .remember_model_for_provider("omp", "s", Some("A"), "old", 30)
+            .unwrap());
+        other
+            .remember_session_provider("omp", "s", "B", 20, true)
+            .unwrap();
+        assert!(!db
+            .remember_model_for_provider("omp", "s", Some("A"), "late", 40)
+            .unwrap());
+        assert!(!db
+            .remember_model_for_provider("omp", "s", None, "unbound", 50)
+            .unwrap());
+        let read = || -> (String, String) {
+            db.read()
+                .query_row(
+                    "SELECT provider_id, model FROM session_providers
+                     JOIN session_models USING(engine, session_id)",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(read(), ("B".into(), "".into()));
+        // A's write at 30 acquired the lock before the switch at 20.
+        // B's own first pick at 25 must still beat that switch.
+        assert!(other
+            .remember_model_for_provider("omp", "s", Some("B"), "first-b", 25)
+            .unwrap());
+        assert_eq!(read(), ("B".into(), "first-b".into()));
+        assert!(!other
+            .remember_model_for_provider("omp", "s", Some("B"), "stale-b", 24)
+            .unwrap());
+        assert_eq!(read(), ("B".into(), "first-b".into()));
+        assert!(other
+            .remember_model_for_provider("omp", "s", Some("B"), "chosen", 60)
+            .unwrap());
+        other
+            .0
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_reset BEFORE UPDATE ON session_models
+                 BEGIN SELECT RAISE(ABORT, 'reset rejected'); END;",
+            )
+            .unwrap();
+        let error = other
+            .remember_session_provider("omp", "s", "C", 70, true)
+            .unwrap_err();
+        assert!(error.contains("reset rejected"));
+        assert_eq!(read(), ("B".into(), "chosen".into()));
+    }
+
+    #[test]
+    fn session_provider_first_bind_without_a_model_retires_the_unbound_selector() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        assert!(db
+            .remember_model_for_provider("omp", "s", None, "legacy", 10)
+            .unwrap());
+        assert!(db
+            .bind_session_provider_if_absent("omp", "s", "B", None, 20)
+            .unwrap());
+        let model: Option<String> = db
+            .read()
+            .query_row(
+                "SELECT m.model FROM session_providers p
+                 LEFT JOIN session_models m USING(engine, session_id)
+                 WHERE p.engine='omp' AND p.session_id='s' AND p.provider_id='B'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(model, None);
+    }
+
+    #[test]
+    fn session_provider_concurrent_first_bind_has_one_owner_and_one_matching_model() {
+        let scratch = Scratch::new();
+        let path = scratch.path("app.db");
+        let a = Db::open_at(&path).unwrap();
+        let b = Db::open_at(&path).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let bind = |db: &Db, channel: &str| {
+            barrier.wait();
+            db.bind_session_provider_if_absent("omp", "s", channel, Some(channel), 10)
+                .unwrap()
+        };
+        let (won_a, won_b) = std::thread::scope(|s| {
+            let first = s.spawn(|| bind(&a, "A"));
+            let second = bind(&b, "B");
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(won_a, won_b);
+        let saved: (String, String) = a
+            .read()
+            .query_row(
+                "SELECT provider_id, model FROM session_providers
+                 JOIN session_models USING(engine, session_id)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let winner = if won_a { "A" } else { "B" };
+        assert_eq!(saved, (winner.into(), winner.into()));
     }
 
     #[test]

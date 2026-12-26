@@ -1910,8 +1910,8 @@ export const ipc = {
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */
-  rememberSessionModel: (engine: string, sessionId: string, model: string) =>
-    invoke<void>("remember_session_model", { engine, sessionId, model }),
+  rememberSessionModel: (engine: string, sessionId: string, model: string, providerId?: string) =>
+    invoke<void>("remember_session_model", { engine, sessionId, model, providerId }),
   /** Remember the reasoning level a session ran, so reopening it — here, in
    *  another window, or on the phone — keeps that level. */
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>

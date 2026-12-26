@@ -1055,6 +1055,9 @@ function onSession(
   identityOnly = false,
 ) {
   const nativeId = event.data as string;
+  const state = deps.get();
+  const routedSession = state.bySession[key];
+  if (!activeRunOwnsEvent(routedSession, event.runId)) return;
   // Init can arrive after this event: SessionStart hooks emit
   // `system/hook_started` (with a session_id) before `system/init`, and the
   // backend records the advertised command list only when init is parsed.
@@ -1070,9 +1073,6 @@ function onSession(
   // Resolve the workspace from the tab that owns this key — not from the
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
-  const state = deps.get();
-  const routedSession = state.bySession[key];
-  if (!activeRunOwnsEvent(routedSession, event.runId)) return;
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -1135,11 +1135,11 @@ function onSession(
   if (launch?.activeProvider) {
     // A different client may already have bound this id. Its model and
     // channel must win together, including when the launch used a default.
-    void ipc.bindSessionProviderIfAbsent(event.engine, nativeId, launch.activeProvider, sentModel)
-      .then(inserted => {
-        if (!inserted) return deps.get().refreshSessions();
-      })
-      .catch(error => deps.set(() => ({ actionError: errorText(error) })));
+    const provider = launch.activeProvider;
+    void (async () => {
+      const inserted = await ipc.bindSessionProviderIfAbsent(event.engine, nativeId, provider, sentModel);
+      if (!inserted) await deps.get().refreshSessions();
+    })().catch(error => deps.set(() => ({ actionError: errorText(error) })));
   } else if (sentModel) {
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
@@ -1527,6 +1527,9 @@ function onError(
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
+          // A terminal error without a native id leaves a retryable row,
+          // not a live launch to detach on the next channel change.
+          ...(ownsActiveRun && !continuing ? { pendingRunId: undefined } : {}),
           activeRunId: ownsActiveRun || (!continuing && cur.resumedRunId === event.runId)
             ? undefined
             : cur.activeRunId,
@@ -1584,7 +1587,7 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
     return i18n.t("chat.qoderModelIdUnsupported");
   }
-  return message;
+  return errorText(message);
 }
 
 /**

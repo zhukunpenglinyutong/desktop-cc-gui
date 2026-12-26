@@ -44,6 +44,30 @@ export interface TabDeps {
   sessionEnded?: (engine: string, sessionId: string, workspacePath: string) => void;
 }
 
+/** Both a user pick and an authoritative whitelist repair must outrank
+ * the saved native selector until the next write is observed. */
+export function nativeModelPick(state: ChatStore, tab: ActiveSession, model: string) {
+  const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+  const current = state.bySession[key] ?? EMPTY_SESSION;
+  const meta = state.sessions.find(row => row.engine === tab.engine && row.sessionId === tab.sessionId);
+  return {
+    sessions: state.sessions,
+    bySession: {
+      ...state.bySession,
+      [key]: {
+        ...current,
+        ...(!current.streaming ? { requestedModel: model } : {}),
+        localModelPick: {
+          provider: sessionProvider(state, tab) ?? null,
+          model,
+          baseModel: meta?.model ?? null,
+          baseStamp: meta?.modelStamp ?? null,
+        },
+      },
+    },
+  };
+}
+
 /** Private tab helpers other action groups use (lifecycle closes tabs on
  * archive/delete, workspaces drop the reopen cache of a removed root). */
 export interface TabHelpers {
@@ -381,9 +405,9 @@ export function createTabActions(
       const matches = (tab: ActiveSession) =>
         sameTab(tab, target.engine, target.sessionId, target.workspacePath);
       const tab = state.active && matches(state.active) ? state.active : state.openTabs.find(matches);
-      if (tab && tab.model === target.model && tab.model !== model &&
+      if (tab && tab.model === target.model && sessionLaunchModel(state, tab) !== model &&
           sessionProvider(state, tab) === provider) {
-        stampTab(tab, { model });
+        stampTab(tab, { model }, tab.sessionId ? nativeModelPick(state, tab, model) : undefined);
       }
     },
     removeTab,

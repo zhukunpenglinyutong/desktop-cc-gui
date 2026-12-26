@@ -265,15 +265,16 @@ pub async fn remember_session_model(
     engine: String,
     session_id: String,
     model: String,
+    provider_id: Option<String>,
 ) -> Result<(), String> {
-    if model.trim().is_empty() {
-        return Ok(());
+    if let Some(id) = provider_id.as_deref() {
+        validate_provider_binding(&engine, &session_id, id)?;
     }
     let now = crate::db::next_write_stamp();
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        db.remember_session_model(&engine, &session_id, &model, now)
+        db.remember_model_for_provider(&engine, &session_id, provider_id.as_deref(), &model, now)
     })
     .await
     .map_err(|e| e.to_string())??;

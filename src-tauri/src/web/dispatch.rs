@@ -370,6 +370,7 @@ struct RememberModelArgs {
     engine: String,
     session_id: String,
     model: String,
+    provider_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1111,6 +1112,7 @@ pub(super) async fn dispatch(
                 a.engine,
                 a.session_id,
                 a.model,
+                a.provider_id,
             )
             .await)
         }
@@ -1643,6 +1645,17 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_write_preserves_the_expected_provider_and_accepts_legacy_args() {
+        let mut args = serde_json::json!({"engine":"omp", "sessionId":"s", "model":""});
+        let legacy: RememberModelArgs = parse_args(&args).unwrap();
+        assert_eq!(legacy.provider_id, None);
+        args["providerId"] = serde_json::json!("A");
+        let bound: RememberModelArgs = parse_args(&args).unwrap();
+        assert_eq!(bound.provider_id.as_deref(), Some("A"));
+        assert_eq!(bound.model, "");
+    }
 
     #[test]
     fn remote_access_management_is_refused_with_a_desktop_only_error() {

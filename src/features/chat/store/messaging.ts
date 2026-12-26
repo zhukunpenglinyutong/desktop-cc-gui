@@ -172,7 +172,12 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; preparing: boolean; runId: string }>();
+  const pendingSends = new Map<string, {
+    cancelled: boolean;
+    preparing: boolean;
+    runId: string;
+    withdrawPreparation: () => void;
+  }>();
   function pendingSendForKey(key: string) {
     // During beforeTurn, an existing session has neither a native run route
     // nor pendingRunId yet. The send is already indexed by its session key,
@@ -275,7 +280,8 @@ export function createMessagingActions(
       session => session.engine === engine && session.sessionId === id,
     )?.provider;
     const storedProviderBefore = tab.sessionId ? storedProvider(tab.sessionId) : undefined;
-    const model = sessionLaunchModel(state, tab) || null;
+    const selector = sessionLaunchModel(state, tab);
+    const model = selector || null;
     async function bindFirstProvider(sessionId: string, providerId: string) {
       // Another window can commit a switch before its session refresh reaches
       // us. Only the winning insert may write the initial model.
@@ -293,8 +299,11 @@ export function createMessagingActions(
     // is what a restart or another client reads back (see
     // ipc.rememberSessionModel). First bindings carry the model at ACK or
     // native session adoption instead.
-    if (model && tab.sessionId && (!provider || storedProviderBefore === provider)) {
-      void ipc.rememberSessionModel(engine, tab.sessionId, model).catch(() => {});
+    if (selector !== undefined && tab.sessionId && (!provider || storedProviderBefore === provider)) {
+      const write = provider
+        ? ipc.rememberSessionModel(engine, tab.sessionId, selector, provider)
+        : ipc.rememberSessionModel(engine, tab.sessionId, selector);
+      void write.catch(error => set({ actionError: errorText(error) }));
     }
     const effort =
       resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
@@ -326,7 +335,11 @@ export function createMessagingActions(
         } };
       });
     }
-    const pendingSend = { cancelled: false, preparing: true, runId: hookRunId };
+    // Restore the old draft and queue before the replacement can move this
+    // key to a native session. The old hook may still be waiting at that point.
+    const previous = pendingSends.get(key);
+    if (previous?.preparing) previous.withdrawPreparation();
+    const pendingSend = { cancelled: false, preparing: true, runId: hookRunId, withdrawPreparation };
     pendingSends.set(key, pendingSend);
     if (!tab.sessionId) {
       set((s) => {
@@ -386,7 +399,7 @@ export function createMessagingActions(
     if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
-    function withdrawUnsent(target: string) {
+    function withdrawUnsent(target: string, draftKey = target) {
       if (pendingSend.cancelled || !optimisticRow) return;
       const state = get();
       const session = state.bySession[target];
@@ -398,18 +411,43 @@ export function createMessagingActions(
         }),
       });
       if (options?.onStarted) return; // Host prompts never belong to the composer.
-      state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
+      state.setDraft(draftKey, [composerText, state.drafts[draftKey]].filter(Boolean).join("\n"));
       if (images.length) {
-        state.setComposerAttachments(target, mergeAttachments(
-          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+        state.setComposerAttachments(draftKey, mergeAttachments(
+          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[draftKey] ?? EMPTY_ATTACHMENTS,
         ));
+      }
+    }
+
+    function withdrawPreparation() {
+      // A channel change may have parked this launch before a new send
+      // superseded it. No IPC ran, so no terminal event will retire it.
+      const detached = `launch:${hookRunId}:${key}`;
+      if (get().bySession[detached]?.pendingRunId === hookRunId) {
+        withdrawUnsent(detached, key);
+        set(s => {
+          const bySession = { ...s.bySession };
+          const original = bySession[detached];
+          if (!original || original.pendingRunId !== hookRunId) return {};
+          delete bySession[detached];
+          if (original.queue.length && bySession[key]) {
+            bySession[key] = { ...bySession[key], queue: [...original.queue, ...bySession[key].queue] };
+          }
+          return {
+            bySession,
+            streamingByKey: setSessionFlag(s.streamingByKey, detached, false),
+            retryingByKey: setSessionFlag(s.retryingByKey, detached, false),
+          };
+        });
+      } else {
+        withdrawUnsent(key);
       }
     }
 
     function abandonedDuringPreparation() {
       if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
       releaseUnacked();
-      withdrawUnsent(key);
+      if (pendingSend.cancelled) withdrawPreparation();
       if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
       return true;
     }
@@ -525,9 +563,6 @@ export function createMessagingActions(
         if (provider && storedProviderBefore == null && storedProviderNow == null &&
             sessionProvider(get(), tab) === provider) {
           void bindFirstProvider(tab.sessionId, provider);
-        } else if (storedProviderNow && storedProviderNow !== provider &&
-            get().bySession[key]?.activeRunId === requestedRunId) {
-          patchSession(set, key, { activeProvider: storedProviderNow });
         }
       }
       confirmPromptContributions(promptContributions);
@@ -545,8 +580,12 @@ export function createMessagingActions(
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         const ownerKey = runRouting.get(requestedRunId);
-        if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === requestedRunId) {
-          patchSession(set, ownerKey, { computerUseRunId: result.runId });
+        if (ownerKey && get().bySession[ownerKey]?.activeRunId === requestedRunId) {
+          patchSession(set, ownerKey, {
+            activeRunId: result.runId,
+            ...(get().bySession[ownerKey].computerUseRunId === requestedRunId
+              ? { computerUseRunId: result.runId } : {}),
+          });
         }
         runRouting.delete(requestedRunId);
         untrackRun(requestedRunId);
@@ -587,8 +626,7 @@ export function createMessagingActions(
           sourceSession.activeRunId !== result.runId) return false;
       const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
       const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
-      const pending = get().bySession[sourceKey];
-      const stillPending = evictedPending || pending !== undefined;
+      const stillPending = evictedPending || ownsPendingTab || sourceSession?.pendingRunId === hookRunId;
       if (result.sessionId && !tab.sessionId
           && sourceKey !== sessionKey(engine, result.sessionId, tab.workspacePath)
           && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {

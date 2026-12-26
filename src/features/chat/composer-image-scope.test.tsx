@@ -179,10 +179,10 @@ describe("composer attachments are scoped to their session", () => {
     expect(container.textContent).toContain("remote-choice");
     await act(async () => footerState.onSubmit?.("remote question"));
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: "remote-choice" }));
-    remote.enabled = false;
   });
 
   afterEach(() => {
+    remote.enabled = false;
     act(() => root.unmount());
     container.remove();
     useChatStore.setState({

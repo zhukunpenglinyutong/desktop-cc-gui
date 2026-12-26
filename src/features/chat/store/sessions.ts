@@ -50,6 +50,7 @@ import {
 } from "@/features/plugins/runtime/session-source";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { canonicalProvider, isRemoteWorkspace, outstandingModelPick, sessionSelection } from "./selection";
+import { defaultProviderUpdates } from "./preferences";
 import {
   dispatchSessionClosed,
   dispatchSessionRestored,
@@ -89,20 +90,35 @@ function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[]): ActiveS
   return workspacePath === tab.workspacePath ? tab : { ...tab, workspacePath };
 }
 
-/** A later scan may contain an older model write even after a pick was
- * confirmed. Only retain the model fields, never the older transcript. */
-function preserveNewerModels(rows: SessionMeta[], previous: SessionMeta[]) {
-  const saved = new Map<string, SessionMeta>();
-  for (const row of previous) {
-    if (row.modelStamp != null) saved.set(sessionKey(row.engine, row.sessionId, row.workspacePath), row);
+/** Config reads are ordered by request id. A successful local edit also
+ * invalidates earlier reads for that engine, even after an A → B → A edit. */
+function refreshedProviders(
+  state: ChatStore,
+  providers: ChatStore["providers"],
+  atStart: ChatStore["providerRevisions"],
+) {
+  for (const engine of Object.keys(providers)) {
+    if (atStart[engine] !== state.providerRevisions[engine]) providers[engine] = state.providers[engine];
   }
-  if (!saved.size) return rows;
+  return providers;
+}
+
+/** A read started before a channel switch can return the previous binding
+ * after the switch succeeded. Keep newer selectors, still accept transcript edits. */
+function preserveNewerSelections(rows: SessionMeta[], previous: SessionMeta[], atStart: SessionMeta[]) {
+  const keyOf = (row: SessionMeta) => sessionKey(row.engine, row.sessionId, row.workspacePath);
+  const saved = new Map(previous.map(row => [keyOf(row), row]));
+  const initial = previous === atStart ? undefined : new Map(atStart.map(row => [keyOf(row), row.provider ?? null]));
   return rows.map(row => {
-    if (row.modelStamp == null) return row;
-    const prior = saved.get(sessionKey(row.engine, row.sessionId, row.workspacePath));
+    const key = keyOf(row);
+    const prior = saved.get(key);
+    if (initial && prior?.provider != null && prior.provider !== row.provider &&
+        initial.get(key) === (row.provider ?? null)) {
+      return { ...row, provider: prior.provider, model: prior.model, modelStamp: prior.modelStamp };
+    }
     if (prior?.modelStamp == null || prior.modelStamp === row.modelStamp ||
         canonicalProvider(prior.provider) !== canonicalProvider(row.provider) ||
-        BigInt(prior.modelStamp) <= BigInt(row.modelStamp)) return row;
+        (row.modelStamp != null && BigInt(prior.modelStamp) <= BigInt(row.modelStamp))) return row;
     return { ...row, model: prior.model, modelStamp: prior.modelStamp };
   });
 }
@@ -1124,9 +1140,12 @@ export function createSessionActions(
           wideLayout: settings.chatWideLayout ?? false,
         });
       }
+      const { providerRevisions } = get();
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {
-          if (config && request >= appliedEngines) set({ providers: engineCurrents(config) });
+          if (config && request >= appliedEngines) {
+            set(s => ({ providers: refreshedProviders(s, engineCurrents(config), providerRevisions) }));
+          }
         })
         .catch(() => {});
       if (activeTab) activateTab(activeTab);
@@ -1134,6 +1153,7 @@ export function createSessionActions(
 
     refreshSessions: async () => {
       const request = ++listRequest;
+      const atStart = get().sessions;
       const [sessions, external, archivedSessions] = await Promise.all([
         ipc.listSessions().catch(() => null),
         listExternalSessionMetas(),
@@ -1143,8 +1163,8 @@ export function createSessionActions(
       appliedList = request;
       const archivedSessionKeys = archivedKeyMap(archivedSessions);
       const merged = withoutArchived(
-        preserveNewerModels(
-          mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)), get().sessions,
+        preserveNewerSelections(
+          mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)), get().sessions, atStart,
         ),
         archivedSessionKeys,
       );
@@ -1215,6 +1235,7 @@ export function createSessionActions(
 
     refreshEngines: async () => {
       const request = ++listRequest;
+      const { sessions: atStart, providerRevisions } = get();
       const [engines, sessions, external, archivedSessions, config] = await Promise.all([
         ipc.listEngines().catch(() => null),
         ipc.listSessions().catch(() => null),
@@ -1231,11 +1252,20 @@ export function createSessionActions(
         const keys = useList
           ? archivedKeyMap(archivedSessions)
           : s.archivedSessionKeys;
-        const providers = config ? engineCurrents(config) : s.providers;
+        const providers = config ? refreshedProviders(s, engineCurrents(config), providerRevisions) : s.providers;
+        const changed = new Set<string>();
+        if (config) {
+          for (const engine of Object.keys(providers)) {
+            if (s.providers[engine] !== undefined &&
+                canonicalProvider(providers[engine]) !== canonicalProvider(s.providers[engine])) {
+              changed.add(engine);
+            }
+          }
+        }
         let selection: Partial<ChatStore> = {};
         if (useList) {
-          const merged = preserveNewerModels(
-            mergeExternalSessions(sessions, external, s.workspaces.map((w) => w.path)), s.sessions,
+          const merged = preserveNewerSelections(
+            mergeExternalSessions(sessions, external, s.workspaces.map((w) => w.path)), s.sessions, atStart,
           );
           const bySession = { ...s.bySession };
           const reconcileTab = reconcileSessionSelections({ ...s, providers }, merged, bySession);
@@ -1253,8 +1283,8 @@ export function createSessionActions(
         }
         return {
           engines,
-          providers,
           ...selection,
+          ...defaultProviderUpdates({ ...s, ...selection }, providers, changed),
           archivedSessionKeys: keys,
           ...dropArchivedAttachments(s, keys),
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),

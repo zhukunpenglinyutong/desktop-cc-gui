@@ -129,6 +129,7 @@ function resetStore() {
     streamingByKey: {},
     unseen: {},
     drafts: {},
+    composerAttachments: {},
     refreshSessionUsage: vi.fn(async () => {}),
   });
 }
@@ -160,6 +161,110 @@ describe("messaging r4 regressions", () => {
   });
 
   beforeEach(resetStore);
+
+  it("keeps the original image and text on a provider switch after a terminal error without a native id", async () => {
+    resetPendingChat();
+    await useChatStore.getState().setProvider("claude", "C");
+    await useChatStore.getState().send("retry text", ["original.png"]);
+    const key = sessionKey("claude", null, WS);
+    const first = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+    deliver!([ev(first.runId!, "error", 1, "CCGUI_PROVIDER_NOT_FOUND: C", null)]);
+    expect(useChatStore.getState().bySession[key].error).toBe(i18n.t("chat.channelMissing", { id: "C" }));
+    useChatStore.getState().setDraft(key, "next draft");
+    await useChatStore.getState().setProvider("claude", "B");
+    expect(sentPrompts()).toEqual(["retry text"]);
+    expect(useChatStore.getState().drafts[key]).toBe("next draft");
+    expect(await useChatStore.getState().resendLastUser(key)).toBe(true);
+    expect(sentPrompts()).toEqual(["retry text", "retry text"]);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[1][0]).toMatchObject({
+      providerId: "B", imagePaths: ["original.png"], model: null,
+    });
+  });
+
+  it("Send Now releases a backend-assigned run id on an existing session", async () => {
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "native-run", sessionId: SESSION_ID });
+    const { item } = await sendFirstAndQueueSecond();
+    expect(await useChatStore.getState().sendQueuedNow(item.id)).toBe(true);
+    expect(sentPrompts()).toEqual(["first", "second"]);
+    expect(queueOf()).toEqual([]);
+  });
+
+  it("a late native ACK after a terminal error cannot move the retryable row off B", async () => {
+    resetPendingChat();
+    const key = sessionKey("claude", null, WS);
+    const ack = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      await ack.promise;
+      return { runId: runId!, sessionId: "failed-native" };
+    });
+    const sending = useChatStore.getState().send("original", ["one.png"]);
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      const first = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+      deliver!([ev(first.runId!, "error", 1, "failed", null)]);
+      await useChatStore.getState().setProvider("claude", "B");
+    } finally {
+      ack.resolve();
+      await sending;
+    }
+    expect(useChatStore.getState().bySession[key]?.messages[0]?.text).toBe("original");
+    expect(await useChatStore.getState().resendLastUser(key)).toBe(true);
+    expect(sentPrompts()).toEqual(["original", "original"]);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[1][0]).toMatchObject({
+      providerId: "B", imagePaths: ["one.png"], sessionId: null,
+    });
+  });
+
+  it.each([null, "replacement-id"])("restores a superseded preparation even if the replacement got session id %s", async sessionId => {
+    resetPendingChat();
+    const preparation = Promise.withResolvers<void>();
+    const beforeTurn = vi.fn().mockReturnValueOnce(preparation.promise);
+    const dispose = registerTurnHooks("test.channel-preparation", { beforeTurn });
+    const store = useChatStore.getState();
+    const pending = sessionKey("claude", null, WS);
+    const first = store.send("first", ["first.png"]);
+    try {
+      await vi.waitFor(() => expect(beforeTurn).toHaveBeenCalledOnce());
+      store.queueMessage("queued", ["queued.png"]);
+      await store.setProvider("claude", "B");
+      store.setDraft(pending, "next draft");
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId }));
+      await store.send("replacement", []);
+    } finally {
+      preparation.resolve();
+      dispose();
+      await first;
+    }
+    const key = sessionKey("claude", sessionId, WS);
+    expect(sentPrompts()).toEqual(["replacement"]);
+    expect(useChatStore.getState().streamingByKey).toEqual({ [key]: true });
+    expect(useChatStore.getState().drafts).toEqual({ [key]: "first\nnext draft" });
+    expect(useChatStore.getState().composerAttachments[key]?.images).toEqual(["first.png"]);
+    expect(queueOf(key)).toMatchObject([{ text: "queued", images: ["queued.png"] }]);
+    expect(useChatStore.getState().bySession[key].messages.map(m => m.text)).toEqual(["replacement"]);
+  });
+
+  it("keeps the running provider and selector together when B refreshes before the A ACK", async () => {
+    const ack = Promise.withResolvers<void>();
+    useChatStore.setState({ sessions: [sessionMeta("A", "a-model")] });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      await ack.promise;
+      return { runId: runId!, sessionId: SESSION_ID };
+    });
+    const sending = useChatStore.getState().send("on A", []);
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([sessionMeta("B", "b-model")]);
+      await useChatStore.getState().refreshSessions();
+    } finally {
+      ack.resolve();
+      await sending;
+    }
+    expect(useChatStore.getState().bySession[KEY]).toMatchObject({
+      streaming: true, activeProvider: "A", requestedModel: "a-model",
+    });
+    expect(ipc.rememberSessionModel).toHaveBeenCalledExactlyOnceWith("claude", SESSION_ID, "a-model", "A");
+  });
 
   it.each([
     { initial: "A", refreshFirst: true },
@@ -202,7 +307,8 @@ describe("messaging r4 regressions", () => {
       }
       ack.resolve();
       expect(await sending).toBe(true);
-      if (refreshFirst) expect(useChatStore.getState().bySession[KEY].activeProvider).toBe("B");
+      // The running turn remains A. The saved row owns the next turn.
+      if (refreshFirst) expect(useChatStore.getState().bySession[KEY].activeProvider).toBe("A");
       list.resolve();
       await refreshing;
       expect(saved).toMatchObject({ provider: "B", model: "model-B" });

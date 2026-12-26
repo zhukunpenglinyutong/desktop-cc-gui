@@ -177,6 +177,41 @@ describe("channel preference restore regressions", () => {
     expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "C", model: "c-model" }));
   });
 
+  it("drops A's cached default when a config refresh reports B after dismissal", async () => {
+    await failFirstLaunch();
+    useChatStore.getState().dismissSessionError(key);
+    vi.mocked(ipc.getCliConfig).mockResolvedValueOnce({ omp: { current: "B", providers: {} } } as never);
+    await useChatStore.getState().refreshEngines();
+    await useChatStore.getState().resendLastUser(key);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      providerId: "B", model: null, prompt: "first message", imagePaths: ["first.png"],
+    }));
+  });
+
+  it.each([false, true])("applies overlapping config reads in order unless a local edit intervened (edit %s)", async edit => {
+    await failFirstLaunch();
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getCliConfig>>>();
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getCliConfig>>>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const store = useChatStore.getState();
+    const older = store.refreshEngines();
+    const newer = store.refreshEngines();
+    try {
+      if (edit) await store.applyDefaultProvider("omp", "local");
+      first.resolve({ omp: { current: "B", providers: {} } } as never);
+      await older;
+      expect(useChatStore.getState().providers.omp).toBe(edit ? "local" : "B");
+    } finally {
+      first.resolve({} as never);
+      second.resolve({ omp: { current: "C", providers: {} } } as never);
+      await Promise.all([older, newer]);
+    }
+    await store.resendLastUser(key);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      providerId: edit ? "local" : "C", model: null, prompt: "first message", imagePaths: ["first.png"],
+    }));
+  });
+
   it("retargets a default-following failed pending tab", async () => {
     const tab = { engine: "omp", sessionId: null, workspacePath: WS, model: "a-model" };
     const key = sessionKey("omp", null, WS);

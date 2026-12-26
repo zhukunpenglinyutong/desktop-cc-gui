@@ -334,9 +334,10 @@ async function withDelayedSends(test: (send: DelayedSend) => Promise<void>) {
   }
 }
 
-it.each(["conflict", "failure"])("keeps provider and model writes atomic on a native binding %s", async (result) => {
+it.each(["conflict", "failure", "synchronous failure"])("keeps provider and model writes atomic on a native binding %s", async (result) => {
   const bind = vi.mocked(ipc.bindSessionProviderIfAbsent);
   if (result === "conflict") bind.mockResolvedValueOnce(false);
+  else if (result === "synchronous failure") bind.mockImplementationOnce(() => { throw new Error("binding failed"); });
   else bind.mockRejectedValueOnce(new Error("binding failed"));
   useChatStore.setState({ models: { codex: "requested" } });
   vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: null }));

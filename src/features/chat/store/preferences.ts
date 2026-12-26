@@ -14,7 +14,7 @@ import { canonicalProvider, isRemoteWorkspace, sessionProvider, usesEngineDefaul
 import { persistSettings } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
-import type { TabHelpers } from "./tabs";
+import { nativeModelPick, type TabHelpers } from "./tabs";
 
 /**
  * Preference actions: composer permission, service tiers, per-engine
@@ -27,6 +27,42 @@ export interface PreferenceDeps {
   get: StoreGet;
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
   stampTab: TabHelpers["stampTab"];
+}
+
+/** Settings edits and config reloads invalidate the same local selections.
+ * Reading another window's config must never write back to its settings. */
+export function defaultProviderUpdates(
+  state: ChatStore,
+  providers: ChatStore["providers"],
+  changed: Set<string>,
+): Partial<ChatStore> {
+  if (!changed.size) return { providers };
+  const models = { ...state.models };
+  for (const engine of changed) delete models[engine];
+  // A default belongs to all local workspaces. Tab bindings, not focus
+  // or a dismissible error banner, decide which attempts follow it.
+  const bySession = { ...state.bySession };
+  const retarget = (tab: ActiveSession) => {
+    if (!changed.has(tab.engine) || tab.sessionId !== null || tab.provider !== undefined ||
+        isRemoteWorkspace(state, tab.workspacePath)) return tab;
+    const key = sessionKey(tab.engine, null, tab.workspacePath);
+    const current = state.bySession[key];
+    if (current?.streaming || current?.pendingRunId) return tab;
+    if (current) bySession[key] = {
+      ...current,
+      activeModel: undefined,
+      requestedModel: undefined,
+      reportedModel: undefined,
+      activeProvider: undefined,
+      localModelPick: undefined,
+    };
+    return { ...tab, model: undefined, provider: undefined, launchId: undefined };
+  };
+  const openTabs = state.openTabs.map(retarget);
+  const activeIndex = state.active ? state.openTabs.indexOf(state.active) : -1;
+  const active = activeIndex >= 0 ? openTabs[activeIndex] : state.active && retarget(state.active);
+  persistTabs(openTabs, active);
+  return { providers, models, bySession, openTabs, active };
 }
 
 export function createPreferenceActions(
@@ -56,33 +92,13 @@ export function createPreferenceActions(
     const changed = canonicalProvider(previousId) !== canonicalProvider(id);
     set((state) => {
       const providers = { ...state.providers, [engine]: id };
-      if (!changed) return { providers };
-      const models = { ...state.models };
-      delete models[engine];
-      // A default belongs to all local workspaces. Tab bindings, not focus
-      // or a dismissible error banner, decide which attempts follow it.
-      const bySession = { ...state.bySession };
-      const retarget = (tab: ActiveSession) => {
-        if (tab.engine !== engine || tab.sessionId !== null || tab.provider !== undefined ||
-            isRemoteWorkspace(state, tab.workspacePath)) return tab;
-        const key = sessionKey(engine, null, tab.workspacePath);
-        const current = state.bySession[key];
-        if (current?.streaming || current?.pendingRunId) return tab;
-        if (current) bySession[key] = {
-          ...current,
-          activeModel: undefined,
-          requestedModel: undefined,
-          reportedModel: undefined,
-          activeProvider: undefined,
-          localModelPick: undefined,
-        };
-        return { ...tab, model: undefined, provider: undefined, launchId: undefined };
+      return {
+        ...defaultProviderUpdates(state, providers, new Set(changed ? [engine] : [])),
+        providerRevisions: {
+          ...state.providerRevisions,
+          [engine]: (state.providerRevisions[engine] ?? 0) + 1,
+        },
       };
-      const openTabs = state.openTabs.map(retarget);
-      const activeIndex = state.active ? state.openTabs.indexOf(state.active) : -1;
-      const active = activeIndex >= 0 ? openTabs[activeIndex] : state.active && retarget(state.active);
-      persistTabs(openTabs, active);
-      return { providers, models, bySession, openTabs, active };
     });
     if (changed) {
       await persistSettings((settings) => {
@@ -128,25 +144,7 @@ export function createPreferenceActions(
       const active = state.active;
       const provider = active?.engine === engine ? sessionProvider(state, active) : undefined;
       if (active?.engine === engine && active.sessionId) {
-        const key = sessionKey(engine, active.sessionId, active.workspacePath);
-        const current = state.bySession[key] ?? EMPTY_SESSION;
-        const meta = state.sessions.find(row => row.engine === engine && row.sessionId === active.sessionId);
-        stampTab(active, { model }, {
-          sessions: state.sessions,
-          bySession: {
-            ...state.bySession,
-            [key]: {
-              ...current,
-              ...(!current.streaming ? { requestedModel: model } : {}),
-              localModelPick: {
-                provider: provider ?? null,
-                model,
-                baseModel: meta?.model ?? null,
-                baseStamp: meta?.modelStamp ?? null,
-              },
-            },
-          },
-        });
+        stampTab(active, { model }, nativeModelPick(state, active, model));
       } else if (active?.engine === engine) {
         stampActiveTab({
           model,
