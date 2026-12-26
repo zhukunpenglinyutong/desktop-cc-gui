@@ -48,6 +48,7 @@ import {
   listExternalSessionMetas,
   setSessionSourcesChangedCallback,
 } from "@/features/plugins/runtime/session-source";
+import { isChatSurfaceInView, subscribeChatSurfaceReturn } from "../center-surfaces";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import {
@@ -566,7 +567,8 @@ export interface SessionDeps {
   ) => void;
   forgetClosedTab: (key: string) => void;
   drainQueue: (key: string) => void;
-  markUnseenIfBackground: (key: string) => void;
+  markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
+  clearVisibleUnseen?: () => void;
   /** 一轮结束后的复盘计数钩子（store.ts 接记忆模块）。 */
   turnSettled: (key: string) => void;
 }
@@ -955,6 +957,9 @@ export function createSessionActions(
       eventTeardowns.push(() =>
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
+      if (deps.clearVisibleUnseen) {
+        eventTeardowns.push(subscribeChatSurfaceReturn(deps.clearVisibleUnseen));
+      }
       const request = ++listRequest;
       const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
@@ -1103,12 +1108,14 @@ export function createSessionActions(
         const bySession = { ...s.bySession };
         const drafts = { ...s.drafts };
         const unseen = { ...s.unseen };
+        const unseenErrors = { ...s.unseenErrors };
         const streamingByKey = { ...s.streamingByKey };
         const retryingByKey = { ...s.retryingByKey };
         for (const key of Object.keys(archivedSessionKeys)) {
           delete bySession[key];
           delete drafts[key];
           delete unseen[key];
+          delete unseenErrors[key];
           delete streamingByKey[key];
           delete retryingByKey[key];
         }
@@ -1157,6 +1164,7 @@ export function createSessionActions(
           pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(archivedSessionKeys)),
           drafts,
           unseen,
+          unseenErrors,
           streamingByKey,
           retryingByKey,
           ...dropArchivedAttachments(s, archivedSessionKeys),
@@ -1282,7 +1290,10 @@ export function createSessionActions(
             : s.openTabs;
         if (openTabs !== s.openTabs) persistTabs(openTabs, tab);
         else if (s.active !== tab) persistActiveTab(tab);
-        const unseen = key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
+        const clearUnseen = isChatSurfaceInView();
+        const prevErrors = s.unseenErrors ?? {};
+        const unseen = clearUnseen && key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
+        const unseenErrors = clearUnseen && key in prevErrors ? omitKey(prevErrors, key) : s.unseenErrors;
         shouldDispatchRestored = !s.restoredSessionKeys[key];
         const restoredSessionKeys = shouldDispatchRestored
           ? { ...s.restoredSessionKeys, [key]: true as const }
@@ -1291,6 +1302,7 @@ export function createSessionActions(
           openTabs === s.openTabs &&
           s.active === tab &&
           unseen === s.unseen &&
+          unseenErrors === s.unseenErrors &&
           s.activeEngine === engine &&
           bySession === s.bySession &&
           restoredSessionKeys === s.restoredSessionKeys
@@ -1301,6 +1313,7 @@ export function createSessionActions(
           openTabs,
           active: tab,
           unseen,
+          unseenErrors,
           activeEngine: engine,
           ...(bySession !== s.bySession ? { bySession } : {}),
           ...(restoredSessionKeys !== s.restoredSessionKeys
@@ -1333,6 +1346,7 @@ export function createSessionActions(
       patchSession(set, key, {
         loading: true,
         error: null,
+        historyLoadFailed: false,
         historyReadId: readId,
         ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
       });
@@ -1357,6 +1371,7 @@ export function createSessionActions(
           subagentHistory: page.subagentHistory,
           nextBefore: page.nextBefore,
           loading: false,
+          historyLoadFailed: false,
           // A late snapshot must not replace a newer live error or usage report.
           usage: current.usage !== (existing?.usage ?? null)
             ? current.usage
@@ -1387,7 +1402,12 @@ export function createSessionActions(
         });
       } catch (error) {
         if (ownsRead(key, readId)) {
-          patchSession(set, key, { loading: false, historyReceipts: undefined, error: get().bySession[key].error ?? String(error) });
+          patchSession(set, key, {
+            loading: false,
+            historyReceipts: undefined,
+            historyLoadFailed: true,
+            error: get().bySession[key].error ?? String(error),
+          });
         }
       }
     },
@@ -1668,6 +1688,7 @@ export function createSessionActions(
           drafts,
           ...dropComposerState(s, [key]),
           unseen: omitKey(s.unseen, key),
+          unseenErrors: omitKey(s.unseenErrors ?? {}, key),
           actionError: null,
         };
       });
@@ -1727,6 +1748,7 @@ export function createSessionActions(
           streamingByKey,
           retryingByKey,
           unseen: omitKey(s.unseen, key),
+          unseenErrors: omitKey(s.unseenErrors ?? {}, key),
         };
       });
       // The closed-tab reopen cache must not keep the dead key either.

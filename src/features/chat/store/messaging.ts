@@ -4,6 +4,7 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
+  parseDraftSessionKey,
   persistTabs,
   sessionKey,
   type ActiveSession,
@@ -115,6 +116,8 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  /** Returns true when `key` is currently rendered on screen (e.g. an open split pane). */
+  isSessionInView?: (key: string) => boolean;
 }
 
 /** 会话 key：调用方给了目标就用它，否则回退到当前激活会话。
@@ -163,8 +166,8 @@ export function createMessagingActions(
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
-  /** Flag a finished background session for the sidebar's unseen dot. */
-  markUnseenIfBackground: (key: string) => void;
+  /** Flag a finished background session for the sidebar's unread dot. */
+  markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
 } {
   const { set, get, loadHistoryPage, subscribe } = deps;
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
@@ -328,9 +331,10 @@ export function createMessagingActions(
     const releaseUnacked = trackUnackedSend(key, hookRunId);
     // Optimistic user message, right away: the hooks below can take up to
     // their timeout, and the turn must be visible (and stoppable) meanwhile.
-    set((s) => ({
-      streamingByKey: setSessionFlag(s.streamingByKey, key, true),
-    }));
+    // Keep any prior unseen flag intact until ipc.sendMessage confirms takeover:
+    // streamingByKey hides the old unread entry while launching, and a failed
+    // launch still surfaces the previous turn's unread reminder.
+    set((s) => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, true) }));
     appendCommittedRows(
       set,
       key,
@@ -676,6 +680,13 @@ export function createMessagingActions(
           }));
           dispatchSessionCreated(sessionLifecycleBase(get, createdTab));
         }
+        // First turn may have finished (done/error) before result.sessionId
+        // arrived; promote its deferred unread flag onto the formal key now.
+        if (terminal?.pendingUnseen) {
+          const deferred = terminal.pendingUnseen;
+          delete terminal.pendingUnseen;
+          markUnseenIfBackground(newKey, { failed: deferred.failed });
+        }
       } else if (!runRouting.has(result.runId) && !settled && get().bySession[key]) {
         // The engine can announce its session id while the invoke is in
         // flight; onSession rekeys the run to the native key then, and
@@ -684,6 +695,35 @@ export function createMessagingActions(
         // is already gone the turn migrated (and possibly settled): routing
         // the id back would resurrect a dead pending key on the next event.
         void reapOrphanedRuns(set, routeRun(result.runId, key));
+      }
+      // Clear any previous turn's unread flag only after this send is confirmed
+      // live and still owns the session — BEFORE replaying buffered events so a
+      // buffered terminal event for this run can still set its own fresh unseen.
+      const preReplayKey = runRouting.get(result.runId) ?? knownKey ?? (
+        result.sessionId && !tab.sessionId
+          ? sessionKey(engine, result.sessionId, tab.workspacePath)
+          : key);
+      if (
+        !settled &&
+        !pendingSend.cancelled &&
+        pendingSends.get(key) === pendingSend &&
+        !get().bySession[preReplayKey]?.interrupted
+      ) {
+        set((s) => {
+          const prevErrors = s.unseenErrors ?? {};
+          const dropLive = preReplayKey in s.unseen || preReplayKey in prevErrors;
+          const dropOrig = key !== preReplayKey && (key in s.unseen || key in prevErrors);
+          if (!dropLive && !dropOrig) return {};
+          const unseen = { ...s.unseen };
+          const unseenErrors = { ...prevErrors };
+          delete unseen[preReplayKey];
+          delete unseenErrors[preReplayKey];
+          if (key !== preReplayKey) {
+            delete unseen[key];
+            delete unseenErrors[key];
+          }
+          return { unseen, unseenErrors };
+        });
       }
       replayBufferedEngineEvents(result.runId, replayDeps);
       // Stop can precede native spawn while invoke is still in flight; retry
@@ -752,14 +792,45 @@ export function createMessagingActions(
   }
 
   /** Flag a finished background session as unseen so the sidebar shows the
-   * green dot until the user opens it; the watched active tab never flags. */
-  function markUnseenIfBackground(key: string) {
-    const active = get().active;
-    const activeKey = active
-      ? sessionKey(active.engine, active.sessionId, active.workspacePath)
-      : null;
-    if (key === activeKey) return;
-    set((s) => (s.unseen[key] ? {} : { unseen: { ...s.unseen, [key]: true } }));
+   * unread dot until the user opens it; watched active/split panes never flag.
+   * Unindexed `new:` draft keys never write to `unseen`, but defer onto the
+   * settled run so adoption of `result.sessionId` promotes the reminder. */
+  function markUnseenIfBackground(
+    key: string,
+    options?: { failed?: boolean; runId?: string },
+  ) {
+    if (deps.isSessionInView) {
+      if (deps.isSessionInView(key)) return;
+    } else {
+      const active = get().active;
+      const activeKey = active
+        ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+        : null;
+      if (key === activeKey) return;
+    }
+    const failed = options?.failed === true;
+    if (parseDraftSessionKey(key)) {
+      if (options?.runId) {
+        const terminal = settledRuns.get(options.runId);
+        if (terminal) terminal.pendingUnseen = { failed };
+      }
+      return;
+    }
+    set((s) => {
+      const prevErrors = s.unseenErrors ?? {};
+      const hadUnseen = s.unseen[key] === true;
+      const hadError = prevErrors[key] === true;
+      if (hadUnseen && hadError === failed) return {};
+      const unseen = hadUnseen ? s.unseen : { ...s.unseen, [key]: true };
+      let unseenErrors = prevErrors;
+      if (failed && !hadError) {
+        unseenErrors = { ...prevErrors, [key]: true };
+      } else if (!failed && hadError) {
+        unseenErrors = { ...prevErrors };
+        delete unseenErrors[key];
+      }
+      return { unseen, unseenErrors };
+    });
   }
 
   /** After a turn ends, send the oldest queued message for that session. */

@@ -7,9 +7,36 @@ import {
   type AiChatRepoSection,
   type ThreadAction,
 } from "@/components/application/ai-chat/ai-chat-sidebar";
+import { useShallow } from "zustand/react/shallow";
 import { cx } from "@/utils/cx";
-import { sessionKey, type ActiveSession } from "./store";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
+import { ChatCompletedMonitor } from "./ChatCompletedMonitor";
+import { selectActiveMonitorStatuses } from "./active-monitor";
+import { sessionKey, useChatStore, type ActiveSession } from "./store";
+
+function ChatSidebarMonitors({
+  activeThreadId,
+  onThreadSelect,
+}: {
+  activeThreadId?: string;
+  onThreadSelect: (id: string, workspacePath?: string) => void;
+}) {
+  const statuses = useChatStore(useShallow(selectActiveMonitorStatuses));
+  return (
+    <>
+      <ChatActiveMonitor
+        activeThreadId={activeThreadId}
+        onThreadSelect={onThreadSelect}
+        statuses={statuses}
+      />
+      <ChatCompletedMonitor
+        activeThreadId={activeThreadId}
+        onThreadSelect={onThreadSelect}
+        statuses={statuses}
+      />
+    </>
+  );
+}
 
 /** Left edge: the session sidebar, its full-height resize strip, and the
  * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
@@ -56,7 +83,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   repos: AiChatRepo[];
   /** Grouped repo tree (工作区二级分类); undefined = flat list. */
   sections?: AiChatRepoSection[];
-  onThreadSelect: (id: string) => void;
+  onThreadSelect: (id: string, workspacePath?: string) => void;
   onThreadAction: (id: string, action: ThreadAction) => void;
   onCopyThreadId: (id: string) => void;
   onAddWorkspace: () => void;
@@ -106,7 +133,9 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
         repos={repos}
         sections={sections}
         activeThreadId={activeThreadId}
-        workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />}
+        workspaceMonitor={
+          <ChatSidebarMonitors activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />
+        }
         onThreadSelect={onThreadSelect}
         onThreadAction={onThreadAction}
         onCopyThreadId={onCopyThreadId}

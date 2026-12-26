@@ -113,6 +113,7 @@ export function createWorkspaceActions(
     removeWorkspace: async (id) => {
       try {
         const removedPath = get().workspaces.find((w) => w.id === id)?.path;
+        const preSessions = get().sessions;
         await ipc.removeWorkspace(id);
         await get().refreshWorkspaces();
         set({ actionError: null });
@@ -124,7 +125,7 @@ export function createWorkspaceActions(
         // real session keys come from the list cache, pending-chat keys
         // carry the path in the key itself.
         const dead = new Set<string>();
-        for (const sess of get().sessions) {
+        for (const sess of [...preSessions, ...get().sessions]) {
           if (sess.workspacePath === removedPath) {
             dead.add(sessionKey(sess.engine, sess.sessionId, ""));
           }
@@ -140,6 +141,7 @@ export function createWorkspaceActions(
           ...Object.keys(current.bySession),
           ...Object.keys(current.drafts),
           ...Object.keys(current.unseen),
+          ...Object.keys(current.unseenErrors ?? {}),
           // A pending chat may hold only pictures: no draft, no session yet.
           ...Object.keys(current.composerAttachments),
         ]) {
@@ -160,16 +162,19 @@ export function createWorkspaceActions(
             const bySession = { ...s.bySession };
             const drafts = { ...s.drafts };
             const unseen = { ...s.unseen };
+            const unseenErrors = { ...s.unseenErrors };
             for (const key of dead) {
               delete bySession[key];
               delete drafts[key];
               delete unseen[key];
+              delete unseenErrors[key];
             }
             return {
               bySession,
               pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
               drafts,
               unseen,
+              unseenErrors,
               ...dropComposerState(s, dead, removedPath),
             };
           });

@@ -22,6 +22,10 @@ import { createSessionActions } from "./store/sessions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
+import { isChatSurfaceInView } from "./center-surfaces";
+import { paneIdForSession, useSplitStore } from "./split/store";
+import { listPanes } from "./split/tree";
+import { parseDraftSessionKey } from "./store/persistence";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
 import { watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
@@ -140,12 +144,55 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
+  const isSessionInView = (key: string): boolean => {
+    if (!isChatSurfaceInView()) return false;
+    if (!useSplitStore.getState().root) {
+      const active = get().active;
+      return Boolean(active && sessionKey(active.engine, active.sessionId, active.workspacePath) === key);
+    }
+    const draft = parseDraftSessionKey(key);
+    if (draft) {
+      return paneIdForSession({ engine: draft.engine, sessionId: null, workspacePath: draft.workspacePath }) !== null;
+    }
+    const slash = key.indexOf("/");
+    if (slash <= 0) return false;
+    return paneIdForSession({ engine: key.slice(0, slash), sessionId: key.slice(slash + 1), workspacePath: "" }) !== null;
+  };
+  const clearVisibleUnseen = () => {
+    if (!isChatSurfaceInView()) return;
+    const state = get();
+    const stateErrors = state.unseenErrors ?? {};
+    if (Object.keys(state.unseen).length === 0 && Object.keys(stateErrors).length === 0) return;
+    const visibleKeys: string[] = [];
+    const root = useSplitStore.getState().root;
+    if (root) {
+      for (const pane of listPanes(root)) {
+        if (pane.session) {
+          visibleKeys.push(sessionKey(pane.session.engine, pane.session.sessionId, pane.session.workspacePath));
+        }
+      }
+    } else if (state.active) {
+      visibleKeys.push(sessionKey(state.active.engine, state.active.sessionId, state.active.workspacePath));
+    }
+    const toClear = visibleKeys.filter((k) => state.unseen[k] || stateErrors[k]);
+    if (toClear.length === 0) return;
+    set((s) => {
+      const unseen = { ...s.unseen };
+      const unseenErrors = { ...s.unseenErrors };
+      for (const k of toClear) {
+        delete unseen[k];
+        delete unseenErrors[k];
+      }
+      return { unseen, unseenErrors };
+    });
+  };
   const { drainQueue, markUnseenIfBackground, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
+      isSessionInView,
     });
   const sessionActions = createSessionActions({
     set,
@@ -157,6 +204,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTab,
     drainQueue,
     markUnseenIfBackground,
+    clearVisibleUnseen,
     turnSettled,
   });
   const workspaceActions = createWorkspaceActions({
@@ -206,6 +254,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     retryingByKey: {},
     forkingByKey: {},
     unseen: {},
+    unseenErrors: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,

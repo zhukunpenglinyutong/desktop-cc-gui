@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Message, PlanReview, SessionMeta } from "@/lib/ipc";
-import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "./active-monitor";
+import { deriveActiveMonitorItems, deriveCompletedMonitorItems, selectActiveMonitorStatuses } from "./active-monitor";
 import { updatePendingPlanReviews } from "./store/plan-review";
 import { EMPTY_SESSION } from "./store/stream";
 
@@ -196,6 +196,84 @@ describe("active monitor rows", () => {
     expect(items).toMatchObject([
       { key: draftKey, engine: "claude", workspaceName: "new-project", title: "" },
       { key: "codex/native", engine: "codex", workspaceName: "other", title: "" },
+    ]);
+  });
+});
+
+describe("completed monitor rows", () => {
+  it("lists only unseen sessions that are not back in an active status, newest first", () => {
+    const older = { ...session("older", "Older", "D:\\work\\alpha"), updatedAt: 100 };
+    const newer = { ...session("newer", "Newer", "/work/beta"), customTitle: "Custom newer", updatedAt: 200 };
+    const read = { ...session("read", "Read"), updatedAt: 300 };
+    const running = { ...session("running", "Running"), updatedAt: 400 };
+    const items = deriveCompletedMonitorItems(
+      {
+        sessions: [older, read, newer, running],
+        unseen: { "codex/older": true, "codex/newer": true, "codex/running": true },
+      },
+      { "codex/running": "running" },
+      "Untitled",
+    );
+    expect(items).toEqual([
+      { key: "codex/newer", engine: "codex", title: "Custom newer", workspacePath: "/work/beta", workspaceName: "beta", failed: false },
+      { key: "codex/older", engine: "codex", title: "Older", workspacePath: "D:\\work\\alpha", workspaceName: "alpha", failed: false },
+    ]);
+  });
+
+  it("falls back to untitled and returns an empty list once every session is read or active", () => {
+    const untitled = session("untitled", "  ");
+    expect(deriveCompletedMonitorItems({ sessions: [untitled], unseen: { "codex/untitled": true } }, {}, "未命名会话"))
+      .toMatchObject([{ title: "未命名会话" }]);
+    expect(deriveCompletedMonitorItems({ sessions: [untitled], unseen: {} })).toEqual([]);
+    expect(deriveCompletedMonitorItems(
+      { sessions: [untitled], unseen: { "codex/untitled": true } },
+      { "codex/untitled": "question" },
+    )).toEqual([]);
+  });
+
+  it("hides sessions in archived workspaces and deduplicates colliding session keys", () => {
+    const archived = { ...session("arch", "Archived chat", "/work/old"), updatedAt: 500 };
+    const dupA = { ...session("same", "Same", "/work/a"), updatedAt: 200 };
+    const dupB = { ...session("same", "Same duplicate", "/work/b"), updatedAt: 300 };
+    const claudeSame = { ...session("same", "Same", "/work/a"), engine: "claude", updatedAt: 200 };
+    const items = deriveCompletedMonitorItems({
+      sessions: [archived, dupA, dupB, claudeSame],
+      unseen: { "codex/arch": true, "codex/same": true, "claude/same": true },
+      workspaces: [
+        { id: "w-old", path: "/work/old", name: "old", lastOpenedAt: null, sortOrder: 0, groupId: null },
+        { id: "w-a", path: "/work/a", name: "a", lastOpenedAt: null, sortOrder: 1, groupId: null },
+      ],
+      archivedWorkspaces: ["w-old"],
+    });
+    expect(items.map((item) => item.key)).toEqual(["claude/same", "codex/same"]);
+    expect(items[1]?.title).toBe("Same");
+  });
+
+  it("surfaces failed unseen sessions, unindexed formal tabs, and excludes removed workspaces", () => {
+    const failed = { ...session("fail", "Failed run", "/work/a"), updatedAt: 200 };
+    const removed = { ...session("gone", "Gone run", "/work/removed"), updatedAt: 300 };
+    const items = deriveCompletedMonitorItems({
+      sessions: [failed, removed],
+      openTabs: [
+        { engine: "claude", sessionId: "unindexed", workspacePath: "/work/a" },
+        { engine: "claude", sessionId: null, workspacePath: "/work/a" },
+      ],
+      unseen: {
+        "codex/fail": true,
+        "codex/gone": true,
+        "claude/unindexed": true,
+        "new:claude:/work/a": true,
+      },
+      unseenErrors: { "codex/fail": true },
+      workspaces: [
+        { id: "w-a", path: "/work/a", name: "a", lastOpenedAt: null, sortOrder: 0, groupId: null },
+      ],
+      initialized: true,
+    }, {}, "Untitled");
+
+    expect(items).toEqual([
+      { key: "codex/fail", engine: "codex", title: "Failed run", workspacePath: "/work/a", workspaceName: "a", failed: true },
+      { key: "claude/unindexed", engine: "claude", title: "Untitled", workspacePath: "/work/a", workspaceName: "a", failed: false },
     ]);
   });
 });

@@ -69,6 +69,11 @@ function isBetaFeatureHidden(id: BetaFeatureId): boolean {
   return (TEMPORARILY_HIDDEN_BETA_FEATURES as readonly string[]).includes(id);
 }
 
+/** Non-React read of a beta flag, using the same hide list as `useBetaFeature`. */
+export function isBetaFeatureEnabled(id: BetaFeatureId): boolean {
+  return useBetaFeaturesStore.getState().features[id] === true && !isBetaFeatureHidden(id);
+}
+
 /** One beta flag; absent/false = the entry is hidden. 暂时下线的入口恒为 false。 */
 export function useBetaFeature(id: BetaFeatureId): boolean {
   const enabled = useBetaFeaturesStore((state) => state.features[id] === true);
