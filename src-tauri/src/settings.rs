@@ -522,6 +522,9 @@ pub(crate) fn validate_bin_override(value: &str) -> Result<std::path::PathBuf, S
     }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|e| format!("{}: cannot resolve ({e})", path.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
     reject_temp_root(&canonical, "binaries")?;
     Ok(canonical)
 }
@@ -951,6 +954,14 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             settings = merge(settings, current);
         }
         let current = current.ok();
+        // A typo in the executable picker must not commit a warning that
+        // silently clears the previous override. Unchanged, stale paths can
+        // still be discarded by the usual settings migration below.
+        if let Some(bin) = settings.bin_override("codex").filter(|s| !s.trim().is_empty()) {
+            if Some(bin) != current.as_ref().and_then(|s| s.bin_override("codex")) {
+                validate_bin_override(bin)?;
+            }
+        }
         let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
         if let Some(current) = current.as_ref() {
             keep_unset_dedicated_fields(&mut settings, current);

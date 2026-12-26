@@ -75,6 +75,7 @@
 
 ## 3. 状态与可用性
 
+- **Codex CLI 路径**　桌面端「设置 → CLI 管理 → Codex」分别提供可执行文件和配置目录。清除可执行文件设置后恢复自动检测，保留配置、历史和技能目录。优先使用有效的手动路径、自定义配置目录内的 CLI 和独立安装的 CLI。Windows 仅在这些位置都找不到时查找桌面端自带版本，每次解析重新选择修改时间最近的 `codex.exe`。路径行显示实际检测到的文件，悬停可查看完整路径。标有「桌面端自带」时由桌面端负责更新，隐藏独立 CLI 更新按钮。见 `CliEngineSettingsCard.tsx`、`engine/resolve/windows_codex.rs`。
 - **重复启动**　已有实例运行时，再次启动只唤起已有主窗口。粘贴图片清理、OMP 临时工具配置恢复和 Codex 未完成写入恢复只由主实例执行。
 - **超出缓存的早到回复**　若发送确认前的事件超出缓存，结束或报错后自动补读原生历史。排队消息或后台续答已接手时，等会话空闲再补读。补读保留本轮错误提示，迟到的历史页不能盖掉新一轮消息。
 - **Codex 压缩历史升级**　从 v1.3.0 升级后，重新核对 Codex 压缩标记与回答所属轮次，更新侧栏计数、预览与搜索结果。保留自定义标题，文件不变时不重复重建。
@@ -417,6 +418,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 ## 5. 加载、空状态与错误
 
+- **Codex CLI 检测**　`CliHeaderActions.tsx` 仅在「未检测到」时提供安装。找到程序却无法启动时显示「启动失败」，版本命令超时、异常退出或无输出时显示「检查失败」。聊天中无法启动 Codex 时，错误横幅指引用户到 CLI 管理检查路径。
 - **变更列表中的文件与差异预览保持一致**。点击文件时，`DiffView.tsx` 读取所选分组的差异。若列表仍有该文件，但 Git 返回空文本，每次点击最多强制核对一次仓库状态。文件移到另一组时，预览和页头一起切换。两组都有改动时保留用户点选的分组。文件已无变更时显示「没有变更」，状态读取失败时显示原因，仍有变更却读不到差异时提示重新点击文件。再次点击同一行会重新读取差异，增删行数相同也能重试。切换文件后，旧请求的返回值不能覆盖当前预览。回归用例见 `DiffView.test.tsx`。
 
 - **聊天操作错误横幅自动收起**：`ErrorBanner` 保留手动关闭；错误在未被鼠标悬停、键盘聚焦时累计显示 10 秒后自动关闭。鼠标进入或键盘焦点进入横幅会暂停倒计时，离开后从剩余时间继续；错误内容变化时重新计时。卸载时清理计时器。长错误可滚动查看；自动收起不替代重试/恢复操作，仅用于避免已读错误长期占据聊天区。回归：`ErrorBanner.test.tsx`。
@@ -462,7 +464,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | 文件树刷新 | `src/features/files/FileTreeRow.tsx` | `useRunningFeedback(filesStore.refreshing)` | 入口在工作区根行（合成根节点），随该行悬停出现（同该行「添加到聊天」加号）；刷新可能由别处触发，故走状态驱动 |
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error`。一次刷新同时重读索引与 `featured.json`（精选是软依赖：拉不到只清空轮播，不写 `error`） |
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
-| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载时的自动探测同样转圈 → 对号 |
+| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载时的自动探测同样转圈 → 对号。Codex 手动刷新会重查搜索目录并同步引擎列表，旧探测结果不得覆盖新路径 |
 | 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈 |
 | 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | — |
 | 浏览器刷新 | `src/features/browser/BrowserPane.tsx` | `useActionFeedback` | webview 无加载完成事件，对号 = 指令已下发 |
@@ -503,6 +505,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 
 | 版本 | 时间 | 内容 |
 |---|---|---|
+| v1.67 | 2026-12-26 | §3、§5、§7 补充 Codex CLI 路径选择、桌面端回退、检测状态与刷新。 |
 | v1.66 | 2026-12-22 | §3 说明 Codex 历史标题修复、双向改名、旧自定义名和同步失败反馈（#1673）。 |
 | v1.65 | 2026-12-22 | §3 明确 Codex 手动模式的按需审批、单次与本轮授权范围及 WSL 限制（#1669）。 |
 | v1.64 | 2026-12-20 | §3、§5、§7 补充重复启动、超大回复报错后的历史补读、Codex 旧索引迁移和图片写入恢复。 |

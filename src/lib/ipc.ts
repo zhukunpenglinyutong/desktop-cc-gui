@@ -1293,6 +1293,10 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
+  /** Local Codex executable selected for this probe. */
+  executablePath?: string | null;
+  bundled?: boolean;
+  probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
   installed: boolean;
   localVersion: string | null;
   latestVersion: string | null;
@@ -2350,8 +2354,8 @@ export const ipc = {
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
   dshHostStop: () => invoke<{ ok: boolean }>("dsh_host_stop"),
   // managed-CLI lifecycle (CLI 管理 header: version probe + install/update)
-  cliVersionStatus: (engine: string) =>
-    invoke<CliVersionStatus>("cli_version_status", { engine }),
+  cliVersionStatus: (engine: string, refreshPaths = false) =>
+    invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>
