@@ -47,6 +47,21 @@ describe.each([
     expect(host.querySelector('[aria-label="Restore"]')).not.toBeNull();
   });
 
+  it("ignores a resize queued after unmount and releases the late subscription", async () => {
+    const pending = Promise.withResolvers<ReturnType<typeof vi.fn>>();
+    const stop = vi.fn();
+    win.onResized.mockReturnValueOnce(pending.promise);
+    await act(async () => root.render(<Controls />));
+    const refresh = win.onResized.mock.calls[0][0];
+    await act(async () => root.render(null));
+    await act(async () => {
+      refresh();
+      pending.resolve(stop);
+    });
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(win.isMaximized).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["en", "Minimize", "Maximize", "Restore", "Close"],
     ["zh", "最小化", "最大化", "还原", "关闭"],

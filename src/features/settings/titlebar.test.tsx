@@ -198,6 +198,19 @@ describe("applied titlebar", () => {
     expect(ipc.restartApp).not.toHaveBeenCalled();
   });
 
+  it("checks the queue again if a revert joins during the final restart read", async () => {
+    startup("native");
+    await openGeneral();
+    const read = Promise.withResolvers<AppSettings>();
+    const stale = saved;
+    ipc.getAppSettings.mockReturnValueOnce(read.promise);
+    await press(buttons().restart);
+    await choose("native");
+    await act(async () => read.resolve(stale));
+    expect(saved.titlebar).toBe("native");
+    expect(ipc.restartApp).not.toHaveBeenCalled();
+  });
+
   it("rolls back a failed write but recognizes a committed write with a warning", async () => {
     startup("integrated");
     await openGeneral();

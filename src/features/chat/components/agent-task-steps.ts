@@ -585,7 +585,7 @@ export function deriveAgentTaskSteps(
 
   // Pass 2 — display order: one step per agent, first naming wins.
   const steps: AgentTaskStep[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, Message>();
   // The settle checks only ever look forward. Index the next reply/boundary row
   // once so a long session stays linear instead of O(tool rows × messages).
   const nextSettleRow = new Int32Array(messages.length + 1).fill(-1);
@@ -617,8 +617,9 @@ export function deriveAgentTaskSteps(
     const explicitlySettled = message.agentSettled === true;
     // An identified Claude call ends on its own result, denial or turn
     // boundary. A sibling's output can interleave with a still-running call.
+    const identified = !!argText(message.toolCallId);
     const settled = explicitlySettled || turnEnded || message.result != null ||
-      (blockingSpawn ? !message.toolCallId && i + 1 < messages.length : nextSettleRow[i] !== -1);
+      (blockingSpawn ? !identified && i + 1 < messages.length : nextSettleRow[i] !== -1);
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
 
     const info = extractSubagentTaskInfo(message);
@@ -634,15 +635,20 @@ export function deriveAgentTaskSteps(
       });
       continue;
     }
+    // A task name is not a call identity. Claude siblings can use the same
+    // name, and Codex can open a new row for an old thread in a later turn.
+    // Keep id-only waits and persistent jobs folded into their original row.
+    const scopedDispatch = turnScopedAgents && identified && declaresTaskList;
     for (const ref of refs) {
       const runtimeId = runtimeIds.get(ref) ?? ref.id;
       // A re-dispatch of the same name starts a second run: let its own step
       // through, while the previous one keeps the verdict it ended with.
       const restartAt = lastRestart.get(runtimeId) ?? lastRestart.get(ref.id);
       if (restartAt === i) seen.delete(runtimeId);
-      if (seen.has(runtimeId)) continue;
-      seen.add(runtimeId);
-      const source = runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
+      const previous = seen.get(runtimeId);
+      if (previous && (!scopedDispatch || previous === message)) continue;
+      seen.set(runtimeId, message);
+      const source = scopedDispatch ? ref : runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, dispatched);
       const previousRun = restartAt !== undefined && i < restartAt;
       const reportedState = previousRun
         ? "complete"
@@ -651,9 +657,12 @@ export function deriveAgentTaskSteps(
           // A dispatch with no later reply may still be running after its turn
           // settles; only that fallback outranks the settle inference.
           : !hasLaterAssistant && states.get(runtimeId) === "active" ? "active" : undefined;
-      const finalState = explicitlySettled || (turnScopedAgents && turnEnded) || (blockingSpawn && settled)
-        ? "complete"
-        : reportedState ?? state;
+      let finalState = reportedState ?? state;
+      if (explicitlySettled || (turnScopedAgents && turnEnded) || (blockingSpawn && settled)) {
+        finalState = "complete";
+      } else if (scopedDispatch && (blockingSpawn || previous)) {
+        finalState = factsOf(message).jobStates?.get(runtimeId) ?? state;
+      }
       const pending = !explicitlySettled && !previousRun && isCurrentTurn && !observed.has(runtimeId)
         && !(turnScopedAgents && finalState === "complete");
       steps.push({

@@ -2568,6 +2568,24 @@ mod tests {
     }
 
     #[test]
+    fn blank_parent_ids_are_main_turn_output_without_child_activity() {
+        let engine = ClaudeEngine::new();
+        for parent in ["", "  \t "] {
+            let mut out = Vec::new();
+            engine.parse_line(
+                &serde_json::json!({
+                    "type": "assistant", "parent_tool_use_id": parent,
+                    "message": { "model": "main", "content": [{"type":"tool_use","name":"Read"}] }
+                })
+                .to_string(),
+                &mut out,
+            );
+            assert!(out.iter().any(|e| matches!(e, EngineEvent::Model(m) if m == "main")));
+            assert!(!out.iter().any(|e| matches!(e, EngineEvent::AgentActivity { .. })));
+        }
+    }
+
+    #[test]
     fn subagent_activity_only_exposes_tool_and_basename() {
         let mut out = Vec::new();
         ClaudeEngine::new().parse_line(&serde_json::json!({

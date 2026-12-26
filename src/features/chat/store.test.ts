@@ -728,6 +728,24 @@ describe("live agent activity", () => {
     expect(session().streaming).toBe(false);
   });
 
+  it("keeps a sibling denial in the pre-ACK reserve when text exhausts the buffer", async () => {
+    useChatStore.setState({ openTabs: [tab], active: tab });
+    const runId = "activity-buffer-reserve";
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      handleEngineEvents([
+        { ...start, runId },
+        { ...start, runId, seq: 6, data: { ...tool, toolCallId: "other" } },
+        { ...base, runId, seq: 7, kind: "delta", data: "x".repeat(1024 * 1024 - 450) },
+        { ...settle(8), runId },
+      ], engineDeps());
+      return { runId, sessionId: tab.sessionId };
+    });
+    await useChatStore.getState().send("inspect", []);
+    const calls = session().messages.filter(row => row.role === "tool");
+    handleEngineEvents([{ ...base, runId, seq: 9, kind: "done", data: { usage: null } }], engineDeps());
+    expect(calls.map(row => row.agentSettled)).toEqual([true, undefined]);
+  });
+
   it("keeps only the owning observed turn live across done and explicit resumption", () => {
     handleEngineEvents([
       start, activity(6), { ...base, seq: 7, kind: "done", data: { usage: null } }, activity(8),

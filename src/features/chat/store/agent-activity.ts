@@ -5,9 +5,23 @@ import { turnStartIndex } from "../internal-rows";
 import type { ChatEngineEvent } from "./engine-events";
 
 const ACTION_LIMIT = 12;
-// Bound replay memory separately from the labels. A terminal receipt lives
-// with its call, so heavy activity can never evict or suppress a denial.
-const RECEIPT_LIMIT = 128;
+// Retired labels roll off in ascending sequence order. Keep exact membership
+// in 128 32-bit words. A high-water mark would erase gaps owned by siblings.
+const RECEIPT_WORDS = 128;
+const wordOf = (seq: number) => Math.floor(seq / 32);
+const bitOf = (seq: number) => 1 << (seq % 32);
+
+function retire(row: Message, original: Message, seq: number) {
+  const word = wordOf(seq);
+  const base = Math.max(0, word - RECEIPT_WORDS + 1);
+  const words = writable(row.agentRetiredWords, original.agentRetiredWords);
+  const shift = base - (row.agentRetiredBase ?? base);
+  if (shift > 0) words.splice(0, shift);
+  const index = word - base;
+  words[index] = (words[index] ?? 0) | bitOf(seq);
+  row.agentRetiredWords = words;
+  row.agentRetiredBase = base;
+}
 
 function writable<T>(current: T[] | undefined, original: T[] | undefined): T[] {
   if (!current) return [];
@@ -41,22 +55,27 @@ export function applyAgentActivityBatch(
   observedTurn?: number,
 ): Message[] {
   if (!events.length) return messages;
-  const runs = new Map<string, { calls: Map<string, number>; seen: Set<number>; actionsThrough: number }>();
+  const runs = new Map<string, { calls: Map<string, number>; seen: Map<number, number>; firstWord: number }>();
+  const remember = (seen: Map<number, number>, word: number, bits: number) =>
+    seen.set(word, (seen.get(word) ?? 0) | bits);
   for (let i = turnStartIndex(messages, observedTurn); i < messages.length; i++) {
     const row = messages[i];
     if (row.role !== "tool" || !row.toolRunId || !row.toolCallId) continue;
     let run = runs.get(row.toolRunId);
     if (!run) {
-      run = { calls: new Map(), seen: new Set(), actionsThrough: -1 };
+      run = { calls: new Map(), seen: new Map(), firstWord: 0 };
       runs.set(row.toolRunId, run);
     }
     run.calls.set(row.toolCallId, i);
-    for (const seq of row.agentActionSeqs ?? []) run.seen.add(seq);
-    if (row.agentSettledSeq != null) run.seen.add(row.agentSettledSeq);
-    const retired = row.agentRetiredSeqs;
-    if (retired) {
-      for (const seq of retired) run.seen.add(seq);
-      if (retired.length === RECEIPT_LIMIT) run.actionsThrough = Math.max(run.actionsThrough, retired[0]);
+    for (const seq of row.agentActionSeqs ?? []) remember(run.seen, wordOf(seq), bitOf(seq));
+    const settled = row.agentSettledSeq;
+    if (settled != null) remember(run.seen, wordOf(settled), bitOf(settled));
+    const retired = row.agentRetiredWords;
+    if (retired && row.agentRetiredBase != null) {
+      run.firstWord = Math.max(run.firstWord, row.agentRetiredBase);
+      for (let j = 0; j < retired.length; j++) {
+        if (retired[j]) remember(run.seen, row.agentRetiredBase + j, retired[j]);
+      }
     }
   }
 
@@ -64,7 +83,10 @@ export function applyAgentActivityBatch(
   for (const { kind, runId, seq, data, engine } of events) {
     if (kind !== "agent_activity" || !Number.isSafeInteger(seq) || !isActivity(data)) continue;
     const run = runs.get(runId);
-    if (!run || run.seen.has(seq) || (!data.settled && seq <= run.actionsThrough)) continue;
+    if (!run || ((run.seen.get(wordOf(seq)) ?? 0) & bitOf(seq))) continue;
+    // Only actions age out of the replay window. Never discard a sibling's
+    // terminal receipt because another call has produced thousands of actions.
+    if (!data.settled && wordOf(seq) < run.firstWord) continue;
     const index = run.calls.get(data.callId);
     if (index === undefined) continue;
     let row = next[index];
@@ -90,17 +112,14 @@ export function applyAgentActivityBatch(
       seqs.splice(offset, 0, seq);
       actions.splice(offset, 0, data.action);
       if (seqs.length > ACTION_LIMIT) {
-        const retired = writable(row.agentRetiredSeqs, original.agentRetiredSeqs);
-        retired.push(seqs.shift()!);
-        if (retired.length > RECEIPT_LIMIT) retired.shift();
-        if (retired.length === RECEIPT_LIMIT) run.actionsThrough = Math.max(run.actionsThrough, retired[0]);
-        row.agentRetiredSeqs = retired;
+        retire(row, original, seqs.shift()!);
+        run.firstWord = Math.max(run.firstWord, row.agentRetiredBase!);
         actions.shift();
       }
       row.agentActionSeqs = seqs;
       row.agentActions = actions;
     }
-    run.seen.add(seq);
+    remember(run.seen, wordOf(seq), bitOf(seq));
   }
   return next;
 }

@@ -68,9 +68,25 @@ describe("applyAgentActivityBatch", () => {
     const previous = structuredClone(first);
     const next = applyAgentActivityBatch(first, events.slice(100));
     expect(first).toEqual(previous);
-    expect(next[0].agentRetiredSeqs).toHaveLength(128);
+    expect(next[0].agentRetiredWords).toHaveLength(16);
     expect(applyAgentActivityBatch(next, events.map(e => activity(e.seq, "b")))).toBe(next);
     expect(applyAgentActivityBatch(next, [activity(506, "b")])[1].agentActionSeqs).toEqual([506]);
+  });
+
+  it("bounds retired words across shifts and never forgets a sibling's settlement", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const slow = { ...dispatch, toolCallId: "c" };
+    const denial = { ...activity(7), data: { callId: "b", settled: true } };
+    const events = Array.from({ length: 10_000 }, (_, i) => activity(i + 8));
+    const first = applyAgentActivityBatch([dispatch, other, slow], [denial, ...events.slice(0, 5000)]);
+    const snapshot = structuredClone(first);
+    const rows = applyAgentActivityBatch(first, events.slice(5000));
+    expect(first).toEqual(snapshot);
+    expect(rows[0].agentRetiredWords).toHaveLength(128);
+    expect(applyAgentActivityBatch(rows, events)).toBe(rows);
+    expect(applyAgentActivityBatch(rows, events.map(e => activity(e.seq, "c")))).toBe(rows);
+    expect(applyAgentActivityBatch(rows, [{ ...denial, seq: 6, data: { callId: "c", settled: true } }])[2].agentSettled).toBe(true);
+    expect(applyAgentActivityBatch(rows, [{ ...denial, data: { callId: "a", settled: true } }])).toBe(rows);
   });
 
   it("accepts a delayed denial even after a busy sibling has rolled its receipts over", () => {
@@ -83,6 +99,16 @@ describe("applyAgentActivityBatch", () => {
     expect(applyAgentActivityBatch(next, [
       denial, { ...denial, data: { callId: "a", settled: true } }, activity(407, "b"),
     ])).toBe(next);
+  });
+
+  it("preserves gaps for a delayed sibling action after many intervening reads", () => {
+    const other = { ...dispatch, toolCallId: "b" };
+    const events = Array.from({ length: 500 }, (_, i) => activity(6 + i * 2));
+    const rows = applyAgentActivityBatch([dispatch, other], events);
+    // 6 was seen on a. 7 and 9 were never received on either call.
+    const next = applyAgentActivityBatch(rows, [activity(9, "b"), activity(6, "b"), activity(7, "b")]);
+    expect(next[1].agentActionSeqs).toEqual([7, 9]);
+    expect(applyAgentActivityBatch(next, [activity(7, "b"), activity(8, "b")])).toBe(next);
   });
 
   it("rejects missing ownership, stale starts, wrong calls and malformed envelopes without copying", () => {

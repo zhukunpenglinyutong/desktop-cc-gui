@@ -200,6 +200,29 @@ describe("chat dividers", () => {
     expectRange(sidebar, 200, 244, 480);
   });
 
+  it("releases a drag if collapsing the panel removes the separator before pointerup", () => {
+    const [, panel] = render();
+    pointer(panel, "pointerdown", 500);
+    pointer(window, "pointermove", 420);
+    render(false, true);
+    const [, reopened] = render();
+    key(reopened, "ArrowLeft");
+    expectRange(reopened, 300, 316, 560);
+    pointer(window, "pointerup", 420);
+    expect(localStorage.getItem(panelKey)).toBe("316");
+  });
+
+  it("keeps the live preview through a change of available width", () => {
+    const [, panel] = render();
+    measureRow(790);
+    pointer(panel, "pointerdown", 500);
+    pointer(window, "pointermove", 420);
+    measureRow(680);
+    expectRange(panel, 300, 360, 360);
+    pointer(window, "pointerup", 420);
+    expect(localStorage.getItem(panelKey)).toBe("360");
+  });
+
   it("clamps the sidebar to its available space and rolls back a cancelled drag", () => {
     localStorage.setItem(sidebarKey, "440");
     const [sidebar] = render();

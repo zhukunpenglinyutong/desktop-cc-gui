@@ -191,6 +191,20 @@ describe("LaunchScriptActions", () => {
     expect(document.body.textContent).toContain("terminal unavailable");
   });
 
+  it("does not reset an open draft on another More menu editor request", async () => {
+    writeLaunchScripts(WORKSPACE, [
+      { id: "a", label: "开发", script: "npm run dev" },
+      { id: "b", label: "检查", script: "npm test" },
+    ]);
+    await render();
+    await act(async () => rightClick(buttonByLabel("检查")!));
+    await act(async () => typeInto(theTextarea(), "npm test --watch"));
+    await act(async () => requestLaunchScriptEditor());
+    expect(theTextarea().value).toBe("npm test --watch");
+    await act(async () => buttonByText("保存")!.click());
+    expect(readLaunchScripts(WORKSPACE).map(s => s.script)).toEqual(["npm run dev", "npm test --watch"]);
+  });
+
   it("persists the optional label when creating the first script", async () => {
     await render();
 

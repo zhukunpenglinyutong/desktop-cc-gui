@@ -69,6 +69,7 @@ export function LaunchScriptActions({
 
   const openEditor = useCallback(
     (index: number | null) => {
+      if (editorOpen.current) return;
       editorOpen.current = true;
       // Read from storage (not render state) so the 更多 menu's editor request
       // can call this without depending on a possibly stale closure.

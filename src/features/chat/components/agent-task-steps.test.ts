@@ -86,9 +86,31 @@ describe("Claude agent lifecycle", () => {
     expect(step.pending).toBeUndefined();
   });
 
+  it("keeps same-name Claude calls separate through denial, output and a new turn", () => {
+    const first: Message = {
+      ...alpha, args: { tasks: [{ name: "worker", task: "first" }] },
+      agentSettled: true, agentActions: ["Read"],
+    };
+    const second = {
+      ...beta, args: { tasks: [{ name: "worker", task: "second" }] },
+      agentActions: ["Edit"],
+    };
+    const rows = [user, first, second, { ...tool(4, "reply"), role: "assistant" }];
+    expect(deriveAgentTaskSteps(rows, true, "claude")).toMatchObject([
+      { state: "complete", detail: "first", actions: ["Read"] },
+      { state: "active", detail: "second", actions: ["Edit"] },
+    ]);
+    const next = { ...second, seq: 5, toolCallId: "gamma", observedTurn: 9 };
+    const steps = deriveAgentTaskSteps([...rows, next], true, "claude", 9);
+    expect(steps.map(step => step.state)).toEqual(["complete", "complete", "active"]);
+    expect(steps.slice(0, 2).some(step => step.pending)).toBe(false);
+  });
+
   it("retains sequential inference for legacy calls without an id", () => {
     const rows = [user, tool(2, "Agent"), tool(3, "Read")];
     expect(deriveAgentTaskSteps(rows, true, "claude")[0].state).toBe("complete");
+    expect(deriveAgentTaskSteps([user, { ...alpha, toolCallId: "  " }, beta], true, "claude")
+      .map(s => s.state)).toEqual(["complete", "active"]);
   });
 
   it("does not revive a stopped call when another client starts a Read without a user row", () => {
@@ -714,6 +736,19 @@ describe("subagent counting", () => {
     const reading = [...rows, { ...tool(4, "Read"), observedTurn: 5 }];
     expect(deriveAgentTaskSteps(reading, true, "codex", 5).map(s => s.state)).toEqual(["complete", "complete"]);
     expect(deriveAgentTaskSteps(reading, true, "omp", 5).map(s => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("shows a Codex thread dispatched again after its previous turn ended", () => {
+    const spawn = (seq: number, turn: number, status: string) => ({
+      ...tool(seq, "spawn_agent", { tasks: [{ id: "thread" }] }, {
+        details: { progress: [{ index: 0, id: "thread", status }] },
+      }),
+      toolCallId: "subagent-thread", observedTurn: turn, agentActions: [String(turn)],
+    });
+    const rows = [spawn(1, 1, "completed"), spawn(2, 2, "running")];
+    expect(deriveAgentTaskSteps(rows, true, "codex", 2)).toMatchObject([
+      { state: "complete", actions: ["1"] }, { state: "active", actions: ["2"] },
+    ]);
   });
 
   it("reads named agents but ignores background-job ids", () => {

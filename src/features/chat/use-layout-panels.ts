@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MOBILE_MEDIA } from "@/hooks/use-media-query";
 import { readStoredBool, readStoredNumber, writeStored } from "@/lib/storage";
 import {
@@ -72,6 +72,7 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
     });
   }, []);
   const [drag, setDrag] = useState<Drag | null>(null);
+  const dragX = useRef(0);
   const [panelTab, setPanelTab] = useState("files");
   const centerRowRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -130,6 +131,7 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
     return (event) => {
       if (event.button !== 0 || drag) return;
       event.preventDefault();
+      dragX.current = event.clientX;
       setDrag({
         target,
         separator: event.currentTarget,
@@ -144,7 +146,12 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
   const dragMin = dragRange?.min;
   const dragMax = dragRange?.max;
   const currentWidth = drag && widths[drag.target];
-  useEffect(() => {
+  // Responsive collapse or closing the last tab removes the target before
+  // pointerup. Cancel before paint so a reopened divider accepts input.
+  useLayoutEffect(() => {
+    if (drag && !drag.separator.isConnected) setDrag(null);
+  });
+  useLayoutEffect(() => {
     if (!drag || dragMin == null || dragMax == null || currentWidth == null) return;
     const { target, separator, pointerId, startX, startWidth } = drag;
     const isPanel = target === "panel";
@@ -152,18 +159,20 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
     // The panel's titlebar header tracks live drags so its border never
     // lags the panel edge on pointerup.
     const header = isPanel ? panelHeaderRef.current : null;
-    let preview = currentWidth;
+    const previewWidth = () => resizedWidth(target, startWidth, dragX.current - startX, { min: dragMin, max: dragMax });
     const paint = (width: number) => {
       if (sized) sized.style.width = `${width}px`;
       if (!isPanel) separator.style.left = `${width}px`;
       if (header) header.style.width = `${width}px`;
       separator.setAttribute("aria-valuenow", String(width));
     };
-    paint(currentWidth);
+    // A ResizeObserver update can change the bounds between move and up.
+    // Re-clamp the same pointer position instead of resetting the preview.
+    paint(previewWidth());
     const onMove = (e: PointerEvent) => {
       if (e.pointerId !== pointerId || !separator.isConnected) return;
-      preview = resizedWidth(target, startWidth, e.clientX - startX, { min: dragMin, max: dragMax });
-      paint(preview);
+      dragX.current = e.clientX;
+      paint(previewWidth());
     };
     const cancel = () => {
       if (separator.isConnected) paint(currentWidth);
@@ -172,7 +181,7 @@ export function useLayoutPanels({ narrowPanel, isWeb }: { narrowPanel: boolean; 
     const onEnd = (e: PointerEvent) => {
       if (e.pointerId !== pointerId) return;
       if (e.type === "pointercancel") return cancel();
-      if (separator.isConnected) commitWidth(target, currentWidth, preview);
+      if (separator.isConnected) commitWidth(target, currentWidth, previewWidth());
       setDrag(null);
     };
     window.addEventListener("blur", cancel);

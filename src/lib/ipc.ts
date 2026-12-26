@@ -136,8 +136,9 @@ export interface Message {
   /** Recent child labels and their matching engine seqs, only retained in memory. */
   agentActions?: string[];
   agentActionSeqs?: number[];
-  /** Bounded replay receipts for labels that have rolled off. */
-  agentRetiredSeqs?: number[];
+  /** Bounded replay bitmap of retired labels, indexed by engine seq / 32. */
+  agentRetiredBase?: number;
+  agentRetiredWords?: number[];
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;

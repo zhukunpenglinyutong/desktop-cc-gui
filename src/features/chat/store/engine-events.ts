@@ -151,11 +151,15 @@ function bufferEarlyEvent(event: ChatEngineEvent): void {
   // prefix or lose the terminal receipt when a legacy send ACK is delayed.
   const size = 192 + 2 * (typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? null)).length;
   if (batch.bytes + size > EARLY_BYTES_PER_RUN && event.kind !== "done" && event.kind !== "error") {
-    batch.incomplete = true;
-    // Leave a bounded reserve for routing and interactive cards.
+    // A denied Claude dispatch has no result row. Its settlement needs
+    // the same bounded reserve as other terminal card receipts.
     const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session" ||
-      event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled";
-    if (!interactive || batch.bytes + size > 2 * EARLY_BYTES_PER_RUN) return;
+      event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled" ||
+      (event.kind === "agent_activity" && (event.data as { settled?: unknown } | null)?.settled === true);
+    if (!interactive || batch.bytes + size > 2 * EARLY_BYTES_PER_RUN) {
+      batch.incomplete = true;
+      return;
+    }
   }
   batch.bytes += size;
   const last = buffered.at(-1);

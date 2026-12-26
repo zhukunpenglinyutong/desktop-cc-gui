@@ -182,6 +182,54 @@ describe("RunStatusStrip", () => {
     expect(pill("子代理").textContent).toContain("1/1");
   });
 
+  it("does not show a previous call when React batches Stop and the next send into one render", async () => {
+    const rows = [msg(1, "user", "inspect"), { ...msg(2, "tool", "Agent"), toolCallId: "a" }];
+    seed([], false);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    await act(async () => seed(rows, true));
+    expect(container.querySelector("aside")).not.toBeNull();
+    await act(async () => {
+      seed(rows, false);
+      useChatStore.setState({ bySession: { [KEY]: {
+        ...EMPTY_SESSION, messages: [...rows, msg(3, "user", "next")],
+        streaming: true, settledRunIds: ["old-run"], turnStartedAt: Date.now(),
+      } } });
+    });
+    expect(container.querySelector("aside")).toBeNull();
+    expect(pill("子代理").textContent).toContain("1/1");
+  });
+
+  it.each(["pointercancel", "blur", "lostpointercapture"])("rolls back an agent rail drag on %s", async (reason) => {
+    seed([msg(1, "tool", "Agent")], true);
+    await act(async () => root.render(<ConversationWorkspace>
+      <RunStatusStrip sessionKey={KEY} engine="claude" workspacePath={WS} />
+    </ConversationWorkspace>));
+    const rail = container.querySelector("aside")!;
+    const handle = rail.querySelector<HTMLElement>('[role="separator"]')!;
+    handle.setPointerCapture = vi.fn();
+    function pointer(type: string, clientX: number, id = 1) {
+      const e = new MouseEvent(type, { bubbles: true, clientX });
+      Object.defineProperty(e, "pointerId", { value: id });
+      act(() => { handle.dispatchEvent(e); });
+    }
+    pointer("pointerdown", 712);
+    pointer("pointermove", 670);
+    expect(rail.style.width).toBe("330px");
+    pointer("pointercancel", 670, 2);
+    if (reason === "blur") act(() => { window.dispatchEvent(new Event("blur")); });
+    else pointer(reason, 670);
+    pointer("pointermove", 650);
+    expect(rail.style.width).toBe("288px");
+    expect(rail.classList.contains("transition-[width]")).toBe(true);
+    pointer("pointerdown", 712);
+    pointer("pointermove", 680);
+    pointer("pointerup", 660);
+    pointer("lostpointercapture", 660);
+    expect(rail.style.width).toBe("340px");
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {

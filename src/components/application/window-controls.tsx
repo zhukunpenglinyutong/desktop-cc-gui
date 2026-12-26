@@ -21,6 +21,7 @@ function useWindowCaptions() {
     let alive = true;
     let revision = 0;
     const refresh = () => {
+      if (!alive) return;
       const current = ++revision;
       win
         .isMaximized()
@@ -30,8 +31,15 @@ function useWindowCaptions() {
         .catch((error) => console.error("Failed to read window state", error));
     };
     let unlisten: (() => void) | undefined;
+    const unsubscribe = async (stop: () => void) => {
+      try {
+        await stop();
+      } catch (error) {
+        console.error("Failed to unsubscribe from window resize", error);
+      }
+    };
     void win.onResized(refresh).then((stop) => {
-      if (!alive) return stop();
+      if (!alive) return unsubscribe(stop);
       unlisten = stop;
       refresh();
     }).catch((error) => {
@@ -40,7 +48,7 @@ function useWindowCaptions() {
     });
     return () => {
       alive = false;
-      unlisten?.();
+      if (unlisten) void unsubscribe(unlisten);
     };
   }, []);
 

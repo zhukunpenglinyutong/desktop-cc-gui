@@ -812,39 +812,51 @@ function AgentRail({ steps }: { steps: AgentTaskStep[] }) {
   const { t } = useTranslation();
   const [collapsed, setCollapsed] = useState(false);
   const [width, setWidth] = useState(288);
-  const [dragging, setDragging] = useState(false);
-  const resize = (value: number) => setWidth(Math.max(240, Math.min(360, value)));
+  const [drag, setDrag] = useState<{ pointerId: number; startX: number; preview: number } | null>(null);
+  const displayedWidth = drag?.preview ?? width;
+  const clamp = (value: number) => Math.max(240, Math.min(360, value));
+  const dragging = drag !== null;
+  useEffect(() => {
+    if (!dragging) return;
+    const cancel = () => setDrag(null);
+    window.addEventListener("blur", cancel);
+    return () => window.removeEventListener("blur", cancel);
+  }, [dragging]);
   const active = steps.filter((step) => step.state === "active");
   if (!active.length) return null;
   return (
     <aside aria-label={t("chat.subagentPill")}
-      style={{ width: collapsed ? 44 : width }}
+      style={{ width: collapsed ? 44 : displayedWidth }}
       className={cx(
         "relative flex h-full flex-col border-l border-separator-border/55 bg-background-secondary-default/40 pt-2.5",
         !dragging && "transition-[width] duration-200 ease-out motion-reduce:transition-none",
       )}>
       {!collapsed && (
         <div role="separator" aria-orientation="vertical" tabIndex={0}
-          aria-label={t("chat.resizePanel")} aria-valuemin={240} aria-valuemax={360} aria-valuenow={width}
+          aria-label={t("chat.resizePanel")} aria-valuemin={240} aria-valuemax={360} aria-valuenow={displayedWidth}
           className="group absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize touch-none outline-none"
           onPointerDown={(event) => {
-            if (event.button === 0) {
-              setDragging(true);
+            if (event.button === 0 && !drag) {
               event.currentTarget.setPointerCapture(event.pointerId);
+              setDrag({ pointerId: event.pointerId, startX: event.clientX, preview: width });
             }
           }}
           onPointerMove={(event) => {
-            if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-              resize(event.currentTarget.parentElement!.getBoundingClientRect().right - event.clientX);
+            if (drag?.pointerId === event.pointerId) {
+              setDrag({ ...drag, preview: clamp(width + drag.startX - event.clientX) });
             }
           }}
-          onPointerUp={() => setDragging(false)}
-          onPointerCancel={() => setDragging(false)}
-          onLostPointerCapture={() => setDragging(false)}
+          onPointerUp={(event) => {
+            if (drag?.pointerId !== event.pointerId) return;
+            setWidth(clamp(width + drag.startX - event.clientX));
+            setDrag(null);
+          }}
+          onPointerCancel={(event) => { if (drag?.pointerId === event.pointerId) setDrag(null); }}
+          onLostPointerCapture={(event) => { if (drag?.pointerId === event.pointerId) setDrag(null); }}
           onKeyDown={(event) => {
             if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
             event.preventDefault();
-            resize(width + (event.key === "ArrowLeft" ? 16 : -16));
+            if (!drag) setWidth(clamp(width + (event.key === "ArrowLeft" ? 16 : -16)));
           }}
         >
           <span
@@ -858,7 +870,7 @@ function AgentRail({ steps }: { steps: AgentTaskStep[] }) {
       )}
       <button type="button" aria-expanded={!collapsed} aria-label={t("chat.subagentPill")}
         className="mx-2 flex h-8 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-lg px-2 text-body-medium text-text-secondary outline-none transition-colors hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-        onClick={() => setCollapsed(!collapsed)}>
+        onClick={() => { setDrag(null); setCollapsed(!collapsed); }}>
         <BotIcon />
         {!collapsed && <>
           {t("chat.subagentPill")}
@@ -898,7 +910,13 @@ export const RunStatusStrip = memo(function RunStatusStrip({
   // second instead of re-reading a long transcript on every token.
   // Never pair a new streaming flag with a stale transcript. A quick local
   // send after Stop has a new prompt but no observedTurn to fence old calls.
-  const summaryKey = useMemo(() => ({ sessionKey, streaming, observedTurn }), [sessionKey, streaming, observedTurn]);
+  // React can batch a stop and a queued send into a single streaming render.
+  // The terminal receipt changes even when both sends share a clock tick.
+  const lastSettledRun = useChatStore((s) => s.bySession[sessionKey]?.settledRunIds?.at(-1));
+  const summaryKey = useMemo(
+    () => ({ sessionKey, streaming, observedTurn, lastSettledRun }),
+    [sessionKey, streaming, observedTurn, lastSettledRun],
+  );
   const messages = useCoalescedValue(
     liveMessages,
     STRIP_REFRESH_MS,
