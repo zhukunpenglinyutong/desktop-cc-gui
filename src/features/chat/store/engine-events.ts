@@ -128,14 +128,15 @@ interface EarlyEvents {
   incomplete: boolean;
 }
 const bufferedEarlyEvents = new Map<string, EarlyEvents>();
-const incompleteEarlyRuns = new Set<string>();
 const BUFFERED_EARLY_RUN_LIMIT = 64;
 const EARLY_BYTES_PER_RUN = 2 * 1024 * 1024;
 
 function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDeps): void {
+  if (!deps.get().bySession[key]?.recoverEarlyHistory) return;
   queueMicrotask(() => {
     const state = deps.get();
-    if (state.streamingByKey[key] || !state.bySession[key]?.historyEvicted) return;
+    const session = state.bySession[key];
+    if (!session?.recoverEarlyHistory || session.streaming || state.streamingByKey[key]) return;
     const meta = state.sessions.find(s => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
     if (meta) void state.reloadSession(meta);
   });
@@ -347,17 +348,8 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   if (!batch.incomplete) return;
   const key = runRouting.get(runId) ?? (native ? sessionKey(native.engine, native.sessionId, "") : originalKey);
   if (key && deps.get().bySession[key]) {
-    patchSession(deps.set, key, { historyEvicted: true });
-    if (deps.get().streamingByKey[key]) {
-      incompleteEarlyRuns.delete(runId);
-      incompleteEarlyRuns.add(runId);
-      if (incompleteEarlyRuns.size > BUFFERED_EARLY_RUN_LIMIT) {
-        const oldest = incompleteEarlyRuns.values().next().value;
-        if (oldest !== undefined) incompleteEarlyRuns.delete(oldest);
-      }
-    } else {
-      scheduleIncompleteHistoryReload(key, deps);
-    }
+    patchSession(deps.set, key, { historyEvicted: true, recoverEarlyHistory: true });
+    scheduleIncompleteHistoryReload(key, deps);
   }
 }
 
@@ -396,7 +388,6 @@ export function unregisterRunLifecycle(runId: string): void {
   captureBuffers.delete(runId);
   pendingRuns.delete(runId);
   bufferedEarlyEvents.delete(runId);
-  incompleteEarlyRuns.delete(runId);
   clearPendingSessionMetadata(runId);
 }
 
@@ -1716,10 +1707,17 @@ function onError(
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
   if (!prev.interrupted && !liveContinuation && !prev.deliveryUncertain) deps.drainQueue(key);
+  scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
 
 function localizedEngineError(message: string): string {
+  if (message.startsWith("CCGUI_CODEX_CLI_NOT_FOUND:")) return i18n.t("chat.codexCliNotFound");
+  const codexSpawn = "failed to spawn codex app-server: ";
+  if (message.startsWith(codexSpawn)) {
+    return i18n.t("chat.codexLaunchFailed", { detail: message.slice(codexSpawn.length) });
+  }
+  if (message.startsWith("CCGUI_CODEX_MANUAL_UNAVAILABLE")) return i18n.t("chat.codexManualUnavailable");
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
@@ -1912,28 +1910,35 @@ function onToolPermission(
   permission: NonNullable<NonNullable<Message["question"]>["permission"]>,
   toolUseId?: string | null,
 ) {
-  if (event.engine !== "claude" || !permission.toolName || !permission.input) return;
+  const { toolName, input } = permission;
+  if (!toolName || !input || typeof input !== "object" || Array.isArray(input)) return;
+  if (event.engine === "codex") {
+    if (!["commandExecution", "fileChange", "permissions"].includes(toolName)) return;
+  } else if (event.engine !== "claude") return;
+  // Codex grants an additional permissions profile for the turn. Its command
+  // and file decisions, like Claude tool approvals, cover a single request.
+  const turnGrant = event.engine === "codex" && toolName === "permissions";
   let added = false;
   updateLiveMessages(deps, key, event, (messages) => {
-    if (messages.some((m) => m.question?.permission &&
-      m.question.runId === event.runId && m.question.requestId === requestId)) return null;
+    if (messages.some((m) => m.question?.runId === event.runId &&
+      m.question.requestId === requestId)) return null;
     added = true;
     return [...messages, {
       seq: (messages.at(-1)?.seq ?? 0) + 1,
       role: "question",
-      text: permission.toolName,
+      text: toolName,
       ts: new Date().toISOString(),
       question: {
         runId: event.runId,
         requestId,
         toolUseId,
-        permission,
+        permission: turnGrant ? { toolName, input, scope: "turn" } : { toolName, input },
         questions: [],
         status: "pending",
       },
     }];
   });
-  if (added) void notifyQuestion(key, permission.toolName);
+  if (added) void notifyQuestion(key, toolName);
 }
 
 function onQuestion(
@@ -2156,11 +2161,12 @@ function onQuestionSettled(
   patchQuestionByRequestId(deps.set, key, event.runId, requestId, (question) => {
     if (question.status !== "pending") return question;
     if (question.permission) {
+      const { toolName, scope } = question.permission;
       return {
         ...question,
         status: data?.decision === "allow" ? "answered" :
           data?.decision === "deny" ? "dismissed" : "cancelled",
-        permission: { toolName: question.permission.toolName },
+        permission: scope ? { toolName, scope } : { toolName },
       };
     }
     if (event.engine === "omp" && (data?.status === "answered" || data?.status === "dismissed")) {
@@ -2409,13 +2415,12 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
-  const reloadIncompleteEarly = incompleteEarlyRuns.delete(event.runId);
   const cancelled = prev.interrupted;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   clearPendingSessionMetadata(event.runId);
   untrackRun(event.runId);
-  if (reloadIncompleteEarly) scheduleIncompleteHistoryReload(key, deps);
+  scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
   deps.markUnseenIfBackground(key);

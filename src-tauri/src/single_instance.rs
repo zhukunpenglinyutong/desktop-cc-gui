@@ -25,3 +25,26 @@ pub fn activate_main_window<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, 
     let _ = window.show();
     let _ = window.set_focus();
 }
+
+#[cfg(test)]
+mod tests {
+    // The secondary process exits during plugin initialization. Moving any
+    // crash cleanup above setup would delete live files before that exit.
+    #[test]
+    fn shared_cleanup_runs_only_after_single_instance_initialization() {
+        let source = include_str!("lib.rs");
+        let (_, run) = source.split_once("pub fn run() {").unwrap();
+        let (before, setup) = run.split_once(".setup(|app| {").unwrap();
+        assert!(before.contains("tauri_plugin_single_instance::init("));
+        for sweep in [
+            "engine::images::sweep_pasted_images()",
+            "computer_use::sweep_mcp_injections()",
+            "engine::sweep_staging_dirs()",
+            "config::import_legacy_config_once()",
+            "history::codex_image_budget::recover_interrupted_writes()",
+        ] {
+            assert!(!before.contains(sweep), "secondary process runs {sweep}");
+            assert!(setup.contains(sweep), "primary process must run {sweep}");
+        }
+    }
+}

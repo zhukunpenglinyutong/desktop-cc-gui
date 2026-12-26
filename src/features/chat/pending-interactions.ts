@@ -23,7 +23,7 @@ export function pendingInteractions(messages: Message[]): PendingInteractions {
     }
     if (message.role !== "question" || message.question?.status !== "pending") continue;
     // The newest pending question selects the turn. Within that turn,
-    // Claude tool approvals precede ordinary questions in arrival order.
+    // Tool approvals precede ordinary questions in arrival order.
     if (!question) {
       question = { message, count: message.question.permission ? 1 : 0 };
     } else if (message.question.permission && message.question.runId === question.message.question?.runId) {

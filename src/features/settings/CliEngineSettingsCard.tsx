@@ -6,9 +6,8 @@
  *     off to their models.json/models.yml editor;
  *     dsh has no native config file and hides the row).
  *   自定义 CLI 路径 — AppSettings.<engine>Bin override (dsh keeps its own
- *     picker inside DshHostSection and hides the row here). Codex hides
- *     this row: its one path control is the config-home row below, which
- *     also seeds `$home/bin/codex`.
+ *     picker inside DshHostSection). Codex displays the effective executable
+ *     separately from its config home and never saves auto-detected paths.
  *   自定义配置目录 — AppSettings.codexHome (Codex only; other engines keep
  *     their implicit ~/.<engine> homes).
  *   自定义模型 — AppSettings.customModels[engine] list, merged into the chat
@@ -34,6 +33,7 @@ import { isWeb, pickDirectory, pickFile } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
+import { refreshCodexPath, useCachedCliStatus } from "./useCliVersionStatus";
 import type { CliConfigState } from "./useCliConfig";
 import { useWorkspaceExtensionSetting } from "./useWorkspaceExtensionSetting";
 
@@ -115,7 +115,7 @@ function RowShell({
       <div className="flex min-w-0 flex-1 flex-col">
         <p className="flex items-center gap-1.5 text-body-regular text-text-primary">{title}</p>
         {desc && (
-          <p className="truncate text-body-2-regular text-text-secondary">{desc}</p>
+          <p className="truncate text-body-2-regular text-text-secondary" title={desc}>{desc}</p>
         )}
       </div>
       {children}
@@ -194,6 +194,11 @@ function BinPathRow({ engine }: { engine: BinEngine }) {
   const [open, setOpen] = useState(false);
   const field = BIN_FIELDS[engine];
   const current = settings?.[field] ?? null;
+  const status = useCachedCliStatus(engine);
+  const path = status?.executablePath ?? current;
+  const description = status?.bundled && path
+    ? t("settings.cliDesktopPath", { path })
+    : path ?? t("settings.cliCustomPathUnset");
   return (
     <>
       <RowShell
@@ -206,7 +211,7 @@ function BinPathRow({ engine }: { engine: BinEngine }) {
             <InfoTip label={t("settings.cliCustomPathDesc")} />
           </>
         }
-        desc={current ?? t("settings.cliCustomPathUnset")}
+        desc={description}
         onClick={() => setOpen(true)}
       >
         <RowChevron label={t("settings.cliCustomPath", { name: CLI_DISPLAY_NAMES[engine] })} />
@@ -245,14 +250,24 @@ function BinPathDialog({
     try {
       const failed = await save({ [field]: value });
       if (failed) setError(failed);
-      else onClose();
+      else {
+        if (engine === "codex") {
+          notifyCliConfigChanged();
+          void refreshCodexPath();
+        }
+        onClose();
+      }
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <ModalShell onClose={onClose} className="w-[480px] max-w-[calc(100vw-32px)] p-6">
+    <ModalShell
+      onClose={onClose}
+      label={t("settings.cliCustomPath", { name: CLI_DISPLAY_NAMES[engine] })}
+      className="w-[480px] max-w-[calc(100vw-32px)] p-6"
+    >
       <p className="text-title-3-medium text-text-primary">
         {t("settings.cliCustomPath", { name: CLI_DISPLAY_NAMES[engine] })}
       </p>
@@ -354,6 +369,7 @@ function CodexHomeDialog({
       if (failed) setError(failed);
       else {
         notifyCliConfigChanged();
+        if (!isWeb) void refreshCodexPath();
         // 后端 update_app_settings 在 codexHome 变化时已 spawn_scan，无需重复触发。
         onClose();
       }
@@ -363,7 +379,11 @@ function CodexHomeDialog({
   };
 
   return (
-    <ModalShell onClose={onClose} className="w-[480px] max-w-[calc(100vw-32px)] p-6">
+    <ModalShell
+      onClose={onClose}
+      label={t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex })}
+      className="w-[480px] max-w-[calc(100vw-32px)] p-6"
+    >
       <p className="text-title-3-medium text-text-primary">
         {t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex })}
       </p>
@@ -621,7 +641,7 @@ export function CliEngineSettingsCard({
   return (
     <SettingsCard>
       {engine !== "dsh" && <OfficialRow cli={cli} onEdit={onEditOfficial} />}
-      {engine !== "dsh" && engine !== "codex" && <BinPathRow engine={engine as BinEngine} />}
+      {engine !== "dsh" && (engine !== "codex" || !isWeb) && <BinPathRow engine={engine as BinEngine} />}
       {engine === "codex" && <CodexHomeRow />}
       <CustomModelsRow engine={engine} />
       {engine === "omp" && !isWeb && (

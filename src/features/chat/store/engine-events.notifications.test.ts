@@ -917,6 +917,30 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
   });
 
+  it.each(["", ": expected read-only and on-request"])("explains a failed Codex manual handshake%s", (detail) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error",
+      data: "CCGUI_CODEX_MANUAL_UNAVAILABLE" + detail,
+    }], deps);
+    const message = i18n.t("chat.codexManualUnavailable");
+    expect(message).toContain("Codex");
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+  });
+
+  it.each([
+    ["CCGUI_CODEX_CLI_NOT_FOUND: program not found", "未检测到 Codex CLI"],
+    ["failed to spawn codex app-server: permission denied", "permission denied"],
+  ])("explains Codex launch errors (%s)", (data, expected) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error", data,
+    }], deps);
+    expect(state.bySession[KEY].error).toContain(expected);
+    expect(state.bySession[KEY].error).toContain("CLI 管理");
+  });
+
   it("triggers notifyQuestion on a pending question card", () => {
     const { deps } = createDeps(false);
     handleEngineEvents(
