@@ -82,7 +82,7 @@ describe("DeleteWorktreeDialog", () => {
     vi.clearAllMocks();
     useChatStore.setState({ workspaces: [PARENT, WT], openTabs: [], streamingByKey: {} });
     useTerminalStore.setState({ tabsByWorkspace: {} });
-    useWorktreeStore.setState({ lockedPaths: {}, missingPaths: {} });
+    useWorktreeStore.setState({ gitByParent: {} });
     gitStatusMock.mockResolvedValue({
       branch: "pr-1842-fix",
       ahead: 1,
@@ -130,6 +130,15 @@ describe("DeleteWorktreeDialog", () => {
     expect(text).not.toContain("有未提交变更");
     expect(text).not.toContain("个提交未推送");
     expect(text).not.toContain("分支 pr-1842-fix 未合入");
+  });
+
+  it.each([null, "new-branch"])("外部切换到 %s 后不会提供删除原分支的选项", async (branch) => {
+    gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch, isMain: false }]);
+    render();
+    await act(async () => {});
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(bodyText()).not.toContain("pr-1842-fix 未合入");
+    expect(button("删除 Worktree")!.disabled).toBe(false);
   });
 
   it("locked 的 worktree 禁提交并说明原因", async () => {

@@ -1926,8 +1926,9 @@ export const ipc = {
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", { path, meta: meta ?? null }),
-  /** Register a git worktree as a child workspace of `parentId`. The Rust
-   *  side validates the parent row exists. */
+  /** Attach a discovered local checkout. The host verifies the parent, link
+   *  and expected meta.worktree.branch (absent for detached HEAD), then inserts
+   *  without overwriting an existing workspace. */
   addWorktreeWorkspace: (path: string, parentId: string, meta?: Record<string, unknown>) =>
     invoke<Workspace>("add_workspace", {
       path,

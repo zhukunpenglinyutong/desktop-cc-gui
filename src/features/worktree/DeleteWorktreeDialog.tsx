@@ -10,9 +10,12 @@ import { sessionKey, useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
 import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
 import { useWorktreeStore } from "./store";
+import { worktreePathKey } from "./use-worktree-list";
 
 /** 预检结果：null = 还在加载。 */
 interface Preflight {
+  /** Only offer branch deletion if Git still confirms the original checkout. */
+  matchesBranch: boolean;
   uncommitted: number;
   /** 前两个有变更的文件名（行内示例）。 */
   samples: string[];
@@ -45,9 +48,10 @@ function useDeletePreflight(
       const files = status ? [...status.staged, ...status.unstaged, ...status.untracked] : [];
       const entry =
         listRes.status === "fulfilled" && listRes.value
-          ? listRes.value.find((w) => w.path === workspacePath)
+          ? listRes.value.find((w) => worktreePathKey(w.path) === worktreePathKey(workspacePath))
           : undefined;
       setPreflight({
+        matchesBranch: !!entry && !entry.isMain && !entry.prunable && entry.branch === branch,
         uncommitted: files.length,
         samples: files.slice(0, 2).map((f) => f.path),
         unpushed: status?.ahead ?? 0,
@@ -239,7 +243,7 @@ export function DeleteWorktreeDialog({
 }) {
   const { t } = useTranslation();
   const meta = worktreeMetaOf(workspace);
-  const branch = meta?.branch ?? null;
+  const registeredBranch = meta?.branch ?? null;
   const baseRef = meta?.baseRef ?? "main";
   const parent = useChatStore((s) => s.workspaces.find((w) => w.id === workspace.parentId));
   const repoPath = parent?.path;
@@ -256,7 +260,8 @@ export function DeleteWorktreeDialog({
     (s) => (s.tabsByWorkspace[workspace.path] ?? []).length > 0,
   );
 
-  const preflight = useDeletePreflight(workspace.path, repoPath, branch, baseRef);
+  const preflight = useDeletePreflight(workspace.path, repoPath, registeredBranch, baseRef);
+  const branch = preflight && !preflight.matchesBranch ? null : registeredBranch;
   const [deleteBranch, setDeleteBranch] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);

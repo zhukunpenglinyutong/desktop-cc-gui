@@ -1,7 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import type { GitStatus, Workspace } from "@/lib/ipc";
 
 const gitStatusMock = vi.fn();
@@ -90,7 +90,7 @@ function render() {
   });
 }
 
-describe("WorktreeCreateDialog 默认 base", () => {
+describe("WorktreeCreateDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     useGitStore.setState({
@@ -112,6 +112,36 @@ describe("WorktreeCreateDialog 默认 base", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it("已有分支显示主工作区和关联目录，悬停可见完整路径，占用项仍不可选", async () => {
+    gitWorktreeListMock.mockResolvedValue([
+      { path: PARENT.path, branch: "v1.0.9", isMain: true },
+      { path: "/repo/app-mobile", branch: "main", isMain: false },
+    ]);
+    render();
+    await act(async () => {});
+    await act(async () => row(i18n.t("worktree.tabExistingBranch"))!.click());
+    await openBaseDropdown();
+    const blocked = [...document.body.querySelectorAll<HTMLElement>('[aria-disabled="true"]')];
+    const main = blocked.find((item) => item.textContent?.includes("v1.0.9"));
+    const linked = blocked.find((item) => item.textContent?.includes("main"));
+    expect(main?.textContent).toContain(i18n.t("worktree.mainCheckout"));
+    expect(main?.title).toContain(PARENT.path);
+    expect(linked?.textContent).toContain("app-mobile");
+    expect(linked?.title).toContain("/repo/app-mobile");
+    expect(row("main")).toBeNull();
+    expect(row("v1.0.9")).toBeNull();
+  });
+
+  it("Git 清单失败时显示原因，不能把所有分支当作空闲", async () => {
+    gitWorktreeListMock.mockRejectedValue(new Error("git unavailable"));
+    render();
+    await act(async () => {});
+    await act(async () => row(i18n.t("worktree.tabExistingBranch"))!.click());
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("git unavailable");
+    expect(document.body.querySelector("button .lucide-git-branch")).toBeNull();
+    expect(row(i18n.t("worktree.createSubmit"))?.disabled).toBe(true);
   });
 
   it("默认取当前分支，而不是远程 main", async () => {

@@ -187,7 +187,11 @@ export function useChatSidebar({
         labelSuffix: suffix ?? undefined,
         defaultOpen,
         threadLimit,
-        worktree: meta ? { branch: meta.branch, prNumber: meta.prNumber ?? undefined } : undefined,
+        worktree: meta ? {
+          branch: meta.branch,
+          prNumber: meta.prNumber ?? undefined,
+          prTitle: typeof meta.prTitle === "string" ? meta.prTitle.trim() : undefined,
+        } : undefined,
         worktrees: children?.map((c) => buildRepo(c, false)),
         threads: [
           ...draftTabs.flatMap((tab) => {

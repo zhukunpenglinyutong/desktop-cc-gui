@@ -276,6 +276,45 @@ fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
+/// Attaching never runs worktree add or checkout. Check both sides of the
+/// link so a stale entry, another repository or the main checkout cannot
+/// become a deletable child workspace.
+pub(crate) fn validate_linked_checkout(
+    parent: &str,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    const CHANGED: &str = "WORKTREE_CHANGED";
+    if !Path::new(path).is_absolute() {
+        return Err(CHANGED.into());
+    }
+    let repo = crate::git::open_repo(parent)?;
+    let target = git2::Repository::open(path).map_err(|_| CHANGED)?;
+    if repo.is_worktree()
+        || !target.is_worktree()
+        || repo.commondir().canonicalize().map_err(|_| CHANGED)?
+            != target.commondir().canonicalize().map_err(|_| CHANGED)?
+    {
+        return Err(CHANGED.into());
+    }
+    let linked = git2::Worktree::open_from_repository(&target).map_err(|_| CHANGED)?;
+    linked.validate().map_err(|_| CHANGED)?;
+    let head = target.head().map_err(|_| CHANGED)?;
+    let current = if head.is_branch() {
+        Some(
+            head.name()
+                .and_then(|s| s.strip_prefix("refs/heads/"))
+                .ok_or(CHANGED)?,
+        )
+    } else {
+        None
+    };
+    if current != branch || !same_path(&linked.path().to_string_lossy(), path) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
 fn summarize_stderr(stderr: &str) -> String {
     let text = stderr.trim();
     const CAP: usize = 300;
@@ -1207,6 +1246,86 @@ mod tests {
                 .find_branch(&args.branch, git2::BranchType::Local)
                 .is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn attach_existing_worktree_checks_checkout_and_preserves_existing_rows() {
+        use crate::history::reader::{attach_worktree, list_workspaces_from, upsert_workspace};
+
+        let scratch = Scratch::new();
+        let root = scratch.join("示例 repo");
+        init_repo(&root);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let parent = upsert_workspace(&db, &root.to_string_lossy(), None, None, None).unwrap();
+        let target = scratch.join("外部 mobile");
+        let args = create_args(&root, "codex/mobile-app", &target);
+        run_create(None, None, "test", &args, &cancel_handle())
+            .await
+            .unwrap();
+        let meta = serde_json::json!({"worktree":{"branch":args.branch}});
+        let attach = |path: &str, meta| attach_worktree(&db, path, meta, parent.id.clone());
+        assert!(attach(&parent.path, Some(meta.clone())).is_err());
+        assert!(attach(&args.worktree_path, None).is_err());
+        let other = scratch.join("other");
+        init_repo(&other);
+        assert!(validate_linked_checkout(
+            &other.to_string_lossy(),
+            &args.worktree_path,
+            Some(&args.branch)
+        )
+        .is_err());
+        let child = attach(&args.worktree_path, Some(meta.clone())).unwrap();
+        assert_eq!(child.parent_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!(child.kind.as_deref(), Some("worktree"));
+        assert!(attach(&args.worktree_path, Some(meta.clone())).is_err());
+        let rows = list_workspaces_from(&db).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter().find(|w| w.id == child.id).unwrap().meta,
+            Some(meta)
+        );
+
+        let detached = scratch.join("detached");
+        let detached_path = detached.to_string_lossy();
+        let (out, _) = run_git(
+            &root,
+            &["worktree", "add", "--detach", &detached_path],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        let child = attach(&detached_path, None).unwrap();
+        assert!(child.meta.is_none());
+        assert_eq!(child.parent_id, Some(parent.id.clone()));
+        assert!(validate_linked_checkout(&parent.path, &detached_path, Some("main")).is_err());
+        assert!(validate_linked_checkout(
+            &parent.path,
+            &scratch.join("missing").to_string_lossy(),
+            None
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn attach_does_not_reparent_a_standalone_workspace() {
+        use crate::history::reader::{attach_worktree, list_workspaces_from, upsert_workspace};
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        init_repo(&root);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let parent = upsert_workspace(&db, &root.to_string_lossy(), None, None, None).unwrap();
+        let args = create_args(&root, "feature", &scratch.join("standalone"));
+        run_create(None, None, "test", &args, &cancel_handle())
+            .await
+            .unwrap();
+        let existing = upsert_workspace(&db, &args.worktree_path, None, None, None).unwrap();
+        let meta = serde_json::json!({"worktree":{"branch":args.branch}});
+        let result = attach_worktree(&db, &args.worktree_path, Some(meta), parent.id);
+        assert_eq!(result.err().as_deref(), Some("WORKTREE_CHANGED"));
+        let rows = list_workspaces_from(&db).unwrap();
+        let row = rows.iter().find(|w| w.id == existing.id).unwrap();
+        assert!(row.parent_id.is_none() && row.kind.is_none() && row.meta.is_none());
     }
 
     #[tokio::test]

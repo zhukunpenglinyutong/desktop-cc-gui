@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { safeRandomUUID } from "@/lib/id";
 import {
   ipc,
+  type WorktreeInfo,
   type WorktreeRemoveResult,
   type WorktreeCreateArgs,
   type WorktreeCreateProgress,
@@ -92,13 +93,8 @@ interface WorktreeStore {
   /** 侧栏「WORKTREES · n」分组的折叠集（key = 父工作区 id），持久化。 */
   collapsedGroups: Record<string, true>;
   toggleGroupCollapsed: (parentWorkspaceId: string) => void;
-  /** git 层面 locked 的 worktree（路径 → 锁定原因，可为空串）；右键菜单
-   *  据它禁用「删除 Worktree…」。 */
-  lockedPaths: Record<string, string>;
-  /** git 判定目录已丢失的 worktree（prunable）；子行渲染「目录已丢失」态。 */
-  missingPaths: Record<string, true>;
-  /** 一次 worktree list 刷新同时更新锁定/丢失两集（同源数据，一次 set）。 */
-  setGitStates: (locked: Record<string, string>, missing: Record<string, true>) => void;
+  /** 侧栏与创建窗口共享同一份 Git 清单，按父工作区隔离。 */
+  gitByParent: Record<string, { entries: WorktreeInfo[]; error?: string } | undefined>;
   /** 后台直接删除：确认框即关，git worktree remove 在后台跑，成功后从
    *  侧栏移除登记；失败走 chat store 的 actionError 横幅。
    *  插件调用时传 silent + onResult：错误与非致命尾巴由调用方自己呈现
@@ -172,20 +168,7 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
       }
     },
 
-    lockedPaths: {},
-    missingPaths: {},
-    setGitStates: (locked, missing) => {
-      const current = get();
-      const lockedSame =
-        Object.keys(locked).length === Object.keys(current.lockedPaths).length &&
-        Object.entries(locked).every(([k, v]) => current.lockedPaths[k] === v);
-      const missingSame =
-        Object.keys(missing).length === Object.keys(current.missingPaths).length &&
-        Object.keys(missing).every((k) => current.missingPaths[k]);
-      if (!lockedSame || !missingSame) {
-        set({ lockedPaths: locked, missingPaths: missing });
-      }
-    },
+    gitByParent: {},
 
     remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, silent, onResult }) => {
       void (async () => {

@@ -10,9 +10,11 @@ import {
   type PrPreview,
   type Workspace,
   type WorktreeCreateArgs,
+  type WorktreeInfo,
 } from "@/lib/ipc";
 import { useGitStore } from "@/features/git/store";
 import { useWorktreeStore } from "./store";
+import { useWorktreeList } from "./use-worktree-list";
 import {
   defaultBaseRef,
   defaultWorktreePath,
@@ -121,7 +123,7 @@ interface CreateSubmitState {
   newBranchClash: boolean;
   base: string | null;
   existing: string | null;
-  occupied: Set<string>;
+  occupied: Map<string, WorktreeInfo>;
 }
 
 /** Whether the current tab's pick is complete enough to submit. */
@@ -190,7 +192,14 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
   const currentBranch = useGitStore((s) => s.statusByWorkspace[parent.path]?.branch);
 
   const [tab, setTab] = useState<SourceTab>("new");
-  const [occupied, setOccupied] = useState<Set<string>>(new Set());
+  const checkouts = useWorktreeList(parent.id, parent.path);
+  const occupied = useMemo(() => {
+    const byBranch = new Map<string, WorktreeInfo>();
+    for (const entry of checkouts?.entries ?? []) {
+      if (entry.branch && !byBranch.has(entry.branch)) byBranch.set(entry.branch, entry);
+    }
+    return byBranch;
+  }, [checkouts]);
 
   // PR tab
   const [prInput, setPrInput] = useState("");
@@ -219,20 +228,12 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     parentPath: parent.path,
   });
 
-  // Branch list + occupancy (existing-branch flow blocks checked-out names).
+  // Branch list and the default base for new branches.
   useEffect(() => {
     const git = useGitStore.getState();
     void git.loadBranches(parent.path);
     // 默认 base 取自当前分支，status 也要拉（30s TTL / 在途去重在 git store）。
     void git.refresh(parent.path).catch(() => undefined);
-    void ipc
-      .gitWorktreeList(parent.path)
-      .then((list) => {
-        setOccupied(
-          new Set(list.map((w) => w.branch).filter((b): b is string => b != null)),
-        );
-      })
-      .catch(() => undefined);
   }, [parent.path]);
 
   // Default base: 当前分支（main/master 除外，规则与理由见 defaultBaseRef）。
@@ -264,7 +265,7 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     tab === "new" && branchName.trim() !== "" && !isPlausibleBranchName(branchName.trim());
   const newBranchClash = tab === "new" && localBranchNames.has(branchName.trim());
 
-  const canSubmit = canSubmitCreate({
+  const canSubmit = (tab !== "existing" || (!!checkouts && !checkouts.error)) && canSubmitCreate({
     submitting,
     effectiveBranch,
     location,
@@ -325,6 +326,7 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     setPickedBase,
     branches: branches ?? [],
     occupied,
+    checkouts,
     existing,
     setExisting,
     location,
@@ -405,14 +407,20 @@ export function WorktreeCreateDialog({
           />
         )}
 
-        {form.tab === "existing" && (
+        {form.tab === "existing" && (!form.checkouts ? (
+          <span role="status" className="text-body-medium text-text-tertiary">{t("common.loading")}</span>
+        ) : form.checkouts.error ? (
+          <div role="alert" className="break-words text-body-medium text-text-error-primary">
+            {t("worktree.checkoutsUnavailable", { message: form.checkouts.error })}
+          </div>
+        ) : (
           <ExistingBranchFields
             existing={form.existing}
             branches={form.branches}
             occupied={form.occupied}
             onExistingSelect={form.setExisting}
           />
-        )}
+        ))}
 
         <Input
           size="small"

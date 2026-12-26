@@ -1987,23 +1987,11 @@ pub async fn add_workspace(
             }
         }
         Some("worktree") => {
-            let pid = parent_id
+            parent_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "kind=\"worktree\" requires parent_id".to_string())?;
-            let exists = {
-                let conn = state.db.read();
-                conn.query_row(
-                    "SELECT 1 FROM workspaces WHERE id=?1",
-                    rusqlite::params![pid],
-                    |_| Ok(()),
-                )
-                .is_ok()
-            };
-            if !exists {
-                return Err(format!("unknown parent workspace: {pid}"));
-            }
         }
         Some(other) => return Err(format!("unknown workspace kind: {other}")),
     }
@@ -2026,9 +2014,46 @@ pub(crate) fn add_workspace_inner(
     kind: Option<String>,
     parent_id: Option<String>,
 ) -> Result<Workspace, String> {
-    let workspace = upsert_workspace(db, path, meta, kind, parent_id)?;
+    let workspace = if let Some(parent) = parent_id {
+        attach_worktree(db, path, meta, parent)?
+    } else {
+        upsert_workspace(db, path, meta, kind, None)?
+    };
     super::scanner::spawn_scan(Arc::clone(db), Arc::clone(sink));
     Ok(workspace)
+}
+
+/// The discovery list may be stale by the time the user clicks Add. Never
+/// overwrite an existing workspace (including its aliases, PR or remote meta).
+pub(crate) fn attach_worktree(
+    db: &crate::db::Db,
+    path: &str,
+    meta: Option<serde_json::Value>,
+    parent_id: String,
+) -> Result<Workspace, String> {
+    let (parent, parent_meta): (String, Option<String>) = db
+        .read()
+        .query_row(
+            "SELECT path, meta FROM workspaces WHERE id=?1 AND parent_id IS NULL",
+            [&parent_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or("WORKTREE_CHANGED")?;
+    if crate::db::remote_workspace_meta(parent_meta.as_deref()) || path.trim() != path {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    let branch = meta.as_ref().and_then(|m| m["worktree"]["branch"].as_str());
+    crate::git_worktree::validate_linked_checkout(&parent, path, branch)?;
+    write_workspace(
+        db,
+        path,
+        meta,
+        Some("worktree".into()),
+        Some(parent_id),
+        Some(&parent),
+    )
 }
 
 /// Persist the row before notifying the sidebar. Callers schedule history
@@ -2039,6 +2064,17 @@ pub(crate) fn upsert_workspace(
     meta: Option<serde_json::Value>,
     kind: Option<String>,
     parent_id: Option<String>,
+) -> Result<Workspace, String> {
+    write_workspace(db, path, meta, kind, parent_id, None)
+}
+
+fn write_workspace(
+    db: &crate::db::Db,
+    path: &str,
+    meta: Option<serde_json::Value>,
+    kind: Option<String>,
+    parent_id: Option<String>,
+    attach_parent: Option<&str>,
 ) -> Result<Workspace, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -2076,16 +2112,32 @@ pub(crate) fn upsert_workspace(
     let meta_json = meta.as_ref().map(|m| m.to_string());
     {
         let conn = db.0.lock();
-        conn.execute(
-            "INSERT INTO workspaces(id, path, name, last_opened_at, kind, parent_id, meta)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(path) DO UPDATE SET last_opened_at=excluded.last_opened_at,
-                kind=COALESCE(excluded.kind, workspaces.kind),
-                parent_id=COALESCE(excluded.parent_id, workspaces.parent_id),
-                meta=COALESCE(excluded.meta, workspaces.meta)",
-            rusqlite::params![id, trimmed, name, now, kind, parent_id, meta_json],
-        )
-        .map_err(|e| e.to_string())?;
+        if let Some(parent_path) = attach_parent {
+            // Check the parent again in the same statement as the insert.
+            // A concurrent registration must never turn into a metadata update.
+            let changed = conn.execute(
+                "INSERT INTO workspaces(id, path, name, last_opened_at, kind, parent_id, meta)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7 FROM workspaces
+                 WHERE id=?6 AND path=?8 AND parent_id IS NULL
+                 ON CONFLICT(path) DO NOTHING",
+                rusqlite::params![id, trimmed, name, now, kind, parent_id, meta_json, parent_path],
+            )
+            .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("WORKTREE_CHANGED".into());
+            }
+        } else {
+            conn.execute(
+                "INSERT INTO workspaces(id, path, name, last_opened_at, kind, parent_id, meta)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(path) DO UPDATE SET last_opened_at=excluded.last_opened_at,
+                    kind=COALESCE(excluded.kind, workspaces.kind),
+                    parent_id=COALESCE(excluded.parent_id, workspaces.parent_id),
+                    meta=COALESCE(excluded.meta, workspaces.meta)",
+                rusqlite::params![id, trimmed, name, now, kind, parent_id, meta_json],
+            )
+            .map_err(|e| e.to_string())?;
+        }
     }
     Ok(Workspace {
         id,
