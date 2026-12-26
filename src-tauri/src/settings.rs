@@ -180,6 +180,9 @@ pub struct AppSettings {
     /// until the user folds it (设置 → 通用 → 行为 → 思考过程).
     #[serde(default)]
     pub thinking_auto_collapse: Option<bool>,
+    /// Fold thinking from its first token, without hiding tools.
+    #[serde(default)]
+    pub thinking_default_collapsed: Option<bool>,
     /// Always show per-reply metadata (time · duration · usage · model · effort)
     /// under completed assistant replies (设置 → 通用 → 行为 → 始终显示回复明细):
     /// None/Some(false) = hover to reveal (default), Some(true) = always visible.
@@ -454,6 +457,7 @@ impl Default for AppSettings {
             decrease_ui_scale_shortcut: default_decrease_ui_scale_shortcut(),
             reset_ui_scale_shortcut: default_reset_ui_scale_shortcut(),
             thinking_auto_collapse: None,
+            thinking_default_collapsed: None,
             always_show_reply_details: None,
             notifications_enabled: None,
             notification_sound_enabled: None,
@@ -522,6 +526,9 @@ pub(crate) fn validate_bin_override(value: &str) -> Result<std::path::PathBuf, S
     }
     let canonical = std::fs::canonicalize(&path)
         .map_err(|e| format!("{}: cannot resolve ({e})", path.display()))?;
+    if !canonical.is_file() {
+        return Err(format!("{}: not a file", path.display()));
+    }
     reject_temp_root(&canonical, "binaries")?;
     Ok(canonical)
 }
@@ -1249,6 +1256,14 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             settings = merge(settings, current);
         }
         let current = current.ok();
+        // A typo in the executable picker must not commit a warning that
+        // silently clears the previous override. Unchanged, stale paths can
+        // still be discarded by the usual settings migration below.
+        if let Some(bin) = settings.bin_override("codex").filter(|s| !s.trim().is_empty()) {
+            if Some(bin) != current.as_ref().and_then(|s| s.bin_override("codex")) {
+                validate_bin_override(bin)?;
+            }
+        }
         let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
         if let Some(current) = current.as_ref() {
             keep_unset_dedicated_fields(&mut settings, current);

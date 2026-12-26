@@ -250,6 +250,13 @@ impl TurnState {
         }
     }
 
+    pub(super) fn next_permission_deadline(&self) -> Option<(String, tokio::time::Instant)> {
+        self.permission_deadlines
+            .iter()
+            .min_by_key(|(_, deadline)| **deadline)
+            .map(|(id, deadline)| (id.clone(), *deadline))
+    }
+
     fn push(
         &mut self,
         sink: &Arc<event_sink::EventSink>,
@@ -422,6 +429,39 @@ impl TurnCore {
         }
     }
 
+    /// Engines retain their native request in the registry before publishing.
+    /// Only the display payload and an opaque request id cross the UI boundary.
+    pub(super) fn announce_tool_permission(
+        &self,
+        state: &mut TurnState,
+        request_id: &str,
+        tool_name: &str,
+        tool_use_id: Option<&str>,
+        input: &Value,
+    ) {
+        state.permission_deadlines.insert(
+            request_id.to_owned(),
+            tokio::time::Instant::now() + TOOL_PERMISSION_TIMEOUT,
+        );
+        state.gen_end();
+        super::activity::tool_permission_requested(
+            &self.run_id,
+            &self.engine_id,
+            request_id,
+        );
+        state.push(
+            &self.sink,
+            &self.run_id,
+            &self.engine_id,
+            "question",
+            serde_json::json!({
+                "requestId": request_id,
+                "toolUseId": tool_use_id,
+                "permission": { "toolName": tool_name, "input": input },
+            }),
+        );
+    }
+
     async fn resolve_tool_permission(
         &self,
         state: &mut TurnState,
@@ -451,10 +491,6 @@ impl TurnCore {
         self.registry
             .write_line(&self.run_id, line.to_string())
             .await?;
-        if let Ok(mut questions) = entry.questions.lock() {
-            questions.remove(request_id);
-        }
-        state.permission_deadlines.remove(request_id);
         if verdict == Err(ToolDenial::User) {
             if let Some(id) = pending["toolUseId"]
                 .as_str()
@@ -465,11 +501,28 @@ impl TurnCore {
         }
         // Only the user's own choice is a decision; automatic denials expire the card.
         let decision = match verdict {
-            Ok(()) => Some("allow"),
-            Err(ToolDenial::User) => Some("deny"),
+            Ok(()) => Some(true),
+            Err(ToolDenial::User) => Some(false),
             Err(_) => None,
         };
-        if let Some(decision) = decision {
+        self.settle_tool_permission(state, request_id, decision);
+        Ok(())
+    }
+
+    pub(super) fn settle_tool_permission(
+        &self,
+        state: &mut TurnState,
+        request_id: &str,
+        decision: Option<bool>,
+    ) {
+        if let Some(allow) = decision {
+            if let Some(entry) = self.registry.get(&self.run_id) {
+                if let Ok(mut questions) = entry.questions.lock() {
+                    questions.remove(request_id);
+                }
+            }
+            state.permission_deadlines.remove(request_id);
+            let decision = if allow { "allow" } else { "deny" };
             super::activity::observe(
                 &self.run_id,
                 &self.engine_id,
@@ -495,7 +548,6 @@ impl TurnCore {
                 },
             );
         }
-        Ok(())
     }
 
     pub(crate) fn settle_answered_question(&self, state: &mut TurnState, request_id: &str, answered: bool) {
@@ -989,26 +1041,8 @@ impl TurnCore {
                                 }),
                             );
                             drop(questions);
-                            state.permission_deadlines.insert(
-                                request_id.clone(),
-                                tokio::time::Instant::now() + TOOL_PERMISSION_TIMEOUT,
-                            );
-                            state.gen_end();
-                            super::activity::tool_permission_requested(
-                                &self.run_id,
-                                &self.engine_id,
-                                &request_id,
-                            );
-                            state.push(
-                                &self.sink,
-                                &self.run_id,
-                                &self.engine_id,
-                                "question",
-                                serde_json::json!({
-                                    "requestId": request_id,
-                                    "toolUseId": tool_use_id,
-                                    "permission": { "toolName": tool_name, "input": input },
-                                }),
+                            self.announce_tool_permission(
+                                state, &request_id, &tool_name, tool_use_id.as_deref(), &input,
                             );
                             return;
                         }
@@ -1710,11 +1744,7 @@ pub(crate) async fn run_process_reader(
         let followup_deadline = state.followup_deadline;
         // read_line_capped 可在半行处让出执行权，此时仍不能把剩余字节归入新轮。
         let can_switch = can_commit && line_buf.is_empty() && !child_exited;
-        let deadline = state
-            .permission_deadlines
-            .iter()
-            .min_by_key(|(_, deadline)| **deadline)
-            .map(|(id, deadline)| (id.clone(), *deadline));
+        let deadline = state.next_permission_deadline();
         let read = tokio::select! {
             // 已经到达的自动续答优先于待投递消息。只在驻留时排序，不影响其他引擎和权限超时。
             action = async {

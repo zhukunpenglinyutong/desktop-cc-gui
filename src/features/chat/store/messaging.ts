@@ -151,6 +151,7 @@ export function createMessagingActions(
   ChatStore,
   | "send"
   | "respondToGrant"
+  | "respondToToolPermission"
   | "respondToPlanReview"
   | "resumePlanReview"
   | "respondToQuestion"
@@ -194,8 +195,8 @@ export function createMessagingActions(
     prompt: string,
     images: string[],
     options?: SendOptions,
-  ) {
-    if (!prompt.trim() && images.length === 0) return;
+  ): Promise<boolean> {
+    if (!prompt.trim() && images.length === 0) return false;
     const composerText = prompt;
     // A pinned bot's assembled prompt rides along as a tail block the
     // transcript keeps (the bubble strips it back out for display). Slash
@@ -273,7 +274,7 @@ export function createMessagingActions(
       : null;
     if (cuaRefusal) {
       patchSession(set, key, { error: i18n.t(cuaRefusal) });
-      return;
+      return false;
     }
     // Resolve BEFORE the optimistic rows land: the patch below writes
     // requestedModel, and a resolver reading it afterwards would see its own
@@ -429,7 +430,7 @@ export function createMessagingActions(
         occurredAt: new Date().toISOString(),
       };
       await runBeforeSwitch(switchEvent);
-      if (abandonedDuringPreparation()) return;
+      if (abandonedDuringPreparation()) return false;
     }
     const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
     const beforeTurn = await collectBeforeTurnContributions({
@@ -440,7 +441,7 @@ export function createMessagingActions(
       workspace,
       occurredAt: new Date().toISOString(),
     });
-    if (abandonedDuringPreparation()) return;
+    if (abandonedDuringPreparation()) return false;
     // Retire old owners and withdraw their native-history instructions once.
     const prepared = prepareSessionContributions(
       get().sessionContributions,
@@ -585,10 +586,10 @@ export function createMessagingActions(
       if (evictedPending && result.sessionId) {
         terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
       }
-      if (terminal && pendingSends.get(key) !== pendingSend) return;
+      if (terminal && pendingSends.get(key) !== pendingSend) return false;
       if (evictedPending && get().openTabs.some(t =>
         sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return;
+      ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return false;
       // A turn that settled while invoke was pending still needs the adoption
       // when its session announcement never arrived (an older backend, or a
       // done that carried the id silently): without it the tab stays pending
@@ -754,23 +755,26 @@ export function createMessagingActions(
         // A replacement may already own the same native session. Only the
         // immutable run id belongs to this late acknowledgement.
         await ipc.interruptSession(result.runId).catch(() => false);
+        return false;
       }
+      return pendingSends.get(key) === pendingSend;
     } catch (error) {
 if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
       settleLaunch?.();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
-      if (settledRuns.has(requestedRunId)) return;
+      if (settledRuns.has(requestedRunId)) return false;
       const failedKey = runRouting.get(requestedRunId) ?? key;
       runRouting.delete(requestedRunId);
       const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
       const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
+      const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
       const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
-        : conflict ? i18n.t("chat.followupChanged") : String(error);
+        : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);
@@ -784,7 +788,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
           });
           // A failed launch has no terminal event to drain its queue.
           void get().refreshSessionUsage(failedKey);
-          if (!uncertain && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+          if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
             drainQueue(failedKey);
           }
         } else if (uncertain || !options?.onStarted) {
@@ -792,6 +796,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         }
       }
       if (options?.onStarted) throw error;
+      return false;
     } finally {
       releaseUnacked();
       if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
@@ -811,14 +816,17 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
   }
 
   /** After a turn ends, send the oldest queued message for that session. */
-  function drainQueue(key: string) {
+  function drainQueue(key: string, expectedId?: string) {
     const s = get();
     const session = s.bySession[key];
-    if (!session || session.streaming || session.queue.length === 0) return;
+    if (!session || session.streaming || session.queue.length === 0) return false;
+    // Stop awaits native IPC. A removal or reorder during that wait must
+    // never turn a specific "send now" click into a different send.
+    if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
-    if (!tab) return;
+    if (!tab) return false;
     const [head, ...rest] = session.queue;
     set((prev) => ({
       bySession: {
@@ -826,7 +834,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         [key]: { ...(prev.bySession[key] ?? EMPTY_SESSION), queue: rest },
       },
     }));
-    void sendPrompt(tab, head.text, head.images, {
+    return sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
       pastedTexts: head.pastedTexts,
     });
@@ -975,7 +983,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
 
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
-      if (session) await sendPrompt(session, prompt, images, options);
+      return session ? sendPrompt(session, prompt, images, options) : false;
     },
 
     respondToGrant: async (key, seq, accept) => {
@@ -1063,6 +1071,21 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       });
     },
 
+    respondToToolPermission: async (key, runId, requestId, allow) => {
+      const pending = () => get().bySession[key]?.messages.some(({ question }) =>
+        question?.permission && question.runId === runId &&
+        question.requestId === requestId && question.status === "pending",
+      );
+      if (!pending()) return;
+      // Only the host's settlement confirms a decision, including replies
+      // from another window and timeouts while this client was submitting.
+      try {
+        await ipc.answerQuestion(runId, requestId, allow === true ? { decision: "allow" } : null);
+      } catch (error) {
+        if (pending()) patchSession(set, key, { error: errorText(error) });
+      }
+    },
+
     respondToQuestion: async (key, seq, answers) => {
       const message = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq);
       const question = message?.question;
@@ -1070,17 +1093,9 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         !message ||
         message.role !== "question" ||
         !question ||
+        question.permission ||
         question.status !== "pending"
       ) {
-        return;
-      }
-      if (question.permission) {
-        try {
-          await ipc.answerQuestion(question.runId, question.requestId, answers);
-        } catch (error) {
-          const current = get().bySession[key]?.messages.find((m) => m.question && (m.actionSeq ?? m.seq) === seq)?.question;
-          if (current?.status === "pending") patchSession(set, key, { error: errorText(error) });
-        }
         return;
       }
       // A multi-select round is answered through the CLI's free-form row, whose
@@ -1112,26 +1127,26 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
 
     resendLastUser: async (key) => {
       const s = get();
-      if (s.streamingByKey[key]) return; // a turn is already running
+      if (s.streamingByKey[key]) return false; // a turn is already running
       const messages = s.bySession[key]?.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
-      if (!lastUser) return;
+      if (!lastUser) return false;
       const pastedTexts = pasteRecovery.get(lastUser);
       const pasteMentions = lastUser.text.match(/@(?:"[^"\r\n]*[\\/]pasted-texts[\\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\\/]pasted-texts[\\/]paste-[^\s"]+\.txt)/g) ?? [];
       if (pasteMentions.some((mention) => !pastedTexts?.[mention])) {
         patchSession(set, key, { error: i18n.t("chat.longPasteReattach") });
-        return;
+        return false;
       }
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-        ) ?? s.active;
-      if (tab)
-        await sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: computerUseRows.has(lastUser),
-          hostAppendedBot: lastUser.hostAppendedBot,
-          ...(pastedTexts ? { pastedTexts } : {}),
-        });
+        ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
+      if (!tab) return false;
+      return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
+        computerUse: computerUseRows.has(lastUser),
+        hostAppendedBot: lastUser.hostAppendedBot,
+        ...(pastedTexts ? { pastedTexts } : {}),
+      });
     },
 
     queueMessage: (text, images, options, target) => {
@@ -1229,10 +1244,10 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
      *  settle. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
-      if (!targetKey) return;
+      if (!targetKey) return false;
       const session = get().bySession[targetKey];
       const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session) return;
+      if (!item || !session) return false;
       const running = session.streaming;
       set((s) => {
         const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
@@ -1248,7 +1263,7 @@ if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
         };
       });
       if (running) await interruptByKey(targetKey);
-      drainQueue(targetKey);
+      return drainQueue(targetKey, id);
     },
 
     interrupt: async (target, runId) => {

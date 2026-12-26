@@ -1,6 +1,6 @@
 import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
-import { Fragment, lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
+import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type RefObject } from "react";
 import { useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
@@ -36,6 +36,7 @@ import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ProcessDisclosure, type ProcessSearchTarget } from "./ProcessDisclosure";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
+import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { useScrollFollow, useTailPin } from "./use-scroll-follow";
 import { ScrollControl } from "./ScrollControl";
 import { pluginIdFromRegistryKey, timelineRowRegistry, useRegistry } from "@ccgui/plugin-sdk";
@@ -53,6 +54,7 @@ import {
   clearSearchHighlights,
   findTimelineMatches,
   paintSearchHighlights,
+  processMatchRange,
   scrollMatchIntoView,
   searchHighlightSupported,
 } from "./timeline-search";
@@ -151,6 +153,7 @@ const TimelineRowView = memo(function TimelineRowView({
   autoExpand,
   answered,
   thinkingAutoCollapse,
+  thinkingDefaultCollapsed,
   alwaysShowReplyDetails,
   seenTools,
   searchTarget,
@@ -174,6 +177,7 @@ const TimelineRowView = memo(function TimelineRowView({
   answered: boolean;
   /** False keeps a settled thinking row expanded (设置 → 通用 → 行为). */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
   /** True keeps completed replies' metadata visible without hover (设置 → 通用 → 行为). */
   alwaysShowReplyDetails: boolean;
   seenTools: Set<string>;
@@ -213,6 +217,7 @@ const TimelineRowView = memo(function TimelineRowView({
         turnLive={turnLive}
         answered={answered}
         thinkingAutoCollapse={thinkingAutoCollapse}
+        thinkingDefaultCollapsed={thinkingDefaultCollapsed}
         processId={row.firstSeq}
         seenTools={seenTools}
         searchTarget={searchTarget}
@@ -729,6 +734,7 @@ function useTimelineSearch({
   atBottomRef,
   userPausedRef,
   clearTurnSelection,
+  onNavigate,
 }: {
   rows: TimelineRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
@@ -736,8 +742,12 @@ function useTimelineSearch({
   atBottomRef: MutableRefObject<boolean>;
   userPausedRef: MutableRefObject<boolean>;
   clearTurnSelection: () => void;
+  onNavigate: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
+  // A send supersedes the previous search jump. Keep counting and painting
+  // matches, but don't navigate on a late page, optimistic row or delta.
+  const [navigateSearch, setNavigateSearch] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchCursor, setSearchCursor] = useState(0);
   const [searchRevision, setSearchRevision] = useState(0);
@@ -762,13 +772,15 @@ function useTimelineSearch({
           setSearchOpen(false);
           return;
         }
+        onNavigate();
+        setNavigateSearch(true);
         setSearchOpen(true);
         requestAnimationFrame(() => {
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
         });
       }),
-    [scrollRef],
+    [scrollRef, onNavigate],
   );
   const searchMatches = useMemo(
     () =>
@@ -799,29 +811,28 @@ function useTimelineSearch({
     while (end < searchMatches.length && searchMatches[end].rowIndex === currentSearchRow) end++;
     return { occurrence: safeCursor - first, total: end - first };
   }, [currentSearchRow, searchMatches, safeCursor]);
-  const currentSearchItem = useMemo(() => {
+  const processMatch = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
     if (row.kind !== "process") return undefined;
-    const match = searchMatches[safeCursor];
-    if (!match) return undefined;
-    let itemEnd = 0;
-    for (let index = 0; index < row.items.length; index++) {
-      itemEnd += row.items[index].text.length + 1;
-      if (match.start < itemEnd) return index;
-    }
-    return undefined;
+    return processMatchRange(row.items, searchMatches[safeCursor]);
   }, [currentSearchRow, rows, safeCursor, searchMatches]);
+  const currentSearchItem = processMatch?.first;
   const processSearchTarget = useMemo<ProcessSearchTarget | undefined>(
-    () => currentSearchItem === undefined ? undefined : {
+    () => !navigateSearch || currentSearchItem === undefined ? undefined : {
       itemIndex: currentSearchItem,
       requestKey: JSON.stringify([currentSearchRow, currentSearchItem, searchQuery, safeCursor, searchRevision]),
     },
-    [currentSearchRow, currentSearchItem, searchQuery, safeCursor, searchRevision],
+    [navigateSearch, currentSearchRow, currentSearchItem, searchQuery, safeCursor, searchRevision],
   );
+  const navigateToMatch = () => {
+    onNavigate();
+    setNavigateSearch(true);
+    setSearchRevision((value) => value + 1);
+  };
   const resetSearchCursor = () => {
     setSearchCursor(0);
-    setSearchRevision((value) => value + 1);
+    navigateToMatch();
   };
   const handleSearchQuery = (value: string) => {
     setSearchQuery(value);
@@ -840,26 +851,37 @@ function useTimelineSearch({
     resetSearchCursor();
   };
   const gotoNextMatch = () => {
-    setSearchRevision((value) => value + 1);
+    navigateToMatch();
     if (searchMatches.length > 0)
       setSearchCursor((safeCursor + 1) % searchMatches.length);
   };
   const gotoPrevMatch = () => {
-    setSearchRevision((value) => value + 1);
+    navigateToMatch();
     if (searchMatches.length > 0)
       setSearchCursor(
         (safeCursor - 1 + searchMatches.length) % searchMatches.length,
       );
   };
+  // A growing regexp match may reach another thought. Keep navigation stable
+  // on ordinary text deltas, even when the in-item offsets change.
+  const lastItemIndex = processMatch?.last;
+  const processRangeTarget = useMemo(() => {
+    if (!processSearchTarget || lastItemIndex === processSearchTarget.itemIndex) return processSearchTarget;
+    return {
+      ...processSearchTarget,
+      lastItemIndex,
+      requestKey: `${processSearchTarget.requestKey}:${lastItemIndex}`,
+    };
+  }, [processSearchTarget, lastItemIndex]);
   // 搜索跳转即用户阅读意图：暂停尾部跟随，流式追加不再把视口拽回底部
   // （回到底部按钮/向下滚到底会恢复跟随）。
   useEffect(() => {
-    if (currentSearchRow == null) return;
+    if (!navigateSearch || currentSearchRow == null) return;
     clearTurnSelection();
     userPausedRef.current = true;
     atBottomRef.current = false;
     virtualizer.scrollToIndex(currentSearchRow, { align: "auto" });
-  }, [currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef, clearTurnSelection]);
+  }, [navigateSearch, searchRevision, currentSearchRow, processSearchTarget, virtualizer, userPausedRef, atBottomRef, clearTurnSelection]);
   // 命中底色：虚拟列表挂载/卸载与流式增改都会触发重绘；rAF 合帧。
   // 仅在“跳到另一处命中”时滚动一次：流式重绘不能反复把视口拽回命中。
   const lastScrolledSearchKeyRef = useRef<string | null>(null);
@@ -894,9 +916,10 @@ function useTimelineSearch({
           },
           currentRowOccurrence,
           currentRowTotal,
+          processMatch,
         );
         // 行刚被虚拟器挂载时 Range 还不存在；MutationObserver 会再画一次。
-        if (lastScrolledSearchKeyRef.current !== searchKey) {
+        if (navigateSearch && lastScrolledSearchKeyRef.current !== searchKey) {
           if (active) {
             lastScrolledSearchKeyRef.current = searchKey;
             scrollMatchIntoView(el, active);
@@ -925,10 +948,12 @@ function useTimelineSearch({
     };
   }, [
     searchOpen,
+    navigateSearch,
     searchQuery,
     currentSearchRow,
     currentRowOccurrence,
     currentRowTotal,
+    processMatch,
     safeCursor,
     searchRevision,
     searchCaseSensitive,
@@ -952,6 +977,7 @@ function useTimelineSearch({
   return {
     searchOpen,
     setSearchOpen,
+    setNavigateSearch,
     searchQuery,
     handleSearchQuery,
     searchCaseSensitive,
@@ -963,7 +989,7 @@ function useTimelineSearch({
     safeCursor,
     matchCount: searchMatches.length,
     currentSearchRow,
-    processSearchTarget,
+    processSearchTarget: processRangeTarget,
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
@@ -986,6 +1012,7 @@ export const MessageTimeline = memo(function MessageTimeline({
 }) {
   const { t } = useTranslation();
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
+  const thinkingDefaultCollapsed = useChatStore((s) => s.thinkingDefaultCollapsed);
   const alwaysShowReplyDetails = useChatStore((s) => s.alwaysShowReplyDetails);
   const wideLayout = useChatStore((s) => s.wideLayout);
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
@@ -1099,17 +1126,22 @@ export const MessageTimeline = memo(function MessageTimeline({
     getItemKey,
   });
 
+  const sendFollow = useContext(SendFollowContext);
+  const navigation = useRef(0);
+  const onNavigate = useCallback(() => { navigation.current++; }, []);
   const {
     atBottomRef,
     userPausedRef,
     isFollowing,
     scrollToBottom,
+    resumeFollow,
     restoreScrollTop,
     scrollToEdge,
-  } = useScrollFollow({ scrollRef });
+  } = useScrollFollow({ scrollRef, onNavigate });
   const { activeAnchorId, handleScrollToAnchor, clearTurnSelection } = useAnchorRailScroll({
     scrollRef,
     anchors,
+    onNavigate,
     virtualizer,
     rowCount: rows.length,
     visible,
@@ -1119,6 +1151,7 @@ export const MessageTimeline = memo(function MessageTimeline({
   const {
     searchOpen,
     setSearchOpen,
+    setNavigateSearch,
     searchQuery,
     handleSearchQuery,
     searchCaseSensitive,
@@ -1134,7 +1167,29 @@ export const MessageTimeline = memo(function MessageTimeline({
     gotoNextMatch,
     gotoPrevMatch,
     searchInputRef,
-  } = useTimelineSearch({ rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection });
+  } = useTimelineSearch({
+    rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection, onNavigate,
+  });
+
+  useLayoutEffect(() => {
+    if (!visible || !sendFollow) return;
+    const prepare: PrepareFollow = () => {
+      // Block passive search jumps before the optimistic row is inserted.
+      setNavigateSearch(false);
+      const request = ++navigation.current;
+      return () => {
+        if (navigation.current !== request) return;
+        clearTurnSelection();
+        resumeFollow();
+      };
+    };
+    sendFollow.current = prepare;
+    return () => {
+      navigation.current++;
+      if (sendFollow.current === prepare) sendFollow.current = null;
+    };
+  }, [visible, sendFollow, setNavigateSearch, clearTurnSelection, resumeFollow]);
+
   useTailPin({
     scrollRef,
     count,
@@ -1356,6 +1411,7 @@ export const MessageTimeline = memo(function MessageTimeline({
                       }
                       answered={processAnswered[item.index]}
                       thinkingAutoCollapse={thinkingAutoCollapse}
+                      thinkingDefaultCollapsed={thinkingDefaultCollapsed}
                       alwaysShowReplyDetails={alwaysShowReplyDetails}
                       seenTools={seenTools}
                       searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
