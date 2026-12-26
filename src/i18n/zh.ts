@@ -284,6 +284,7 @@ export const zh = {
     revertWorking: "正在处理编辑或撤回",
     revertRunning: "请等待当前轮次结束",
     revertHistoryFailed: "无法读取撤回点之前的会话记录。",
+    revertAlreadyRestored: "已还原 {{count}} 个文件，会话保持原状。",
     queuedEditDraftBusy: "请先发送或清空当前草稿和附件，再编辑队列里的消息。",
     rewindImagesAdjusted: "本次续接压缩了 {{count}} 张图片，以适应请求大小限制。原图仍可查看。",
     sendImagesTooLarge: "续接附件超出限制。请减少图片数量（最多 8 张），或裁剪、缩小图片后再发送。",

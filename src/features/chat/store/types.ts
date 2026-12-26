@@ -353,6 +353,7 @@ export interface ChatStore {
   ) => void;
   /** Drop a queued message (default: the active session). */
   removeQueued: (id: string, key?: string) => void;
+  editQueued: (id: string, key: string) => boolean;
   /** Move a queued message one row up or down in the queue card; directions
    *  are screen-relative, see `QueueMoveDirection`. */
   moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;

@@ -6,6 +6,7 @@ import { ipc } from "@/lib/ipc";
 import { useChatStore } from "../store";
 import { sessionKey } from "../store/persistence";
 import { EMPTY_SESSION } from "../store/stream";
+import { ownershipCountsForTests } from "../store/ownership";
 import { SESSION_DROP_TO_COMPOSER_EVENT, SplitDragProvider, useSplitDrag } from "../split/drag";
 import { ConversationFooter } from "./ConversationFooter";
 
@@ -250,6 +251,21 @@ describe("侧边栏会话拖到输入框", () => {
     await act(async () => dropSession(DRAGGED));
     expect(insertText).toHaveBeenCalledWith("会话 claude/s-dragged ");
     expect(useChatStore.getState().actionError).toBe(i18n.t("chat.sessionReferenceUnavailable", { engine: "claude", id: "s-dragged" }));
+  });
+
+  it("does not insert a late session reference into a reopened tab with the same key", async () => {
+    const lookup = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveSessionReference>>>();
+    vi.mocked(ipc.resolveSessionReference).mockReturnValueOnce(lookup.promise);
+    await act(async () => root.render(<ConversationFooter {...footerProps()} />));
+    await act(async () => dropSession(DRAGGED));
+    await act(async () => {
+      const chat = useChatStore.getState();
+      chat.closeTab(TAB_A.engine, TAB_A.sessionId, WS);
+      chat.focusTab(TAB_A.engine, TAB_A.sessionId, WS);
+      lookup.resolve({ ...DRAGGED, title: "Chat", filePath: "/tmp/chat.txt", exported: true });
+    });
+    expect(insertText).not.toHaveBeenCalled();
+    expect(ownershipCountsForTests().tabs).toBe(0);
   });
 
   it("在解析期间切换会话时，引用不会落进另一个输入框", async () => {

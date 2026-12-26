@@ -18,6 +18,7 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { watchTab, type OwnershipLease } from "../store/ownership";
 import { centerColumnClass } from "../chat-column";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
@@ -605,11 +606,10 @@ export function ConversationFooter({
   useEffect(() => {
     const el = dropRef.current;
     if (!el || !acceptsSessionDrop) return;
-    let cancelled = false;
-    const onSessionDrop = async (event: Event) => {
-      const detail = (event as CustomEvent<SessionDropToComposerDetail>).detail;
-      if (!detail?.session.sessionId) return;
+    const lookups = new Set<OwnershipLease>();
+    const insertReference = async (detail: SessionDropToComposerDetail, owner: OwnershipLease) => {
       const { engine, sessionId, workspacePath } = detail.session;
+      if (!sessionId) return;
       let path: string | undefined;
       try {
         const resolved = await ipc.resolveSessionReference(engine, sessionId, workspacePath, detail.label);
@@ -617,7 +617,7 @@ export function ConversationFooter({
       } catch {
         // A newly announced native id may still have no transcript to read.
       }
-      if (!path && !cancelled) {
+      if (!path && owner.isCurrent()) {
         const key = sessionKey(engine, sessionId, workspacePath);
         const messages = useChatStore.getState().bySession[key]?.messages;
         const liveMessages = messages?.filter((row) => row.role === "user" || row.role === "assistant")
@@ -633,7 +633,7 @@ export function ConversationFooter({
           }
         }
       }
-      if (cancelled) return;
+      if (!owner.isCurrent()) return;
       if (!path) {
         useChatStore.setState({ actionError: t("chat.sessionReferenceUnavailable", { engine, id: sessionId }) });
       }
@@ -643,9 +643,22 @@ export function ConversationFooter({
       composer.focus();
       composer.insertText(`${reference} `);
     };
+    const onSessionDrop = async (event: Event) => {
+      const detail = (event as CustomEvent<SessionDropToComposerDetail>).detail;
+      if (!detail?.session.sessionId) return;
+      const owner = watchTab(composerKey);
+      lookups.add(owner);
+      try {
+        await insertReference(detail, owner);
+      } finally {
+        owner.release();
+        lookups.delete(owner);
+      }
+    };
     el.addEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
     return () => {
-      cancelled = true;
+      for (const owner of lookups) owner.release();
+      lookups.clear();
       el.removeEventListener(SESSION_DROP_TO_COMPOSER_EVENT, onSessionDrop);
     };
   }, [acceptsSessionDrop, composerKey, dropRef, composerInputRef, t]);

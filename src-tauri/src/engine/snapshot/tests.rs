@@ -966,6 +966,98 @@ fn restoring_a_read_only_delete_leaves_only_one_link() {
 }
 
 #[test]
+fn contradictory_tool_receipts_never_own_a_matching_file() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    for (path, result) in [
+        ("cancelled", json!({"status":"canceled"})),
+        ("failure", json!({"status":"completed", "failure":"not written"})),
+        ("exit", json!({"exit_code":1})),
+    ] {
+        let args = json!({"file_path": path, "content": "same"});
+        tools::observe(&mut turn, &crate::engine::tool_call_message_with_id(
+            "Write", Some(&args), Some(path),
+        ));
+        fs::write(ws.0.join(path), "same").unwrap();
+        tools::observe(&mut turn, &crate::engine::tool_result_patch_with_id(
+            "Write", Some(&result), Some(path),
+        ));
+    }
+    ws.save(&mut turn, "source", FIRST);
+    assert_blocked(&ws, &turn, &["cancelled".into(), "exit".into(), "failure".into()]);
+}
+
+#[test]
+fn unfinished_change_in_completed_batch_cannot_authorize_deletion() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    turn.engine = "codex".into();
+    turn.codex_turn_id = Some("batch".into());
+    let mut item = json!({"id":"changes", "changes":[{"path":"file","kind":"add","diff":"same"}]});
+    tools::codex_changes(&mut turn, &item, false);
+    fs::write(ws.0.join("file"), "same").unwrap();
+    item["status"] = json!("completed");
+    item["changes"][0]["status"] = json!("inProgress");
+    tools::codex_changes(&mut turn, &item, true);
+    ws.save(&mut turn, "source", FIRST);
+    assert_blocked(&ws, &turn, &["file".into()]);
+}
+
+#[test]
+fn pruning_an_overlapping_delete_does_not_authorize_the_older_contents() {
+    let ws = Workspace::new();
+    let mut selected = ws.turn();
+    let mut sibling = ws.turn();
+    codex_delete(&mut selected, "list.txt", "v1");
+    codex_delete(&mut sibling, "list.txt", "v2");
+    ws.save(&mut sibling, "sibling", FIRST);
+    ws.save(&mut selected, "source", FIRST);
+    let paths = ["list.txt".to_string()];
+    assert_blocked(&ws, &selected, &paths);
+    selected.db.0.lock().execute(
+        "UPDATE turn_snapshots SET created_at=0 WHERE session_id LIKE '%:sibling'", [],
+    ).unwrap();
+    persistence::prune(&selected.db, &ws.0).unwrap();
+    assert_blocked(&ws, &selected, &paths);
+    assert!(!ws.0.join("list.txt").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn failed_read_only_restore_does_not_leave_a_staging_file() {
+    let ws = Workspace::new();
+    let path = ws.0.join("existing");
+    fs::write(&path, "other").unwrap();
+    assert!(restore_file(&ws.0, "existing", Some((b"original".to_vec(), 1)), None).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"other");
+    assert!(!fs::read_dir(&ws.0).unwrap().any(|entry| {
+        entry.unwrap().file_name().to_string_lossy().starts_with(".ccgui-undo-")
+    }));
+}
+
+#[cfg(windows)]
+#[test]
+fn read_only_targets_are_conflicts_at_preview_and_restore() {
+    let ws = Workspace::new();
+    let mut turn = ws.turn();
+    let path = ws.0.join("created");
+    let args = json!({"file_path": "created", "content": "after"});
+    tools::observe(&mut turn, &crate::engine::tool_call_message_with_id(
+        "Write", Some(&args), Some("call"),
+    ));
+    fs::write(&path, "after").unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    tools::observe(&mut turn, &crate::engine::tool_result_patch_with_id(
+        "Write", Some(&json!({"status":"completed"})), Some("call"),
+    ));
+    ws.save(&mut turn, "source", FIRST);
+    assert_blocked(&ws, &turn, &["created".into()]);
+    assert_eq!(fs::read(path).unwrap(), b"after");
+}
+
+#[test]
 fn single_link_edit_remains_reversible() {
     let ws = Workspace::new();
     let mut turn = ws.turn();

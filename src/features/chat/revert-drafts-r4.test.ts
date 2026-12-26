@@ -382,6 +382,29 @@ describe("r4 draft and anchor regressions", () => {
     expect(getSelectedBot(WS, null, "omp")).toBeNull();
   });
 
+  it("keeps a queue that arrived while the summary was waiting on file restoration", async () => {
+    const key = sessionKey("omp", null, WS);
+    useChatStore.getState().startNewChat(WS, "omp");
+    const pending = useChatStore.getState().active!;
+    openSource("omp", twoTurnMessages);
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValueOnce({
+      available: true, files: ["note"], conflicts: [], incomplete: false, otherRunning: false,
+    });
+    const wait = Promise.withResolvers<Awaited<ReturnType<typeof ipc.restoreTurnFiles>>>();
+    vi.mocked(ipc.restoreTurnFiles).mockReturnValueOnce(wait.promise);
+    await useChatStore.getState().requestRevert(editRequest("omp", twoTurnMessages));
+    const applying = useChatStore.getState().confirmPendingRevert();
+    expect(ipc.restoreTurnFiles).toHaveBeenCalledOnce();
+    useChatStore.getState().queueMessage("keep me", ["queued.png"], undefined, pending);
+    wait.resolve({ reverted: ["note"], conflicts: [] });
+    await applying;
+    const state = useChatStore.getState();
+    expect(state.bySession[key].queue).toMatchObject([{ text: "keep me", images: ["queued.png"] }]);
+    expect(state.active?.sessionId).toBe(SRC);
+    expect(state.forkingByKey).toEqual({});
+    expect(state.actionError).toBeTruthy();
+  });
+
   it("does not discard an ordinary queue when reusing its composer for a summary", async () => {
     const key = sessionKey("omp", null, WS);
     const queue = [{ id: "a", text: "keep me", queuedAt: 1, images: [] }];

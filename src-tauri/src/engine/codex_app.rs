@@ -1458,7 +1458,7 @@ fn handle_file_change(
                 .and_then(|files| files.get(path.as_str()));
             if item["status"] == "completed"
                 && (item.get("changes").is_none() || final_changes.is_some())
-                && !change.is_some_and(|entry| codex_item_failed(entry))
+                && !change.is_some_and(|entry| final_file_change_failed(entry))
                 && receipt["isError"] != true
                 && (final_changes.is_none() || change.is_some())
             {
@@ -1563,6 +1563,13 @@ pub(super) fn codex_item_failed(item: &serde_json::Value) -> bool {
         || item["is_error"] == true
         || has_signal_value(item.get("error"))
         || has_signal_value(item.get("failure"))
+}
+
+/// Legacy changes omit status and inherit completion from the enclosing item.
+/// An explicit unfinished state cannot inherit a successful batch result.
+pub(super) fn final_file_change_failed(change: &Value) -> bool {
+    codex_item_failed(change)
+        || change.get("status").is_some_and(|status| status != "completed")
 }
 
 fn settled_item_result(item: &Value, picked: Value) -> Value {
@@ -5038,6 +5045,25 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
             assert_eq!(result["isError"] == true, failed, "{id}");
             assert_eq!(result.get("details").is_none(), failed, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn completed_batch_does_not_report_unfinished_files_as_edited() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let mut item = json!({
+            "type":"fileChange", "id":"changes", "status":"inProgress",
+            "changes":[{"path":"file","kind":"add","diff":"same"}],
+        });
+        handle_item(&core, &mut state, &mut view, &item, false, None);
+        item["status"] = json!("completed");
+        item["changes"][0]["status"] = json!("inProgress");
+        handle_item(&core, &mut state, &mut view, &item, true, None);
+        let rows = tool_rows(&core, &emitter);
+        let result = &rows.last().unwrap().2;
+        assert_eq!(result["isError"], true);
+        assert!(result.get("details").is_none());
     }
 
     #[tokio::test]

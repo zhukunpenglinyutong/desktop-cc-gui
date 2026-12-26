@@ -110,7 +110,11 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: PageLo
     const timestamped = anchor.transcriptTimestamp
       ? candidates.filter(({ row }) => row.ts === anchor.transcriptTimestamp)
       : [];
-    if (timestamped.length === 1) return timestamped[0].index;
+    // Page-local uniqueness is not transcript uniqueness. A newer duplicate
+    // can be the only match in this page while the selected row is older.
+    if (timestamped.length === 1 && (anchor.seqHint === undefined || timestamped[0].row.seq === anchor.seqHint)) {
+      return timestamped[0].index;
+    }
     if (anchor.transcriptTimestamp && !timestamped.length) return;
     // `tailOccurrence` counts every same-text user turn from the end of the
     // conversation. It is only valid against the full candidate list; indexing
@@ -121,7 +125,7 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: PageLo
       if (tail && (timestamped.length === 0 || tail.row.ts === anchor.transcriptTimestamp)) {
         // An identical append can shift the tail onto a different row even
         // when the two rows share a timestamp. Never use a drifted offset.
-        if (candidates.length > 1 && tail.row.seq !== anchor.seqHint) {
+        if ((anchor.seqHint !== undefined || candidates.length > 1) && tail.row.seq !== anchor.seqHint) {
           throw new Error(AMBIGUOUS_TARGET_ERROR);
         }
         return tail.index;
@@ -130,10 +134,9 @@ async function readPrefix(source: SessionState, anchor: TurnAnchor, load: PageLo
     }
     if (anchor.seqHint !== undefined) {
       const scoped = timestamped.length > 1 ? timestamped : candidates;
-      const distances = scoped.map(({ row }) => Math.abs(row.seq - anchor.seqHint!));
-      const best = Math.min(...distances);
-      const nearest = scoped.filter((_, i) => distances[i] === best);
-      if (nearest.length === 1) return nearest[0].index;
+      const exact = scoped.filter(({ row }) => row.seq === anchor.seqHint);
+      if (exact.length === 1) return exact[0].index;
+      if (!exact.length) return;
     }
     throw new Error(AMBIGUOUS_TARGET_ERROR);
   };
@@ -172,13 +175,23 @@ function unavailable(get: StoreGet, args: PendingRevert) {
   });
 }
 
+function pendingInUse(state: ChatStore, key: string) {
+  const pending = state.bySession[key];
+  return Boolean(state.streamingByKey[key] || pending?.streaming || pending?.loading ||
+    pending?.queue.length || pending?.rewindAttachments || pending?.continuation);
+}
+
 export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreSet; get: StoreGet; loadHistoryPage: LoadHistoryPage }): Pick<
   ChatStore, "revertTurn" | "requestRevert" | "dismissPendingRevert" | "confirmPendingRevert"
 > {
-  async function prepareContext(args: PendingRevert, requireSummary = false): Promise<ContextPlan> {
+  async function prepareContext(args: PendingRevert, requireSummary: boolean, isCurrent: () => boolean): Promise<ContextPlan> {
     const { engine, sessionId, workspacePath, turnAnchor, forkAnchor } = args;
     const native = !requireSummary && engineSupportsFork(engine);
+    function checkCurrent() {
+      if (!isCurrent()) throw new DOMException("Rewind preview cancelled", "AbortError");
+    }
     async function load(before: number | null, forceReload = false) {
+      checkCurrent();
       try {
         return await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before, undefined, forceReload);
       } catch (cause) {
@@ -186,6 +199,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       }
     }
     async function preview(verified: TurnAnchor): Promise<ContextPlan | undefined> {
+      checkCurrent();
       try {
         const sourceRevision = await ipc.previewRewindFork(engine, sessionId, verified);
         return { kind: "native", anchor: { ...verified, sourceRevision } };
@@ -227,10 +241,10 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     return { kind: "summary", messages, continuation: buildRewindContext(prefix) };
   }
 
-  async function prepare(args: PendingRevert, requireSummary = false): Promise<ReadyPreview> {
+  async function prepare(args: PendingRevert, isCurrent: () => boolean, requireSummary = false): Promise<ReadyPreview> {
     const { engine, sessionId, workspacePath, turnAnchor } = args;
     const [context, files] = await Promise.all([
-      prepareContext(args, requireSummary),
+      prepareContext(args, requireSummary, isCurrent),
       inspectTurnFiles(engine, sessionId, workspacePath, turnAnchor),
     ]);
     return { context, files };
@@ -240,7 +254,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     const pending = { ...args };
     set({ pendingRevert: pending, revertPreview: null });
     try {
-      const preview = await prepare(pending, requireSummary);
+      const preview = await prepare(pending, () => get().pendingRevert === pending, requireSummary);
       if (get().pendingRevert === pending) set({ revertPreview: preview });
     } catch (error) {
       if (get().pendingRevert === pending) set({ revertPreview: { error: errorText(error) } });
@@ -249,7 +263,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
 
   async function apply(
     args: PendingRevert,
-    input: ReadyPreview | (() => Promise<ReadyPreview>),
+    input?: ReadyPreview,
     showUpdatedPrompt = false,
   ) {
     if (unavailable(get, args)) return null;
@@ -263,15 +277,12 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     let lockedPending = false;
     try {
       set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
-      const { context, files } = typeof input === "function" ? await input() : input;
+      const { context, files } = input ?? await prepare(args, isCurrent);
       if (!isCurrent()) return null;
       const isPending = context.kind !== "native";
       const state = get();
       if (isPending) {
-        const pending = state.bySession[pendingKey];
-        if (state.streamingByKey[pendingKey] || state.forkingByKey[pendingKey]
-          || pending?.streaming || pending?.loading || pending?.queue.length
-          || pending?.rewindAttachments || pending?.continuation) {
+        if (state.forkingByKey[pendingKey] || pendingInUse(state, pendingKey)) {
           set({ actionError: i18n.t("chat.revertPendingBusy") });
           return null;
         }
@@ -320,6 +331,12 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
       if (!isCurrent()) return null;
+      if (isPending && pendingInUse(get(), pendingKey)) {
+        const restored = result.reverted.length
+          ? i18n.t("chat.revertAlreadyRestored", { count: result.reverted.length }) : null;
+        set({ actionError: [get().actionError, restored, i18n.t("chat.revertPendingBusy")].filter(Boolean).join(" ") });
+        return null;
+      }
       // Capture the assistants alongside the drafts, after all IPC awaits.
       const pendingBot = getSelectedBot(workspacePath, null, engine);
       const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
@@ -412,8 +429,9 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     revertTurn: async (engine, sessionId, workspacePath, turnAnchor, forkAnchor) => {
       const args: PendingRevert = { engine, sessionId, workspacePath, turnAnchor, forkAnchor, mode: "revert", text: "", images: [] };
       try {
-        return (await apply(args, () => prepare(args)))?.result ?? null;
+        return (await apply(args))?.result ?? null;
       } catch (error) {
+        if (error instanceof DOMException && error.name === "AbortError") return null;
         set({ actionError: i18n.t("chat.forkFailed", { reason: errorText(error) }) });
         return null;
       }

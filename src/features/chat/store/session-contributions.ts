@@ -193,3 +193,19 @@ export function forgetSessionContributions(
   delete next[scope];
   return next;
 }
+
+/** Remove pending scopes even when their tab has already been closed. */
+export function forgetWorkspaceContributions(
+  all: SessionContributions,
+  workspacePath: string,
+  removed: ReadonlySet<string>,
+): SessionContributions {
+  const next = { ...all };
+  for (const scope of Object.keys(next)) {
+    const separator = scope.startsWith("pending:") ? scope.indexOf(":", "pending:".length) : -1;
+    if (removed.has(scope) || (separator !== -1 && scope.slice(separator + 1) === workspacePath)) {
+      delete next[scope];
+    }
+  }
+  return next;
+}

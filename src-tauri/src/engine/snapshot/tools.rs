@@ -1,5 +1,8 @@
 use super::{hash, FileState, Stamp, Turn, FILE_LIMIT, PATH_LIMIT};
-use crate::engine::{codex_app::codex_item_failed, EngineEvent};
+use crate::engine::{
+    codex_app::{codex_item_failed, final_file_change_failed},
+    EngineEvent,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -116,16 +119,12 @@ fn replace_text(before: &str, args: &Value) -> Option<String> {
 }
 
 fn succeeded(result: &Value) -> bool {
-    !matches!(
-        result["status"].as_str(),
-        Some("failed" | "error" | "cancelled" | "rejected" | "declined")
-    ) && !result
-        .get("error")
-        .is_some_and(|error| !error.is_null() && error != false)
-        && result["success"] != false
-        && result["isError"] != true
-        && result["is_error"] != true
-        && result["exitCode"].as_i64().is_none_or(|code| code == 0)
+    !codex_item_failed(result)
+        && !matches!(result["status"].as_str(), Some("failure" | "inProgress" | "pending"))
+        && ["exitCode", "exit_code"].iter().all(|key| {
+            let code = &result[*key];
+            code.is_null() || code.as_i64() == Some(0)
+        })
 }
 
 fn call_key(name: &str, tool_call_id: Option<&str>) -> String {
@@ -315,7 +314,12 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
             turn.skip(path);
             continue;
         };
-        if ((completed || repeated) && !success) || codex_item_failed(change) {
+        let failed = if completed || repeated {
+            !success || final_file_change_failed(change)
+        } else {
+            codex_item_failed(change)
+        };
+        if failed {
             turn.skip(path);
             continue;
         }

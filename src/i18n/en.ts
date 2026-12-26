@@ -290,6 +290,7 @@ export const en: Messages = {
     revertWorking: "Working on the edit or revert",
     revertRunning: "Wait for the current turn to finish",
     revertHistoryFailed: "Could not load the conversation before the selected turn.",
+    revertAlreadyRestored: "Restored {{count}} file(s). The conversation was left unchanged.",
     queuedEditDraftBusy: "Send or clear the current draft and attachments before editing a queued message.",
     rewindImagesAdjusted: "{{count}} image(s) were compressed for this continuation to fit the request limit. The originals are still available.",
     sendImagesTooLarge: "The attachments exceed the continuation limit. Use up to 8 images and crop or resize large images before retrying.",

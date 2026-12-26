@@ -32,7 +32,7 @@ import {
   untrackRun,
 } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
-import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
+import { dropComposerState, EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attachments";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -158,6 +158,7 @@ export function createMessagingActions(
   | "respondToQuestion"
   | "resendLastUser"
   | "queueMessage"
+  | "editQueued"
   | "removeQueued"
   | "moveQueued"
   | "clearQueue"
@@ -183,6 +184,7 @@ export function createMessagingActions(
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const preparingDrafts = new Map<string, () => boolean>();
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -226,9 +228,14 @@ export function createMessagingActions(
       // the tab and draft that started resolving this preset.
       const direct = !queued && !options?.onStarted;
       const slot = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      // Block duplicate clicks only while the *same* draft is resolving.
+      // A reopened tab can submit before the previous IPC has returned.
+      if (direct && preparingDrafts.get(slot)?.()) return false;
       const owner = direct ? watchTab(slot) : undefined;
       const draft = direct ? watchDraft(slot) : undefined;
       const selection = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+      const current = () => selection.isCurrent() && (!owner || owner.isCurrent()) && (!draft || draft.isCurrent());
+      if (direct) preparingDrafts.set(slot, current);
       try {
         if (selectedBot.block) {
           presetBlock = selectedBot.block;
@@ -254,8 +261,9 @@ export function createMessagingActions(
         } else {
           agentResolveError = i18n.t("chat.botUnavailable");
         }
-        if (!selection.isCurrent() || (owner && !owner.isCurrent()) || (draft && !draft.isCurrent())) return false;
+        if (!current()) return false;
       } finally {
+        if (preparingDrafts.get(slot) === current) preparingDrafts.delete(slot);
         selection.release();
         draft?.release();
         owner?.release();
@@ -1283,6 +1291,28 @@ const acceptedSession = await sessionStop;
           },
         };
       });
+    },
+
+    editQueued: (id, key) => {
+      const state = get();
+      const session = state.bySession[key];
+      const item = session?.queue.find((row) => row.id === id);
+      if (!item) return false;
+      if (state.drafts[key] || state.composerAttachments[key]?.images.length) {
+        state.setSessionError(key, i18n.t("chat.queuedEditDraftBusy"));
+        return false;
+      }
+      // Replace the draft and retire its pending uploads in one transition.
+      const { composerAttachments, composerAttachmentMoves } = dropComposerState(state, [key]);
+      set({
+        bySession: { ...state.bySession, [key]: { ...session, queue: session.queue.filter((row) => row !== item) } },
+        drafts: { ...state.drafts, [key]: item.computerUse ? "/ccgui-cua " + item.text : item.text },
+        composerAttachmentMoves,
+        composerAttachments: item.images.length
+          ? { ...composerAttachments, [key]: { ...EMPTY_ATTACHMENTS, images: item.images } }
+          : composerAttachments,
+      });
+      return true;
     },
 
     removeQueued: (id, key) => {

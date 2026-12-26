@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -12,6 +12,7 @@ import {
 } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import { watchTab, type OwnershipLease } from "../store/ownership";
 import { sendSizeError } from "../store/rewind-context";
 import type { SendOptions } from "../store/types";
 import type { PrepareFollow } from "./send-follow";
@@ -41,7 +42,6 @@ export function useComposerActions({
   prepareFollow?: PrepareFollow;
 }) {
   const { t } = useTranslation();
-  const submitting = useRef(new Set<string>());
   const pendingMention = useChatStore((s) => s.pendingMention);
   const engines = useChatStore((s) => s.engines);
   const {
@@ -77,7 +77,6 @@ export function useComposerActions({
         clearImages();
       };
       const dispatch = (prompt: string, options?: SendOptions) => {
-        if (!streaming && submitting.current.has(sessionKey)) return;
         const sizeError = sendSizeError(prompt, images, !!state.bySession[sessionKey]?.rewindAttachments);
         if (sizeError) {
           setSessionError(sessionKey, t(sizeError));
@@ -90,7 +89,6 @@ export function useComposerActions({
           resume?.();
           return;
         }
-        submitting.current.add(sessionKey);
         const text = state.drafts[sessionKey];
         const paths = state.composerAttachments[sessionKey]?.images;
         void send(prompt, images, {
@@ -104,8 +102,6 @@ export function useComposerActions({
           onAccepted: consume,
         }, active).then((accepted) => {
           if (accepted) resume?.();
-        }).finally(() => {
-          submitting.current.delete(sessionKey);
         });
       };
       // App commands resolve BEFORE the draft is cleared: a computer-use
@@ -191,7 +187,7 @@ export function useComposerActions({
   // other file becomes an @mention at the caret — same as the file tree's
   // "+" — so its content stays live instead of a frozen sandbox copy.
   const routeIncomingPaths = useCallback(
-    (paths: string[]) => {
+    (paths: string[], insertMentions = true) => {
       if (paths.length === 0) return;
       const imagePaths: string[] = [];
       const mentionPaths: string[] = [];
@@ -199,7 +195,7 @@ export function useComposerActions({
         const ext = path.split(".").pop()?.toLowerCase() ?? "";
         (IMAGE_EXTENSIONS.includes(ext) ? imagePaths : mentionPaths).push(path);
       }
-      if (mentionPaths.length > 0) {
+      if (insertMentions && mentionPaths.length > 0) {
         const input = composerInputRef.current;
         if (input) {
           input.focus();
@@ -212,12 +208,27 @@ export function useComposerActions({
   );
 
   // "Add → Files and folders": native multi-picker.
+  const picker = useRef<OwnershipLease | null>(null);
+  useLayoutEffect(() => () => {
+    picker.current?.release();
+    picker.current = null;
+  }, [sessionKey]);
   const handleAddAttachments = useCallback(() => {
+    if (picker.current?.isCurrent()) return;
+    const owner = watchTab(sessionKey);
+    picker.current = owner;
     void (async () => {
-      const picked = await pickFiles(t("chat.addFilesFolders"));
-      routeIncomingPaths(picked);
+      try {
+        const picked = await pickFiles(t("chat.addFilesFolders"));
+        // Images follow the upload move log. A mention needs the original
+        // mounted editor, whose ref can now point at a different tab.
+        routeIncomingPaths(picked, owner.isCurrent());
+      } finally {
+        owner.release();
+        if (picker.current === owner) picker.current = null;
+      }
     })();
-  }, [t, routeIncomingPaths]);
+  }, [t, routeIncomingPaths, sessionKey]);
 
   const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
   const handlePickSkills = useCallback(

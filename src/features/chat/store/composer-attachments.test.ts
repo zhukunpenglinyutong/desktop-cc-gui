@@ -307,9 +307,16 @@ describe("composer attachments follow their session key", () => {
       [PENDING]: { tab, draft: "private", attachments: attachments(["private.png"]), selectedBot: bot },
       [other]: { tab: { ...tab, workspacePath: WS + "-other" }, draft: "keep" },
     };
+    const scope = { remembered: {}, resets: {}, overflowed: false };
+    const contributions = {
+      [`pending:claude:${WS}`]: scope,
+      [`pending:codex:${WS}`]: scope,
+      [`pending:claude:${WS}-other`]: scope,
+    };
     useChatStore.setState({
       workspaces: [{ id: "w1", path: WS } as never],
       parkedPendingChats: parked,
+      sessionContributions: contributions,
     });
     selectSelectedBot(WS, null, bot, "codex");
     const leases = [watchTab(PENDING), watchDraft(PENDING), watchSelectedBot(WS, null, "codex")];
@@ -318,6 +325,7 @@ describe("composer attachments follow their session key", () => {
       await useChatStore.getState().removeWorkspace("w1");
       expect(useChatStore.getState().actionError).toContain("still in use");
       expect(useChatStore.getState().parkedPendingChats).toEqual(parked);
+      expect(useChatStore.getState().sessionContributions).toEqual(contributions);
       expect(leases.every((lease) => lease.isCurrent())).toBe(true);
       expect(landing(PENDING, 0)).toBe(PENDING);
       const refresh = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
@@ -325,6 +333,7 @@ describe("composer attachments follow their session key", () => {
       const removal = useChatStore.getState().removeWorkspace("w1");
       await vi.waitFor(() => expect(ipc.listWorkspaces).toHaveBeenCalledOnce());
       expect(useChatStore.getState().parkedPendingChats).toEqual({ [other]: parked[other] });
+      expect(useChatStore.getState().sessionContributions).toEqual({ [`pending:claude:${WS}-other`]: scope });
       expect(leases.some((lease) => lease.isCurrent())).toBe(false);
       expect(getSelectedBot(WS, null, "codex")).toBeNull();
       expect(landing(PENDING, 0)).toBeNull();

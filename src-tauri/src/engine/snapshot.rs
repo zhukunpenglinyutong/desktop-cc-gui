@@ -652,6 +652,12 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
 }
 
 fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
+    // Do not clear a Windows read-only attribute to replace or delete a
+    // user's file. Preview and final publication must agree on this.
+    #[cfg(windows)]
+    if expected.is_some_and(|stamp| stamp.mode != 0) {
+        return false;
+    }
     read_file(root, path).is_ok_and(|file| file.as_ref().map(|file| &file.stamp) == expected)
 }
 
@@ -855,15 +861,15 @@ fn restore_file(
     };
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let temporary = parent.join(format!(".ccgui-undo-{}", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
         file.write_all(&bytes)?;
         if after.is_some() {
             // Replacing the inode must carry forward its owner and native ACL.
@@ -887,7 +893,6 @@ fn restore_file(
             file.set_permissions(permissions)?;
         }
         single_link_id(&file)?;
-        drop(file);
         if !stamp_matches(root, relative, after) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -911,7 +916,21 @@ fn restore_file(
             fs::hard_link(&temporary, path)
         }
     })();
-    let _ = fs::remove_file(temporary);
+    #[cfg(windows)]
+    if result.is_err() {
+        // Only change the staging file through the handle we created, never
+        // a path that might now refer to a different file.
+        let mut permissions = file.metadata()?.permissions();
+        if permissions.readonly() {
+            single_link_id(&file)?;
+            permissions.set_readonly(false);
+            file.set_permissions(permissions)?;
+        }
+    }
+    drop(file);
+    if result.is_err() || (cfg!(not(windows)) && after.is_none()) {
+        fs::remove_file(temporary)?;
+    }
     result
 }
 

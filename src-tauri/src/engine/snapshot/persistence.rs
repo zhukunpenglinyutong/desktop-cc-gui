@@ -352,9 +352,19 @@ pub(super) fn load(
     // Absence (and even identical bytes) cannot prove that no later turn
     // touched the path. Check all engines/sessions in the same workspace.
     let prefix = format!("{}:", hash(root.as_os_str().as_encoded_bytes()));
-    let others = {
+    let (others, evidence_retained) = {
         let _storage = STORAGE.lock();
         let conn = db.0.lock();
+        // A sibling may have finished first despite making the last write.
+        // After pruning, absence from the remaining manifests is not proof
+        // that this path was untouched. Revisions are global and contiguous.
+        let start = data.completed_before_start.unwrap_or(0);
+        let retained = conn.query_row(
+            "SELECT count(DISTINCT anchor_tail) = (SELECT revision FROM turn_snapshot_clock WHERE id=1) - ?2
+             FROM turn_snapshots WHERE phase=?1 AND anchor_tail>?2",
+            params![PHASE, start],
+            |row| row.get::<_, bool>(0),
+        ).map_err(|error| error.to_string())?;
         let mut statement = conn
             .prepare(
                 "SELECT manifest_json FROM turn_snapshots
@@ -367,10 +377,11 @@ pub(super) fn load(
                 row.get::<_, String>(0)
             })
             .map_err(|error| error.to_string())?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?
+        let manifests = rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        (manifests, retained)
     };
-    if !data.paths_known() {
+    if !data.paths_known() || !evidence_retained {
         data.incomplete = true;
         data.skipped
             .extend(std::mem::take(&mut data.files).into_keys());

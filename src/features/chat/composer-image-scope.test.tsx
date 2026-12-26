@@ -180,6 +180,25 @@ describe("composer attachments are scoped to their session", () => {
     expect(useChatStore.getState().bySession[KEY_A].queue).toEqual([]);
   });
 
+  it("retires the previous paste when a queued item replaces the draft", async () => {
+    const save = Promise.withResolvers<string>();
+    vi.mocked(ipc.savePastedImage).mockReturnValueOnce(save.promise);
+    useChatStore.getState().queueMessage("queued", []);
+    render(A);
+    await act(async () => {
+      footerState.onPasteImages?.([new File(["data"], "old.png", { type: "image/png" })]);
+      await vi.waitFor(() => expect(ipc.savePastedImage).toHaveBeenCalledOnce());
+      footerState.onEditQueued?.(useChatStore.getState().bySession[KEY_A].queue[0].id);
+      save.resolve("old.png");
+    });
+    expect(footerState.draft).toBe("queued");
+    expect(footerState.images).toEqual([]);
+    await act(async () => footerState.onSubmit?.(footerState.draft));
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: "queued", imagePaths: null,
+    }));
+  });
+
   it("shows a warning on the conversation that sent reduced images", () => {
     useChatStore.setState((s) => ({ bySession: {
       ...s.bySession, [KEY_A]: { ...EMPTY_SESSION, adjustedImages: 2 },
@@ -278,6 +297,34 @@ describe("composer attachments are scoped to their session", () => {
     },
   );
 
+  it("allows the reopened tab to submit while the old preset is still pending", async () => {
+    const stale = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    const fresh = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(stale.promise).mockReturnValueOnce(fresh.promise);
+    selectSelectedBot(WS, A.sessionId, {
+      id: "bot", name: "Bot", avatar: { type: "emoji", value: "A" }, source: "builtIn",
+    });
+    useChatStore.getState().setDraft(KEY_A, "original");
+    render(A);
+    act(() => footerState.onSubmit?.("original"));
+    await act(async () => {
+      const chat = useChatStore.getState();
+      chat.closeTab(A.engine, A.sessionId, WS);
+      chat.focusTab(A.engine, A.sessionId, WS);
+      chat.setDraft(KEY_A, "fresh");
+    });
+    act(() => footerState.onSubmit?.("fresh"));
+    const resolved = { id: "bot", name: "Bot", icon: null, prompt: "new role", promptHash: "hash" };
+    await act(async () => stale.resolve({ ...resolved, prompt: "old role" }));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    await act(async () => fresh.resolve(resolved));
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: expect.stringMatching(/^fresh[\s\S]*new role/),
+    }));
+    expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
+    expect(selectionLeaseCountForTests()).toBe(0);
+  });
+
   it("returns the submitted text and pictures when the host rejects the image budget", async () => {
     const draft = "try smaller pictures";
     const images = ["original.png"];
@@ -358,7 +405,11 @@ describe("composer attachments are scoped to their session", () => {
   it("keeps reserved rewind markers out of ordinary plugin contributions", async () => {
     const dispose = registerTurnHooks("test.reserved-contribution", {
       beforeTurn: () => ({
-        promptContributions: ["ccgui:rewind-attachments", "ccgui:reverted-context"].map(id => ({
+        promptContributions: [
+          "ccgui:rewind-attachments", "ccgui:reverted-context",
+          // Runtime hooks can supply a non-primitive that serializes as a reserved ID.
+          Object("ccgui:rewind-attachments") as string,
+        ].map(id => ({
           id, content: "plugin note", placement: "request-tail" as const,
           visibility: "internal" as const, persistence: "turn" as const,
         })),

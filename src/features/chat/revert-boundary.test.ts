@@ -69,7 +69,7 @@ beforeEach(() => {
     available: true, files: ["test.txt"], conflicts: [], incomplete: false, otherRunning: false,
   });
   vi.mocked(ipc.restoreTurnFiles).mockResolvedValue({ reverted: ["test.txt"], conflicts: [] });
-  vi.mocked(ipc.loadSessionPage).mockResolvedValue(page([]));
+  vi.mocked(ipc.loadSessionPage).mockReset().mockResolvedValue(page([]));
   open([previous, target]);
 });
 
@@ -116,6 +116,32 @@ describe("rewind identity", () => {
     await store().requestRevert({ ...edit, turnAnchor: { ...edit.turnAnchor, liveTurnId: live.liveTurnId } });
     expect(store().revertPreview).toEqual({ error: ambiguous });
     expect(ipc.previewRewindFork).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not treat a timestamp as unique just because its duplicate is on another page", async () => {
+    const appended = { ...target, seq: 5 };
+    open([appended], appended.seq);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(page([previous, target]));
+    await store().requestRevert({
+      ...edit, forkAnchor: null,
+      turnAnchor: { ...edit.turnAnchor, transcriptTimestamp: target.ts! },
+    });
+    expect(store().revertPreview).toEqual({ error: ambiguous });
+    expect(ipc.previewRewindFork).not.toHaveBeenCalled();
+  });
+
+  it("stops fetching older pages after the preview is dismissed", async () => {
+    open([target], 10);
+    const pageInFlight = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pageInFlight.promise).mockResolvedValueOnce(page([previous]));
+    const preparing = store().requestRevert({ ...edit, forkAnchor: null });
+    await vi.waitFor(() => expect(ipc.loadSessionPage).toHaveBeenCalledOnce());
+    store().dismissPendingRevert();
+    pageInFlight.resolve(page([{ seq: 9, role: "tool", text: "read", ts: null }], 9));
+    await preparing;
+    expect(ipc.loadSessionPage).toHaveBeenCalledOnce();
+    expect(ipc.previewRewindFork).not.toHaveBeenCalled();
+    expect(store().revertPreview).toBeNull();
   });
 
   it("refuses to project a unique local ID onto a colliding transcript timestamp", async () => {

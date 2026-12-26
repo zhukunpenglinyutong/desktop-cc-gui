@@ -84,6 +84,7 @@ export const ko: Messages = {
     revertWorking: "편집 또는 되돌리기를 처리하는 중",
     revertRunning: "현재 턴이 끝날 때까지 기다리세요",
     revertHistoryFailed: "선택한 턴 이전의 대화를 읽을 수 없습니다.",
+    revertAlreadyRestored: "파일 {{count}}개를 복원했습니다. 대화는 그대로 유지했습니다.",
     queuedEditDraftBusy: "대기열 메시지를 편집하려면 먼저 현재 초안과 첨부 파일을 보내거나 비우세요.",
     rewindImagesAdjusted: "요청 크기 제한에 맞추기 위해 이미지 {{count}}개를 압축했습니다. 원본은 계속 볼 수 있습니다.",
     sendImagesTooLarge: "이어서 보내기의 첨부 제한을 초과했습니다. 이미지를 최대 8개로 줄이거나 큰 이미지를 자르거나 축소하세요.",

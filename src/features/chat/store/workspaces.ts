@@ -8,6 +8,7 @@ import { pruneSlashCommands } from "@/components/application/ai-chat/slash-comma
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
 import { persistSettings } from "./settings-persist";
 import { dropComposerState } from "./attachments";
+import { forgetWorkspaceContributions } from "./session-contributions";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
@@ -189,6 +190,7 @@ export function createWorkspaceActions(
         );
         set((s) => ({
           openTabs,
+          sessionContributions: forgetWorkspaceContributions(s.sessionContributions, removedPath, dead),
           ...(s.pendingRuntimeSwitch?.workspacePath === removedPath && { pendingRuntimeSwitch: null }),
           ...(s.pendingRevert?.workspacePath === removedPath && { pendingRevert: null, revertPreview: null }),
           ...(s.unavailableNewChat?.workspacePath === removedPath && { unavailableNewChat: null }),
