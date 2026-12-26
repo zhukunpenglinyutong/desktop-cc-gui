@@ -1,5 +1,6 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
+import { RemoteHistoryCache } from "./remote-history-cache";
 
 /**
  * Transport layer: identical invoke/listen surface as the Tauri IPC API, but
@@ -194,11 +195,13 @@ class WebBridge {
 }
 
 let bridge: WebBridge | null = null;
+const historyCache = new RemoteHistoryCache();
 
 /** Drop-in for @tauri-apps/api/core invoke. */
 export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (!isWeb) return tauriInvoke<T>(cmd, args);
-  return (bridge ??= new WebBridge()).invoke<T>(cmd, args);
+  const connection = bridge ??= new WebBridge();
+  return historyCache.request<T>(cmd, args, (command, parameters) => connection.invoke(command, parameters));
 }
 
 /** Drop-in for @tauri-apps/api/event listen (same payload-wrapped shape). */
