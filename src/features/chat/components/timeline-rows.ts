@@ -1,4 +1,5 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { assistantHasContent } from "../store/stream";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
 
 export type ProcessItem = {
@@ -22,14 +23,8 @@ export type TimelineRow =
    *  compaction summary (issue #1603) needs — that compaction already ended. */
   | { kind: "curtain"; seq: number; done?: boolean };
 
-/** Letters, digits, or emoji make a segment real content. Harnesses emit
- * bare placeholder segments ("·", ".") between tool batches; rendered as a
- * bubble they read as an empty box with a lone dot, and each one splits what
- * should be a single folded tool run into alternating chips. */
-const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
-
 function isPlaceholderMessage(message: Message): boolean {
-  return message.role === "assistant" && !CONTENT_RE.test(message.text);
+  return message.role === "assistant" && !assistantHasContent(message);
 }
 
 /** Row wrapper caches keyed by message reference. The store grows rows
@@ -223,6 +218,7 @@ function updateStreamRow(
 }
 
 /** Streaming may update either or both of the last two channels in one flush.
+ * Hidden task telemetry can follow or separate those conversational channels.
  * Reuse the layout only when the entire immutable prefix matches. Checking
  * length, seq or the two endpoints alone would miss edits in the middle. */
 function updateTail(snapshot: TimelineSnapshot, messages: Message[]): TimelineRow[] | null {
@@ -231,10 +227,18 @@ function updateTail(snapshot: TimelineSnapshot, messages: Message[]): TimelineRo
   let first = 0;
   while (first < messages.length && messages[first] === previous[first]) first++;
   if (first === messages.length) return rows;
-  if (messages.length - first > 2) return null;
+  let channels = 0;
+  for (let i = first; i < messages.length; i++) {
+    if (messages[i].role === AGENT_STATUS_ROLE) {
+      if (messages[i] !== previous[i]) return null;
+    } else if (++channels > 2) {
+      return null;
+    }
+  }
 
   const replacements: TimelineRow[] = [];
   for (let i = messages.length - 1; i >= first; i--) {
+    if (messages[i].role === AGENT_STATUS_ROLE) continue;
     const row = rows[rows.length - 1 - replacements.length];
     const replacement = updateStreamRow(row, previous[i], messages[i]);
     if (!replacement) return null;
@@ -258,7 +262,7 @@ export function createTimelineRowsBuilder() {
     } else {
       layout = previous = { messages, rows: buildRows(messages) };
     }
-    return { layout, rows: previous.rows };
+    return { layout, rows: previous.rows, structure: layout.rows };
   };
 }
 

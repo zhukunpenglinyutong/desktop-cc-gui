@@ -310,6 +310,13 @@ function useChangesActions(
   };
 }
 
+/** Normalize a path for equality checks: unify separators, drop trailing
+ *  slashes, and fold case for Windows drive-letter and UNC paths. */
+function comparablePath(path: string, windows: boolean): string {
+  const unified = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return windows ? unified.toLowerCase() : unified;
+}
+
 export function ChangesPanel({
   workspacePath,
   repoPath,
@@ -326,17 +333,42 @@ export function ChangesPanel({
 }) {
   const selectedPath = useFilesStore((s) => s.selectedPath);
   const repositories = useFilesStore((s) => s.repositories);
+  const requested = useGitStore((s) => s.changesTarget?.workspacePath === workspacePath ? s.changesTarget : null);
   const gitWorkspacePath = useMemo(
     () =>
       repoPath ??
       resolveWorkspaceRepository({
-        selectedPath,
+        selectedPath: requested?.path ?? selectedPath,
         repositoryRoots: Object.keys(repositories),
         workspacePath,
       }),
-    [repositories, selectedPath, workspacePath, repoPath],
+    [repositories, selectedPath, workspacePath, repoPath, requested],
   );
   const status = useVisibleGitValue(visible, (s) => s.statusByWorkspace[gitWorkspacePath]);
+  useEffect(() => {
+    if (!visible || !requested) return;
+    let current = true;
+    const git = useGitStore.getState();
+    void git.refresh(gitWorkspacePath, true).then(() => {
+      if (!current || useGitStore.getState().changesTarget !== requested) return;
+      const status = useGitStore.getState().statusByWorkspace[gitWorkspacePath];
+      const unifiedRoot = gitWorkspacePath.replace(/\\/g, "/");
+      const windows = /^[a-z]:/i.test(unifiedRoot) || unifiedRoot.startsWith("//");
+      const root = comparablePath(gitWorkspacePath, windows);
+      const requestedPath = comparablePath(requested.path, windows);
+      const relativePath = requestedPath.startsWith(`${root}/`)
+        ? requestedPath.slice(root.length + 1)
+        : requestedPath;
+      const matches = (file: { path: string }) =>
+        comparablePath(file.path, windows) === relativePath
+        || comparablePath(`${root}/${file.path}`, windows) === requestedPath;
+      const unstaged = status?.unstaged.find(matches) ?? status?.untracked.find(matches);
+      const staged = status?.staged.find(matches);
+      if (unstaged || staged) git.openDiff(gitWorkspacePath, { file: (unstaged ?? staged)!.path, staged: !unstaged });
+      useGitStore.setState({ changesTarget: null });
+    });
+    return () => { current = false; };
+  }, [visible, gitWorkspacePath, requested]);
   const notRepo = useVisibleGitValue(visible, (s) => s.notRepoByWorkspace[gitWorkspacePath]);
   const refreshError = useVisibleGitValue(visible, (s) => s.errorByWorkspace[gitWorkspacePath]);
   // A failed refresh clears the status, so its reason is the whole body

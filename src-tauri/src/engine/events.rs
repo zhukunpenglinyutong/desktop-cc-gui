@@ -5,6 +5,8 @@ use serde::Serialize;
 use serde_json::Value;
 use super::plan_review::PlanReview;
 
+pub(crate) const AGENT_STATUS_ROLE: &str = "__agent_status__";
+
 #[derive(Debug)]
 pub enum EngineEvent {
     /// Streaming text delta (append).
@@ -31,6 +33,17 @@ pub enum EngineEvent {
         /// paired to its call by tool name alone mislabels parallel calls of
         /// the same tool; this is the key the frontend correlates on.
         tool_call_id: Option<String>,
+    },
+    /// Latest output from a command that is still running.
+    ToolOutput {
+        tool_call_id: String,
+        output: String,
+    },
+    /// An update for a native Claude task owned by this CLI process.
+    ClaudeTask {
+        id: String,
+        status: String,
+        details: serde_json::Map<String, Value>,
     },
     /// Native session id became known.
     SessionId(String),
@@ -95,6 +108,11 @@ pub enum EngineEvent {
         request_id: String,
         tool_use_id: Option<String>,
         input: Value,
+    },
+    /// Reply to a task control request sent over a CLI's interactive stdin.
+    TaskControlReply {
+        request_id: String,
+        result: Result<Value, String>,
     },
     /// A parked question no longer needs an answer (the CLI cancelled it or
     /// the run settled): the UI resolves the card without a choice.

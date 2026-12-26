@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -77,6 +77,8 @@ describe("queued messages after a turn settles", () => {
 
   beforeEach(() => {
     runId = `queue-run-${++runCounter}`;
+    for (const id of runRouting.keys()) untrackRun(id);
+    runRouting.clear();
     vi.clearAllMocks();
     localStorage.clear();
     useChatStore.setState({
@@ -127,6 +129,27 @@ describe("queued messages after a turn settles", () => {
 
   /** Jumping the queue: the chosen row goes first, and the turn in flight is
    *  stopped because an engine takes one prompt at a time. */
+  it("keeps the real listener parked across automatic follow-up until a manual send", async () => {
+    routeRun(runId, KEY);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    expect(await useChatStore.getState().interrupt()).toBe(false);
+    const base = { ...TAB, runId };
+    deliver?.([
+      { ...base, seq: 1, kind: "done", data: {} },
+      { ...base, seq: 2, kind: "turn_resumed", data: null },
+      { ...base, seq: 3, kind: "delta", data: "自动续跑" },
+      { ...base, seq: 4, kind: "done", data: {} },
+    ]);
+    expect(queueOf().map(item => item.id)).toEqual(["q-1"]);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(await useChatStore.getState().send("手动继续", [])).toBe(true);
+    expect(useChatStore.getState().bySession[KEY].queuePaused).toBeFalsy();
+    const [manual] = runRouting.keys();
+    deliver?.([{ ...base, runId: manual, seq: 1, kind: "done", data: {} }]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(queueOf()).toEqual([]);
+  });
+
   it("sends the chosen row now and stops the running turn", async () => {
     useChatStore.setState((s) => ({
       bySession: {

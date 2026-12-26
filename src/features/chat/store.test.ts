@@ -79,7 +79,7 @@ function resetStore() {
   settledRuns.clear();
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
-  vi.mocked(ipc.interruptSession).mockClear();
+  vi.mocked(ipc.interruptSession).mockReset().mockResolvedValue(true);
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
@@ -661,6 +661,29 @@ describe("closed history budget after asynchronous updates", () => {
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
 
+  it.each(["false", "throw"])("retains the live run and parked queue after a rejected stop (%s), then retries", async (failure) => {
+    const tab = { engine: "claude", sessionId: "rejected-stop", workspacePath: WS };
+    const key = "claude/rejected-stop";
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "stop-run", sessionId: tab.sessionId });
+    await useChatStore.getState().send("run", []);
+    useChatStore.setState((s) => ({ bySession: { ...s.bySession, [key]: { ...s.bySession[key], queue: [{ id: "parked", text: "next", images: [], queuedAt: Date.now() }] } } }));
+    if (failure === "false") vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+    else vi.mocked(ipc.interruptSession).mockRejectedValue(new Error("IPC failed"));
+    try {
+      if (failure === "false") expect(await useChatStore.getState().interrupt(tab)).toBe(false);
+      else await expect(useChatStore.getState().interrupt(tab)).rejects.toThrow("IPC failed");
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ streaming: true, interrupted: true });
+      expect(runRouting.get("stop-run")).toBe(key);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+      expect(await useChatStore.getState().interrupt(tab)).toBe(true);
+      expect(useChatStore.getState().bySession[key].streaming).toBe(false);
+      expect(useChatStore.getState().bySession[key].queue).toHaveLength(1);
+      expect(runRouting.has("stop-run")).toBe(false);
+    } finally { vi.mocked(ipc.interruptSession).mockResolvedValue(true); }
+  });
+
   it("kills the run when Stop is pressed before sendMessage resolves", async () => {
     // Existing resumed session: the tab already carries a native id, so the
     // send takes the run-routing branch (no id adoption).
@@ -729,6 +752,36 @@ describe("stop during an in-flight send", () => {
       await first;
       dispose();
     }
+  });
+
+  it("does not re-interrupt or finish the replacement when a stopped launch ACK reuses its id", async () => {
+    const tab = { engine: "omp", sessionId: "ack-reuse", workspacePath: WS };
+    const key = "omp/ack-reuse";
+    const result = { runId: "shared-ack", sessionId: tab.sessionId };
+    useChatStore.setState({ activeEngine: "omp", openTabs: [tab], active: tab });
+    const launch = Promise.withResolvers<typeof result>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise).mockResolvedValueOnce(result);
+    const started: string[] = [];
+    const finished: Array<[string, string]> = [];
+    const dispose = registerTurnHooks("test.stale-ack", {
+      onTurnStarted: e => { started.push(e.turnId); },
+      afterTurn: e => { finished.push([e.turnId, e.status]); },
+    });
+    const first = useChatStore.getState().send("old", []);
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      await useChatStore.getState().interrupt();
+      await useChatStore.getState().send("replacement", []);
+      vi.mocked(ipc.interruptSession).mockClear();
+      launch.resolve(result);
+      expect(await first).toBe(false);
+      expect(ipc.interruptSession).not.toHaveBeenCalled();
+      expect(runRouting.get(result.runId)).toBe(key);
+      expect(finished).toEqual([[started[0], "cancelled"]]);
+      handleEngineEvents([{ ...tab, ...result, seq: 1, kind: "done", data: {} }], engineDeps());
+      await Promise.resolve();
+      expect(finished).toEqual([[started[0], "cancelled"], [started[1], "completed"]]);
+    } finally { launch.resolve(result); await first; dispose(); }
   });
 
   it("cancels only the old run when its acknowledgement follows a replacement launch", async () => {
@@ -3220,6 +3273,30 @@ describe("插件续接原生会话", () => {
     expect(useChatStore.getState().streamingByKey[`new:${target.engine}:${WS}`]).toBe(true);
     await stop();
     expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([["retry-stop"], ["retry-stop"], ["retry-stop"]]);
+  });
+
+  it("停止拒绝后延迟到达的 done 正常完成插件轮次", async () => {
+    const scope = { engine: target.engine, workspacePath: WS };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "reject-then-done", sessionId: null });
+    await startPluginChatRun("reject-owner", { ...scope, prompt: "运行" });
+    vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+    await expect(interruptPluginChatRun("reject-owner", scope)).rejects.toThrow("run_stop_failed");
+    handleEngineEvents([{ engine: target.engine, runId: "reject-then-done", kind: "done", sessionId: null, seq: 1, data: {} }], engineDeps());
+    expect(settledRuns.get("reject-then-done")?.kind).toBe("done");
+  });
+
+  it("done 先于停止回执时，只在拒绝后作为正常完成处理且返回 false", async () => {
+    const scope = { engine: target.engine, workspacePath: WS };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "done-before-stop-ack", sessionId: null });
+    await startPluginChatRun("done-before-owner", { ...scope, prompt: "运行" });
+    const ack = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+    const stop = interruptPluginChatRun("done-before-owner", scope);
+    await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalled());
+    handleEngineEvents([{ engine: target.engine, runId: "done-before-stop-ack", kind: "done", sessionId: null, seq: 1, data: {} }], engineDeps());
+    ack.resolve(false);
+    await expect(stop).rejects.toThrow("run_stop_failed");
+    expect(settledRuns.get("done-before-stop-ack")?.kind).toBe("done");
   });
 
   it("停止已知会话期间不停止后发的用户轮次", async () => {

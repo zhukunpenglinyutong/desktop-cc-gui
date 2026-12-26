@@ -184,6 +184,7 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
         // Local slash commands span several user lines. `Fn` extractors can't
         // capture `&mut`, so the window lives in a Cell across calls.
         let local_command = std::cell::Cell::new(false);
+        let tasks = crate::engine::claude::ClaudeEngine::new();
         Box::new(move |value| {
             // The compaction summary is a `user` line the CLI labels with its
             // own marker; the model only writes the body (issue #1603). Tag it
@@ -192,6 +193,9 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
             // host bookkeeping rather than a user prompt.
             if is_claude_compact_summary(value) {
                 return claude_compact_summary_rows(value, images);
+            }
+            if type_str(value) == "system" {
+                return claude_system_rows(&tasks, value, images);
             }
             let mut open = local_command.get();
             let drop_line = claude_drop_local_command(value, &mut open);
@@ -492,8 +496,8 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         // Tool result marker: fold onto its named call when the transcript
         // carries toolCallId, else retain the legacy latest-unresolved
         // fallback used by Claude transcripts.
-        if row.role == "__tool_result__" {
-            if let Some(res) = row.result {
+        if matches!(row.role.as_str(), "__tool_result__" | "__claude_tool_result__") {
+            if let Some(mut res) = row.result {
                 let id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
                 let index = match id.as_deref() {
                     Some(id) => call_rows
@@ -507,6 +511,13 @@ fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
                 if let Some(index) = index {
                     if let Some(todos) = crate::engine::parse_todo_result(&messages[index].text, &res) {
                         messages[index].todos = Some(todos);
+                    }
+                    // Backfill keeps a call's original seq. Its failure arrived
+                    // *after* all rows through seq and before the next row.
+                    // The graph compares receiptOrder strictly, so a tie with
+                    // that next row leaves the newer telemetry authoritative.
+                    if row.role == "__claude_tool_result__" && res["isError"] == true {
+                        res["receiptOrder"] = Value::from(seq + 1);
                     }
                     messages[index].result = Some(res);
                 }
@@ -1730,7 +1741,12 @@ fn claude_block_rows(
             });
         }
         Some("tool_result") => {
-            let res = block.get("content").cloned();
+            let res = if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                Some(serde_json::json!({
+                    "isError": true,
+                    "aggregatedOutput": content_text(block.get("content")),
+                }))
+            } else { block.get("content").cloned() };
             out.push(LineRow {
                 tool_call_id: block
                     .get("tool_use_id")
@@ -1738,7 +1754,7 @@ fn claude_block_rows(
                     .and_then(Value::as_str)
                     .map(str::to_string),
                 result: res,
-                ..LineRow::new("__tool_result__", String::new(), ts.clone())
+                ..LineRow::new("__claude_tool_result__", String::new(), ts.clone())
             });
         }
         Some("image") => {
@@ -1757,6 +1773,45 @@ fn claude_block_rows(
             }
         }
     }
+}
+
+fn claude_system_rows(engine: &crate::engine::claude::ClaudeEngine, value: &Value, images: ImageMode) -> LineRows {
+    use crate::engine::{Engine, EngineEvent};
+    let mut events = Vec::new();
+    engine.parse_line(&value.to_string(), &mut events);
+    // A bare notification cannot change live control rights. History still
+    // needs that receipt: the graph can link it if the id was never reused.
+    if events.is_empty() && value["subtype"] == "task_notification"
+        && value["run_id"].is_null() && value["tool_use_id"].is_null()
+    {
+        if let (Some(id), Some(status)) = (value["task_id"].as_str(), value["status"].as_str()) {
+            if !id.trim().is_empty() && !status.is_empty() {
+                events.push(EngineEvent::ClaudeTask {
+                    id: id.into(), status: status.into(), details: Default::default(),
+                });
+            }
+        }
+    }
+    let rows: LineRows = events.into_iter().filter_map(|event| {
+        if let EngineEvent::ClaudeTask { id, status, mut details } = event {
+            // The live engine may fill a missing run from its current owner.
+            // In a transcript a late notification can refer to an older run.
+            // Keep it unqualified so replay can reject ambiguous task ids.
+            if value.get("subtype").and_then(Value::as_str) == Some("task_notification")
+                && value.get("run_id").and_then(Value::as_str).is_none()
+            {
+                details.remove("run_id");
+            }
+            details.insert("id".into(), Value::String(id));
+            details.insert("status".into(), Value::String(status));
+            Some(LineRow {
+                result: Some(serde_json::json!({ "claudeTask": details })),
+                ..LineRow::new("__agent_status__", String::new(), ts_string(value, &["timestamp"]))
+            })
+        } else { None }
+    }).collect();
+    if !rows.is_empty() { return rows; }
+    extract_claude_line(value, images)
 }
 
 fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
@@ -3458,8 +3513,56 @@ mod tests {
         assert_eq!(second_todos.items[0].id.as_deref(), Some("2"));
     }
 
+    #[test]
+    fn claude_failure_keeps_its_receipt_position_and_unqualified_reuse_stays_unbound() {
+        let rows = [
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","name":"Bash","id":"a","input":{"command":"sleep 3"}}
+            ]}}),
+            serde_json::json!({"type":"system","subtype":"task_started","task_id":"t","run_id":"A","tool_use_id":"a"}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"a","is_error":true,"content":"launch failed"}
+            ]}}),
+            serde_json::json!({"type":"system","subtype":"task_started","task_id":"t","run_id":"B","tool_use_id":"b"}),
+            serde_json::json!({"type":"system","subtype":"task_notification","task_id":"t","status":"failed"}),
+        ];
+        let body = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(std::io::Cursor::new(body), &extractor_for("claude", ImageMode::Collect), &HashSet::new());
+        let messages = parsed.messages;
+        assert_eq!(messages[0].seq, 1);
+        assert_eq!(messages[0].result.as_ref().unwrap()["receiptOrder"], 3);
+        assert_eq!(messages[1].result.as_ref().unwrap()["claudeTask"]["run_id"], "A");
+        assert_eq!(messages[2].result.as_ref().unwrap()["claudeTask"]["run_id"], "B");
+        assert!(messages[3].result.as_ref().unwrap()["claudeTask"].get("run_id").is_none());
+    }
+
     /// Reading a task back (TaskGet) is not an update: its row carries no todo
     /// patch, so replaying history cannot reset a finished task to pending.
+    #[test]
+    fn claude_history_retains_failures_task_notifications_and_call_bindings() {
+        let lines = [
+            serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "failed-call", "name": "Bash", "input": { "command": "exit 2" } },
+                { "type": "tool_use", "id": "bg-call", "name": "Bash", "input": { "command": "sleep 120", "run_in_background": true } }
+            ] } }),
+            serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "failed-call", "is_error": true, "content": "Exit code 2" },
+                { "type": "tool_result", "tool_use_id": "bg-call", "content": "Command running in background with ID: bg" }
+            ] } }),
+            serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "bg", "tool_use_id": "bg-call", "is_backgrounded": true }),
+            serde_json::json!({ "type": "system", "subtype": "task_notification", "task_id": "bg", "status": "completed" }),
+        ];
+        let body = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(std::io::Cursor::new(body), &extractor_for("claude", ImageMode::Collect), &HashSet::new());
+        assert_eq!(parsed.messages[0].tool_call_id.as_deref(), Some("failed-call"));
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["isError"], true);
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["aggregatedOutput"], "Exit code 2");
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap()["claudeTask"]["tool_use_id"], "bg-call");
+        assert_eq!(parsed.messages[3].result.as_ref().unwrap()["claudeTask"]["status"], "completed");
+        let json = serde_json::to_value(&parsed.messages).unwrap();
+        assert_eq!(json[1]["toolCallId"], "bg-call");
+    }
+
     #[test]
     fn claude_task_get_row_carries_no_todo_patch() {
         let call = |id: &str, name: &str, input: Value| {

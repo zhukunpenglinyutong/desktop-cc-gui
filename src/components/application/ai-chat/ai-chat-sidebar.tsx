@@ -112,6 +112,7 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   onNewBrowser,
   onOpenPlugins,
   onOpenMission,
+  onOpenSubagents,
   onReorderWorkspaces,
   onThreadAction,
   onCopyThreadId,
@@ -174,6 +175,8 @@ export const AiChatSidebar = memo(function AiChatSidebar({
   onOpenPlugins?: () => void;
   /** 任务工作台入口（原生中心页签；替换原「自动化」占位项）。 */
   onOpenMission?: () => void;
+  /** 子智能体入口（中心页签）：实时泳道展示已打开会话里的子智能体。 */
+  onOpenSubagents?: () => void;
   onOpenSettings?: () => void;
   onClose?: () => void;
   flat?: boolean;
@@ -245,9 +248,10 @@ export const AiChatSidebar = memo(function AiChatSidebar({
           onNewBrowser={onNewBrowser}
           onOpenPlugins={onOpenPlugins}
           onOpenMission={onOpenMission}
+          onOpenSubagents={onOpenSubagents}
         />
 
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 flex-col" onContextMenu={onCreateGroup ? openBlankMenu : undefined}>
           <WorkspaceSectionSwitcher
             count={archivedRepos.length}
             view={workspaceView}

@@ -109,7 +109,14 @@ export interface QuestionSpec {
   options: { label: string; description?: string; preview?: string }[];
 }
 
-export const AGENT_STATUS_ROLE = "__agent_status__";
+export { AGENT_STATUS_ROLE } from "./message-roles";
+
+export type ClaudeStopTarget = Readonly<{
+  taskId: string;
+  runId?: string;
+  toolCallId: string;
+  generation: number;
+}>;
 
 export interface Message {
   seq: number;
@@ -126,6 +133,10 @@ export interface Message {
   /** Engine call id, shared by live events and transcript rows when available.
    *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
+  /** Arrival order of a live receipt, independent of its original call's position. */
+  receiptOrder?: number;
+  /** Native owner at dispatch, before the task id can be reused. */
+  claudeStopTarget?: ClaudeStopTarget;
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;
@@ -1714,6 +1725,10 @@ export const ipc = {
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  controlClaudeTask: (sessionId: string, taskId: string, stop: boolean, taskRunId?: string, toolUseId?: string) =>
+    invoke<{ output?: string } | null>("control_claude_task", {
+      sessionId, taskId, taskRunId: taskRunId ?? null, toolUseId: toolUseId ?? null, stop,
+    }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),

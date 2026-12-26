@@ -327,6 +327,82 @@ describe("ChangesPanel virtual rows", () => {
   });
 });
 
+describe("ChangesPanel Windows path matching", () => {
+  const repoRoot = "C:\\Repo";
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+    useGitStore.setState({ statusByWorkspace: {}, changesTarget: null });
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    ["repo-relative", "src\\feature\\file.ts"],
+    ["absolute", "C:/Repo/src/feature/file.ts"],
+    ["mixed separators", "c:\\Repo/src\\feature\\file.ts"],
+    ["drive-letter case", "c:/repo/src/feature/file.ts"],
+  ])("matches a %s requested path against the repository-relative file", async (_label, requestedPath) => {
+    useGitStore.setState({
+      statusByWorkspace: {
+        [repoRoot]: {
+          branch: "main", ahead: 0, behind: 0,
+          staged: [],
+          unstaged: [{ path: "src\\feature\\file.ts", status: "M" }],
+          untracked: [],
+        },
+      },
+      changesTarget: { workspacePath: repoRoot, path: requestedPath },
+      refresh: vi.fn().mockResolvedValue(undefined),
+      loadBranches: vi.fn().mockResolvedValue(undefined),
+      openDiff: vi.fn(),
+    });
+
+    act(() => root.render(<ChangesPanel workspacePath={repoRoot} repoPath={repoRoot} />));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(useGitStore.getState().openDiff).toHaveBeenCalledWith(repoRoot, {
+      file: "src\\feature\\file.ts",
+      staged: false,
+    });
+  });
+
+  it.each([
+    ["sibling-prefix mismatch", "C:/Repo2/src/feature/file.ts"],
+    ["drive mismatch", "D:/Repo/src/feature/file.ts"],
+  ])("does not open a diff for a %s requested path", async (_label, requestedPath) => {
+    const refresh = vi.fn().mockResolvedValue(undefined);
+    useGitStore.setState({
+      statusByWorkspace: {
+        [repoRoot]: {
+          branch: "main", ahead: 0, behind: 0,
+          staged: [],
+          unstaged: [{ path: "src\\feature\\file.ts", status: "M" }],
+          untracked: [],
+        },
+      },
+      changesTarget: { workspacePath: repoRoot, path: requestedPath },
+      refresh,
+      loadBranches: vi.fn().mockResolvedValue(undefined),
+      openDiff: vi.fn(),
+    });
+
+    act(() => root.render(<ChangesPanel workspacePath={repoRoot} repoPath={repoRoot} />));
+    await act(async () => { await Promise.resolve(); });
+
+    expect(refresh).toHaveBeenCalledWith(repoRoot, true);
+    expect(useGitStore.getState().openDiff).not.toHaveBeenCalled();
+  });
+});
+
 describe("ChangesPanel outside a Git repository", () => {
   let container: HTMLDivElement;
   let root: Root;

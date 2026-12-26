@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
@@ -23,12 +23,14 @@ import type { SessionState } from "../store/stream";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
-import { useTimelineVisible } from "./timeline-visibility";
+import { ChatSurfaceVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { filterEngineOptions, orderEngineOptions } from "./engine-options";
 import { useCliNavOrder } from "@/lib/cli-nav-order";
 import { ErrorBanner } from "./ErrorBanner";
+import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -64,13 +66,15 @@ interface KeptTimelineEntry {
  *  zero React re-renders until the tab becomes visible again. */
 const KeptSessionTimeline = memo(function KeptSessionTimeline({
   entry,
-  visible,
+  visible: currentTab,
   onLoadEarlier,
 }: {
   entry: KeptTimelineEntry;
   visible: boolean;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
+  const chatVisible = useContext(ChatSurfaceVisibleContext);
+  const visible = currentTab && chatVisible;
   const frozenRef = useRef<SessionState | undefined>(undefined);
   const session = useChatStore((s) => {
     const live = s.bySession[entry.key];
@@ -227,7 +231,9 @@ function ConversationBody({
   return (
     <>
       {showTimeline && sessionError && (
-        <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        <div id={runStatusAnchorId(key, "error")} tabIndex={-1} className="shrink-0">
+          <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+        </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -429,6 +435,7 @@ export const ChatConversation = memo(function ChatConversation({
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const { t, i18n } = useTranslation();
+  const grantNavigation = useRef<RevealGrant | null>(null);
   const sendFollow = useRef<PrepareFollow | null>(null);
   const prepareFollow = useCallback(() => sendFollow.current?.(), []);
   const conversationMode = useConversationMode(active);
@@ -456,7 +463,6 @@ export const ChatConversation = memo(function ChatConversation({
     key ? s.bySession[key]?.usage : undefined,
   );
   const hasSession = useChatStore((s) => key in s.bySession);
-  const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
   // Engine/effort/model prefs: low-frequency, grouped into one shallow watch.
   const { activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier } = useChatStore(
@@ -668,6 +674,7 @@ export const ChatConversation = memo(function ChatConversation({
   }
 
   return (
+    <GrantNavigationContext.Provider value={grantNavigation}>
     <SessionScope session={active}>
       <SendFollowContext.Provider value={sendFollow}>
         <ConversationBody
@@ -695,7 +702,6 @@ export const ChatConversation = memo(function ChatConversation({
         images={images}
         previews={previews}
         onRemoveImage={removeImage}
-        draft={draft}
         onDraftChange={handleDraftChange}
         onSubmit={submit}
         sendShortcut={sendShortcut}
@@ -721,5 +727,6 @@ export const ChatConversation = memo(function ChatConversation({
       />
 
     </SessionScope>
+    </GrantNavigationContext.Provider>
   );
 });

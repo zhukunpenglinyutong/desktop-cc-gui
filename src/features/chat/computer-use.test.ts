@@ -155,6 +155,26 @@ describe("computer-use sends", () => {
     expect(vi.mocked(ipc.computerUseSetActive).mock.calls).toEqual([[true], [false]]);
   });
 
+  it("keeps Esc armed if both provisional and confirmed stops fail, then settles on retry", async () => {
+    const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    const sending = useChatStore.getState().send("test", [], { computerUse: true });
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const [provisional] = runRouting.keys();
+    await useChatStore.getState().interrupt(null, provisional);
+    launch.resolve({ runId: "retry-esc", sessionId: "s-1" });
+    await sending;
+    expect(runRouting.get("retry-esc")).toBe(KEY);
+    expect(useChatStore.getState().bySession[KEY]).toMatchObject({
+      streaming: true, queuePaused: true, computerUseRunId: "retry-esc",
+    });
+    expect(ipc.computerUseSetActive).toHaveBeenCalledExactlyOnceWith(true);
+    expect(await useChatStore.getState().interrupt(null, "retry-esc")).toBe(true);
+    expect(runRouting.size).toBe(0);
+    expect(vi.mocked(ipc.computerUseSetActive).mock.calls).toEqual([[true], [false]]);
+  });
+
   it("Stop owns cancellation when the host check finishes before the interrupt", async () => {
     const { handleEngineEvents } = await import("./store/engine-events");
     const target: SessionMeta = {

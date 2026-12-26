@@ -440,6 +440,23 @@ describe("binding a run that outran the send result", () => {
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
   });
 
+  it("ignores a stale session confirmation when an id has a new capture owner", async () => {
+    const settleFirst = await pending("placeholder-1");
+    bindRunLifecycle("placeholder-1", "run-x");
+    settleFirst();
+    finishRunLifecycle("run-x", "cancelled");
+    const settleSecond = await pending("placeholder-2");
+    bindRunLifecycle("placeholder-2", "run-x");
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-x", frame)).toBe("");
+    bindRunLifecycle("placeholder-1", "run-x", "stale-session");
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settleSecond("current-session");
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledExactlyOnceWith(
+      "claude", "current-session", [frame], workspace.path,
+    );
+  });
+
   it("waits for the ACK before binding a different id even with one candidate", async () => {
     await pending("placeholder-2");
     handleEngineEvents(
@@ -639,6 +656,25 @@ describe("binding a run that outran the send result", () => {
 });
 
 describe("terminal turn lifecycle", () => {
+  it("settles a question after error without adopting or reopening the run", () => {
+    const runId = "late-question-after-error";
+    const key = "claude/late-question";
+    const question = { requestId: "q", runId, questions: [{ question: "Continue?" }], status: "pending" as const };
+    const state = {
+      bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: [runId], messages: [{ seq: 1, role: "question", text: "Continue?", ts: null, question }] } },
+      streamingByKey: {}, retryingByKey: {}, models: {}, efforts: {}, openTabs: [],
+    };
+    const deps = { set: (update: (s: typeof state) => Partial<typeof state>) => Object.assign(state, update(state)),
+      get: () => state, drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn() };
+    settledRuns.set(runId, { kind: "error" });
+    try {
+      handleEngineEvents([{ runId, sessionId: "late-question", engine: "claude", seq: 2, kind: "question_settled", data: { requestId: "q" } }], deps as never);
+      expect(state.bySession[key].messages[0].question.status).toBe("cancelled");
+      expect(state.bySession[key].streaming).toBe(false);
+      expect(deps.drainQueue).not.toHaveBeenCalled();
+    } finally { settledRuns.delete(runId); }
+  });
+
   it("dispatches cancellation exactly once", async () => {
     const afterTurn = vi.fn();
     const dispose = registerTurnHooks("test.terminal", { afterTurn });

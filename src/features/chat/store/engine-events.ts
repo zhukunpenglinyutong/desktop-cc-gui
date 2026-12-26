@@ -1,3 +1,4 @@
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { ipc, type Message, type QuestionSpec, type SessionMeta } from "@/lib/ipc";
 import type { PlanReview, PlanReviewStatus } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
@@ -36,6 +37,11 @@ import {
   stoppingRuns,
   hasUnackedSend,
   noteSessionActivity,
+  nextReceiptOrder,
+  runOwner,
+  routedRunsFor,
+  type SendOwner,
+  type SessionState,
   staleRunKey,
   migratePendingStream,
   moveSessionFlag,
@@ -88,6 +94,7 @@ import { sessionSelection } from "./selection";
 import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "@ccgui/plugin-sdk";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 interface RunLifecycle {
+  owner?: SendOwner;
   turnId: string;
   engine: string;
   sessionId: string | null;
@@ -106,6 +113,9 @@ interface CaptureBuffer {
 }
 
 const runLifecycles = new Map<string, RunLifecycle>();
+// A Stop can still owe afterTurn after its transport id has been reused.
+// The old owner stays reachable only for as long as that operation does.
+const ownedLifecycles = new WeakMap<SendOwner, RunLifecycle>();
 const captureBuffers = new Map<string, CaptureBuffer>();
 /** Placeholder id -> lifecycle awaiting its real run id. A fast engine can
  * emit session/delta/done before the send resolves, so the lifecycle is
@@ -119,6 +129,8 @@ const KNOWN_RUN_ID_LIMIT = 512;
  * SendResult later identifies the owner and replays that run in order. */
 interface EarlyEvents {
   events: ChatEngineEvent[];
+  candidates: Set<SendOwner>;
+  routedOwner?: SendOwner;
   bytes: number;
   incomplete: boolean;
 }
@@ -137,8 +149,14 @@ function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDeps): vo
   });
 }
 
-function bufferEarlyEvent(event: ChatEngineEvent): void {
-  const batch = bufferedEarlyEvents.get(event.runId) ?? { events: [], bytes: 0, incomplete: false };
+function bufferEarlyEvent(event: ChatEngineEvent, afterTerminal = false): void {
+  const batch: EarlyEvents = bufferedEarlyEvents.get(event.runId) ?? {
+    events: [], bytes: 0, incomplete: false,
+    candidates: new Set(candidateOwners(event)),
+    // The previous owner can still be routed while Stop waits for IPC.
+    // Its buffered terminal already closed its conversational prefix.
+    routedOwner: afterTerminal ? undefined : runOwner(event.runId),
+  };
   bufferedEarlyEvents.delete(event.runId);
   bufferedEarlyEvents.set(event.runId, batch);
   if (bufferedEarlyEvents.size > BUFFERED_EARLY_RUN_LIMIT) {
@@ -220,6 +238,8 @@ export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
 ): (sessionId?: string | null) => void {
+  lifecycle.owner ??= { turnId: lifecycle.turnId, requestedRunId: placeholderId };
+  ownedLifecycles.set(lifecycle.owner, lifecycle);
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
@@ -245,20 +265,21 @@ export function bindRunLifecycle(
   placeholderId: string,
   runId: string,
   sessionId?: string | null,
+  owner?: SendOwner,
 ): void {
   const pending = pendingRuns.get(placeholderId);
+  // An early terminal can remove the placeholder. Its launch closure still
+  // adopts the native id, but this ACK must never edit another binding.
   if (!pending) {
-    // An early event already bound it (or the lifecycle is gone). Still record
-    // the native session so later internal-message events carry it.
+    // A second confirmation can supply a native session after binding.
     const bound = runLifecycles.get(runId);
-    if (bound && sessionId) {
+    if (bound?.owner?.requestedRunId === placeholderId && (!owner || bound.owner === owner) && sessionId) {
       bound.sessionId = sessionId;
       persistAcceptedFrames(bound);
     }
-    pendingRuns.delete(placeholderId);
-    rememberRunId(runId);
     return;
   }
+  if (owner && pending.owner !== owner) return;
   if (sessionId) {
     pending.sessionId = sessionId;
     persistAcceptedFrames(pending);
@@ -274,26 +295,38 @@ export function bindRunLifecycle(
   captureBuffers.delete(placeholderId);
   runLifecycles.set(runId, pending);
   if (buffer) captureBuffers.set(runId, buffer);
+  else captureBuffers.delete(runId);
   rememberRunId(runId);
 }
 
-// A same-session broadcast can be another client's launch. Only the ACK
-// can identify a legacy backend's replacement for our requested run id.
+function* candidateOwners(event: ChatEngineEvent) {
+  for (const pending of pendingRuns.values()) {
+    if (pending.owner && pending.engine === event.engine &&
+        (!pending.sessionId || !event.sessionId || pending.sessionId === event.sessionId)) yield pending.owner;
+  }
+}
+
+// Capture eligible launches at arrival. A later launch with the same engine
+// must never inherit an earlier unclaimed prefix.
 function awaitingOwner(event: ChatEngineEvent): boolean {
   if (!pendingRuns.size || runRouting.has(event.runId) ||
       runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
-  for (const pending of pendingRuns.values()) {
-    if (pending.engine === event.engine &&
-        (!pending.sessionId || pending.sessionId === event.sessionId)) return true;
+  return !candidateOwners(event).next().done;
+}
+
+function waitingForAck(batch: EarlyEvents): boolean {
+  for (const owner of batch.candidates) {
+    if (pendingRuns.get(owner.requestedRunId)?.owner === owner) return true;
   }
   return false;
 }
 
 export function replayUnclaimedEvents(deps: EngineEventDeps): void {
-  for (const [id, { events }] of [...bufferedEarlyEvents]) {
-    if (events.some(e => e.sessionId) && !events.some(awaitingOwner)) {
+  for (const [id, batch] of [...bufferedEarlyEvents]) {
+    if (waitingForAck(batch)) continue;
+    if (batch.events.some(e => e.sessionId) || runRouting.has(id)) {
       replayBufferedEngineEvents(id, deps);
-    }
+    } else bufferedEarlyEvents.delete(id);
   }
 }
 
@@ -303,6 +336,17 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   if (!batch) return;
   bufferedEarlyEvents.delete(runId);
   const originalKey = runRouting.get(runId);
+  const owner = runLifecycles.get(runId)?.owner;
+  if ((owner && !batch.candidates.has(owner) && owner !== batch.routedOwner) ||
+      (batch.routedOwner && batch.routedOwner !== runOwner(runId))) {
+    // Both generations could have produced this prefix. Recover from the
+    // transcript when idle instead of applying an ambiguous terminal.
+    if (originalKey) {
+      patchSession(deps.set, originalKey, { historyEvicted: true, recoverEarlyHistory: true });
+      scheduleIncompleteHistoryReload(originalKey, deps);
+    }
+    return;
+  }
   const native = batch.events.find(e => e.sessionId);
   // A foreign launch can precede its session id. Resolve that prefix before
   // replay so an unrelated pending send cannot buffer the same prefix again.
@@ -317,7 +361,7 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
   for (const key of drains) {
     const session = deps.get().bySession[key];
-    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+    if (session && !session.streaming && !session.interrupted && !session.queuePaused && !session.deliveryUncertain) {
       deps.drainQueue(key);
     }
   }
@@ -334,11 +378,16 @@ export function finishRunLifecycle(
   status: "completed" | "cancelled" | "failed",
   error?: string,
   sessionId?: string | null,
+  owner?: SendOwner,
 ): void {
-  const lifecycle = runLifecycles.get(runId);
+  const lifecycle = owner ? ownedLifecycles.get(owner) : runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;
-  unregisterRunLifecycle(runId);
+  if (runLifecycles.get(runId) === lifecycle) unregisterRunLifecycle(runId);
+  else {
+    persistAcceptedFrames(lifecycle);
+    if (lifecycle.owner) ownedLifecycles.delete(lifecycle.owner);
+  }
   const terminal: AfterTurnEvent = {
     runId,
     turnId: lifecycle.turnId,
@@ -360,10 +409,11 @@ export function unregisterRunLifecycle(runId: string): void {
   // resolved a session id has no scope to record under and cannot be saved.
   const lifecycle = runLifecycles.get(runId);
   if (lifecycle) persistAcceptedFrames(lifecycle);
+  if (lifecycle?.owner) ownedLifecycles.delete(lifecycle.owner);
   runLifecycles.delete(runId);
   captureBuffers.delete(runId);
   pendingRuns.delete(runId);
-  bufferedEarlyEvents.delete(runId);
+  if (!lifecycle) bufferedEarlyEvents.delete(runId);
 }
 
 function frameOpen(nonce: string): string {
@@ -563,6 +613,7 @@ function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFac
  *  src/lib/events.ts is transport-owned (integration lead edits it), so the
  *  chat side widens the payload type locally. Unknown kinds are ignored. */
 export type ChatEngineEvent = Omit<EngineEventPayload, "kind"> & {
+  receiptOrder?: number;
   kind:
     | EngineEventPayload["kind"]
     | "plan_draft"
@@ -1280,6 +1331,7 @@ export async function reapOrphanedRuns(
   candidates: Array<[string, string]>,
 ) {
   if (candidates.length === 0) return;
+  const owners = new Map(candidates.map(([id]) => [id, runOwner(id)]));
   let live: string[];
   try {
     live = await ipc.liveRuns(candidates.map(([runId]) => runId));
@@ -1290,6 +1342,7 @@ export async function reapOrphanedRuns(
   const alive = new Set(live);
   const orphaned: Array<[string, string]> = [];
   for (const [runId] of candidates) {
+    if (runOwner(runId) !== owners.get(runId)) continue;
     if (alive.has(runId)) {
       touchRun(runId);
       continue;
@@ -1312,9 +1365,10 @@ export function settleOrphanedRuns(
   if (orphaned.length === 0) return;
   const byKey = new Map<string, string[]>();
   for (const [runId, key] of orphaned) {
+    recordTerminal(runId, "error", true);
     runRouting.delete(runId);
     untrackRun(runId);
-    recordTerminal(runId, "error", true);
+    rejectedStopRuns.delete(runId);
     if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     const ids = byKey.get(key);
     if (ids) ids.push(runId);
@@ -1424,6 +1478,15 @@ function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
   return false;
 }
 
+function terminalOwnership(event: ChatEngineEvent, key: string, prev: SessionState) {
+  const owner = runOwner(event.runId);
+  const stopRejected = !!owner && rejectedStopRuns.get(event.runId) === owner;
+  if (stopRejected) rejectedStopRuns.delete(event.runId);
+  const continuing = (prev.resumedRunId === event.runId && hasLocalSuccessor(event, key)) ||
+    (stopRejected && routedRunsFor(key).some(id => id !== event.runId));
+  return { stopRejected, continuing };
+}
+
 function onError(
   event: ChatEngineEvent,
   key: string,
@@ -1448,7 +1511,7 @@ function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
+  const { stopRejected, continuing } = terminalOwnership(event, key, prev);
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -1469,6 +1532,7 @@ function onError(
           ...cur,
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
+          interrupted: stopRejected ? false : cur.interrupted,
           resumedRunId: undefined,
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
@@ -1490,7 +1554,7 @@ function onError(
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
-  if (!prev.interrupted) {
+  if (!prev.interrupted || stopRejected) {
     if (looksLikeDisconnection(rawError)) {
       void notifyInterrupted(key, errorMessage);
     } else {
@@ -1501,8 +1565,8 @@ function onError(
   // An error settles the turn exactly like done does — the messages typed
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
-  // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  // own call: that queue stays parked, even when the stop was rejected.
+  if (!prev.interrupted && !prev.queuePaused && !stopRejected && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
@@ -2065,7 +2129,7 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
+  const { stopRejected, continuing } = terminalOwnership(event, key, prev);
   const data = event.data as { usage: unknown };
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
@@ -2145,7 +2209,10 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   });
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
-  const cancelled = prev.interrupted;
+  // A rejected Stop keeps the queue parked even when the turn itself finishes
+  // normally. Keep that intent separate from `interrupted`, which is restored
+  // before a terminal that raced the stop is replayed.
+  const cancelled = prev.interrupted && !stopRejected;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
@@ -2157,14 +2224,15 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   // 复盘由记忆模块判断（features/bots/memory-review.ts）。
   deps.turnSettled?.(key);
   // An interrupted turn settles here too: keep the queue parked — the user
-  // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  // stopped the session, the next message is theirs to send. A rejected Stop
+  // is a normal completion, but its queue stays parked as well.
+  if (!cancelled) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.queuePaused && !prev.deliveryUncertain && !stopRejected) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket
@@ -2197,6 +2265,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   if (key) noteSessionActivity(key);
   if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
+  rejectedStopRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
     // Only the follow-up will be in memory. A later tab selection must
@@ -2232,6 +2301,7 @@ function adoptObservedRun(
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
   if (!runRouting.has(event.runId)) {
+    rejectedStopRuns.delete(event.runId);
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
@@ -2260,15 +2330,16 @@ function adoptObservedRun(
 export { settledRuns };
 const MAX_SETTLED_RUNS = 256;
 
-function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
-  settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
+export function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
+  settledRuns.set(runId, { kind, owner: runOwner(runId), ...(recovered && { recovered }) });
   if (settledRuns.size > MAX_SETTLED_RUNS) {
     settledRuns.delete(settledRuns.keys().next().value!);
   }
 }
 
-// 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
-export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
+export type StopAttempt = { owner: SendOwner; runId: string; events: ChatEngineEvent[] };
+export const interruptingRunTerminals = new Map<string, StopAttempt>();
+export const rejectedStopRuns = new Map<string, SendOwner>();
 
 /** Resolve an event's session key (run routing, then session-id match) and
  * dispatch to the per-kind handler. */
@@ -2283,11 +2354,14 @@ export function handleEngineEvents(
     toolBatch = undefined;
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
-  for (const event of events) {
+  for (const incoming of events) {
+    const event = incoming.kind === "message" && incoming.receiptOrder == null
+      ? { ...incoming, receiptOrder: nextReceiptOrder() } : incoming;
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
     const isTool = data?.role === "tool" || data?.role === "tool_result";
+    const isAgentStatus = data?.role === AGENT_STATUS_ROLE;
     if (toolBatch && (
       !isTool ||
       event.runId !== toolBatch.event.runId ||
@@ -2305,12 +2379,16 @@ export function handleEngineEvents(
       event.kind === "plan_review_settled";
     const isCardSettlement =
       event.kind === "question_settled" || event.kind === "plan_review_settled";
-    // User Stop has already settled the visible turn. In particular, its
-    // late done/error must not finish or drain a newer send on this key.
-    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
+    const startsReply = event.kind === "launch" || event.kind === "session" || event.kind === "delta" ||
+      event.kind === "thinking" || (event.kind === "message" && !isAgentStatus);
+    // Keep the entire ordered stream until Stop is decided. Already-issued
+    // approval cards can settle independently of the process lifetime.
     const stopping = interruptingRunTerminals.get(event.runId);
-    if (stopping && (event.kind === "done" || event.kind === "error")) {
-      stopping.push(event);
+    if (stopping && stopping.owner === runOwner(event.runId) && !isPlanEvent &&
+        (!isCardSettlement || stopping.events.some(e => e.kind === "question"))) {
+      if ([...candidateOwners(event)].some(owner => owner !== stopping.owner)) {
+        bufferEarlyEvent(event, startsReply && stopping.events.some(e => e.kind === "done" || e.kind === "error"));
+      } else stopping.events.push(event);
       continue;
     }
     // A resumption or card settlement must never overtake its buffered
@@ -2318,7 +2396,7 @@ export function handleEngineEvents(
     const early = bufferedEarlyEvents.get(event.runId);
     if (early) {
       bufferEarlyEvent(event);
-      if (event.sessionId && !awaitingOwner(event) && !early.events.some(awaitingOwner)) {
+      if (event.sessionId && !waitingForAck(early)) {
         replayBufferedEngineEvents(event.runId, deps);
       }
       continue;
@@ -2329,6 +2407,13 @@ export function handleEngineEvents(
     }
     const terminal = settledRuns.get(event.runId);
     const settled = terminal?.kind;
+    // A previously settled legacy id can be offered again. Defer a new
+    // prefix until the ACK decides, without reviving a trailing diagnostic.
+    if (settled && !runRouting.has(event.runId) && pendingRuns.size && startsReply &&
+        !candidateOwners(event).next().done) {
+      bufferEarlyEvent(event);
+      continue;
+    }
     // EOF stderr/failure can follow Done, and the turn's final usage report
     // can trail either terminal event. Keep those, but never adopt the run
     // again or drain its queue a second time.
@@ -2336,6 +2421,7 @@ export function handleEngineEvents(
       settled &&
       !(
         event.kind === "usage" ||
+        isAgentStatus ||
         isCardSettlement ||
         (settled === "done" &&
           (event.kind === "warn" ||
@@ -2370,6 +2456,24 @@ export function handleEngineEvents(
     // An open refresh check for this session must not trust its answer now.
     noteSessionActivity(key);
     if (isPlanEvent && state.archivedSessionKeys?.[key]) continue;
+    // A rejected Stop may have returned before the old terminal. A later
+    // local send owns the visible rows, even if its own ACK is still pending.
+    const rejected = rejectedStopRuns.get(event.runId);
+    const currentOwner = state.bySession[key]?.sendOwner;
+    if (rejected && currentOwner && currentOwner !== rejected &&
+        runLifecycles.get(event.runId)?.owner === rejected && !isPlanEvent && !isCardSettlement) {
+      if (event.kind === "done" || event.kind === "error") {
+        recordTerminal(event.runId, event.kind);
+        dispatchNormalized(event, event.kind === "done" ? { status: "completed" } : undefined);
+        finishRunLifecycle(event.runId, event.kind === "done" ? "completed" : "failed",
+          event.kind === "error" && typeof event.data === "string" ? event.data : undefined, event.sessionId, rejected);
+        rejectedStopRuns.delete(event.runId);
+        runRouting.delete(event.runId);
+        untrackRun(event.runId);
+        dropRunUsage(event.runId);
+      }
+      continue;
+    }
     if (!settled && (event.kind === "done" || event.kind === "error")) {
       recordTerminal(event.runId, event.kind);
       const recorded = settledRuns.get(event.runId)!;
@@ -2378,6 +2482,22 @@ export function handleEngineEvents(
       if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
         releaseComputerUseIfIdle(state, event.runId);
       }
+    }
+    if (isAgentStatus) {
+      // Telemetry updates the lane without adopting the run or settling
+      // the assistant text that may still be streaming.
+      deps.set((s) => {
+        const session = s.bySession[key];
+        if (!session) return {};
+        const seq = (session.messages.at(-1)?.seq ?? 0) + 1;
+        const report: Message = {
+          seq, role: AGENT_STATUS_ROLE, text: "", result: data.result, receiptOrder: event.receiptOrder, ts: new Date().toISOString(),
+        };
+        return {
+          bySession: { ...s.bySession, [key]: { ...session, messages: [...session.messages, report] } },
+        };
+      });
+      continue;
     }
     if (!isPlanEvent && !isCardSettlement &&
       (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
@@ -2423,7 +2543,7 @@ export function handleEngineEvents(
         if (isTool && data) {
           if (retryingKeys.has(key)) clearRetry(key, deps);
           toolBatch ??= { event, key, tools: [] };
-          toolBatch.tools.push({ ...data, patch: data.patch === true });
+          toolBatch.tools.push({ ...data, receiptOrder: event.receiptOrder, patch: data.patch === true });
         } else {
           onMessage(event, key, deps);
         }
