@@ -1,5 +1,5 @@
 import { deriveEditedFiles } from "./components/agent-task-steps";
-import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/features/bots/selected-bot";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
@@ -21,10 +21,13 @@ import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/r
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
+import { buildBotBlock } from "./components/agent-block";
+import { sha256Hex } from "@/lib/sha256";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    recordAcceptedInternalFrames: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
     grantRoot: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
@@ -69,6 +72,52 @@ vi.mock("@/lib/events", () => ({
 }));
 
 const WS = "/tmp/ws";
+
+describe("pinned bot preparation", () => {
+  beforeEach(resetStore);
+
+  it("sends on LAN HTTP without crypto.subtle and records the native recovered identity", async () => {
+    const tab = { engine: "claude", sessionId: "lan-bot", workspacePath: WS };
+    const block = buildBotBlock({ name: "Private", body: "private instructions" });
+    selectSelectedBot(WS, tab.sessionId, { id: "bot-lan", name: "Private", avatar: { type: "emoji", value: "🤖" }, block });
+    freezeSelectedBotBlock(WS, tab.sessionId, block);
+    const mention = "@/home/pasted-texts/paste-lan.txt";
+    const pastedTexts = { [mention]: { inserted: `${mention} `, original: "recovered prompt" } };
+    const originalCrypto = globalThis.crypto;
+    vi.stubGlobal("crypto", { randomUUID: () => originalCrypto.randomUUID(), getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto) });
+    const nativeHash = sha256Hex("recovered prompt" + block);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "run-lan", sessionId: tab.sessionId, agentPromptHash: nativeHash, forkText: "recovered prompt" + block });
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    try {
+      await useChatStore.getState().send(`${mention} `, [], { pastedTexts });
+      expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+        prompt: expect.stringContaining("private instructions"),
+        pastedTexts,
+      }));
+      expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith("claude", tab.sessionId,
+        [expect.stringContaining(nativeHash)], WS);
+      expect(useChatStore.getState().bySession["claude/lan-bot"].messages[0].forkText).toBe("recovered prompt");
+    } finally {
+      vi.unstubAllGlobals();
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
+  it("releases busy and reports a preparation error before sendMessage", async () => {
+    const tab = { engine: "claude", sessionId: "preparation-failure", workspacePath: WS };
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const clone = vi.spyOn(globalThis, "structuredClone").mockImplementationOnce(() => { throw new Error("paste preparation failed"); });
+    try {
+      await useChatStore.getState().send("@/paste.txt", [], { pastedTexts: { "@/paste.txt": { inserted: "@/paste.txt", original: "long text" } } });
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(useChatStore.getState().drafts["claude/preparation-failure"]).toBe("@/paste.txt");
+      expect(useChatStore.getState().composerAttachments["claude/preparation-failure"].pastedTexts)
+        .toEqual({ "@/paste.txt": { inserted: "@/paste.txt", original: "long text" } });
+      expect(useChatStore.getState().streamingByKey["claude/preparation-failure"]).toBeUndefined();
+      expect(useChatStore.getState().bySession["claude/preparation-failure"]).toMatchObject({ streaming: false, turnStartedAt: null, error: "Error: paste preparation failed" });
+    } finally { clone.mockRestore(); }
+  });
+});
 
 function resetStore() {
   localStorage.clear();
@@ -3449,10 +3498,127 @@ describe("Claude parked send ownership", () => {
   const tab = { engine: "claude", sessionId: "ownership", workspacePath: WS };
   const key = "claude/ownership";
   const get = useChatStore.getState;
+  const mention = "@/home/pasted-texts/paste-first.txt";
+  const originalText = "文".repeat(4001);
+  const pastedTexts = { [mention]: { inserted: mention + " ", original: originalText } };
   beforeEach(() => {
     resetStore();
     useChatStore.setState({ active: tab, openTabs: [tab], composerAttachments: {},
       bySession: { [key]: { ...EMPTY_SESSION, settledRunIds: ["parked-owner"] } } });
+  });
+
+  it.each([true, false])("retries the original paste and computer-use grant after forkText and withdrawal (%s)", async original => {
+    const guard = vi.spyOn(await import("./computer-use"), "computerUseRefusalKey").mockReturnValue(null);
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+        handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+        return { runId: runId!, sessionId: tab.sessionId, forkText: originalText };
+      }).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+      await expect(get().send(mention, [], { computerUse: original, pastedTexts })).resolves.toBe(true);
+      await expect(get().send("withdrawn", [], { computerUse: !original })).resolves.toBe(false);
+      expect(get().bySession[key].error).toBe(i18n.t("chat.followupChanged"));
+      expect(get().drafts[key]).toBe("withdrawn");
+      await expect(get().resendLastUser(key)).resolves.toBe(true);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(3);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: mention, pastedTexts, computerUse: original }));
+    } finally {
+      guard.mockRestore();
+    }
+  });
+
+  it.each(["CCGUI_FOLLOWUP_CHANGED", "invalid image"])("merges a rejected paste with new draft text, pastes and images (%s)", async failure => {
+    const next = "@/home/pasted-texts/paste-next.txt";
+    const nextPaste = { [next]: { inserted: next + " ", original: "next".repeat(1200) } };
+    const preview = { name: "new.png", url: "preview" };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new text " + next);
+      get().setComposerAttachments(key, {
+        images: ["new.png"], previews: { "new.png": preview }, error: null, pastedTexts: nextPaste,
+      });
+      throw Error(failure);
+    });
+    const stale = "@/home/pasted-texts/paste-removed.txt";
+    await get().send("read " + mention, ["old.png"], {
+      pastedTexts: { ...pastedTexts, [stale]: { inserted: stale, original: "removed" } },
+    });
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ pastedTexts }));
+    expect(get().bySession[key].messages).toHaveLength(0);
+    expect(get().drafts[key]).toBe("read " + mention + "\nnew text " + next);
+    expect(get().composerAttachments[key]).toEqual({
+      pastedTexts: { ...pastedTexts, ...nextPaste },
+      images: ["old.png", "new.png"], previews: { "new.png": preview }, error: null,
+    });
+  });
+
+  it("restores a withdrawn paste without images even above the retry cache budget", async () => {
+    const largePaste = { [mention]: { inserted: mention, original: "x".repeat(2 * 1024 * 1024 + 1) } };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+      get().setDraft(key, "new text");
+      throw Error("CCGUI_FOLLOWUP_CHANGED");
+    });
+    await get().send(mention, [], { pastedTexts: largePaste });
+    expect(get().drafts[key]).toBe(mention + "\nnew text");
+    expect(get().composerAttachments[key]?.pastedTexts).toEqual(largePaste);
+  });
+
+  it.each([0, 1])("counts UTF-8 references and CRLF exactly at the 2 MiB retry budget + %i byte", async extra => {
+    const inserted = mention + " ";
+    const encoder = new TextEncoder();
+    const available = 2 * 1024 * 1024 - encoder.encode(mention + inserted).length + extra;
+    const original = "😀\r\n".repeat(Math.floor(available / 6)) + "a".repeat(available % 6);
+    expect(encoder.encode(mention + inserted + original)).toHaveLength(2 * 1024 * 1024 + extra);
+    const payload = { [mention]: { inserted, original } };
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    await expect(get().send(mention, [], { pastedTexts: payload })).resolves.toBe(true);
+    if (extra) {
+      await expect(get().resendLastUser(key)).resolves.toBe(false);
+      expect(get().bySession[key].error).toBe(i18n.t("chat.longPasteReattach"));
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      return;
+    }
+    await expect(get().resendLastUser(key)).resolves.toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(ipc.sendMessage).mock.lastCall?.[0].pastedTexts?.[mention].original === original).toBe(true);
+  });
+
+  it("retires the previous paste after a successful non-paste send", async () => {
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+      return { runId: runId!, sessionId: tab.sessionId, forkText: originalText };
+    });
+    await get().send(mention, [], { pastedTexts });
+    const previous = get().bySession[key];
+    await expect(get().send("accepted", [])).resolves.toBe(true);
+    // Expose the same predecessor row again. Its WeakMap entry must be gone
+    // even while the original row object is still reachable.
+    useChatStore.setState({ bySession: { [key]: previous }, streamingByKey: {} });
+    await expect(get().resendLastUser(key)).resolves.toBe(false);
+    expect(get().bySession[key].error).toBe(i18n.t("chat.longPasteReattach"));
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the newer paste retryable when an older forkText ACK arrives after native session adoption", async () => {
+    const pending = { ...tab, sessionId: null };
+    useChatStore.setState({ active: pending, openTabs: [pending], bySession: {} });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([
+        { ...pending, runId: runId!, kind: "session", seq: 1, data: tab.sessionId },
+        { ...tab, runId: runId!, kind: "done", seq: 2, data: {} },
+      ], engineDeps());
+      await get().send(mention, [], { pastedTexts });
+      return { runId: runId!, sessionId: tab.sessionId, forkText: "first" };
+    }).mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([{ ...tab, runId: runId!, kind: "done", seq: 1, data: {} }], engineDeps());
+      return { runId: runId!, sessionId: tab.sessionId, forkText: originalText };
+    });
+    await get().send("first", []);
+    expect(get().active?.sessionId).toBe(tab.sessionId);
+    expect(get().bySession[key].messages.map(row => row.forkText)).toEqual(["first", originalText]);
+    await expect(get().resendLastUser(key)).resolves.toBe(true);
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: tab.sessionId, prompt: mention, pastedTexts }));
   });
 
   it.each([true, false])("resends only the original computer-use grant (%s)", async original => {
@@ -3499,10 +3665,11 @@ describe("Claude parked send ownership", () => {
       await get().send("replacement", []);
       throw Error("invalid image");
     }).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: tab.sessionId }));
-    await get().send("unsent", ["old.png"]);
+    await get().send(mention, ["old.png"], { pastedTexts });
     expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
     expect(get().bySession[key].messages.map(m => m.text)).toEqual(["replacement"]);
-    expect(get().drafts[key]).toBe("unsent\nnew");
+    expect(get().drafts[key]).toBe(mention + "\nnew");
+    expect(get().composerAttachments[key].pastedTexts).toEqual(pastedTexts);
     expect(get().composerAttachments[key].images).toEqual(["old.png"]);
     expect(get().bySession[key].streaming).toBe(true);
   });
@@ -3578,13 +3745,15 @@ describe("Claude parked send ownership", () => {
       if (early) failOld();
       throw Error("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
     });
-    await get().send("possibly sent", []);
+    const prompt = "possibly sent " + mention;
+    await get().send(prompt, [], { pastedTexts });
     if (!early) failOld();
     emit([{ ...e, seq: 5, kind: "warn", data: "late stderr" }]);
     const session = get().bySession[key];
     expect(session.error).toBe(i18n.t("chat.followupDeliveryUnknown"));
-    expect(session.messages.map(m => m.text)).toContain("possibly sent");
+    expect(session.messages.map(m => m.text)).toContain(prompt);
     expect(get().drafts[key]).toBeFalsy();
+    expect(get().composerAttachments[key]).toBeUndefined();
     expect(session.queue.map(item => item.text)).toEqual(["later"]);
     expect(session.streaming).toBe(false);
     expect(ipc.sendMessage).toHaveBeenCalledTimes(1);

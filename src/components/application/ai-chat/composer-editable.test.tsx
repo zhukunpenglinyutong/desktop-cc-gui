@@ -277,7 +277,10 @@ describe("ComposerEditable 粘贴文件", () => {
 
   it("截图字节仍走图片附件管线，不读系统剪贴板", async () => {
     const png = new File(["x"], "shot.png", { type: "image/png" });
-    await paste({ items: [{ kind: "file", type: "image/png", file: png }] });
+    props.onPasteLongText = vi.fn();
+    await act(async () => root.render(<ComposerEditable {...props} />));
+    await paste({ items: [{ kind: "file", type: "image/png", file: png }], text: "a".repeat(4001) });
+    expect(props.onPasteLongText).not.toHaveBeenCalled();
     expect(props.onPasteImages).toHaveBeenCalledWith([png]);
     expect(props.onPastePaths).not.toHaveBeenCalled();
     expect(clipboardFileSnapshot).not.toHaveBeenCalled();

@@ -62,6 +62,11 @@ import {
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
 export type ForkAnchorTarget = { text: string; seq: number; tail: number };
 
+/** Live and reloaded transcripts compare text after normalizing line endings only. */
+export function normalizeForkText(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
 /**
  * 一次性算出**每条消息**的锚点（用户行取自己，之后的行取最近的前一条用户行）。
  *
@@ -88,11 +93,12 @@ export type ForkAnchorTarget = { text: string; seq: number; tail: number };
 const forkAnchorCache = new WeakMap<Message, ForkAnchorTarget>();
 
 function anchorOfUserRow(row: Message, tail: number): ForkAnchorTarget {
+  const text = row.forkText ?? row.text;
   const cached = forkAnchorCache.get(row);
-  if (cached && cached.text === row.text && cached.seq === row.seq && cached.tail === tail) {
+  if (cached && cached.text === text && cached.seq === row.seq && cached.tail === tail) {
     return cached;
   }
-  const next: ForkAnchorTarget = { text: row.text, seq: row.seq, tail };
+  const next: ForkAnchorTarget = { text, seq: row.seq, tail };
   forkAnchorCache.set(row, next);
   return next;
 }
@@ -106,9 +112,10 @@ export function resolveForkAnchors(
   for (let i = neighbors.length - 1; i >= 0; i -= 1) {
     const row = neighbors[i];
     if (row.role !== "user") continue;
-    const tail = seen.get(row.text) ?? 0;
+    const text = normalizeForkText(row.forkText ?? row.text);
+    const tail = seen.get(text) ?? 0;
     tailOf.set(row, tail);
-    seen.set(row.text, tail + 1);
+    seen.set(text, tail + 1);
   }
   const anchors = new Map<Message, ForkAnchorTarget>();
   let current: ForkAnchorTarget | null = null;
@@ -645,7 +652,7 @@ export const MessageRow = memo(function MessageRow({
     (anchorText: string, seqHint: number, tailOccurrence: number) => {
       if (!scoped?.sessionId) return;
       void forkSession(scoped.engine, scoped.sessionId, scoped.workspacePath, {
-        userTextSha256: sha256Hex(anchorText),
+        userTextSha256: sha256Hex(normalizeForkText(anchorText)),
         seqHint,
         // 从尾部数的同文本序号：后端据此精确定位，不吃 seq 漂移。
         tailOccurrence,

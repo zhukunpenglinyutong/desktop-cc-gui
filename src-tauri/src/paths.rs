@@ -1,5 +1,17 @@
 use std::path::PathBuf;
 
+pub(crate) fn is_link_or_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return true;
+        }
+    }
+    metadata.is_symlink()
+}
+
 fn read_portable_app_home() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let path = exe_dir.join("portable-data.json");

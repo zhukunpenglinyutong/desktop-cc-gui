@@ -1,6 +1,8 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
+import { extractPasteMentions } from "../prompt-history";
+import { sha256Hex } from "@/lib/sha256";
 import i18n from "@/lib/i18n";
 import {
   dedupeTabs,
@@ -61,7 +63,10 @@ import { movePendingPlanReviews, patchPlanReview, planReviewsIn, updatePendingPl
 import { effectivePermission } from "./permissions";
 import {
   buildBotBlock,
+  frameLegacyAgentBlock,
   hasAgentBlock,
+  isFramedAgentBlock,
+  stripAppendedAgentBlock,
 } from "../components/agent-block";
 import {
   clearSelectedBot,
@@ -176,6 +181,34 @@ export function createMessagingActions(
   };
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  // Keep the last accepted turn retryable while a new send is in flight.
+  // Evicting a row also releases its originals.
+  const pasteRecovery = new WeakMap<Message, NonNullable<SendOptions["pastedTexts"]>>();
+  const MAX_RETRY_PASTE_BYTES = 2 * 1024 * 1024;
+
+  function acceptUserRow(key: string, row: Message, forkText?: string) {
+    // An early session event can move the row, and another turn can already
+    // have been accepted. A late ACK may retire only rows before its own.
+    const sessions = get().bySession;
+    const owner = sessions[key]?.messages.includes(row)
+      ? key
+      : Object.keys(sessions).find(candidate => sessions[candidate].messages.includes(row));
+    if (!owner) return;
+    const messages = sessions[owner].messages;
+    for (const predecessor of messages) {
+      if (predecessor === row) break;
+      pasteRecovery.delete(predecessor);
+    }
+    if (forkText === undefined) return;
+    const updated = { ...row, forkText };
+    const recovery = pasteRecovery.get(row);
+    if (recovery) {
+      pasteRecovery.delete(row);
+      pasteRecovery.set(updated, recovery);
+    }
+    if (computerUseRows.delete(row)) computerUseRows.add(updated);
+    patchSession(set, owner, { messages: messages.map(message => message === row ? updated : message) });
+  }
 
   /**
    * Send a prompt to a specific tab. Unlike the public `send` action this is
@@ -209,9 +242,13 @@ export function createMessagingActions(
     // Built-in resolve failures are re-flagged after the optimistic-turn
     // patch below (which resets `error` for the new turn).
     let agentResolveError: string | null = null;
+    let hostAppendedBot = options?.hostAppendedBot === true;
     if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
       if (selectedBot.block) {
-        prompt += `\n\n${selectedBot.block}`;
+        prompt += isFramedAgentBlock(selectedBot.block)
+          ? selectedBot.block
+          : frameLegacyAgentBlock(selectedBot.block);
+        hostAppendedBot = true;
       } else if (selectedBot.source === "builtIn") {
         // Built-in picks store no prompt: resolve the current catalog prompt
         // at send time. A since-disabled catalog entry fails the resolve —
@@ -228,6 +265,7 @@ export function createMessagingActions(
           });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } catch {
           clearSelectedBot(tab.workspacePath, tab.sessionId);
           agentResolveError = i18n.t("chat.agentUnavailable");
@@ -238,6 +276,7 @@ export function createMessagingActions(
           const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
           freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
           prompt += `\n\n${block}`;
+          hostAppendedBot = true;
         } else {
           // The bot was deleted between picking and sending. Say so instead
           // of silently sending a bare prompt the user did not ask for.
@@ -338,6 +377,7 @@ export function createMessagingActions(
         {
           role: "user",
           text: prompt,
+          ...(hostAppendedBot ? { forkText: stripAppendedAgentBlock(prompt).trimEnd(), hostAppendedBot: true } : {}),
           ts: new Date().toISOString(),
           images: images.length ? [...images] : undefined,
         },
@@ -363,26 +403,35 @@ export function createMessagingActions(
         responseCheck: null,
       },
     );
-    const optimisticRow = get().bySession[key]?.messages.at(-1);
-    if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
+    const userRow = get().bySession[key]?.messages.at(-1);
+    if (userRow && options?.computerUse) computerUseRows.add(userRow);
+
+    function referencedPastes(text: string) {
+      return Object.entries(options?.pastedTexts ?? {}).filter(([mention]) => text.includes(mention));
+    }
+
     // Only the original row belongs to this request. An automatic reply or a
     // newly drained queue item may already follow it when the rejection lands.
     function withdrawUnsent(target: string) {
-      if (pendingSend.cancelled || !optimisticRow) return;
+      if (pendingSend.cancelled || !userRow) return;
       const state = get();
       const session = state.bySession[target];
-      if (!session?.messages.includes(optimisticRow)) return;
+      if (!session?.messages.includes(userRow)) return;
       patchSession(set, target, {
-        messages: session.messages.filter(row => row !== optimisticRow),
-        ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
+        messages: session.messages.filter(row => row !== userRow),
+        ...(session.messages.findLast(row => row.role === "user") === userRow && {
           activeComputerUse: false, computerUseRunId: undefined,
         }),
       });
       if (options?.onStarted) return; // Host prompts never belong to the composer.
+      // A newer ACK may have retired the retry snapshot. Restore from this
+      // request's own attachments, including pastes above the retry budget.
+      const originals = referencedPastes(composerText);
       state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
-      if (images.length) {
+      if (images.length || originals.length) {
         state.setComposerAttachments(target, mergeAttachments(
-          { ...EMPTY_ATTACHMENTS, images }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
+          { ...EMPTY_ATTACHMENTS, images, ...(originals.length ? { pastedTexts: Object.fromEntries(originals) } : {}) },
+          get().composerAttachments[target] ?? EMPTY_ATTACHMENTS,
         ));
       }
     }
@@ -435,6 +484,11 @@ export function createMessagingActions(
     );
     if (prepared.next) set({ sessionContributions: prepared.next });
     const promptContributions = prepared.promptContributions;
+    // This matches the backend and AGY reader: normalize line endings only,
+    // preserving leading and trailing user text so changed bodies never match.
+    const agentPromptHash = hostAppendedBot
+      ? sha256Hex(prompt.replace(/\r\n?/g, "\n"))
+      : null;
     // Register the run lifecycle BEFORE the send: a fast engine's
     // session/delta/done events may outrun the send result, and unregistered
     // events would lose their runtime and afterTurn delivery.
@@ -461,7 +515,25 @@ export function createMessagingActions(
       // failed spawn), so the system-wide hotkey never outlives the run.
       setComputerUseShortcut(true);
     }
+    let pasteInFlight = false;
     try {
+      const originals = referencedPastes(prompt);
+      pasteInFlight = originals.length > 0;
+      if (userRow && pasteInFlight) {
+        // Budget every retained string, including the reference and its
+        // surrounding padding. The snapshot doesn't store JSON escapes.
+        const encoder = new TextEncoder();
+        let bytes = 0;
+        for (const [mention, paste] of originals) {
+          bytes += encoder.encode(mention).byteLength
+            + encoder.encode(paste.inserted).byteLength
+            + encoder.encode(paste.original).byteLength;
+          if (bytes > MAX_RETRY_PASTE_BYTES) break;
+        }
+        if (bytes <= MAX_RETRY_PASTE_BYTES) {
+          pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
+        }
+      }
       // Read-only launch observation, after the lifecycle registration so a
       // fast engine's events cannot precede it, and before the send so the
       // hook sees the turn start rather than its result. Same turnId as
@@ -481,6 +553,7 @@ export function createMessagingActions(
         sessionId: tab.sessionId,
         prompt,
         promptContributions,
+        ...(pasteInFlight ? { pastedTexts: Object.fromEntries(originals) } : {}),
         nativeCompact: options?.nativeCompact === true,
         imagePaths: images.length ? images : null,
         model,
@@ -494,6 +567,12 @@ export function createMessagingActions(
         computerUse: options?.computerUse === true,
         memoryBot: memoryToolAvailable ? pinnedBot.id : null,
       });
+      pasteInFlight = false;
+      if (userRow) {
+        const forkText = result.forkText === undefined ? undefined
+          : (hostAppendedBot ? stripAppendedAgentBlock(result.forkText) : result.forkText).trim();
+        acceptUserRow(key, userRow, forkText);
+      }
       confirmPromptContributions(promptContributions);
       if (switchEvent) {
         set((s) => ({
@@ -505,7 +584,9 @@ export function createMessagingActions(
       // Rekey the pre-registered lifecycle to the real run id (a no-op when an
       // early event already bound it) and adopt the native session id.
       bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
-      settleLaunch(result.sessionId ?? tab.sessionId);
+      settleLaunch(result.sessionId ?? tab.sessionId, hostAppendedBot ? [
+        `<CCGUI_INTERNAL_agentpromptv1>${JSON.stringify({ ccguiAgentPromptHash: result.agentPromptHash ?? agentPromptHash })}</CCGUI_INTERNAL_agentpromptv1>`,
+      ] : []);
       // Older backends choose their own id. Retire the provisional route.
       if (result.runId !== requestedRunId) {
         const ownerKey = runRouting.get(requestedRunId);
@@ -708,7 +789,7 @@ export function createMessagingActions(
     } catch (error) {
       if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
       else finishRunLifecycle(hookRunId, "failed", String(error));
-      settleLaunch();
+      settleLaunch?.();
       // An authoritative terminal event already completed this turn. Its
       // late transport error must not fail another turn using the same key.
       if (settledRuns.has(requestedRunId)) return false;
@@ -721,7 +802,7 @@ export function createMessagingActions(
         : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
       const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
       const ownsSend = !pendingSend.cancelled && pendingSends.get(key) === pendingSend;
-      if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+      if (!uncertain && (pasteInFlight || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
         withdrawUnsent(failedKey);
       }
       untrackRun(requestedRunId);
@@ -783,6 +864,7 @@ export function createMessagingActions(
     }));
     return sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      pastedTexts: head.pastedTexts,
     });
   }
 
@@ -1077,6 +1159,12 @@ export function createMessagingActions(
       const messages = s.bySession[key]?.messages ?? [];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUser) return false;
+      const pastedTexts = pasteRecovery.get(lastUser);
+      const pasteMentions = extractPasteMentions(lastUser.text);
+      if (pasteMentions.some((mention) => !pastedTexts?.[mention])) {
+        patchSession(set, key, { error: i18n.t("chat.longPasteReattach") });
+        return false;
+      }
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
@@ -1084,6 +1172,8 @@ export function createMessagingActions(
       if (!tab) return false;
       return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
         computerUse: computerUseRows.has(lastUser),
+        hostAppendedBot: lastUser.hostAppendedBot,
+        ...(pastedTexts ? { pastedTexts } : {}),
       });
     },
 
@@ -1110,6 +1200,7 @@ export function createMessagingActions(
                   images,
                   queuedAt: Date.now(),
                   computerUse: options?.computerUse === true,
+                  ...(options?.pastedTexts ? { pastedTexts: options.pastedTexts } : {}),
                 },
               ],
             },

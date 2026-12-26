@@ -4,6 +4,7 @@ import Archive from "lucide-react/dist/esm/icons/archive";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import FilePenLine from "lucide-react/dist/esm/icons/file-pen-line";
+import FileDown from "lucide-react/dist/esm/icons/file-down";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
@@ -106,6 +107,12 @@ function buildHostSections({
         label: t("chat.revealSessionFile"),
         icon: <FolderOpen className="size-4" aria-hidden />,
         onSelect: () => onThreadAction(threadId, "reveal"),
+      });
+      actions.push({
+        id: "export-markdown",
+        label: t("chat.exportMarkdown"),
+        icon: <FileDown className="size-4" aria-hidden />,
+        onSelect: () => onThreadAction(threadId, "exportMarkdown"),
       });
     }
     if (parseThreadTarget(threadId)?.engine !== "agy") {

@@ -373,7 +373,7 @@ fn find_session_file_path(
 /// so paging cuts the fold at the page start instead of refolding the whole
 /// prefix on every turn of the page. The fold derives from `parsed.messages`
 /// alone, so it invalidates with the same stat key.
-struct CachedSession {
+pub(super) struct CachedSession {
     parsed: ParsedSession,
     fold: SubagentFold,
     /// Computed once on a miss, never by an ordinary paging cache hit.
@@ -726,7 +726,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
 /// `__agent_status__` rows the timeline hides, and they often arrive in runs
 /// far longer than a page; slicing the raw array would hand back a page of
 /// nothing but hidden rows and leave the conversation looking empty.
-fn page_from_cached(
+pub(super) fn page_from_cached(
     cached: &CachedSession,
     limit: Option<usize>,
     before_seq: Option<i64>,
@@ -816,6 +816,26 @@ pub(super) fn load_session_page_blocking(
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
     let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, force_reload)?;
     Ok(page_from_cached(&cached, limit, before_seq))
+}
+
+fn parse_export_snapshot(
+    engine: &str,
+    path: &Path,
+    accepted_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    super::extract::parse_session_file_for_export(engine, path, accepted_frames)
+}
+
+/// Force one fresh strict parse and retain it for every page of a local export.
+pub(super) fn local_markdown_snapshot(
+    db: &crate::db::Db, engine: &str, session_id: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let path = session_file_path(db, engine, session_id)?;
+    let (frames, _signature) = db.accepted_internal_frames(engine, session_id)?;
+    let mut parsed = parse_export_snapshot(engine, &path, &frames)?;
+    super::images::externalize_messages(&mut parsed.messages);
+    let fold = subagent_fold(&parsed.messages);
+    Ok(Arc::new(CachedSession { parsed, fold, footprint: 0 }))
 }
 
 /// Sync body of `load_remote_session_page`, once the remote transcript is
@@ -972,6 +992,95 @@ fn validate_remote_codex(
     }
 }
 
+async fn fetch_remote_transcript(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    remote_path: &str,
+) -> Result<String, String> {
+    if !is_plausible_remote_session_path(engine, remote_path) {
+        return Err(format!("远程会话路径不合法: {remote_path}"));
+    }
+    let transport =
+        crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let script = remote_session_fetch_script(remote_path);
+    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
+    crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap).await
+}
+
+fn decode_remote_transcript(raw: String) -> Result<Vec<u8>, String> {
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("远程转录本解码失败: {e}"))
+}
+
+fn validate_remote_transcript(
+    engine: &str,
+    session_id: &str,
+    compressed: bool,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
+        return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+    }
+    if engine == "codex" {
+        validate_remote_codex(bytes, compressed, session_id, MAX_REMOTE_SESSION_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The export parser expects plain JSONL for Codex. Only expand the same
+/// immutable frames whose decoded size and identity have been verified.
+fn remote_export_bytes(
+    engine: &str,
+    session_id: &str,
+    compressed_codex: bool,
+    raw: String,
+) -> Result<Vec<u8>, String> {
+    let bytes = decode_remote_transcript(raw)?;
+    validate_remote_transcript(engine, session_id, compressed_codex, &bytes)?;
+    if compressed_codex {
+        zstd::stream::decode_all(bytes.as_slice()).map_err(|e| format!("远程转录本解压失败: {e}"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// Export pages share one immutable parse. A live history refresh can replace
+/// its own disk cache without changing the export's cursors or contents.
+pub(super) async fn remote_markdown_snapshot(
+    db: &Arc<crate::db::Db>,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let raw = fetch_remote_transcript(db, workspace_path, engine, remote_path).await?;
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    let db = Arc::clone(db);
+    let engine = engine.to_string();
+    let session_id = session_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = remote_export_bytes(&engine, &session_id, compressed_codex, raw)?;
+        let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
+        markdown_snapshot_from_bytes(&engine, &accepted_frames, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) fn markdown_snapshot_from_bytes(
+    engine: &str,
+    accepted_frames: &HashSet<String>,
+    bytes: &[u8],
+) -> Result<Arc<CachedSession>, String> {
+    let mut parsed = super::extract::parse_session_bytes_for_export(engine, bytes, accepted_frames)?;
+    parsed.messages.retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
+    super::images::externalize_messages(&mut parsed.messages);
+    Ok(Arc::new(CachedSession { parsed, fold: SubagentFold::default(), footprint: 0 }))
+}
+
 /// 同一路径在途的请求共享最后一次成功落盘的票号。取消或失败会释放引用，
 /// 最后一个请求结束后，不需要再为这个路径保留票号。
 struct RemoteFetch {
@@ -999,13 +1108,8 @@ impl RemoteFetch {
     }
 
     fn store(&self, engine: &str, session_id: &str, bytes: &[u8]) -> Result<(), String> {
-        if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
-            return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
-        }
-        if engine == "codex" {
-            let compressed = crate::engine::codex_usage::compressed_rollout(&self.path);
-            validate_remote_codex(bytes, compressed, session_id, MAX_REMOTE_SESSION_BYTES)?;
-        }
+        let compressed = crate::engine::codex_usage::compressed_rollout(&self.path);
+        validate_remote_transcript(engine, session_id, compressed, bytes)?;
 
         // 只串行化同一缓存文件的比较和替换。内容相同也要推进票号。
         let mut newest = self.newest.lock();
@@ -1044,12 +1148,6 @@ pub async fn load_remote_session_page(
     force_reload: Option<bool>,
 ) -> Result<SessionPage, String> {
     use sha2::Digest as _;
-    if !is_plausible_remote_session_path(&engine, &remote_path) {
-        return Err(format!("远程会话路径不合法: {remote_path}"));
-    }
-    let transport =
-        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
     let dir = crate::paths::app_home().join("remote-sessions");
     let digest = sha2::Sha256::digest(format!(
         "{workspace_path}|{engine}|{session_id}|{remote_path}"
@@ -1059,17 +1157,10 @@ pub async fn load_remote_session_page(
     let suffix = if compressed_codex { "jsonl.zst" } else { "jsonl" };
     // 远端 I/O 之前登记请求，避免先发后到的响应覆盖已经发布的新版。
     let fetch = RemoteFetch::begin(dir.join(format!("{name}.{suffix}")));
-    let script = remote_session_fetch_script(&remote_path);
-    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
-    let raw =
-        crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap)
-            .await?;
+    let raw = fetch_remote_transcript(&state.db, &workspace_path, &engine, &remote_path).await?;
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(raw.trim())
-            .map_err(|e| format!("远程转录本解码失败: {e}"))?;
-        drop(raw);
+        let bytes = decode_remote_transcript(raw)?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败: {e}"))?;
         fetch.store(&engine, &session_id, &bytes)?;
         drop(bytes);
@@ -1918,9 +2009,10 @@ pub struct Workspace {
     /// Parent workspace id; only set when kind="worktree".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
-    /// Opaque metadata written via host-capability callers (plugin
-    /// `workspaces.add`); absent for ordinary directories. The backend never
-    /// interprets it — consumers (spawn transport, plugin panels) own the shape.
+    /// The engine runs on a different host and cannot read local attachments.
+    pub remote: bool,
+    /// Opaque metadata forwarded from host-capability callers (plugin
+    /// `workspaces.add`); transport adapters and plugins own its shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
 }
@@ -1932,6 +2024,8 @@ pub(crate) fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>,
          ORDER BY sort_order IS NULL, sort_order, COALESCE(last_opened_at, 0) DESC",
         |r| {
             let meta_json: Option<String> = r.get(8)?;
+            let meta = meta_json.and_then(|text| serde_json::from_str(&text).ok());
+            let remote = meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some();
             Ok(Workspace {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -1942,7 +2036,8 @@ pub(crate) fn list_workspaces_from(db: &crate::db::Db) -> Result<Vec<Workspace>,
                 group_id: r.get(5)?,
                 kind: r.get(6)?,
                 parent_id: r.get(7)?,
-                meta: meta_json.and_then(|s| serde_json::from_str(&s).ok()),
+                remote,
+                meta,
             })
         },
     )
@@ -2097,6 +2192,7 @@ pub(crate) fn upsert_workspace(
         group_id: None,
         kind,
         parent_id,
+        remote: meta.as_ref().and_then(crate::engine::wsl_transport::from_workspace_meta).is_some(),
         meta,
     })
 }
@@ -3178,6 +3274,12 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
     }
 
     #[test]
@@ -3188,6 +3290,8 @@ mod tests {
         let conn = rusqlite::Connection::open(&file).unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_edit'),('ses_keep');
              CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                  time_created INTEGER NOT NULL, data TEXT NOT NULL);
              CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
@@ -3215,10 +3319,171 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
+        let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_a'", [json!({"type":"text","text":"later!"}).to_string()]).unwrap();
+        let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+        assert_eq!(assistant_text(&page_from_cached(&next_export, None, None)), "later!");
+        assert_eq!(assistant_text(&page_from_cached(&export, None, None)), "after!");
         assert!(Arc::ptr_eq(&unrelated, &cached_session(
             "opencode", &other, &HashSet::new(), "", false,
         ).unwrap()));
         drop(conn);
+    }
+
+    const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+    const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+    const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+    fn truncated_codex_transcripts() -> [String; 2] {
+        [
+            CODEX_TRUNCATED_ASSISTANT_RECORD.to_string(),
+            format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}"),
+        ]
+    }
+
+    #[test]
+    fn codex_local_markdown_export_snapshot_rejects_truncated_assistant_records() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        for (index, transcript) in truncated_codex_transcripts().into_iter().enumerate() {
+            let id = format!("codex-truncated-local-{index}");
+            let file = scratch.0.join(format!("{id}.jsonl"));
+            std::fs::write(&file, transcript).unwrap();
+            register_history_source(&db, "codex", &id, &file);
+            let error = local_markdown_snapshot(&db, "codex", &id)
+                .err()
+                .expect("truncated Codex export snapshot must fail closed");
+            assert!(error.contains("incomplete Codex transcript"), "{error}");
+            let page = load_session_page_blocking(&db, "codex", &id, None, None, true).unwrap();
+            assert_eq!(page.messages.len(), index);
+        }
+    }
+
+    #[test]
+    fn codex_export_snapshot_reads_one_file_across_replacement() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let id = "codex-swap-during-export";
+        let file = scratch.0.join(format!("{id}.jsonl"));
+        let replacement = scratch.0.join(format!("{id}-new.jsonl"));
+        let original = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n");
+        let swapped = format!(
+            "{}\n{}",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"swapped question"}]}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"half""#
+        );
+        std::fs::write(&file, &original).unwrap();
+        std::fs::write(&replacement, &swapped).unwrap();
+        register_history_source(&db, "codex", id, &file);
+
+        let target = file.clone();
+        crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _ = std::fs::rename(&replacement, &target);
+            }));
+        });
+
+        match local_markdown_snapshot(&db, "codex", id) {
+            Ok(snapshot) => {
+                let page = page_from_cached(&snapshot, None, None);
+                assert_eq!(page.messages.len(), 2);
+                assert_eq!(page.messages[0].text, "hello");
+                assert_eq!(page.messages[1].text, "complete");
+                assert!(page.messages.iter().all(|m| !m.text.contains("swapped")));
+            }
+            Err(error) => assert!(error.contains("incomplete Codex transcript"), "{error}"),
+        }
+    }
+
+    #[test]
+    fn pi_and_omp_export_snapshots_reject_corrupt_and_partial_transcripts() {
+        let scratch = Scratch::new();
+        let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        let user = r#"{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#;
+        let partial_assistant = r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}]"#;
+        for engine in ["pi", "omp"] {
+            for (kind, content, expected_browse_rows) in [
+                ("whole", partial_assistant.to_string(), 0usize),
+                ("partial", format!("{user}\n{partial_assistant}"), 1usize),
+            ] {
+                let id = format!("{engine}-corrupt-{kind}");
+                let file = scratch.0.join(format!("{id}.jsonl"));
+                std::fs::write(&file, &content).unwrap();
+                register_history_source(&db, engine, &id, &file);
+                let error = local_markdown_snapshot(&db, engine, &id)
+                    .err()
+                    .expect("corrupt/partial transcript export must fail closed");
+                assert!(error.contains(&format!("incomplete {engine} transcript")), "{error}");
+                let remote_error = markdown_snapshot_from_bytes(
+                    engine,
+                    &HashSet::new(),
+                    content.as_bytes(),
+                )
+                .err()
+                .expect("remote corrupt/partial transcript export must fail closed");
+                assert!(remote_error.contains(&format!("incomplete {engine} transcript")), "{remote_error}");
+                // History browsing stays tolerant.
+                let page = load_session_page_blocking(&db, engine, &id, None, None, true).unwrap();
+                assert_eq!(page.messages.len(), expected_browse_rows);
+            }
+            let empty = markdown_snapshot_from_bytes(engine, &HashSet::new(), b"")
+                .expect("genuinely empty snapshot stays exportable");
+            assert!(page_from_cached(&empty, None, None).messages.is_empty());
+        }
+    }
+
+    #[test]
+    fn remote_export_snapshot_never_stages_a_transcript_during_parsing() {
+        use crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK;
+
+        let scratch = Scratch::new();
+        let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+        let dir = crate::paths::app_home().join("remote-sessions");
+        assert!(dir.starts_with(&scratch.0));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (tail, valid) in [
+            (CODEX_COMPLETE_ASSISTANT_RECORD, true),
+            (CODEX_TRUNCATED_ASSISTANT_RECORD, false),
+        ] {
+            let during_parse = dir.clone();
+            EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(std::fs::read_dir(during_parse).unwrap().count(), 0);
+                }));
+            });
+            let transcript = format!("{CODEX_USER_RECORD}\n{tail}\n");
+            let result = markdown_snapshot_from_bytes("codex", &HashSet::new(), transcript.as_bytes());
+            EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+                assert!(hook.borrow_mut().take().is_none(), "first line hook did not run");
+            });
+            assert_eq!(result.is_ok(), valid);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn codex_remote_markdown_export_snapshot_rejects_truncated_assistant_records() {
+        for transcript in truncated_codex_transcripts() {
+            let error = markdown_snapshot_from_bytes(
+                "codex",
+                &HashSet::new(),
+                transcript.as_bytes(),
+            )
+            .err()
+            .expect("truncated remote Codex export snapshot must fail closed");
+            assert!(error.contains("incomplete Codex transcript"), "{error}");
+        }
+        let complete = markdown_snapshot_from_bytes(
+            "codex",
+            &HashSet::new(),
+            format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n").as_bytes(),
+        )
+        .expect("a complete Codex snapshot stays exportable");
+        assert_eq!(page_from_cached(&complete, None, None).messages.len(), 2);
+        let empty = markdown_snapshot_from_bytes("codex", &HashSet::new(), b"")
+            .expect("a genuinely empty Codex snapshot stays exportable");
+        assert!(page_from_cached(&empty, None, None).messages.is_empty());
     }
 
     #[test]
@@ -4047,6 +4312,24 @@ mod tests {
             let earlier = page(Some(recent.next_before.unwrap()));
             assert_eq!(earlier.messages[0].text, "中文 🚀");
             assert!(earlier.next_before.is_none());
+        }
+    }
+
+    #[test]
+    fn remote_codex_markdown_export_validates_and_expands_the_requested_rollout() {
+        use base64::Engine as _;
+        let plain = codex_rollout(SESSION_A, CODEX_USER_RECORD);
+        for compressed in [false, true] {
+            let bytes = if compressed { zstd_rollout(&plain) } else { plain.clone() };
+            let read = |id| {
+                let raw = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                remote_export_bytes("codex", id, compressed, raw)
+            };
+            assert!(read("other").unwrap_err().contains("身份不匹配"));
+            let decoded = read(SESSION_A).unwrap();
+            assert_eq!(decoded, plain);
+            let snapshot = markdown_snapshot_from_bytes("codex", &HashSet::new(), &decoded).unwrap();
+            assert_eq!(page_from_cached(&snapshot, None, None).messages[0].text, "hello");
         }
     }
 

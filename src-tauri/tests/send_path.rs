@@ -29,12 +29,39 @@ echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"typ
 echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"from fake"}}}'
 echo '{"type":"result","subtype":"success","session_id":"fake-session-123","usage":{"input_tokens":10,"output_tokens":5}}'
 "#;
-    let path = dir.join("claude");
-    std::fs::write(&path, script).unwrap();
+    install_fake_claude(dir, script);
+}
+
+fn install_fake_claude(dir: &std::path::Path, script: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("claude");
+        std::fs::write(&path, script).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("PATH", format!("{}:/usr/bin:/bin", dir.display()));
+    }
+    #[cfg(windows)]
+    {
+        // Use the same fixture records on Windows. A POSIX shebang and a
+        // colon-separated PATH can accidentally select the installed CLI.
+        let mut cmd = String::from("@echo off\r\nset /p line=\r\n");
+        for line in script.lines() {
+            if let Some(record) = line.strip_prefix("echo '").and_then(|s| s.strip_suffix('\'')) {
+                cmd.push_str(&format!("echo {record}\r\n"));
+            } else if line == "sleep 60" {
+                cmd.push_str(":wait\r\nset /p line=\r\ngoto wait\r\n");
+            }
+        }
+        // The resolver caches the npm directory before it checks PATH.
+        // Keep the directory stable across these serialized test cases.
+        let roaming = std::env::temp_dir().join(format!("ccgui-send-roaming-{}", std::process::id()));
+        let npm = roaming.join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("claude.cmd"), cmd).unwrap();
+        std::env::set_var("APPDATA", roaming);
+        std::env::set_var("PATH", npm);
+        let _ = dir;
     }
 }
 
@@ -96,7 +123,6 @@ async fn send_message_streams_events_end_to_end() {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -117,6 +143,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         "hi".to_string(),
         Vec::new(),
+        None,
         None,
         None,
         None,
@@ -251,6 +278,7 @@ done
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 Some(model.into()), None, None, None, Some(run.into()), None, None,
+                None,
             ).await.unwrap();
             assert_eq!(result.run_id, run);
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -354,6 +382,7 @@ sleep 0.3
                 app.state(), "codebuddy".into(), home.to_string_lossy().into_owned(),
                 session.map(str::to_owned), run.into(), Vec::new(), None, None,
                 None, None, None, None, Some(run.into()), None, None,
+                None,
             ).await.map(|result| result.run_id)
         }
     };
@@ -380,14 +409,7 @@ read -r line
 echo '{"type":"system","subtype":"init","session_id":"fake-hang-1"}'
 sleep 60
 "#;
-    let path = bin_dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    install_fake_claude(&bin_dir, script);
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -401,6 +423,7 @@ sleep 60
         None,
         "hi".to_string(),
         Vec::new(),
+        None,
         None,
         None,
         None,
@@ -469,7 +492,6 @@ fn ipc_send_message_accepts_camel_case_args() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
     std::env::set_var("HOME", &home);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
@@ -517,7 +539,8 @@ fn ipc_send_message_accepts_camel_case_args() {
             cmd: "send_message".into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            url: if cfg!(windows) { "http://tauri.localhost" } else { "tauri://localhost" }
+                .parse().unwrap(),
             body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                 "engine": "claude",
                 "workspacePath": workspace.to_string_lossy(),
@@ -637,6 +660,7 @@ done
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -745,6 +769,7 @@ async fn codebuddy_question_round(
         Some(run_id.clone()),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -834,6 +859,7 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
         None,
         None,
         Some("auto".into()),
+        None,
         None,
         None,
         None,
@@ -1104,6 +1130,7 @@ async fn start_approval_run(
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap()
@@ -1188,6 +1215,7 @@ async fn parked_claude_rechecks_engine_and_directory_grants() {
             None,
             None,
             None,
+            None,
         )
     };
     let mut run = send(None).await.unwrap().run_id;
@@ -1255,6 +1283,7 @@ async fn default_settings_reuse_parked_claude_process() {
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1297,6 +1326,7 @@ async fn interject(
         Some("auto".into()),
         None,
         Some(id.into()),
+        None,
         None,
         None,
     )
@@ -2264,6 +2294,7 @@ done
             None,
             None,
             None,
+            None,
         )
     };
     let first = send().await.unwrap();
@@ -2402,7 +2433,7 @@ echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":
     let result = engine::send_message(
         app.state(), "codex".into(), workspace.to_string_lossy().into(),
         None, "check".into(), Vec::new(), None, None, None, None,
-        Some("manual".into()), None, None, None, None,
+        Some("manual".into()), None, None, None, None, None,
     ).await.unwrap();
     let request = |item: &str| {
         events.lock().unwrap().iter()

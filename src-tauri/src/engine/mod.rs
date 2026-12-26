@@ -30,6 +30,7 @@ mod fork_dsh;
 pub mod grok;
 mod grok_acp;
 pub mod images;
+pub mod pasted_text;
 #[cfg(windows)]
 pub(crate) mod job;
 pub mod kimi;
@@ -268,6 +269,11 @@ pub trait Engine: Send + Sync {
     }
     /// Whether this engine accepts image attachments.
     fn supports_images(&self) -> bool;
+    /// Modes that can read a pasted-text file in the local app data directory
+    /// without an additional directory grant. Unknown engines stay inline.
+    fn pasted_text_file_permissions(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Whether the engine can hand the agent the app's computer-use driver
     /// (requires an MCP-server launch flag the CLI honors).
     fn supports_computer_use(&self) -> bool {
@@ -411,6 +417,8 @@ fn fallback_home() -> PathBuf {
 pub struct SendResult {
     pub run_id: String,
     pub session_id: Option<String>,
+    pub agent_prompt_hash: String,
+    pub fork_text: String,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -421,6 +429,7 @@ pub struct EngineInfo {
     /// from pickers and history lists rather than erroring on launch.
     pub enabled: bool,
     pub supports_images: bool,
+    pub pasted_text_file_permissions: Vec<String>,
     /// Drives the composer's computer-use toggle: engines without an
     /// MCP-config launch flag cannot receive the driver.
     pub supports_computer_use: bool,
@@ -506,6 +515,11 @@ fn list_engines_blocking() -> Vec<EngineInfo> {
                 enabled: config.section(id).and_then(|s| s.current.as_deref())
                     != Some(crate::config::DISABLED_PROVIDER_ID),
                 supports_images: engine.supports_images(),
+                pasted_text_file_permissions: engine
+                    .pasted_text_file_permissions()
+                    .iter()
+                    .map(|mode| mode.to_string())
+                    .collect(),
                 supports_computer_use: engine.supports_computer_use(),
                 supports_memory: engine.supports_memory(),
                 supports_effort: engine.supports_effort(),
@@ -590,12 +604,18 @@ fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    agent_prompt_hash: String,
+    fork_text: String,
     claude_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
     bin: String,
     built: BuiltCommand,
     engine_impl: Box<dyn Engine>,
+}
+
+fn agent_prompt_hash(prompt: &str) -> String {
+    crate::history::agent_prompt_hash(prompt)
 }
 
 enum LaunchPurpose<'a> {
@@ -623,6 +643,7 @@ fn prepare_launch(
     no_tools: bool,
     wsl: bool,
 ) -> Result<Launch, String> {
+    let agent_prompt_hash = agent_prompt_hash(&prompt);
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
     // native CLI files remain the official configuration.
@@ -833,6 +854,8 @@ fn prepare_launch(
         None
     };
     Ok(Launch {
+        fork_text: prompt,
+        agent_prompt_hash,
         claude_signature,
         comparison_model,
         req,
@@ -859,9 +882,11 @@ pub async fn send_message(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    pasted_texts: Option<pasted_text::PastedTexts>,
 ) -> Result<SendResult, String> {
-    send_message_inner(
+    send_message_inner_with_sink(
         &state,
+        Arc::clone(&state.sink),
         engine,
         workspace_path,
         session_id,
@@ -876,6 +901,9 @@ pub async fn send_message(
         run_id,
         computer_use,
         memory_bot,
+        None,
+        false,
+        pasted_texts.unwrap_or_default(),
     )
     .await
 }
@@ -923,6 +951,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        Default::default(),
     )
     .await
 }
@@ -986,6 +1015,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        Default::default(),
     )
     .await
 }
@@ -1024,6 +1054,7 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        Default::default(),
     )
     .await
 }
@@ -1065,6 +1096,7 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        Default::default(),
     )
     .await
 }
@@ -1089,7 +1121,10 @@ async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    pasted_texts: pasted_text::PastedTexts,
 ) -> Result<SendResult, String> {
+    // Long-paste preparation and Claude follow-up reuse both happen in
+    // `send_reserved`: reuse now depends on the prepared launch signature.
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -1140,6 +1175,7 @@ async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        pasted_texts,
     )
     .await;
     if result.is_err() {
@@ -1359,6 +1395,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    pasted_texts: pasted_text::PastedTexts,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -1368,10 +1405,32 @@ async fn send_reserved(
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
-    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
+    let (wsl_tp, mut launch, child_search_path, paste_leases, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
-            // 授权目录通过启动参数传递。无工具轮次不挂载目录。
+            let (prompt, paste_leases) = if pasted_texts.is_empty() {
+                (prompt, Vec::new())
+            } else {
+                // A parked Claude process may have different filesystem
+                // visibility; its stdin can carry the original text directly.
+                // Inlining also keeps paste-file leases out of the reused
+                // process, whose reader outlives this send call.
+                let can_read_files = !parked_claude
+                    && wsl_tp.is_none()
+                    && !no_tools
+                    && engine_by_id(&engine_for_launch).is_some_and(|engine| {
+                        engine.pasted_text_file_permissions()
+                            .contains(&engine.resolve_permission(permission.as_deref()))
+                    });
+                pasted_text::prepare_prompt(
+                    &crate::paths::app_home(), prompt, &pasted_texts, can_read_files,
+                    std::time::SystemTime::now(),
+                )
+            };
+            // Every user-granted directory rides along as a launch argument, so
+            // a grant approved mid-conversation takes effect on the next send
+            // (each send is a fresh process). Tool-less runs have no file tool
+            // to hand them to.
             let additional_dirs = if no_tools {
                 Vec::new()
             } else if parked_claude {
@@ -1408,7 +1467,7 @@ async fn send_reserved(
             } else {
                 None
             };
-            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
+            Ok((wsl_tp, launch, resolve::cli_search_path(), paste_leases, slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
@@ -1436,6 +1495,8 @@ async fn send_reserved(
             }
             sent?;
             return Ok(SendResult {
+                agent_prompt_hash: launch.agent_prompt_hash,
+                fork_text: launch.fork_text,
                 run_id,
                 session_id: launch.req.session_id,
             });
@@ -1469,6 +1530,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             Some(spec),
+            paste_leases,
         )
         .await;
     }
@@ -1532,6 +1594,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             None,
+            paste_leases,
         )
         .await;
     }
@@ -1646,6 +1709,8 @@ async fn send_reserved(
                     if resume.send(turn).is_ok() && accepted.await.is_ok() {
                         cleanup_staged_files(&cleanup_files);
                         return Ok(SendResult {
+                            agent_prompt_hash: launch.agent_prompt_hash,
+                            fork_text: launch.fork_text,
                             run_id,
                             session_id: Some(session_id.to_string()),
                         });
@@ -1787,20 +1852,26 @@ async fn send_reserved(
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
-    let reader = tokio::spawn(run_process_reader(
-        stdout,
-        ctx,
-        signature.map(|signature| (signature, workspace_path)),
-        stderr_reset,
-        slash_catalog,
-        #[cfg(windows)]
-        agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
-    ));
+    let reader = tokio::spawn(async move {
+        let _paste_leases = paste_leases;
+        run_process_reader(
+            stdout,
+            ctx,
+            signature.map(|signature| (signature, workspace_path)),
+            stderr_reset,
+            slash_catalog,
+            #[cfg(windows)]
+            agy::creation_workspace(&engine, &launch.req, wsl_tp.is_some()),
+        )
+        .await;
+    });
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
     let _ = reader_abort.set(reader.abort_handle());
 
     Ok(SendResult {
+        agent_prompt_hash: launch.agent_prompt_hash,
+        fork_text: launch.fork_text,
         run_id,
         session_id: launch.built.preassigned_session_id,
     })
@@ -1862,6 +1933,7 @@ async fn send_host_stream(
     killed: Arc<std::sync::atomic::AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
+    paste_leases: Vec<std::fs::File>,
 ) -> Result<SendResult, String> {
     let pid = next_virtual_pid();
     let entry = ChildEntry {
@@ -1891,6 +1963,8 @@ async fn send_host_stream(
         followup: None,
     };
     let resume_session_id = launch.req.session_id.clone();
+    let agent_prompt_hash = launch.agent_prompt_hash;
+    let fork_text = launch.fork_text;
     let task = match engine.as_str() {
         "dsh" => tokio::spawn(dsh_session::run_host_turn(
             core,
@@ -1951,7 +2025,15 @@ async fn send_host_stream(
         _ => unreachable!("send_host_stream only routes drives_own_transport engines: {engine}"),
     };
     let _ = reader_abort.set(task.abort_handle());
+    if !paste_leases.is_empty() {
+        tokio::spawn(async move {
+            let _paste_leases = paste_leases;
+            let _ = task.await;
+        });
+    }
     Ok(SendResult {
+        fork_text,
+        agent_prompt_hash,
         run_id,
         session_id: resume_session_id,
     })
@@ -2547,6 +2629,32 @@ fn frame_to_line(frame: &Value) -> String {
 #[cfg(test)]
 mod prompt_contribution_tests {
     use super::*;
+
+    #[test]
+    fn agent_provenance_uses_claude_4001_character_paste_recovery_fixture() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let original = "中".repeat(4001);
+        let mention = format!("@{}/pasted-texts/paste-00000000-0000-0000-0000-000000000001.txt", scratch.0.display());
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("{mention} {frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let pastes = serde_json::from_value(serde_json::json!({
+            (mention.clone()): { "inserted": format!("{mention} "), "original": original }
+        })).unwrap();
+        // With no file tools (or a failed/pruned file recovery), Claude gets
+        // the original clipboard text rather than an unusable path.
+        let (effective, leases) = pasted_text::prepare_prompt(&scratch.0, prompt.clone(), &pastes, false, std::time::SystemTime::now());
+        assert!(leases.is_empty());
+        assert!(effective.starts_with(&original));
+        assert_ne!(agent_prompt_hash(&effective), agent_prompt_hash(&prompt));
+        let accepted = std::collections::HashSet::from([format!("agent:{}", agent_prompt_hash(&effective))]);
+        let transcript = scratch.path("paste.jsonl");
+        std::fs::write(&transcript, serde_json::json!({"type":"user", "message":{"role":"user", "content":[{"type":"text", "text":effective}]}}).to_string()).unwrap();
+        let parsed = crate::history::parse_session_file("claude", &transcript, &accepted).unwrap();
+        assert_eq!(parsed.messages[0].text, original);
+        let quoted = format!("Example:\n{effective}");
+        assert_eq!(crate::history::strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+    }
 
     #[test]
     fn internal_contributions_append_after_the_visible_prompt_in_stable_order() {
@@ -3235,6 +3343,7 @@ mod permission_tests {
             enabled: true,
             plan: PlanApproval::Legacy,
             supports_images: true,
+            pasted_text_file_permissions: Vec::new(),
             supports_computer_use: true,
             supports_memory: true,
             supports_effort: true,

@@ -16,6 +16,7 @@ import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, useChatStore, sortedWorkspaceGroups } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
+import { exportSessionMarkdown } from "./export-session-markdown";
 import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { sessionFromThreadId } from "./split/store";
@@ -346,6 +347,8 @@ export function useChatSidebar({
             return;
           }
           void useFilesStore.getState().openSessionFile(session);
+        } else if (action === "exportMarkdown") {
+          void exportSessionMarkdown(session);
         } else if (action === "refresh") {
           // reloadSession refuses a session the host still runs, and settles
           // one whose run is already gone before it re-reads the history.

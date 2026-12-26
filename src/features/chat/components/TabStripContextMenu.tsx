@@ -7,6 +7,7 @@ import ArrowRightToLine from "lucide-react/dist/esm/icons/arrow-right-to-line";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
+import FileDown from "lucide-react/dist/esm/icons/file-down";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
@@ -14,6 +15,8 @@ import { useSplitStore, openSessionBeside } from "../split/store";
 import { useChatStore } from "../store";
 import { copyText } from "@/lib/clipboard";
 import { ipc } from "@/lib/ipc";
+import { isWeb } from "@/lib/platform";
+import { exportSessionMarkdown } from "../export-session-markdown";
 import type { SessionTabItem } from "./SessionTab";
 
 /**
@@ -146,6 +149,19 @@ export function TabStripContextMenu({
     });
   }
 
+  const session = targetTab.session;
+  const sessionId = session?.sessionId;
+  const exportEntry: ContextMenuEntry | null = !isWeb && session && sessionId ? {
+    id: "export-markdown",
+    label: t("chat.exportMarkdown"),
+    icon: <FileDown className="size-4" aria-hidden />,
+    onSelect: () => {
+      const meta = useChatStore.getState().sessions.find((item) =>
+        item.engine === session.engine && item.sessionId === sessionId && item.workspacePath === session.workspacePath);
+      void exportSessionMarkdown(meta ?? { ...session, sessionId, title: targetTab.label });
+    },
+  } : null;
+
   const fileEntries: ContextMenuEntry[] = [];
   if (isFile) {
     const filePath = targetTab.title ?? targetTab.key.slice("file:".length);
@@ -188,6 +204,10 @@ export function TabStripContextMenu({
   if (splitEntries.length > 0) {
     if (entries.length > 0) entries.push("separator");
     entries.push(...splitEntries);
+  }
+  if (exportEntry) {
+    if (entries.length > 0) entries.push("separator");
+    entries.push(exportEntry);
   }
   if (fileEntries.length > 0) {
     if (entries.length > 0) entries.push("separator");

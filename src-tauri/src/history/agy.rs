@@ -2,8 +2,8 @@
 //!
 //! User text is taken from `~/.gemini/antigravity-cli/history.jsonl` (the
 //! CLI's own prompt log), falling back to the STEP_USER payload when that log
-//! has no entry. Assistant / tool text is pulled out of length-delimited
-//! UTF-8 strings in each `steps.step_payload` blob.
+//! has no entry. Only the visible text field in a step's protobuf wrapper
+//! contributes to history. Tool payloads and thinking stay private.
 
 use super::{Message, ParsedSession, ScanSummary};
 use serde::Deserialize;
@@ -27,19 +27,46 @@ struct UserTurn {
     ts_ms: Option<i64>,
 }
 
+struct Step {
+    kind: i64,
+    texts: Vec<String>,
+}
+
 pub(super) fn parse_agy_session(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
     let id = conversation_id(path);
-    let mut users = load_user_turns(id.as_deref());
+    let users = load_user_turns(id.as_deref());
+    let steps = load_steps(path);
+    build_agy_session(steps, users, accepted_internal_frames)
+}
+
+/// Strict Antigravity parsing used by Markdown export. Unlike browsing, any
+/// unreadable or malformed database/history record fails closed so an
+/// incomplete export never overwrites an existing file.
+pub(super) fn parse_agy_session_for_export(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let id = conversation_id(path);
+    let users = load_user_turns_strict(id.as_deref())?;
+    let steps = load_steps_strict(path)?;
+    Ok(build_agy_session(Some(steps), users, accepted_internal_frames))
+}
+
+fn build_agy_session(
+    steps: Option<Vec<Step>>,
+    mut users: Vec<UserTurn>,
+    accepted_internal_frames: &HashSet<String>,
+) -> ParsedSession {
     let mut user_iter = users.drain(..);
     let mut messages = Vec::new();
     let mut seq = 0i64;
 
-    if let Some(steps) = load_steps(path) {
-        for (step_type, payload) in steps {
-            match step_type {
+    if let Some(steps) = steps {
+        for Step { kind, mut texts } in steps {
+            match kind {
                 STEP_USER => {
                     // Prefer the CLI's own prompt log (history.jsonl); fall
                     // back to the user text recorded in the step payload
@@ -47,30 +74,23 @@ pub(super) fn parse_agy_session(
                     // at all, and without this fallback every user row
                     // vanishes from reloaded history (upstream #1388).
                     let turn = user_iter.next().or_else(|| {
-                        user_text_from_step(&payload)
+                        longest_prose(texts.iter().map(String::as_str))
                             .map(|text| UserTurn { text, ts_ms: None })
                     });
                     if let Some(turn) = turn {
                         seq += 1;
-                        messages.push(user_message(seq, &turn.text, turn.ts_ms));
+                        messages.push(recorded_user_message(seq, &turn.text, turn.ts_ms, accepted_internal_frames));
                     }
                 }
                 STEP_ASSISTANT => {
-                    // Tool payloads live in the same sqlite blobs as replies;
-                    // reconstructing them yields protobuf/JSON fragments
-                    // ("ommandLine", "WaitMsBeforeAsync"). History only keeps
-                    // the visible assistant reply.
-                    let mut texts = proto_strings(&payload);
+                    // Strip before the prose filter: the frame's JSON would
+                    // otherwise discard the surrounding reply.
                     if !accepted_internal_frames.is_empty() {
-                        for candidate in &mut texts {
-                            if candidate.depth == 1 && candidate.field == 1 {
-                                // Strip before the prose filter: the frame's JSON
-                                // would otherwise discard the surrounding reply.
-                                candidate.text = super::extract::strip_recorded_internal_frames(
-                                    std::mem::take(&mut candidate.text),
-                                    accepted_internal_frames,
-                                );
-                            }
+                        for text in &mut texts {
+                            *text = super::extract::strip_recorded_internal_frames(
+                                std::mem::take(text),
+                                accepted_internal_frames,
+                            );
                         }
                     }
                     if let Some(text) = pick_assistant(&texts) {
@@ -86,7 +106,7 @@ pub(super) fn parse_agy_session(
     // Conversation db unreadable / older than the prompt log: still show users.
     for turn in user_iter {
         seq += 1;
-        messages.push(user_message(seq, &turn.text, turn.ts_ms));
+        messages.push(recorded_user_message(seq, &turn.text, turn.ts_ms, accepted_internal_frames));
     }
 
     ParsedSession { messages }
@@ -173,9 +193,8 @@ fn load_user_turns(conversation_id: Option<&str>) -> Vec<UserTurn> {
         let Some(display) = row
             .display
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+            .map(crate::history::normalize_text_line_endings)
+            .filter(|s| !s.trim().is_empty())
         else {
             continue;
         };
@@ -207,7 +226,69 @@ fn summary_row(path: &Path) -> Option<(String, String, i64)> {
     .ok()
 }
 
-fn load_steps(path: &Path) -> Option<Vec<(i64, Vec<u8>)>> {
+fn load_user_turns_strict(conversation_id: Option<&str>) -> Result<Vec<UserTurn>, String> {
+    let Some(id) = conversation_id else {
+        return Ok(Vec::new());
+    };
+    let path = crate::engine::agy::agy_home().join("history.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("incomplete agy history {}: {error}", path.display())),
+    };
+    let mut out = Vec::new();
+    for (line, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = serde_json::from_str::<HistoryLine>(trimmed).map_err(|error| {
+            format!("incomplete agy history {} line {}: {error}", path.display(), line + 1)
+        })?;
+        if row.conversation_id.as_deref() != Some(id) {
+            continue;
+        }
+        let Some(display) = row
+            .display
+            .as_deref()
+            .map(crate::history::normalize_text_line_endings)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        out.push(UserTurn {
+            text: display,
+            ts_ms: row.timestamp,
+        });
+    }
+    Ok(out)
+}
+
+fn load_steps_strict(path: &Path) -> Result<Vec<Step>, String> {
+    let db_error = |error| format!("incomplete agy transcript {}: {error}", path.display());
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+    let mut stmt = conn
+        .prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx")
+        .map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let idx: i64 = row.get(0).map_err(db_error)?;
+        let kind = row.get(1).map_err(db_error)?;
+        let malformed = || format!(
+            "incomplete agy transcript {} step {idx}: malformed protobuf payload",
+            path.display()
+        );
+        let payload = row.get_ref(2).map_err(db_error)?.as_blob().map_err(|_| malformed())?;
+        // Validate every step, even when history.jsonl supplies the prompt.
+        out.push(decode_step(kind, payload).map_err(|_| malformed())?);
+    }
+    Ok(out)
+}
+
+fn load_steps(path: &Path) -> Option<Vec<Step>> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
@@ -217,7 +298,11 @@ fn load_steps(path: &Path) -> Option<Vec<(i64, Vec<u8>)>> {
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
         .ok()?;
-    Some(rows.flatten().collect())
+    // Browsing is best effort. Keep the position of a damaged user step so
+    // that its prompt log entry cannot shift to the next turn.
+    Some(rows.flatten().map(|(kind, payload)| {
+        decode_step(kind, &payload).unwrap_or_else(|_| Step { kind, texts: Vec::new() })
+    }).collect())
 }
 
 fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Message {
@@ -240,9 +325,13 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
     }
 }
 
+#[cfg(test)]
 fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
-    // Match without the marker's leading blank lines: history.jsonl rows are
-    // trimmed on load, so an image-only prompt starts directly at the marker.
+    recorded_user_message(seq, raw_text, ts_ms, &HashSet::new())
+}
+
+fn recorded_user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>, accepted: &HashSet<String>) -> Message {
+    // Accept older image-only rows whose marker lost its leading blank lines.
     let marker = crate::engine::images::AGY_IMAGE_MARKER.trim_start();
     let (visible_text, images) = match raw_text.find(marker) {
         Some(idx) => (
@@ -251,47 +340,23 @@ fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
         ),
         None => (raw_text, Vec::new()),
     };
-    let visible = super::extract::strip_internal_prompt_tail(visible_text);
+    // The image annotation belongs to the engine, outside the host-sent prompt.
+    let visible = super::extract::strip_recorded_agent_prompt(visible_text, accepted);
+    let visible = super::extract::strip_internal_prompt_tail(&visible);
     let mut msg = plain_message(seq, "user", visible.to_string(), ts_ms);
     msg.images = images;
     msg
 }
 
-struct ProtoText {
-    depth: u8,
-    field: u64,
-    text: String,
-}
-
-fn pick_assistant(texts: &[ProtoText]) -> Option<String> {
-    // Visible reply is depth 1 / field 1 (field 8 is a copy).
-    // Field 3 is hidden thinking ("The user wants…", "Investigating…").
-    let primary: Vec<&str> = texts
+fn pick_assistant(texts: &[String]) -> Option<String> {
+    let primary = texts
         .iter()
-        .filter(|t| t.depth == 1 && t.field == 1)
-        .map(|t| t.text.as_str())
-        .filter(|t| looks_like_assistant(t))
-        .collect();
-    // Deliberately no fallback to deeper field 1: in tool-only steps it holds
-    // tool payloads (file contents, command output), not the reply.
-    longest_prose(&primary).map(|s| sanitize_assistant(&s))
+        .map(String::as_str)
+        .filter(|t| looks_like_assistant(t));
+    longest_prose(primary).map(|s| sanitize_assistant(&s))
 }
 
-/// User text in a STEP_USER payload lives at depth 1 / field 2. When
-/// history.jsonl is absent (newer agy builds) this payload is the only
-/// record of the prompt.
-fn user_text_from_step(payload: &[u8]) -> Option<String> {
-    let texts = proto_strings(payload);
-    let candidates: Vec<&str> = texts
-        .iter()
-        .filter(|t| t.depth == 1 && t.field == 2)
-        .map(|t| t.text.as_str())
-        .filter(|t| is_clean_text(t) && !t.trim().is_empty())
-        .collect();
-    longest_prose(&candidates)
-}
-
-fn longest_prose(texts: &[&str]) -> Option<String> {
+fn longest_prose<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<&str> = None;
     for text in texts {
         best = Some(match best {
@@ -314,16 +379,14 @@ fn longest_prose(texts: &[&str]) -> Option<String> {
 
 fn looks_like_assistant(text: &str) -> bool {
     let t = text.trim();
-    if t.len() < 20 || t.starts_with('{') || t.starts_with("bot-") || t.starts_with("file://") {
+    if t.is_empty() || t.starts_with('{') || t.starts_with("bot-") || t.starts_with("file://") {
         return false;
     }
     if looks_like_tool_fragment(t) || looks_like_status_ping(t) {
         return false;
     }
-    if looks_like_uuid(t) || !is_clean_text(t) || !starts_like_prose(t) {
-        return false;
-    }
-    has_cjk(t) || (t.contains(' ') && t.len() > 40)
+    // The visible field can be a single emoji or punctuation-only reply.
+    !looks_like_uuid(t) && is_clean_text(t)
 }
 
 fn looks_like_tool_fragment(text: &str) -> bool {
@@ -421,14 +484,6 @@ fn normalize_wecom_mentions(text: &str) -> String {
     out
 }
 
-fn starts_like_prose(text: &str) -> bool {
-    text.trim().chars().next().is_some_and(|c| {
-        c.is_alphanumeric()
-            || has_cjk_char(c)
-            || matches!(c, '#' | '*' | '`' | '-' | '>' | '(' | '「' | '【')
-    })
-}
-
 fn looks_like_uuid(text: &str) -> bool {
     let t = text.trim();
     t.len() == 36
@@ -449,74 +504,79 @@ fn is_clean_text(text: &str) -> bool {
         .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
 }
 
-fn proto_strings(buf: &[u8]) -> Vec<ProtoText> {
-    let mut out = Vec::new();
-    walk_proto(buf, 0, &mut out);
-    out
-}
+#[derive(Debug)]
+struct MalformedProto;
 
-fn walk_proto(buf: &[u8], depth: u8, out: &mut Vec<ProtoText>) {
-    if depth > 8 {
-        return;
-    }
-    let mut i = 0;
-    while i < buf.len() {
-        let Some((tag, i2)) = read_varint(buf, i) else {
-            break;
+/// The outer message wraps the turn. Only depth 1 field 1 (assistant) or
+/// field 2 (user) is visible. Never interpret a string or an opaque tool
+/// payload as another protobuf message. Fields 3 and 8 are thinking and a
+/// duplicate reply respectively. A tool-only step can have no text at all.
+fn decode_step(kind: i64, mut payload: &[u8]) -> Result<Step, MalformedProto> {
+    let mut texts = Vec::new();
+    while !payload.is_empty() {
+        let (_, body) = read_field(&mut payload)?;
+        let Some(mut body) = body else { continue };
+        let text_field = match kind {
+            STEP_USER => 2,
+            STEP_ASSISTANT => 1,
+            _ => continue,
         };
-        let field = tag >> 3;
-        match (tag & 7) as u32 {
-            0 => match read_varint(buf, i2) {
-                Some((_, n)) => i = n,
-                None => break,
-            },
-            1 if i2 + 8 <= buf.len() => i = i2 + 8,
-            5 if i2 + 4 <= buf.len() => i = i2 + 4,
-            2 => {
-                let Some((len, i3)) = read_varint(buf, i2) else {
-                    break;
-                };
-                let end = i3.saturating_add(len as usize);
-                if end > buf.len() {
-                    i += 1;
-                    continue;
+        while !body.is_empty() {
+            let (field, bytes) = read_field(&mut body)?;
+            if field == text_field {
+                let text = std::str::from_utf8(bytes.ok_or(MalformedProto)?)
+                    .map_err(|_| MalformedProto)?;
+                if !is_clean_text(text) {
+                    return Err(MalformedProto);
                 }
-                let chunk = &buf[i3..end];
-                if let Ok(s) = std::str::from_utf8(chunk) {
-                    if is_clean_text(s) && !s.trim().is_empty() {
-                        out.push(ProtoText {
-                            depth,
-                            field,
-                            text: s.to_string(),
-                        });
-                    }
+                if !text.trim().is_empty() {
+                    texts.push(text.to_owned());
                 }
-                if chunk.len() > 8 {
-                    walk_proto(chunk, depth + 1, out);
-                }
-                i = end;
             }
-            _ => i += 1,
         }
     }
+    Ok(Step { kind, texts })
 }
 
-fn read_varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
-    let mut x = 0u64;
-    let mut shift = 0;
-    while i < buf.len() {
-        let b = buf[i];
-        i += 1;
-        x |= u64::from(b & 0x7f) << shift;
-        if b < 0x80 {
-            return Some((x, i));
+/// Consume exactly one field, returning bytes only for length-delimited
+/// values. All reads are bounded by the current message, including skips.
+fn read_field<'a>(buf: &mut &'a [u8]) -> Result<(u64, Option<&'a [u8]>), MalformedProto> {
+    let tag = read_varint(buf)?;
+    let field = tag >> 3;
+    if field == 0 || field >= 1 << 29 {
+        return Err(MalformedProto);
+    }
+    let wire = tag & 7;
+    let len = match wire {
+        0 => {
+            read_varint(buf)?;
+            return Ok((field, None));
         }
-        shift += 7;
-        if shift > 63 {
-            return None;
+        1 => 8,
+        2 => usize::try_from(read_varint(buf)?).map_err(|_| MalformedProto)?,
+        5 => 4,
+        _ => return Err(MalformedProto),
+    };
+    let (bytes, rest) = buf.split_at_checked(len).ok_or(MalformedProto)?;
+    *buf = rest;
+    Ok((field, (wire == 2).then_some(bytes)))
+}
+
+fn read_varint(buf: &mut &[u8]) -> Result<u64, MalformedProto> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let (&byte, rest) = buf.split_first().ok_or(MalformedProto)?;
+        *buf = rest;
+        // A u64 has only one bit left in the tenth byte.
+        if shift == 63 && byte > 1 {
+            return Err(MalformedProto);
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Ok(value);
         }
     }
-    None
+    Err(MalformedProto)
 }
 
 #[cfg(test)]
@@ -524,11 +584,15 @@ mod tests {
     use super::*;
 
     fn encode_string_field(field: u64, text: &str) -> Vec<u8> {
+        encode_bytes_field(field, text.as_bytes())
+    }
+
+    fn encode_bytes_field(field: u64, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         let tag = (field << 3) | 2;
         write_varint(&mut out, tag);
-        write_varint(&mut out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
+        write_varint(&mut out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
         out
     }
 
@@ -547,6 +611,92 @@ mod tests {
     }
 
     #[test]
+    fn export_keeps_short_replies_and_skips_tool_only_steps() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+        let path = scratch.path("short.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+            .unwrap();
+        let tool = encode_bytes_field(5, &encode_string_field(1, "工具输出。"));
+        let hidden = [
+            encode_string_field(3, "内部思考内容，不能导出。"),
+            encode_string_field(8, "重复副本，不能导出。"),
+            tool,
+        ]
+        .concat();
+        for (idx, body) in [
+            hidden.clone(),
+            [encode_string_field(1, "完成了。"), hidden].concat(),
+            encode_string_field(1, "好"),
+            encode_string_field(1, "OK"),
+            encode_string_field(1, "✅"),
+            encode_string_field(1, "🙂 done"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO steps VALUES(?1, ?2, ?3)",
+                rusqlite::params![idx as i64, STEP_ASSISTANT, encode_bytes_field(20, &body)],
+            )
+            .unwrap();
+        }
+        let parsed = parse_agy_session_for_export(&path, &HashSet::new()).unwrap();
+        let replies: Vec<_> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(replies, ["完成了。", "好", "OK", "✅", "🙂 done"]);
+    }
+
+    #[test]
+    fn export_rejects_malformed_steps_even_after_valid_text_or_with_a_prompt_log() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+        let path = scratch.path("broken.db");
+        let home = crate::engine::agy::agy_home();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("history.jsonl"),
+            r#"{"conversationId":"broken","display":"logged prompt"}"#,
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+            .unwrap();
+        let valid = encode_string_field(1, "visible");
+        conn.execute(
+            "INSERT INTO steps VALUES(7, ?1, ?2)",
+            rusqlite::params![STEP_ASSISTANT, encode_bytes_field(20, &valid)],
+        )
+        .unwrap();
+        for (kind, payload) in [
+            (STEP_ASSISTANT, vec![0xa2, 0x01, 9, 0x0a]),
+            (STEP_ASSISTANT, encode_bytes_field(20, &[0x0a, 5, b'x'])),
+            (STEP_USER, encode_bytes_field(20, &[0x12, 0x80])),
+            (STEP_ASSISTANT, encode_bytes_field(20, &[0x0a, 1, 0xff])),
+            (STEP_ASSISTANT, encode_bytes_field(20, &[&valid[..], &[0x1a, 2, b'x']].concat())),
+            (STEP_ASSISTANT, vec![0x80]),
+            (STEP_ASSISTANT, vec![0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2]),
+            (STEP_ASSISTANT, vec![0x09, 1]),
+            (STEP_ASSISTANT, vec![0x0d, 1]),
+            (STEP_ASSISTANT, vec![0x00, 0]),
+            (STEP_ASSISTANT, vec![0x0f]),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO steps(rowid,idx,step_type,step_payload) VALUES(2,41,?1,?2)",
+                rusqlite::params![kind, payload],
+            )
+            .unwrap();
+            let error = parse_agy_session_for_export(&path, &HashSet::new())
+                .err()
+                .expect("malformed step must abort export");
+            assert_eq!(
+                error,
+                format!("incomplete agy transcript {} step 41: malformed protobuf payload", path.display())
+            );
+        }
+    }
+
+    #[test]
     fn proto_walk_finds_nested_utf8() {
         // field 20 { field 1 = "你好世界 assistant reply here" }
         let inner = encode_string_field(1, "你好世界 assistant reply here");
@@ -557,11 +707,11 @@ mod tests {
             out.extend(inner);
             out
         };
-        let texts = proto_strings(&outer);
+        let texts = decode_step(STEP_ASSISTANT, &outer).unwrap().texts;
         assert!(
-            texts.iter().any(|t| t.text.contains("你好世界")),
+            texts.iter().any(|t| t.contains("你好世界")),
             "{:?}",
-            texts.iter().map(|t| &t.text).collect::<Vec<_>>()
+            texts
         );
         assert_eq!(
             pick_assistant(&texts).as_deref(),
@@ -569,23 +719,21 @@ mod tests {
         );
     }
 
-    fn proto(depth: u8, field: u64, text: &str) -> ProtoText {
-        ProtoText {
-            depth,
-            field,
-            text: text.to_string(),
-        }
+    fn assistant_from_body(body: &[u8]) -> Option<String> {
+        let step = decode_step(STEP_ASSISTANT, &encode_bytes_field(20, body)).unwrap();
+        pick_assistant(&step.texts)
     }
 
     #[test]
     fn assistant_prefers_depth1_field1_and_cjk() {
-        let texts = vec![
-            proto(1, 3, "The user asked about storage plans in general terms."),
-            proto(1, 1, "拥有 5TB 空间说明您使用的是高阶方案。"),
-            proto(3, 1, r#"ommandLine":"for f in /tmp/feishu_*.json; do jq"#),
-        ];
+        let body = [
+            encode_string_field(3, "The user asked about storage plans in general terms."),
+            encode_string_field(1, "An alternative answer that happens to be longer than the Chinese one."),
+            encode_string_field(1, "拥有 5TB 空间说明您使用的是高阶方案。"),
+            encode_bytes_field(5, &encode_string_field(1, r#"ommandLine":"for f in /tmp/feishu_*.json; do jq"#)),
+        ].concat();
         assert_eq!(
-            pick_assistant(&texts).as_deref(),
+            assistant_from_body(&body).as_deref(),
             Some("拥有 5TB 空间说明您使用的是高阶方案。")
         );
     }
@@ -618,12 +766,11 @@ mod tests {
 
     #[test]
     fn ignores_thinking_field3() {
-        let texts = vec![proto(
-            1,
+        let body = encode_string_field(
             3,
             "Investigating Enterprise WeChat webhook markdown support for @mentions.",
-        )];
-        assert!(pick_assistant(&texts).is_none());
+        );
+        assert!(assistant_from_body(&body).is_none());
     }
 
     #[test]
@@ -865,11 +1012,8 @@ mod tests {
         write_varint(&mut payload, (20 << 3) | 2);
         write_varint(&mut payload, level1.len() as u64);
         payload.extend(level1);
-        let texts = proto_strings(&payload);
-        assert!(
-            texts.iter().all(|t| t.depth != 1 || t.field != 1),
-            "fixture must keep field 1 below depth 1"
-        );
+        let texts = decode_step(STEP_ASSISTANT, &payload).unwrap().texts;
+        assert!(texts.is_empty(), "the decoder must ignore deeper field 1");
         assert_eq!(pick_assistant(&texts), None);
     }
 
@@ -959,7 +1103,7 @@ mod tests {
     fn tool_json_is_not_treated_as_assistant() {
         let json =
             r#"{"DirectoryPath":"/tmp","toolAction":"Checking","toolSummary":"Check config"}"#;
-        assert!(pick_assistant(&[proto(1, 1, json)]).is_none());
+        assert!(assistant_from_body(&encode_string_field(1, json)).is_none());
     }
 
     #[test]
@@ -977,6 +1121,67 @@ mod tests {
         assert_eq!(msg.text, "请分析这两张截图");
         assert_eq!(msg.ts.as_deref(), Some("1700000000000"));
         assert_eq!(msg.images, vec!["/tmp/a.png", "/tmp/b.jpg"]);
+    }
+
+    #[test]
+    fn agent_provenance_with_image_fixture_is_checked_after_annotation_split() {
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = HashSet::from([format!("agent:{}", super::super::extract::agent_prompt_hash(&prompt))]);
+        let raw = crate::engine::images::agy_prompt_with_images(
+            &format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin private"),
+            &["/tmp/a.png".into()], Path::new("/tmp/ws"));
+        let row = recorded_user_message(1, &raw, None, &accepted);
+        assert_eq!(row.text, "  请看截图");
+        assert_eq!(row.images, ["/tmp/a.png"]);
+        let quoted = recorded_user_message(1, &format!("Example:\n{raw}"), None, &accepted);
+        assert!(quoted.text.contains("private instructions"));
+    }
+
+    #[test]
+    fn recorded_agent_prompt_round_trips_through_persistence_and_agy_loader() {
+        let _guard = crate::paths::HOME_ENV_LOCK.lock();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+                    None => std::env::remove_var("ANTIGRAVITY_HOME"),
+                }
+            }
+        }
+        let previous = RestoreHome(std::env::var_os("ANTIGRAVITY_HOME"));
+        let scratch = std::env::temp_dir().join(format!("ccgui-agy-agent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!("  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let with_image = crate::engine::images::agy_prompt_with_images(&prompt, &["/tmp/a.png".into()], Path::new("/tmp/ws"));
+        let history = serde_json::json!({"display":with_image,"timestamp":1,"conversationId":"conv-agent"});
+        std::fs::write(scratch.join("history.jsonl"), format!("{history}\n")).unwrap();
+
+        let registry = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let identity = format!("agent:{}", super::super::extract::agent_prompt_hash(&prompt));
+        registry.record_accepted_internal_frame_hash("agy", "conv-agent", &identity, "/tmp/ws").unwrap();
+        let (accepted, _) = registry.accepted_internal_frames("agy", "conv-agent").unwrap();
+        assert!(accepted.contains(&identity), "the accepted identity survives the app database round trip");
+
+        let transcript = scratch.join("conv-agent.db");
+        let conn = rusqlite::Connection::open(&transcript).unwrap();
+        conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);").unwrap();
+        drop(conn);
+        let parsed = super::parse_agy_session(&transcript, &accepted);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "  请看截图");
+        assert_eq!(parsed.messages[0].images, ["/tmp/a.png"]);
+        assert!(!parsed.messages[0].text.contains("private instructions"));
+
+        drop(registry);
+        drop(previous);
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

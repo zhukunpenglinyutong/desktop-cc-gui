@@ -4,7 +4,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 
 mod codex_import;
@@ -50,7 +50,7 @@ fn parse_with_images(
         return Ok(super::agy::parse_agy_session(path, accepted_internal_frames));
     }
     if engine == "opencode" {
-        return Ok(parse_opencode_session(path, accepted_internal_frames));
+        return parse_opencode_session(path, accepted_internal_frames);
     }
     let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
@@ -59,6 +59,183 @@ fn parse_with_images(
         &extractor_for(engine, mode),
         accepted_internal_frames,
     ).map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPORT_AFTER_FIRST_LINE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn export_engine_label(engine: &str) -> &str {
+    match engine {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => engine,
+    }
+}
+
+/// Read one bounded snapshot. Count raw bytes below buffering and zstd so a
+/// short read ending exactly at a record or frame boundary cannot look complete.
+pub(crate) fn parse_session_file_for_export(
+    engine: &str,
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    if engine == "agy" {
+        return super::agy::parse_agy_session_for_export(path, accepted_internal_frames);
+    }
+    if engine == "opencode" {
+        return parse_opencode_session_strict(path, accepted_internal_frames);
+    }
+    let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let source = path.display().to_string();
+    let label = export_engine_label(engine);
+    let inspect_error = |e| format!("incomplete {label} transcript {source}: inspect source: {e}");
+    let before = file.metadata().map_err(inspect_error)?;
+    let mut raw = (&file).take(before.len());
+    let parsed = parse_export_stream(engine, Some(path), &mut raw, accepted_internal_frames);
+    // A parse error can stop early even on a stable file. Preserve that line
+    // error unless the source itself changed while we were reading it.
+    let unchanged = match export_source_unchanged(&file, &before, path) {
+        Ok(same) => same,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(inspect_error(e)),
+    };
+    if !unchanged || (parsed.is_ok() && raw.limit() != 0) {
+        return Err(format!("incomplete {label} transcript {source}: source changed during read; retry export"));
+    }
+    parsed
+}
+
+fn export_source_unchanged(
+    file: &std::fs::File,
+    before: &std::fs::Metadata,
+    path: &Path,
+) -> io::Result<bool> {
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    // A rename can leave the original handle and even the path's length and
+    // timestamp unchanged. Compare the path's identity while it is still open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = std::fs::metadata(path)?;
+        Ok(before.dev() == current.dev() && before.ino() == current.ino()
+            && before.ctime() == current.ctime() && before.ctime_nsec() == current.ctime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use super::edit::windows_file_identity;
+        let current = std::fs::File::options().access_mode(0).open(path)?;
+        Ok(windows_file_identity(file)? == windows_file_identity(&current)?)
+    }
+}
+
+/// Remote Codex bytes have already been decompressed. DSH always uses zstd.
+pub(super) fn parse_session_bytes_for_export(
+    engine: &str,
+    bytes: &[u8],
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    if matches!(engine, "agy" | "opencode") {
+        return Err(format!("{engine} export requires a local session path"));
+    }
+    parse_export_stream(engine, None, bytes, accepted_internal_frames)
+}
+
+/// Validate visible message structure before the tolerant history extractors
+/// can turn a malformed record into a silently missing turn. Tool payloads
+/// have their own schemas and are not recursively interpreted as messages.
+fn validate_export_message(engine: &str, value: &Value) -> Result<(), String> {
+    let message = match (engine, type_str(value)) {
+        ("pi" | "omp", "message") => &value["message"],
+        ("claude", "user" | "assistant") if value["isMeta"] != true => &value["message"],
+        ("codex", "response_item") => match value["payload"]["type"].as_str() {
+            Some("message") => &value["payload"],
+            Some(_) => return Ok(()),
+            None => return Err("invalid response item".into()),
+        },
+        _ => return Ok(()),
+    };
+    match message.get("role") {
+        None if engine == "claude" => {} // Claude may use the outer role.
+        Some(Value::String(role)) if !role.is_empty() => {
+            if !matches!(role.as_str(), "user" | "assistant") {
+                return Ok(());
+            }
+        }
+        _ => return Err("missing or invalid message role".into()),
+    }
+    let parts = match &message["content"] {
+        Value::String(_) => return Ok(()),
+        Value::Array(parts) => parts,
+        _ => return Err("missing or invalid message content".into()),
+    };
+    for part in parts {
+        let kind = type_str(part);
+        if kind.is_empty() {
+            return Err("missing or invalid content block type".into());
+        }
+        if (kind == "text" || (engine == "codex" && matches!(kind, "input_text" | "output_text")))
+            && !part["text"].is_string()
+        {
+            return Err(format!("{kind} block requires a string text payload"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_export_stream(
+    engine: &str,
+    path: Option<&Path>,
+    raw: impl Read,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let label = export_engine_label(engine);
+    let source = path.map_or_else(|| "remote".to_string(), |path| path.display().to_string());
+    let reader = line_reader(engine, path, raw).map_err(|e| format!("zstd {source}: {e}"))?;
+    let extract = extractor_for(engine, ImageMode::Collect);
+    let mut rows = Vec::new();
+    let mut emit = |value: &Value| {
+        for row in extract(value) {
+            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+                rows.push(row);
+            }
+        }
+    };
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!("incomplete {label} transcript {source} line {}: {error}", line + 1)
+        })?;
+        #[cfg(test)]
+        if line == 0 {
+            if let Some(hook) = EXPORT_AFTER_FIRST_LINE_HOOK.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+        }
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            format!("incomplete {label} transcript {source} line {}: {error}", line + 1)
+        })?;
+        validate_export_message(engine, &value).map_err(|error| {
+            format!("incomplete {label} transcript {source} line {}: {error}", line + 1)
+        })?;
+        emit(&value);
+    }
+    // Flush any deferred extractor state (e.g. Codex's pending assistant row).
+    emit(&Value::Null);
+    if engine == "claude" && rows.is_empty() {
+        return Err(format!("incomplete Claude transcript {source}: no messages parsed"));
+    }
+    Ok(fold_rows(rows))
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -86,7 +263,7 @@ pub fn scan_summary_file(
         return Ok(super::agy::scan_agy_summary(path, accepted_internal_frames));
     }
     if engine == "opencode" {
-        return Ok(scan_opencode_summary(path, accepted_internal_frames));
+        return scan_opencode_summary(path, accepted_internal_frames);
     }
     let _guard = (engine == "codex").then(|| super::codex_image_budget::read_guard(path)).transpose()?;
     let reader = open_line_reader(engine, path)?;
@@ -126,12 +303,15 @@ pub fn scan_summary_file(
 /// 可见性暴露出去——两处各包一层 zstd 解码必然漂移。
 pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    if engine == "dsh" || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path)) {
-        let decoder = zstd::stream::read::Decoder::new(file)
-            .map_err(|e| format!("zstd {}: {e}", path.display()))?;
-        Ok(Box::new(std::io::BufReader::new(decoder)))
+    line_reader(engine, Some(path), file).map_err(|e| format!("zstd {}: {e}", path.display()))
+}
+
+fn line_reader<'a>(engine: &str, path: Option<&Path>, raw: impl Read + 'a) -> io::Result<Box<dyn BufRead + 'a>> {
+    if engine == "dsh" || (engine == "codex" && path.is_some_and(crate::engine::codex_usage::compressed_rollout)) {
+        let decoder = zstd::stream::read::Decoder::new(raw)?;
+        Ok(Box::new(io::BufReader::new(decoder)))
     } else {
-        Ok(Box::new(std::io::BufReader::new(file)))
+        Ok(Box::new(io::BufReader::new(raw)))
     }
 }
 
@@ -310,6 +490,8 @@ fn claude_drop_local_command(value: &Value, open: &mut bool) -> bool {
 
 /// Line-loop skeleton shared by the full parse and the scan summary: decode
 /// one NDJSON line, extract rows, normalize, hand each to `consume`.
+/// Returns `true` when an incomplete/truncated Codex `response_item` line was
+/// skipped. Browsing may ignore the signal; export callers must fail closed.
 ///
 /// `line` 是该行在文件里的行号（0 起），随每条 row 一起交给 `consume`：会话
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
@@ -319,7 +501,8 @@ fn walk_lines(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
+    let mut incomplete_response_item = false;
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -337,6 +520,9 @@ fn walk_lines(
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            if trimmed.contains("\"response_item") {
+                incomplete_response_item = true;
+            }
             continue;
         };
         emit(line, &value);
@@ -345,7 +531,137 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
-    Ok(())
+    Ok(incomplete_response_item)
+}
+
+#[cfg(test)]
+mod walk_lines_signal_tests {
+    use super::*;
+
+    const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+    const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+    const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+    fn walk_codex(input: &str) -> (bool, ParsedSession) {
+        let extract = extractor_for("codex", ImageMode::Collect);
+        let mut rows = Vec::new();
+        let incomplete = walk_lines(
+            std::io::Cursor::new(input),
+            &extract,
+            &HashSet::new(),
+            |_, row| rows.push(row),
+        )
+        .unwrap();
+        (incomplete, fold_rows(rows))
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_alone_signals_and_stays_tolerant() {
+        let (incomplete, parsed) = walk_codex(CODEX_TRUNCATED_ASSISTANT_RECORD);
+        assert!(incomplete);
+        assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_after_user_still_signals() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(incomplete);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert_eq!(parsed.messages[0].text, "hello");
+    }
+
+    #[test]
+    fn complete_codex_records_do_not_signal_incomplete() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(!incomplete);
+        assert_eq!(parsed.messages.len(), 2);
+    }
+
+    fn assert_export_detects_change(name: &str, data: &[u8], change: impl FnOnce(&Path) + 'static) {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path(name);
+        std::fs::write(&path, data).unwrap();
+        let target = path.clone();
+        EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || change(&target)));
+        });
+        let error = parse_session_file_for_export("codex", &path, &HashSet::new())
+            .err().expect("a changing source must not produce a snapshot");
+        assert_eq!(error, format!(
+            "incomplete Codex transcript {}: source changed during read; retry export", path.display()
+        ));
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_truncation_at_a_complete_8192_byte_record() {
+        let first = format!("{CODEX_USER_RECORD:<8191}\n");
+        assert_eq!(first.len(), 8192);
+        let input = format!("{first}{CODEX_COMPLETE_ASSISTANT_RECORD}\n");
+        assert_export_detects_change("truncated.jsonl", input.as_bytes(), |path| {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(8192).unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_replacement_even_with_same_extent_and_mtime() {
+        assert_export_detects_change("replaced.jsonl", CODEX_USER_RECORD.as_bytes(), |path| {
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            let replacement = path.with_extension("new");
+            std::fs::write(&replacement, CODEX_USER_RECORD.replace("hello", "other")).unwrap();
+            std::fs::OpenOptions::new().write(true).open(&replacement).unwrap().set_modified(modified).unwrap();
+            std::fs::rename(path, path.with_extension("old")).unwrap();
+            std::fs::rename(replacement, path).unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_append_after_the_last_buffered_line() {
+        use std::io::Write;
+        assert_export_detects_change("appended.jsonl", CODEX_USER_RECORD.as_bytes(), |path| {
+            let mut writer = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(writer, "\n{CODEX_COMPLETE_ASSISTANT_RECORD}").unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_checks_compressed_extent_even_if_already_buffered() {
+        let mut frames = zstd::stream::encode_all(format!("{CODEX_USER_RECORD}\n").as_bytes(), 1).unwrap();
+        let first_len = frames.len() as u64;
+        frames.extend(zstd::stream::encode_all(CODEX_COMPLETE_ASSISTANT_RECORD.as_bytes(), 1).unwrap());
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path("stable.jsonl.zst");
+        std::fs::write(&path, &frames).unwrap();
+        let parsed = parse_session_file_for_export("codex", &path, &HashSet::new()).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text, "complete");
+        assert_export_detects_change("short.jsonl.zst", &frames, move |path| {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_len(first_len).unwrap();
+        });
+    }
+
+    #[test]
+    fn remote_export_flushes_pending_codex_text_and_decodes_all_dsh_frames() {
+        let frame = r#"<CCGUI_INTERNAL_n-1>{"ok":true}</CCGUI_INTERNAL_n-1>"#;
+        let accepted = HashSet::from([internal_frame_hash(frame)]);
+        let assistant = serde_json::json!({"type":"response_item", "payload":{
+            "type":"message", "role":"assistant",
+            "content":[{"type":"output_text", "text":format!("complete {frame}")}]
+        }});
+        let input = format!("{CODEX_USER_RECORD}\n{assistant}");
+        let parsed = parse_session_bytes_for_export("codex", input.as_bytes(), &accepted).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text.trim(), "complete");
+
+        let mut frames = zstd::stream::encode_all(&b"{\"type\":\"header\"}\n"[..], 1).unwrap();
+        let prompt = br#"{"type":"user/message","data":{"content":"DSH prompt"}}"#;
+        frames.extend(zstd::stream::encode_all(&prompt[..], 1).unwrap());
+        let parsed = parse_session_bytes_for_export("dsh", &frames, &accepted).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "DSH prompt");
+    }
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -936,6 +1252,16 @@ pub fn internal_frame_hash(frame: &str) -> String {
     format!("{:x}", Sha256::digest(frame.as_bytes()))
 }
 
+/// Prompt identity canonicalizes text line endings only. Never trim or fold
+/// whitespace: a changed user body must not authorize a private frame.
+pub(crate) fn normalize_text_line_endings(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+pub(crate) fn agent_prompt_hash(prompt: &str) -> String {
+    internal_frame_hash(&normalize_text_line_endings(prompt))
+}
+
 /// Largest frame the host will ever record an identity for. A capture may
 /// declare a smaller `maxBytes`; this is the absolute ceiling that keeps a
 /// hostile/buggy caller from filling the table with arbitrary text.
@@ -961,7 +1287,12 @@ pub fn recordable_internal_frame_hash(frame: &str) -> Option<String> {
     if payload.contains(&close) {
         return None;
     }
-    serde_json::from_str::<Value>(payload).ok()?;
+    let payload = serde_json::from_str::<Value>(payload).ok()?;
+    if nonce == "agentpromptv1" {
+        let hash = payload.get("ccguiAgentPromptHash")?.as_str()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        return Some(format!("agent:{hash}"));
+    }
     Some(internal_frame_hash(frame))
 }
 
@@ -1017,6 +1348,190 @@ pub(super) fn strip_recorded_internal_frames(
     }
     out.trim().to_string()
 }
+/// Agent provenance is the exact host-sent prompt, not a generated-looking marker.
+/// Old transcripts without a recorded identity are preserved, including templates.
+pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
+    let normalized = normalize_text_line_endings(text);
+    if let Some(stripped) = verified_agent_prompt_prefix(&normalized, accepted) {
+        return stripped;
+    }
+    if let Some(unspaced) = agy_safe_prompt_arg_unwrap(&normalized) {
+        if let Some(stripped) = verified_agent_prompt_prefix(unspaced, accepted) {
+            return stripped;
+        }
+    }
+    if let Some(inner) = grok_user_query_inner(&normalized) {
+        if let Some(stripped) = verified_agent_prompt_prefix(inner, accepted) {
+            return stripped;
+        }
+        if let Some(unspaced) = agy_safe_prompt_arg_unwrap(inner) {
+            if let Some(stripped) = verified_agent_prompt_prefix(unspaced, accepted) {
+                return stripped;
+            }
+        }
+    }
+    text.to_string()
+}
+
+fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> Option<String> {
+    // A pasted body or the bot itself can quote an internal marker. Only an
+    // actual suffix following the complete frame may be omitted from the hash.
+    let candidate = if let Some((_, footer)) = candidate.rsplit_once("\n<!-- ccgui:agent-end:") {
+        let end = candidate.len() - footer.len() + footer.find(" -->")? + " -->".len();
+        let suffix = &candidate[end..];
+        if !suffix.is_empty() && !INTERNAL_PROMPT_MARKERS.iter().any(|marker| suffix.starts_with(marker)) {
+            return None;
+        }
+        &candidate[..end]
+    } else {
+        return None;
+    };
+    if !accepted.contains(&format!("agent:{}", agent_prompt_hash(candidate))) {
+        return None;
+    }
+    let (body, end) = candidate.rsplit_once("\n<!-- ccgui:agent-end:")?;
+    let end = end.strip_suffix(" -->")?;
+    let (id, length) = end.split_once(':')?;
+    if uuid::Uuid::parse_str(id).is_err() { return None; }
+    let length = length.parse::<usize>().ok()?;
+    let prefix = format!("\n\n<!-- ccgui:agent-start:{id} -->\n");
+    let start = body.rfind(&prefix)?;
+    if body[start..].encode_utf16().count() != length { return None; }
+    Some(body[..start].to_string())
+}
+
+/// agy records `safe_prompt_arg` output verbatim: a single leading space is
+/// added only when the prompt starts with `-` or `@`. Strip that artifact only
+/// after the exact prompt hash authorizes the candidate.
+fn agy_safe_prompt_arg_unwrap(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix(' ')?;
+    (rest.starts_with('@') || rest.starts_with('-')).then_some(rest)
+}
+
+/// Grok wraps the submitted prompt as
+/// `<image_files>...</image_files>\n\n<user_query>...</user_query>`. Require
+/// the exact whole-text envelope so quoted templates and user whitespace stay.
+fn grok_user_query_inner(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix("<image_files>")?;
+    let (_, query) = rest.split_once("</image_files>\n\n<user_query>")?;
+    query.strip_suffix("</user_query>")
+}
+
+#[cfg(test)]
+mod agent_provenance_tests {
+    use super::*;
+
+    fn accepted_prompt(prompt: &str) -> HashSet<String> {
+        let record = format!(
+            "<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>",
+            serde_json::json!({"ccguiAgentPromptHash": internal_frame_hash(prompt)})
+        );
+        HashSet::from([recordable_internal_frame_hash(&record).unwrap()])
+    }
+
+    #[test]
+    fn only_the_exact_recorded_prompt_loses_its_host_tail() {
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let prompt = format!("Question\n```ts\n你好{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&prompt)}));
+        let accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &accepted), "Question\n```ts\n你好");
+        assert_eq!(strip_recorded_agent_prompt(&prompt, &HashSet::new()), prompt);
+        let quoted = format!("Example template:\n{prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+        assert_eq!(strip_recorded_agent_prompt(&prompt.replace("\n", "\r\n"), &accepted), "Question\n```ts\n你好");
+        let long_prompt = format!("{}{prompt}", "\"\\你好".repeat(100_000));
+        let record = format!("<CCGUI_INTERNAL_agentpromptv1>{}</CCGUI_INTERNAL_agentpromptv1>", serde_json::json!({"ccguiAgentPromptHash":internal_frame_hash(&long_prompt)}));
+        assert!(record.len() < 256);
+        let long_accepted = HashSet::from([recordable_internal_frame_hash(&record).unwrap()]);
+        assert!(strip_recorded_agent_prompt(&long_prompt, &long_accepted).ends_with("Question\n```ts\n你好"));
+        assert_eq!(strip_recorded_agent_prompt(&format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin"), &accepted), "Question\n```ts\n你好");
+        let quoted_marker = prompt.replace("private", "private\n\n[CCGUI internal request-tail]\nexample");
+        let (body, _) = quoted_marker.rsplit_once("\n<!-- ccgui:agent-end:").unwrap();
+        let len = body[body.find("\n\n<!-- ccgui:agent-start:").unwrap()..].encode_utf16().count();
+        let framed = format!("{body}\n<!-- ccgui:agent-end:{id}:{len} -->");
+        let registered = accepted_prompt(&framed);
+        let sent = format!("{framed}\n\n[CCGUI internal request-tail]\nplugin");
+        assert_eq!(strip_recorded_agent_prompt(&sent, &registered), "Question\n\x60\x60\x60ts\n你好");
+        let after = format!("{prompt}\nReal question");
+        assert_eq!(strip_recorded_agent_prompt(&after, &accepted), after);
+    }
+
+    #[test]
+    fn grok_wrapper_is_unwrapped_only_for_the_exact_recorded_prompt() {
+        let id = "2f8e5c6a-3b7d-4a91-9c14-7d2e8f0a1b23";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let visible = "  Question\t\n```ts\n你好  ";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let wrapped = format!("<image_files>\n1. /tmp/a.png\n</image_files>\n\n<user_query>{prompt}</user_query>");
+        assert_eq!(strip_recorded_agent_prompt(&wrapped, &accepted), visible);
+        assert_eq!(strip_recorded_agent_prompt(&wrapped.replace('\n', "\r\n"), &accepted), visible);
+
+        let quoted = format!("Example template:\n{wrapped}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+        let padded = format!("{wrapped}\n");
+        assert_eq!(strip_recorded_agent_prompt(&padded, &accepted), padded);
+
+        let literal = format!("Example template:\n{wrapped}");
+        let literal_prompt = format!("{literal}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let literal_accepted = accepted_prompt(&literal_prompt);
+        let outer = format!("<image_files>1. /tmp/b.png</image_files>\n\n<user_query>{literal_prompt}</user_query>");
+        assert_eq!(strip_recorded_agent_prompt(&outer, &literal_accepted), literal);
+    }
+
+    #[test]
+    fn agy_safe_prompt_arg_space_is_unwrapped_without_trimming_user_whitespace() {
+        let id = "7d2e8f0a-1b23-4c45-8d67-9e0fa1b2c3d4";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate");
+        let visible = "@src/main.rs 请检查";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let spaced = format!(" {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&spaced, &accepted), visible);
+
+        let typed_space = format!(" @typed{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let typed_accepted = accepted_prompt(&typed_space);
+        assert_eq!(strip_recorded_agent_prompt(&typed_space, &typed_accepted), " @typed");
+
+        let own_space = format!("  @src/main.rs 保留缩进{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let own_accepted = accepted_prompt(&own_space);
+        assert_eq!(strip_recorded_agent_prompt(&own_space, &own_accepted), "  @src/main.rs 保留缩进");
+
+        let two_spaces = format!("  {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&two_spaces, &accepted), two_spaces);
+        let quoted = format!("Example:\n {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+    }
+
+    #[test]
+    fn agy_safe_prompt_arg_dash_prefix_is_unwrapped_without_leaking_bot_instructions() {
+        let id = "9c4f2a1b-3d5e-4f6a-8b7c-0d1e2f3a4b5c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: SecretBot\n\nPRIVATE-TEST-MARKER");
+        let visible = "- check items";
+        let prompt = format!("{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let accepted = accepted_prompt(&prompt);
+        let recorded = crate::engine::safe_prompt_arg(&prompt);
+        assert_eq!(recorded, format!(" {prompt}"));
+        let stripped = strip_recorded_agent_prompt(&recorded, &accepted);
+        assert_eq!(stripped, visible);
+        assert!(!stripped.contains("SecretBot"));
+        assert!(!stripped.contains("PRIVATE-TEST-MARKER"));
+
+        // Preserve user-typed leading space before `-`.
+        let user_spaced = format!(" - check items{frame}\n<!-- ccgui:agent-end:{id}:{} -->", frame.encode_utf16().count());
+        let user_spaced_accepted = accepted_prompt(&user_spaced);
+        assert_eq!(strip_recorded_agent_prompt(&user_spaced, &user_spaced_accepted), " - check items");
+
+        // Preserve double space and quoted templates verbatim.
+        let two_spaces = format!("  {prompt}");
+        assert_eq!(strip_recorded_agent_prompt(&two_spaces, &accepted), two_spaces);
+        let quoted = format!("Template:\n{recorded}");
+        assert_eq!(strip_recorded_agent_prompt(&quoted, &accepted), quoted);
+    }
+}
+
 /// Remove host-only prompt tails and only those internal frames whose exact
 /// identities were accepted by a live capture validator.
 fn normalize_extracted_row(
@@ -1043,6 +1558,7 @@ fn normalize_extracted_row(
     if row.role != "user" {
         return Some(row);
     }
+    row.text = strip_recorded_agent_prompt(&row.text, accepted_internal_frames);
     let visible = strip_internal_prompt_tail(&row.text);
     let text = super::clean_user_turn(visible);
     if super::is_injected_user_context(&text) {
@@ -2252,39 +2768,72 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// Scan-mode cap on one part file — tool outputs run to MB and the scanner
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
+/// Scan-mode read budget for one serialized part. Oversized parts are skipped
+/// instead of failing the whole session; export passes no cap so strict
+/// completeness checks still parse and validate every part.
+const SCAN_OPENCODE_PART_READ_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Read one small JSON file; `byte_cap` bounds the read (truncated JSON
-/// fails to parse and is skipped).
-fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Option<Value> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = String::new();
-    match byte_cap {
-        Some(cap) => {
-            file.take(cap).read_to_string(&mut buf).ok()?;
-        }
-        None => {
-            file.read_to_string(&mut buf).ok()?;
-        }
+/// A missing child directory is OpenCode's representation of zero records.
+/// All other I/O, malformed JSON and budget exhaustion are incomplete reads.
+fn read_json_file_opt(path: &Path, byte_cap: Option<u64>) -> Result<Option<Value>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(byte_cap.unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    if byte_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
+        return Ok(None);
     }
-    serde_json::from_str(&buf).ok()
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| format!("Parse {}: {e}", path.display()))
 }
 
-/// Sorted `.json` entries of `dir`, capped.
-fn opencode_list_json(dir: &Path, cap: usize) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                paths.push(path);
-            }
+fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
+    read_json_file_opt(path, byte_cap)?
+        .ok_or_else(|| format!("Incomplete OpenCode read: {} exceeds part budget", path.display()))
+}
+
+/// Scan mode skips an oversized part body while keeping one row so the
+/// sidebar still shows the message. Export parses the full part (no cap) and
+/// remains strict about malformed or incomplete data.
+fn opencode_skipped_part() -> Value {
+    serde_json::json!({"type": "tool"})
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenCodeReadMode {
+    /// Scan and browsing keep readable history up to the per-session/message
+    /// budget caps (matching v1.3.1), while still rejecting corrupt JSON/SQLite.
+    Tolerant,
+    /// Markdown export fails closed when a session exceeds budget caps so an
+    /// incomplete transcript can never overwrite an existing export.
+    StrictExport,
+}
+
+#[cfg(test)]
+fn opencode_list_json(dir: &Path, cap: usize) -> Result<Vec<PathBuf>, String> {
+    opencode_list_json_mode(dir, cap, OpenCodeReadMode::StrictExport)
+}
+
+fn opencode_list_json_mode(dir: &Path, cap: usize, mode: OpenCodeReadMode) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("Read OpenCode directory {}: {e}", dir.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("Read OpenCode entry {}: {e}", dir.display()))?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
         }
     }
-    // msg_/prt_ ids are timestamp-prefixed, so name order is chronological.
     paths.sort();
-    paths.truncate(cap);
-    paths
+    if paths.len() > cap {
+        if mode == OpenCodeReadMode::StrictExport {
+            return Err(format!("Incomplete OpenCode read: {} exceeds record budget", dir.display()));
+        }
+        paths.truncate(cap);
+    }
+    Ok(paths)
 }
 
 /// Epoch-millis field as the string form `LineRow.ts` carries.
@@ -2319,131 +2868,210 @@ fn opencode_usage(part: &Value) -> Option<Value> {
     }))
 }
 
+struct OpenCodeMessages {
+    entries: Vec<(Value, Vec<Value>)>,
+    // A bounded prefix's last message is not the session's live tail.
+    truncated: bool,
+}
+
 /// Walk one OpenCode session into extracted rows. `part_byte_cap` bounds
-/// per-part reads (scan mode); None reads fully (reader mode). The session is
+/// per-part reads (scan mode; oversized parts are skipped without failing);
+/// None reads fully and strictly (reader/export mode). The session is
 /// addressed either by a legacy storage-tree metadata path or by the virtual
 /// SQLite address emitted by `discover_opencode`.
 fn opencode_rows(
     session_path: &Path,
     images: ImageMode,
     part_byte_cap: Option<u64>,
+    mode: OpenCodeReadMode,
     accepted_internal_frames: &HashSet<String>,
-) -> LineRows {
+) -> Result<LineRows, String> {
     let messages = match super::split_opencode_db_path(session_path) {
-        Some((db, session_id)) => opencode_db_messages(&db, &session_id, part_byte_cap),
-        None => opencode_tree_messages(session_path, part_byte_cap),
+        Some((db, session_id)) => opencode_db_messages(&db, &session_id, part_byte_cap, mode)?,
+        None => opencode_tree_messages(session_path, part_byte_cap, mode)?,
     };
     let mut out = Vec::new();
-    for (message, parts) in messages {
-        out.extend(opencode_message_rows(
-            &message,
-            &parts,
-            images,
-            accepted_internal_frames,
-        ));
+    let count = messages.entries.len();
+    for (index, (message, parts)) in messages.entries.into_iter().enumerate() {
+        if !matches!(message.get("role").and_then(Value::as_str), Some("user" | "assistant")) {
+            return Err(format!("Incomplete OpenCode read {}: invalid message role", session_path.display()));
+        }
+        // OpenCode publishes an assistant message before its first part. Only
+        // that live tail may be absent from a browse/scan until the next read.
+        if parts.is_empty()
+            && mode == OpenCodeReadMode::Tolerant
+            && !messages.truncated
+            && index + 1 == count
+            && message["role"] == "assistant"
+            && message["time"]["completed"].is_null()
+            && message["finish"].is_null()
+            && message["error"].is_null()
+        {
+            continue;
+        }
+        if parts.is_empty() || parts.iter().any(|part| !part.get("type").is_some_and(Value::is_string)) {
+            return Err(format!("Incomplete OpenCode read {}: missing or invalid message parts", session_path.display()));
+        }
+        if parts.iter().any(|part| part.get("type").and_then(Value::as_str) == Some("text")
+            && !part.get("text").is_some_and(Value::is_string)) {
+            return Err(format!("Incomplete OpenCode read {}: text part requires a string text payload", session_path.display()));
+        }
+        out.extend(opencode_message_rows(&message, &parts, images, accepted_internal_frames));
     }
-    out
+    Ok(out)
 }
 
-/// One session's `(message, parts)` pairs from the legacy JSON storage tree:
-/// `message/<sessionId>/<messageId>.json` plus `part/<messageId>/<partId>.json`.
 fn opencode_tree_messages(
     session_meta: &Path,
     part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
-    let Some(storage) = opencode_storage_root(session_meta) else {
-        return Vec::new();
+    mode: OpenCodeReadMode,
+) -> Result<OpenCodeMessages, String> {
+    let storage = opencode_storage_root(session_meta).ok_or("Invalid OpenCode storage layout")?;
+    let session_id = session_meta.file_stem().and_then(|s| s.to_str())
+        .filter(|id| super::edit::safe_opencode_id(id)).ok_or("Invalid OpenCode session id")?;
+    // Resolve the indexed root only. No session, message or part beneath it
+    // may redirect a read through a junction, symlink or embedded path.
+    let root = storage.canonicalize().map_err(|e| format!("Read OpenCode storage: {e}"))?;
+    let meta = root.join(session_meta.strip_prefix(&storage).map_err(|e| e.to_string())?);
+    super::edit::checked_opencode_path(&root, &meta, true)?;
+    let session = read_json_file(&meta, None)?;
+    if session.get("id").is_some_and(|id| id != session_id) {
+        return Err("OpenCode session does not match its filename".into());
+    }
+    let list = |dir: PathBuf, limit| -> Result<Vec<PathBuf>, String> {
+        if !super::edit::checked_opencode_path(&root, &dir, false)? {
+            return Ok(Vec::new());
+        }
+        let paths = opencode_list_json_mode(&dir, limit, mode)?;
+        for path in &paths {
+            let info = std::fs::symlink_metadata(path).map_err(|e| format!("Inspect OpenCode record: {e}"))?;
+            if !info.is_file() || crate::paths::is_link_or_reparse_point(&info) {
+                return Err("OpenCode record is not a regular file".into());
+            }
+        }
+        Ok(paths)
     };
-    let Some(session_id) = session_meta.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
-    };
-    let message_dir = storage.join("message").join(session_id);
-    // Sort by time.created (name order only works while ids stay
-    // timestamp-prefixed); stable fallback is the filename.
-    let mut messages: Vec<(i64, PathBuf, Value)> =
-        opencode_list_json(&message_dir, MAX_OPENCODE_MESSAGES)
-            .into_iter()
-            .filter_map(|path| {
-                let value = read_json_file(&path, None)?;
-                let created = value
-                    .get("time")
-                    .and_then(|t| t.get("created"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX);
-                Some((created, path, value))
-            })
-            .collect();
+    let mut messages = Vec::new();
+    let limit = MAX_OPENCODE_MESSAGES + usize::from(mode == OpenCodeReadMode::Tolerant);
+    let paths = list(root.join("message").join(session_id), limit)?;
+    let truncated = paths.len() > MAX_OPENCODE_MESSAGES;
+    for path in paths.into_iter().take(MAX_OPENCODE_MESSAGES) {
+        let value = read_json_file(&path, None)?;
+        let created = value.get("time").and_then(|t| t.get("created")).and_then(Value::as_i64).unwrap_or(i64::MAX);
+        messages.push((created, path, value));
+    }
     messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    messages
-        .into_iter()
-        .map(|(_, _, message)| {
-            let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
-            let part_dir = storage.join("part").join(message_id);
-            let parts = opencode_list_json(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE)
-                .into_iter()
-                .filter_map(|path| read_json_file(&path, part_byte_cap))
-                .collect();
-            (message, parts)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (_, path, message) in messages {
+        let id = message.get("id").and_then(Value::as_str)
+            .filter(|id| super::edit::safe_opencode_id(id)).ok_or("Invalid OpenCode message id")?;
+        if path.file_stem().and_then(|s| s.to_str()) != Some(id)
+            || message.get("sessionID").is_some_and(|owner| owner != session_id)
+        {
+            return Err("OpenCode message does not match its filename or session".into());
+        }
+        let mut parts = Vec::new();
+        for path in list(root.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
+            let part = read_json_file_opt(&path, part_byte_cap)?.unwrap_or_else(opencode_skipped_part);
+            if part.get("sessionID").is_some_and(|owner| owner != session_id)
+                || part.get("messageID").is_some_and(|owner| owner != id)
+                || part.get("id").is_some_and(|part_id| part_id.as_str() != path.file_stem().and_then(|s| s.to_str()))
+            {
+                return Err("OpenCode part does not match its filename or owner".into());
+            }
+            parts.push(part);
+        }
+        out.push((message, parts));
+    }
+    Ok(OpenCodeMessages { entries: out, truncated })
 }
 
-/// One session's `(message, parts)` pairs from the OpenCode ≥1.18 SQLite
-/// database. `message.data` / `part.data` hold the same JSON shapes the tree
-/// files did; ids and ordering live in columns. `part_byte_cap` skips
-/// oversized parts in scan mode — the tree reader truncates such a file and
-/// fails to parse it, so both paths drop the part.
 fn opencode_db_messages(
     db: &Path,
     session_id: &str,
     part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        db,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
-        return Vec::new();
-    };
-    let Ok(mut stmt) =
-        conn.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map(
-        rusqlite::params![session_id, MAX_OPENCODE_MESSAGES as i64],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    ) else {
-        return Vec::new();
-    };
-    let mut raw: Vec<(String, Value)> = Vec::new();
-    for row in rows.flatten() {
-        let (message_id, data) = row;
-        if let Ok(value) = serde_json::from_str::<Value>(&data) {
-            raw.push((message_id, value));
+    mode: OpenCodeReadMode,
+) -> Result<OpenCodeMessages, String> {
+    let read = || -> Result<_, String> {
+        let mut conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+        // One snapshot across message/part queries, including a concurrent WAL writer.
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let exists = tx.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1)", [session_id], |r| r.get::<_, bool>(0))
+            .map_err(|e| e.to_string())?;
+        if !exists { return Err("OpenCode session no longer exists".into()); }
+        let msg_limit = MAX_OPENCODE_MESSAGES + 1;
+        let mut stmt = tx.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2").map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(rusqlite::params![session_id, msg_limit as i64]).map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            if raw.len() == MAX_OPENCODE_MESSAGES {
+                if mode == OpenCodeReadMode::StrictExport {
+                    return Err("Incomplete OpenCode read: message budget exceeded".into());
+                }
+                truncated = true;
+                break;
+            }
+            let id = row.get::<_, String>(0).map_err(|e| e.to_string())?;
+            let data = row.get::<_, String>(1).map_err(|e| e.to_string())?;
+            let message = serde_json::from_str::<Value>(&data)
+                .map_err(|e| format!("message JSON: {e}"))?;
+            if message.get("id").is_some_and(|value| value.as_str() != Some(id.as_str()))
+                || message.get("sessionID").is_some_and(|value| value.as_str() != Some(session_id))
+            {
+                return Err(format!("message {id} does not match its database row or session"));
+            }
+            raw.push((id, message));
         }
-    }
-    let Ok(mut part_stmt) =
-        conn.prepare("SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
+        drop(rows);
+        let part_limit = if mode == OpenCodeReadMode::StrictExport {
+            MAX_OPENCODE_PARTS_PER_MESSAGE + 1
+        } else {
+            MAX_OPENCODE_PARTS_PER_MESSAGE
+        };
+        // Older databases only link a part to its message. When a session
+        // column exists, check it even if the part JSON omits ownership or
+        // exceeds the scan budget. Filtering it out would hide corruption.
+        let has_session = tx.prepare("SELECT * FROM part LIMIT 0").map_err(|e| e.to_string())?
+            .column_names().iter().any(|name| name.eq_ignore_ascii_case("session_id"));
+        let part_sql = if has_session {
+            "SELECT id, data, session_id FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+        } else {
+            "SELECT id, data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+        };
+        let mut parts_stmt = tx.prepare(part_sql).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (id, message) in raw {
+            let mut rows = parts_stmt.query(rusqlite::params![id, part_limit as i64]).map_err(|e| e.to_string())?;
+            let mut parts = Vec::new();
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                let part_id = row.get::<_, String>(0).map_err(|e| e.to_string())?;
+                if has_session && row.get::<_, String>(2).map_err(|e| e.to_string())? != session_id {
+                    return Err(format!("part {part_id} does not match its message session"));
+                }
+                let data = row.get::<_, String>(1).map_err(|e| e.to_string())?;
+                if part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
+                    parts.push(opencode_skipped_part());
+                } else {
+                    let part = serde_json::from_str::<Value>(&data)
+                        .map_err(|e| format!("part JSON: {e}"))?;
+                    if part.get("id").is_some_and(|value| value.as_str() != Some(part_id.as_str()))
+                        || part.get("sessionID").is_some_and(|value| value.as_str() != Some(session_id))
+                        || part.get("messageID").is_some_and(|value| value.as_str() != Some(id.as_str()))
+                    {
+                        return Err(format!("part {part_id} does not match its message or session"));
+                    }
+                    parts.push(part);
+                }
+                if mode == OpenCodeReadMode::StrictExport && parts.len() > MAX_OPENCODE_PARTS_PER_MESSAGE {
+                    return Err("Incomplete OpenCode read: part budget exceeded".into());
+                }
+            }
+            out.push((message, parts));
+        }
+        Ok(OpenCodeMessages { entries: out, truncated })
     };
-    let mut out = Vec::with_capacity(raw.len());
-    for (message_id, message) in raw {
-        let parts = part_stmt
-            .query_map(
-                rusqlite::params![message_id, MAX_OPENCODE_PARTS_PER_MESSAGE as i64],
-                |r| r.get::<_, String>(0),
-            )
-            .map(|rows| {
-                rows.flatten()
-                    .filter(|data| part_byte_cap.is_none_or(|cap| data.len() as u64 <= cap))
-                    .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        out.push((message, parts));
-    }
-    out
+    read().map_err(|e| format!("Read OpenCode {} session {session_id}: {e}", db.display()))
 }
 
 /// Project one OpenCode `(message, parts)` pair onto extracted rows. Shared by
@@ -2584,37 +3212,331 @@ fn opencode_message_rows(
     out
 }
 
-fn parse_opencode_session(
+fn parse_opencode_session_strict(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
-) -> ParsedSession {
-    fold_rows(opencode_rows(
+) -> Result<ParsedSession, String> {
+    Ok(fold_rows(opencode_rows(
         path,
         ImageMode::Collect,
         None,
+        OpenCodeReadMode::StrictExport,
         accepted_internal_frames,
-    ))
+    )?))
+}
+
+fn parse_opencode_session(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    Ok(fold_rows(opencode_rows(
+        path,
+        ImageMode::Collect,
+        None,
+        OpenCodeReadMode::Tolerant,
+        accepted_internal_frames,
+    )?))
 }
 
 fn scan_opencode_summary(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
-) -> ScanSummary {
+) -> Result<ScanSummary, String> {
     let mut acc = ScanAcc::default();
-    for row in opencode_rows(
+    let mut rows = opencode_rows(
         path,
         ImageMode::SkipDataUrls,
-        Some(SCAN_OPENCODE_PART_BYTES),
+        Some(SCAN_OPENCODE_PART_READ_BYTES),
+        OpenCodeReadMode::Tolerant,
         accepted_internal_frames,
-    ) {
+    )?;
+    for row in &mut rows {
+        if row.role == "tool" && row.result.as_ref().is_some_and(|result| result.to_string().len() > SCAN_OPENCODE_PART_BYTES as usize) {
+            row.result = None;
+        }
+    }
+    for row in rows {
         acc.accept(row);
     }
-    acc.finish()
+    Ok(acc.finish())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn export_message(engine: &str, role: &str, content: Value) -> Value {
+        use serde_json::json;
+        match engine {
+            "codex" => json!({"type":"response_item","payload":{"type":"message","role":role,"content":content}}),
+            "claude" => json!({"type":role,"message":{"content":content}}),
+            "pi" | "omp" => json!({"type":"message","message":{"role":role,"content":content}}),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn strict_export_rejects_bad_text_blocks_before_lossy_extraction() {
+        use serde_json::json;
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path("messages.jsonl");
+        let frames = HashSet::new();
+        for (engine, label, role, kind) in [
+            ("pi", "pi", "assistant", "text"),
+            ("omp", "omp", "user", "text"),
+            ("claude", "Claude", "assistant", "text"),
+            ("codex", "Codex", "user", "input_text"),
+            ("codex", "Codex", "assistant", "output_text"),
+        ] {
+            let valid = json!({"type":kind,"text":"private transcript body"});
+            let first = export_message(engine, role, json!([valid]));
+            for bad in [json!({"type":kind}), json!({"type":kind,"text":null}),
+                json!({"type":kind,"text":123}), json!({"type":kind,"text":{"private":"body"}})] {
+                let broken = export_message(engine, role, json!([valid, bad]));
+                let data = format!("{first}\n\n{broken}\n");
+                std::fs::write(&path, &data).unwrap();
+                assert!(!parse_session_file(engine, &path, &frames).unwrap().messages.is_empty());
+                let expected = |source: &str| format!(
+                    "incomplete {label} transcript {source} line 3: {kind} block requires a string text payload"
+                );
+                assert_eq!(
+                    parse_session_file_for_export(engine, &path, &frames).err().unwrap(),
+                    expected(&path.display().to_string())
+                );
+                assert_eq!(
+                    parse_session_bytes_for_export(engine, data.as_bytes(), &frames).err().unwrap(),
+                    expected("remote")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_export_rejects_damaged_message_containers_after_a_good_turn() {
+        use serde_json::json;
+        for engine in ["pi", "omp", "claude", "codex"] {
+            let first = export_message(engine, "user", json!("hello"));
+            for content in [json!(123), Value::Null, json!({}), json!([null]),
+                            json!([{"type":123,"text":"lost"}]), json!([{"text":123}])] {
+                let bad = export_message(engine, "assistant", content);
+                let transcript = format!("{first}\n{bad}");
+                let error = parse_session_bytes_for_export(engine, transcript.as_bytes(), &HashSet::new())
+                    .err().expect("damaged visible message must not be skipped");
+                assert!(error.contains("line 2"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_export_leaves_non_message_records_and_non_text_parts_to_the_extractor() {
+        use serde_json::json;
+        for engine in ["pi", "omp", "claude", "codex"] {
+            let (kind, parts, other) = match engine {
+                "codex" => ("input_text", json!([
+                    {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+                ]), json!({"type":"response_item","payload":{"type":"reasoning",
+                    "content":[{"type":"output_text"}],"summary":[{"type":"summary_text","text":"thinking"}]}})),
+                "claude" => ("text", json!([
+                    {"type":"image","source":{"data":"AA==","media_type":"image/png"}},
+                    {"type":"tool_result","content":[{"type":"text"}]}
+                ]), json!({"type":"system","message":{"content":[{"type":"text"}]}})),
+                _ => ("text", json!([
+                    {"type":"image","data":"AA==","mimeType":"image/png"}
+                ]), json!({"type":"message","message":{"role":"toolResult","content":[{"type":"image"}]}})),
+            };
+            let image = export_message(engine, "user", parts);
+            let prompt = export_message(engine, "user", json!([{"type":kind,"text":"hello"}]));
+            let data = format!("{other}\n{image}\n{prompt}");
+            let parsed = parse_session_bytes_for_export(engine, data.as_bytes(), &HashSet::new()).unwrap();
+            assert!(parsed.messages.iter().any(|m| m.text == "hello"), "{engine}");
+            assert!(parsed.messages.iter().any(|m| !m.images.is_empty()), "{engine}");
+        }
+    }
+
+    #[test]
+    fn opencode_tree_rejects_redirected_parts_and_mismatched_ownership() {
+        let (dir, meta) = opencode_fixture();
+        let root = opencode_storage_root(&meta).unwrap();
+        let msg = root.join("message/ses_x/msg_1000.json");
+        let good = std::fs::read(&msg).unwrap();
+        let rejects = || {
+            assert!(parse_session_file_for_export("opencode", &meta, &HashSet::new()).is_err());
+            assert!(scan_summary_file("opencode", &meta, &HashSet::new()).is_err());
+        };
+        for id in ["../part/msg_2000", "msg_2000", r"..\part\msg_2000"] {
+            std::fs::write(&msg, serde_json::json!({"id":id,"role":"user"}).to_string()).unwrap();
+            rejects();
+        }
+        std::fs::write(&msg, good).unwrap();
+        let part = root.join("part/msg_1000/prt_01.json");
+        std::fs::write(&part, r#"{"type":"text","text":"other","sessionID":"ses_other"}"#).unwrap();
+        rejects();
+        let parts = part.parent().unwrap();
+        let moved = dir.join("foreign");
+        std::fs::rename(parts, &moved).unwrap();
+        std::fs::write(moved.join("prt_01.json"), r#"{"type":"text","text":"other"}"#).unwrap();
+        // NTFS junctions need a physical target when TEMP uses a drive alias.
+        let link = dunce::canonicalize(parts.parent().unwrap()).unwrap().join("msg_1000");
+        let physical_target = dunce::canonicalize(&moved).unwrap();
+        assert!(crate::plugins::test_support::create_dir_link(&link, &physical_target));
+        rejects();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_live_tail_refreshes_from_three_to_four_without_duplicates() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(r#"
+            DELETE FROM part WHERE id IN ('prt_02','prt_03');
+            INSERT INTO message VALUES ('m3','ses_db',1700000003000,'{"role":"user"}');
+            INSERT INTO part VALUES ('p3','m3',6,'{"type":"text","text":"next"}');
+            INSERT INTO message VALUES ('m4','ses_db',1700000004000,'{"role":"assistant","time":{"created":1700000004000}}');
+        "#).unwrap();
+        let frames = HashSet::new();
+        let check_history = |expected: &[&str], last_reply: &str| {
+            let parsed = parse_session_file("opencode", &address, &frames).unwrap();
+            assert_eq!(parsed.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), expected);
+            let summary = scan_summary_file("opencode", &address, &frames).unwrap();
+            assert_eq!(summary.message_count, expected.len() as i64);
+            assert_eq!(summary.preview, last_reply);
+        };
+        check_history(&["hello opencode", "done", "next"], "done");
+        assert_eq!(
+            parse_session_file_for_export("opencode", &address, &frames).err().unwrap(),
+            format!("Incomplete OpenCode read {}: missing or invalid message parts", address.display())
+        );
+        conn.execute_batch(r#"INSERT INTO part VALUES ('p4','m4',7,'{"type":"text","text":"final"}')"#).unwrap();
+        check_history(&["hello opencode", "done", "next", "final"], "final");
+        assert_eq!(parse_session_file_for_export("opencode", &address, &frames).unwrap().messages.len(), 4);
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_only_tolerates_a_partless_unfinished_assistant_at_the_end() {
+        let (dir, meta) = opencode_fixture();
+        let storage = opencode_storage_root(&meta).unwrap();
+        let tail = storage.join("message/ses_x/msg_3000.json");
+        let frames = HashSet::new();
+        let reject = || {
+            for error in [
+                parse_session_file("opencode", &meta, &frames).err().unwrap(),
+                scan_summary_file("opencode", &meta, &frames).err().unwrap(),
+            ] {
+                assert!(error.contains("missing or invalid message parts"), "{error}");
+            }
+        };
+        for record in [
+            r#"{"id":"msg_3000","role":"user"}"#,
+            r#"{"id":"msg_3000","role":"assistant","time":{"completed":1700000004000}}"#,
+            r#"{"id":"msg_3000","role":"assistant","finish":"stop"}"#,
+            r#"{"id":"msg_3000","role":"assistant","error":{"name":"aborted"}}"#,
+            r#"{"id":"msg_3000","role":"assistant","time":{"created":1700000000500}}"#,
+        ] {
+            std::fs::write(&tail, record).unwrap();
+            reject();
+        }
+        std::fs::write(&tail, r#"{"id":"msg_3000","role":"assistant"}"#).unwrap();
+        assert_eq!(parse_session_file("opencode", &meta, &frames).unwrap().messages.len(), 4);
+        let parts = storage.join("part/msg_3000");
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::write(parts.join("bad.json"), "{}").unwrap();
+        reject();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_errors_and_incomplete_reads_are_not_empty_sessions() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let missing = scratch.path("opencode.db");
+        let address = super::super::opencode_db_session_path(&missing, "empty");
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        std::fs::write(&missing, "not sqlite").unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for malformed in [r#"{"type":"text"}"#, r#"{"type":"text","text":123}"#] {
+            conn.execute("UPDATE part SET data=?1 WHERE id='prt_05'", [malformed]).unwrap();
+            assert!(parse_session_file("opencode", &address, &HashSet::new())
+                .err().unwrap().contains("text part requires a string"));
+        }
+        conn.execute("UPDATE part SET data='{broken' WHERE id='prt_05'", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).err().unwrap().contains("part JSON"));
+        conn.execute("DELETE FROM part", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).err().unwrap().contains("missing or invalid message parts"));
+        conn.execute("DELETE FROM message", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).unwrap().messages.is_empty());
+        let absent = super::super::opencode_db_session_path(&db, "absent");
+        assert!(parse_session_file("opencode", &absent, &HashSet::new()).is_err());
+        conn.execute("DROP TABLE part", []).unwrap();
+        assert!(parse_session_file("opencode", &address, &HashSet::new()).is_err());
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+        let (dir, meta) = opencode_fixture();
+        let storage = opencode_storage_root(&meta).unwrap();
+        let part = opencode_list_json(&storage.join("part/msg_1000"), MAX_OPENCODE_PARTS_PER_MESSAGE).unwrap();
+        assert!(!part.is_empty());
+        std::fs::write(&part[0], "{broken").unwrap();
+        assert!(parse_session_file("opencode", &meta, &HashSet::new()).is_err());
+        assert!(opencode_list_json(&storage.join("message/ses_x"), 0).is_err());
+        let huge = scratch.path("huge.json");
+        std::fs::write(&huge, r#"{"text":"oversized"}"#).unwrap();
+        assert!(read_json_file(&huge, Some(4)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_sqlite_513_parts_browse_and_scan_succeed_while_export_fails_closed() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_513");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO session(id) VALUES ('ses_513')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, session_id, time_created, data) VALUES ('msg_user', 'ses_513', 1, ?1)",
+            [r#"{"id":"msg_user","role":"user","time":{"created":1}}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part(id, message_id, time_created, data) VALUES ('prt_u0', 'msg_user', 1, ?1)",
+            [r#"{"type":"text","text":"ask"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO message(id, session_id, time_created, data) VALUES ('msg_big', 'ses_513', 2, ?1)",
+            [r#"{"id":"msg_big","role":"assistant","time":{"created":2}}"#],
+        )
+        .unwrap();
+        for i in 0..513 {
+            let pid = format!("prt_{i:04}");
+            let data = serde_json::json!({"type": "text", "text": format!("part-{i}")}).to_string();
+            conn.execute(
+                "INSERT INTO part(id, message_id, time_created, data) VALUES (?1, 'msg_big', ?2, ?3)",
+                rusqlite::params![pid, i as i64 + 1, data],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let summary = scan_summary_file("opencode", &address, &HashSet::new())
+            .expect("sidebar summary must tolerate >512 parts");
+        assert!(summary.message_count >= 2);
+        let parsed = parse_session_file("opencode", &address, &HashSet::new())
+            .expect("history browsing must return bounded history for >512 parts");
+        assert!(parsed.messages.iter().any(|m| m.role == "assistant"));
+        let export_err = parse_session_file_for_export("opencode", &address, &HashSet::new())
+            .err()
+            .expect("strict export must fail closed on >512 parts");
+        assert!(export_err.contains("part budget exceeded"), "{export_err}");
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn normalization_hides_internal_prompt_contributions_from_user_history() {
@@ -4697,10 +5619,7 @@ mod tests {
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("file body")));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4718,12 +5637,44 @@ mod tests {
     #[test]
     fn opencode_scan_summary_from_storage_tree() {
         let (dir, meta) = opencode_fixture();
+        let tool_part = opencode_storage_root(&meta).unwrap().join("part/msg_2000/prt_02.json");
+        let mut tool: Value = serde_json::from_slice(&std::fs::read(&tool_part).unwrap()).unwrap();
+        tool["state"]["output"] = Value::String("x".repeat(270_000));
+        std::fs::write(&tool_part, tool.to_string()).unwrap();
         let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
         assert_eq!(summary.title, "hello opencode");
         assert_eq!(summary.preview, "done");
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        let full = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(full.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_scan_skips_oversized_tree_tool_output_while_export_stays_strict() {
+        let (dir, meta) = opencode_fixture();
+        let tool_part = opencode_storage_root(&meta).unwrap().join("part/msg_2000/prt_02.json");
+        let mut tool: Value = serde_json::from_slice(&std::fs::read(&tool_part).unwrap()).unwrap();
+        tool["state"]["output"] = Value::String("x".repeat(2_100_000));
+        std::fs::write(&tool_part, tool.to_string()).unwrap();
+
+        let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(summary.title, "hello opencode");
+        assert_eq!(summary.preview, "done");
+        assert_eq!(summary.message_count, 4);
+
+        let full = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(full.messages[2].text, "read");
+        assert_eq!(full.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 2_100_000);
+
+        // Scan skips an oversized incomplete part, while export still rejects it.
+        let broken = format!("{{\"type\":\"tool\",\"state\":{{\"output\":\"{}", "x".repeat(2_100_000));
+        std::fs::write(&tool_part, broken).unwrap();
+        let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(summary.message_count, 4);
+        assert!(parse_session_file("opencode", &meta, &HashSet::new()).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4799,7 +5750,9 @@ mod tests {
         let db = dir.join("opencode.db");
         let conn = rusqlite::Connection::open(&db).unwrap();
         conn.execute_batch(
-            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            "CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_db');
+             CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
                 time_created INTEGER NOT NULL, data TEXT NOT NULL);
              CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
                 time_created INTEGER NOT NULL, data TEXT NOT NULL);",
@@ -4871,16 +5824,16 @@ mod tests {
     fn opencode_db_parse_reads_sqlite_rows() {
         let (dir, db) = opencode_db_fixture();
         let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [serde_json::json!({"type":"tool","callID":"c1","tool":"read","state":{"status":"completed","input":{"path":"src/main.rs"},"output":"x".repeat(270_000)}}).to_string()]).unwrap();
+        drop(conn);
         let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
         let roles: Vec<&str> = parsed.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "thinking", "tool", "assistant"]);
         assert_eq!(parsed.messages[0].text, "hello opencode");
         assert_eq!(parsed.messages[2].text, "read");
         assert_eq!(parsed.messages[2].path.as_deref(), Some("src/main.rs"));
-        assert_eq!(
-            parsed.messages[2].result,
-            Some(serde_json::json!("file body"))
-        );
+        assert_eq!(parsed.messages[2].result, Some(serde_json::json!("x".repeat(270_000))));
         let answer = &parsed.messages[3];
         assert_eq!(answer.text, "done");
         assert_eq!(answer.model.as_deref(), Some("claude-sonnet-4-5"));
@@ -4898,6 +5851,91 @@ mod tests {
         assert_eq!(summary.first_ts, Some(1_700_000_000_000));
         assert_eq!(summary.last_ts, Some(1_700_000_001_000));
         assert_eq!(summary.message_count, 4);
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 270_000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_db_rejects_json_identity_redirects_in_scan_and_export() {
+        for (table, data) in [
+            ("message", serde_json::json!({"id": "msg_other", "role": "user"})),
+            ("message", serde_json::json!({"sessionID": "ses_other", "role": "user"})),
+            ("part", serde_json::json!({"id": "prt_other", "type": "text", "text": "wrong"})),
+            ("part", serde_json::json!({"sessionID": "ses_other", "type": "text", "text": "wrong"})),
+            ("part", serde_json::json!({"messageID": "msg_other", "type": "text", "text": "wrong"})),
+        ] {
+            let (dir, db) = opencode_db_fixture();
+            let address = super::super::opencode_db_session_path(&db, "ses_db");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            if table == "message" {
+                conn.execute("UPDATE message SET data=?1 WHERE id='msg_1000'", [data.to_string()]).unwrap();
+            } else {
+                conn.execute("UPDATE part SET data=?1 WHERE id='prt_01'", [data.to_string()]).unwrap();
+            }
+            drop(conn);
+            let export_error = parse_session_file_for_export("opencode", &address, &HashSet::new())
+                .err().expect("mismatched OpenCode JSON identity must fail export");
+            assert!(export_error.contains("does not match"), "{export_error}");
+            let scan_error = scan_summary_file("opencode", &address, &HashSet::new())
+                .err().expect("mismatched OpenCode JSON identity must fail scan");
+            assert!(scan_error.contains("does not match"), "{scan_error}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn opencode_db_checks_part_session_column_even_without_json_ids() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("
+            ALTER TABLE part ADD COLUMN session_id TEXT NOT NULL DEFAULT 'ses_db';
+            UPDATE part SET session_id='ses_other' WHERE id='prt_01';
+        ").unwrap();
+        let frames = HashSet::new();
+        for error in [
+            parse_session_file_for_export("opencode", &address, &frames).err(),
+            scan_summary_file("opencode", &address, &frames).err(),
+            parse_session_file("opencode", &address, &frames).err(),
+        ] {
+            let error = error.expect("cross-session part must not enter history");
+            assert!(error.contains("does not match"), "{error}");
+        }
+        conn.execute("UPDATE part SET session_id='ses_db'", []).unwrap();
+        assert!(parse_session_file_for_export("opencode", &address, &frames).is_ok());
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_db_scan_skips_oversized_tool_output_while_export_stays_strict() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let data = serde_json::json!({"type": "tool", "callID": "c1", "tool": "read",
+            "state": {"status": "completed", "input": {"path": "src/main.rs"},
+            "output": "x".repeat(2_100_000)}}).to_string();
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [&data]).unwrap();
+        drop(conn);
+
+        let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(summary.title, "hello opencode");
+        assert_eq!(summary.preview, "done");
+        assert_eq!(summary.message_count, 4);
+
+        let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(parsed.messages[2].text, "read");
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap().as_str().unwrap().len(), 2_100_000);
+
+        // Scan skips an oversized incomplete part, while export still rejects it.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let broken = format!("{{\"type\":\"tool\",\"state\":{{\"output\":\"{}", "x".repeat(2_100_000));
+        conn.execute("UPDATE part SET data=?1 WHERE id='prt_03'", [&broken]).unwrap();
+        drop(conn);
+        let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(summary.message_count, 4);
+        assert!(parse_session_file("opencode", &address, &HashSet::new())
+            .err().unwrap().contains("part JSON"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
