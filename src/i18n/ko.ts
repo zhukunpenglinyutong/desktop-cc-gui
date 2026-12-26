@@ -982,7 +982,7 @@ export const ko: Messages = {
     fileTreeHideIgnored: "파일 트리에서 Git 무시 파일 숨기기",
     fileTreeHideIgnoredDesc: ".gitignore로 무시된 파일과 폴더(.git 포함)를 숨깁니다. 끄면 흐리게 표시합니다",
     promptSuggestions: "다음 프롬프트 제안",
-    promptSuggestionsDesc: "Claude / Codex 응답 후 다음 프롬프트를 제안합니다. Tab으로 입력, Esc로 숨김. 지원되는 CLI와 제공업체가 필요하며 모델 사용량이 발생할 수 있습니다. 기본 꺼짐.",
+    promptSuggestionsDesc: "Claude / Codex 응답 후 다음 프롬프트를 제안합니다. Tab으로 입력, Esc로 숨김. 지원되는 CLI와 제공업체가 필요하며 모델 사용량이 발생할 수 있습니다. 기본 꺼짐. Claude가 백그라운드 작업을 실행 중이면 다음 Claude 프로세스가 시작될 때 제안 기능이 활성화될 수 있습니다.",
     promptHistory: "기록 자동 완성",
     promptHistoryDesc: "입력 중 Tab으로 기록 제안을 적용하고, 입력란이 비어 있을 때 ↑↓로 기록을 불러옵니다",
     promptHistoryManage: "입력 기록",

@@ -137,6 +137,27 @@ describe("预测旁路与聊天终态隔离", () => {
       useChatStore.setState(original, true);
     }
   });
+  it.each(["compact", "user"] as const)("排队消息出队后保留发送来源 %s", async (source) => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const tab = { engine: "claude", sessionId: "queue", workspacePath: "/ws" };
+    const key = "claude/queue";
+    const runId = "queued-" + source;
+    try {
+      useChatStore.setState({ active: tab, openTabs: [tab], refreshSessionUsage: vi.fn() });
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+      original.queueMessage("/compact", [], { sendSource: source });
+      const queued = useChatStore.getState().bySession[key].queue[0];
+      await original.sendQueuedNow(queued.id, key);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sessionId: tab.sessionId, prompt: "/compact", sendSource: source }),
+      ));
+    } finally {
+      finishRunLifecycle(runId, "completed");
+      useChatStore.setState(original, true);
+    }
+  });
+
   it("插件发送因会话忙被拒绝时不替换用户回合", async () => {
     const { useChatStore } = await import("../store");
     const original = useChatStore.getState();
@@ -155,6 +176,96 @@ describe("预测旁路与聊天终态隔离", () => {
       useChatStore.setState(original, true);
     }
   });
+  describe.each(["claude", "codex"])("%s 发送中的 launch", (engine) => {
+    it.each([true, false])("编辑后不恢复建议，launch 早于回执 (%s)", async (early) => {
+      const { useChatStore } = await import("../store");
+      const original = useChatStore.getState();
+      const tab = { engine, sessionId: "launch-test", workspacePath: "/ws" };
+      const key = engine + "/launch-test";
+      const started = Promise.withResolvers<string>();
+      const receipt = Promise.withResolvers<{ runId: string; sessionId: string }>();
+      vi.mocked(ipc.sendMessage).mockImplementationOnce((request) => {
+        started.resolve(request.runId!);
+        return receipt.promise;
+      });
+      const deps = {
+        set: useChatStore.setState, get: useChatStore.getState, drainQueue: vi.fn(),
+        markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+      };
+      try {
+        useChatStore.setState({ activeEngine: engine, active: tab, openTabs: [tab], refreshSessionUsage: vi.fn() });
+        const sending = useChatStore.getState().send("hi", []);
+        const runId = await started.promise;
+        dismissPromptSuggestion(key);
+        const event = { engine, runId, sessionId: tab.sessionId };
+        const launch = () => handleEngineEvents([
+          { ...event, kind: "launch", seq: 1, data: { model: "test" } },
+        ], deps as never);
+        if (early) launch();
+        receipt.resolve({ runId, sessionId: tab.sessionId });
+        await sending;
+        if (!early) launch();
+        handleEngineEvents([
+          { ...event, kind: "done", seq: 2, data: {} },
+          { ...event, kind: "prompt_suggestion", seq: 3, data: { text: "已忽略" } },
+        ], deps as never);
+        expect(getPromptSuggestion(key)).toBeNull();
+      } finally {
+        useChatStore.setState(original, true);
+      }
+    });
+  });
+
+  it.each(["草稿", "图片", "已有草稿", "已有图片"])("未挂载输入框时清空%s也会使本轮建议失效", async (kind) => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const key = "claude/s1";
+    try {
+      const setContent = (filled: boolean) => {
+        if (kind.endsWith("草稿")) original.setDraft(key, filled ? "prefill" : "");
+        else original.setComposerAttachments(key, filled ? { images: ["img.png"], previews: {}, error: null } : null);
+      };
+      if (kind.startsWith("已有")) setContent(true);
+      beginPromptSuggestionTurn(key, "draft-run");
+      if (!kind.startsWith("已有")) setContent(true);
+      setContent(false);
+      const event = { engine: "claude", sessionId: "s1", runId: "draft-run", seq: 1, data: { text: "旧建议" } };
+      observePromptSuggestion(key, { ...event, kind: "done" });
+      observePromptSuggestion(key, { ...event, kind: "prompt_suggestion" });
+      expect(getPromptSuggestion(key)).toBeNull();
+    } finally {
+      useChatStore.setState(original, true);
+    }
+  });
+
+  it.each([true, false])("回执确认不同的 runId 时按序回放已缓存的完成和预测，已忽略 (%s)", async (dismiss) => {
+    const { useChatStore } = await import("../store");
+    const original = useChatStore.getState();
+    const tab = { engine: "codex", sessionId: "early", workspacePath: "/ws" };
+    const key = "codex/early";
+    const event = { ...tab, runId: "foreign-id-" + dismiss };
+    const deps = {
+      set: useChatStore.setState, get: useChatStore.getState, drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    };
+    try {
+      useChatStore.setState({ active: tab, openTabs: [tab], refreshSessionUsage: vi.fn() });
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        if (dismiss) dismissPromptSuggestion(key);
+        handleEngineEvents([
+          { ...event, kind: "launch", seq: 1, data: { model: "test" } },
+          { ...event, kind: "done", seq: 2, data: {} },
+          { ...event, kind: "prompt_suggestion", seq: 3, data: { text: "继续" } },
+        ], deps as never);
+        return event;
+      });
+      await useChatStore.getState().send("hi", []);
+      expect(getPromptSuggestion(key)).toBe(dismiss ? null : "继续");
+    } finally {
+      useChatStore.setState(original, true);
+    }
+  });
+
   it("等待 beforeTurn 时编辑再清空，发送回执不恢复建议", async () => {
     const { useChatStore } = await import("../store");
     const original = useChatStore.getState();

@@ -119,13 +119,16 @@ export function useComposerActions({
         useMcpPanel.getState().openPanel();
         return;
       }
+      // A bare app command can also reach the CLI via the queue or a new
+      // tab. Keep its source without reclassifying catalog-defined commands.
+      const options = appCommand?.command === "compact" ? { sendSource: "compact" as const } : undefined;
       // A turn is in flight: park the message in the session's queue; the
       // store drains it FIFO when the turn ends.
       if (streaming) {
-        queueMessage(value, images, undefined, active);
+        queueMessage(value, images, options, active);
         return;
       }
-      void send(value, images, undefined, active);
+      void send(value, images, options, active);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t],
   );

@@ -105,43 +105,41 @@ function useGeneralSettingsState() {
   const settingsReadRef = useRef(0);
 
   useEffect(() => {
-    let cancelled = false;
+    const initial = ++settingsReadRef.current;
     generalWrites
       .then(() => ipc.getAppSettings())
       .then((s) => {
-        if (cancelled) return;
+        if (initial !== settingsReadRef.current) return;
         setSettings(s);
         applyTheme(s.theme);
+        setPromptSuggestionsEnabled(s.promptSuggestions === true);
       })
       .catch((e) => {
-        if (!cancelled) setError(String(e));
+        if (initial === settingsReadRef.current) setError(String(e));
       });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
-  // "system" theme follows the OS via a listener bound at the app root
-  // (App.tsx → bindSystemThemeSync), so it works without opening Settings.
-
-  // Another surface (Desktop ↔ Web) changed settings: keep the switch in sync
-  // with the persisted value instead of the stale page snapshot.
-  useEffect(() => {
+    // IPC invalidates before dispatch. A refresh can finish before the page
+    // has its first snapshot. Once mounted, preserve unrelated local edits.
     const onSettingsChanged = () => {
       const read = ++settingsReadRef.current;
       void ipc
-        .refreshAppSettings()
+        .getAppSettings()
         .then((latest) => {
           if (read !== settingsReadRef.current) return;
           setSettings((current) =>
-            current ? { ...current, promptSuggestions: latest.promptSuggestions } : current,
+            current ? { ...current, promptSuggestions: latest.promptSuggestions } : latest,
           );
           setPromptSuggestionsEnabled(latest.promptSuggestions === true);
         })
-        .catch(() => {});
+        .catch((e) => {
+          if (read === settingsReadRef.current) setError(String(e));
+        });
     };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
-    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => {
+      ++settingsReadRef.current;
+      window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    };
   }, []);
 
   // The controls are optimistic. A completed write must not replace newer
@@ -275,21 +273,25 @@ function useGeneralSettingsState() {
   const onPromptSuggestionsChange = async (value: boolean) => {
     if (!settings || promptSuggestionsBusy) return;
     const previous = settings.promptSuggestions;
+    const write = ++settingsReadRef.current;
     setPromptSuggestionsBusy(true);
     setSettings({ ...settings, promptSuggestions: value });
     try {
       await ipc.setPromptSuggestions(value);
-      setPromptSuggestionsEnabled(value);
+      if (write === settingsReadRef.current) setPromptSuggestionsEnabled(value);
       setError(null);
     } catch (e) {
       setError(String(e));
       // 命令可能在写盘成功后才因其它设置校验返回警告；按磁盘实际值同步，
       // 既不让界面停在假状态，也不吞掉原始错误。
+      const read = ++settingsReadRef.current;
       try {
         const actual = await ipc.refreshAppSettings();
+        if (read !== settingsReadRef.current) return;
         setPromptSuggestionsEnabled(actual.promptSuggestions === true);
         setSettings((current) => current && { ...current, promptSuggestions: actual.promptSuggestions });
       } catch (readError) {
+        if (read !== settingsReadRef.current) return;
         setSettings((current) => current ? { ...current, promptSuggestions: previous } : current);
         setPromptSuggestionsEnabled(previous === true);
         setError([String(e), String(readError)].join("\n"));

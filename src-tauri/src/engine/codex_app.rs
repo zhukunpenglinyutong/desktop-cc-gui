@@ -119,6 +119,22 @@ enum Handled {
     Ended,
 }
 
+// Prediction shares framing and cancellation with chat but cannot open
+// approvals, mutate the settled turn or deliver new chat notifications.
+enum PumpTarget<'a> {
+    Chat(&'a TurnCore, &'a mut TurnState, &'a mut TurnView),
+    Prediction(&'a mut (dyn FnMut(&Value) -> Handled + Send)),
+}
+
+impl PumpTarget<'_> {
+    fn handle(&mut self, value: &Value) -> Handled {
+        match self {
+            Self::Chat(core, state, view) => route(core, state, view, value),
+            Self::Prediction(receive) => receive(value),
+        }
+    }
+}
+
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
@@ -225,18 +241,34 @@ impl AppServer {
         expect: Expect<'_>,
         deadline: impl Into<Option<Instant>>,
         killed: &AtomicBool,
-        mut interrupt: Option<&mut TurnStarted>,
+        interrupt: Option<&mut TurnStarted>,
         (core, state, view): (&TurnCore, &mut TurnState, &mut TurnView),
+    ) -> Result<Option<Value>, String> {
+        self.pump_to(
+            label, expect, deadline.into(), killed, interrupt,
+            PumpTarget::Chat(core, state, view),
+        ).await
+    }
+
+    async fn pump_to(
+        &mut self,
+        label: &str,
+        expect: Expect<'_>,
+        deadline: Option<Instant>,
+        killed: &AtomicBool,
+        mut interrupt: Option<&mut TurnStarted>,
+        mut receiver: PumpTarget<'_>,
     ) -> Result<Option<Value>, String> {
         let mut stop_started = None;
         let mut interrupted = false;
-        let deadline: Option<Instant> = deadline.into();
         loop {
             let mut wait_until = deadline;
             if killed.load(Ordering::SeqCst) {
                 // Stop accepting decisions immediately, even while waiting for
                 // the interrupt acknowledgement. Settle expires the cards.
-                view.approvals.take();
+                if let PumpTarget::Chat(_, _, view) = &mut receiver {
+                    view.approvals.take();
+                }
                 // Ordinary handshakes have no turn to settle. Once compact
                 // has been sent, its notification can race both Stop and ack.
                 let Some(target) = interrupt.as_deref() else {
@@ -279,7 +311,10 @@ impl AppServer {
             );
             // A parked request blocks the server, not this pump. Keep reading
             // sibling requests, cancellations and partial lines while waiting.
-            let received = if let Some(approvals) = view.approvals.as_mut() {
+            let received = if let PumpTarget::Chat(
+                core, state, TurnView { approvals: Some(approvals), .. },
+            ) = &mut receiver
+            {
                 // Expiration cannot starve under continuous output. Read any
                 // buffered withdrawals or patch updates before a queued click.
                 // A request arriving before turn/start is acknowledged can be
@@ -339,7 +374,7 @@ impl AppServer {
                 // Stay in this pump once Stop has begun. Returning on an ack
                 // would restart the time budget or send a second interrupt.
                 if !expected || stop_started.is_some() {
-                    let _ = route(core, state, view, &value);
+                    let _ = receiver.handle(&value);
                     continue;
                 }
                 if let Some(error) = value.get("error") {
@@ -361,7 +396,7 @@ impl AppServer {
                     target.observe_start(&value["params"]);
                 }
             }
-            match route(core, state, view, &value) {
+            match receiver.handle(&value) {
                 Handled::Ended => return Ok(None),
                 // Only a request (method + id) expects a response; a
                 // notification that routed to an answer has no peer waiting.
@@ -611,7 +646,19 @@ fn handle_notification(
         // a notification this schema does not know.
         "turn/completed" | "turn/failed" => {
             let turn = params.get("turn");
-            view.prediction_eligible = turn.and_then(|t| t.get("status")).and_then(Value::as_str) == Some("completed");
+            // A late terminal event from a previous turn can share this thread.
+            // Preserve legacy completion without ids, but never predict from it.
+            let completed_id = non_blank(params.pointer("/turn/id"));
+            if let (Some(active), Some(completed)) = (view.turn_id.as_deref(), completed_id) {
+                if active != completed {
+                    return Handled::Ignore;
+                }
+            }
+            view.prediction_eligible = method == "turn/completed"
+                && completed_id.is_some()
+                && completed_id == view.turn_id.as_deref()
+                && non_blank(params.get("threadId")).is_some()
+                && params["turn"]["status"] == "completed";
             let failed = turn
                 .and_then(|turn| turn.get("status"))
                 .and_then(Value::as_str)
@@ -2033,6 +2080,8 @@ async fn handshake_and_turn(
         return Ok(());
     };
     pump_turn_to_end(server, core, state, view, &started, killed).await?;
+    // No approval decisions can be consumed by the prediction pump.
+    view.approvals.take();
     if core.prompt_suggestions
         && view.prediction_eligible
         && !state.saw_error
@@ -2098,8 +2147,9 @@ async fn predict_until(
             settle_prediction_request(value)
         }
     };
-    match server.pump(
-        "prompt prediction", Expect::Reply(&key), Some(deadline), killed, None, &mut receive,
+    match server.pump_to(
+        "prompt prediction", Expect::Reply(&key), Some(deadline), killed, None,
+        PumpTarget::Prediction(&mut receive),
     ).await {
         // 0.175.0 已声明该方法但返回 -32601；只在能力缺失时回退，不对模型错误重试。
         Err(error) if error.starts_with("rpc:-32601:") && enabled() => {
@@ -2117,9 +2167,10 @@ async fn predict_until(
                 settle_prediction_request(value)
             }
         };
-        if server.pump("prompt prediction", Expect::Turn, Some(deadline), killed, None, &mut receive).await.is_err() {
-            return None;
-        }
+        server.pump_to(
+            "prompt prediction", Expect::Turn, Some(deadline), killed, None,
+            PumpTarget::Prediction(&mut receive),
+        ).await.ok()?;
     }
     result.flatten()
 }
@@ -2142,8 +2193,9 @@ async fn request_prediction_sample(
         "stream": false,
     });
     let key = server.request("thread/sample", params).await.ok()?;
-    match server.pump(
-        "prompt sample", Expect::Reply(&key), Some(deadline), killed, None, &mut settle_prediction_request,
+    match server.pump_to(
+        "prompt sample", Expect::Reply(&key), Some(deadline), killed, None,
+        PumpTarget::Prediction(&mut settle_prediction_request),
     ).await {
         Ok(Some(result)) if result.get("sourceTurnId").and_then(Value::as_str) == Some(turn) => {
             super::prompt_suggestions::normalize(result.get("text").and_then(Value::as_str))
@@ -5166,9 +5218,70 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
 
     #[tokio::test]
+    async fn prediction_requires_completion_of_the_current_turn() {
+        let (core, _, emitter) = test_core();
+        let mut state = TurnState::new(Some("s".into()));
+        let mut view = TurnView {
+            thread_id: Some("s".into()),
+            turn_id: Some("current".into()),
+            ..Default::default()
+        };
+        for status in ["completed", "failed"] {
+            let old = json!({"method":"turn/completed","params":{
+                "threadId":"s","turn":{"id":"old","status":status}
+            }});
+            assert!(matches!(route(&core, &mut state, &mut view, &old), Handled::Ignore));
+            assert!(!view.prediction_eligible);
+        }
+        assert!(flushed(&core, &emitter).is_empty());
+        let missing_id = json!({"method":"turn/completed","params":{
+            "threadId":"s","turn":{"status":"completed"}
+        }});
+        assert!(matches!(route(&core, &mut state, &mut view, &missing_id), Handled::Ended));
+        assert!(!view.prediction_eligible);
+        let current = json!({"method":"turn/completed","params":{
+            "threadId":"s","turn":{"id":"current","status":"completed"}
+        }});
+        assert!(matches!(route(&core, &mut state, &mut view, &current), Handled::Ended));
+        assert!(view.prediction_eligible);
+    }
+
+    #[tokio::test]
+    async fn codex_prediction_revocation_is_final_for_an_active_turn() {
+        let (mut core, registry, emitter) = test_core();
+        core.prompt_suggestions = true;
+        registry.allow_prompt_suggestions(&core.run_id, true);
+        let mut state = TurnState::new(Some("s".into()));
+        registry.cancel_predictions();
+        // Opening the setting again must only affect later sends.
+        registry.allow_prompt_suggestions("next", true);
+        assert!(!core.complete_for_prediction(&mut state, None));
+        assert!(state.saw_done);
+        core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "done");
+    }
+
+    #[tokio::test]
+    async fn prediction_settles_pending_questions_before_done() {
+        let (mut core, registry, emitter) = test_core();
+        core.prompt_suggestions = true;
+        registry.allow_prompt_suggestions(&core.run_id, true);
+        let old = registry.get(&core.run_id).unwrap();
+        old.questions.lock().unwrap().insert("card".into(), json!({}));
+        let mut state = TurnState::new(Some("s".into()));
+        assert!(core.complete_for_prediction(&mut state, None));
+        assert!(old.questions.lock().unwrap().is_empty());
+        let events = flushed(&core, &emitter);
+        assert_eq!(events.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["question_settled", "done"]);
+    }
+
+    #[tokio::test]
     async fn prediction_cleanup_leaves_the_next_turn_questions_intact() {
         let (mut core, registry, _) = test_core();
         core.prompt_suggestions = true;
+        registry.allow_prompt_suggestions(&core.run_id, true);
         let old = registry.get(&core.run_id).unwrap();
         let mut state = TurnState::new(Some("session".into()));
         assert!(core.complete_for_prediction(&mut state, None));

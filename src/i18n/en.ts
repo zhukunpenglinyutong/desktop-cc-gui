@@ -1038,7 +1038,7 @@ export const en: Messages = {
     fileTreeHideIgnoredDesc:
       "Hide files and folders ignored by .gitignore (including .git); when off they are shown faded",
     promptSuggestions: "Next prompt suggestions",
-    promptSuggestionsDesc: "Predict the next prompt after Claude / Codex finishes. Tab inserts; Esc dismisses. Requires a supported CLI and provider and may use model quota. Off by default.",
+    promptSuggestionsDesc: "Predict the next prompt after Claude / Codex finishes. Tab inserts; Esc dismisses. Requires a supported CLI and provider and may use model quota. Off by default. If Claude has background tasks, enabling suggestions may take effect when the next Claude process starts.",
     promptHistory: "History completion",
     promptHistoryDesc:
       "Tab accepts a history suggestion while typing; ↑↓ recall history when the input is empty",

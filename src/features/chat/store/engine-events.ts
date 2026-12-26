@@ -2290,8 +2290,15 @@ export function handleEngineEvents(
   for (const event of events) {
     // 预测是完成后的旁路信息，不重新登记运行、不触发插件回合或消息持久化。
     if (event.kind === "prompt_suggestion") {
+      if (stoppingRuns.has(event.runId) || interruptingRunTerminals.has(event.runId)) continue;
+      // A legacy host may choose a different run id. Do not let its suggestion
+      // overtake a buffered Done before the send receipt identifies the owner.
+      if (bufferedEarlyEvents.has(event.runId)) {
+        bufferEarlyEvent(event);
+        continue;
+      }
       const settled = settledRuns.get(event.runId);
-      if (!interruptingRunTerminals.has(event.runId) && settled?.kind !== "error") {
+      if (settled?.kind !== "error") {
         const key =
           runRouting.get(event.runId) ??
           settled?.evictedKey ??

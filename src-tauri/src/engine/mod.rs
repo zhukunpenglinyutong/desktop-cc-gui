@@ -1326,6 +1326,7 @@ async fn deliver_to_idle_followup(
     parked: &Arc<registry::AwaitingFollowup>,
     run_id: &str,
     payload: Option<String>,
+    prediction_generation: Option<u64>,
 ) -> Result<bool, String> {
     let stdin = match registry.get(&parked.run_id).and_then(|entry| entry.stdin) {
         Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
@@ -1338,6 +1339,7 @@ async fn deliver_to_idle_followup(
         .ok_or("CCGUI_FOLLOWUP_CHANGED")?;
     sender
         .send(registry::FollowupRequest {
+            prediction_generation,
             run_id: run_id.to_string(),
             payload,
             stdin,
@@ -1436,13 +1438,9 @@ async fn send_reserved(
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    let generation = state.processes.prediction_generation();
     let prompt_suggestions = wsl_tp.is_none()
         && prompt_suggestions::enabled_for(&engine, &launch.req, user_chat && Arc::ptr_eq(&sink, &state.sink));
-    if prompt_suggestions && engine == "claude" {
-        if let Some(payload) = launch.built.stdin_payload.take() {
-            launch.built.stdin_payload = Some(prompt_suggestions::claude_payload(&payload));
-        }
-    }
     let followup =
         (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
             workspace: launch.req.workspace.clone(),
@@ -1459,20 +1457,19 @@ async fn send_reserved(
         } else {
             None
         };
-        let sent = deliver_to_idle_followup(&state.processes, &waiting, &run_id, payload).await;
+        let sent = deliver_to_idle_followup(
+            &state.processes,
+            &waiting,
+            &run_id,
+            payload,
+            followup_prompt_suggestions(&waiting, prompt_suggestions).then_some(generation),
+        ).await;
         if !matches!(sent, Ok(false)) {
             cleanup_staged_files(&launch.built.cleanup_files);
             if let Some(restore) = &launch.built.mcp_restore {
                 restore.restore();
             }
             sent?;
-            // The reader switches this follow-up to `run_id`, but the CLI
-            // itself keeps the prediction capability it was launched with.
-            // Gate this turn on both the explicit user send and that capability.
-            state.processes.allow_prompt_suggestions(
-                &run_id,
-                followup_prompt_suggestions(&waiting, prompt_suggestions),
-            );
             return Ok(SendResult {
                 run_id,
                 session_id: launch.req.session_id,
@@ -1507,7 +1504,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             Some(spec),
-            false,
+            None,
         )
         .await;
     }
@@ -1576,7 +1573,7 @@ async fn send_reserved(
             killed,
             reader_abort,
             None,
-            prompt_suggestions,
+            prompt_suggestions.then_some(generation),
         )
         .await;
     }
@@ -1724,6 +1721,21 @@ async fn send_reserved(
         }
     };
 
+    // Only a fresh Claude process receives initialize. A reused process above
+    // receives exactly one user frame, even when the setting changed.
+    let prompt_suggestions = if engine == "claude" {
+        let enabled = state.processes.activate_prediction(
+            &run_id,
+            (prompt_suggestions && launch.built.stdin_payload.is_some()).then_some(generation),
+        );
+        if enabled {
+            launch.built.stdin_payload = launch.built.stdin_payload
+                .map(|payload| prompt_suggestions::claude_payload(&payload));
+        }
+        enabled
+    } else {
+        prompt_suggestions
+    };
     let kept_stdin = spawn_stdin_writer(
         &mut child,
         launch.built.stdin_payload,
@@ -1833,9 +1845,6 @@ async fn send_reserved(
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
-    if engine == "claude" {
-        state.processes.allow_prompt_suggestions(&run_id, prompt_suggestions);
-    }
     let reader = tokio::spawn(run_process_reader(
         stdout,
         ctx,
@@ -1911,7 +1920,7 @@ async fn send_host_stream(
     killed: Arc<std::sync::atomic::AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
-    prompt_suggestions: bool,
+    prediction_generation: Option<u64>,
 ) -> Result<SendResult, String> {
     let pid = next_virtual_pid();
     let entry = ChildEntry {
@@ -1930,10 +1939,9 @@ async fn send_host_stream(
         // preassigned id): interrupt by conversation session id must route.
         state.processes.insert_alias(session_id.to_string(), entry);
     }
-    if engine == "claude" {
-        state.processes.allow_prompt_suggestions(&run_id, prompt_suggestions);
-    }
 
+    let prompt_suggestions = engine == "codex"
+        && state.processes.activate_prediction(&run_id, prediction_generation);
     let core = TurnCore {
         prompt_suggestions,
         sink,
@@ -3714,6 +3722,7 @@ mod retry_lifecycle_tests {
     async fn prompt_suggestion_arrives_after_done_without_reopening_the_turn() {
         let emitter = Arc::new(CollectingEmitter::default());
         let registry = Arc::new(ProcessRegistry::default());
+        reserve_chat_run(&registry, "claude", None, "prediction-run", false, None).unwrap();
         registry.allow_prompt_suggestions("prediction-run", true);
         let core = TurnCore {
             prompt_suggestions: true,
@@ -3744,6 +3753,7 @@ mod retry_lifecycle_tests {
         ] {
             let emitter = Arc::new(CollectingEmitter::default());
             let registry = Arc::new(ProcessRegistry::default());
+            reserve_chat_run(&registry, "claude", None, "prediction-run", false, None).unwrap();
             registry.allow_prompt_suggestions("prediction-run", true);
             let core = TurnCore {
                 prompt_suggestions: true,
@@ -3773,6 +3783,7 @@ mod retry_lifecycle_tests {
         for (enabled, failed) in [(false, false), (true, true)] {
             let emitter = Arc::new(CollectingEmitter::default());
             let registry = Arc::new(ProcessRegistry::default());
+            reserve_chat_run(&registry, "claude", None, "prediction-run", false, None).unwrap();
             if enabled {
                 registry.allow_prompt_suggestions("prediction-run", true);
             }
@@ -3862,7 +3873,7 @@ mod retry_lifecycle_tests {
         assert!(registry.take_awaiting_followup(&parked).is_none());
         core.dispatch_event(&mut state, EngineEvent::Delta("later".to_string()));
         assert!(state.followup_deadline.is_none());
-        let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into())).await;
+        let send = deliver_to_idle_followup(&registry, &parked, "new", Some("late".into()), None).await;
         assert_eq!(send.unwrap_err(), "CCGUI_FOLLOWUP_CHANGED");
         assert!(
             registry.awaiting_followup("s-1").is_none(),
@@ -4473,7 +4484,7 @@ mod retry_lifecycle_tests {
     ) -> Result<bool, String> {
         let registry = Arc::clone(&ctx.core.registry);
         let parked = registry.awaiting_followup("session").unwrap();
-        let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
+        let send = deliver_to_idle_followup(&registry, &parked, "new", payload, None);
         let accept = async {
             let request = state.followup_rx.take().unwrap().await.unwrap();
             let mut request = reader::stage_claude_frame(request).await;
@@ -4594,7 +4605,7 @@ mod retry_lifecycle_tests {
                 .unwrap()
                 .lock_owned()
                 .await;
-            let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()));
+            let send = deliver_to_idle_followup(registry, &parked, "new", Some("stale".into()), None);
             tokio::pin!(send);
             tokio::select! {
                 biased;

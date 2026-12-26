@@ -487,13 +487,25 @@ describe("General section rows", () => {
     container.remove();
     await mount({ promptSuggestions: true });
     seedSuggestion();
-    refreshAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: false });
+    getAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: false });
     await act(async () => {
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
       await Promise.resolve();
     });
     expect(predictionSwitch().checked).toBe(false);
     expect(getPromptSuggestion("claude/s1")).toBeNull();
+  });
+
+  it.each([true, false])("设置首读晚于跨端刷新时保留最新开关 (%s)", async (enabled) => {
+    await act(async () => root.unmount());
+    container.remove();
+    const initial = Promise.withResolvers<AppSettings>();
+    getAppSettings.mockReturnValueOnce(initial.promise);
+    await mount();
+    getAppSettings.mockResolvedValueOnce({ ...SETTINGS, promptSuggestions: enabled });
+    await act(async () => { window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT)); });
+    await act(async () => initial.resolve({ ...SETTINGS, promptSuggestions: !enabled }));
+    expect(predictionSwitch().checked).toBe(enabled);
   });
 
   it("设置回读乱序时丢弃较早的开关结果", async () => {
@@ -506,7 +518,7 @@ describe("General section rows", () => {
     let resolveNew!: (value: unknown) => void;
     const oldRead = new Promise<unknown>((resolve) => { resolveOld = resolve; });
     const newRead = new Promise<unknown>((resolve) => { resolveNew = resolve; });
-    refreshAppSettings
+    getAppSettings
       .mockImplementationOnce(() => oldRead as never)
       .mockImplementationOnce(() => newRead as never);
     await act(async () => {

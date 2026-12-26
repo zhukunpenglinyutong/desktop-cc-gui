@@ -794,6 +794,7 @@ export function createMessagingActions(
     }));
     void sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
+      sendSource: head.sendSource,
     });
   }
 
@@ -1120,6 +1121,7 @@ export function createMessagingActions(
                   text,
                   images,
                   queuedAt: Date.now(),
+                  sendSource: options?.sendSource,
                   computerUse: options?.computerUse === true,
                 },
               ],

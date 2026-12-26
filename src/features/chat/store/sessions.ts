@@ -950,10 +950,10 @@ export function createSessionActions(
       // so another window or Web client cannot leave the cache showing a
       // suggestion after the user turned the feature off.
       const onSettingsChanged = () => {
-        settingsRefreshSeq += 1;
-        const read = settingsRefreshSeq;
+        const read = ++settingsRefreshSeq;
+        // IPC invalidates before dispatch. Share the new read with Settings.
         void ipc
-          .refreshAppSettings()
+          .getAppSettings()
           .then((settings) => {
             if (read !== settingsRefreshSeq) return;
             setPromptSuggestionsEnabled(settings.promptSuggestions === true);
@@ -972,6 +972,7 @@ export function createSessionActions(
         window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
       );
       const request = ++listRequest;
+      const initialSettingsRead = ++settingsRefreshSeq;
       const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
         ipc.listWorkspaces().catch(() => [] as Workspace[]),
         ipc.listSessions().catch(() => [] as SessionMeta[]),
@@ -1070,7 +1071,9 @@ export function createSessionActions(
           alwaysShowReplyDetails: settings.alwaysShowReplyDetails ?? false,
           wideLayout: settings.chatWideLayout ?? false,
         });
-        setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+        if (initialSettingsRead === settingsRefreshSeq) {
+          setPromptSuggestionsEnabled(settings.promptSuggestions === true);
+        }
       }
       await Promise.resolve(ipc.getCliConfig?.())
         .then((config) => {

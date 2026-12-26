@@ -88,6 +88,43 @@ describe("app settings cache", () => {
     }
   });
 
+  it("shares the handled disconnect rejection and allows a retry", async () => {
+    invoke.mockRejectedValueOnce(new Error("web bridge disconnected"));
+    const refresh = ipc.refreshAppSettings();
+    const cached = ipc.getAppSettings();
+    await expect(refresh).rejects.toThrow("web bridge disconnected");
+    expect(cached).toBe(refresh);
+    invoke.mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    await expect(ipc.getAppSettings()).resolves.toMatchObject({ promptSuggestions: false });
+  });
+
+  it.each(["initial", "refresh"])("a failed older %s read cannot evict a newer cache", async (kind) => {
+    const old = Promise.withResolvers<unknown>();
+    invoke.mockReturnValueOnce(old.promise).mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    const first = kind === "initial" ? ipc.getAppSettings() : ipc.refreshAppSettings();
+    const latest = ipc.refreshAppSettings();
+    await latest;
+    old.reject(new Error("disconnected"));
+    await expect(first).rejects.toThrow("disconnected");
+    expect(ipc.getAppSettings()).toBe(latest);
+  });
+
+  it.each(["initial", "refresh"])("a superseded %s read follows multiple overlapping refreshes", async (kind) => {
+    const a = Promise.withResolvers<unknown>();
+    const b = Promise.withResolvers<unknown>();
+    invoke.mockReturnValueOnce(a.promise).mockReturnValueOnce(b.promise)
+      .mockResolvedValueOnce(settings({ promptSuggestions: false }));
+    const first = kind === "initial" ? ipc.getAppSettings() : ipc.refreshAppSettings();
+    const second = ipc.refreshAppSettings();
+    a.resolve(settings({ promptSuggestions: true }));
+    await Promise.resolve();
+    const third = await ipc.refreshAppSettings();
+    b.resolve(settings({ promptSuggestions: true }));
+    expect(await first).toBe(third);
+    expect(await second).toBe(third);
+    expect(await ipc.getAppSettings()).toBe(third);
+  });
+
   it("drops a stale settings read that finishes after a newer refresh", async () => {
     let resolveOld!: (value: unknown) => void;
     let resolveNew!: (value: unknown) => void;

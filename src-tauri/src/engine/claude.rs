@@ -566,7 +566,7 @@ impl ClaudeEngine {
                         .and_then(Value::as_str)
                         != Some("success")
                 {
-                    out.push(EngineEvent::PromptSuggestion(None));
+                    out.push(EngineEvent::PromptSuggestionInitRejected);
                 }
             }
             "result" => {
@@ -1210,7 +1210,7 @@ mod tests {
             engine.parse_line(&serde_json::json!({
                 "type": "control_response", "response": { "request_id": request_id, "subtype": subtype }
             }).to_string(), &mut events);
-            assert!(!events.iter().any(|e| matches!(e, EngineEvent::PromptSuggestion(_))));
+            assert!(!events.iter().any(|e| matches!(e, EngineEvent::PromptSuggestionInitRejected)));
         }
     }
 

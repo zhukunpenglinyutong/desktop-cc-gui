@@ -226,6 +226,8 @@ pub(crate) struct TurnState {
     prompt_suggestion_received: bool,
     /// CLI 拒绝初始化能力或本地无模型回合（num_turns == 0）时置位，Done 后直接关闭 stdin。
     prompt_suggestion_disabled: bool,
+    /// Unlike a local command, an initialization error applies to all turns on this pipe.
+    prediction_init_rejected: bool,
     /// 预测超时主动收敛时置位，避免把随后终止进程导致的非零退出误报为 engine stderr 警告。
     prompt_suggestion_expired: bool,
     pub(super) followup_deadline: Option<tokio::time::Instant>,
@@ -256,6 +258,7 @@ impl TurnState {
             prompt_suggestion_deadline: None,
             prompt_suggestion_received: false,
             prompt_suggestion_disabled: false,
+            prediction_init_rejected: false,
             prompt_suggestion_expired: false,
             followup_deadline: None,
             followup_rx: None,
@@ -578,12 +581,10 @@ impl TurnCore {
             }));
     }
 
-    /// Claude 的预测权限按回合存于 registry：关闭开关、插件/自动发送都会清掉
+    /// Claude / Codex 的预测权限按回合存于 registry：关闭开关、插件/自动发送都会清掉
     /// 本 run 的门控，而进程本身仍可继续完成正常回复或后台任务。
     fn prompt_suggestions_active(&self) -> bool {
-        self.prompt_suggestions
-            && (self.engine_id != "claude"
-                || self.registry.prompt_suggestions_allowed(&self.run_id))
+        self.prompt_suggestions && self.registry.prompt_suggestions_allowed(&self.run_id)
     }
 
     pub(crate) fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
@@ -591,6 +592,12 @@ impl TurnCore {
     }
 
     pub(crate) fn complete_for_prediction(&self, state: &mut TurnState, usage: Option<Value>) -> bool {
+        // A completed Codex turn can no longer consume question answers.
+        // Settle cards and wake pending answer IPCs before the auxiliary wait.
+        for request_id in self.registry.take_questions(&self.run_id) {
+            self.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
+        }
+        self.registry.settle_pending_rpc_replies(&self.run_id);
         let session_id = state.native_session_id.clone();
         let parked = self.registry.park_prediction(&self.engine_id, &self.run_id, session_id.as_deref());
         self.dispatch(state, EngineEvent::Done { session_id, usage }, parked);
@@ -642,21 +649,22 @@ impl TurnCore {
                 id,
                 &self.run_id,
                 prefs.clone(),
-                self.prompt_suggestions,
+                self.prompt_suggestions && !state.prediction_init_rejected,
             ));
         }
     }
 
     fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
+        let prediction_event = matches!(
+            event,
+            EngineEvent::PromptSuggestion(_) | EngineEvent::PromptSuggestionInitRejected
+        );
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
         // revive a settled run. Late identity announcements and card settlements
         // still belong to this turn and must reach attached clients.
         if (state.saw_done || state.saw_error)
-            && !matches!(
-                event,
-                EngineEvent::PromptSuggestion(_) if self.prompt_suggestions_active() && state.saw_done && !state.saw_error
-            )
+            && !(prediction_event && state.saw_done && !state.saw_error)
             && !matches!(event,
                 EngineEvent::SessionId(_)
                     | EngineEvent::QuestionSettled { .. }
@@ -690,7 +698,7 @@ impl TurnCore {
         }
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
-        if !matches!(event, EngineEvent::PromptSuggestion(_)) {
+        if !prediction_event {
             super::activity::observe(&self.run_id, &self.engine_id, &event);
         }
         // The CLI's follow-up turn (after a background task) streams under a
@@ -716,11 +724,18 @@ impl TurnCore {
             self.registry.clear_awaiting_followup(&self.run_id);
         }
         match event {
+            EngineEvent::PromptSuggestionInitRejected => {
+                state.prediction_init_rejected = true;
+                self.dispatch_event(state, EngineEvent::PromptSuggestion(None));
+            }
             EngineEvent::PromptSuggestion(text) => {
                 if !state.saw_done && !state.saw_error && text.is_none() {
                     state.prompt_suggestion_disabled = true;
                 } else if self.prompt_suggestions_active() && state.saw_done && !state.saw_error
                     && !state.prompt_suggestion_disabled && !state.prompt_suggestion_received
+                    && self.registry.prediction(&self.run_id).is_some_and(|entry| {
+                        !entry.killed.load(std::sync::atomic::Ordering::SeqCst)
+                    })
                 {
                     state.prompt_suggestion_received = true;
                     state.push(&self.sink, &self.run_id, &self.engine_id, "prompt_suggestion", serde_json::json!({ "text": text }));
@@ -1271,7 +1286,7 @@ impl TurnCore {
                     // The CLI's self-started follow-up is not an explicit
                     // user send. Revoke this run's prediction gate now so a
                     // late suggestion cannot ride the previous user turn.
-                    self.registry.allow_prompt_suggestions(&self.run_id, false);
+                    self.registry.activate_prediction(&self.run_id, None);
                     if !keep_stdin {
                         self.park_input(state);
                     }
@@ -1682,6 +1697,13 @@ pub(super) async fn accept_claude_turn(
     let pending = state.pending_background_tasks;
     super::activity::end(&ctx.core.run_id);
     crate::mcp::mark_run_ended(&ctx.core.run_id);
+    // The reader owns the switch. No late send receipt can re-grant a
+    // generation revoked while the previous process was receiving the frame.
+    ctx.core.prompt_suggestions &= !state.prediction_init_rejected;
+    registry.activate_prediction(
+        &entry.run_id,
+        request.prediction_generation.filter(|_| ctx.core.prompt_suggestions),
+    );
     ctx.core.run_id = entry.run_id.clone();
     ctx.killed = Arc::clone(&entry.killed);
     ctx.preassigned_session_id = Some(session);
@@ -1995,7 +2017,7 @@ pub(crate) async fn run_process_reader(
             continue;
         }
         state.saw_any_output = true;
-        if !(ctx.core.prompt_suggestions_active() && state.saw_done) {
+        if !(state.saw_done && ctx.core.prompt_suggestions_active()) {
             super::activity::output(&ctx.core.run_id, &ctx.core.engine_id);
         }
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
@@ -2876,6 +2898,39 @@ mod terminal_event_tests {
     }
 
     #[tokio::test]
+    async fn stopped_prediction_cannot_park_or_forward_buffered_text() {
+        for before_done in [true, false] {
+            let registry = Arc::new(ProcessRegistry::default());
+            insert_prediction_run(&registry, "stopped");
+            registry.allow_prompt_suggestions("stopped", true);
+            let collector = Arc::new(Collector::default());
+            let core = TurnCore {
+                prompt_suggestions: true,
+                sink: event_sink::EventSink::new(collector.clone()),
+                registry: Arc::clone(&registry),
+                engine_id: "claude".into(),
+                run_id: "stopped".into(),
+                db: None,
+                followup: None,
+            };
+            let mut state = TurnState::new(None);
+            if before_done {
+                assert!(registry.kill("stopped"));
+            }
+            core.dispatch_event(&mut state, EngineEvent::Done { session_id: None, usage: None });
+            assert_eq!(state.prompt_suggestion_deadline.is_some(), !before_done);
+            if !before_done {
+                assert!(registry.kill("stopped"));
+            }
+            core.dispatch_event(&mut state, EngineEvent::PromptSuggestion(Some("late".into())));
+            core.sink.flush();
+            let events = collector.0.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["kind"], "done");
+        }
+    }
+
+    #[tokio::test]
     async fn background_followup_revokes_prediction_gate_before_self_resume() {
         let registry = Arc::new(ProcessRegistry::default());
         registry.allow_prompt_suggestions("bg-resume", true);
@@ -3433,6 +3488,7 @@ mod plan_dispatch_tests {
         let guard = Arc::clone(&stdin).lock_owned().await;
         let (reply, _rx) = tokio::sync::oneshot::channel();
         let request = super::super::registry::FollowupRequest {
+            prediction_generation: None,
             run_id: "r-timeout".into(),
             payload: Some("x".repeat(512 * 1024)),
             stdin: Some(guard),

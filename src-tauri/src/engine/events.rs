@@ -11,6 +11,8 @@ pub enum EngineEvent {
     Delta(String),
     /// 回合完成后的原生预测；None 表示不支持、超时或没有建议，不是聊天失败。
     PromptSuggestion(Option<String>),
+    /// The CLI rejected this process's one-time capability negotiation.
+    PromptSuggestionInitRejected,
     /// Reasoning/thinking delta (append).
     Thinking(String),
     /// A completed message block (role, text). `path` carries the target

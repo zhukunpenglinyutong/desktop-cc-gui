@@ -1329,9 +1329,6 @@ export interface CliUpdatePlan {
 // Shared in-flight/cached app-settings promise: startup, the settings page
 // and the chat store all read the same settings, so fetch once.
 let settingsPromise: Promise<AppSettings> | null = null;
-let settingsReadSeq = 0;
-let latestSettings: AppSettings | undefined;
-const settingsReads = new Map<number, Promise<AppSettings>>();
 // Every persisted settings change broadcasts this event; drop the shared cache
 // and notify in-window subscribers (prompt-suggestion cache, open settings UI)
 // so a later read-modify-write cannot resurrect pre-write values.
@@ -1360,42 +1357,21 @@ void listen<boolean>("dsh-host://changed", (event) => {
 });
 
 function fetchAppSettings(): Promise<AppSettings> {
-  return (settingsPromise ??= invoke<AppSettings>("get_app_settings").catch((e) => {
-    // Allow retry after a failed fetch instead of caching the rejection.
-    settingsPromise = null;
-    throw e;
-  }));
+  return settingsPromise ?? fetchLatestAppSettings();
 }
 
-/** Read uncached settings, discarding a result superseded by a newer read. */
+/** Initial reads and refreshes share one ordered chain. A superseded read
+ * follows the newer wrapped promise, even if that read is superseded too. */
 function fetchLatestAppSettings(): Promise<AppSettings> {
-  const id = ++settingsReadSeq;
-  const read = invoke<AppSettings>("get_app_settings");
-  settingsReads.set(id, read);
-  const latest = (async () => {
-    let value: AppSettings;
-    try {
-      value = await read;
-    } finally {
-      settingsReads.delete(id);
-    }
-    if (id === settingsReadSeq) {
-      latestSettings = value;
-      return value;
-    }
-    // An older request resolved after a newer refresh started. Wait for the
-    // newer snapshot so callers never apply a stale prompt-suggestions value.
-    const newer = settingsReads.get(settingsReadSeq);
-    return newer ? newer.catch(() => value) : (latestSettings ?? value);
-  })();
-  settingsPromise = latest.then(
-    (value) => value,
+  const read: Promise<AppSettings> = invoke<AppSettings>("get_app_settings").then(
+    (value) => settingsPromise === read ? value : fetchAppSettings(),
     (error) => {
-      settingsPromise = null;
+      if (settingsPromise === read) settingsPromise = null;
       throw error;
     },
   );
-  return latest;
+  settingsPromise = read;
+  return read;
 }
 
 // ---- pi-family (pi/omp) provider auth & custom providers (供应商认证) ----

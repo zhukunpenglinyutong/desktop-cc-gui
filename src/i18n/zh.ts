@@ -1003,7 +1003,7 @@ export const zh = {
     fileTreeHideIgnoredDesc:
       "隐藏被 .gitignore 忽略的文件和文件夹（含 .git）；关闭时以浅色显示",
     promptSuggestions: "下一句预测",
-    promptSuggestionsDesc: "Claude / Codex 回复完成后预测下一句；Tab 填入，Esc 忽略。需要受支持的 CLI 与渠道，可能消耗模型额度。默认关闭。",
+    promptSuggestionsDesc: "Claude / Codex 回复完成后预测下一句；Tab 填入，Esc 忽略。需要受支持的 CLI 与渠道，可能消耗模型额度。默认关闭。若 Claude 正在执行后台任务，开启预测可能要等到下次启动 Claude 进程才生效。",
     promptHistory: "历史输入补全",
     promptHistoryDesc:
       "输入时按 Tab 接受历史补全建议；输入框为空时按 ↑↓ 翻阅历史",

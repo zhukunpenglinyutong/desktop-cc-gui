@@ -88,6 +88,19 @@ describe("原生下一句建议", () => {
     },
   );
 
+  it.each([true, false])("发送交接时旧后台回合自行恢复，回执仍绑定用户回合 (已忽略 %s)", (dismissed) => {
+    const key = "claude/s1";
+    beginPromptSuggestionTurn(key, "new", false, true);
+    if (dismissed) dismissPromptSuggestion(key);
+    beginPromptSuggestionTurn(key, "background", true);
+    observePromptSuggestion(key, event("done", "background"));
+    bindPromptSuggestionRun("new", "new", key);
+    beginPromptSuggestionTurn(key, "new");
+    observePromptSuggestion(key, event("done", "new"));
+    observePromptSuggestion(key, event("prompt_suggestion", "new", "用户回合"));
+    expect(getPromptSuggestion(key)).toBe(dismissed ? null : "用户回合");
+  });
+
   it("等待回执的发送未忽略时，恢复回合仍正常显示建议", () => {
     beginPromptSuggestionTurn("claude/s1", "pending-send", false, true);
     beginPromptSuggestionTurn("claude/s1", "run-2", true);
