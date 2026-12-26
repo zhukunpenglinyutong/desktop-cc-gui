@@ -164,7 +164,7 @@ import {
   FONT_CHANGE_EVENT,
 } from "@/features/settings/font";
 import { applyInterfaceTypography } from "@/features/settings/interface-typography";
-import { clearTerminalSessionState, markTerminalClosed } from "./sessions";
+import { clearTerminalSessionState, markTerminalClosed, openTerminalSession } from "./sessions";
 
 void i18n;
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -481,5 +481,31 @@ describe("TerminalView wiring", () => {
       [ID, "x", "pty-1"],
       [ID, "x", "pty-1"],
     ]);
+  });
+
+  it("does not deliver queued bytes to a script that replaced their original shell", async () => {
+    await mount();
+    const blocked = Promise.withResolvers<void>();
+    ipcMocks.terminalWrite.mockImplementationOnce(() => blocked.promise);
+    const term = xtermMocks.instances[0];
+    await act(async () => { term.emitData("first"); });
+    expect(ipcMocks.terminalWrite).toHaveBeenCalledOnce();
+    await act(async () => { term.emitData("old input\r"); });
+    markTerminalClosed(ID, "pty-1");
+    ipcMocks.terminalOpen.mockResolvedValueOnce({ instanceId: "pty-2", host: null });
+    await openTerminalSession({ id: ID, cwd: CWD, cols: 80, rows: 24 });
+    await act(async () => { term.emitData("new"); blocked.resolve(); });
+    await flush();
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([
+      [ID, "first", "pty-1"], [ID, "new", "pty-2"],
+    ]);
+  });
+
+  it("opens after EOF before sending input, never writing without an instance", async () => {
+    await mount();
+    markTerminalClosed(ID, "pty-1");
+    ipcMocks.terminalOpen.mockResolvedValueOnce({ instanceId: "pty-2", host: null });
+    await act(async () => { xtermMocks.instances[0].emitData("new"); });
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "new", "pty-2"]]);
   });
 });

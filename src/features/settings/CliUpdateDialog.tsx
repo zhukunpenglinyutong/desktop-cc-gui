@@ -127,6 +127,9 @@ function PlanSummary({ engine, plan, confirming }: {
           {t("settings.cliUpdateStopIdle")}
         </p>
       )}
+      {confirming && plan.canRun && plan.kind === "npm" && plan.engine === "omp" && plan.action === "update" && (
+        <p className="text-body-2-regular text-text-secondary">{t("settings.cliUpdateOmpService")}</p>
+      )}
 
       {manual && !blockers.includes(manualHint) && (
         <p className="text-body-2-regular text-text-secondary">{manualHint}</p>
@@ -155,11 +158,11 @@ function PlanSummary({ engine, plan, confirming }: {
         plan.command.length > 0 && (
           <PlanCommand
             label={t("settings.cliUpdatePlanCommand")}
-            command={plan.command.join(" ")}
+            command={plan.manualCommand || plan.command.join(" ")}
           />
         )
       ))}
-      {plan.manualCommand && (
+      {plan.manualCommand && (manual || plan.terminalCommand || !plan.command.length) && (
         <PlanCommand
           label={t("settings.cliUpdateManualCommand")}
           command={plan.manualCommand}
@@ -257,7 +260,8 @@ function DialogFooter({ state, flow }: { state: CliUpdateFlowState; flow: CliUpd
       </div>
     );
   }
-  if (state.status === "done" || (state.status === "ready" && state.plan && isManualPlan(state.plan))) {
+  if (state.status === "done" || state.error === "OPENCODE_RETIRE_FAILED" ||
+      (state.status === "ready" && state.plan && isManualPlan(state.plan))) {
     return (
       <div className="mt-5 flex justify-end gap-2">
         <Button size="small" autoFocus onClick={flow.close}>

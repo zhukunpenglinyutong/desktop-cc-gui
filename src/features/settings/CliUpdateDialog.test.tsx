@@ -106,6 +106,24 @@ describe("CliUpdateDialog terminal installs", () => {
     expect(value.confirm).not.toHaveBeenCalled();
   });
 
+  it("shows the shell-quoted npm invocation and explains OMP service turnover", async () => {
+    const manualCommand = "& 'C:\\Node Tools\\npm.cmd' 'install' '-g' 'pkg@1.2.3'";
+    await render(flow({ plan: {
+      ...terminalPlan, engine: "omp", kind: "npm", command: ["C:\\Node Tools\\npm.cmd", "install", "-g", "pkg@1.2.3"],
+      selectedPath: "C:\\Node Tools\\omp.cmd", manualCommand, terminalCommand: null,
+    } }));
+    expect(text()).toContain(i18n.t("settings.cliUpdateOmpService"));
+    expect([...document.querySelectorAll("pre")].map((node) => node.textContent)).toEqual([
+      "C:\\Node Tools\\omp.cmd", manualCommand,
+    ]);
+  });
+
+  it("does not suggest reinstalling when only OpenCode retirement failed", async () => {
+    await render(flow({ status: "error", error: "OPENCODE_RETIRE_FAILED" }));
+    expect(text()).toContain(i18n.t("settings.cliUpdateErrors.OPENCODE_RETIRE_FAILED"));
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateRetry"));
+  });
+
   it("offers manual installation guidance even without a command or blocker", async () => {
     await render(flow({
       plan: {
@@ -138,8 +156,13 @@ describe("CliUpdateDialog terminal installs", () => {
   it("has all stable codes in each locale without relying on fallback", () => {
     for (const lang of ["zh", "en", "ko"]) {
       const translations = i18n.getResource(lang, "translation", "settings.cliUpdateErrors");
+      expect(Object.keys(translations).sort()).toEqual(
+        Object.keys(i18n.getResource("en", "translation", "settings.cliUpdateErrors")).sort(),
+      );
+      expect(i18n.getResource(lang, "translation", "settings.cliUpdateOmpService")).toBeTruthy();
       for (const code of [
         "OPENCODE_BUSY", "OPENCODE_UPDATING", "OPENCODE_STOP_FAILED", "OPENCODE_RESTORE_FAILED",
+        "OPENCODE_RETIRE_FAILED", "CLI_INVALID_NPM_PREFIX",
         "CLI_MANUAL_UPDATE", "CLI_PLAN_CHANGED", "CLI_PATH_MISMATCH", "CLI_VERSION_MISMATCH",
         "CLI_VERIFY_FAILED", "CLI_INSTALL_FAILED", "CLI_INSTALL_CANCELLED", "CLI_TERMINAL_EXITED",
         "CLI_INSTALL_TIMEOUT", "TERMINAL_SPAWN_FAILED",

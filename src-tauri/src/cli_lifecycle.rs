@@ -24,7 +24,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::engine::{command_for_binary, resolve};
+use crate::engine::{command_for_binary, resolve, resolve::paths_equal as same_path};
 use crate::event_sink::{BroadcastEmit, EventSink, CLI_UPDATE_PROGRESS_EVENT};
 use crate::AppState;
 
@@ -121,7 +121,7 @@ fn platform_name() -> &'static str {
     std::env::consts::OS
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Source {
     /// The prefix is absent only for a new installation.
     Npm(Option<PathBuf>),
@@ -141,10 +141,20 @@ impl Source {
     }
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+impl PartialEq for Source {
     // Compare the selected entry, not its current symlink target. Native
     // launchers can point at a new versioned file after installation.
-    a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Npm(Some(a)), Self::Npm(Some(b))) | (Self::Native(a), Self::Native(b)) => {
+                same_path(a, b)
+            }
+            (Self::Npm(None), Self::Npm(None))
+            | (Self::Manual, Self::Manual)
+            | (Self::None, Self::None) => true,
+            _ => false,
+        }
+    }
 }
 
 fn native_entry(engine: &str) -> Option<PathBuf> {
@@ -464,19 +474,18 @@ fn npm_install_argv(
     package: &str,
     target: &str,
 ) -> Result<Vec<String>, String> {
-    let prefix = prefix.to_str().ok_or(MANUAL)?;
-    if !Path::new(prefix).is_absolute()
-        || prefix.chars().any(char::is_control)
-        || (cfg!(windows) && prefix.contains(['%', '!', '"', '&', '|', '<', '>', '^']))
+    let prefix_text = prefix.to_str().ok_or(MANUAL)?;
+    if !resolve::valid_npm_prefix(prefix)
+        || (cfg!(windows) && prefix_text.contains(['%', '!', '&', '^']))
     {
-        return Err(MANUAL.into());
+        return Err("CLI_INVALID_NPM_PREFIX".into());
     }
     Ok(vec![
         npm.into(),
         "install".into(),
         "-g".into(),
         "--prefix".into(),
-        prefix.into(),
+        prefix_text.into(),
         "--maxsockets=1".into(),
         "--fetch-retries=5".into(),
         "--no-audit".into(),
@@ -755,6 +764,28 @@ fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String
         ShellKind::Other => ShellKind::Posix,
         known => known,
     };
+    #[cfg(windows)]
+    let wrapped;
+    #[cfg(windows)]
+    let argv = if shell != ShellKind::PowerShell
+        && argv
+            .first()
+            .is_some_and(|bin| bin.to_ascii_lowercase().ends_with(".ps1"))
+    {
+        wrapped = [
+            resolve::preferred_windows_powershell()?
+                .to_string_lossy()
+                .into_owned(),
+            "-NoProfile".to_owned(),
+            "-File".to_owned(),
+        ]
+        .into_iter()
+        .chain(argv.iter().cloned())
+        .collect::<Vec<_>>();
+        &wrapped[..]
+    } else {
+        argv
+    };
     let mut words = Vec::new();
     if shell == ShellKind::PowerShell {
         words.push("&".to_owned());
@@ -805,7 +836,13 @@ async fn run_npm_install(argv: &[String], reporter: &ProgressReporter) -> Result
     command.args(args);
     let output = run_streaming(&mut command, INSTALL_TIMEOUT, reporter)
         .await
-        .map_err(|e| format!("CLI_INSTALL_FAILED\n{e}"))?;
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                "CLI_INSTALL_TIMEOUT".to_owned()
+            } else {
+                format!("CLI_INSTALL_FAILED\n{e}")
+            }
+        })?;
     if output.timed_out {
         return Err("CLI_INSTALL_TIMEOUT".to_string());
     }
@@ -872,6 +909,26 @@ struct ProcOutput {
 }
 
 async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<ProcOutput> {
+    run_process(command, limit, None).await
+}
+
+#[cfg(unix)]
+struct ProbeGroup(u32);
+
+#[cfg(unix)]
+impl Drop for ProbeGroup {
+    fn drop(&mut self) {
+        crate::engine::kill_process_group(self.0);
+    }
+}
+
+/// Probes and streamed installs must settle their entire tree before waiting
+/// for EOF, even if the parent exits first or the caller drops the future.
+async fn run_process(
+    command: &mut Command,
+    limit: Duration,
+    reporter: Option<&ProgressReporter>,
+) -> std::io::Result<ProcOutput> {
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -882,41 +939,68 @@ async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<
     #[cfg(windows)]
     crate::engine::hide_console(command);
     let mut child = command.spawn()?;
-    let pid = child.id();
-    // Kill-on-close job (Windows): the taskkill timeout path only walks a
-    // live tree, so a grandchild orphaned before it ran would escape; the
-    // job sweeps members whenever this guard drops — timeout or completion.
     #[cfg(windows)]
     let tree_guard = crate::engine::job::assign_kill_on_close(&child);
-    let stdout = child.stdout.take().map(spawn_read_all);
-    let stderr = child.stderr.take().map(spawn_read_all);
-    let (status, timed_out) = match timeout(limit, child.wait()).await {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(e)) => return Err(e),
-        Err(_) => {
-            if let Some(pid) = pid {
-                crate::engine::kill_process_group(pid);
-            }
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (None, true)
-        }
-    };
-    // Descendants may still own the pipe handles. Sweep them before joining
-    // the readers or a completed probe can wait forever for EOF.
-    #[cfg(windows)]
-    drop(tree_guard);
-    // Settle sweep (unix): the group is empty on a clean exit (ESRCH); what
-    // remains is a grandchild the probed CLI orphaned — kill it now.
     #[cfg(unix)]
-    if let Some(pid) = pid.filter(|p| *p != 0) {
-        crate::engine::kill_process_group(pid);
+    let tree_guard = child.id().filter(|pid| *pid > 1).map(ProbeGroup);
+    if let Some(reporter) = reporter {
+        reporter.emit("started", None, None);
+    }
+    let stdout = child.stdout.take().map(|pipe| match reporter {
+        Some(r) => spawn_read_lines(pipe, r.clone(), "stdout"),
+        None => spawn_read_all(pipe),
+    });
+    let stderr = child.stderr.take().map(|pipe| match reporter {
+        Some(r) => spawn_read_lines(pipe, r.clone(), "stderr"),
+        None => spawn_read_all(pipe),
+    });
+    let waited = timeout(limit, child.wait()).await;
+    let timed_out = waited.is_err();
+    let completed = matches!(waited, Ok(Ok(_)));
+    #[cfg(windows)]
+    if !completed && tree_guard.is_none() {
+        if let Some(pid) = child.id() {
+            crate::engine::kill_process_group(pid);
+        }
+    }
+    drop(tree_guard);
+    if !completed {
+        // A failure to terminate must not turn the deadline into another
+        // unlimited wait. kill_on_drop remains armed until the child exits.
+        if let Err(error) = child.start_kill() {
+            eprintln!("[cli] direct child termination failed: {error}");
+        }
+        if !matches!(
+            timeout(Duration::from_secs(3), child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            eprintln!("[cli] child reap failed or exceeded its deadline");
+        }
     }
     let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
+    if let Some(reporter) = reporter {
+        let success = matches!(&waited, Ok(Ok(status)) if status.success())
+            && stdout.is_ok()
+            && stderr.is_ok();
+        reporter.emit("finished", None, Some(success));
+        reporter.flush();
+    }
+    let status = waited.ok().transpose()?;
+    // A pipe held open by a detached descendant is a failure even after a
+    // zero exit. Preserve a preceding process timeout as the primary cause.
+    let capture = |result: std::io::Result<String>| {
+        result.map_err(|error| {
+            if timed_out {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, error)
+            } else {
+                error
+            }
+        })
+    };
     Ok(ProcOutput {
         status,
-        stdout: stdout?,
-        stderr: stderr?,
+        stdout: capture(stdout)?,
+        stderr: capture(stderr)?,
         timed_out,
     })
 }
@@ -954,69 +1038,12 @@ fn spawn_read_all<R: AsyncRead + Unpin + Send + 'static>(pipe: R) -> PipeReader 
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     })
 }
-/// Like `run_capture`, but each output line is also pushed to the progress
-/// reporter as it arrives. The full text is still captured for failure
-/// tails, so error reporting is unchanged.
 async fn run_streaming(
     command: &mut Command,
     limit: Duration,
     reporter: &ProgressReporter,
-) -> Result<ProcOutput, String> {
-    command
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    command.process_group(0);
-    #[cfg(windows)]
-    crate::engine::hide_console(command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let pid = child.id();
-    // Same kill-on-close job rationale as run_capture above.
-    #[cfg(windows)]
-    let tree_guard = crate::engine::job::assign_kill_on_close(&child);
-    reporter.emit("started", None, None);
-    let stdout = child
-        .stdout
-        .take()
-        .map(|pipe| spawn_read_lines(pipe, reporter.clone(), "stdout"));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|pipe| spawn_read_lines(pipe, reporter.clone(), "stderr"));
-    let (status, timed_out) = match timeout(limit, child.wait()).await {
-        Ok(Ok(status)) => (Some(status), false),
-        Ok(Err(e)) => return Err(e.to_string()),
-        Err(_) => {
-            if let Some(pid) = pid {
-                crate::engine::kill_process_group(pid);
-            }
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            (None, true)
-        }
-    };
-    // Same pre-drain sweep as run_capture above.
-    #[cfg(windows)]
-    drop(tree_guard);
-    #[cfg(unix)]
-    if let Some(pid) = pid.filter(|p| *p != 0) {
-        crate::engine::kill_process_group(pid);
-    }
-    let (stdout, stderr) = tokio::join!(finish_pipe(stdout), finish_pipe(stderr));
-    reporter.emit(
-        "finished",
-        None,
-        status.map(|s| s.success() && stdout.is_ok() && stderr.is_ok()),
-    );
-    reporter.flush();
-    Ok(ProcOutput {
-        status,
-        stdout: stdout.map_err(|e| e.to_string())?,
-        stderr: stderr.map_err(|e| e.to_string())?,
-        timed_out,
-    })
+) -> std::io::Result<ProcOutput> {
+    run_process(command, limit, Some(reporter)).await
 }
 
 /// Bound even a newline-free line and keep draining past invalid UTF-8.
@@ -1198,7 +1225,6 @@ mod tests {
         assert_eq!(npm_package("qoder-cn"), None);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn run_streaming_emits_scoped_lines_then_finished() {
         use std::sync::Mutex as StdMutex;
@@ -1222,8 +1248,11 @@ mod tests {
         });
         let emitters = crate::event_sink::BroadcastEmit::new(collector.clone());
         let reporter = ProgressReporter::new(emitters, "run-test".to_string(), "kimi".to_string());
-        let mut command = Command::new("bash");
-        command.args(["-c", "printf 'out1\\nout2\\n'; printf 'err1\\n' >&2"]);
+        let mut command = Command::new("node");
+        command.args([
+            "-e",
+            r"process.stdout.write('out1\nout2\n'); process.stderr.write('err1\n')",
+        ]);
 
         let output = run_streaming(&mut command, Duration::from_secs(10), &reporter)
             .await
@@ -1263,6 +1292,95 @@ mod tests {
         let root = std::env::temp_dir().join(format!("ccgui-lifecycle-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[tokio::test]
+    async fn probe_drains_oversized_output_and_cleans_up_inherited_pipes() {
+        let mut huge = Command::new("node");
+        huge.args(["-e", "process.stdout.write(Buffer.alloc(2 * 1024 * 1024))"]);
+        let err = run_capture(&mut huge, CLI_VERSION_TIMEOUT)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("exceeded its limit"));
+
+        let dir = fixture();
+        let script = dir.join("wrapper.cjs");
+        std::fs::write(&script, r#"
+const fs = require('fs');
+if (process.argv[2] === 'child') {
+  fs.writeFileSync('ready', '');
+  setTimeout(() => fs.writeFileSync('survived', ''), 1800);
+} else {
+  require('child_process').spawn(process.execPath, [__filename, 'child'], {stdio:'inherit'}).unref();
+  const poll = setInterval(() => { if (fs.existsSync('ready')) clearInterval(poll); }, 10);
+  setTimeout(() => process.exit(3), 6000).unref();
+}
+"#).unwrap();
+        let mut command = Command::new("node");
+        command.arg(&script).current_dir(&dir);
+        let result = run_capture(&mut command, CLI_VERSION_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(result.status.unwrap().success());
+        assert!(dir.join("ready").is_file());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!dir.join("survived").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn process_timeout_cannot_report_a_successful_exit() {
+        let mut command = Command::new("node");
+        command.args(["-e", "setTimeout(() => {}, 60000)"]);
+        let output = timeout(
+            Duration::from_secs(8),
+            run_capture(&mut command, Duration::from_millis(250)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(output.timed_out);
+        assert!(output.status.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn copied_powershell_installer_preserves_parent_tls_and_propagates_script_errors() {
+        let mut tested = 0;
+        for shell in resolve::windows_shell_candidates()
+            .iter()
+            .filter(|p| !p.ends_with("cmd.exe"))
+        {
+            let mut argv = powershell_installer("codex", shell.to_str().unwrap());
+            // Exercise the actual child command with an offline script body.
+            let fetch = format!("Invoke-RestMethod '{}'", installer_urls("codex").1);
+            assert!(argv[3].contains(&fetch));
+            let original = argv[3].clone();
+            for (fixture, succeeds) in [("'Write-Output 42'", true), ("'throw 7'", false)] {
+                argv[3] = original.replace(&fetch, fixture);
+                assert!(!argv[3].contains("https://"));
+                let line = manual_invocation(&argv, ShellKind::PowerShell).unwrap();
+                let script = format!(
+                    "$before=[Net.ServicePointManager]::SecurityProtocol; {line}; \
+                     $result=$LASTEXITCODE; if ([Net.ServicePointManager]::SecurityProtocol -ne $before) {{exit 9}}; exit $result"
+                );
+                let output = std::process::Command::new(shell)
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(if succeeds { 0 } else { 1 }),
+                    "{shell:?}"
+                );
+                if succeeds {
+                    assert!(String::from_utf8_lossy(&output.stdout).contains("42"));
+                }
+            }
+            tested += 1;
+        }
+        assert!(tested > 0);
     }
 
     fn npm_fixture(root: &Path, engine: &str) -> PathBuf {
@@ -1308,6 +1426,38 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(output.status.unwrap().success(), "{}", output.stderr);
         assert_eq!(output.stdout.trim(), format!("[{}]", prefix.display()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_npm_prefix_never_becomes_an_install_command() {
+        for bad in [
+            r"C:\bad*name",
+            r"C:\a;D:\b",
+            r"C:\bad:dir",
+            r"C:\broken�",
+            r"C:\nul\bin",
+        ] {
+            assert!(
+                npm_install_argv("npm", Path::new(bad), "opencode-ai", "1.2.3").is_err(),
+                "{bad}"
+            );
+        }
+        let file = std::env::current_exe().unwrap();
+        assert!(npm_install_argv("npm", &file, "opencode-ai", "1.2.3").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_entry_identity_ignores_both_case_and_separator_spelling() {
+        assert!(same_path(
+            Path::new(r"C:\Tools\bin\omp.cmd"),
+            Path::new("c:/tools/BIN/omp.cmd")
+        ));
+        assert!(!same_path(
+            Path::new(r"C:\Tools\bin\omp.cmd"),
+            Path::new("c:/tools/BIN/omp.exe")
+        ));
     }
 
     #[test]
@@ -1439,6 +1589,22 @@ node "%dp0%\other.js" %*"#
         assert!(manual_invocation(&["a%b".into()], ShellKind::Cmd).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn manual_ps1_shims_have_an_absolute_interpreter_outside_powershell() {
+        let argv = [r"C:\O'Neil Tools\npm.ps1".to_owned(), "install".to_owned()];
+        let interpreter = resolve::preferred_windows_powershell().unwrap();
+        let cmd = manual_invocation(&argv, ShellKind::Cmd).unwrap();
+        assert!(cmd.starts_with(&format!(
+            r#""{}" "-NoProfile" "-File" "#,
+            interpreter.display()
+        )));
+        let bash = manual_invocation(&argv, ShellKind::Posix).unwrap();
+        assert!(bash.ends_with(r#"'-NoProfile' '-File' 'C:/O'\''Neil Tools/npm.ps1' 'install'"#));
+        let ps = manual_invocation(&argv, ShellKind::PowerShell).unwrap();
+        assert_eq!(ps, r#"& 'C:\O''Neil Tools\npm.ps1' 'install'"#);
+    }
+
     #[test]
     fn confirmation_covers_every_execution_field_and_cannot_supply_argv() {
         let mut plan = CliUpdatePlan {
@@ -1488,6 +1654,12 @@ node "%dp0%\other.js" %*"#
         assert_eq!(plan.verify_identity(&fresh).unwrap_err(), PATH_MISMATCH);
         fresh.path = Some("/selected".into());
         assert_eq!(plan.verify_identity(&fresh), Ok(()));
+        #[cfg(windows)]
+        {
+            plan.destination = Source::Npm(Some(r"C:\Tools\npm".into()));
+            fresh.source = Source::Npm(Some("c:/tools/NPM".into()));
+            assert_eq!(plan.verify_identity(&fresh), Ok(()));
+        }
         plan.expected.selected_path = None; // first install still requires a verified prefix
         fresh.source = Source::Npm(Some("/other".into()));
         assert_eq!(plan.verify_identity(&fresh).unwrap_err(), PATH_MISMATCH);

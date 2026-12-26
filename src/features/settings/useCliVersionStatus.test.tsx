@@ -137,6 +137,23 @@ describe("useCliVersionStatus session store", () => {
   };
   const verified = { ok: true, version: "2.1.267", executablePath: "/bin/cli" };
 
+  it("invalidates a scheduled refresh before it can launch a probe during installation", async () => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("pi"));
+    const pending = Promise.withResolvers<typeof verified>();
+    mocks.cliUpdate.mockReturnValue(pending.promise);
+    await render("pi");
+    let done!: Promise<void>;
+    await act(async () => {
+      latest.refresh();
+      done = latest.update("install", expected);
+    });
+    const during = mocks.cliVersionStatus.mock.calls.length;
+    await act(async () => { pending.resolve(verified); await done; });
+    expect(during).toBe(1);
+    expect(mocks.cliVersionStatus).toHaveBeenCalledTimes(2);
+    expect(mocks.cliVersionStatus).toHaveBeenLastCalledWith("pi", true);
+  });
+
   it.each(["kimi", "pi", "opencode", "omp", "dsh", "codex", "claude"] as const)(
     "forces fresh path resolution after a successful %s attempt", async (engine) => {
       mocks.cliVersionStatus.mockResolvedValue(versionStatus(engine));

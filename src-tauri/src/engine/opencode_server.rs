@@ -316,7 +316,7 @@ impl OpencodeServerState {
             return false;
         };
         let bin = Path::new(&managed.bin);
-        bin == selected
+        resolve::paths_equal(bin, selected)
             || crate::cli_lifecycle::same_npm_installation("opencode", bin, selected)
             || matches!(
                 (dunce::canonicalize(bin), dunce::canonicalize(selected)),
@@ -355,9 +355,15 @@ impl OpencodeServerState {
             .and_then(|s| s.managed)
             .ok_or("CLI_PLAN_CHANGED")?;
         managed.terminate();
-        managed.wait_for_exit().await?;
+        let stopped = managed.wait_for_exit().await;
         #[cfg(not(windows))]
-        return Ok(installed);
+        // The files are already installed and verified. Never tell the user
+        // that installation was cancelled or that another install is needed.
+        return stopped
+            .map(|()| installed)
+            .map_err(|_| "OPENCODE_RETIRE_FAILED".into());
+        #[cfg(windows)]
+        stopped?;
         #[cfg(windows)]
         match update.await {
             Ok(value) => Ok(value),

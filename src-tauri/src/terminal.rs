@@ -47,6 +47,8 @@ pub struct TerminalHostInfo {
     shell_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     auth_executable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_interpreter: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -140,6 +142,7 @@ fn host_info(shell_path: String) -> TerminalHostInfo {
         platform: std::env::consts::OS,
         shell_path,
         auth_executable: None,
+        auth_interpreter: None,
     }
 }
 
@@ -173,6 +176,18 @@ pub async fn terminal_host_info(
                 .await
                 .map_err(|e| e.to_string())??,
             );
+            #[cfg(windows)]
+            if host.auth_executable.as_deref().is_some_and(|bin| {
+                Path::new(bin)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+            }) {
+                host.auth_interpreter = Some(
+                    resolve::preferred_windows_powershell()?
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
         }
         return Ok(host);
     }
@@ -530,6 +545,9 @@ async fn supervise(
             let request = tokio::select! {
                 req = request => req.ok(),
                 _ = cancel.wait_for(|v| *v) => None,
+                // The renderer can disappear before cli_update submits its
+                // plan. Do not pin a PTY slot indefinitely in that case.
+                _ = tokio::time::sleep(timeout) => None,
             };
             match request {
                 Some(req) if !*cancel.borrow() && !req.reply.is_closed() => {
@@ -540,11 +558,13 @@ async fn supervise(
                             Ok(tree) => Ok((child, Some(tree))),
                             Err(error) => {
                                 eprintln!("[terminal] {error}");
-                                if let Err(error) = child.kill().and_then(|_| child.wait()) {
+                                if let Err(error) = child.kill() {
                                     eprintln!(
-                                        "[terminal] failed to reap unguarded installer: {error}"
+                                        "[terminal] failed to stop unguarded installer: {error}"
                                     );
                                 }
+                                // Never block the supervisor on a failed kill.
+                                tauri::async_runtime::spawn_blocking(move || child.wait());
                                 Err(SPAWN_FAILED.to_owned())
                             }
                         }
@@ -1050,6 +1070,24 @@ if (process.argv[2]) {
         std::fs::remove_file(marker.with_extension("cjs")).unwrap();
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert!(!marker.exists(), "installer descendant survived its parent");
+    }
+
+    #[tokio::test]
+    async fn abandoned_installer_reservation_expires_without_a_bind() {
+        let registry = TerminalRegistry::default();
+        let sink = EventSink::with_name(Arc::new(Output::default()), TERMINAL_OUTPUT_EVENT);
+        let tab = reserve(&registry, &sink, Duration::from_millis(100)).await;
+        let session = session_by_id(&registry, &tab.id).await.unwrap();
+        let mut finished = session.finished.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), finished.wait_for(|v| *v))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registry.lock().await.is_empty());
+        assert_eq!(
+            bind_installer(&registry, &tab, &fixture_argv("exit 0")).await,
+            Err(EXITED.into())
+        );
     }
 
     #[tokio::test]

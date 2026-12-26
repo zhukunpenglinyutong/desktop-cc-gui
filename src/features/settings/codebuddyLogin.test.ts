@@ -44,7 +44,7 @@ describe("CodeBuddy terminal login", () => {
       platform: "windows", shellPath: "pwsh.exe", instanceId: "pty", authExecutable: "C:\\Dev Tools\\O'Neil\\cb.exe",
     });
     await expect(launchCodeBuddyLogin()).resolves.toEqual({ ok: true });
-    expect(mocks.waitForSessionHost).toHaveBeenCalledWith("login-tab", "codebuddy");
+    expect(mocks.waitForSessionHost).toHaveBeenCalledWith({ id: "login-tab" }, "codebuddy");
     expect(mocks.runCliLogin).toHaveBeenCalledWith(
       "login-tab", "& 'C:\\Dev Tools\\O''Neil\\cb.exe'", "/login", "pty",
     );

@@ -87,6 +87,7 @@
 - **会话标题** 侧栏、搜索、页签、分屏、进行中监控、通知和归档优先显示自定义标题，再用会话标题。已收录的会话没有有效标题时显示「未命名会话」，不截取 ID 代替标题。回归见 `use-chat-sidebar.test.tsx`、`session-search-palette.test.tsx` 和 `history::scanner`。
 
 - **Windows 终端选择** 优先使用用户显式配置且可以启动的 shell。自动选择时按顺序尝试可信绝对路径下的 PowerShell 7（`pwsh.exe`）、Windows PowerShell 5.1（`powershell.exe`）和系统 `cmd.exe`。无法启动时显示终端设置指引。Web 访问端与桌面端都按具体页签的实际 shell 处理命令，不能根据浏览器系统或启动前的候选路径猜测。
+- **Windows CLI 查找与输入** 后端优先采用有效的显式程序路径，Codex 还会检查配置的 home 和安装目录。新终端优先加入同名程序的配置目录，改名的程序须用绝对路径调用。常规查找按用户 PATH、系统 PATH、已知安装目录、继承的 PATH 排序。已安装的官方原生程序优先于对应的旧脚本入口。cmd 和 Git Bash 遇到 `.ps1` 登录入口时用可信 PowerShell 绝对路径运行。排队输入和登录失败清理都只作用于原 PTY，替换实例后丢弃旧输入。
 - **终端登录与退出** Pi 和 CodeBuddy 在新页签启动 CLI，等到界面输出就绪后再单独提交 `/login`，Pi 的 `/logout` 同样等到就绪后发送，由用户在 CLI 中选择账号。超时、页签关闭或写入失败均停止后续输入。登录和退出使用后端解析的绝对路径，输入与具体 PTY 实例绑定，拒绝向同名新实例写入。OMP 的 `auth-broker` 操作只提交一次，程序和参数分别引用。PowerShell 用 `&` 调用单引号包裹的程序，cmd、POSIX shell 和 fish 各按自身规则转义。拒绝控制字符。实现见 `terminalLogin.ts`、`piFamilyLogin.ts` 和 `codebuddyLogin.ts`。
 - **启动脚本** 点击运行时重启专用 PTY，逐行将换行转为 Enter 使用的 CR，末尾只提交一次 CR。新脚本使用当前终端设置。旧记录保留 `legacyCmd` 用途，Windows 未指定 shell 时优先使用 cmd，编辑或新增其他脚本也保留原记录的用途。重启失败时不向旧进程写入，编辑框保留脚本并显示失败原因。实现见 `src/features/launch-script/run.ts`，回归见 `LaunchScriptActions.test.tsx`。
 
@@ -112,6 +113,7 @@
 - **使用统计可关闭，且不在页面里运行第三方脚本**：「设置 → 关于 → 使用统计」开关（`AnalyticsSetting.tsx`，仅桌面端显示，默认开启，存 `AppSettings.analyticsEnabled`，只经 `analytics_enabled_get/set` 读写，整对象保存时缺省该字段会保留原值）。每次启动由后端（`baidu_tongji.rs`）向百度统计发一次 hm.gif 访问记录，内容只有版本、系统、界面语言、屏幕尺寸与随机访客 ID，不带页面地址与任何令牌；主窗口与 Web 端都不加载 `hm.js`，CSP 不放行百度域名。保存失败时开关回到原状态并提示 `settings.analyticsSaveFailed`。
 - **电脑操控与外网访问设置只在桌面端可用**：Web 访问端输入 `/ccgui-cua`（带不带内容都一样）在会话错误条显示 `chat.cuaDesktopOnly`，不当普通消息发出；后端 dispatch 也强制关闭电脑操控。Web 端的外网访问面板只显示 `settings.webWanDesktopOnly`：中继启停、无人值守、部署与设备批准都会被后端以 `desktop-only:` 拒绝，远端调 `update_app_settings` 时远程访问与统计相关字段保留桌面端现值；设备撤销仍可在 Web 端操作（只会收紧访问）。Web 端令牌从地址栏读到后移入当前标签页的 sessionStorage 并用 `history.replaceState` 清掉。
 - **CLI 更新确认与手动安装** 确认前显示渠道、平台、命令，以及计划中提供的程序路径和目标版本。计划标明 `willStopIdle` 时，明确提示将停止 CC GUI 启动的空闲 OpenCode 服务。Windows 在安装前停止，安装失败时尝试恢复。macOS 和 Linux 在验证成功后才停止旧服务，失败时保留原连接。启动、生成和等待用户回答期间提示稍后重试。重试重新获取计划，路径或计划变化后必须重新确认。只有能确认 npm 包归属和安装位置时才允许按原位置更新。原生 OMP 或安装来源不明且无法原地更新时，保留「手动更新」入口，提示使用原安装渠道。手动安装提示用户按官方文档安装后刷新版本，计划提供手动命令时原样展示。手动方案不提供自动执行按钮。桌面端自带的 Codex 由桌面端更新。
+- **安装目录与服务切换** npm 预览使用按 shell 转义的复制命令。安装目录无效时阻止执行并提示检查 `npm prefix -g`。OMP 更新前说明旧服务会等进行中的对话结束再退出。OpenCode 已验证更新但旧服务退出未确认时，提示重启 CC GUI，不再提供重复安装按钮。未收到安装请求的专用页签在 7 分钟后释放 PTY。
 - **可见安装终端** npm 的输出在对话框内实时显示。官方安装脚本经确认后在当前工作区的专用终端页签运行，允许前往终端查看输出。没有活动工作区时提示先打开工作区，启动失败时引导检查终端设置或手动安装。Windows 安装程序按可信绝对路径选择 PowerShell 7 或 Windows PowerShell 5.1，不从工作区按裸名查找，不使用 `-ExecutionPolicy Bypass`。仅在需要的安装进程内启用 TLS 1.2，保留既有协议，不改变用户交互终端或系统的 TLS 设置。
 - **安装结果反馈** 打开页签、开始执行和验证成功分别显示。以实际进程结果和重新探测的程序路径、版本判断是否成功，不根据终端中打印的文本判定成功。取消、终端提前退出、超时、执行失败和验证失败要分别提示。安装期间不发起重复探测，每次尝试结束后重新检测路径和版本，刷新结果不能抹掉安装失败原因。OpenCode 恢复也失败时，在原错误下一行保留恢复失败说明。回归见 `CliUpdateDialog.test.tsx`、`CliHeaderActions.test.tsx`。
 - **DSH 只在明确可用时自动启动，从不结束别人的进程**：自动启动需要开关开启、CLI 管理里 dsh 已启用、dsh 已安装，任一不满足就完全不探测端口。端口被其他程序占用（含返回 401）时只提示「端口 X 已被其他程序占用」，不结束任何进程；「停止」只结束 CC GUI 自己启动的 `dsh web`。

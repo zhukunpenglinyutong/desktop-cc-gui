@@ -68,7 +68,7 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 }
 
 /// Compare paths (case-insensitive on Windows).
-fn paths_equal(a: &Path, b: &Path) -> bool {
+pub(crate) fn paths_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
         a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
@@ -240,15 +240,8 @@ pub(crate) fn preferred_windows_powershell() -> Result<PathBuf, String> {
 /// npm's global bin dir from a `npm config get prefix` value: the prefix
 /// itself on Windows, `<prefix>/bin` on Unix.
 fn resolve_npm_global_bin_dir_from_prefix(prefix: &str) -> Option<PathBuf> {
-    let trimmed = prefix.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("undefined")
-        || trimmed.eq_ignore_ascii_case("null")
-    {
-        return None;
-    }
-    let prefix_path = PathBuf::from(trimmed);
-    if !prefix_path.is_absolute() || trimmed.chars().any(char::is_control) {
+    let prefix_path = PathBuf::from(prefix.trim());
+    if !valid_npm_prefix(&prefix_path) {
         return None;
     }
 
@@ -264,6 +257,55 @@ fn resolve_npm_global_bin_dir_from_prefix(prefix: &str) -> Option<PathBuf> {
             prefix_path.join("bin")
         };
         Some(normalized)
+    }
+}
+
+/// npm may return a directory it has not created yet. It must still be a
+/// single absolute filesystem path, safe to put in PATH and pass to npm.
+pub(crate) fn valid_npm_prefix(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if !path.is_absolute()
+        || text.chars().any(char::is_control)
+        || text.contains(['\u{fffd}', '\u{2028}', '\u{2029}'])
+        || std::env::join_paths([path]).is_err()
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        for part in path.components() {
+            match part {
+                Component::Prefix(p) if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => {}
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy();
+                    let stem = name
+                        .split('.')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end()
+                        .to_ascii_uppercase();
+                    if name.contains([':', ';', '*', '?', '"', '<', '>', '|'])
+                        || name.ends_with([' ', '.'])
+                        || matches!(stem.as_str(), "CON" | "AUX" | "PRN" | "NUL")
+                        || matches!(
+                            stem.as_bytes(),
+                            [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+                        )
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -384,7 +426,7 @@ fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
         if stdout.len() as u64 > NPM_PREFIX_MAX_BYTES {
             return None;
         }
-        resolve_npm_global_bin_dir_from_prefix(&String::from_utf8_lossy(&stdout))
+        resolve_npm_global_bin_dir_from_prefix(std::str::from_utf8(&stdout).ok()?)
     })();
     drop(command);
     drop(output_file);
@@ -1397,6 +1439,28 @@ mod tests {
         assert!(resolve_npm_global_bin_dir_from_prefix("invalid\n/path").is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn npm_prefix_cannot_corrupt_the_shared_search_path() {
+        for bad in [
+            r#"C:\tools"oops"#,
+            r"C:\a;D:\b",
+            r"C:\bad*name",
+            r"C:\bad:dir",
+            r"C:\broken�",
+            r"C:\one\..\two",
+            r"C:\nul\bin",
+            r"C:\foo.\bin",
+        ] {
+            assert_eq!(resolve_npm_global_bin_dir_from_prefix(bad), None, "{bad}");
+        }
+        let valid = r"C:\O'Neil Apps\npm";
+        assert_eq!(
+            resolve_npm_global_bin_dir_from_prefix(valid),
+            Some(PathBuf::from(valid))
+        );
+    }
+
     #[test]
     fn prefer_windows_executable_variant_prefers_cmd_over_posix_shim() {
         let root = std::env::temp_dir().join(format!("ccgui-posix-shim-{}", std::process::id()));
@@ -1772,9 +1836,34 @@ mod tests {
             native.clone(),
             inherited.clone(),
         ];
+        let check_shells = |dirs: &[PathBuf], expected: &str| {
+            let path = std::env::join_paths(dirs).unwrap();
+            for shell in windows_shell_candidates() {
+                let mut command = std::process::Command::new(&shell);
+                command.current_dir(&root).env("PATH", &path);
+                if shell.ends_with("cmd.exe") {
+                    command.args(["/d", "/c", "codex --version"]);
+                } else {
+                    command.args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "codex --version",
+                    ]);
+                }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "failed to run codex in {shell:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    expected,
+                    "{shell:?}"
+                );
+            }
+        };
         let selected = windows_codex::find(None, dirs.clone()).unwrap();
         assert_eq!(selected, user.join("codex.cmd"));
         assert_eq!(version(&selected), "1.0");
+        check_shells(&dirs, "1.0");
         std::fs::remove_file(user.join("codex.cmd")).unwrap();
         let selected = windows_codex::find(None, dirs.clone()).unwrap();
         assert_eq!(selected, machine.join("codex.cmd"));
@@ -1787,6 +1876,7 @@ mod tests {
         assert!(expected.starts_with('v'), "{expected}");
         std::fs::copy(&node, native.join("codex.exe")).unwrap();
         prioritize_native(&mut dirs, &[("codex", native.clone())]);
+        check_shells(&dirs, &expected);
         let selected = windows_codex::find(None, dirs).unwrap();
         assert_eq!(selected, native.join("codex.exe"));
         assert_eq!(version(&selected), expected);

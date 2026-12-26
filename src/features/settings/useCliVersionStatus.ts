@@ -59,7 +59,10 @@ function refresh(engine: EngineId, refreshPaths = false): Promise<void> {
   if (current.updating) return Promise.resolve();
   if (current.inflight && !refreshPaths) return current.inflight;
   const task: Promise<void> = Promise.resolve()
-    .then(() => refreshPaths ? ipc.cliVersionStatus(engine, true) : ipc.cliVersionStatus(engine))
+    .then(() => {
+      if (entries.get(engine)?.inflight !== task) return;
+      return refreshPaths ? ipc.cliVersionStatus(engine, true) : ipc.cliVersionStatus(engine);
+    })
     .then((status) => {
       if (entries.get(engine)?.inflight !== task) return;
       patch(engine, { status, loading: false, error: null, inflight: null });

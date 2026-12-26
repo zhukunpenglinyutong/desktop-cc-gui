@@ -1,8 +1,8 @@
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
-import { useTerminalStore } from "@/features/terminal/store";
 import {
   buildShellInvocation,
+  closeLoginTab,
   ENTER,
   openDedicatedTerminalTab,
   runCliLogin,
@@ -35,9 +35,10 @@ async function launchPiFamilyAuth(
   const id = openDedicatedTerminalTab(workspacePath);
   if (!id) return false;
 
+  const tab = { id };
   let launched = false;
   try {
-    const host = await waitForSessionHost(id, engine);
+    const host = await waitForSessionHost(tab, engine);
     if (!host) return false;
     const executable = host.authExecutable;
     if (engine === "omp") {
@@ -55,7 +56,7 @@ async function launchPiFamilyAuth(
     if (action === "logout") throw error;
     return false;
   } finally {
-    if (!launched) useTerminalStore.getState().closeTab(workspacePath, id);
+    if (!launched) closeLoginTab(workspacePath, tab);
   }
 }
 

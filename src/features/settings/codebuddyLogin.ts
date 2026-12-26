@@ -4,9 +4,9 @@
  * wait for the PTY, then run codebuddy and trigger /login.
  */
 import { useChatStore } from "@/features/chat/store";
-import { useTerminalStore } from "@/features/terminal/store";
 import {
   buildShellInvocation,
+  closeLoginTab,
   openDedicatedTerminalTab,
   runCliLogin,
   waitForSessionHost,
@@ -30,13 +30,14 @@ export async function launchCodeBuddyLogin(): Promise<CodeBuddyLoginResult> {
 
   const id = openDedicatedTerminalTab(workspacePath);
   if (!id) return { ok: false, reason: "terminal-unavailable" };
+  const tab = { id };
   const unavailable = (): CodeBuddyLoginResult => {
-    useTerminalStore.getState().closeTab(workspacePath, id);
+    closeLoginTab(workspacePath, tab);
     return { ok: false, reason: "terminal-unavailable" };
   };
 
   try {
-    const host = await waitForSessionHost(id, "codebuddy");
+    const host = await waitForSessionHost(tab, "codebuddy");
     if (!host) return unavailable();
     const command = buildShellInvocation(host.authExecutable, [], host);
     if (!(await runCliLogin(id, command, "/login", host.instanceId))) return unavailable();

@@ -14,7 +14,6 @@ import { createInputQueue } from "./input-queue";
 import { TerminalContextMenu, type TerminalMenuState } from "./TerminalContextMenu";
 import {
   getOpenedTerminal,
-  hasTerminalSession,
   markTerminalClosed,
   openTerminalSession,
   setTerminalWriter,
@@ -230,6 +229,7 @@ export const TerminalView = memo(function TerminalView({
         // Font loading may have refitted while PTY spawn was pending.
         schedulePtyResize();
         setError(null);
+        return opened;
       };
 
       safeFit();
@@ -255,44 +255,51 @@ export const TerminalView = memo(function TerminalView({
 
       // One ordered write channel for typed input: xterm's onData plus the
       // WKWebView/IME insertion fallback (input-bridge.ts).
-      let lastInstance: string | undefined;
-      let waitingForOpen = true;
-      const inputQueue = createInputQueue({
-        write: async (data) => {
-          if (purpose === "installer" && !data.includes("\x03")) return;
-          // A slow cold open must not eat Ctrl+C or race the first input.
-          if (waitingForOpen) {
-            waitingForOpen = false;
-            await initialOpen;
-          }
-          if (disposed) return;
-          if (purpose === "installer" && !hasTerminalSession(id)) return;
-          lastInstance = getOpenedTerminal(id)?.instanceId;
-          try {
-            await ipc.terminalWrite(id, purpose === "installer" ? "\x03" : data, lastInstance);
-          } catch (e) {
-            if (!disposed && lastInstance === getOpenedTerminal(id)?.instanceId) {
-              if (!String(e).includes("Terminal session not found")) setError(String(e));
-              else if (purpose === "installer" && lastInstance) markTerminalClosed(id, lastInstance);
+      // Bind before coalescing bytes. A launch script can replace the PTY
+      // while an earlier write is blocked, without remounting this view.
+      const queueFor = (instanceId: string) => {
+        const current = () => !disposed && getOpenedTerminal(id)?.instanceId === instanceId;
+        const queue = createInputQueue({
+          write: async (data) => {
+            if (!current()) return;
+            try {
+              await ipc.terminalWrite(id, data, instanceId);
+            } catch (e) {
+              if (current()) {
+                if (!String(e).includes("Terminal session not found")) setError(String(e));
+                else if (purpose === "installer") markTerminalClosed(id, instanceId);
+              }
+              throw e;
             }
-            throw e;
-          }
-        },
-        reopen: async () => {
-          if (disposed) return;
-          if (lastInstance) markTerminalClosed(id, lastInstance);
-          try {
-            await openSession();
-          } catch (e) {
-            if (!disposed) setError(String(e));
-            throw e;
-          }
-        },
-        isSessionGone: (error) =>
-          purpose !== "installer" && String(error).includes("Terminal session not found") &&
-          (!hasTerminalSession(id) || getOpenedTerminal(id)?.instanceId === lastInstance),
+          },
+          reopen: async () => {
+            if (!current()) return;
+            markTerminalClosed(id, instanceId);
+            try {
+              const reopened = await openSession();
+              if (reopened) instanceId = reopened.instanceId;
+            } catch (e) {
+              if (!disposed) setError(String(e));
+              throw e;
+            }
+          },
+          isSessionGone: (error) =>
+            purpose !== "installer" && current() && String(error).includes("Terminal session not found"),
+        });
+        return { current, send: queue.send };
+      };
+      let inputQueue: ReturnType<typeof queueFor> | undefined;
+      inputDisposable = attachInputBridge(term, async (data) => {
+        if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
+        try {
+          const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
+          if (!opened || disposed || getOpenedTerminal(id)?.instanceId !== opened.instanceId) return;
+          if (!inputQueue?.current()) inputQueue = queueFor(opened.instanceId);
+          await inputQueue.send(purpose === "installer" ? "\x03" : data);
+        } catch (e) {
+          if (!disposed) setError(String(e));
+        }
       });
-      inputDisposable = attachInputBridge(term, inputQueue.send);
 
       resizeObserver = new ResizeObserver(() => {
         safeFit();

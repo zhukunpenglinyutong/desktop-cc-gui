@@ -104,6 +104,18 @@ describe("buildShellInvocation", () => {
     })).toBe("'/opt/CLI\\'s/pi' 'a\\\\b' 'c\\'\\\\' '$var'");
   });
 
+  it("uses the host interpreter for .ps1 overrides in cmd and Git Bash", () => {
+    const exe = "C:\\O'Neil Tools\\pi.ps1";
+    const cmd = { ...WINDOWS_HOST, authInterpreter: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" };
+    expect(buildShellInvocation(exe, [], cmd)).toBe(
+      '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" "-NoProfile" "-File" "C:\\O\'Neil Tools\\pi.ps1"',
+    );
+    expect(buildShellInvocation(exe, [], { ...cmd, shellPath: "bash.exe" })).toBe(
+      "'C:/Program Files/PowerShell/7/pwsh.exe' '-NoProfile' '-File' 'C:\\O'\\''Neil Tools\\pi.ps1'",
+    );
+    expect(() => buildShellInvocation(exe, [], WINDOWS_HOST)).toThrow();
+  });
+
   it("keeps POSIX shell metacharacters literal", () => {
     for (const value of ["/opt/$HOME;rm -rf /", "/opt/`whoami`", "/opt/a|b&c"]) {
       expect(buildShellInvocation(value, ["a b", "$x"], MAC_HOST)).toBe(`'${value}' 'a b' '$x'`);

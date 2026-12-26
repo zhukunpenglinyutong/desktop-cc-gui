@@ -1578,6 +1578,7 @@ export interface TerminalHostInfo {
   platform: string;
   shellPath: string;
   authExecutable?: string;
+  authInterpreter?: string;
 }
 
 export const ipc = {
@@ -1980,7 +1981,7 @@ export const ipc = {
   /** Idempotent: re-opening a live session id is a no-op on the backend. */
   terminalOpen: (args: { id: string; cwd: string; cols: number; rows: number; purpose?: TerminalPurpose }) =>
     invoke<OpenedTerminal>("terminal_open", args),
-  terminalWrite: (id: string, data: string, instanceId?: string) =>
+  terminalWrite: (id: string, data: string, instanceId: string) =>
     invoke<void>("terminal_write", { id, data, instanceId }),
   terminalResize: (id: string, cols: number, rows: number) =>
     invoke<void>("terminal_resize", { id, cols, rows }),

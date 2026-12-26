@@ -98,4 +98,21 @@ describe("Pi family login", () => {
     await expect(launchPiFamilyLogin("omp", "anthropic")).resolves.toBe(false);
     expect(mocks.terminalWrite).not.toHaveBeenCalled();
   });
+
+  it("rejects bare names even when returned by the host", async () => {
+    mocks.terminalHostInfo.mockResolvedValueOnce({ platform: "windows", shellPath: "cmd.exe", authExecutable: "omp" });
+    await expect(launchPiFamilyLogin("omp", "anthropic")).resolves.toBe(false);
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
+  it("does not close the replacement PTY on a late login failure", async () => {
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.getOpenedTerminal.mockReturnValue({ instanceId: "replacement" });
+    });
+    const result = launchPiFamilyLogin("pi", "anthropic");
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledTimes(1);
+    expect(mocks.closeTab).not.toHaveBeenCalled();
+  });
 });
