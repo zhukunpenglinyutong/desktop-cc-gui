@@ -26,6 +26,7 @@ import { needsWindowControls, useTitlebarStyle } from "@/features/settings/title
 import { IS_MAC } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
+import { isImeKey, useImeComposition } from "@/hooks/use-ime-composition";
 import {
   matchSettingsSearch,
   type SettingsSearchEntry,
@@ -541,6 +542,7 @@ function SettingsRail({
   onRailScrolled: (scrolled: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const { ownsKey, inputProps } = useImeComposition();
   /** Enter opens the top result: the label lane and the hit lane both put
    *  their best match first, the hit lane because it leads the rail. */
   const firstHit = resultGroups[0]?.hits[0] ?? null;
@@ -582,12 +584,13 @@ function SettingsRail({
           </span>
         </button>
         <Input
+          {...inputProps}
           aria-label={t("common.search")}
           placeholder={t("settings.searchPlaceholder")}
           value={query}
           onChange={onQueryChange}
           onKeyDown={(event) => {
-            if (event.nativeEvent.isComposing) return;
+            if (ownsKey(event.nativeEvent)) return;
             if (event.key === "Enter" && firstHit) {
               event.preventDefault();
               onSelectHit(firstHit);
@@ -597,7 +600,6 @@ function SettingsRail({
               // The react-aria input stops keydown propagation, so
               // Escape can't fall through to the window close listener —
               // clear a query first, close the page when the box is empty.
-              event.stopPropagation();
               if (query) onQueryChange("");
               else onClose();
             }
@@ -864,11 +866,14 @@ export function SettingsShell({
   const openPage = defaultPage ?? firstKey;
   const [page, setPage] = useState<string>(openPage);
 
-  // Escape returns to the app; the search input stops propagation first so
-  // a query-cleared Escape never closes the page.
+  // A dialog above Settings owns its Escape regardless of window listener order.
+  const shellRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key !== "Escape" || event.defaultPrevented || isImeKey(event)) return;
+      const dialog = event.target instanceof Element && event.target.closest("dialog");
+      if (dialog && dialog !== shellRef.current) return;
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -987,6 +992,7 @@ export function SettingsShell({
 
   return (
     <dialog
+      ref={shellRef}
       open
       aria-label={ariaLabel}
       className={cx(

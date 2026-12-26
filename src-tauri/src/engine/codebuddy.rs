@@ -495,89 +495,21 @@ pub(crate) fn make_room_for_idle(pool: &mut std::collections::HashMap<String, Id
     }
 }
 
-fn read_signature_config(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    use std::io::{Error, ErrorKind, Read};
-
-    const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
-    let metadata = std::fs::metadata(path)?;
-    if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
-        return Err(Error::new(ErrorKind::InvalidData, "unsupported configuration file"));
-    }
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // A workspace can replace a regular file with a FIFO after metadata().
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() > MAX_CONFIG_BYTES {
-        return Err(Error::new(ErrorKind::InvalidData, "unsupported configuration file"));
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(Error::new(ErrorKind::InvalidData, "configuration file exceeds size limit"));
-    }
-    Ok(bytes)
-}
-
 /// Compare launch settings without keeping credentials or temporary paths in the pool.
 pub(crate) fn launch_signature(
     command: &tokio::process::Command,
     files: &[std::path::PathBuf],
 ) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    let command = command.as_std();
-    let mut digest = Sha256::new();
-    let mut add = |value: &[u8]| {
-        digest.update(value.len().to_le_bytes());
-        digest.update(value);
-    };
-    add(command.get_program().as_encoded_bytes());
-    let workspace = command.get_current_dir()?;
-    add(workspace.as_os_str().as_encoded_bytes());
+    let workspace = command.as_std().get_current_dir()?;
     let home = super::engine_home(Some("CODEBUDDY_CONFIG_DIR"), ".codebuddy");
-    for path in [
+    super::launch_signature::digest(command, files, workspace, "-r", [
         home.join("settings.json"),
         home.join("mcp.json"),
         workspace.join(".mcp.json"),
         workspace.join(".codebuddy/mcp.json"),
         workspace.join(".codebuddy/settings.json"),
         workspace.join(".codebuddy/settings.local.json"),
-    ] {
-        add(path.as_os_str().as_encoded_bytes());
-        match read_signature_config(&path) {
-            Ok(bytes) => {
-                add(&[1]);
-                add(&bytes);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => add(&[0]),
-            Err(_) => return None,
-        }
-    }
-    let mut args = command.get_args();
-    while let Some(arg) = args.next() {
-        if arg == "-r" {
-            args.next();
-        } else if files.iter().any(|file| file.as_os_str() == arg) {
-            add(b"staged-file");
-            add(&read_signature_config(std::path::Path::new(arg)).ok()?);
-        } else {
-            add(arg.as_encoded_bytes());
-        }
-    }
-    for (key, value) in command.get_envs() {
-        add(key.as_encoded_bytes());
-        add(&[u8::from(value.is_some())]);
-        if let Some(value) = value {
-            add(value.as_encoded_bytes());
-        }
-    }
-    Some(digest.finalize().into())
+    ])
 }
 
 #[cfg(test)]
@@ -658,6 +590,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         }
     }
 

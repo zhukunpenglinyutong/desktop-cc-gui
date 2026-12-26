@@ -1,11 +1,11 @@
 // Transport picks Tauri IPC natively and the web-access WS bridge in browsers.
-import { invoke, listen } from "./transport";
+import { invoke, isWeb, listen } from "./transport";
 import type { NativePerformanceDiagnostics } from "./performance-types";
 import { withGrantRetry } from "./grant";
 
 // Async Tauri commands can start out of call order. Preserve the caller's
-// order only where an older write would otherwise overwrite a newer choice.
-// Other resources and read commands remain independent.
+// order for writes that could overwrite a newer choice and permission reads
+// that must observe a pending write. Independent resources run in parallel.
 const persistenceTails = new Map<string, Promise<unknown>>();
 
 function invokePersisted<T>(
@@ -29,6 +29,16 @@ function invokePersisted<T>(
     if (persistenceTails.get(key) === settled) persistenceTails.delete(key);
   });
   return result;
+}
+
+export interface PiTrustTarget {
+  root: string;
+  directoryId: string;
+}
+
+function desktopPermission<T = boolean>(key: string, command: string, args?: Record<string, unknown>): Promise<T> {
+  if (isWeb) return Promise.reject(new Error("Execution permissions are desktop-only"));
+  return invokePersisted<T>(key, command, args);
 }
 
 // ==================== Shared types (mirror Rust serde camelCase) ====================
@@ -165,7 +175,8 @@ export interface Message {
     questions: QuestionSpec[];
     /** Approval choices presented through the regular question controls. */
     kind?: "permission";
-    permission?: { toolName: string; input?: Record<string, unknown> };
+    /** A native approval. A turn-scoped grant applies until the current turn ends. */
+    permission?: { toolName: string; input?: Record<string, unknown>; scope?: "turn" };
     status: "pending" | "answered" | "dismissed" | "cancelled";
     answers?: Record<string, string | string[]>;
   };
@@ -216,6 +227,8 @@ export interface Workspace {
 export interface WorktreeMeta {
   branch: string;
   baseRef?: string;
+  /** 创建时实际检出的提交。旧记录和 PR 工作区没有此字段。 */
+  baseCommit?: string;
   prNumber?: number;
   prTitle?: string;
   prUrl?: string;
@@ -648,6 +661,7 @@ export interface AppSettings {
   /** Thinking-process row behavior once its thinking settles: true/absent =
    *  auto-fold (default), false = stay expanded until the user folds it. */
   thinkingAutoCollapse?: boolean | null;
+  thinkingDefaultCollapsed?: boolean | null;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false/absent = reveal on hover
    *  (default), true = keep per-reply metadata visible under completed replies. */
   alwaysShowReplyDetails?: boolean | null;
@@ -1280,6 +1294,10 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
+  /** Local Codex executable selected for this probe. */
+  executablePath?: string | null;
+  bundled?: boolean;
+  probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
   installed: boolean;
   localVersion: string | null;
   latestVersion: string | null;
@@ -1314,6 +1332,15 @@ let settingsPromise: Promise<AppSettings> | null = null;
 // a later read-modify-write save cannot resurrect the pre-write values.
 void listen("settings://changed", () => {
   settingsPromise = null;
+});
+// Cold-start DSH autostart finishes asynchronously after the window mounts;
+// bridge the backend event onto the DOM event that useEngineModels listens to.
+void listen<boolean>("dsh-host://changed", (event) => {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(
+      new CustomEvent("ccgui:dsh-host-changed", { detail: Boolean(event.payload) }),
+    );
+  }
 });
 
 function fetchAppSettings(): Promise<AppSettings> {
@@ -1571,6 +1598,17 @@ export const ipc = {
   /** 拉取模型: probe the channel's /v1/models endpoint for its model list. */
   fetchProviderModels: (baseUrl: string, apiKey: string) =>
     invoke<ProviderModelList>("fetch_provider_models", { baseUrl, apiKey }),
+  // Local execution permissions are independent of the AppSettings cache.
+  getPiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "get_pi_workspace_trust", { workspaceId, workspacePath }),
+  preparePiWorkspaceTrust: (workspaceId: string, workspacePath: string) =>
+    desktopPermission<PiTrustTarget>(`pi-trust:${workspaceId}`, "prepare_pi_workspace_trust", { workspaceId, workspacePath }),
+  setPiWorkspaceTrust: (workspaceId: string, workspacePath: string, trusted: boolean, expected?: PiTrustTarget) =>
+    desktopPermission(`pi-trust:${workspaceId}`, "set_pi_workspace_trust", { workspaceId, workspacePath, trusted, expected }),
+  getOmpWorkspaceExtensions: () =>
+    desktopPermission("omp-extensions", "get_omp_workspace_extensions"),
+  setOmpWorkspaceExtensions: (enabled: boolean) =>
+    desktopPermission("omp-extensions", "set_omp_workspace_extensions", { enabled }),
   // settings
   getAppSettings: fetchAppSettings,
   /** De-cached read: settings the backend changed on its own (the pairing key
@@ -2317,8 +2355,8 @@ export const ipc = {
   dshHostStart: () => invoke<DshHostStatus>("dsh_host_start"),
   dshHostStop: () => invoke<{ ok: boolean }>("dsh_host_stop"),
   // managed-CLI lifecycle (CLI 管理 header: version probe + install/update)
-  cliVersionStatus: (engine: string) =>
-    invoke<CliVersionStatus>("cli_version_status", { engine }),
+  cliVersionStatus: (engine: string, refreshPaths = false) =>
+    invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
   cliUpdate: (engine: string, runId: string) =>

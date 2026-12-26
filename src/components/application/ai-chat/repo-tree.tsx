@@ -503,7 +503,7 @@ function WorktreeChildRow({
     <div
       onContextMenu={onContextMenu}
       className={cx(
-        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg py-[5px] pr-2 pl-4 transition-colors duration-150 ease",
+        "group flex w-full cursor-pointer items-center gap-1 rounded-2lg pr-2 pl-4 transition-colors duration-150 ease",
         active ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >
@@ -513,7 +513,7 @@ function WorktreeChildRow({
         aria-label={repo.worktree?.branch}
         title={repo.originalLabel}
         onClick={onToggleOpen}
-        className="flex min-w-0 min-h-8 flex-1 cursor-pointer items-center gap-1.5 rounded-lg px-1 text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-lg py-[5px] text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
         <ChevronRight
           aria-hidden
@@ -637,17 +637,17 @@ function WorktreeGroup({
   if (children.length === 0 && pending.length === 0) return null;
   return (
     <div className="flex w-full flex-col gap-0.5 pt-0.5">
-      <div className="group flex w-full items-center gap-1 rounded-2lg py-[5px] pr-2 pl-2">
+      <div className="group flex w-full items-center gap-1 rounded-2lg px-2">
         <button
           type="button"
           aria-expanded={!collapsed}
           onClick={() => parentId && toggleGroupCollapsed(parentId)}
-          className="flex min-w-0 min-h-8 flex-1 cursor-pointer items-center gap-1 rounded-lg pl-1 text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 self-stretch rounded-lg py-[5px] text-left outline-none transition-colors hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
         >
           <ChevronRight
             aria-hidden
             className={cx(
-              "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+              "size-3 shrink-0 text-foreground-icon-secondary transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
               !collapsed && "rotate-90",
             )}
           />
@@ -661,7 +661,7 @@ function WorktreeGroup({
             aria-label={t("worktree.newWorktree")}
             title={t("worktree.newWorktree")}
             onClick={() => onNewWorktree(parentId)}
-            className="flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
+            className="my-[5px] flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary"
           >
             <Plus aria-hidden className="size-3.5" />
           </button>

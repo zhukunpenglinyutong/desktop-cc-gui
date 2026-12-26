@@ -142,6 +142,12 @@ const generalEntries: SettingsSearchEntry[] = [
   },
   {
     page: "general",
+    anchor: "thinkingDefaultCollapsed",
+    labelKey: "settings.thinkingDefaultCollapsed",
+    sectionKey: "settings.behavior",
+  },
+  {
+    page: "general",
     anchor: "alwaysShowReplyDetails",
     labelKey: "settings.alwaysShowReplyDetails",
     sectionKey: "settings.behavior",
@@ -321,7 +327,7 @@ const webAccessEntries: SettingsSearchEntry[] = [
  * follows each page's own composition:
  *   - dsh has no 官方配置 row (no native config file) and keeps its bin picker
  *     inside 本地主机, behind the collapsed 连接设置 card;
- *   - codex has one path row (配置目录) instead of a bin override;
+ *   - codex has a separate config home and a desktop-only executable picker;
  *   - pi/omp add 订阅授权 / API Key / 自定义供应商, whose rows are user data
  *     and whose headings are the searchable setting.
  */
@@ -334,12 +340,16 @@ function cliPageEntries(engine: EngineId): SettingsSearchEntry[] {
   if (engine !== "dsh") {
     rows.push({ anchor: "cliOfficial", labelKey: "settings.cliOfficial" });
   }
-  if (engine === "codex") {
-    rows.push({ anchor: "cliHomePath", labelKey: "settings.cliCustomHome" });
-  } else if (engine !== "dsh") {
+  if (engine !== "dsh" && (engine !== "codex" || !isWeb)) {
     rows.push({ anchor: "cliBinPath", labelKey: "settings.cliCustomPath" });
   }
+  if (engine === "codex") {
+    rows.push({ anchor: "cliHomePath", labelKey: "settings.cliCustomHome" });
+  }
   rows.push({ anchor: "cliCustomModels", labelKey: "settings.cliCustomModels" });
+  if (engine === "omp" && !isWeb) {
+    rows.push({ anchor: "cliWorkspaceExtensions", labelKey: "settings.cliWorkspaceExtensions" });
+  }
   if (engine === "dsh") {
     rows.push({ anchor: "dshHost", labelKey: "settings.dshLocalHost" });
     rows.push({

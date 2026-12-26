@@ -1,3 +1,4 @@
+import { joinCodexPatches } from "../codex-patches";
 import type { Message, TodosPayload } from "@/lib/ipc";
 import type { ResponseCheckState } from "../response-check";
 
@@ -36,6 +37,9 @@ export interface SessionState {
   historyReceipts?: ReadonlyMap<string, ToolMessageInput>;
   /** Reload history on reopen. Pending controls and unsent input can outlive it. */
   historyEvicted?: boolean;
+  /** An oversized pre-ACK batch lost deltas. Retry when the session is idle,
+   * even if a queued send took over before the recovery microtask ran. */
+  recoverEarlyHistory?: boolean;
   streaming: boolean;
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
@@ -62,8 +66,7 @@ export interface SessionState {
    *  event opens it, `served` events fill the response side. Null outside a
    *  checked turn (reset on send and by the next launch). */
   responseCheck?: ResponseCheckState | null;
-  /** Whether the turn currently running was sent with 电脑操控; read by
-   *  resendLastUser so a retry repeats the same kind of turn. */
+  /** Whether the current local turn was launched with 电脑操控. */
   activeComputerUse?: boolean;
   /** The local launch that owns Esc. A retry or observer can share its session. */
   computerUseRunId?: string;
@@ -74,7 +77,11 @@ export interface SessionState {
   turnUsage: unknown;
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
+  /** Only this automatic continuation may finish during a local handoff. */
+  resumedRunId?: string;
   error: string | null;
+  /** Keep the warning and queued prompts through a late terminal event. */
+  deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
    * CLI is backing off and will re-issue the request, so this is progress,
    * not a failure: it clears on the next content event or when the turn
@@ -227,7 +234,7 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);
@@ -571,6 +578,7 @@ export interface ToolMessageInput {
 
 export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
   if (!receipts?.size) return rows;
+  rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
     if (!receipt) return row;
@@ -614,14 +622,17 @@ export function sameToolValue(left: unknown, right: unknown): boolean {
 export function appendToolMessages<T extends BySessionSlice>(
   set: SetFn<T>,
   key: string,
-  tools: ToolMessageInput[],
+  batch: ToolMessageInput[],
   model: string | null,
 ) {
-  if (tools.length === 0) return;
+  if (batch.length === 0) return;
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
+    const joined = joinCodexPatches(messages, batch);
+    if (joined) messages = joined.messages;
+    const tools = joined?.remaining ?? batch;
     let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();

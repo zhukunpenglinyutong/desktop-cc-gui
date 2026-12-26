@@ -29,6 +29,36 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.3.1",
+    date: "2026-12-20",
+    content: {
+      zh: `✨ 对话与历史
+- **会话页签支持「刷新渲染」**（#1608）。长时间显示运行中时，刷新会先向宿主确认。已经结束的会话可以重读，仍在运行的会话会保留现场。
+- **Claude 后台续答与排队消息衔接更可靠**（#1648）。修复插话、停止和投递回执交错时的消息归属问题。超大回复在发送确认前超出缓存时，正常结束和报错都会在会话空闲后补读历史，保留错误提示。
+- **Codex 续聊时控制图片体积**（#1560）。图片过多时优先压缩较早的回放图片，保留最近的图片和原图备份，减少请求过大导致的 413 错误。写入意外中断后，CC GUI 会在重启或再次读取时尝试恢复。无法安全恢复时会暂停该会话的发送。
+- **Codex 压缩记录与真实回答分开显示**（#1631）。修复跨轮次压缩导致回答被折叠、用量归属错误的问题。升级后更新相关历史的侧栏预览、计数和搜索结果，保留自定义标题。
+- 修复 CodeBuddy 前台子代理内容被隐藏的问题（#1647）。重启后可直接搜索 Claude 上次上报的斜杠命令（#1651）。
+
+🗂️ 工作区与桌面
+- **Pi 可按工作区授权项目扩展**（#1649）。OMP 的额外挂载开关默认关闭，开启后适用于所有本机工作区。请仅在信任相关项目代码时启用。文件树根行固定在顶部，读取失败可直接重试。
+- **再次启动应用会唤起已有窗口**（#1652），保留尚未发送的粘贴图片和正在使用的 OMP 工具配置。
+- 修复 Markdown 预览中的相对路径图片（#1612）、窄侧栏操作和工作区拖拽排序（#1634），恢复 Worktrees 原有行距和缩进。
+- 修复 DSH 模型列表刷新覆盖默认选项及带斜杠模型名的识别问题（#1646）。启动脚本现在会直接在终端执行（#1657）。`,
+      en: `✨ Chat and history
+- **Refresh a conversation from its tab** (#1608). If it still appears busy, CC GUI checks with the host before reloading. Active turns keep their live state.
+- **Claude background replies and queued messages** (#1648) now handle interleaved sends, stops, and delivery receipts more reliably. If early output exceeds the buffer before a send is acknowledged, CC GUI reloads history when the session becomes idle, including after an error. The error stays visible.
+- **Smaller Codex image requests** (#1560). CC GUI compresses older replay images when needed to reduce HTTP 413 errors, keeping recent images and backups of the originals. After an interrupted write, CC GUI attempts recovery on restart or the next read. It pauses sends for the affected session if recovery is unsafe.
+- **Codex compaction history** (#1631) keeps replies separate from summaries and assigns usage to the correct turn. Upgrading refreshes sidebar previews, counts, and search results while preserving custom titles.
+- CodeBuddy shows foreground subagent output again (#1647). Claude slash commands from the previous launch are searchable after restarting (#1651).
+
+🗂️ Workspaces and desktop
+- **Trust Pi project extensions per workspace** (#1649). The optional OMP extension setting is off by default and applies to all local workspaces when enabled. Enable it only for trusted project code. The file tree keeps its root visible and lets you retry a failed read.
+- **Launching the app again brings the existing window forward** (#1652) without removing pending pasted images or active OMP tool settings.
+- Fixed relative image paths in Markdown previews (#1612), narrow sidebar controls, and workspace reordering (#1634). Restored Worktrees spacing and indentation.
+- Refreshing DSH models preserves the default selection and handles model names containing slashes (#1646). Launch scripts now run immediately in the terminal (#1657).`,
+    },
+  },
+  {
     version: "1.3.0",
     date: "2026-12-15",
     content: {

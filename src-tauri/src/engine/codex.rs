@@ -253,6 +253,15 @@ pub(super) fn apply_channel(
     Ok(())
 }
 
+// Native client identity makes Codex treat the app-server as first-party,
+// unlocking skill MCP auto-install. Keep it off on every app-server launch,
+// including metadata-only RPCs. Older CLIs ignore unknown feature keys.
+pub(super) fn app_server_subcommand(cmd: &mut tokio::process::Command) {
+    cmd.arg("-c")
+        .arg("features.skill_mcp_dependency_install=false")
+        .arg("app-server");
+}
+
 impl Engine for CodexEngine {
     fn id(&self) -> &'static str {
         "codex"
@@ -282,15 +291,7 @@ impl Engine for CodexEngine {
         let mut cmd = command_for_binary(bin);
         apply_computer_use(&mut cmd, req)?;
         apply_memory(&mut cmd, req)?;
-        // The native client identity (codex_app::initialize_params) makes Codex
-        // treat this client as first-party, which unlocks skill MCP-dependency
-        // auto-install: with approval "never" and full access, naming a skill
-        // (repo-provided ones included) writes its MCP servers into the global
-        // config.toml without asking. Keep it off as before; Codex ignores
-        // unknown feature keys, so older CLIs still start.
-        cmd.arg("-c");
-        cmd.arg("features.skill_mcp_dependency_install=false");
-        cmd.arg("app-server");
+        app_server_subcommand(&mut cmd);
         // Without this the model never asks: it emits a plain agent message
         // (plus a sleep item) instead of a client request.
         cmd.arg("--enable");
@@ -696,6 +697,7 @@ mod tests {
             memory_bot: None,
             allowed_tools: None,
             no_tools: false,
+            workspace_extensions: false,
         }
     }
 

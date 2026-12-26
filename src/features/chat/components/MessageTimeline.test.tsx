@@ -215,6 +215,7 @@ describe("timeline search word scrolling", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+    useChatStore.setState({ thinkingDefaultCollapsed: false });
     vi.unstubAllGlobals();
     vi.stubGlobal("ResizeObserver", ResizeObserverStub);
     vi.stubGlobal("IntersectionObserver", ResizeObserverStub);
@@ -230,6 +231,87 @@ describe("timeline search word scrolling", () => {
     await act(async () => button!.click());
     await nextFrames();
   }
+
+  async function searchProcess(messages: Message[], query: string, regex = false) {
+    useChatStore.setState({ thinkingDefaultCollapsed: true });
+    await act(async () => {
+      root.render(<MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={false} onLoadEarlier={() => {}} workspacePath="/ws" />);
+    });
+    await act(async () => searchHarness.handlers.get("chatSearch")!());
+    if (regex) await click(i18n.t("files.editorSearch.regex"));
+    const input = container.querySelector<HTMLInputElement>('[role="search"] input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await nextFrames();
+  }
+
+  const currentRange = () => searchHarness.scrollMatchIntoView.mock.calls.at(-1)?.[1] as Range | undefined;
+
+  it("targets the matching thinking text even when a file chip replaces a hidden hit in the DOM count", async () => {
+    await searchProcess([
+      { seq: 1, role: "tool", text: "Read", path: "src/a.ts", ts: null },
+      { seq: 2, role: "thinking", text: "校对 a.ts", ts: null },
+      { seq: 3, role: "tool", text: "Read", ts: null },
+      { seq: 4, role: "thinking", text: "修改 a.ts", ts: null },
+    ], "a.ts");
+    expect(container.textContent).toContain("1/2");
+    expect(container.textContent).not.toContain("修改 a.ts");
+    expect(currentRange()?.startContainer.textContent).toBe("校对 a.ts");
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(currentRange()?.startContainer.textContent).toBe("修改 a.ts");
+  });
+
+  it("scrolls to a second occurrence within a thought while another thought is hidden", async () => {
+    const prefix = "目标🙂" + "长段落\n".repeat(140);
+    await searchProcess([
+      { seq: 1, role: "thinking", text: prefix + "目标🙂", ts: null },
+      { seq: 2, role: "tool", text: "Read", ts: null },
+      { seq: 3, role: "thinking", text: "另一个目标🙂", ts: null },
+    ], "目标🙂");
+    expect(currentRange()?.startOffset).toBe(0);
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(container.textContent).toContain("2/3");
+    expect(currentRange()?.startOffset).toBe(prefix.length);
+    expect(currentRange()?.toString()).toBe("目标🙂");
+    expect(container.textContent).not.toContain("另一个目标🙂");
+  });
+
+  it("reveals and highlights both parts of a match spanning a tool and a thought", async () => {
+    await searchProcess([
+      { seq: 1, role: "thinking", text: "前段", ts: null },
+      { seq: 2, role: "tool", text: "Read", path: "src/a.ts", ts: null },
+      { seq: 3, role: "thinking", text: "再做检查", ts: null },
+      { seq: 4, role: "thinking", text: "后段", ts: null },
+    ], "Read\\s+再做", true);
+    expect(container.textContent).toContain("1/1");
+    expect(container.textContent).toContain("再做检查");
+    expect(container.textContent).not.toContain("前段");
+    expect(container.textContent).not.toContain("后段");
+    const active = CSS.highlights.get("ccgui-chat-search-current") as unknown as { ranges: Range[] };
+    expect(active.ranges.map(String)).toEqual(["Read", "再做"]);
+  });
+
+  it("opens the rest of a cross-page match without mounting two pages at once", async () => {
+    const messages = Array.from({ length: 42 }, (_, i): Message => ({
+      seq: i + 1, role: "thinking", text: `段落${i}`, ts: null,
+    }));
+    await searchProcess(messages, "段落39\\s+段落40", true);
+    expect(container.querySelectorAll("[data-process-item-index]")).toHaveLength(40);
+    expect(currentRange()?.toString()).toBe("段落39");
+    expect(container.textContent).not.toContain("段落40");
+    const nextPage = [...container.querySelectorAll("button")].find(
+      button => button.textContent === i18n.t("chat.processNextPage"),
+    );
+    await act(async () => nextPage!.click());
+    await nextFrames();
+    expect(container.querySelectorAll("[data-process-item-index]")).toHaveLength(2);
+    expect(container.textContent).toContain("段落40");
+    expect(container.textContent).not.toContain("段落41");
+    const active = CSS.highlights.get("ccgui-chat-search-current") as unknown as { ranges: Range[] };
+    expect(active.ranges.map(String)).toEqual(["段落40"]);
+  });
 
   it("scrolls back to an earlier word after a row it could only locate by row", async () => {
     const messages: Message[] = [

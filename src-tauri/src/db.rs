@@ -961,6 +961,12 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             name TEXT NOT NULL,
             last_opened_at INTEGER
         );
+        CREATE TABLE IF NOT EXISTS pi_workspace_trust(
+            workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+            path TEXT NOT NULL,
+            root TEXT NOT NULL,
+            directory_id TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS sessions(
             engine TEXT NOT NULL,
             session_id TEXT NOT NULL,
@@ -1303,6 +1309,19 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     if !has_parent_id {
         conn.execute("ALTER TABLE workspaces ADD COLUMN parent_id TEXT", [])?;
     }
+    // Codex tool rows now contribute to sidebar counts and full-text search.
+    // Invalidate the two derived records together; the scanner reads the
+    // native file again and retains user-managed session metadata.
+    let tx = conn.unchecked_transaction()?;
+    if tx.execute(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('codex_history_tool_rows_v1','1')",
+        [],
+    )? != 0 {
+        tx.execute("UPDATE sessions SET file_mtime_ms=-1 WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM fts_state WHERE engine='codex'", [])?;
+        tx.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
