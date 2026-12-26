@@ -1,11 +1,14 @@
+import { t } from "i18next";
+import { resolveExportSnapshot, resolveExportTarget } from "./export-target";
 import { engineDisplayName } from "@/components/application/ai-chat/session-engine-filter";
 import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
-import { sessionTitle } from "@/lib/session-title";
 import { readStoredJson, writeStored } from "@/lib/storage";
-import { stripUserEnvelopes } from "./components/conversation-toc";
+import { stripAgentBlockTitle } from "./components/agent-block";
+import { conversationTurnSummary, stripUserEnvelopes } from "./components/conversation-toc";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "./internal-rows";
 import { sessionKey, useChatStore } from "./store";
+import { sameToolValue } from "./store/stream";
 
 export { stripUserEnvelopes };
 
@@ -101,7 +104,7 @@ function formatDateTime(date: Date): string {
 
 function formatMessageTime(ts: string | null | undefined): string | null {
   if (!ts) return null;
-  const parsed = new Date(ts);
+  const parsed = new Date(/^\d+$/.test(ts) ? Number(ts) : Date.parse(ts));
   if (Number.isNaN(parsed.getTime())) return null;
   return formatDateTime(parsed);
 }
@@ -113,15 +116,35 @@ function sanitizeFilenameBase(raw: string): string {
     .replace(/-+/g, "-")
     .replace(/^[.-]+|[.-]+$/g, "");
   const bounded = Array.from(cleaned).slice(0, 60).join("").replace(/[.-]+$/g, "");
-  if (!bounded || WINDOWS_RESERVED_NAME.test(bounded)) return "";
+  if (!bounded || WINDOWS_RESERVED_NAME.test(bounded.split(".")[0].trimEnd())) return "";
   return bounded;
+}
+
+export function exportTitle(session: Pick<SessionMeta, "title" | "customTitle">, fallback: string) {
+  if (session.customTitle?.trim()) return session.customTitle.trim();
+  return conversationTurnSummary(stripAgentBlockTitle(session.title)) || fallback;
+}
+
+function closeOpenFence(text: string) {
+  let fence = "";
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    const [, run, rest] = match;
+    if (!fence) {
+      if (run[0] !== "`" || !rest.includes("`")) fence = run;
+    } else if (run[0] === fence[0] && run.length >= fence.length && !rest.trim()) {
+      fence = "";
+    }
+  }
+  return fence ? text + "\n" + fence : text;
 }
 
 export function buildExportFilename(
   session: Pick<SessionMeta, "sessionId" | "title" | "customTitle">,
   now = new Date(),
 ): string {
-  const titleBase = sanitizeFilenameBase(sessionTitle(session, ""));
+  const titleBase = sanitizeFilenameBase(exportTitle(session, ""));
   const idFallback = sanitizeFilenameBase(session.sessionId.slice(0, 8));
   const base = titleBase || (idFallback ? `session-${idFallback}` : "session");
   return `${base}-${formatDateStamp(now)}.md`;
@@ -147,6 +170,7 @@ export function fencedCodeBlock(content: string, lang = ""): string {
 function serializeToolPayload(
   value: unknown,
   labels: Pick<ExportMarkdownLabels, "toolOutputTruncated">,
+  omittedByHost = 0,
 ): { text: string; lang: string } | null {
   if (value === undefined || value === null) return null;
   let raw: string;
@@ -164,10 +188,10 @@ function serializeToolPayload(
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const chars = Array.from(trimmed);
-  if (chars.length <= MAX_TOOL_PAYLOAD_CHARS) {
+  if (!omittedByHost && chars.length <= MAX_TOOL_PAYLOAD_CHARS) {
     return { text: trimmed, lang };
   }
-  const omitted = chars.length - MAX_TOOL_PAYLOAD_CHARS;
+  const omitted = omittedByHost || chars.length - MAX_TOOL_PAYLOAD_CHARS;
   return {
     text: `${chars.slice(0, MAX_TOOL_PAYLOAD_CHARS).join("")}\n\n... (${labels.toolOutputTruncated(omitted)})`,
     lang,
@@ -178,7 +202,7 @@ function renderThinkingDetails(text: string, summaryLabel: string): string {
   const safeSummary = escapeHtmlText(summaryLabel);
   // Neutralize literal closing tags inside reasoning text so they cannot close
   // the outer collapsible block early and spill into subsequent turns.
-  const safeBody = text.trim().replace(/<\/details\s*>/gi, "&lt;/details&gt;");
+  const safeBody = closeOpenFence(text).replace(/<\/details\s*>/gi, "&lt;/details&gt;");
   return `<details>\n<summary>${safeSummary}</summary>\n\n${safeBody}\n\n</details>`;
 }
 
@@ -186,11 +210,11 @@ function renderToolDetails(message: Message, labels: ExportMarkdownLabels): stri
   const name = message.text.trim() || "tool";
   const summary = escapeHtmlText(labels.toolSummary(name, message.path));
   const blocks: string[] = [];
-  const argsBlock = serializeToolPayload(message.args, labels);
+  const argsBlock = serializeToolPayload(message.args, labels, message.argsOmitted);
   if (argsBlock) {
     blocks.push(`**${labels.toolArgsLabel}**\n\n${fencedCodeBlock(argsBlock.text, argsBlock.lang)}`);
   }
-  const resultBlock = serializeToolPayload(message.result, labels);
+  const resultBlock = serializeToolPayload(message.result, labels, message.resultOmitted);
   if (resultBlock) {
     blocks.push(`**${labels.toolResultLabel}**\n\n${fencedCodeBlock(resultBlock.text, resultBlock.lang)}`);
   }
@@ -255,7 +279,7 @@ export function formatSessionMarkdown(
       if (!stripped.text && imageCount === 0) continue;
       sections.push({
         kind: "user",
-        text: stripped.text,
+        text: closeOpenFence(stripped.text),
         agentName: stripped.agentName,
         imageCount,
         ts: message.ts ?? null,
@@ -266,8 +290,8 @@ export function formatSessionMarkdown(
 
     if (message.role === "thinking") {
       if (!options.includeThinking) continue;
-      const trimmed = message.text.trim();
-      if (!trimmed) continue;
+      if (!message.text.trim()) continue;
+      const trimmed = message.text.trimEnd();
       const section = ensureAssistantSection(message);
       const prevPart = section.parts.at(-1);
       if (prevPart && prevPart.kind === "thinking") {
@@ -288,10 +312,10 @@ export function formatSessionMarkdown(
     }
 
     if (message.role === "assistant") {
-      const trimmed = message.text.trim();
-      if (!trimmed) continue;
+      if (!message.text.trim()) continue;
+      const trimmed = message.text.trimEnd();
       const section = ensureAssistantSection(message);
-      section.parts.push({ kind: "text", text: trimmed });
+      section.parts.push({ kind: "text", text: closeOpenFence(trimmed) });
       exportedCount += 1;
     }
   }
@@ -300,7 +324,7 @@ export function formatSessionMarkdown(
     return { markdown: "", exportedCount: 0 };
   }
 
-  const title = sessionTitle(session, labels.untitledSession);
+  const title = exportTitle(session, labels.untitledSession);
   const workspaceName = workspaceDisplayName(session.workspacePath);
   const headerLines: string[] = [
     `# ${title}`,
@@ -367,46 +391,172 @@ export function formatSessionMarkdown(
   };
 }
 
-/** Resolve the full message list for export.
- *  - Idle persisted sessions always read from the backend's cached parser so
- *    external edits, cross-client turns, or evicted/partial caches cannot
- *    silently truncate or stale the export.
- *  - In-flight streaming or not-yet-persisted sessions reuse in-memory state
- *    only when it is complete (not loading, not evicted, no dropped early
- *    deltas, no unloaded prefix, and not an observed-only mid-session tail). */
+/** Observed turns can arrive without their prompt (another client sent it). */
+function missingPrompt(messages: Message[]) {
+  let turn: number | undefined;
+  for (const message of messages) {
+    if (message.role === "user") turn = message.observedTurn;
+    else if (message.observedTurn !== undefined && message.observedTurn !== turn) return true;
+  }
+  return false;
+}
+
+function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean): boolean {
+  if (savedRow.role !== liveRow.role) return false;
+  if (savedRow.role === "user") {
+    return (
+      savedRow.text === liveRow.text &&
+      (savedRow.images?.length ?? 0) === (liveRow.images?.length ?? 0)
+    );
+  }
+  if (savedRow.role === "tool") {
+    if (savedRow.text !== liveRow.text) return false;
+    if (savedRow.toolCallId && liveRow.toolCallId) {
+      if (savedRow.toolCallId !== liveRow.toolCallId) return false;
+    } else if (
+      (savedRow.path ?? null) !== (liveRow.path ?? null) ||
+      !sameToolValue(savedRow.args, liveRow.args)
+    ) {
+      return false;
+    }
+    if (savedRow.result === undefined) return true;
+    return liveRow.result !== undefined && sameToolValue(savedRow.result, liveRow.result);
+  }
+  if (savedRow.role === "assistant" || savedRow.role === "thinking") {
+    if (savedRow.text === liveRow.text) return true;
+    return allowGrowth && liveRow.text.startsWith(savedRow.text);
+  }
+  return false;
+}
+
+function mergeTailRow(savedRow: Message, liveRow: Message): Message {
+  if (savedRow.role === "tool") {
+    return {
+      ...savedRow,
+      ...liveRow,
+      ts: savedRow.ts ?? liveRow.ts,
+      path: savedRow.path ?? liveRow.path,
+      args: savedRow.args ?? liveRow.args,
+      result: liveRow.result !== undefined ? liveRow.result : savedRow.result,
+    };
+  }
+  return {
+    ...savedRow,
+    ...liveRow,
+    ts: savedRow.ts ?? liveRow.ts,
+    model: liveRow.model ?? savedRow.model,
+  };
+}
+
+// Only extend a uniquely anchored final turn. Repeated prompts or mismatched
+// preceding context always fall back to the saved snapshot rather than risking
+// cross-turn replacement.
+function withLiveTail(
+  saved: Message[],
+  live: Message[],
+  options?: ExportMarkdownOptions,
+) {
+  const isTurnRow = (row: Message) =>
+    !IGNORED_ROLES.has(row.role) &&
+    !isCompactCommandRow(row) &&
+    !isResumeNudgeRow(row) &&
+    !(options?.includeTools === false && row.role === "tool") &&
+    !(options?.includeThinking === false && row.role === "thinking");
+  const liveRows = live.filter(isTurnRow);
+  const savedRows = saved.filter(isTurnRow);
+  const start = liveRows.findLastIndex((row) => row.role === "user");
+  const anchor = savedRows.findLastIndex((row) => row.role === "user");
+  if (
+    start < 0 ||
+    anchor < 0 ||
+    !liveRows[start].text.trim() ||
+    !sameLiveRow(savedRows[anchor], liveRows[start], false)
+  ) {
+    return saved;
+  }
+  const promptText = liveRows[start].text;
+  const repeatedInSaved = savedRows.some(
+    (row, i) => i < anchor && row.role === "user" && row.text === promptText,
+  );
+  const repeatedInLive = liveRows.some(
+    (row, i) => i < start && row.role === "user" && row.text === promptText,
+  );
+  if (repeatedInSaved || repeatedInLive) return saved;
+  if (start > 0) {
+    if (anchor < start) return saved;
+    for (let i = 0; i < start; i += 1) {
+      const savedBefore = savedRows[anchor - start + i];
+      const liveBefore = liveRows[i];
+      if (isCompactSummaryRow(savedBefore) || isCompactSummaryRow(liveBefore)) return saved;
+      if (!sameLiveRow(savedBefore, liveBefore, false)) return saved;
+    }
+  }
+  const tail = liveRows.slice(start + 1);
+  const persisted = savedRows.slice(anchor + 1);
+  if (
+    !tail.length ||
+    persisted.length > tail.length ||
+    tail.some(
+      (row) =>
+        isCompactSummaryRow(row) ||
+        (row.role !== "assistant" && row.role !== "thinking" && row.role !== "tool"),
+    )
+  ) {
+    return saved;
+  }
+  for (const [index, row] of persisted.entries()) {
+    const current = tail[index];
+    if (!sameLiveRow(row, current, index === persisted.length - 1)) return saved;
+  }
+  const rawAnchor = saved.lastIndexOf(savedRows[anchor]);
+  if (rawAnchor < 0) return saved;
+  const mergedTail = tail.map((row, index) =>
+    index < persisted.length ? mergeTailRow(persisted[index], row) : row,
+  );
+  return [...saved.slice(0, rawAnchor + 1), ...mergedTail];
+}
+
 export async function resolveSessionMessagesForExport(
   session: SessionMeta,
+  options?: ExportMarkdownOptions,
 ): Promise<Message[]> {
-  const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
   const store = useChatStore.getState();
-  const loaded = store.bySession[key];
+  const resolved = resolveExportTarget(session, store);
+  if (resolved.status === "invalid") throw new Error(t("chat.exportMarkdown.sourceError"));
+  const target = resolved.session;
+  const key = sessionKey(target.engine, target.sessionId, target.workspacePath);
+  const loaded = resolveExportSnapshot(target, store);
   const isStreaming = Boolean(store.streamingByKey[key] || loaded?.streaming);
-  const hasPersistedSource = Boolean(
-    session.remote ? session.remotePath?.trim() : session.filePath.trim(),
-  );
-  const observedOnlyTail = Boolean(
-    loaded &&
-      loaded.messages.some((m) => m.observedTurn !== undefined) &&
-      !loaded.messages.some((m) => m.role === "user"),
-  );
-  const memoryComplete = Boolean(
-    loaded &&
+  const hasPersistedSource = Boolean(target.remote || target.filePath.trim());
+  const missingQuestion = loaded && missingPrompt(loaded.messages);
+  const memoryComplete =
+      loaded &&
       !loaded.loading &&
       !loaded.historyEvicted &&
       !loaded.recoverEarlyHistory &&
       loaded.nextBefore === null &&
       loaded.messages.length > 0 &&
-      !observedOnlyTail,
-  );
+      !missingQuestion;
   if (memoryComplete && (isStreaming || !hasPersistedSource)) {
-    return loaded!.messages;
+    return loaded.messages;
   }
-  return ipc.loadAllSessionMessages(
-    session.engine,
-    session.sessionId,
-    session.workspacePath,
-    session.remote ? session.remotePath : undefined,
+  if (!hasPersistedSource) throw new Error(t("chat.exportMarkdown.waitForReply"));
+  const saved = await ipc.loadAllSessionMessages(
+    target.engine,
+    target.sessionId,
+    target.workspacePath,
+    target.remote ? target.remotePath : undefined,
+    ...(options ? [options] as const : []),
   );
+  return isStreaming &&
+    loaded &&
+    !loaded.loading &&
+    !loaded.historyEvicted &&
+    !loaded.recoverEarlyHistory &&
+    !missingQuestion &&
+    loaded.nextBefore != null
+    ? withLiveTail(saved, loaded.messages, options)
+    : saved;
 }
 
 /** Save formatted Markdown: native OS save dialog written directly by Rust on

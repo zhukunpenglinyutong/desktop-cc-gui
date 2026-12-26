@@ -1044,10 +1044,20 @@ pub(super) fn load_all_session_messages_blocking(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
+    workspace: &str,
 ) -> Result<Vec<Message>, String> {
-    let path = session_file_path(db, engine, session_id)?;
+    let path = db.read().query_row(
+        "SELECT file_path FROM sessions WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+        rusqlite::params![engine, session_id, workspace],
+        |row| row.get::<_, String>(0).map(PathBuf::from),
+    ).optional().map_err(|e| e.to_string())?.ok_or_else(|| "export_source_mismatch".to_string())?;
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, false)?;
+    if engine == "opencode" {
+        let mut messages = super::extract::export_opencode_session(&path, &accepted_frames)?;
+        super::images::externalize_messages(&mut messages);
+        return Ok(messages);
+    }
+    let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, true)?;
     Ok(cached.parsed.messages.clone())
 }
 
@@ -1058,7 +1068,7 @@ fn load_all_remote_session_messages_blocking(
     cache_path: &Path,
 ) -> Result<Vec<Message>, String> {
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, false)?;
+    let cached = cached_session(engine, cache_path, &accepted_frames, &accepted_signature, true)?;
     Ok(cached.parsed.messages.clone())
 }
 
@@ -1074,6 +1084,9 @@ pub async fn load_all_session_messages(
     workspace_path: Option<String>,
     remote_path: Option<String>,
 ) -> Result<Vec<Message>, String> {
+    if remote_path.as_ref().is_some_and(|path| path.trim().is_empty()) {
+        return Err("export_source_mismatch".into());
+    }
     let remote = remote_path
         .as_deref()
         .map(str::trim)
@@ -1111,7 +1124,9 @@ pub async fn load_all_session_messages(
 
     let db = Arc::clone(&state.db);
     tauri::async_runtime::spawn_blocking(move || {
-        load_all_session_messages_blocking(&db, &engine, &session_id)
+        let workspace = workspace_path.filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "Missing export workspace".to_string())?;
+        load_all_session_messages_blocking(&db, &engine, &session_id, &workspace)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3192,6 +3207,8 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
+        let exported = load_all_session_messages_blocking(&db, "opencode", "ses_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
@@ -3229,6 +3246,8 @@ mod tests {
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, false,
         ).unwrap()), "before");
+        let exported = load_all_session_messages_blocking(&db, "opencode", "ses_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         assert_eq!(assistant_text(&load_session_page_blocking(
             &db, "opencode", "ses_edit", None, None, true,
         ).unwrap()), "after!");
@@ -3274,6 +3293,8 @@ mod tests {
         write_prompt("after!");
         assert_eq!(super::super::stat_signature(&file), original_stat);
         assert_eq!(load_session_page_blocking(&db, "agy", "conv_edit", None, None, false).unwrap().messages[0].text, "before");
+        let exported = load_all_session_messages_blocking(&db, "agy", "conv_edit", "/ws").unwrap();
+        assert_eq!(exported[0].text, "after!");
         let refreshed = load_session_page_blocking(&db, "agy", "conv_edit", None, None, true).unwrap();
         assert_eq!(refreshed.messages[0].text, "after!");
         assert_eq!(refreshed.messages[0].role, "user");
@@ -5247,7 +5268,8 @@ mod tests {
         assert!(page.next_before.is_some());
 
         // ...while full export returns every message in order without truncation.
-        let all = load_all_session_messages_blocking(&db, "omp", "full-export").unwrap();
+        let all = load_all_session_messages_blocking(&db, "omp", "full-export", "/ws").unwrap();
+        assert!(load_all_session_messages_blocking(&db, "omp", "full-export", "/other").is_err());
         assert_eq!(all.len(), 16);
         assert_eq!(all[0].text, "question 0");
         assert_eq!(all[15].text, "answer 7");
@@ -5273,7 +5295,7 @@ mod tests {
         )
         .unwrap();
 
-        let all = load_all_session_messages_blocking(&db, "omp", "sid-full").unwrap();
+        let all = load_all_session_messages_blocking(&db, "omp", "sid-full", "/ws").unwrap();
         let assistant = all
             .iter()
             .find(|m| m.role == "assistant")
@@ -5282,6 +5304,68 @@ mod tests {
 
         drop(db);
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn load_all_session_messages_externalizes_opencode_attachments_and_nested_tool_images() {
+        let scratch = Scratch::new();
+        let _home_lock = crate::paths::HOME_ENV_LOCK.lock();
+        struct RestoreHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreHome {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+        let _restore = RestoreHome(std::env::var_os("HOME"));
+        std::env::set_var("HOME", &scratch.0);
+
+        let db_file = scratch.0.join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        // Minimal valid 1x1 PNG encoded as base64 data URL.
+        let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let user_msg = json!({"id":"msg_1","role":"user","time":{"created":1}}).to_string();
+        let asst_msg = json!({"id":"msg_2","role":"assistant","time":{"created":2}}).to_string();
+        let p_text = json!({"type":"text","text":"look at these"}).to_string();
+        let p_img1 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+        let p_img2 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+        let p_tool = json!({
+            "type": "tool",
+            "tool": "inspect",
+            "callID": "call_img",
+            "state": {
+                "input": { "screenshot": { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" } } },
+                "output": "ok"
+            }
+        }).to_string();
+        conn.execute_batch(
+            "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);",
+        ).unwrap();
+        conn.execute("INSERT INTO message VALUES('msg_1','ses_img',1,?1)", [&user_msg]).unwrap();
+        conn.execute("INSERT INTO message VALUES('msg_2','ses_img',2,?1)", [&asst_msg]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p1','msg_1',1,?1)", [&p_text]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p2','msg_1',2,?1)", [&p_img1]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p3','msg_1',3,?1)", [&p_img2]).unwrap();
+        conn.execute("INSERT INTO part VALUES('p4','msg_2',4,?1)", [&p_tool]).unwrap();
+        drop(conn);
+
+        let address = super::super::opencode_db_session_path(&db_file, "ses_img");
+        let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+        register_history_source(&app_db, "opencode", "ses_img", &address);
+
+        let exported = load_all_session_messages_blocking(&app_db, "opencode", "ses_img", "/ws").unwrap();
+        let user = exported.iter().find(|m| m.role == "user").expect("user row");
+        assert_eq!(user.images.len(), 2);
+        assert!(user.images.iter().all(|img| img.starts_with("ccgui-image:")));
+        assert!(user.images.iter().all(|img| !img.contains("data:image/")));
+
+        let tool = exported.iter().find(|m| m.role == "tool").expect("tool row");
+        let serialized_args = serde_json::to_string(&tool.args).unwrap();
+        assert!(serialized_args.contains("ccguiImage"));
+        assert!(!serialized_args.contains("iVBORw0KGgo"));
     }
 
     #[test]

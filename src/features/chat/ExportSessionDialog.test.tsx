@@ -56,6 +56,9 @@ let container: HTMLDivElement;
 let root: Root;
 
 function renderDialog(session: SessionMeta, onClose = vi.fn()) {
+  if (!useChatStore.getState().sessions.length) {
+    useChatStore.setState({ sessions: [session] });
+  }
   act(() => {
     root.render(<ExportSessionDialog session={session} onClose={onClose} />);
   });
@@ -85,7 +88,7 @@ describe("ExportSessionDialog", () => {
   beforeEach(() => {
     platformState.isWeb = false;
     window.localStorage.clear();
-    useChatStore.setState({ bySession: {}, streamingByKey: {} });
+    useChatStore.setState({ sessions: [], bySession: {}, streamingByKey: {}, active: null });
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -97,6 +100,97 @@ describe("ExportSessionDialog", () => {
     });
     container.remove();
     vi.restoreAllMocks();
+  });
+
+  it("discards the previous target's pending copy and feedback", async () => {
+    const deferred = Promise.withResolvers<Message[]>();
+    vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    renderDialog(makeSession());
+    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    renderDialog({ ...makeSession(), sessionId: "next" });
+    await act(async () => {
+      deferred.resolve(SAMPLE_MESSAGES);
+      await deferred.promise;
+    });
+    expect(copy).not.toHaveBeenCalled();
+    expect(findButton(/复制 Markdown|Copy Markdown/).disabled).toBe(false);
+  });
+
+  it("refuses to copy or save when the session vanishes or its remote source is revoked mid-load", async () => {
+    const remote = makeSession({ remote: true, remotePath: "/remote/sess-1664.jsonl" });
+    for (const mode of ["copy", "save"] as const) {
+      const deferred = Promise.withResolvers<Message[]>();
+      vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
+      const copySpy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+      const saveSpy = vi.spyOn(ipc, "saveMarkdownExport").mockResolvedValue("/tmp/out.md");
+      useChatStore.setState({ sessions: [remote] });
+      renderDialog(remote);
+      act(() => {
+        findButton(mode === "copy" ? /复制 Markdown|Copy Markdown/ : /导出文件|Export file/).click();
+      });
+      // Session is removed from catalog / remote source revoked before load resolves.
+      useChatStore.setState({ sessions: [] });
+      await act(async () => {
+        deferred.resolve(SAMPLE_MESSAGES);
+        await deferred.promise;
+      });
+      await flushMicrotasks();
+      expect(copySpy).not.toHaveBeenCalled();
+      expect(saveSpy).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toMatch(/来源|source/i);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("locks only during native save and unlocks on cancellation", async () => {
+    const session = makeSession();
+    useChatStore.setState({ sessions: [session] });
+    const save = Promise.withResolvers<string | null>();
+    const lock = vi.fn();
+    vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(SAMPLE_MESSAGES);
+    vi.spyOn(ipc, "saveMarkdownExport").mockReturnValue(save.promise);
+    act(() => {
+      root.render(<ExportSessionDialog session={session} onSavingChange={lock} onClose={vi.fn()} />);
+    });
+    act(() => { findButton(/导出文件|Export file/).click(); });
+    await flushMicrotasks();
+    expect(lock.mock.calls).toEqual([[true]]);
+    await act(async () => { save.resolve(null); await save.promise; });
+    expect(lock.mock.calls).toEqual([[true], [false]]);
+  });
+
+  it("explains OpenCode overflow and never copies a partial result", async () => {
+    vi.spyOn(ipc, "loadAllSessionMessages").mockRejectedValue("export_opencode_limit");
+    const copy = vi.spyOn(clipboard, "copyText");
+    renderDialog({ ...makeSession(), engine: "opencode" });
+    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    await flushMicrotasks();
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toMatch(/OpenCode.*512/);
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("clears copy feedback immediately when the source changes", async () => {
+    vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(SAMPLE_MESSAGES);
+    vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    renderDialog(makeSession());
+    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    await flushMicrotasks();
+    expect(findButton(/已复制|Copied/)).toBeDefined();
+    renderDialog({ ...makeSession(), workspacePath: "/other" });
+    expect(findButton(/复制 Markdown|Copy Markdown/).disabled).toBe(false);
+  });
+
+  it("passes the selected options to a single Web snapshot read", async () => {
+    platformState.isWeb = true;
+    const load = vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(SAMPLE_MESSAGES);
+    vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    renderDialog(makeSession());
+    act(() => { dialogCheckboxes()[0].click(); });
+    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    await flushMicrotasks();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load.mock.calls[0][4]).toEqual({ includeTools: false, includeThinking: true });
   });
 
   it("defaults thinking and tools to unchecked, remembers selections, and copies Markdown", async () => {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Check from "lucide-react/dist/esm/icons/check";
 import Copy from "lucide-react/dist/esm/icons/copy";
@@ -10,9 +10,9 @@ import { ModalShell } from "@/components/dialogs";
 import { copyText } from "@/lib/clipboard";
 import { errorText } from "@/lib/errors";
 import type { SessionMeta } from "@/lib/ipc";
-import { sessionTitle } from "@/lib/session-title";
 import {
   buildExportFilename,
+  exportTitle,
   formatSessionMarkdown,
   readExportMarkdownPrefs,
   resolveSessionMessagesForExport,
@@ -21,6 +21,7 @@ import {
   type ExportMarkdownLabels,
   type ExportMarkdownOptions,
 } from "./export-markdown";
+import { validExportTarget } from "./export-target";
 import { sessionKey, useChatStore } from "./store";
 
 const COPY_FEEDBACK_MS = 1500;
@@ -28,9 +29,11 @@ const COPY_FEEDBACK_MS = 1500;
 export function ExportSessionDialog({
   session,
   onClose,
+  onSavingChange,
 }: {
   session: SessionMeta;
   onClose: () => void;
+  onSavingChange?: (saving: boolean) => void;
 }) {
   const { t } = useTranslation();
   const [options, setOptions] = useState<ExportMarkdownOptions>(() => readExportMarkdownPrefs());
@@ -50,7 +53,10 @@ export function ExportSessionDialog({
   const requestIdRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setBusyAction(null);
+    setCopied(false);
+    setError(null);
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -60,9 +66,9 @@ export function ExportSessionDialog({
         copyTimerRef.current = null;
       }
     };
-  }, []);
+  }, [session.engine, session.sessionId, session.workspacePath, session.remote, session.remotePath, session.filePath]);
 
-  const title = sessionTitle(session, t("chat.untitledSession"));
+  const title = exportTitle(session, t("chat.untitledSession"));
   const engineName = engineDisplayName(session.engine);
 
   const labels = useMemo<ExportMarkdownLabels>(
@@ -103,7 +109,7 @@ export function ExportSessionDialog({
   );
 
   const buildMarkdown = useCallback(async (): Promise<string | null> => {
-    const messages = await resolveSessionMessagesForExport(session);
+    const messages = await resolveSessionMessagesForExport(session, options);
     const formatted = formatSessionMarkdown(session, messages, options, labels);
     if (formatted.exportedCount === 0) {
       throw new Error(t("chat.exportMarkdown.empty"));
@@ -122,6 +128,10 @@ export function ExportSessionDialog({
         const markdown = await buildMarkdown();
         if (!mountedRef.current || requestId !== requestIdRef.current || !markdown) return;
 
+        if (!validExportTarget(session, useChatStore.getState())) {
+          throw new Error(t("chat.exportMarkdown.sourceError"));
+        }
+
         if (mode === "copy") {
           const ok = await copyText(markdown);
           if (!mountedRef.current || requestId !== requestIdRef.current) return;
@@ -138,27 +148,31 @@ export function ExportSessionDialog({
           return;
         }
 
-        setBusyAction("saving");
         const filename = buildExportFilename(session);
+        setBusyAction("saving");
+        onSavingChange?.(true);
         const result = await saveSessionMarkdownFile(
           markdown,
           filename,
           t("chat.exportMarkdown.dialogTitle"),
-        );
+        ).finally(() => onSavingChange?.(false));
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
         if (result.status !== "cancelled") {
           onClose();
         }
       } catch (err: unknown) {
         if (!mountedRef.current || requestId !== requestIdRef.current) return;
-        setError(errorText(err) || t("chat.exportMarkdown.failed"));
+        const message = errorText(err);
+        if (message === "export_opencode_limit") setError(t("chat.exportMarkdown.opencodeLimit"));
+        else if (message === "export_source_mismatch") setError(t("chat.exportMarkdown.sourceError"));
+        else setError(message || t("chat.exportMarkdown.failed"));
       } finally {
         if (mountedRef.current && requestId === requestIdRef.current) {
           setBusyAction(null);
         }
       }
     },
-    [busyAction, buildMarkdown, onClose, session, t],
+    [busyAction, buildMarkdown, onClose, onSavingChange, session, t],
   );
 
   const busy = busyAction !== null;
@@ -205,7 +219,7 @@ export function ExportSessionDialog({
             isSelected={options.includeTools}
             isDisabled={busy}
             onChange={(checked) => updateOption({ includeTools: checked })}
-            hint={t("chat.exportMarkdown.includeToolsHint")}
+            hint={t(session.engine === "agy" ? "chat.exportMarkdown.agyHint" : "chat.exportMarkdown.includeToolsHint")}
           >
             {t("chat.exportMarkdown.includeTools")}
           </Checkbox>

@@ -1,3 +1,10 @@
+import {
+  canExportActiveSession,
+  hasExportContent,
+  resolveExportTargetByIdentity,
+  validExportTarget,
+} from "./export-target";
+import { mergeExternalSessions } from "./store/session-utils";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -106,6 +113,10 @@ describe("Markdown export entry points", () => {
   });
 
   it("shows 'Export as Markdown' in TabStripContextMenu for listed session tabs", () => {
+    useChatStore.setState({ sessions: [
+      { ...SAMPLE_SESSION, workspacePath: "/other", remote: true, remotePath: "/other/session.jsonl" },
+      SAMPLE_SESSION,
+    ] });
     const onExportSession = vi.fn();
     act(() => {
       root.render(
@@ -280,6 +291,134 @@ describe("Markdown export entry points", () => {
       kind: "exportMarkdown",
       session: SAMPLE_SESSION,
     });
+    setDialog.mockClear();
+    act(() => {
+      useChatStore.setState({ sessions: [SAMPLE_SESSION, { ...SAMPLE_SESSION, workspacePath: "/other" }] });
+      handleAction?.("claude/sess-entry-1", "exportMarkdown");
+    });
+    expect(setDialog).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBeTruthy();
+    useChatStore.setState({ actionError: null });
+  });
+
+  it("distinguishes empty local rows, unknown remote counts, live rows and ambiguous sources", () => {
+    const empty = { ...SAMPLE_SESSION, messageCount: 0 };
+    const remote = { ...empty, remote: true, remotePath: "/remote/s.jsonl" };
+    const unpersisted = { ...SAMPLE_SESSION, filePath: "" };
+    const key = `${unpersisted.engine}/${unpersisted.sessionId}`;
+    expect(hasExportContent(empty, false)).toBe(false);
+    expect(hasExportContent(empty, true)).toBe(true);
+    expect(hasExportContent(remote, false)).toBe(true);
+    expect(validExportTarget(remote, [empty, remote])).toBe(false);
+    expect(validExportTarget(remote, [{ ...remote, remotePath: "/other" }])).toBe(false);
+    expect(validExportTarget(remote, [remote, { ...remote, workspacePath: "/other" }])).toBe(true);
+    // Persisted local or remote sessions removed from catalog must be refused.
+    expect(validExportTarget(SAMPLE_SESSION, [])).toBe(false);
+    expect(validExportTarget(remote, [])).toBe(false);
+    // Unpersisted local session is allowed only with a source-matched in-memory snapshot.
+    expect(validExportTarget(unpersisted, { sessions: [], bySession: {} })).toBe(false);
+    expect(
+      validExportTarget(unpersisted, {
+        sessions: [],
+        bySession: {
+          [key]: {
+            hasMessages: true,
+            historySource: { workspacePath: unpersisted.workspacePath, remote: false },
+          },
+        },
+      }),
+    ).toBe(true);
+  });
+
+  it("handles real local + remote catalog merges across all four entry points", () => {
+    const remote: SessionMeta = {
+      ...SAMPLE_SESSION,
+      workspacePath: "/remote/repo",
+      filePath: "",
+      remote: true,
+      remotePath: "/home/dev/.claude/projects/repo/sess-entry-1.jsonl",
+      title: "Remote Session",
+    };
+    const merged = mergeExternalSessions(
+      [SAMPLE_SESSION],
+      [remote],
+      [SAMPLE_SESSION.workspacePath, remote.workspacePath],
+    );
+    expect(merged).toHaveLength(2);
+    useChatStore.setState({ sessions: merged, actionError: null });
+
+    // 1 & 2. Header button & command palette (active carries workspacePath) resolve each workspace unambiguously.
+    const activeLocal = { engine: "claude", sessionId: "sess-entry-1", workspacePath: SAMPLE_SESSION.workspacePath };
+    const activeRemote = { engine: "claude", sessionId: "sess-entry-1", workspacePath: remote.workspacePath };
+    const resolvedLocal = resolveExportTargetByIdentity(activeLocal, useChatStore.getState());
+    const resolvedRemote = resolveExportTargetByIdentity(activeRemote, useChatStore.getState());
+    expect(resolvedLocal).toMatchObject({ status: "ok", session: SAMPLE_SESSION });
+    expect(resolvedRemote).toMatchObject({ status: "ok", session: remote });
+    expect(canExportActiveSession(remote, activeRemote)).toBe(true);
+
+    // 3. Tab strip context menu resolves the remote tab's exact workspace rather than local.
+    const onExportSession = vi.fn();
+    act(() => {
+      root.render(
+        <TabStripContextMenu
+          menu={{
+            x: 20,
+            y: 20,
+            tab: {
+              key: "claude/sess-entry-1",
+              label: "Remote Session",
+              streaming: false,
+              session: activeRemote,
+            },
+          }}
+          tabs={[
+            {
+              key: "claude/sess-entry-1",
+              label: "Remote Session",
+              streaming: false,
+              session: activeRemote,
+            },
+          ]}
+          onExportSession={onExportSession}
+          onDismiss={() => {}}
+        />,
+      );
+    });
+    const menuItem = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      /导出为 Markdown|Export as Markdown/.test(el.textContent ?? ""),
+    );
+    expect(menuItem).toBeDefined();
+    act(() => {
+      menuItem!.click();
+    });
+    expect(onExportSession).toHaveBeenCalledWith(remote);
+
+    // 4. Sidebar action (id has no workspacePath) safely refuses cross-workspace ambiguity.
+    const setDialog = vi.fn();
+    let handleAction: ((id: string, action: "exportMarkdown") => void) | undefined;
+    const composerInputRef = createRef<never>();
+    const sessionById = new Map<string, SessionMeta>([["claude/sess-entry-1", remote]]);
+    function SidebarHarness() {
+      const sidebar = useChatSidebar({
+        sessionById,
+        threadStreaming: [],
+        threadRetrying: [],
+        collapseSidebarOnMobile: () => {},
+        composerInputRef,
+        setDialog,
+      });
+      handleAction = sidebar.handleThreadAction as typeof handleAction;
+      return null;
+    }
+    act(() => {
+      root.render(<SidebarHarness />);
+    });
+    act(() => {
+      handleAction?.("claude/sess-entry-1", "exportMarkdown");
+    });
+    expect(setDialog).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBeTruthy();
+    useChatStore.setState({ actionError: null });
   });
 
   it("syncs useConversationMode across sibling components when entering and exiting a plugin mode", () => {
@@ -324,11 +463,14 @@ describe("Markdown export entry points", () => {
 
       act(() => {
         controller?.onSelect("plugin:test:relay");
+        expect(canExportActiveSession(SAMPLE_SESSION, activeSession)).toBe(false);
       });
       expect(observerModeId).toBe("plugin:test:relay");
 
       act(() => {
         controller?.onExit();
+        expect(canExportActiveSession(SAMPLE_SESSION, activeSession)).toBe(true);
+        expect(canExportActiveSession(SAMPLE_SESSION, { ...activeSession, workspacePath: "/other" })).toBe(false);
       });
       expect(observerModeId).toBeUndefined();
     } finally {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { mergeExternalSessions } from "./session-utils";
+import { mergeExternalSessions, preserveUnscannedSessions } from "./session-utils";
+import { EMPTY_SESSION } from "./stream";
 import type { SessionMeta } from "@/lib/ipc";
 
 const meta = (overrides: Partial<SessionMeta>): SessionMeta => ({
@@ -39,5 +40,45 @@ describe("mergeExternalSessions", () => {
     const merged = mergeExternalSessions([meta({})], external, ["~/cxn"]);
     expect(merged).toHaveLength(1);
     expect(merged[0]!.title).toBe("local");
+  });
+
+  it("keeps both local and remote rows when same engine/sessionId belong to different workspaces", () => {
+    const local = [meta({ workspacePath: "/local/ws", title: "local" })];
+    const external = [
+      meta({
+        workspacePath: "/remote/ws",
+        filePath: "",
+        remote: true,
+        remotePath: "/home/dev/.codex/s-1.jsonl",
+        title: "remote",
+      }),
+    ];
+    const merged = mergeExternalSessions(local, external, ["/local/ws", "/remote/ws"]);
+    expect(merged).toHaveLength(2);
+    expect(merged.map((m) => [m.workspacePath, m.title])).toEqual([
+      ["/local/ws", "local"],
+      ["/remote/ws", "remote"],
+    ]);
+  });
+});
+
+describe("preserveUnscannedSessions", () => {
+  it("does not resurrect a vanished session from another workspace sharing engine/sessionId", () => {
+    const local = meta({ workspacePath: "/local/ws", title: "local" });
+    const vanishedRemote = meta({
+      workspacePath: "/remote/ws",
+      filePath: "",
+      remote: true,
+      remotePath: "/home/dev/.codex/s-1.jsonl",
+      title: "remote",
+    });
+    const bySession = {
+      "codex/s-1": {
+        ...EMPTY_SESSION,
+        historySource: { workspacePath: "/local/ws", remote: false, filePath: local.filePath },
+      },
+    };
+    const kept = preserveUnscannedSessions([local], [local, vanishedRemote], bySession);
+    expect(kept).toEqual([local]);
   });
 });

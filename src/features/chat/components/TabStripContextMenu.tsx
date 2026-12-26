@@ -12,6 +12,7 @@ import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
+import { resolveExportTargetByIdentity } from "../export-target";
 import { useChatStore } from "../store";
 import { copyText } from "@/lib/clipboard";
 import { ipc, type SessionMeta } from "@/lib/ipc";
@@ -110,7 +111,12 @@ export function TabStripContextMenu({
   const targetMeta = target?.sessionId
     ? useChatStore
         .getState()
-        .sessions.find((meta) => meta.engine === target.engine && meta.sessionId === target.sessionId)
+        .sessions.find(
+          (meta) =>
+            meta.engine === target.engine &&
+            meta.sessionId === target.sessionId &&
+            meta.workspacePath === target.workspacePath,
+        )
     : undefined;
   if (targetMeta) {
     if (onExportSession) {
@@ -118,7 +124,23 @@ export function TabStripContextMenu({
         id: "export-markdown",
         label: t("chat.exportSessionMarkdown"),
         icon: <Download className="size-4" aria-hidden />,
-        onSelect: () => onExportSession(targetMeta),
+        onSelect: () => {
+          const resolved = target?.sessionId
+            ? resolveExportTargetByIdentity(
+                { engine: target.engine, sessionId: target.sessionId, workspacePath: target.workspacePath },
+                useChatStore.getState(),
+              )
+            : { status: "invalid" as const };
+          if (resolved.status === "invalid") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+            return;
+          }
+          if (resolved.status === "empty") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+            return;
+          }
+          onExportSession(resolved.session);
+        },
       });
     }
     sessionEntries.push({

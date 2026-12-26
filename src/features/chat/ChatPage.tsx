@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { canExportActiveSession, resolveExportTarget, resolveExportTargetByIdentity } from "./export-target";
 import type { SessionMeta } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
 import { SessionTabStrip } from "./components/SessionTabStrip";
@@ -62,7 +63,26 @@ export default function ChatPage() {
   const gitRefresh = useGitStore((s) => s.refresh);
   // Terminal dock: toggled from the header open-actions cluster (and ⌘J).
   const toggleTerminal = useTerminalStore((s) => s.toggle);
-  const [dialog, setDialog] = useState<ChatPageDialog | null>(null);
+  const [dialog, updateDialog] = useState<ChatPageDialog | null>(null);
+  const savingExport = useRef(false);
+  const onSavingChange = useCallback((saving: boolean) => { savingExport.current = saving; }, []);
+  const setDialog = useCallback((next: ChatPageDialog | null) => {
+    if (savingExport.current) return;
+    if (next?.kind === "exportMarkdown") {
+      const resolved = resolveExportTarget(next.session, useChatStore.getState());
+      if (resolved.status === "invalid") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+        return;
+      }
+      if (resolved.status === "empty") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+        return;
+      }
+      updateDialog({ kind: "exportMarkdown", session: resolved.session });
+      return;
+    }
+    updateDialog(next);
+  }, [t]);
   // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
   // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
   const composerInputRef = useComposerBridge();
@@ -193,32 +213,26 @@ export default function ChatPage() {
   const activeSessionKey = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
-  // Low-frequency boolean slice: flips only when a session transitions between
-  // empty and non-empty, so stream deltas never re-render ChatPage.
+  // Low-frequency slices: flip only on empty/non-empty transitions or source
+  // changes, so stream deltas never re-render ChatPage.
   const activeHasMessages = useChatStore((s) =>
     activeSessionKey ? (s.bySession[activeSessionKey]?.messages.length ?? 0) > 0 : false,
   );
+  const activeHistorySource = useChatStore((s) =>
+    activeSessionKey ? s.bySession[activeSessionKey]?.historySource : undefined,
+  );
+  const exportSessions = useChatStore((s) => s.sessions);
   const activeExportSession = useMemo<SessionMeta | null>(() => {
     if (!active?.sessionId) return null;
-    const listed = sessionById.get(`${active.engine}/${active.sessionId}`);
-    if (listed) return listed;
-    if (!activeHasMessages) return null;
-    return {
-      engine: active.engine,
-      sessionId: active.sessionId,
-      workspacePath: active.workspacePath,
-      filePath: "",
-      fileSize: 0,
-      fileMtimeMs: 0,
-      title: "",
-      preview: "",
-      createdAt: null,
-      updatedAt: null,
-      messageCount: 1,
-      pinned: false,
-      customTitle: null,
-    };
-  }, [active, sessionById, activeHasMessages]);
+    const bySession = activeSessionKey
+      ? { [activeSessionKey]: { hasMessages: activeHasMessages, historySource: activeHistorySource } }
+      : undefined;
+    const resolved = resolveExportTargetByIdentity(
+      { engine: active.engine, sessionId: active.sessionId, workspacePath: active.workspacePath },
+      { sessions: exportSessions, bySession, active },
+    );
+    return resolved.status === "ok" ? resolved.session : null;
+  }, [active, activeSessionKey, exportSessions, activeHasMessages, activeHistorySource]);
   const conversationMode = useConversationMode(active);
   const inConversationMode = Boolean(
     active && (conversationMode.mode || conversationMode.exitBlocked),
@@ -236,26 +250,20 @@ export default function ChatPage() {
     }).chat;
   const openExportSessionDialog = useCallback(
     (session: SessionMeta) => setDialog({ kind: "exportMarkdown", session }),
-    [],
+    [setDialog],
   );
   // Keep command-palette handler reference stable across session scans and
   // switches so useLayoutCommands does not repeatedly churn commandRegistry.
-  const exportTargetRef = useRef<{ session: SessionMeta | null; blockedByMode: boolean }>({
-    session: null,
-    blockedByMode: false,
-  });
-  exportTargetRef.current = {
-    session: activeExportSession,
-    blockedByMode: inConversationMode,
-  };
+  const exportTargetRef = useRef<SessionMeta | null>(null);
+  exportTargetRef.current = activeExportSession;
   const handleExportActiveSession = useCallback(() => {
-    const { session, blockedByMode } = exportTargetRef.current;
-    if (!blockedByMode && session) {
+    const session = exportTargetRef.current;
+    if (session && canExportActiveSession(session, useChatStore.getState().active)) {
       setDialog({ kind: "exportMarkdown", session });
     } else {
       useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
     }
-  }, [t]);
+  }, [setDialog, t]);
 
   useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed, handleExportActiveSession);
 
@@ -425,7 +433,7 @@ export default function ChatPage() {
         <AppStatusBar />
       </div>
 
-      <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
+      <ChatPageDialogs onSavingChange={onSavingChange} dialog={dialog} onClose={() => setDialog(null)} />
     </div>
     </SplitDragProvider>
   );

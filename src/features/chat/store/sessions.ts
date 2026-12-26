@@ -1330,7 +1330,9 @@ export function createSessionActions(
         .listPlanReviews(engine, sessionId)
         .catch(() => null);
       try {
-        const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
+        const source = get().sessions.find((row) => row.engine === engine &&
+          row.sessionId === sessionId && row.workspacePath === workspacePath);
+        const page = await loadHistoryPage(engine, sessionId, workspacePath, 100, undefined, source);
         if (!ownsRead(key, readId)) return;
         const current = get().bySession[key];
         const history = applyHistoryReceipts(page.messages, current.historyReceipts);
@@ -1339,6 +1341,7 @@ export function createSessionActions(
         const pending = drainPending(key);
         const liveMessages = applyPendingStream(current, pending);
         patchSession(set, key, {
+          historySource: source ?? { workspacePath },
           messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
           historyReceipts: undefined,
           historyEvicted: false,
@@ -1483,6 +1486,7 @@ export function createSessionActions(
               ...s.bySession,
               [key]: {
                 ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
+                historySource: session,
                 loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
               },
             },

@@ -1155,6 +1155,13 @@ fn extract_codex_line(value: &Value, images: ImageMode) -> LineRows {
             let Some(payload) = value.get("payload") else {
                 return Vec::new();
             };
+            match type_str(payload) {
+                "function_call" => return vec![function_call_row(payload, ts)],
+                "function_call_output" if function_call_id(payload).is_some() => {
+                    return function_result_row(payload, ts).into_iter().collect();
+                }
+                _ => {}
+            }
             // Reasoning items persist the visible summary; encrypted
             // content is skipped.
             if payload.get("type").and_then(Value::as_str) == Some("reasoning") {
@@ -1770,8 +1777,8 @@ fn extract_codebuddy_line(value: &Value, images: ImageMode) -> LineRows {
     let ts = codebuddy_ts(value);
     match type_str(value) {
         "message" => codebuddy_message_rows(value, images, ts),
-        "function_call" => vec![codebuddy_tool_row(value, ts)],
-        "function_call_output" => codebuddy_tool_result_row(value, ts).into_iter().collect(),
+        "function_call" => vec![function_call_row(value, ts)],
+        "function_call_output" => function_result_row(value, ts).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -1787,7 +1794,7 @@ fn codebuddy_ts(value: &Value) -> Option<String> {
     ts_string(value, &["timestamp", "ts"])
 }
 
-fn codebuddy_call_id(value: &Value) -> Option<String> {
+fn function_call_id(value: &Value) -> Option<String> {
     value
         .get("call_id")
         .or_else(|| value.get("callId"))
@@ -1796,7 +1803,7 @@ fn codebuddy_call_id(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn codebuddy_tool_row(value: &Value, ts: Option<String>) -> LineRow {
+fn function_call_row(value: &Value, ts: Option<String>) -> LineRow {
     let name = value
         .get("name")
         .and_then(Value::as_str)
@@ -1810,15 +1817,15 @@ fn codebuddy_tool_row(value: &Value, ts: Option<String>) -> LineRow {
         path: args.as_ref().and_then(crate::engine::tool_path_arg),
         todos: args.as_ref().and_then(crate::engine::parse_todo_args),
         args,
-        tool_call_id: codebuddy_call_id(value),
+        tool_call_id: function_call_id(value),
         ..LineRow::new("tool", name, ts)
     }
 }
 
-fn codebuddy_tool_result_row(value: &Value, ts: Option<String>) -> Option<LineRow> {
+fn function_result_row(value: &Value, ts: Option<String>) -> Option<LineRow> {
     let result = value.get("output").or_else(|| value.get("result")).cloned();
     result.map(|result| LineRow {
-        tool_call_id: codebuddy_call_id(value),
+        tool_call_id: function_call_id(value),
         result: Some(result),
         ..LineRow::new("__tool_result__", String::new(), ts)
     })
@@ -1872,11 +1879,11 @@ fn codebuddy_message_rows(value: &Value, images: ImageMode, ts: Option<String>) 
             }
             Some("function_call") => {
                 flush_text(&mut out, &mut text, &mut collected);
-                out.push(codebuddy_tool_row(block, ts.clone()));
+                out.push(function_call_row(block, ts.clone()));
             }
             Some("function_call_output") => {
                 flush_text(&mut out, &mut text, &mut collected);
-                out.extend(codebuddy_tool_result_row(block, ts.clone()));
+                out.extend(function_result_row(block, ts.clone()));
             }
             _ => {}
         }
@@ -2153,21 +2160,57 @@ const MAX_OPENCODE_PARTS_PER_MESSAGE: usize = 512;
 /// only keeps title/preview/count.
 const SCAN_OPENCODE_PART_BYTES: u64 = 256 * 1024;
 
-/// Read one small JSON file; `byte_cap` bounds the read (truncated JSON
-/// fails to parse and is skipped).
-fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Option<Value> {
+/// Read one small JSON file; `byte_cap` bounds the read.
+fn read_json_file_result(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut buf = String::new();
     match byte_cap {
         Some(cap) => {
-            file.take(cap).read_to_string(&mut buf).ok()?;
+            file.take(cap)
+                .read_to_string(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
         }
         None => {
-            file.read_to_string(&mut buf).ok()?;
+            file.read_to_string(&mut buf)
+                .map_err(|e| format!("read {}: {e}", path.display()))?;
         }
     }
-    serde_json::from_str(&buf).ok()
+    serde_json::from_str(&buf).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+#[derive(Clone, Copy)]
+struct OpenCodeReadMode {
+    images: ImageMode,
+    part_byte_cap: Option<u64>,
+    strict: bool,
+}
+
+impl OpenCodeReadMode {
+    const PARSE: Self = Self {
+        images: ImageMode::Collect,
+        part_byte_cap: None,
+        strict: false,
+    };
+    const SCAN: Self = Self {
+        images: ImageMode::SkipDataUrls,
+        part_byte_cap: Some(SCAN_OPENCODE_PART_BYTES),
+        strict: false,
+    };
+    const EXPORT: Self = Self {
+        images: ImageMode::Collect,
+        part_byte_cap: None,
+        strict: true,
+    };
+
+    fn message_limit(self) -> usize {
+        MAX_OPENCODE_MESSAGES + usize::from(self.strict)
+    }
+
+    fn part_limit(self) -> usize {
+        MAX_OPENCODE_PARTS_PER_MESSAGE + usize::from(self.strict)
+    }
 }
 
 /// Sorted `.json` entries of `dir`, capped.
@@ -2219,73 +2262,91 @@ fn opencode_usage(part: &Value) -> Option<Value> {
     }))
 }
 
-/// Walk one OpenCode session into extracted rows. `part_byte_cap` bounds
-/// per-part reads (scan mode); None reads fully (reader mode). The session is
-/// addressed either by a legacy storage-tree metadata path or by the virtual
-/// SQLite address emitted by `discover_opencode`.
+/// Walk one OpenCode session into extracted rows. `mode` selects image
+/// handling, scan-mode byte capping, and whether corrupt/overflowing records
+/// fail strictly (export) or are skipped gracefully (chat reader & sidebar scan).
 fn opencode_rows(
     session_path: &Path,
-    images: ImageMode,
-    part_byte_cap: Option<u64>,
+    mode: OpenCodeReadMode,
     accepted_internal_frames: &HashSet<String>,
-) -> LineRows {
+) -> Result<LineRows, String> {
     let messages = match super::split_opencode_db_path(session_path) {
-        Some((db, session_id)) => opencode_db_messages(&db, &session_id, part_byte_cap),
-        None => opencode_tree_messages(session_path, part_byte_cap),
+        Some((db, session_id)) => opencode_db_messages(&db, &session_id, mode)?,
+        None => opencode_tree_messages(session_path, mode)?,
     };
     let mut out = Vec::new();
     for (message, parts) in messages {
         out.extend(opencode_message_rows(
             &message,
             &parts,
-            images,
+            mode.images,
             accepted_internal_frames,
         ));
     }
-    out
+    Ok(out)
 }
 
 /// One session's `(message, parts)` pairs from the legacy JSON storage tree:
 /// `message/<sessionId>/<messageId>.json` plus `part/<messageId>/<partId>.json`.
 fn opencode_tree_messages(
     session_meta: &Path,
-    part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
+    mode: OpenCodeReadMode,
+) -> Result<Vec<(Value, Vec<Value>)>, String> {
     let Some(storage) = opencode_storage_root(session_meta) else {
-        return Vec::new();
+        return if mode.strict {
+            Err(format!("invalid opencode storage path: {}", session_meta.display()))
+        } else {
+            Ok(Vec::new())
+        };
     };
     let Some(session_id) = session_meta.file_stem().and_then(|s| s.to_str()) else {
-        return Vec::new();
+        return if mode.strict {
+            Err(format!("invalid opencode session path: {}", session_meta.display()))
+        } else {
+            Ok(Vec::new())
+        };
     };
     let message_dir = storage.join("message").join(session_id);
+    let paths = opencode_list_json(&message_dir, mode.message_limit());
+    if mode.strict && paths.len() > MAX_OPENCODE_MESSAGES {
+        return Err("export_opencode_limit".into());
+    }
     // Sort by time.created (name order only works while ids stay
     // timestamp-prefixed); stable fallback is the filename.
-    let mut messages: Vec<(i64, PathBuf, Value)> =
-        opencode_list_json(&message_dir, MAX_OPENCODE_MESSAGES)
-            .into_iter()
-            .filter_map(|path| {
-                let value = read_json_file(&path, None)?;
-                let created = value
-                    .get("time")
-                    .and_then(|t| t.get("created"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(i64::MAX);
-                Some((created, path, value))
-            })
-            .collect();
+    let mut messages: Vec<(i64, PathBuf, Value)> = Vec::with_capacity(paths.len());
+    for path in paths {
+        let value = match read_json_file_result(&path, None) {
+            Ok(value) => value,
+            Err(err) if mode.strict => return Err(err),
+            Err(_) => continue,
+        };
+        let created = value
+            .get("time")
+            .and_then(|t| t.get("created"))
+            .and_then(Value::as_i64)
+            .unwrap_or(i64::MAX);
+        messages.push((created, path, value));
+    }
     messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    messages
-        .into_iter()
-        .map(|(_, _, message)| {
-            let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
-            let part_dir = storage.join("part").join(message_id);
-            let parts = opencode_list_json(&part_dir, MAX_OPENCODE_PARTS_PER_MESSAGE)
-                .into_iter()
-                .filter_map(|path| read_json_file(&path, part_byte_cap))
-                .collect();
-            (message, parts)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(messages.len());
+    for (_, _, message) in messages {
+        let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
+        let part_dir = storage.join("part").join(message_id);
+        let paths = opencode_list_json(&part_dir, mode.part_limit());
+        if mode.strict && paths.len() > MAX_OPENCODE_PARTS_PER_MESSAGE {
+            return Err("export_opencode_limit".into());
+        }
+        let mut parts = Vec::with_capacity(paths.len());
+        for path in paths {
+            match read_json_file_result(&path, mode.part_byte_cap) {
+                Ok(value) => parts.push(value),
+                Err(err) if mode.strict => return Err(err),
+                Err(_) => continue,
+            }
+        }
+        out.push((message, parts));
+    }
+    Ok(out)
 }
 
 /// One session's `(message, parts)` pairs from the OpenCode ≥1.18 SQLite
@@ -2296,54 +2357,95 @@ fn opencode_tree_messages(
 fn opencode_db_messages(
     db: &Path,
     session_id: &str,
-    part_byte_cap: Option<u64>,
-) -> Vec<(Value, Vec<Value>)> {
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
+    mode: OpenCodeReadMode,
+) -> Result<Vec<(Value, Vec<Value>)>, String> {
+    let conn = match rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    ) else {
-        return Vec::new();
+    ) {
+        Ok(conn) => conn,
+        Err(err) if mode.strict => return Err(err.to_string()),
+        Err(_) => return Ok(Vec::new()),
     };
-    let Ok(mut stmt) =
-        conn.prepare("SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
+    let transaction = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(err) if mode.strict => return Err(err.to_string()),
+        Err(_) => return Ok(Vec::new()),
     };
-    let Ok(rows) = stmt.query_map(
-        rusqlite::params![session_id, MAX_OPENCODE_MESSAGES as i64],
+    let mut stmt = match transaction.prepare(
+        "SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if mode.strict => return Err(err.to_string()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let rows = match stmt.query_map(
+        rusqlite::params![session_id, mode.message_limit() as i64],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-    ) else {
-        return Vec::new();
+    ) {
+        Ok(rows) => rows,
+        Err(err) if mode.strict => return Err(err.to_string()),
+        Err(_) => return Ok(Vec::new()),
     };
-    let mut raw: Vec<(String, Value)> = Vec::new();
-    for row in rows.flatten() {
-        let (message_id, data) = row;
-        if let Ok(value) = serde_json::from_str::<Value>(&data) {
-            raw.push((message_id, value));
+    let mut part_stmt = match transaction.prepare(
+        "SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2",
+    ) {
+        Ok(stmt) => stmt,
+        Err(err) if mode.strict => return Err(err.to_string()),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    for (index, row) in rows.enumerate() {
+        if mode.strict && index >= MAX_OPENCODE_MESSAGES {
+            return Err("export_opencode_limit".into());
         }
-    }
-    let Ok(mut part_stmt) =
-        conn.prepare("SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2")
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(raw.len());
-    for (message_id, message) in raw {
-        let parts = part_stmt
-            .query_map(
-                rusqlite::params![message_id, MAX_OPENCODE_PARTS_PER_MESSAGE as i64],
-                |r| r.get::<_, String>(0),
-            )
-            .map(|rows| {
-                rows.flatten()
-                    .filter(|data| part_byte_cap.is_none_or(|cap| data.len() as u64 <= cap))
-                    .filter_map(|data| serde_json::from_str::<Value>(&data).ok())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        let (message_id, data) = match row {
+            Ok(pair) => pair,
+            Err(err) if mode.strict => return Err(err.to_string()),
+            Err(_) => continue,
+        };
+        let message = match serde_json::from_str::<Value>(&data) {
+            Ok(value) => value,
+            Err(err) if mode.strict => {
+                return Err(format!("invalid opencode message {message_id}: {err}"));
+            }
+            Err(_) => continue,
+        };
+        let part_rows = match part_stmt.query_map(
+            rusqlite::params![&message_id, mode.part_limit() as i64],
+            |r| r.get::<_, String>(0),
+        ) {
+            Ok(rows) => rows,
+            Err(err) if mode.strict => return Err(err.to_string()),
+            Err(_) => {
+                out.push((message, Vec::new()));
+                continue;
+            }
+        };
+        let mut parts = Vec::new();
+        for (part_index, row) in part_rows.enumerate() {
+            if mode.strict && part_index >= MAX_OPENCODE_PARTS_PER_MESSAGE {
+                return Err("export_opencode_limit".into());
+            }
+            let data = match row {
+                Ok(data) => data,
+                Err(err) if mode.strict => return Err(err.to_string()),
+                Err(_) => continue,
+            };
+            if mode.part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
+                continue;
+            }
+            match serde_json::from_str::<Value>(&data) {
+                Ok(value) => parts.push(value),
+                Err(err) if mode.strict => {
+                    return Err(format!("invalid opencode part for {message_id}: {err}"));
+                }
+                Err(_) => continue,
+            }
+        }
         out.push((message, parts));
     }
-    out
+    Ok(out)
 }
 
 /// Project one OpenCode `(message, parts)` pair onto extracted rows. Shared by
@@ -2484,16 +2586,20 @@ fn opencode_message_rows(
     out
 }
 
+pub(super) fn export_opencode_session(
+    path: &Path,
+    accepted: &HashSet<String>,
+) -> Result<Vec<Message>, String> {
+    Ok(fold_rows(opencode_rows(path, OpenCodeReadMode::EXPORT, accepted)?).messages)
+}
+
 fn parse_opencode_session(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
-    fold_rows(opencode_rows(
-        path,
-        ImageMode::Collect,
-        None,
-        accepted_internal_frames,
-    ))
+    fold_rows(
+        opencode_rows(path, OpenCodeReadMode::PARSE, accepted_internal_frames).unwrap_or_default(),
+    )
 }
 
 fn scan_opencode_summary(
@@ -2501,12 +2607,9 @@ fn scan_opencode_summary(
     accepted_internal_frames: &HashSet<String>,
 ) -> ScanSummary {
     let mut acc = ScanAcc::default();
-    for row in opencode_rows(
-        path,
-        ImageMode::SkipDataUrls,
-        Some(SCAN_OPENCODE_PART_BYTES),
-        accepted_internal_frames,
-    ) {
+    for row in opencode_rows(path, OpenCodeReadMode::SCAN, accepted_internal_frames)
+        .unwrap_or_default()
+    {
         acc.accept(row);
     }
     acc.finish()
@@ -3620,6 +3723,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_function_results_follow_call_ids_in_reverse_completion_order() {
+        let input = r#"{"type":"response_item","payload":{"type":"function_call","name":"read","call_id":"a","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call","name":"list","call_id":"b","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"B"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"A"}}"#;
+        let parsed = collect_session(std::io::Cursor::new(input), &extractor_for("codex", ImageMode::Collect), &HashSet::new());
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].role, "tool");
+        assert_eq!(parsed.messages[0].result, Some(Value::from("A")));
+        assert_eq!(parsed.messages[1].result, Some(Value::from("B")));
+    }
+
+    #[test]
     fn codex_reasoning_item_becomes_thinking_row() {
         let line: Value = serde_json::json!({
             "type": "response_item",
@@ -4624,6 +4740,69 @@ mod tests {
         );
         drop(conn);
         (dir, db)
+    }
+
+    #[test]
+    fn opencode_export_refuses_silent_message_and_part_truncation() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        for (table, parent, count) in [("message", "ses_db", 4097), ("part", "msg_1000", 513)] {
+            conn.execute_batch(&format!(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{count})
+                 INSERT INTO {table} SELECT 'extra'||x, '{parent}', x, '{{}}' FROM n;"
+            )).unwrap();
+            assert_eq!(export_opencode_session(&address, &HashSet::new()).unwrap_err(), "export_opencode_limit");
+            conn.execute_batch(&format!("DELETE FROM {table} WHERE id LIKE 'extra%'")).unwrap();
+        }
+        assert!(!export_opencode_session(&address, &HashSet::new()).unwrap().is_empty());
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opencode_corrupt_rows_stay_tolerant_for_reading_and_fail_strictly_on_export() {
+        let (dir, db) = opencode_db_fixture();
+        let address = super::super::opencode_db_session_path(&db, "ses_db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        // Inject a BLOB row (non-TEXT `data`) and an invalid JSON row in the middle.
+        conn.execute(
+            "INSERT INTO message VALUES ('msg_1500_blob', 'ses_db', 1500, X'deadbeef')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES ('prt_02_bad_json', 'msg_2000', 2, '{not-json')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Normal chat reader and sidebar scanner keep the healthy rows instead of blanking the session.
+        let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+        assert!(parsed.messages.iter().any(|m| m.text == "hello opencode"));
+        assert!(parsed.messages.iter().any(|m| m.text == "done"));
+
+        let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+        assert_eq!(summary.title, "hello opencode");
+        assert!(summary.message_count >= 4);
+
+        // Strict export refuses corrupt rows rather than silently dropping messages/parts.
+        assert!(export_opencode_session(&address, &HashSet::new()).is_err());
+
+        // Remove the BLOB message so only the bad JSON part remains; export must still fail strictly.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM message WHERE id='msg_1500_blob'", [])
+            .unwrap();
+        drop(conn);
+        assert!(export_opencode_session(&address, &HashSet::new()).is_err());
+        assert!(parse_session_file("opencode", &address, &HashSet::new())
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.text == "done"));
+
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

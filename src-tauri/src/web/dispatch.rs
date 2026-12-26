@@ -20,6 +20,97 @@ fn parse_args<T: serde::de::DeserializeOwned>(raw: &Value) -> Result<T, String> 
     serde_json::from_value(raw.clone()).map_err(|e| format!("invalid args: {e}"))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportMessage {
+    #[serde(flatten)]
+    message: crate::history::Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_omitted: Option<usize>,
+}
+
+fn truncate_export_tool_field(slot: &mut Option<Value>) -> Result<Option<usize>, String> {
+    let Some(value) = slot.as_ref() else {
+        return Ok(None);
+    };
+    let formatted;
+    let text = if let Some(text) = value.as_str() {
+        text.trim()
+    } else {
+        formatted = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        &formatted
+    };
+    let Some((boundary, _)) = text.char_indices().nth(10_000) else {
+        return Ok(None);
+    };
+    let omitted = text[boundary..].chars().count();
+    *slot = Some(Value::String(text[..boundary].to_owned()));
+    Ok(Some(omitted))
+}
+
+// Bound tool text before it enters the relay. The client localizes the omitted count.
+fn prepare_export_messages(
+    messages: Vec<crate::history::Message>,
+    args: &Value,
+) -> Result<Vec<ExportMessage>, String> {
+    let skip_tools = args["includeTools"] == false;
+    let skip_thinking = args["includeThinking"] == false;
+    let mut rows = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if (message.role == "tool" && skip_tools) || (message.role == "thinking" && skip_thinking) {
+            continue;
+        }
+        message.images.iter_mut().for_each(String::clear);
+        message.todos = None;
+        message.usage = None;
+        let (args_omitted, result_omitted) = if message.role == "tool" {
+            (
+                truncate_export_tool_field(&mut message.args)?,
+                truncate_export_tool_field(&mut message.result)?,
+            )
+        } else {
+            (None, None)
+        };
+        rows.push(ExportMessage {
+            message,
+            args_omitted,
+            result_omitted,
+        });
+    }
+    Ok(rows)
+}
+
+pub(super) fn export_payload_json(
+    messages: Vec<crate::history::Message>,
+    args: &Value,
+) -> Result<String, String> {
+    let rows = prepare_export_messages(messages, args)?;
+    serde_json::to_string(&rows).map_err(|e| e.to_string())
+}
+
+pub(super) async fn dispatch_export_json(
+    app: &tauri::AppHandle,
+    raw: Value,
+) -> Result<String, String> {
+    let a: SessionFileArgs = parse_args(&raw)?;
+    let messages = crate::history::reader::load_all_session_messages(
+        app.state(),
+        a.engine,
+        a.session_id,
+        a.workspace_path,
+        a.remote_path,
+    )
+    .await?;
+    export_payload_json(messages, &raw)
+}
+
+fn export_payload(messages: Vec<crate::history::Message>, args: &Value) -> Result<Value, String> {
+    let rows = prepare_export_messages(messages, args)?;
+    serde_json::to_value(rows).map_err(|e| e.to_string())
+}
+
 fn ser<T: serde::Serialize>(r: Result<T, String>) -> Result<Value, String> {
     r.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }
@@ -1034,14 +1125,15 @@ pub(super) async fn dispatch(
         }
         "load_all_session_messages" => {
             let a: SessionFileArgs = parse_args(&raw)?;
-            ser(crate::history::reader::load_all_session_messages(
+            let messages = crate::history::reader::load_all_session_messages(
                 app.state(),
                 a.engine,
                 a.session_id,
                 a.workspace_path,
                 a.remote_path,
             )
-            .await)
+            .await?;
+            export_payload(messages, &raw)
         }
         "read_session_file" => {
             let a: SessionFileArgs = parse_args(&raw)?;
@@ -1627,6 +1719,27 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
+        let tool = crate::history::Message {
+            seq: 1, compact_command_seq: None, role: "tool".into(), text: "read".into(),
+            ts: None, path: None, tool_call_id: None, args: None,
+            result: Some(Value::String("🙂".repeat(10_005))),
+            todos: None, usage: None, model: None, effort: None, duration_ms: None, images: vec![],
+        };
+        let mut thinking = tool.clone();
+        thinking.role = "thinking".into();
+        let hidden = serde_json::json!({"includeTools":false,"includeThinking":false});
+        assert_eq!(export_payload(vec![tool.clone(), thinking], &hidden).unwrap(), serde_json::json!([]));
+        let visible = export_payload(vec![tool.clone()], &serde_json::json!({"includeTools":true})).unwrap();
+        assert_eq!(visible[0]["result"].as_str().unwrap().chars().count(), 10_000);
+        assert_eq!(visible[0]["resultOmitted"], 5);
+        // Direct JSON serialization matches the Value path without building an intermediate Value array.
+        let direct_json = export_payload_json(vec![tool], &serde_json::json!({"includeTools":true})).unwrap();
+        let reparsed: Value = serde_json::from_str(&direct_json).unwrap();
+        assert_eq!(reparsed, visible);
+    }
 
     #[test]
     fn remote_access_management_is_refused_with_a_desktop_only_error() {

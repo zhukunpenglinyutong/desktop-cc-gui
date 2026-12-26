@@ -35,6 +35,12 @@ export function visibleSessions(
   return sessions.filter((s) => enabled.has(s.engine));
 }
 
+function sessionCatalogKey(
+  session: Pick<SessionMeta, "engine" | "sessionId" | "workspacePath">,
+): string {
+  return `${session.engine}\0${session.sessionId}\0${session.workspacePath}`;
+}
+
 /** Merge plugin-sourced external sessions under the local scan: local wins
  *  on the same engine/sessionId/workspacePath, rows outside registered
  *  workspaces are dropped (the sidebar groups by workspacePath). */
@@ -45,13 +51,9 @@ export function mergeExternalSessions(
 ): SessionMeta[] {
   if (external.length === 0) return local;
   const known = new Set(workspacePaths);
-  const seen = new Set(
-    local.map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)),
-  );
+  const seen = new Set(local.map(sessionCatalogKey));
   const extra = external.filter(
-    (e) =>
-      known.has(e.workspacePath) &&
-      !seen.has(sessionKey(e.engine, e.sessionId, e.workspacePath)),
+    (e) => known.has(e.workspacePath) && !seen.has(sessionCatalogKey(e)),
   );
   return extra.length === 0 ? local : [...local, ...extra];
 }
@@ -73,12 +75,18 @@ export function preserveUnscannedSessions(
   bySession: Record<string, SessionState>,
 ): SessionMeta[] {
   if (current.length === 0) return refreshed;
-  const scanned = new Set(
-    refreshed.map((s) => sessionKey(s.engine, s.sessionId, s.workspacePath)),
-  );
+  const scanned = new Set(refreshed.map(sessionCatalogKey));
   const missing = current.filter((s) => {
-    const key = sessionKey(s.engine, s.sessionId, s.workspacePath);
-    return !scanned.has(key) && bySession[key];
+    if (scanned.has(sessionCatalogKey(s))) return false;
+    const state = bySession[sessionKey(s.engine, s.sessionId, s.workspacePath)];
+    if (!state) return false;
+    const source = state.historySource;
+    if (!source) return !s.remote;
+    return (
+      source.workspacePath === s.workspacePath &&
+      Boolean(source.remote) === Boolean(s.remote) &&
+      (s.remote ? source.remotePath === s.remotePath : !source.filePath || source.filePath === s.filePath)
+    );
   });
   return missing.length === 0 ? refreshed : [...refreshed, ...missing];
 }

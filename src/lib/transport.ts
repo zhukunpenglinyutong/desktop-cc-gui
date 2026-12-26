@@ -44,6 +44,7 @@ export const webToken: string | null = takeWebToken();
 type Listener = (payload: unknown) => void;
 
 interface PendingReq {
+  exportChunks?: string[];
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
 }
@@ -102,6 +103,9 @@ class WebBridge {
       version?: string;
       id?: unknown;
       ok?: boolean;
+      index?: number;
+      chunked?: boolean;
+      chunks?: number;
       payload?: unknown;
       error?: unknown;
       name?: string;
@@ -116,12 +120,32 @@ class WebBridge {
       for (const w of this.versionWaiters.splice(0)) w(this.versionValue);
       return;
     }
-    if (msg.type === "response") {
+    if (msg.type === "response" || msg.type === "exportChunk") {
       const id = Number(msg.id);
       const entry = this.pending.get(id);
       if (!entry) return;
+      if (msg.type === "exportChunk") {
+        if (entry.exportChunks && entry.exportChunks.length === msg.index && typeof msg.payload === "string") {
+          entry.exportChunks.push(msg.payload);
+        } else {
+          this.pending.delete(id);
+          entry.reject(new Error("Invalid export chunk"));
+        }
+        return;
+      }
       this.pending.delete(id);
-      if (msg.ok) entry.resolve(msg.payload);
+      if (msg.ok && msg.chunked) {
+        const received = entry.exportChunks?.length ?? 0;
+        if (typeof msg.chunks === "number" && received !== msg.chunks) {
+          entry.reject(new Error("Invalid export snapshot"));
+        } else {
+          try {
+            entry.resolve(JSON.parse(entry.exportChunks?.join("") ?? ""));
+          } catch {
+            entry.reject(new Error("Invalid export snapshot"));
+          }
+        }
+      } else if (msg.ok) entry.resolve(msg.payload);
       else entry.reject(new Error(String(msg.error ?? "unknown error")));
       return;
     }
@@ -161,6 +185,7 @@ class WebBridge {
     const id = this.nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     this.pending.set(id, {
+      exportChunks: cmd === "load_all_session_messages" ? [] : undefined,
       resolve: resolve as (v: unknown) => void,
       reject,
     });

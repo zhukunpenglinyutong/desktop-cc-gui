@@ -70,10 +70,12 @@ function RenameSessionDialog({ session, onClose }: { session: SessionMeta; onClo
 /** Session rename/delete, dirty-file close, and workspace removal
  * confirmations, rendered above the chat page. */
 export function ChatPageDialogs({
+  onSavingChange,
   dialog,
   onClose,
 }: {
   dialog: ChatPageDialog | null;
+  onSavingChange?: (saving: boolean) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
@@ -102,7 +104,7 @@ export function ChatPageDialogs({
         <DeleteSessionConfirm dialog={dialog} onClose={onClose} />
       )}
       {dialog?.kind === "exportMarkdown" && (
-        <ExportSessionDialog session={dialog.session} onClose={onClose} />
+        <ExportSessionDialog onSavingChange={onSavingChange} session={dialog.session} onClose={onClose} />
       )}
       {dialog?.kind === "closeFile" && (
         <ConfirmDialog

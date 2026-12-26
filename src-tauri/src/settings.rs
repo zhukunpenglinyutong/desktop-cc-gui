@@ -624,12 +624,52 @@ pub fn read_settings() -> Result<AppSettings, String> {
 /// A symlink (dotfile managers) is written through instead of replaced with
 /// a plain file, and staging uses a unique name so neither a real
 /// `<stem>.tmp` sibling nor a concurrent writer is clobbered.
+#[derive(Clone, Copy)]
+enum StagedPermissions {
+    /// Owner-only (0600, preserving owner execute bit) for config/credential files.
+    Private,
+    /// Preserve existing regular file permissions when overwriting; use OS umask
+    /// defaults for new user-facing documents.
+    PreserveOrDefault,
+}
+
 pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
     let target = write_target(path)?;
     atomic_replace(&target, content)
 }
 
 pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    atomic_replace_with(target, StagedPermissions::Private, |file| {
+        file.write_all(content.as_bytes())
+    })
+}
+
+/// Atomic write for user-facing documents (e.g. Markdown export): writes through
+/// symlinks without replacing the link itself, preserves existing file permissions
+/// (or OS default umask for new files), and leaves the destination untouched on
+/// mid-write or rename errors.
+pub(crate) fn atomic_write_document(path: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    atomic_write_document_with(path, |file| file.write_all(content.as_bytes()))
+}
+
+pub(crate) fn atomic_write_document_with<F>(path: &std::path::Path, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
+    let target = write_target(path)?;
+    atomic_replace_with(&target, StagedPermissions::PreserveOrDefault, write_fn)
+}
+
+fn atomic_replace_with<F>(
+    target: &std::path::Path,
+    permissions: StagedPermissions,
+    write_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -639,7 +679,7 @@ pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, target, content).and_then(|()| {
+    let result = write_staged_with(&tmp, target, permissions, write_fn).and_then(|()| {
         std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     });
     if result.is_err() {
@@ -667,8 +707,15 @@ fn write_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     })
 }
 
-fn write_staged(tmp: &std::path::Path, target: &std::path::Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
+fn write_staged_with<F>(
+    tmp: &std::path::Path,
+    target: &std::path::Path,
+    permissions: StagedPermissions,
+    write_fn: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+{
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -676,19 +723,30 @@ fn write_staged(tmp: &std::path::Path, target: &std::path::Path, content: &str) 
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
     {
-        // Set explicitly: a mode passed to open() is narrowed by the umask.
         use std::os::unix::fs::PermissionsExt;
-        let owner_exec = std::fs::metadata(target)
-            .map(|meta| meta.permissions().mode() & 0o100)
-            .unwrap_or(0);
-        let mode = 0o600 | owner_exec;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        match permissions {
+            StagedPermissions::Private => {
+                // Set explicitly: a mode passed to open() is narrowed by the umask.
+                let owner_exec = std::fs::metadata(target)
+                    .map(|meta| meta.permissions().mode() & 0o100)
+                    .unwrap_or(0);
+                let mode = 0o600 | owner_exec;
+                file.set_permissions(std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+            }
+            StagedPermissions::PreserveOrDefault => {
+                if let Ok(meta) = std::fs::metadata(target) {
+                    if meta.is_file() {
+                        file.set_permissions(meta.permissions())
+                            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+                    }
+                }
+            }
+        }
     }
     #[cfg(not(unix))]
-    let _ = target;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))
+    let _ = (target, permissions);
+    write_fn(&mut file).map_err(|e| format!("write {}: {e}", tmp.display()))
 }
 
 /// One-time import of the legacy app's sidebar groups. Group definitions
