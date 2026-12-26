@@ -652,7 +652,7 @@ describe("stop during an in-flight send", () => {
     expect(vi.mocked(ipc.interruptSession)).not.toHaveBeenCalledWith("run-9");
 
     resolveSend({ runId: "run-9", sessionId: null });
-    await sending;
+    expect(await sending).toBe(false);
 
     // sendPrompt saw the interrupted flag once the ids materialized and
     // killed the run that Stop could not reach.
@@ -1969,7 +1969,7 @@ describe("reloadSession on a session that still shows as running", () => {
         });
         const answer = Promise.withResolvers<string[]>();
         vi.mocked(ipc.liveRuns).mockReturnValueOnce(answer.promise);
-        let sending: Promise<void> | undefined;
+        let sending: Promise<boolean> | undefined;
         try {
           if (when === "before") {
             sending = useChatStore.getState().send("Replacement", []);

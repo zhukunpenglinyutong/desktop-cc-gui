@@ -263,13 +263,13 @@ export interface ChatStore {
   refreshSubagentStatus: (key: string) => Promise<void>;
   /** Cancel retries and discard an in-flight subagent-status result. */
   cancelSubagentStatusRefresh: (key: string) => void;
-  /** 发送。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
+  /** 仅当前发送得到成功回执且未取消时返回 true。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
   send: (
     prompt: string,
     images: string[],
     options?: SendOptions,
     target?: ActiveSession | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Answer a permission-denial grant card: persist the directory grant
    * (accept) or mark the card declined. */
   respondToGrant: (key: string, seq: number, accept: boolean) => Promise<void>;
@@ -295,7 +295,7 @@ export interface ChatStore {
   resumePlanReview: (key: string, resume: string | null) => void;
   /** Re-send the session's last user message (grant card's one-click retry
    * after a directory grant takes effect on the next launch). */
-  resendLastUser: (key: string) => Promise<void>;
+  resendLastUser: (key: string) => Promise<boolean>;
   /** Enqueue a message while a turn streams (default: the active session). */
   queueMessage: (
     text: string,
@@ -310,7 +310,7 @@ export interface ChatStore {
   moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;
   /** Send one queued message now: it takes the head of the queue, and a
    *  running turn is stopped so the send is not left behind it. */
-  sendQueuedNow: (id: string, key?: string) => Promise<void>;
+  sendQueuedNow: (id: string, key?: string) => Promise<boolean>;
   /** Drop every queued message from a session (default: the active one). */
   clearQueue: (key?: string) => void;
   /** Stop the running turn (default: the active session). */
