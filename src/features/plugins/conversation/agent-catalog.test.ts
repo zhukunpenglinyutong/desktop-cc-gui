@@ -1,24 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CliConfig, EngineInfo } from "@/lib/ipc";
+import type { CliConfig, CliVersionStatus, EngineInfo } from "@/lib/ipc";
 import { buildAgentCatalog } from "./agent-catalog";
 
 const engine = (id: string, extra: Partial<EngineInfo> = {}): EngineInfo => ({
   id, available: true, enabled: true, supportsImages: false, permissions: [], supportsToolConstraints: true, ...extra,
 });
 const config = { codex: { current: "custom", providers: { custom: { name: "Display", apiKey: "SECRET", env: { TOKEN: "SECRET" } } } } } as unknown as CliConfig;
-const backend = () => ({
+const backend = (platform = "linux") => ({
   listEngines: vi.fn(async () => [engine("codex"), engine("pi", { available: false }), engine("claude", { enabled: false })]),
   getCliConfig: vi.fn(async () => config),
   listEngineModels: vi.fn(async () => ({ models: [{ id: "model", name: "Model", provider: "hidden", description: "SECRET" }], authoritative: true })),
-  cliVersionStatus: vi.fn(async () => ({ engine: "codex", installed: true, localVersion: "codex-cli 0.154.0" as string | null, latestVersion: "99.0.0", updateAvailable: true, updateKind: "npm" as const })),
-  cliUpdatePlan: vi.fn(async () => ({ engine: "codex", action: "update" as const, kind: "npm", command: ["SECRET"], manualCommand: "SECRET", terminalCommand: null, canRun: true, blockers: [], platform: "linux" })),
+  cliVersionStatus: vi.fn(async (): Promise<CliVersionStatus> => ({
+    engine: "codex", installed: true, platform, executablePath: "/SECRET/codex",
+    localVersion: "codex-cli 0.154.0", latestVersion: null, updateAvailable: false, updateKind: "npm",
+  })),
+  cliUpdatePlan: vi.fn(async () => { throw new Error("CLI_VERIFY_FAILED"); }),
 });
 
 describe("agent catalog", () => {
-  it("offers audited macOS Codex using native local version/platform, with isolation still checked at start", async () => {
-    const source = backend();
-    source.cliUpdatePlan.mockResolvedValue({ ...await source.cliUpdatePlan(), platform: "macos" });
-    source.cliUpdatePlan.mockClear();
+  it("offers audited macOS Codex from local status even when no update can be planned", async () => {
+    const source = backend("macos");
     source.listEngines.mockResolvedValue([
       engine("codex", { supportsToolConstraints: false }), engine("pi"), engine("omp"), engine("claude"),
     ]);
@@ -27,27 +28,25 @@ describe("agent catalog", () => {
       ["codex", true], ["pi", true], ["omp", false], ["claude", false],
     ]);
     expect(source.cliVersionStatus).toHaveBeenCalledExactlyOnceWith("codex");
-    expect(source.cliUpdatePlan).toHaveBeenCalledExactlyOnceWith("codex");
+    expect(source.cliUpdatePlan).not.toHaveBeenCalled();
     expect(JSON.stringify(result)).not.toContain("SECRET");
   });
 
-  it.each(["linux", "windows", "unknown"])("does not offer Codex on native platform %s", async (platform) => {
+  it.each(["linux", "windows", "unknown", undefined])("does not offer Codex on native platform %s", async (platform) => {
     const source = backend();
-    source.cliUpdatePlan.mockResolvedValue({ ...await source.cliUpdatePlan(), platform });
+    source.cliVersionStatus.mockResolvedValue({ ...await source.cliVersionStatus(), platform });
     const result = await buildAgentCatalog(source, "/workspace", (key) => key);
     expect(result.find((entry) => entry.engine === "codex")?.readOnly).toBe(false);
   });
 
   it.each([null, "codex-cli 0.153.0", "codex-cli 0.155.0", "codex-cli 0.154.0-dev", "unknown"])("fails closed for unaudited local version %s", async (localVersion) => {
-    const source = backend();
-    source.cliUpdatePlan.mockResolvedValue({ ...await source.cliUpdatePlan(), platform: "macos" });
+    const source = backend("macos");
     source.cliVersionStatus.mockResolvedValue({ ...await source.cliVersionStatus(), localVersion, latestVersion: "0.154.0" });
     expect((await buildAgentCatalog(source, "/workspace", (key) => key))[0].readOnly).toBe(false);
   });
 
   it.each(["ssh://remote/workspace", "relative/workspace", ""])("does not offer local Codex planning for path %s", async (workspace) => {
-    const source = backend();
-    source.cliUpdatePlan.mockResolvedValue({ ...await source.cliUpdatePlan(), platform: "macos" });
+    const source = backend("macos");
     expect((await buildAgentCatalog(source, workspace, (key) => key))[0].readOnly).toBe(false);
   });
 
@@ -68,8 +67,7 @@ describe("agent catalog", () => {
     const source = backend();
     source.cliVersionStatus.mockRejectedValueOnce(new Error("version probe failed"));
     await expect(buildAgentCatalog(source, "/workspace", (key) => key)).rejects.toThrow("version probe failed");
-    source.cliUpdatePlan.mockRejectedValueOnce(new Error("platform probe failed"));
-    await expect(buildAgentCatalog(source, "/workspace", (key) => key)).rejects.toThrow("platform probe failed");
+    expect(source.cliUpdatePlan).not.toHaveBeenCalled();
   });
 
   it("filters disabled engines and exposes only identifiers and display names", async () => {

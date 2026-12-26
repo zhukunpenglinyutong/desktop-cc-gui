@@ -1294,7 +1294,9 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
-  /** Local Codex executable selected for this probe. */
+  /** Native host OS. Older hosts may omit it. */
+  platform?: string;
+  /** Local CLI executable selected for this probe. */
   executablePath?: string | null;
   bundled?: boolean;
   probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
@@ -1302,21 +1304,46 @@ export interface CliVersionStatus {
   localVersion: string | null;
   latestVersion: string | null;
   updateAvailable: boolean;
-  /** How install/update acts: "npm" | "native"; null = no action (grok). */
-  updateKind: "npm" | "native" | null;
+  /** How install/update acts: npm, supported native installer, manual guidance, or none. */
+  updateKind: UpdateKind | null;
 }
-/** Confirm-dialog execution plan for a one-click install/update. */
-export interface CliUpdatePlan {
-  engine: string;
+
+export type TerminalPurpose = "interactive" | "legacyCmd" | "installer";
+
+export interface OpenedTerminal {
+  /** Stable id for the actual PTY instance, distinct from a reusable tab id. */
+  instanceId: string;
+  host: TerminalHostInfo | null;
+}
+
+export interface InstallTab {
+  id: string;
+  instanceId: string;
+}
+
+export type UpdateKind = "npm" | "native" | "manual" | "none";
+
+export interface ExpectedUpdate {
+  kind: UpdateKind;
   action: "install" | "update";
-  /** "npm" | "native" | "none". */
-  kind: string;
-  /** Exact argv that will execute. */
+  selectedPath: string | null;
+  targetVersion: string | null;
+  willStopIdle: boolean;
   command: string[];
+}
+
+export interface UpdateResult {
+  ok: true;
+  version: string;
+  executablePath: string;
+}
+
+/** Confirm-dialog execution plan for a one-click install/update. */
+export interface CliUpdatePlan extends ExpectedUpdate {
+  engine: string;
   /** Copy-paste fallback for a manual run. */
   manualCommand: string;
-  /** Official installer scripts run in the built-in terminal: the exact line
-   *  to type there (completion marker included). Null for in-app npm runs. */
+  /** Preview only. The backend binds its own argv to the reserved installer PTY. */
   terminalCommand: string | null;
   canRun: boolean;
   blockers: string[];
@@ -1947,10 +1974,10 @@ export const ipc = {
   setWorkspaceGroup: (id: string, groupId: string | null) =>
     invoke<void>("set_workspace_group", { id, groupId }),
   // terminal
-  terminalHostInfo: () => invoke<TerminalHostInfo>("terminal_host_info"),
+  terminalHostInfo: (id?: string) => invoke<TerminalHostInfo>("terminal_host_info", { id: id ?? null }),
   /** Idempotent: re-opening a live session id is a no-op on the backend. */
-  terminalOpen: (args: { id: string; cwd: string; cols: number; rows: number }) =>
-    invoke<void>("terminal_open", args),
+  terminalOpen: (args: { id: string; cwd: string; cols: number; rows: number; purpose?: TerminalPurpose }) =>
+    invoke<OpenedTerminal>("terminal_open", args),
   terminalWrite: (id: string, data: string) =>
     invoke<void>("terminal_write", { id, data }),
   terminalResize: (id: string, cols: number, rows: number) =>
@@ -2359,6 +2386,6 @@ export const ipc = {
     invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
-  cliUpdate: (engine: string, runId: string) =>
-    invoke<{ ok: boolean; version: string | null }>("cli_update", { engine, runId }),
+  cliUpdate: (engine: string, runId: string, expected: ExpectedUpdate, terminal?: InstallTab) =>
+    invoke<UpdateResult>("cli_update", { engine, runId, expected, terminal: terminal ?? null }),
 };

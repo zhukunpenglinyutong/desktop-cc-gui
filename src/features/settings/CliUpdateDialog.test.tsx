@@ -10,12 +10,15 @@ import type { CliUpdateFlow, CliUpdateFlowState } from "./useCliUpdateFlow";
 void i18n;
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const LINE = 'curl -fsSL https://claude.ai/install.sh | bash; echo "__CCGUI_CLI_DONE__$?"';
+const LINE = "installer --version 1.2.3";
 
 const terminalPlan: CliUpdatePlan = {
   engine: "claude",
   action: "update",
   kind: "native",
+  selectedPath: "/opt/bin/claude",
+  targetVersion: "1.2.3",
+  willStopIdle: false,
   command: [LINE],
   manualCommand: "curl -fsSL https://claude.ai/install.sh | bash",
   terminalCommand: LINE,
@@ -49,7 +52,7 @@ async function render(value: CliUpdateFlow) {
   await act(async () =>
     root!.render(
       <MemoryRouter>
-        <CliUpdateDialog engine="claude" flow={value} />
+        <CliUpdateDialog engine={value.state.plan?.engine === "opencode" ? "opencode" : "claude"} flow={value} />
       </MemoryRouter>,
     ),
   );
@@ -69,9 +72,102 @@ afterEach(async () => {
 });
 
 describe("CliUpdateDialog terminal installs", () => {
+  it("discloses the managed idle OpenCode stop before confirming the plan", async () => {
+    const value = flow({
+      plan: {
+        ...terminalPlan, engine: "opencode", kind: "npm", willStopIdle: true,
+        command: ["npm", "install", "-g", "opencode-ai"], terminalCommand: null,
+        selectedPath: "/opt/local/bin/opencode", manualCommand: "",
+      },
+    });
+    await render(value);
+    const warning = document.querySelector('[role="alert"]')?.textContent;
+    expect(warning).toContain("停止由它启动的空闲 OpenCode 服务");
+    expect(text()).toContain("/opt/local/bin/opencode");
+    expect(text()).toContain("目标版本 1.2.3");
+    expect(value.confirm).not.toHaveBeenCalled();
+    const confirm = [...document.querySelectorAll("button")].find((b) => b.textContent === "确认执行");
+    await act(async () => confirm!.click());
+    expect(value.confirm).toHaveBeenCalledOnce();
+  });
+
+  it("renders a manual plan without an execution button and without duplicate advice", async () => {
+    const value = flow({
+      plan: {
+        ...terminalPlan, kind: "manual", canRun: false, command: [],
+        blockers: ["CLI_MANUAL_UPDATE"], terminalCommand: null, manualCommand: "example upgrade",
+      },
+    });
+    await render(value);
+    expect(text().match(/使用原安装渠道手动更新/g)).toHaveLength(1);
+    expect(text()).toContain("example upgrade");
+    expect(text()).not.toContain("确认执行");
+    expect(text()).not.toContain("CLI_MANUAL_UPDATE");
+    expect(value.confirm).not.toHaveBeenCalled();
+  });
+
+  it("offers manual installation guidance even without a command or blocker", async () => {
+    await render(flow({
+      plan: {
+        ...terminalPlan, kind: "manual", action: "install", canRun: false,
+        command: [], terminalCommand: null, manualCommand: "", selectedPath: null,
+      },
+    }));
+    expect(text()).toContain("请按官方文档手动安装");
+    expect(text()).not.toContain("确认执行");
+  });
+
+  it("keeps the primary and recovery failures in order, with diagnostics intact", async () => {
+    await render(flow({ status: "error", error: "CLI_INSTALL_FAILED\nOPENCODE_RESTORE_FAILED\ndetail" }));
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      "安装脚本执行失败，请查看终端输出。\n更新失败，且未能恢复 OpenCode 服务，请重新启动服务。\ndetail",
+    );
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateSucceeded"));
+  });
+
+  it("gets a fresh plan on retry instead of running stale commands", async () => {
+    const value = flow({ status: "error", error: "CLI_PLAN_CHANGED" });
+    await render(value);
+    expect(text()).toContain("安装路径或更新计划已变化，请重新确认。");
+    const retry = [...document.querySelectorAll("button")].find((b) => b.textContent === "重试");
+    await act(async () => retry!.click());
+    expect(value.begin).toHaveBeenCalledOnce();
+    expect(value.confirm).not.toHaveBeenCalled();
+  });
+
+  it("has all stable codes in each locale without relying on fallback", () => {
+    for (const lang of ["zh", "en", "ko"]) {
+      const translations = i18n.getResource(lang, "translation", "settings.cliUpdateErrors");
+      for (const code of [
+        "OPENCODE_BUSY", "OPENCODE_UPDATING", "OPENCODE_STOP_FAILED", "OPENCODE_RESTORE_FAILED",
+        "CLI_MANUAL_UPDATE", "CLI_PLAN_CHANGED", "CLI_PATH_MISMATCH", "CLI_VERSION_MISMATCH",
+        "CLI_VERIFY_FAILED", "CLI_INSTALL_FAILED", "CLI_INSTALL_CANCELLED", "CLI_TERMINAL_EXITED",
+        "CLI_INSTALL_TIMEOUT", "TERMINAL_SPAWN_FAILED",
+      ]) {
+        expect(translations[code]).toBeTruthy();
+        expect(translations[code]).not.toBe(code);
+      }
+    }
+  });
+
+  it.each(["CLI_INSTALL_TIMEOUT", "CLI_TERMINAL_EXITED", "CLI_INSTALL_CANCELLED", "CLI_VERIFY_FAILED"])(
+    "shows the actual terminal outcome for %s", async (error) => {
+      await render(flow({ status: "error", error }));
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe(i18n.t(`settings.cliUpdateErrors.${error}`));
+      expect(text()).not.toContain(i18n.t("settings.cliUpdateInTerminal"));
+    },
+  );
+
+  it("only displays success in the verified done state", async () => {
+    await render(flow({ status: "done" }));
+    expect(document.querySelector('[role="status"]')?.textContent).toBe(i18n.t("settings.cliUpdateSucceeded"));
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateInTerminal"));
+  });
+
   it("previews the exact terminal line and confirms with Run in Terminal", async () => {
     await render(flow({}));
     expect(text()).toContain(i18n.t("settings.cliUpdateTerminalHint"));
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateStopIdle"));
     expect(text()).toContain(LINE);
     expect(text()).toContain(i18n.t("settings.cliUpdateRunInTerminal"));
   });
@@ -80,6 +176,7 @@ describe("CliUpdateDialog terminal installs", () => {
     await render(flow({ status: "terminal" }));
     expect(text()).toContain(i18n.t("settings.cliUpdateInTerminal"));
     expect(text()).toContain(i18n.t("settings.cliUpdateGoToTerminal"));
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateSucceeded"));
     // Output lives in the terminal tab: no in-app log box.
     expect(container.ownerDocument.querySelector("pre.max-h-56")).toBeNull();
     expect(text()).not.toContain(i18n.t("settings.cliUpdateWaitingOutput"));

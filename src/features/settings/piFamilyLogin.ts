@@ -1,114 +1,63 @@
-/**
- * OAuth login launch for pi/omp: the CLI owns the interactive flow, so the
- * app drives its built-in terminal (same approach as the reference
- * desktop-cc-gui's `mossx:terminal-command-request`, minus the event bus):
- * open the dock on a fresh tab, wait for the PTY, then type the command.
- *
- * - pi:  slash commands can't go through argv (they'd be sent to the model
- *        as prompt text) — two-stage PTY input: start the `pi` TUI, then
- *        write `/login <arg>` once it is up.
- * - omp: `omp auth-broker login <arg>` is a plain interactive command —
- *        single write, no TUI boot wait.
- */
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
 import {
+  buildShellInvocation,
   ENTER,
   openDedicatedTerminalTab,
   runCliLogin,
-  shellQuote,
-  waitForSession,
+  waitForSessionHost,
 } from "./terminalLogin";
 
-/**
- * Open the terminal dock on a fresh tab and start the OAuth login flow.
- * Returns false when there is no active workspace to host the terminal.
- */
 export async function launchPiFamilyLogin(
   engine: "pi" | "omp",
   loginArg: string,
 ): Promise<boolean> {
-  const workspacePath = useChatStore.getState().active?.workspacePath;
-  if (!workspacePath) return false;
-
-  const id = openDedicatedTerminalTab(workspacePath);
-  if (!id) return false;
-  const failed = () => {
-    useTerminalStore.getState().closeTab(workspacePath, id);
-    return false;
-  };
-
-  let bin: string;
-  try {
-    const [settings, host] = await Promise.all([
-      ipc.getAppSettings().catch(() => null),
-      ipc.terminalHostInfo(),
-    ]);
-    const customBin = (engine === "pi" ? settings?.piBin : settings?.ompBin)?.trim();
-    bin = shellQuote(customBin || engine, host);
-  } catch {
-    return failed();
-  }
-
-  if (!(await waitForSession(id))) return failed();
-
-  if (engine === "omp") {
-    try {
-      await ipc.terminalWrite(id, `${bin} auth-broker login ${loginArg}${ENTER}`);
-      return true;
-    } catch {
-      return failed();
-    }
-  }
-  if (!(await runCliLogin(id, bin, `/login ${loginArg}`))) return failed();
-  return true;
+  return launchPiFamilyAuth(engine, "login", loginArg);
 }
 
-/** Open a dedicated terminal for the CLI-owned OAuth logout flow. */
 export async function launchPiFamilyLogout(
   engine: "pi" | "omp",
   providerId: string,
 ): Promise<boolean> {
+  return launchPiFamilyAuth(engine, "logout", providerId);
+}
+
+/** OMP takes a provider as argv. Pi accepts slash commands only in its TUI,
+ * where /logout opens the account picker without choosing an account. */
+async function launchPiFamilyAuth(
+  engine: "pi" | "omp",
+  action: "login" | "logout",
+  provider: string,
+): Promise<boolean> {
   const workspacePath = useChatStore.getState().active?.workspacePath;
   if (!workspacePath) return false;
-
   const id = openDedicatedTerminalTab(workspacePath);
   if (!id) return false;
-  const failed = () => {
-    useTerminalStore.getState().closeTab(workspacePath, id);
-    return false;
-  };
 
-  let bin: string;
+  let launched = false;
   try {
-    const [settings, host] = await Promise.all([
-      ipc.getAppSettings().catch(() => null),
-      ipc.terminalHostInfo(),
-    ]);
-    const customBin = (engine === "pi" ? settings?.piBin : settings?.ompBin)?.trim();
-    bin = shellQuote(customBin || engine, host);
-    if (!(await waitForSession(id))) return failed();
-
+    const settings = await ipc.getAppSettings();
+    const host = await waitForSessionHost(id);
+    if (!host) return false;
+    const executable = (engine === "pi" ? settings.piBin : settings.ompBin) || engine;
     if (engine === "omp") {
-      await ipc.terminalWrite(id, `${bin} auth-broker logout ${providerId}${ENTER}`);
-      return true;
+      const command = buildShellInvocation(executable, ["auth-broker", action, provider], host);
+      await ipc.terminalWrite(id, command + ENTER);
+      launched = true;
+    } else {
+      const command = buildShellInvocation(executable, [], host);
+      const slash = action === "login" ? `/login ${provider}` : "/logout";
+      launched = await runCliLogin(id, command, slash);
     }
-    await ipc.terminalWrite(id, `${bin}${ENTER}`);
+    return launched;
   } catch (error) {
-    failed();
-    throw error;
+    // The logout UI displays the IPC failure. Login consumes a boolean.
+    if (action === "logout") throw error;
+    return false;
+  } finally {
+    if (!launched) useTerminalStore.getState().closeTab(workspacePath, id);
   }
-  window.setTimeout(() => {
-    const tabStillExists = useTerminalStore
-      .getState()
-      .tabsByWorkspace[workspacePath]?.some((tab) => tab.id === id);
-    if (!tabStillExists) {
-      return;
-    }
-    void ipc.terminalWrite(id, `/logout${ENTER}`).catch(() => {});
-  }, 1500);
-  return true;
 }
 
 /** A terminal write cannot report the shell command's exit status. Verify the

@@ -25,8 +25,8 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::opencode_server::{self, ApiFlavor, OpencodeServerState, ServerHandle};
-use super::{EngineEvent, SendRequest, TurnCore, TurnState};
+use super::opencode_server::{self, ApiFlavor, OpencodeServerState, ServerHandle, TurnLease};
+use super::{EngineEvent, SendRequest, TurnCore, TurnState, VirtualRunGuard};
 
 /// The killed-flag poll cadence inside the select loop.
 const KILL_POLL: Duration = Duration::from_millis(150);
@@ -63,6 +63,7 @@ pub(crate) async fn run_server_turn(
     req: SendRequest,
     bin: String,
     server: Arc<OpencodeServerState>,
+    lease: TurnLease,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
 ) {
@@ -71,6 +72,7 @@ pub(crate) async fn run_server_turn(
         req,
         bin,
         server,
+        lease,
         killed,
         virtual_pid,
         opencode_server::DEFAULT_PORT,
@@ -84,10 +86,15 @@ async fn run_server_turn_with_probe_port(
     req: SendRequest,
     bin: String,
     server: Arc<OpencodeServerState>,
+    lease: TurnLease,
     killed: Arc<AtomicBool>,
     virtual_pid: u32,
     probe_port: u16,
 ) {
+    // Local guards drop in reverse order, including on task cancellation.
+    let _lease = lease;
+    let _registry_guard =
+        VirtualRunGuard::new(Arc::clone(&core.registry), core.run_id.clone(), virtual_pid);
     let mut state = TurnState::new(req.session_id.clone());
     let mut view = TurnView::default();
     let preassigned_session_id = req.session_id.clone();
@@ -144,7 +151,13 @@ async fn turn_inner(
     killed: &Arc<AtomicBool>,
     probe_port: u16,
 ) -> Result<(), String> {
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let server = opencode_server::ensure_server(server, bin, probe_port).await?;
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let directory = req.workspace.to_string_lossy().to_string();
 
     // The context gauge needs the model's window; opencode's usage payload
@@ -177,6 +190,9 @@ async fn turn_inner(
             state,
             EngineEvent::Warn("事件流未就绪，本轮中的提问请求可能无法显示".to_string()),
         );
+    }
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
     }
     prompt(&server, &directory, &session_id, req).await?;
 
@@ -1391,6 +1407,15 @@ mod tests {
     /// live model.
     #[tokio::test]
     async fn serves_a_full_question_turn_against_a_mock_server() {
+        mock_question_turn(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_parked_question_settles_before_unlocking_updates() {
+        mock_question_turn(true).await;
+    }
+
+    async fn mock_question_turn(cancel: bool) {
         use crate::engine::registry::ChildEntry;
         use crate::engine::ProcessRegistry;
         use crate::event_sink::{Emit, EventSink};
@@ -1418,10 +1443,10 @@ mod tests {
         // The mock server: one connection at a time, scripted responses.
         // 非默认端口:不跟本机真实 opencode serve(4096)打架,驱动侧也用同
         // 一个探测端口 adopt 这个 mock。
-        const MOCK_PORT: u16 = 4190;
-        let listener = TcpListener::bind(("127.0.0.1", MOCK_PORT))
+        let listener = TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("mock server must bind its port");
+        let port = listener.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
             let mut sse_socket = None;
             loop {
@@ -1518,13 +1543,14 @@ mod tests {
             followup: None,
         };
         // The virtual registry entry the host path creates at send time.
+        let killed = Arc::new(AtomicBool::new(false));
         registry.insert(
             "oc-test-run".to_string(),
             ChildEntry {
                 child: None,
                 pid: 4_000_000_201,
                 run_id: "oc-test-run".to_string(),
-                killed: Arc::new(AtomicBool::new(false)),
+                killed: killed.clone(),
                 reader_abort: Arc::new(std::sync::OnceLock::new()),
                 stdin: None,
                 questions: Arc::new(StdMutex::new(HashMap::new())),
@@ -1550,14 +1576,17 @@ mod tests {
             no_tools: false,
             workspace_extensions: false,
         };
+        let server = Arc::new(OpencodeServerState::default());
+        let selected = std::path::Path::new("opencode");
         let turn = tokio::spawn(run_server_turn_with_probe_port(
             core,
             req,
             "opencode".to_string(),
-            Arc::new(OpencodeServerState::default()),
-            Arc::new(AtomicBool::new(false)),
+            server.clone(),
+            server.try_begin_turn().unwrap(),
+            killed,
             4_000_000_201,
-            MOCK_PORT,
+            port,
         ));
         // 等提问 park 进 registry,然后走 answer_question 的完整路径:读
         // parked 上下文 → reply_answers → POST /question/:id/reply。
@@ -1576,6 +1605,21 @@ mod tests {
             }
         }
         let parked = parked.expect("question never parked");
+        assert_eq!(
+            server.with_idle_update(selected, true, async { Ok(()) }).await,
+            Err("OPENCODE_BUSY".into())
+        );
+        if cancel {
+            assert!(registry.kill("oc-test-run"));
+            tokio::time::timeout(Duration::from_secs(5), turn)
+                .await.unwrap().unwrap();
+            server_task.abort();
+            assert!(emitter.0.lock().unwrap().iter().any(|raw| raw.contains("question_settled")));
+            assert!(registry.get("oc-test-run").is_none());
+            assert!(registry.get("ses_mock1").is_none());
+            assert_eq!(server.update_requires_stop(selected), Ok(false));
+            return;
+        }
         let context = parked.get("opencode").cloned().expect("answer context");
         let handle = opencode_server::ServerHandle::from_json(&context).expect("server handle");
         let directory = context["directory"].as_str().unwrap().to_string();
@@ -1590,6 +1634,7 @@ mod tests {
             .await
             .expect("reply post");
         turn.await.expect("turn task");
+        assert_eq!(server.update_requires_stop(selected), Ok(false));
         server_task.abort();
 
         let events = emitter.0.lock().unwrap().clone();

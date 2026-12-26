@@ -7,10 +7,10 @@ import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
 import {
+  buildShellInvocation,
   openDedicatedTerminalTab,
   runCliLogin,
-  shellQuote,
-  waitForSession,
+  waitForSessionHost,
 } from "./terminalLogin";
 
 export type CodeBuddyLoginResult =
@@ -36,19 +36,14 @@ export async function launchCodeBuddyLogin(): Promise<CodeBuddyLoginResult> {
     return { ok: false, reason: "terminal-unavailable" };
   };
 
-  let bin: string;
   try {
-    const [settings, host] = await Promise.all([
-      ipc.getAppSettings().catch(() => null),
-      ipc.terminalHostInfo(),
-    ]);
-    const customBin = settings?.codebuddyBin?.trim();
-    bin = shellQuote(customBin || "codebuddy", host);
+    const settings = await ipc.getAppSettings();
+    const host = await waitForSessionHost(id);
+    if (!host) return unavailable();
+    const command = buildShellInvocation(settings.codebuddyBin || "codebuddy", [], host);
+    if (!(await runCliLogin(id, command, "/login"))) return unavailable();
+    return { ok: true };
   } catch {
     return unavailable();
   }
-
-  if (!(await waitForSession(id))) return unavailable();
-  if (!(await runCliLogin(id, bin, "/login"))) return unavailable();
-  return { ok: true };
 }

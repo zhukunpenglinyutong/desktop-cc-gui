@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   cliVersionStatus: vi.fn(),
+  cliUpdatePlan: vi.fn(),
   cliUpdate: vi.fn(),
 }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
@@ -40,6 +41,7 @@ describe("CliHeaderActions", () => {
 
   beforeEach(() => {
     mocks.cliVersionStatus.mockReset();
+    mocks.cliUpdatePlan.mockReset();
     mocks.cliUpdate.mockReset();
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -137,5 +139,42 @@ describe("CliHeaderActions", () => {
     await act(async () => {
       resolveProbe(versionStatus("omp"));
     });
+  });
+
+  it("offers a manual OMP update even when automatic updates are unavailable", async () => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("omp", {
+      updateKind: "manual", updateAvailable: false, latestVersion: null,
+    }));
+    mocks.cliUpdatePlan.mockResolvedValue({
+      engine: "omp", kind: "manual", action: "update", canRun: false,
+      command: [], blockers: ["CLI_MANUAL_UPDATE"], platform: "windows",
+      selectedPath: "C:\\Tools\\omp.exe", targetVersion: null, willStopIdle: false,
+      manualCommand: "", terminalCommand: null,
+    });
+    await render("omp");
+    const manual = [...container.querySelectorAll("button")].find((b) => b.textContent === "手动更新");
+    expect(manual).toBeDefined();
+    await act(async () => manual!.click());
+    expect(mocks.cliUpdatePlan).toHaveBeenCalledWith("omp");
+    expect(document.body.textContent).toContain("当前程序不支持原地更新，请使用原安装渠道手动更新。");
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
+  it("keeps guidance reachable with an available update and no automatic channel", async () => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("pi", { updateKind: null }));
+    await render("pi");
+    expect(container.textContent).toContain("手动更新");
+  });
+
+  it("never offers a lifecycle action for desktop-bundled Codex", async () => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("codex", { bundled: true, updateKind: null }));
+    await render("codex");
+    expect(container.querySelectorAll("button")).toHaveLength(2);
+  });
+
+  it("surfaces a localized failure outside the closed dialog", async () => {
+    mocks.cliVersionStatus.mockRejectedValue(new Error("OPENCODE_UPDATING"));
+    await render("opencode");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("OpenCode 正在更新，请稍后重试。");
   });
 });

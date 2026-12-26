@@ -3,7 +3,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  terminalOpen: vi.fn().mockResolvedValue(undefined),
+  terminalOpen: vi.fn().mockResolvedValue({
+    instanceId: "opened-1", host: { platform: "windows", shellPath: "cmd.exe" },
+  }),
   terminalWrite: vi.fn().mockResolvedValue(undefined),
   terminalClose: vi.fn().mockResolvedValue(undefined),
   terminalResize: vi.fn().mockResolvedValue(undefined),
@@ -129,6 +131,7 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(1);
     const openArgs = mocks.terminalOpen.mock.calls[0][0];
     expect(openArgs.cwd).toBe(WORKSPACE);
+    expect(openArgs.purpose).toBe("legacyCmd");
     expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r");
     // Dock opened with the launch tab active.
     const state = useTerminalStore.getState();
@@ -142,7 +145,54 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalClose).toHaveBeenCalledWith(openArgs.id);
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(2);
     expect(mocks.terminalOpen.mock.calls[1][0].id).toBe(openArgs.id);
+    expect(mocks.terminalOpen.mock.calls[1][0].purpose).toBe("legacyCmd");
     expect(useTerminalStore.getState().tabsByWorkspace[WORKSPACE]).toHaveLength(1);
+  });
+
+  it("retains cmd semantics for old scripts when saving a new default-shell entry", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    await render();
+    await act(async () => rightClick(buttonByLabel("运行启动脚本")!));
+    await act(async () => buttonByText("新建")!.click());
+    await act(async () => {
+      typeInto(document.querySelectorAll("input")[1], "New");
+      typeInto(document.querySelectorAll("textarea")[1], "echo $PWD");
+    });
+    await act(async () => buttonByText("创建")!.click());
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(mocks.terminalOpen.mock.calls[0][0].purpose).toBe("legacyCmd");
+    expect(mocks.terminalWrite.mock.calls[0][1]).toBe("echo %CD%\r");
+    await act(async () => buttonByLabel("New")!.click());
+    expect(mocks.terminalOpen.mock.calls[1][0].purpose).toBe("interactive");
+    expect(useTerminalStore.getState().tabsByWorkspace[WORKSPACE].map((tab) => tab.purpose))
+      .toEqual(["legacyCmd", "interactive"]);
+    expect(mocks.terminalWrite.mock.calls[1][1]).toBe("echo $PWD\r");
+  });
+
+  it("keeps the localized spawn failure visible when opening the editor", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    mocks.terminalOpen.mockRejectedValueOnce(new Error("TERMINAL_SPAWN_FAILED"));
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(theTextarea().value).toBe("echo %CD%");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      "无法启动可用的终端，请检查终端设置。",
+    );
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
+  it("does not write into a stale PTY when restart fails", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    mocks.terminalClose.mockRejectedValueOnce(new Error("close failed"));
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(mocks.terminalOpen).toHaveBeenCalledTimes(1);
+    expect(mocks.terminalWrite).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("close failed");
   });
 
   it("submits every line of a multiline script to the terminal", async () => {

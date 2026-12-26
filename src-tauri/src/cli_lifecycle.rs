@@ -4,19 +4,20 @@
 //! dsh_cli_update pair to every engine.
 //!
 //! npm installs run inside the app with streamed output. Official installer
-//! scripts (claude / codex native channel) are never run as a hidden child:
-//! the plan carries the exact line the dialog types into the built-in
-//! terminal, where the user watches it and can interrupt it.
+//! scripts run in dedicated, interruptible PTYs. Only a successful process
+//! exit followed by verification of the selected CLI can complete an update.
 //!
 //! Probes run on explicit request only (settings page open, refresh button)
 //! — never on a timer: `npm view` is a network call and every probe spawns
 //! processes, so polling would keep the machine awake for nothing.
 
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use crate::terminal::InstallTab;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -61,6 +62,7 @@ fn npm_package(engine: &str) -> Option<&'static str> {
 #[serde(rename_all = "camelCase")]
 pub struct CliVersionStatus {
     pub engine: String,
+    pub platform: &'static str,
     pub installed: bool,
     pub local_version: Option<String>,
     /// Desktop settings only. Never return the command arguments or environment.
@@ -69,109 +71,216 @@ pub struct CliVersionStatus {
     pub probe_error: Option<&'static str>,
     pub latest_version: Option<String>,
     pub update_available: bool,
-    /// How the install/update button acts: "npm" | "native"; null when the
-    /// engine has no lifecycle action (grok).
+    /// npm, native or manual. Absent for unmanaged and bundled CLIs.
     pub update_kind: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateResult {
+    pub ok: bool,
+    pub version: String,
+    pub executable_path: String,
+}
+
+/// The only fields echoed by the renderer. Never pass this argv to a process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedUpdate {
+    kind: String,
+    action: String,
+    selected_path: Option<String>,
+    target_version: Option<String>,
+    will_stop_idle: bool,
+    command: Vec<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateResult {
-    pub ok: bool,
-    pub version: Option<String>,
-}
-/// What the one-click install dialog shows before the user confirms:
-/// the exact command plus a copy-paste fallback for manual runs.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CliUpdatePlan {
     pub engine: String,
-    /// "install" | "update"
-    pub action: &'static str,
-    /// "npm" | "native" | "none"
-    pub kind: &'static str,
-    pub command: Vec<String>,
+    #[serde(flatten)]
+    expected: ExpectedUpdate,
+    #[serde(skip)]
+    destination: Source,
     pub manual_command: String,
-    /// Set when the run happens in the built-in terminal (official installer
-    /// scripts): the exact line the app types there, completion marker
-    /// included. npm runs stay in the app (`cli_update`) and leave this null.
+    /// Display only. A native installer is bound to a reserved PTY by Rust.
     pub terminal_command: Option<String>,
     pub can_run: bool,
     pub blockers: Vec<String>,
     pub platform: &'static str,
 }
 
+const MANUAL: &str = "CLI_MANUAL_UPDATE";
+const CHANGED: &str = "CLI_PLAN_CHANGED";
+const VERIFY_FAILED: &str = "CLI_VERIFY_FAILED";
+const PATH_MISMATCH: &str = "CLI_PATH_MISMATCH";
+const VERSION_MISMATCH: &str = "CLI_VERSION_MISMATCH";
+
 fn platform_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(windows) {
-        "windows"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        "unknown"
+    std::env::consts::OS
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    /// The prefix is absent only for a new installation.
+    Npm(Option<PathBuf>),
+    Native(PathBuf),
+    Manual,
+    None,
+}
+
+impl Source {
+    fn kind(&self) -> Option<&'static str> {
+        match self {
+            Self::Npm(_) => Some("npm"),
+            Self::Native(_) => Some("native"),
+            Self::Manual => Some("manual"),
+            Self::None => None,
+        }
     }
 }
 
-/// Claude Code / Codex ship both as npm packages and as native installer
-/// builds; pushing an npm global install onto a native install would shadow
-/// it with a second binary. The npm copy is either inside a node_modules tree
-/// (unix: the bin symlink resolves into it) or an npm global shim sitting next
-/// to one (Windows: `%APPDATA%\npm\<cli>.cmd` beside
-/// `%APPDATA%\npm\node_modules\<package>`). Not installed → "native" (the
-/// official installer is the default path).
-fn native_or_npm_kind(engine: &str, bin: &str) -> &'static str {
-    let resolved = std::fs::canonicalize(bin)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| bin.to_string());
-    if resolved.contains("node_modules") || beside_npm_package(engine, bin) {
-        "npm"
-    } else {
-        "native"
-    }
+fn same_path(a: &Path, b: &Path) -> bool {
+    // Compare the selected entry, not its current symlink target. Native
+    // launchers can point at a new versioned file after installation.
+    a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
 }
 
-/// `bin` is an npm global shim: its directory holds `node_modules/<package>`.
-fn beside_npm_package(engine: &str, bin: &str) -> bool {
-    let Some(package) = npm_package(engine) else {
-        return false;
+fn native_entry(engine: &str) -> Option<PathBuf> {
+    let dir = match engine {
+        "codex" => {
+            if let Some(dir) = std::env::var_os("CODEX_INSTALL_DIR").filter(|s| !s.is_empty()) {
+                PathBuf::from(dir)
+            } else if cfg!(windows) {
+                PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs/OpenAI/Codex/bin")
+            } else {
+                dirs::home_dir()?.join(".local/bin")
+            }
+        }
+        "claude" => dirs::home_dir()?.join(".local/bin"),
+        _ => return None,
     };
-    // Only an absolute shim path has a real install directory; a bare name
-    // would resolve `node_modules` against the app's working directory.
-    let path = std::path::Path::new(bin);
-    path.is_absolute()
-        && path
-            .parent()
-            .is_some_and(|dir| dir.join("node_modules").join(package).is_dir())
+    dir.is_absolute()
+        .then(|| dir.join(format!("{engine}{}", std::env::consts::EXE_SUFFIX)))
 }
 
-fn update_kind(engine: &str, bin: &str) -> Option<&'static str> {
-    // The desktop app owns its private copy. Its installer and the npm
-    // registry cannot update this binary.
-    if engine == "codex" && resolve::is_desktop_codex(bin) {
+/// An adjacent node_modules directory alone says nothing about the selected
+/// executable. Check the package name and its declared entry, then prove that
+/// the selected shim/symlink actually dispatches to that entry.
+fn npm_prefix(engine: &str, selected: &Path) -> Option<PathBuf> {
+    let package = npm_package(engine)?;
+    if !selected.is_absolute() || !selected.is_file() {
         return None;
     }
-    if engine == "claude" || engine == "codex" {
-        return Some(native_or_npm_kind(engine, bin));
+    let dir = selected.parent()?;
+    let is_shim = selected
+        .extension()
+        .is_some_and(|ext| ["cmd", "ps1"].iter().any(|s| ext.eq_ignore_ascii_case(*s)));
+    let (prefix, modules) = if is_shim {
+        if !selected.file_stem()?.eq_ignore_ascii_case(engine) {
+            return None;
+        }
+        (dir, dir.join("node_modules"))
+    } else {
+        if cfg!(windows) {
+            return None; // In particular, never infer ownership of an .exe from siblings.
+        }
+        // An explicit bin override may already have been canonicalized.
+        let modules = selected
+            .ancestors()
+            .find(|p| p.ends_with("lib/node_modules"));
+        if let Some(modules) = modules {
+            (modules.parent()?.parent()?, modules.to_owned())
+        } else if dir.ends_with("bin") && selected.file_name()? == engine {
+            let prefix = dir.parent()?;
+            (prefix, prefix.join("lib/node_modules"))
+        } else {
+            return None;
+        }
+    };
+    let root = modules.join(package);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("package.json")).ok()?).ok()?;
+    if manifest["name"].as_str()? != package {
+        return None;
     }
-    npm_package(engine).map(|_| "npm")
+    let bin = &manifest["bin"];
+    let relative = bin[engine]
+        .as_str()
+        .or_else(|| bin.as_str())?
+        .trim_start_matches("./");
+    let entry = root.join(relative);
+    let resolved = dunce::canonicalize(&entry).ok()?;
+    if !resolved.is_file() || !resolved.starts_with(dunce::canonicalize(&root).ok()?) {
+        return None;
+    }
+    if is_shim {
+        let shim = std::fs::read_to_string(selected).ok()?.replace('\\', "/");
+        let target = format!("node_modules/{package}/{relative}");
+        if !["%dp0%/", "%~dp0", "$basedir/"]
+            .iter()
+            .any(|base| shim.contains(&format!("\"{base}{target}\"")))
+        {
+            return None;
+        }
+    } else if dunce::canonicalize(selected).ok()? != resolved {
+        return None;
+    }
+    Some(prefix.to_owned())
 }
 
-/// Where a planned install runs: npm installs stream inside the app's
-/// dialog; the official installer scripts are typed into the built-in
-/// terminal, where the user sees the command and its output and can Ctrl+C.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunLocation {
-    App,
-    Terminal,
+fn source(engine: &str, selected: Option<&str>) -> Source {
+    if npm_package(engine).is_none()
+        || (engine == "codex" && selected.is_some_and(resolve::is_desktop_codex))
+    {
+        return Source::None;
+    }
+    if let Some(path) = selected {
+        if let Some(prefix) = npm_prefix(engine, Path::new(path)) {
+            return Source::Npm(Some(prefix));
+        }
+    }
+    if matches!(engine, "claude" | "codex") {
+        if let Some(entry) = native_entry(engine) {
+            if selected.is_none_or(|path| same_path(Path::new(path), &entry)) {
+                return Source::Native(entry);
+            }
+        }
+    } else if selected.is_none() {
+        return Source::Npm(None);
+    }
+    Source::Manual
 }
 
-fn run_location(kind: &str) -> Option<RunLocation> {
-    match kind {
-        "npm" => Some(RunLocation::App),
-        "native" => Some(RunLocation::Terminal),
-        _ => None,
-    }
+struct Selection {
+    path: Option<String>,
+    source: Source,
+    npm: Option<String>,
+}
+
+async fn selection(engine: &str, refresh_paths: bool) -> Result<Selection, String> {
+    let engine = engine.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        if refresh_paths {
+            resolve::clear_search_paths_cache();
+        }
+        let settings = crate::settings::read_settings()?;
+        let bin = crate::engine::engine_bin(&settings, &engine);
+        // engine_bin returns the bare command name when resolution misses.
+        let path = Path::new(&bin).is_absolute().then_some(bin);
+        let source = source(&engine, path.as_deref());
+        let npm = if source == Source::None {
+            None
+        } else {
+            resolve::find_cli_binary("npm", None)
+                .filter(|p| p.is_absolute())
+                .and_then(|p| p.into_os_string().into_string().ok())
+        };
+        Ok(Selection { path, source, npm })
+    })
+    .await
+    .map_err(|error| format!("CLI lookup failed: {error}"))?
 }
 
 pub(crate) struct CliProbe {
@@ -195,7 +304,7 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
                 installed: false,
                 version: None,
                 error: Some(if missing { "notFound" } else { "launchFailed" }),
-            }
+            };
         }
     };
     let version = output
@@ -204,7 +313,8 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
         .map(str::trim)
         .find(|line| !line.is_empty())
         .map(str::to_string);
-    let failed = output.timed_out || !output.status.is_some_and(|s| s.success()) || version.is_none();
+    let failed =
+        output.timed_out || !output.status.is_some_and(|s| s.success()) || version.is_none();
     CliProbe {
         installed: true,
         version,
@@ -212,18 +322,35 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
     }
 }
 
-/// Latest published version: `npm view <package> version`.
-async fn probe_latest_version(package: &str) -> Option<String> {
-    let npm = resolve::resolve_launchable_cli_binary("npm");
-    let mut command = command_for_binary(&npm);
-    command.args(["view", package, "version"]);
+/// For an absolute npm batch shim let Rust quote the complete command line.
+/// Explicit cmd /c strips the outer quotes when both npm and --prefix
+/// contain spaces. PowerShell shims still need the explicit -File wrapper.
+fn npm_command(npm: &str) -> Command {
+    #[cfg(windows)]
+    if resolve::is_windows_batch(npm) {
+        return Command::new(npm);
+    }
+    command_for_binary(npm)
+}
+
+/// Only a successful, single-valued npm response is authoritative. In
+/// particular a warning or an error with digits is not a version.
+async fn npm_value(npm: &str, args: &[&str]) -> Option<String> {
+    let mut command = npm_command(npm);
+    command.args(args);
     let output = run_capture(&mut command, NPM_VIEW_TIMEOUT).await.ok()?;
-    output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string)
+    let value = output.stdout.trim();
+    (!output.timed_out
+        && output.status.is_some_and(|s| s.success())
+        && !value.is_empty()
+        && !value.contains(['\r', '\n']))
+    .then(|| value.to_owned())
+}
+
+async fn latest_version(engine: &str, npm: Option<&str>) -> Option<String> {
+    let version = npm_value(npm?, &["view", npm_package(engine)?, "version"]).await?;
+    registry_version(&version)?;
+    Some(version)
 }
 
 fn checked_engine(engine: &str) -> Result<String, String> {
@@ -241,42 +368,39 @@ pub async fn cli_version_status(
     refresh_paths: Option<bool>,
 ) -> Result<CliVersionStatus, String> {
     let engine = checked_engine(&engine)?;
-    let id = engine.clone();
-    let bin = tauri::async_runtime::spawn_blocking(move || {
-        // Only Codex callers distinguish soft probes from post-install refreshes.
-        // Other engines still pass false after installation and need a fresh PATH.
-        if id != "codex" || refresh_paths.unwrap_or(true) {
-            resolve::clear_search_paths_cache();
-        }
-        let settings = crate::settings::read_settings().unwrap_or_default();
-        crate::engine::engine_bin(&settings, &id)
-    })
-    .await
-    .map_err(|error| format!("CLI lookup failed: {error}"))?;
-    let bundled = engine == "codex" && resolve::is_desktop_codex(&bin);
-    let package = if bundled { None } else { npm_package(&engine) };
-    // Local probe and registry probe are independent — run them concurrently
-    // so the header waits on the slower of the two, not the sum.
-    let (local, latest) = tokio::join!(probe_local_version(&bin), async move {
-        match package {
-            Some(package) => probe_latest_version(package).await,
-            None => None,
-        }
-    });
-    let probe_error = if engine == "codex" { local.error } else { None };
-    let local_version = local.version.filter(|_| probe_error.is_none());
+    let selected = selection(&engine, refresh_paths.unwrap_or(true)).await?;
+    let bundled = engine == "codex"
+        && selected
+            .path
+            .as_deref()
+            .is_some_and(resolve::is_desktop_codex);
+    let (local, latest) = tokio::join!(
+        async {
+            match &selected.path {
+                Some(path) => probe_local_version(path).await,
+                None => CliProbe {
+                    installed: false,
+                    version: None,
+                    error: Some("notFound"),
+                },
+            }
+        },
+        latest_version(&engine, selected.npm.as_deref())
+    );
+    let local_version = local.version.filter(|_| local.error.is_none());
     let update_available = match (
         local_version.as_deref().and_then(parse_version),
-        latest.as_deref().and_then(parse_version),
+        latest.as_deref().and_then(registry_version),
     ) {
-        (Some(local), Some(latest)) => latest > local,
+        (Some(local), Some(target)) => local < target,
         _ => false,
     };
     Ok(CliVersionStatus {
-        update_kind: update_kind(&engine, &bin),
-        executable_path: (engine == "codex" && std::path::Path::new(&bin).is_absolute()).then_some(bin),
+        platform: platform_name(),
+        update_kind: selected.source.kind(),
+        executable_path: selected.path,
         bundled,
-        probe_error,
+        probe_error: local.error,
         engine,
         installed: local.installed,
         local_version,
@@ -285,113 +409,204 @@ pub async fn cli_version_status(
     })
 }
 
-/// Execution plan for the confirm dialog: same argv the run uses, so the
-/// preview can never drift from what actually executes.
+/// Pin both the package and the global prefix. The npm executable on PATH
+/// may normally write to a different installation than the selected shim.
+fn npm_install_argv(
+    npm: &str,
+    prefix: &Path,
+    package: &str,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let prefix = prefix.to_str().ok_or(MANUAL)?;
+    if !Path::new(prefix).is_absolute()
+        || prefix.chars().any(char::is_control)
+        || (cfg!(windows) && prefix.contains(['%', '!', '"', '&', '|', '<', '>', '^']))
+    {
+        return Err(MANUAL.into());
+    }
+    Ok(vec![
+        npm.into(),
+        "install".into(),
+        "-g".into(),
+        "--prefix".into(),
+        prefix.into(),
+        "--maxsockets=1".into(),
+        "--fetch-retries=5".into(),
+        "--no-audit".into(),
+        "--no-fund".into(),
+        format!("{package}@{target}"),
+    ])
+}
+
 #[tauri::command]
-pub async fn cli_update_plan(engine: String) -> Result<CliUpdatePlan, String> {
+pub async fn cli_update_plan(
+    engine: String,
+    state: State<'_, AppState>,
+) -> Result<CliUpdatePlan, String> {
     let engine = checked_engine(&engine)?;
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = crate::engine::engine_bin(&settings, &engine);
-    let installed = probe_local_version(&bin).await.installed;
-    let kind = update_kind(&engine, &bin);
-    let (command, manual_command, terminal_command, blockers) = match kind {
-        Some("npm") => {
-            let package = npm_package(&engine).expect("npm kind implies package");
-            let (program, args) = npm_install_argv(package);
-            let command: Vec<String> = std::iter::once(program).chain(args).collect();
-            let manual = command.join(" ");
-            (command, manual, None, Vec::new())
-        }
-        Some("native") => {
-            let shell = shell_kind(&crate::terminal::resolve_shell_path());
-            let line = native_terminal_line(&engine, shell, cfg!(windows));
-            (
-                vec![line.clone()],
-                native_manual_command(&engine, cfg!(windows)),
-                Some(line),
-                Vec::new(),
-            )
-        }
-        _ => (
-            Vec::new(),
-            String::new(),
-            None,
-            vec![format!("{engine} 不支持一键安装/更新。")],
-        ),
+    build_plan(engine, &state).await
+}
+
+async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, String> {
+    let Selection { path, source, npm } = selection(&engine, true).await?;
+    let mut expected = ExpectedUpdate {
+        action: if path.is_some() { "update" } else { "install" }.into(),
+        kind: source.kind().unwrap_or("none").into(),
+        selected_path: path,
+        target_version: None,
+        will_stop_idle: false,
+        command: Vec::new(),
     };
+    let mut blockers = Vec::new();
+    let mut manual_command = String::new();
+    let mut terminal_command = None;
+    let mut destination = source;
+    if matches!(destination, Source::Manual | Source::None) {
+        blockers.push(MANUAL.to_owned());
+    } else {
+        if engine == "opencode" {
+            expected.will_stop_idle = state.opencode_server.update_requires_stop(Path::new(
+                expected.selected_path.as_deref().unwrap_or("opencode"),
+            ))?;
+        }
+        let target = latest_version(&engine, npm.as_deref())
+            .await
+            .ok_or(VERIFY_FAILED)?;
+        expected.command = match &mut destination {
+            Source::Npm(prefix) => {
+                let npm = npm.as_deref().ok_or(VERIFY_FAILED)?;
+                if prefix.is_none() {
+                    *prefix = Some(PathBuf::from(
+                        npm_value(npm, &["prefix", "-g"])
+                            .await
+                            .ok_or(VERIFY_FAILED)?,
+                    ));
+                }
+                npm_install_argv(
+                    npm,
+                    prefix.as_deref().ok_or(VERIFY_FAILED)?,
+                    npm_package(&engine).ok_or(MANUAL)?,
+                    &target,
+                )?
+            }
+            Source::Native(_) => native_argv(&engine)?,
+            _ => unreachable!(),
+        };
+        expected.target_version = Some(target);
+        let shell = shell_kind(&crate::terminal::resolve_shell_path());
+        manual_command = manual_invocation(&expected.command, shell)?;
+        if matches!(destination, Source::Native(_)) {
+            terminal_command = Some(manual_command.clone());
+        }
+    }
     Ok(CliUpdatePlan {
-        action: if installed { "update" } else { "install" },
-        kind: kind.unwrap_or("none"),
-        can_run: blockers.is_empty(),
-        manual_command,
-        command,
-        terminal_command,
-        blockers,
         engine,
+        expected,
+        destination,
+        manual_command,
+        terminal_command,
+        can_run: blockers.is_empty(),
+        blockers,
         platform: platform_name(),
     })
+}
+
+impl CliUpdatePlan {
+    fn validate(&self, expected: &ExpectedUpdate, terminal: bool) -> Result<(), String> {
+        if &self.expected != expected {
+            return Err(CHANGED.into());
+        }
+        if !self.can_run {
+            return Err(MANUAL.into());
+        }
+        if self.terminal_command.is_some() != terminal {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    fn verify_identity(&self, fresh: &Selection) -> Result<(), String> {
+        let path = Path::new(fresh.path.as_deref().ok_or(PATH_MISMATCH)?);
+        if self.destination != fresh.source
+            || self
+                .expected
+                .selected_path
+                .as_deref()
+                .is_some_and(|old| !same_path(path, Path::new(old)))
+        {
+            return Err(PATH_MISMATCH.into());
+        }
+        Ok(())
+    }
+
+    async fn execute(
+        &self,
+        state: &AppState,
+        run_id: String,
+        terminal: Option<InstallTab>,
+    ) -> Result<UpdateResult, String> {
+        // Use only the newly computed backend argv, even after equality checks.
+        let argv = &self.expected.command;
+        if let Some(tab) = terminal {
+            crate::terminal::run_visible_installer(state, &tab, argv).await?;
+        } else {
+            let reporter =
+                ProgressReporter::new(state.emitters.clone(), run_id, self.engine.clone());
+            run_npm_install(argv, &reporter).await?;
+        }
+        // The files have been replaced even if the subsequent probe fails.
+        if self.engine == "omp" {
+            state.omp_daemon.retire_after_update().await;
+        }
+        let fresh = selection(&self.engine, true)
+            .await
+            .map_err(|_| VERIFY_FAILED)?;
+        self.verify_identity(&fresh)?;
+        let executable_path = fresh.path.ok_or(PATH_MISMATCH)?;
+        let probe = probe_local_version(&executable_path).await;
+        let version = verify_version(probe, self.expected.target_version.as_deref())?;
+        Ok(UpdateResult {
+            ok: true,
+            version,
+            executable_path,
+        })
+    }
+}
+
+fn verify_version(probe: CliProbe, target: Option<&str>) -> Result<String, String> {
+    let target = target.and_then(registry_version).ok_or(VERIFY_FAILED)?;
+    let version = probe
+        .version
+        .filter(|_| probe.installed && probe.error.is_none())
+        .ok_or(VERIFY_FAILED)?;
+    if parse_version(&version).ok_or(VERIFY_FAILED)? < target {
+        return Err(VERSION_MISMATCH.into());
+    }
+    Ok(version)
 }
 
 #[tauri::command]
 pub async fn cli_update(
     engine: String,
     run_id: String,
+    expected: ExpectedUpdate,
+    terminal: Option<InstallTab>,
     state: State<'_, AppState>,
 ) -> Result<UpdateResult, String> {
     let engine = checked_engine(&engine)?;
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let bin = crate::engine::engine_bin(&settings, &engine);
-    let reporter = ProgressReporter::new(state.emitters.clone(), run_id, engine.clone());
-    let kind = update_kind(&engine, &bin).unwrap_or("none");
-    match run_location(kind) {
-        Some(RunLocation::App) => {
-            if engine == "opencode" {
-                state.opencode_server.kill_spawned();
-            }
-            let package = npm_package(&engine).expect("npm kind implies package");
-            run_npm_install(package, &reporter).await?;
-        }
-        // Never run the official installer as a hidden child of the app:
-        // the dialog types its terminal_command into the built-in terminal.
-        Some(RunLocation::Terminal) => {
-            return Err(format!(
-                "{engine} 的官方安装脚本会在内置终端中运行，请在安装对话框里点「在终端中运行」。"
-            ))
-        }
-        None => return Err(format!("{engine} 不支持一键安装/更新。")),
+    let plan = build_plan(engine, &state).await?;
+    plan.validate(&expected, terminal.is_some())?;
+    let update = plan.execute(&state, run_id, terminal);
+    if plan.engine == "opencode" {
+        let selected = Path::new(plan.expected.selected_path.as_deref().unwrap_or("opencode"));
+        state
+            .opencode_server
+            .with_idle_update(selected, plan.expected.will_stop_idle, update)
+            .await
+    } else {
+        update.await
     }
-    // Clear the cached PATH and re-resolve the binary before probing so an
-    // upgrade that replaces or shadows the old location reports the new build.
-    crate::engine::resolve::clear_search_paths_cache();
-    let fresh_bin = crate::engine::engine_bin(&settings, &engine);
-    let probe = probe_local_version(&fresh_bin).await;
-    Ok(UpdateResult {
-        ok: true,
-        version: probe.version,
-    })
 }
-
-/// npm global install argv, shared by the plan preview and the run so the
-/// dialog always shows exactly what will execute.
-fn npm_install_argv(package: &str) -> (String, Vec<String>) {
-    let npm = resolve::resolve_launchable_cli_binary("npm");
-    let args = vec![
-        "install".to_string(),
-        "-g".to_string(),
-        "--maxsockets=1".to_string(),
-        "--fetch-retries=5".to_string(),
-        "--no-audit".to_string(),
-        "--no-fund".to_string(),
-        format!("{package}@latest"),
-    ];
-    (npm, args)
-}
-
-/// Printed after a terminal install finishes, followed by its exit code
-/// (`0` = success). Mirrored in src/features/settings/cliInstallTerminal.ts;
-/// the typed line itself never contains this marker followed by a digit, so
-/// the echo of the command cannot be mistaken for completion.
-const CLI_DONE_MARKER: &str = "__CCGUI_CLI_DONE__";
 
 /// The shell that owns the built-in terminal, for typing a line it accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,111 +643,120 @@ fn installer_urls(engine: &str) -> (&'static str, &'static str) {
             "https://chatgpt.com/codex/install.ps1",
         )
     } else {
-        ("https://claude.ai/install.sh", "https://claude.ai/install.ps1")
-    }
-}
-
-/// The official one-liner for copy-paste (no completion marker).
-fn native_manual_command(engine: &str, windows: bool) -> String {
-    let (sh, ps1) = installer_urls(engine);
-    if windows {
-        format!("irm {ps1} | iex")
-    } else {
-        format!("curl -fsSL {sh} | bash")
-    }
-}
-
-/// Preferred PowerShell executable on Windows (`pwsh.exe` when installed,
-/// otherwise `%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`),
-/// resolved here so the typed line never depends on command lookup.
-fn windows_powershell_path() -> String {
-    #[cfg(windows)]
-    {
-        crate::terminal::preferred_windows_powershell()
-    }
-    #[cfg(not(windows))]
-    {
-        let root = std::env::var("SystemRoot")
-            .ok()
-            .filter(|root| !root.trim().is_empty())
-            .unwrap_or_else(|| "C:\\Windows".to_string());
-        format!(
-            "{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-            root.trim_end_matches('\\')
+        (
+            "https://claude.ai/install.sh",
+            "https://claude.ai/install.ps1",
         )
     }
 }
 
-/// The exact line typed into the built-in terminal: the official installer
-/// for this platform, in the terminal shell's syntax, followed by a marker
-/// carrying the exit code. Visible and interruptible on purpose — the old
-/// hidden `powershell -ExecutionPolicy Bypass -Command "irm … | iex"` child
-/// of the GUI is a download-and-execute pattern endpoint security flags.
-fn native_terminal_line(engine: &str, shell: ShellKind, windows: bool) -> String {
-    let (sh, ps1) = installer_urls(engine);
-    let marker = CLI_DONE_MARKER;
-    let ps_status = format!("\"{marker}$(if ($?) {{ 0 }} else {{ 1 }})\"");
-    if windows {
-        // The terminal opens in the workspace, and cmd resolves a bare name
-        // from the current directory before PATH: `powershell` could run a
-        // repo-planted powershell.bat. Always spell out the absolute binary.
-        // Enable TLS 1.2 explicitly so Windows PowerShell 5.1 does not fail
-        // HTTPS handshakes with modern installer endpoints (harmless on pwsh).
-        const TLS12_PREFIX: &str =
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072";
-        let ps_install = format!("{TLS12_PREFIX}; irm {ps1} | iex");
-        let exe = windows_powershell_path();
-        let args = format!("-NoProfile -Command \"{ps_install}\"");
-        let quoted_backslash = format!("\"{exe}\" {args}");
-        let quoted_slash = format!("'{}' {args}", exe.replace('\\', "/"));
-        // cmd expands %errorlevel% before the line runs, so branch on the
-        // result instead; `^_` keeps the typed text from matching the marker.
-        let cmd_marker = &marker[..marker.len() - 1];
-        match shell {
-            ShellKind::PowerShell => format!("{ps_install}; {ps_status}"),
-            ShellKind::Cmd => format!(
-                "{quoted_backslash} && echo {cmd_marker}^_0 || echo {cmd_marker}^_1"
-            ),
-            ShellKind::Posix => format!("{quoted_slash}; echo \"{marker}$?\""),
-            ShellKind::Fish => format!("{quoted_slash}; echo \"{marker}$status\""),
-            ShellKind::Other => quoted_backslash,
-        }
-    } else {
-        let official = format!("curl -fsSL {sh} | bash");
-        // pipefail in an explicit bash: a failed download must not read as
-        // success (a pipe reports its last command), and the user's own
-        // interactive shell options stay untouched.
-        let checked = format!("bash -c 'set -o pipefail; {official}'");
-        match shell {
-            ShellKind::Posix => format!("{checked}; echo \"{marker}$?\""),
-            ShellKind::Fish => format!("{checked}; echo \"{marker}$status\""),
-            ShellKind::PowerShell => format!("{checked}; {ps_status}"),
-            ShellKind::Cmd | ShellKind::Other => official,
-        }
+fn native_argv(engine: &str) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let exe = resolve::preferred_windows_powershell()?;
+        Ok(powershell_installer(
+            engine,
+            exe.to_str().ok_or("TERMINAL_SPAWN_FAILED")?,
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(bash_installer(engine))
     }
 }
 
-async fn run_npm_install(package: &str, reporter: &ProgressReporter) -> Result<(), String> {
-    let (npm, args) = npm_install_argv(package);
-    let mut command = command_for_binary(&npm);
-    command.args(&args);
+#[cfg(any(windows, test))]
+fn powershell_installer(engine: &str, exe: &str) -> Vec<String> {
+    let (_, url) = installer_urls(engine);
+    // Only the short-lived Windows PowerShell process needs TLS compatibility.
+    // The interactive shell never runs this script in its own session.
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         if ($PSVersionTable.PSVersion.Major -lt 6) {{ \
+         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072 }}; \
+         Invoke-RestMethod '{url}' | Invoke-Expression; \
+         if (-not $?) {{ exit 1 }}; if ($LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+    );
+    vec![exe.into(), "-NoProfile".into(), "-Command".into(), script]
+}
+
+#[cfg(any(not(windows), test))]
+fn bash_installer(engine: &str) -> Vec<String> {
+    let (url, _) = installer_urls(engine);
+    vec![
+        "/bin/bash".into(),
+        "-o".into(),
+        "pipefail".into(),
+        "-c".into(),
+        format!("curl -fsSL {url} | /bin/bash"),
+    ]
+}
+
+/// Manual copy-paste only. Git Bash treats a backslash inside single quotes
+/// literally. Fish uses it to escape both a quote and another backslash.
+fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String> {
+    let shell = match shell {
+        ShellKind::Other if cfg!(windows) => ShellKind::PowerShell,
+        ShellKind::Other => ShellKind::Posix,
+        known => known,
+    };
+    let mut words = Vec::new();
+    if shell == ShellKind::PowerShell {
+        words.push("&".to_owned());
+    }
+    for arg in argv {
+        if arg.chars().any(char::is_control) {
+            return Err(MANUAL.into());
+        }
+        words.push(match shell {
+            ShellKind::PowerShell => {
+                let escaped =
+                    arg.replace(['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'], "''");
+                format!("'{escaped}'")
+            }
+            ShellKind::Cmd => {
+                if arg.contains(['"', '%', '!']) {
+                    return Err(MANUAL.into());
+                }
+                format!("\"{arg}\"")
+            }
+            ShellKind::Posix | ShellKind::Fish => {
+                let word = if cfg!(windows) {
+                    arg.replace('\\', "/")
+                } else {
+                    arg.clone()
+                };
+                let escaped = if shell == ShellKind::Fish {
+                    word.replace('\\', "\\\\").replace('\'', "\\'")
+                } else {
+                    word.replace('\'', "'\\''")
+                };
+                format!("'{escaped}'")
+            }
+            ShellKind::Other => unreachable!(),
+        });
+    }
+    Ok(words.join(" "))
+}
+
+async fn run_npm_install(argv: &[String], reporter: &ProgressReporter) -> Result<(), String> {
+    let (npm, args) = argv.split_first().ok_or(VERIFY_FAILED)?;
+    let mut command = npm_command(npm);
+    command.args(args);
     let output = run_streaming(&mut command, INSTALL_TIMEOUT, reporter)
         .await
-        .map_err(|e| format!("无法运行 npm（{npm}）：{e}"))?;
+        .map_err(|e| format!("CLI_INSTALL_FAILED\n{e}"))?;
     if output.timed_out {
-        return Err("npm 安装超时（420 秒），请检查网络后重试。".to_string());
+        return Err("CLI_INSTALL_TIMEOUT".to_string());
     }
-    if !output.status.map(|s| s.success()).unwrap_or(false) {
+    if !output.status.is_some_and(|s| s.success()) {
         let combined = format!("{}\n{}", output.stdout, output.stderr);
-        let tail = tail(&combined, ERROR_TAIL_CAP);
-        return Err(format!(
-            "npm 安装失败。{}",
-            if tail.is_empty() {
-                "无输出。".to_string()
-            } else {
-                format!("输出末尾：{tail}")
-            }
-        ));
+        let detail = tail(&combined, ERROR_TAIL_CAP);
+        return Err(if detail.is_empty() {
+            "CLI_INSTALL_FAILED".into()
+        } else {
+            format!("CLI_INSTALL_FAILED\n{detail}")
+        });
     }
     Ok(())
 }
@@ -602,7 +826,7 @@ async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<
     // live tree, so a grandchild orphaned before it ran would escape; the
     // job sweeps members whenever this guard drops — timeout or completion.
     #[cfg(windows)]
-    let _tree_guard = crate::engine::job::assign_kill_on_close(&child);
+    let tree_guard = crate::engine::job::assign_kill_on_close(&child);
     let stdout = child.stdout.take().map(spawn_read_all);
     let stderr = child.stderr.take().map(spawn_read_all);
     let (status, timed_out) = match timeout(limit, child.wait()).await {
@@ -617,6 +841,10 @@ async fn run_capture(command: &mut Command, limit: Duration) -> std::io::Result<
             (None, true)
         }
     };
+    // Descendants may still own the pipe handles. Sweep them before joining
+    // the readers or a completed probe can wait forever for EOF.
+    #[cfg(windows)]
+    drop(tree_guard);
     // Settle sweep (unix): the group is empty on a clean exit (ESRCH); what
     // remains is a grandchild the probed CLI orphaned — kill it now.
     #[cfg(unix)]
@@ -671,7 +899,7 @@ async fn run_streaming(
     let pid = child.id();
     // Same kill-on-close job rationale as run_capture above.
     #[cfg(windows)]
-    let _tree_guard = crate::engine::job::assign_kill_on_close(&child);
+    let tree_guard = crate::engine::job::assign_kill_on_close(&child);
     reporter.emit("started", None, None);
     let stdout = child
         .stdout
@@ -693,7 +921,9 @@ async fn run_streaming(
             (None, true)
         }
     };
-    // Same unix settle sweep as run_capture above.
+    // Same pre-drain sweep as run_capture above.
+    #[cfg(windows)]
+    drop(tree_guard);
     #[cfg(unix)]
     if let Some(pid) = pid.filter(|p| *p != 0) {
         crate::engine::kill_process_group(pid);
@@ -764,21 +994,34 @@ fn tail(text: &str, cap: usize) -> &str {
 
 // ==================== Version compare ====================
 
-/// Semver-ish tuple from the first digit-run in the text: "v1.2.3",
-/// "2.1.228 (Claude Code)", "1.2" all parse; anything without digits → None.
-fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
-    let text = text.trim();
-    let start = text.find(|c: char| c.is_ascii_digit())?;
-    let mut parts = text[start..].split('.');
-    let major = leading_number(parts.next()?)?;
-    let minor = parts.next().and_then(leading_number).unwrap_or(0);
-    let patch = parts.next().and_then(leading_number).unwrap_or(0);
-    Some((major, minor, patch))
+/// Registry targets must be exact stable releases, never arbitrary npm
+/// selectors. Local prereleases sort below the corresponding stable build.
+type Version = (u64, u64, u64, bool);
+
+fn registry_version(text: &str) -> Option<Version> {
+    let mut parts = text.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if !part.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    let version = (next()?, next()?, next()?, true);
+    parts.next().is_none().then_some(version)
 }
 
-fn leading_number(text: &str) -> Option<u64> {
-    let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+fn parse_version(text: &str) -> Option<Version> {
+    static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?:^|[\s(])v?(\d+)\.(\d+)(?:\.(\d+))?(-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?(?:$|[\s)])").unwrap()
+    });
+    let v = VERSION.captures(text)?;
+    Some((
+        v[1].parse().ok()?,
+        v[2].parse().ok()?,
+        v.get(3).map_or("0", |part| part.as_str()).parse().ok()?,
+        v.get(4).is_none(),
+    ))
 }
 
 #[cfg(test)]
@@ -802,7 +1045,10 @@ mod tests {
         std::fs::write(&bin, "#!/bin/sh\necho codex-cli 0.180.0-alpha.5.1\n").unwrap();
         let valid = probe_local_version(path).await;
         assert_eq!(valid.error, None);
-        assert_eq!(valid.version.as_deref(), Some("codex-cli 0.180.0-alpha.5.1"));
+        assert_eq!(
+            valid.version.as_deref(),
+            Some("codex-cli 0.180.0-alpha.5.1")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -811,14 +1057,17 @@ mod tests {
     fn desktop_codex_is_not_updated_as_a_standalone_install() {
         let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
         let bundled = local.join("OpenAI/Codex/bin/d4f3af0af09861c7/codex.exe");
-        assert_eq!(update_kind("codex", &bundled.to_string_lossy()), None);
+        assert_eq!(source("codex", bundled.to_str()).kind(), None);
     }
 
     #[test]
     fn parse_version_extracts_first_digit_run() {
-        assert_eq!(parse_version("2.1.228 (Claude Code)"), Some((2, 1, 228)));
-        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
-        assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
+        assert_eq!(
+            parse_version("2.1.228 (Claude Code)"),
+            Some((2, 1, 228, true))
+        );
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, true)));
+        assert_eq!(parse_version("1.2"), Some((1, 2, 0, true)));
         assert_eq!(parse_version("no digits"), None);
     }
 
@@ -896,170 +1145,252 @@ mod tests {
         );
     }
 
-    /// Windows npm globals are `%APPDATA%\npm\<cli>.cmd` shims next to a
-    /// `node_modules` tree; the shim path itself has no `node_modules` in it,
-    /// so the old check pushed npm users onto the official-installer channel.
-    #[test]
-    fn npm_global_shims_are_the_npm_channel() {
-        let root = std::env::temp_dir().join(format!("ccgui-npm-shim-{}", uuid::Uuid::new_v4()));
-        let prefix = root.join("npm");
-        std::fs::create_dir_all(prefix.join("node_modules/@anthropic-ai/claude-code")).unwrap();
-        std::fs::create_dir_all(prefix.join("node_modules/@openai/codex")).unwrap();
-        std::fs::write(prefix.join("claude.cmd"), "@echo off\r\n").unwrap();
-        std::fs::write(prefix.join("codex.cmd"), "@echo off\r\n").unwrap();
-        let standalone = root.join("bin");
-        std::fs::create_dir_all(&standalone).unwrap();
-        std::fs::write(standalone.join("claude.exe"), "").unwrap();
+    fn fixture() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ccgui-lifecycle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
 
-        let shim = |name: &str| prefix.join(name).to_string_lossy().into_owned();
-        assert_eq!(update_kind("claude", &shim("claude.cmd")), Some("npm"));
-        assert_eq!(update_kind("codex", &shim("codex.cmd")), Some("npm"));
-        let exe = standalone.join("claude.exe").to_string_lossy().into_owned();
-        assert_eq!(update_kind("claude", &exe), Some("native"));
-        let _ = std::fs::remove_dir_all(root);
+    fn npm_fixture(root: &Path, engine: &str) -> PathBuf {
+        let package = npm_package(engine).unwrap();
+        let module = root.join("node_modules").join(package);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(
+            module.join("package.json"),
+            serde_json::json!({
+                "name": package, "bin": { (engine): "./cli.js" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(module.join("cli.js"), "").unwrap();
+        let shim = root.join(format!("{engine}.cmd"));
+        std::fs::write(
+            &shim,
+            format!(
+                r#"node "%dp0%\node_modules\{}\cli.js" %*"#,
+                package.replace('/', "\\")
+            ),
+        )
+        .unwrap();
+        shim
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn npm_shim_and_pinned_prefix_can_both_contain_spaces() {
+        let root = fixture();
+        let folder = root.join("Node Tools");
+        std::fs::create_dir(&folder).unwrap();
+        let npm = folder.join("npm.cmd");
+        std::fs::write(&npm, "@echo [%~4]\r\n").unwrap();
+        let prefix = Path::new(r"C:\O'Neil Apps\npm");
+        let argv = npm_install_argv(npm.to_str().unwrap(), prefix, "opencode-ai", "1.2.3").unwrap();
+        let mut command = npm_command(&argv[0]);
+        command.args(&argv[1..]);
+        let output = run_capture(&mut command, CLI_VERSION_TIMEOUT).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(output.status.unwrap().success(), "{}", output.stderr);
+        assert_eq!(output.stdout.trim(), format!("[{}]", prefix.display()));
     }
 
     #[test]
-    fn terminal_shell_kinds_follow_the_shell_binary() {
-        for (path, kind) in [
-            ("/bin/zsh", ShellKind::Posix),
-            ("/usr/local/bin/bash", ShellKind::Posix),
-            ("C:\\Program Files\\Git\\bin\\bash.exe", ShellKind::Posix),
-            ("/opt/homebrew/bin/fish", ShellKind::Fish),
-            ("C:\\Windows\\System32\\cmd.exe", ShellKind::Cmd),
-            ("C:\\Program Files\\PowerShell\\7\\pwsh.exe", ShellKind::PowerShell),
-            ("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ShellKind::PowerShell),
-            ("/usr/bin/nu", ShellKind::Other),
-        ] {
-            assert_eq!(shell_kind(path), kind, "{path}");
+    fn npm_updates_pin_only_the_package_that_owns_the_actual_entry() {
+        let root = fixture();
+        for engine in ["omp", "claude", "codex", "pi", "opencode", "kimi", "dsh"] {
+            let shim = npm_fixture(&root, engine);
+            let native = root.join(format!("{engine}.exe"));
+            std::fs::write(&native, b"native").unwrap();
+            assert_eq!(
+                source(engine, shim.to_str()),
+                Source::Npm(Some(root.clone()))
+            );
+            assert_eq!(source(engine, native.to_str()), Source::Manual);
+            std::fs::write(&shim, "@echo off\r\n").unwrap();
+            assert_eq!(source(engine, shim.to_str()), Source::Manual);
+            assert_eq!(npm_prefix(engine, shim.file_name().unwrap().as_ref()), None);
+        }
+        let argv = npm_install_argv("npm", &root, "opencode-ai", "1.2.3").unwrap();
+        assert_eq!(&argv[3..5], ["--prefix", root.to_str().unwrap()]);
+        assert_eq!(argv.last().unwrap(), "opencode-ai@1.2.3");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_global_bin_must_link_to_the_declared_package_entry() {
+        let prefix = fixture();
+        let package = prefix.join("lib/node_modules/opencode-ai");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"opencode-ai","bin":{"opencode":"bin.js"}}"#,
+        )
+        .unwrap();
+        let link = prefix.join("bin/opencode");
+        std::fs::write(package.join("bin.js"), "").unwrap();
+        std::os::unix::fs::symlink(package.join("bin.js"), &link).unwrap();
+        assert_eq!(npm_prefix("opencode", &link), Some(prefix.clone()));
+        assert_eq!(
+            npm_prefix("opencode", &package.join("bin.js")),
+            Some(prefix.clone())
+        );
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"name":"other","bin":"bin.js"}"#,
+        )
+        .unwrap();
+        assert_eq!(npm_prefix("opencode", &link), None);
+        std::fs::remove_dir_all(prefix).unwrap();
+    }
+
+    #[test]
+    fn missing_cli_and_known_native_installations_are_distinct_from_unknown_ones() {
+        assert_eq!(source("omp", None), Source::Npm(None));
+        assert_eq!(source("omp", Some("omp.exe")), Source::Manual);
+        assert_eq!(source("grok", None), Source::None);
+        for engine in ["claude", "codex"] {
+            let entry = native_entry(engine).unwrap();
+            assert_eq!(source(engine, None), Source::Native(entry.clone()));
+            assert_eq!(
+                source(engine, entry.to_str()),
+                Source::Native(entry.clone())
+            );
         }
     }
 
-    /// The official installers now run where the user can see them — typed
-    /// into the built-in terminal — never as a hidden `-ExecutionPolicy
-    /// Bypass` PowerShell child of the GUI (a download-and-execute pattern
-    /// endpoint security flags).
     #[test]
-    fn native_installs_are_typed_into_the_terminal_without_bypass() {
-        let done = regex::Regex::new(r"__CCGUI_CLI_DONE__\d").unwrap();
+    fn manual_commands_quote_the_actual_shell_and_isolate_tls() {
+        let argv = powershell_installer("codex", "C:/O'Neil Apps/pwsh.exe");
+        let bash = manual_invocation(&argv, ShellKind::Posix).unwrap();
+        let fish = manual_invocation(&argv, ShellKind::Fish).unwrap();
+        let cmd = manual_invocation(&argv, ShellKind::Cmd).unwrap();
+        let ps = manual_invocation(&argv, ShellKind::PowerShell).unwrap();
+        assert!(bash.starts_with(r#"'C:/O'\''Neil Apps/pwsh.exe'"#));
+        assert!(fish.starts_with(r#"'C:/O\'Neil Apps/pwsh.exe'"#));
+        assert!(cmd.starts_with(r#""C:/O'Neil Apps/pwsh.exe" "-NoProfile" "-Command" "#));
+        assert!(ps.starts_with("& 'C:/O''Neil Apps/pwsh.exe' '-NoProfile' '-Command' '"));
+        assert!(argv[3].contains("SecurityProtocol"));
+        assert!(argv[3].contains("$ErrorActionPreference = 'Stop'"));
         for engine in ["claude", "codex"] {
-            for (kind, windows) in [
-                (ShellKind::Posix, false),
-                (ShellKind::Fish, false),
-                (ShellKind::PowerShell, false),
-                (ShellKind::Cmd, true),
-                (ShellKind::PowerShell, true),
-                (ShellKind::Posix, true),
-                (ShellKind::Other, false),
+            for argv in [
+                powershell_installer(engine, "pwsh.exe"),
+                bash_installer(engine),
             ] {
-                let line = native_terminal_line(engine, kind, windows);
-                assert!(!line.contains("Bypass"), "{line}");
-                assert!(!line.contains("ExecutionPolicy"), "{line}");
-                assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
-                // The typed line itself must never look like a finished run.
-                assert!(!done.is_match(&line), "{line}");
-                let host = if engine == "codex" { "chatgpt.com/codex" } else { "claude.ai" };
-                assert!(line.contains(host), "{line}");
+                let text = argv.join(" ");
+                assert!(!text.contains("ExecutionPolicy") && !text.contains("Bypass"));
+                assert!(!text.contains("__CCGUI_CLI_DONE__"));
+                assert!(text.contains(if engine == "claude" {
+                    "claude.ai/"
+                } else {
+                    "chatgpt.com/codex/"
+                }));
             }
         }
-        // pipefail inside an explicit bash: a failed download must not read
-        // as success (the pipe's status is the last command's), and the
-        // user's own interactive shell options stay untouched.
         assert_eq!(
-            native_terminal_line("claude", ShellKind::Posix, false),
-            "bash -c 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash'; echo \"__CCGUI_CLI_DONE__$?\""
-        );
-        // The terminal opens in the workspace and cmd resolves commands from
-        // the current directory first: a bare `powershell` would run a
-        // repo-planted powershell.bat. Always the absolute path (pwsh when
-        // installed, otherwise Windows PowerShell 5.1).
-        let exe = windows_powershell_path();
-        let lower_exe = exe.to_ascii_lowercase();
-        assert!(
-            lower_exe.ends_with("\\pwsh.exe")
-                || lower_exe.ends_with("\\system32\\windowspowershell\\v1.0\\powershell.exe"),
-            "{exe}"
-        );
-        let tls12 = "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072";
-        assert_eq!(
-            native_terminal_line("claude", ShellKind::Cmd, true),
-            format!("\"{exe}\" -NoProfile -Command \"{tls12}; irm https://claude.ai/install.ps1 | iex\" && echo __CCGUI_CLI_DONE_^_0 || echo __CCGUI_CLI_DONE_^_1")
+            &bash_installer("claude")[..4],
+            ["/bin/bash", "-o", "pipefail", "-c"]
         );
         assert_eq!(
-            native_terminal_line("claude", ShellKind::Posix, true),
-            format!("'{}' -NoProfile -Command \"{tls12}; irm https://claude.ai/install.ps1 | iex\"; echo \"__CCGUI_CLI_DONE__$?\"", exe.replace('\\', "/"))
+            shell_kind("C:\\Program Files\\Git\\bin\\bash.exe"),
+            ShellKind::Posix
         );
-        for kind in [ShellKind::Cmd, ShellKind::Posix, ShellKind::Fish, ShellKind::Other] {
-            let line = native_terminal_line("codex", kind, true);
-            assert!(!line.starts_with("powershell"), "{line}");
-        }
-        assert_eq!(
-            native_terminal_line("codex", ShellKind::PowerShell, true),
-            format!("{tls12}; irm https://chatgpt.com/codex/install.ps1 | iex; \"__CCGUI_CLI_DONE__$(if ($?) {{ 0 }} else {{ 1 }})\"")
-        );
-        // Unknown shells get the bare official command: no marker syntax to
-        // get wrong, completion is then picked up when the tab closes.
-        assert_eq!(
-            native_terminal_line("claude", ShellKind::Other, false),
-            "curl -fsSL https://claude.ai/install.sh | bash"
-        );
-    }
-
-    /// A bare command name has no install directory: resolving
-    /// `node_modules` against the app's working directory would let any
-    /// folder named that way decide the channel.
-    #[test]
-    fn npm_shim_detection_ignores_relative_paths() {
-        let base = std::path::PathBuf::from("target")
-            .join(format!("npm-shim-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(base.join("node_modules").join("@anthropic-ai/claude-code")).unwrap();
-        let relative = base.join("claude");
-        assert!(!beside_npm_package("claude", &relative.to_string_lossy()));
-        let absolute = std::fs::canonicalize(&base).unwrap().join("claude");
-        assert!(beside_npm_package("claude", &absolute.to_string_lossy()));
-        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(shell_kind("/usr/bin/fish"), ShellKind::Fish);
+        assert!(manual_invocation(&["a%b".into()], ShellKind::Cmd).is_err());
     }
 
     #[test]
-    fn only_npm_runs_inside_the_app() {
-        assert_eq!(run_location("npm"), Some(RunLocation::App));
-        assert_eq!(run_location("native"), Some(RunLocation::Terminal));
-        assert_eq!(run_location("none"), None);
-    }
-
-    #[test]
-    fn update_kind_matches_distribution_channel() {
-        let root = std::env::temp_dir().join(format!("ccgui-lifecycle-kind-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let native = root.join("standalone-cli");
-        std::fs::write(&native, b"fixture").unwrap();
-        // 隔离本机实际安装；包目录路径的断言保持原样。
-        let update_kind = |engine: &str, bin: &str| {
-            let path = if bin.starts_with("/usr/local/bin/") { native.to_str().unwrap() } else { bin };
-            super::update_kind(engine, path)
+    fn confirmation_covers_every_execution_field_and_cannot_supply_argv() {
+        let mut plan = CliUpdatePlan {
+            engine: "opencode".into(),
+            expected: ExpectedUpdate {
+                action: "update".into(),
+                kind: "npm".into(),
+                selected_path: Some("/selected".into()),
+                target_version: Some("1.2.3".into()),
+                will_stop_idle: true,
+                command: vec!["npm".into()],
+            },
+            destination: Source::Npm(Some(PathBuf::from("/prefix"))),
+            manual_command: String::new(),
+            terminal_command: None,
+            can_run: true,
+            blockers: Vec::new(),
+            platform: platform_name(),
         };
-        // npm engines always update through npm, regardless of binary path.
-        assert_eq!(update_kind("dsh", "/usr/local/bin/dsh"), Some("npm"));
-        // grok has no lifecycle action.
-        assert_eq!(update_kind("grok", "/usr/local/bin/grok"), None);
-        assert_eq!(update_kind("agy", "/usr/local/bin/agy"), None);
-        // claude / codex: a node_modules path means the npm distribution;
-        // anything else uses the official standalone installer.
+        let json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(json["willStopIdle"], true);
+        assert_eq!(json["selectedPath"], "/selected");
+        assert!(plan.validate(&plan.expected, false).is_ok());
+        assert_eq!(plan.validate(&plan.expected, true).unwrap_err(), CHANGED);
+        for key in [
+            "kind",
+            "action",
+            "selectedPath",
+            "targetVersion",
+            "willStopIdle",
+            "command",
+        ] {
+            let mut changed = json.clone();
+            changed[key] = match key {
+                "command" => serde_json::json!(["unapproved"]),
+                "willStopIdle" => false.into(),
+                _ => "changed".into(),
+            };
+            let input = serde_json::from_value(changed).unwrap();
+            assert_eq!(plan.validate(&input, false).unwrap_err(), CHANGED);
+        }
+        let mut fresh = Selection {
+            path: Some("/other".into()),
+            source: Source::Npm(Some("/prefix".into())),
+            npm: None,
+        };
+        assert_eq!(plan.verify_identity(&fresh).unwrap_err(), PATH_MISMATCH);
+        fresh.path = Some("/selected".into());
+        assert_eq!(plan.verify_identity(&fresh), Ok(()));
+        plan.expected.selected_path = None; // first install still requires a verified prefix
+        fresh.source = Source::Npm(Some("/other".into()));
+        assert_eq!(plan.verify_identity(&fresh).unwrap_err(), PATH_MISMATCH);
+        fresh.source = Source::Manual;
+        assert_eq!(plan.verify_identity(&fresh).unwrap_err(), PATH_MISMATCH);
+        plan.can_run = false;
+        assert_eq!(plan.validate(&plan.expected, false).unwrap_err(), MANUAL);
+    }
+
+    #[test]
+    fn exit_zero_alone_cannot_verify_an_update() {
+        let probe = |line: &str| CliProbe {
+            installed: true,
+            version: Some(line.into()),
+            error: None,
+        };
+        let target = Some("1.2.3");
+        for line in ["v1.2.2", "codex-cli 1.2.3-alpha.5"] {
+            assert_eq!(
+                verify_version(probe(line), target).unwrap_err(),
+                VERSION_MISMATCH
+            );
+        }
+        for line in ["v1.2.3", "1.2.4 (Claude Code)"] {
+            assert_eq!(verify_version(probe(line), target).unwrap(), line);
+        }
+        let failed = CliProbe {
+            error: Some("versionFailed"),
+            ..probe("1.2.3")
+        };
+        assert_eq!(verify_version(failed, target).unwrap_err(), VERIFY_FAILED);
         assert_eq!(
-            update_kind(
-                "claude",
-                "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"
-            ),
-            Some("npm")
+            verify_version(probe("error 404"), target).unwrap_err(),
+            VERIFY_FAILED
         );
-        assert_eq!(update_kind("codex", "/usr/local/bin/codex"), Some("native"));
         assert_eq!(
-            update_kind(
-                "codex",
-                "/usr/local/lib/node_modules/@openai/codex/bin/codex.js"
-            ),
-            Some("npm")
+            verify_version(probe("1.2.3"), None).unwrap_err(),
+            VERIFY_FAILED
         );
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(
+            verify_version(probe("1.2.3"), Some("latest")).unwrap_err(),
+            VERIFY_FAILED
+        );
     }
 }

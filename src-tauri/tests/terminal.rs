@@ -85,7 +85,14 @@ fn invoke(
             cmd: cmd.into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            // WebView2 maps the local Tauri scheme to an HTTP origin.
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
             body: tauri::ipc::InvokeBody::Json(body),
             headers: Default::default(),
             invoke_key: tauri::test::INVOKE_KEY.to_string(),
@@ -94,7 +101,6 @@ fn invoke(
     .map(|r| r.deserialize::<Value>().unwrap())
 }
 
-#[cfg(unix)]
 #[test]
 fn terminal_session_roundtrip() {
     let home = temp_home("roundtrip");
@@ -109,18 +115,51 @@ fn terminal_session_roundtrip() {
             }
         });
 
-    // Open a shell in the temp workspace.
-    invoke(
+    // The default purpose remains interactive on both desktop platforms.
+    let opened = invoke(
         &app,
         "terminal_open",
         serde_json::json!({ "id": "t1", "cwd": home, "cols": 80, "rows": 24 }),
     )
     .unwrap();
+    assert!(opened["instanceId"]
+        .as_str()
+        .is_some_and(|id| !id.is_empty()));
+    assert!(opened["host"]["shellPath"]
+        .as_str()
+        .is_some_and(|path| !path.is_empty()));
+    let again = invoke(
+        &app,
+        "terminal_open",
+        serde_json::json!({
+            "id":"t1", "cwd":home, "cols":90, "rows":25, "purpose":"interactive"
+        }),
+    )
+    .unwrap();
+    assert_eq!(opened, again);
     // Run a command whose output is a unique marker.
+    #[cfg(windows)]
+    let input = if opened["host"]["shellPath"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase()
+        .ends_with("cmd.exe")
+    {
+        "echo marker-%CD%\r"
+    } else {
+        "Write-Output ('marker-' + (6*7))\r"
+    };
+    #[cfg(unix)]
+    let input = "echo marker-$((6*7))\n";
+    let marker = if input.contains("%CD%") {
+        format!("marker-{}", home.display())
+    } else {
+        "marker-42".to_string()
+    };
     invoke(
         &app,
         "terminal_write",
-        serde_json::json!({ "id": "t1", "data": "echo marker-$((6*7))\n" }),
+        serde_json::json!({ "id": "t1", "data": input }),
     )
     .unwrap();
 
@@ -136,13 +175,13 @@ fn terminal_session_roundtrip() {
                 .map(|p| p["data"].as_str().unwrap_or("").to_string())
                 .collect();
         }
-        if received.contains("marker-42") {
+        if received.contains(&marker) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(
-        received.contains("marker-42"),
+        received.contains(&marker),
         "expected shell output to contain marker-42, got: {received:?}"
     );
 
@@ -156,6 +195,24 @@ fn terminal_session_roundtrip() {
 
     // Close kills the session; a write afterwards reports it missing.
     invoke(&app, "terminal_close", serde_json::json!({ "id": "t1" })).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !batches
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p["terminated"] == true)
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let output = batches.lock().unwrap();
+        assert!(output
+            .iter()
+            .all(|p| p["instanceId"] == opened["instanceId"]));
+        assert_eq!(output.iter().filter(|p| p["terminated"] == true).count(), 1);
+        assert_eq!(output.last().unwrap()["terminated"], true);
+    }
     let err = invoke(
         &app,
         "terminal_write",
@@ -170,7 +227,6 @@ fn terminal_session_roundtrip() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn terminal_open_rejects_missing_cwd() {
     let home = temp_home("bad-cwd");
@@ -190,4 +246,28 @@ fn terminal_open_rejects_missing_cwd() {
         err.as_str().unwrap_or("").contains("does not exist"),
         "expected cwd validation error, got: {err}"
     );
+}
+
+#[test]
+fn installer_is_a_reservation_and_cannot_be_reopened_as_a_shell() {
+    let home = temp_home("reserved");
+    let app = build_app(&home);
+    let args =
+        serde_json::json!({"id":"reserved","cwd":home,"cols":80,"rows":24,"purpose":"installer"});
+    let opened = invoke(&app, "terminal_open", args.clone()).unwrap();
+    assert_eq!(opened["host"], Value::Null);
+    assert!(opened["instanceId"].is_string());
+    assert_eq!(invoke(&app, "terminal_open", args.clone()).unwrap(), opened);
+    let mut wrong = args.clone();
+    wrong["purpose"] = Value::String("interactive".into());
+    assert!(invoke(&app, "terminal_open", wrong).is_err());
+    invoke(
+        &app,
+        "terminal_write",
+        serde_json::json!({"id":"reserved","data":"\u{3}"}),
+    )
+    .unwrap();
+    let next = invoke(&app, "terminal_open", args).unwrap();
+    assert_ne!(opened["instanceId"], next["instanceId"]);
+    invoke(&app, "terminal_close", serde_json::json!({"id":"reserved"})).unwrap();
 }

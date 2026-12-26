@@ -310,10 +310,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 impl OmpDaemonState {
     /// Return the live daemon matching `spec`, spawning or gracefully rotating
     /// when none is alive or the launch fingerprint drifted.
-    pub(crate) async fn ensure_daemon(
-        &self,
-        spec: &OmpDaemonSpec,
-    ) -> Result<Arc<OmpDaemonClient>, String> {
+    async fn ensure_daemon(&self, spec: &OmpDaemonSpec) -> Result<DaemonLease, String> {
         if let Some(client) = self.matching_live_client(spec) {
             return Ok(client);
         }
@@ -322,40 +319,45 @@ impl OmpDaemonState {
             return Ok(client);
         }
 
-        // Retire the mismatched or dead previous daemon before spawning: a
-        // daemon still running turns keeps serving them (and their parked
-        // questions) from `draining` and exits when its last turn settles.
-        // Drained daemons that already finished are reaped here.
-        let (retired, idle_draining) = {
+        self.retire_current();
+        let client = OmpDaemonClient::spawn_and_initialize(spec.clone()).await?;
+        let lease = DaemonLease::new(&client);
+        lock_unpoisoned(&self.holder).current = Some(client);
+        Ok(lease)
+    }
+
+    /// A binary replacement leaves the launch fingerprint unchanged. Wait
+    /// for any cold start to publish before detaching the old generation.
+    pub(crate) async fn retire_after_update(&self) {
+        let _guard = self.ensure.lock().await;
+        self.retire_current();
+    }
+
+    /// Called under ensure. Move the old daemon atomically, so a reply can
+    /// always find the daemon that issued its question, even during rotation.
+    fn retire_current(&self) {
+        let idle_draining = {
             let mut holder = lock_unpoisoned(&self.holder);
+            if let Some(old) = holder.current.take() {
+                old.mark_draining();
+                holder.draining.push(old);
+            }
             let mut idle = Vec::new();
             holder.draining.retain(|client| {
                 if !client.is_alive() {
                     return false;
                 }
-                if client.active_turn_count() == 0 {
+                if client.drained() {
                     idle.push(Arc::clone(client));
                     return false;
                 }
                 true
             });
-            (holder.current.take(), idle)
+            idle
         };
         for client in idle_draining {
             client.shutdown_sync();
         }
-        if let Some(old) = retired {
-            old.mark_draining();
-            if old.active_turn_count() == 0 {
-                old.shutdown_sync();
-            } else if old.is_alive() {
-                lock_unpoisoned(&self.holder).draining.push(old);
-            }
-        }
-
-        let client = OmpDaemonClient::spawn_and_initialize(spec.clone()).await?;
-        lock_unpoisoned(&self.holder).current = Some(Arc::clone(&client));
-        Ok(client)
     }
 
     /// True while the current daemon is alive and running at least one turn.
@@ -399,10 +401,10 @@ impl OmpDaemonState {
         Ok(())
     }
 
-    fn matching_live_client(&self, spec: &OmpDaemonSpec) -> Option<Arc<OmpDaemonClient>> {
+    fn matching_live_client(&self, spec: &OmpDaemonSpec) -> Option<DaemonLease> {
         let holder = lock_unpoisoned(&self.holder);
         let client = holder.current.as_ref()?;
-        (client.spec == *spec && client.claim()).then(|| Arc::clone(client))
+        (client.spec == *spec && client.claim()).then(|| DaemonLease::new(client))
     }
 
     /// Write a JSON-RPC reply for a parked elicitation or permission ask to
@@ -649,7 +651,8 @@ impl OmpDaemonState {
         if self.matching_live_client(spec).is_none() && self.current_is_busy() {
             return Ok(());
         }
-        let client = self.ensure_daemon(spec).await?;
+        let lease = self.ensure_daemon(spec).await?;
+        let client = &lease.client;
         let Some(ticket) = ticket else {
             return Ok(());
         };
@@ -661,7 +664,7 @@ impl OmpDaemonState {
         if client.has_active_turn(sid) {
             return Ok(());
         }
-        if self.release_session_elsewhere(sid, &client).await.is_err() {
+        if self.release_session_elsewhere(sid, client).await.is_err() {
             return Ok(());
         }
         // Pair with close_idle_session: either close invalidated our ticket
@@ -853,6 +856,16 @@ impl OmpDaemonClient {
         self.draining.load(Ordering::SeqCst)
     }
 
+    fn drained(&self) -> bool {
+        self.is_draining() && self.active_turn_count() == 0 && !self.has_any_settling()
+    }
+
+    fn shutdown_if_drained(&self) {
+        if self.drained() {
+            self.shutdown_sync();
+        }
+    }
+
     fn active_turn_count(&self) -> usize {
         self.active_turn_count.load(Ordering::SeqCst)
     }
@@ -939,6 +952,7 @@ impl OmpDaemonClient {
             client.restamp_after_cancel(&session_id, &workspace).await;
             lock_unpoisoned(&client.settling).remove(&session_id);
             client.touch();
+            client.shutdown_if_drained();
         });
     }
 
@@ -954,6 +968,7 @@ impl OmpDaemonClient {
             client.restamp_after_cancel(&session_id, &workspace).await;
             lock_unpoisoned(&client.settling).remove(&session_id);
             client.touch();
+            client.shutdown_if_drained();
         });
     }
 
@@ -1345,9 +1360,29 @@ impl Drop for OmpDaemonClient {
     }
 }
 
-/// RAII guard for one active turn on an [`OmpDaemonClient`]: always clears its
-/// `active_turns` route, decrements `active_turn_count`, and shuts down a
-/// draining daemon as soon as its last turn finishes.
+/// Pin the daemon while still under the holder lock (or before publishing a
+/// new one). Session setup and final question cleanup also need a live client,
+/// even though there is no active prompt route during those phases.
+struct DaemonLease {
+    client: Arc<OmpDaemonClient>,
+}
+
+impl DaemonLease {
+    fn new(client: &Arc<OmpDaemonClient>) -> Self {
+        client.active_turn_count.fetch_add(1, Ordering::SeqCst);
+        Self { client: Arc::clone(client) }
+    }
+}
+
+impl Drop for DaemonLease {
+    fn drop(&mut self) {
+        self.client.touch();
+        self.client.active_turn_count.fetch_sub(1, Ordering::SeqCst);
+        self.client.shutdown_if_drained();
+    }
+}
+
+/// Only the prompt loop owns the session's answer route.
 struct ActiveTurnGuard {
     client: Arc<OmpDaemonClient>,
     session_id: String,
@@ -1355,16 +1390,7 @@ struct ActiveTurnGuard {
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        self.client.touch();
         lock_unpoisoned(&self.client.active_turns).remove(&self.session_id);
-        let remaining = self
-            .client
-            .active_turn_count
-            .fetch_sub(1, Ordering::SeqCst)
-            .saturating_sub(1);
-        if remaining == 0 && self.client.is_draining() {
-            self.client.shutdown_sync();
-        }
     }
 }
 
@@ -1489,7 +1515,7 @@ pub(crate) async fn run_daemon_turn(
     // Parked question cards still open in OMP: request id + the reply that
     // releases OMP if the turn ends before the user answers.
     let mut open_requests: Vec<(String, Value)> = Vec::new();
-    let mut daemon_client: Option<Arc<OmpDaemonClient>> = None;
+    let mut daemon_lease = None;
     // Set once the session is loaded in the daemon and matches disk: only
     // then are later transcript writes OMP's own and safe to stamp.
     let mut session_ready = false;
@@ -1502,7 +1528,7 @@ pub(crate) async fn run_daemon_turn(
         &spec,
         &daemon_state,
         &killed,
-        &mut daemon_client,
+        &mut daemon_lease,
         &mut open_requests,
         &mut session_ready,
     )
@@ -1521,7 +1547,8 @@ pub(crate) async fn run_daemon_turn(
         }
         crate::engine::reader::expire_parked_plans(&core, &mut state, &key);
     }
-    if let Some(client) = &daemon_client {
+    let daemon_client = daemon_lease.as_ref().map(|lease| &lease.client);
+    if let Some(client) = daemon_client {
         for (req_id, release) in open_requests {
             if still_pending_ids.contains(&req_id) {
                 let _ = client.write_frame(&release).await;
@@ -1539,7 +1566,7 @@ pub(crate) async fn run_daemon_turn(
 
     if let Err(error) = result {
         if !killed.load(Ordering::SeqCst) {
-            let message = match &daemon_client {
+            let message = match daemon_client {
                 Some(client) => terminal_message(error, &client.stderr_buf),
                 None => error,
             };
@@ -1571,7 +1598,7 @@ async fn turn_inner(
     spec: &OmpDaemonSpec,
     daemon_state: &Arc<OmpDaemonState>,
     killed: &Arc<AtomicBool>,
-    daemon_out: &mut Option<Arc<OmpDaemonClient>>,
+    daemon_out: &mut Option<DaemonLease>,
     open_requests: &mut Vec<(String, Value)>,
     session_ready: &mut bool,
 ) -> Result<(), String> {
@@ -1586,7 +1613,7 @@ async fn turn_inner(
         tokio::spawn(async move { state_for_spawn.ensure_daemon(&spec_for_spawn).await });
     let mut startup_tick = tokio::time::interval(KILL_POLL);
     startup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let client = loop {
+    let lease = loop {
         tokio::select! {
             biased;
             res = &mut ensure_task => {
@@ -1599,7 +1626,7 @@ async fn turn_inner(
             }
         }
     };
-    *daemon_out = Some(Arc::clone(&client));
+    let client = Arc::clone(&daemon_out.insert(lease).client);
 
     if killed.load(Ordering::SeqCst) {
         return Ok(());
@@ -1622,12 +1649,14 @@ async fn turn_inner(
             // leaf). Hard-kill the daemon when idle so it exits without writing
             // the file, then spawn a fresh daemon to resume from disk.
             let client = if client.is_session_externally_modified(existing) {
+                // Release our setup claim before testing whether anyone
+                // else still needs the externally modified daemon.
+                daemon_out.take();
                 daemon_state
                     .kill_idle_daemon_for_external_edit(&client)
                     .await?;
                 let fresh = daemon_state.ensure_daemon(spec).await?;
-                *daemon_out = Some(Arc::clone(&fresh));
-                fresh
+                Arc::clone(&daemon_out.insert(fresh).client)
             } else {
                 client
             };
@@ -1703,7 +1732,6 @@ async fn turn_inner(
     let blocks = prompt_blocks(prompt_text, &req.images, &req.workspace)?;
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    client.active_turn_count.fetch_add(1, Ordering::SeqCst);
     lock_unpoisoned(&client.active_turns).insert(session_id.clone(), event_tx);
     let _turn_guard = ActiveTurnGuard {
         client: Arc::clone(&client),
@@ -3535,7 +3563,51 @@ rl.on("close", () => {
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)]
+    async fn update_retires_an_idle_daemon_and_drains_setup_even_with_the_same_spec() {
+        let root = std::env::temp_dir().join(format!("ccgui-omp-update-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _env = AgentEnvGuard::set(&root.join("agent"));
+        let spec = fixture_spec(write_fake_acp_bin(&root), &root.join("session.jsonl"), &root.join("rpc.log"));
+        let daemon = OmpDaemonState::default();
+        let setup = daemon.ensure_daemon(&spec).await.unwrap();
+        let old = Arc::clone(&setup.client);
+        let startup = daemon.ensure.lock().await;
+        let retire = daemon.retire_after_update();
+        tokio::pin!(retire);
+        tokio::select! {
+            biased;
+            _ = &mut retire => panic!("retirement raced startup"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(startup);
+        retire.await;
+        assert!(old.is_alive() && old.is_draining());
+        assert!(daemon.matching_live_client(&spec).is_none());
+        let next = daemon.ensure_daemon(&spec).await.unwrap();
+        assert_ne!(old.daemon_id, next.client.daemon_id);
+        drop(setup);
+        assert!(!old.is_alive());
+        let idle = Arc::clone(&next.client);
+        drop(next);
+        assert!(idle.is_alive());
+        daemon.retire_after_update().await;
+        assert!(!idle.is_alive());
+        assert!(daemon.live_clients().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn two_clients_answer_one_omp_request_only_once() {
+        answer_one_omp_request(false).await;
+    }
+
+    #[tokio::test]
+    async fn update_preserves_parked_omp_replies_until_the_last_turn_settles() {
+        answer_one_omp_request(true).await;
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn answer_one_omp_request(rotate: bool) {
         use crate::event_sink::{BroadcastEmit, Emit, EventSink};
         #[derive(Default)]
         struct Observer(Mutex<Vec<Value>>);
@@ -3589,6 +3661,11 @@ rl.on("close", () => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }).await.expect("permission request");
+        let old = daemon.live_clients().pop().unwrap();
+        if rotate {
+            daemon.retire_after_update().await;
+            assert!(old.is_draining() && old.is_alive());
+        }
         let ctx = &input["ompAcpPermission"];
         let frame = permission_answer_frame(ctx, Some(&json!({ "": "Allow" }))).unwrap();
         let (a, b) = tokio::join!(
@@ -3597,6 +3674,7 @@ rl.on("close", () => {
         );
         assert_ne!(a.is_ok(), b.is_ok());
         timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(old.is_alive(), !rotate);
         assert_eq!(std::fs::read_to_string(log).unwrap().lines().filter(|line| *line == "permission-reply").count(), 1);
         for observer in [first, second] {
             let events = observer.0.lock().unwrap();

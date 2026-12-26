@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
  */
 
 const ipcMocks = vi.hoisted(() => ({
-  terminalOpen: vi.fn(async () => {}),
+  terminalOpen: vi.fn(async () => ({ instanceId: "pty-1", host: null })),
   terminalWrite: vi.fn(async () => {}),
   terminalResize: vi.fn(async () => {}),
   revealInFileManager: vi.fn(async () => {}),
@@ -164,7 +164,7 @@ import {
   FONT_CHANGE_EVENT,
 } from "@/features/settings/font";
 import { applyInterfaceTypography } from "@/features/settings/interface-typography";
-import { clearTerminalSessionState } from "./sessions";
+import { clearTerminalSessionState, markTerminalClosed } from "./sessions";
 
 void i18n;
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -220,12 +220,12 @@ describe("TerminalView wiring", () => {
     });
   }
 
-  async function mount() {
+  async function mount(purpose: "interactive" | "installer" | "legacyCmd" = "interactive") {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
-      root!.render(<TerminalView id={ID} cwd={CWD} />);
+      root!.render(<TerminalView id={ID} cwd={CWD} purpose={purpose} />);
     });
     // loadXterm() → setXterm → setup effect → ipc.terminalOpen.
     await flush();
@@ -387,7 +387,9 @@ describe("TerminalView wiring", () => {
 
   it("syncs refitted dimensions after a slow PTY open completes", async () => {
     let resolveOpen!: () => void;
-    ipcMocks.terminalOpen.mockImplementationOnce(() => new Promise<void>((resolve) => { resolveOpen = resolve; }));
+    ipcMocks.terminalOpen.mockImplementationOnce(() => new Promise<{ instanceId: string; host: null }>((resolve) => {
+      resolveOpen = () => resolve({ instanceId: "slow", host: null });
+    }));
     await mount();
     const term = xtermMocks.instances[0];
     term.cols = 96;
@@ -418,6 +420,37 @@ describe("TerminalView wiring", () => {
       await new Promise((resolve) => setTimeout(resolve, 170));
     });
     expect(ipcMocks.terminalResize).not.toHaveBeenCalled();
+  });
+
+  it("preserves a legacy script's shell choice through its first mount", async () => {
+    await mount("legacyCmd");
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledWith(expect.objectContaining({ purpose: "legacyCmd" }));
+  });
+
+  it("retains Ctrl+C during a slow installer reservation without sending other bytes", async () => {
+    let finish!: () => void;
+    ipcMocks.terminalOpen.mockImplementationOnce(() => new Promise((resolve) => {
+      finish = () => resolve({ instanceId: "slow", host: null });
+    }));
+    await mount("installer");
+    await act(async () => { xtermMocks.instances[0].emitData("paste\x03more"); });
+    expect(ipcMocks.terminalWrite).not.toHaveBeenCalled();
+    await act(async () => { finish(); });
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03"]]);
+  });
+
+  it("allows only Ctrl+C for installers and never reopens a finished installer", async () => {
+    await mount("installer");
+    const term = xtermMocks.instances[0];
+    await act(async () => { term.emitData("unexpected\r"); });
+    await act(async () => { term.emitData("\x03"); });
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "\x03"]]);
+    markTerminalClosed(ID, "pty-1");
+    await unmount();
+    await mount("installer");
+    await act(async () => { xtermMocks.instances[1].emitData("\x03"); });
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.terminalWrite).toHaveBeenCalledTimes(1);
   });
 
   it("writes typed input through the ordered PTY queue", async () => {

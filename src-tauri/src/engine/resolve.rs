@@ -21,6 +21,7 @@
 //!   the child env — otherwise `/usr/bin/env` cannot see `node` even though
 //!   `find_cli_binary("npx")` returned an absolute path.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
@@ -38,7 +39,27 @@ const NPM_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const NPM_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const NPM_PREFIX_MAX_BYTES: u64 = 16 * 1024;
 
-static EXTRA_SEARCH_PATHS_CACHE: StdMutex<Option<(Vec<PathBuf>, Instant)>> = StdMutex::new(None);
+struct SearchPathsCache {
+    generation: u64,
+    entry: Option<(Vec<PathBuf>, Instant)>,
+}
+
+impl SearchPathsCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry = None;
+    }
+}
+
+static EXTRA_SEARCH_PATHS_CACHE: StdMutex<SearchPathsCache> =
+    StdMutex::new(SearchPathsCache::new());
 
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.iter().any(|existing| paths_equal(existing, &path)) {
@@ -50,13 +71,168 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
 fn paths_equal(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+            || (a.components().count() == b.components().count()
+                && a.components()
+                    .zip(b.components())
+                    .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str())))
     }
     #[cfg(not(windows))]
     {
         a == b
     }
+}
+
+// Shell discovery must never involve PATH, the workspace, or an npm probe.
+// Ask Windows for the actual installation roots, even if the launching
+// process supplied a different ProgramFiles/SystemRoot/LOCALAPPDATA.
+#[cfg(windows)]
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: SHGetKnownFolderPath allocates a NUL-terminated string with
+    // the COM allocator. Copy before freeing it, including on decode failure.
+    unsafe {
+        let ptr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let result = ptr.to_string().ok().map(PathBuf::from);
+        CoTaskMemFree(Some(ptr.0.cast()));
+        result.filter(|path| path.is_absolute())
+    }
+}
+
+#[cfg(windows)]
+fn is_powershell_alias(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    use windows::Win32::System::IO::DeviceIoControl;
+    // Read the alias itself. A normal executable or symlink in this writable
+    // directory must never be trusted just because it is named pwsh.exe.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    else {
+        return false;
+    };
+    const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
+    let mut buffer = [0u8; 16 * 1024];
+    let mut len = 0;
+    // SAFETY: the owned file and writable output buffer outlive this synchronous call.
+    let result = unsafe {
+        DeviceIoControl(
+            HANDLE(file.as_raw_handle()),
+            FSCTL_GET_REPARSE_POINT,
+            None,
+            0,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut len),
+            None,
+        )
+    };
+    result.is_ok()
+        && known_folder(&windows::Win32::UI::Shell::FOLDERID_ProgramFiles)
+            .is_some_and(|root| powershell_alias_data(&buffer[..len as usize], &root))
+}
+
+#[cfg(any(windows, test))]
+fn powershell_alias_data(data: &[u8], program_files: &Path) -> bool {
+    // IO_REPARSE_TAG_APPEXECLINK, 8-byte header, DWORD version, then
+    // NUL-terminated UTF-16 strings beginning with the package family.
+    const TAG: u32 = 0x8000_001b;
+    if data.len() < 12
+        || data[..4] != TAG.to_le_bytes()
+        || usize::from(u16::from_le_bytes([data[4], data[5]])) != data.len() - 8
+        || data.len() % 2 != 0
+        || !data.ends_with(&[0, 0])
+    {
+        return false;
+    }
+    let words: Vec<_> = data[12..]
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let Ok(strings) = String::from_utf16(&words) else {
+        return false;
+    };
+    let mut fields = strings.split('\0');
+    const FAMILY: &str = "Microsoft.PowerShell_8wekyb3d8bbwe";
+    if fields.next() != Some(FAMILY)
+        || !fields
+            .next()
+            .is_some_and(|id| id.starts_with("Microsoft.PowerShell_8wekyb3d8bbwe!"))
+    {
+        return false;
+    }
+    // Check the target too. The alias resides in a user-writable directory.
+    let Some(target) = fields.next().map(Path::new) else {
+        return false;
+    };
+    let Some(package) = target.parent() else {
+        return false;
+    };
+    target
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe"))
+        && package
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|n| {
+                n.starts_with("Microsoft.PowerShell_") && n.ends_with("__8wekyb3d8bbwe")
+            })
+        && package
+            .parent()
+            .is_some_and(|root| paths_equal(root, &program_files.join("WindowsApps")))
+}
+
+#[cfg(windows)]
+fn installed_shell(path: &Path) -> bool {
+    path.is_absolute()
+        && path.is_file()
+        && path
+            .canonicalize()
+            .is_ok_and(|resolved| paths_equal(&strip_verbatim(resolved), path))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_shell_candidates() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_System,
+    };
+    let mut paths = Vec::new();
+    for id in [FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86] {
+        if let Some(root) = known_folder(&id) {
+            let bin = root.join(r"PowerShell\7\pwsh.exe");
+            if installed_shell(&bin) {
+                push_unique_path(&mut paths, bin);
+            }
+        }
+    }
+    if let Some(local) = known_folder(&FOLDERID_LocalAppData) {
+        let alias = local.join(r"Microsoft\WindowsApps\pwsh.exe");
+        if is_powershell_alias(&alias) {
+            paths.push(alias);
+        }
+    }
+    if let Some(system) = known_folder(&FOLDERID_System) {
+        for relative in [r"WindowsPowerShell\v1.0\powershell.exe", "cmd.exe"] {
+            let bin = system.join(relative);
+            if installed_shell(&bin) {
+                paths.push(bin);
+            }
+        }
+    }
+    paths
+}
+
+#[cfg(windows)]
+pub(crate) fn preferred_windows_powershell() -> Result<PathBuf, String> {
+    windows_shell_candidates()
+        .into_iter()
+        .find(|bin| bin.file_name() != Some(OsStr::new("cmd.exe")))
+        .ok_or_else(|| "TERMINAL_SPAWN_FAILED".to_owned())
 }
 
 // ── npm global prefix discovery ─────────────────────────────────────────────
@@ -101,15 +277,22 @@ fn reap_npm_probe(child: &mut tokio::process::Child, timeout: Duration) -> bool 
     }
 }
 
+#[cfg(all(test, windows))]
+thread_local! {
+    static NPM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
+    #[cfg(all(test, windows))]
+    NPM_PROBES.with(|count| count.set(count.get() + 1));
     let joined_paths = std::env::join_paths(seed_paths.iter()).ok()?;
-    let cwd = std::env::current_dir().ok()?;
-    let npm_bin = which::which_in("npm", Some(&joined_paths), &cwd)
-        .ok()
-        .or_else(|| which::which("npm").ok())?;
+    let home = dirs::home_dir()?;
+    let npm_bin = which::which_in("npm", Some(&joined_paths), &home).ok()?;
     let npm_bin = strip_verbatim(upgrade_executable_variant(npm_bin));
 
     let mut command = command_for_binary(&npm_bin.to_string_lossy());
+    // An application launched from a project must not read its local npm config.
+    command.current_dir(home);
     command.env("PATH", &joined_paths);
     command.args(["config", "get", "prefix"]);
     command.stdin(std::process::Stdio::null());
@@ -131,6 +314,26 @@ fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
     let result = (|| {
         use std::io::{Read, Seek, SeekFrom};
 
+        // Observe live writes on Windows using a separate handle. Seeking
+        // a clone would change the file position shared with the child.
+        #[cfg(windows)]
+        let limit_reader = std::fs::File::open(&output_path).ok()?;
+        let within_budget = || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::FileExt;
+                matches!(
+                    limit_reader.seek_read(&mut [0], NPM_PREFIX_MAX_BYTES),
+                    Ok(0)
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                output_file
+                    .metadata()
+                    .is_ok_and(|m| m.len() <= NPM_PREFIX_MAX_BYTES)
+            }
+        };
         command.stdout(output_file.try_clone().ok()?);
         let deadline = Instant::now() + NPM_PROBE_TIMEOUT;
         let mut child = {
@@ -144,13 +347,7 @@ fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None)
-                    if Instant::now() < deadline
-                        && output_file
-                            .metadata()
-                            .map(|metadata| metadata.len() <= NPM_PREFIX_MAX_BYTES)
-                            .unwrap_or(false) =>
-                {
+                Ok(None) if Instant::now() < deadline && within_budget() => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 _ => break None,
@@ -212,12 +409,13 @@ fn build_windows_extra_search_paths(
     // shims so an outdated npm copy in %APPDATA%\npm cannot shadow a newly
     // installed native binary when neither is in the inherited process PATH.
     if let Some(local_app_data) = local_app_data {
-        let programs_root = local_app_data.join("Programs");
-        if programs_root.is_dir() {
-            // Official OpenAI Codex Windows installer layout:
-            // %LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe.
-            paths.push(programs_root.join("OpenAI\\Codex\\bin"));
-        }
+        paths.push(
+            local_app_data
+                .join("Programs")
+                .join("OpenAI")
+                .join("Codex")
+                .join("bin"),
+        );
     }
     if let Some(user_profile) = user_profile {
         paths.push(user_profile.join(".local\\bin"));
@@ -310,9 +508,6 @@ fn build_windows_extra_search_paths(
         }
         // User-scoped Node.js installs (common when not installed to Program Files).
         let programs_root = local_app_data.join("Programs");
-        // Keep the stable installer path even if Programs is created during
-        // this cache interval. The actual file is checked at resolution time.
-        paths.push(programs_root.join("OpenAI").join("Codex").join("bin"));
         if programs_root.is_dir() {
             paths.push(programs_root.join("nodejs"));
             if let Ok(entries) = std::fs::read_dir(&programs_root) {
@@ -478,6 +673,7 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
         paths.extend(build_unix_extra_search_paths());
     }
 
+    #[cfg(not(windows))]
     if let Ok(codex_home) = std::env::var("CODEX_HOME") {
         if !codex_home.trim().is_empty() {
             push_unique_path(&mut paths, PathBuf::from(codex_home.trim()).join("bin"));
@@ -493,7 +689,7 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
         }
     }
 
-    let seed_paths = build_seed_search_paths(None, &paths);
+    let seed_paths = build_seed_search_paths(&paths);
     if let Some(npm_global_bin) = discover_npm_global_bin_dir(&seed_paths) {
         push_unique_path(&mut paths, npm_global_bin);
     }
@@ -502,53 +698,177 @@ fn get_extra_search_paths() -> Vec<PathBuf> {
 }
 
 pub fn clear_search_paths_cache() {
-    if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
-        *guard = None;
+    EXTRA_SEARCH_PATHS_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .invalidate();
+}
+
+// Never hold the cache mutex across a registry or npm probe. A clear during
+// discovery invalidates both the previous entry and every pending publisher.
+fn cached_paths(
+    cache: &StdMutex<SearchPathsCache>,
+    probe: impl Fn() -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    loop {
+        let generation = {
+            let state = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((paths, at)) = &state.entry {
+                if at.elapsed() <= RESOLUTION_CACHE_TTL {
+                    return paths.clone();
+                }
+            }
+            state.generation
+        };
+        let paths = probe();
+        let mut state = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == generation {
+            state.entry = Some((paths.clone(), Instant::now()));
+            return paths;
+        }
     }
 }
 
 fn cached_extra_search_paths() -> Vec<PathBuf> {
-    if let Ok(guard) = EXTRA_SEARCH_PATHS_CACHE.try_lock() {
-        if let Some((paths, cached_at)) = guard.as_ref() {
-            if cached_at.elapsed() <= RESOLUTION_CACHE_TTL {
-                return paths.clone();
+    cached_paths(&EXTRA_SEARCH_PATHS_CACHE, get_extra_search_paths)
+}
+
+#[cfg(windows)]
+fn native_installations() -> Vec<(&'static str, PathBuf)> {
+    let mut dirs = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+        dirs.push(("codex", local.join("Programs/OpenAI/Codex/bin")));
+        dirs.push(("omp", local.join("omp")));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        dirs.push(("claude", home.join(".local/bin")));
+    }
+    dirs
+}
+
+#[cfg(any(windows, test))]
+fn prioritize_native(paths: &mut Vec<PathBuf>, installations: &[(&str, PathBuf)]) {
+    // Move only an actual native install in front of a competing npm shim.
+    // Preserve normal User/Machine ordering for unrelated executables.
+    for (name, native) in installations {
+        if !native.is_absolute() || !native.join(format!("{name}.exe")).is_file() {
+            continue;
+        }
+        let Some(shim) = paths.iter().position(|dir| {
+            ["cmd", "ps1", "bat"]
+                .iter()
+                .any(|ext| dir.join(format!("{name}.{ext}")).is_file())
+                && !dir.join(format!("{name}.exe")).is_file()
+        }) else {
+            continue;
+        };
+        if paths[..shim].iter().any(|dir| paths_equal(dir, native)) {
+            continue;
+        }
+        paths.retain(|dir| !paths_equal(dir, native));
+        paths.insert(shim, native.clone());
+    }
+}
+
+fn build_seed_search_paths(extra_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    #[cfg(windows)]
+    {
+        // Explicit overrides and CODEX_HOME outrank even a native install.
+        let mut ordinary = Vec::new();
+        if let Some(home) = std::env::var_os("CODEX_HOME") {
+            let dir = PathBuf::from(home).join("bin");
+            let bin = prefer_windows_executable_variant(dir.join("codex"));
+            if dir.is_absolute() && bin.extension().is_some() && bin.is_file() {
+                push_unique_path(&mut paths, dir);
             }
         }
+        for dir in extra_paths {
+            if dir.is_absolute() && dir.is_dir() {
+                push_unique_path(&mut ordinary, dir.clone());
+            }
+        }
+        if let Some(inherited) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&inherited).filter(|dir| dir.is_absolute()) {
+                push_unique_path(&mut ordinary, dir);
+            }
+        }
+        prioritize_native(&mut ordinary, &native_installations());
+        for dir in ordinary {
+            push_unique_path(&mut paths, dir);
+        }
+        paths.retain(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir));
     }
-    let paths = get_extra_search_paths();
-    if let Ok(mut guard) = EXTRA_SEARCH_PATHS_CACHE.lock() {
-        *guard = Some((paths.clone(), Instant::now()));
+    #[cfg(not(windows))]
+    if let Some(inherited) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&inherited) {
+            push_unique_path(&mut paths, dir);
+        }
+    }
+    #[cfg(not(windows))]
+    for dir in extra_paths {
+        if dir.is_dir() {
+            push_unique_path(&mut paths, dir.clone());
+        }
     }
     paths
 }
 
-fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut all_paths: Vec<PathBuf> = Vec::new();
-
-    if let Some(bin_path) = custom_bin.filter(|v| !v.trim().is_empty()) {
-        if let Some(parent) = Path::new(bin_path)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            push_unique_path(&mut all_paths, parent.to_path_buf());
+/// Shells use the same policy as engine launches. Only a matching executable
+/// name can be selected through PATH. A renamed override must be invoked by
+/// its absolute path, never by exposing unrelated tools from its directory.
+pub(crate) fn terminal_search_path(
+    settings: &crate::settings::AppSettings,
+    base: Option<&OsStr>,
+) -> Result<OsString, String> {
+    let mut paths = Vec::new();
+    for engine in crate::config::ENGINES {
+        let Some(bin) = settings
+            .bin_override(engine)
+            .filter(|bin| !bin.trim().is_empty())
+        else {
+            continue;
+        };
+        let Ok(path) = crate::settings::validate_bin_override(bin) else {
+            continue;
+        };
+        let path = strip_verbatim(upgrade_executable_variant(path));
+        #[cfg(windows)]
+        let matches = path
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new(super::cli_binary_name(engine))));
+        #[cfg(not(windows))]
+        let matches = path.file_name() == Some(OsStr::new(super::cli_binary_name(engine)));
+        if matches {
+            if let Some(parent) = path.parent() {
+                push_unique_path(&mut paths, parent.to_owned());
+            }
         }
     }
-    if let Ok(system_path) = std::env::var("PATH") {
-        for p in std::env::split_paths(&system_path) {
-            push_unique_path(&mut all_paths, p);
+    if let Some(bin) = super::codex_bin_from_home(settings) {
+        if let Some(parent) = Path::new(&bin).parent().filter(|dir| dir.is_absolute()) {
+            push_unique_path(&mut paths, parent.to_owned());
         }
     }
-    for extra in extra_paths {
-        if extra.is_dir() {
-            push_unique_path(&mut all_paths, extra.clone());
+    #[cfg(not(windows))]
+    if let Some(base) = base {
+        for dir in std::env::split_paths(base) {
+            push_unique_path(&mut paths, dir);
         }
     }
-    all_paths
-}
-
-fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
-    let all_paths = build_seed_search_paths(custom_bin, &cached_extra_search_paths());
-    std::env::join_paths(all_paths).unwrap_or_default()
+    for dir in build_seed_search_paths(&cached_extra_search_paths()) {
+        push_unique_path(&mut paths, dir);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = base {
+            for dir in std::env::split_paths(base) {
+                push_unique_path(&mut paths, dir);
+            }
+        }
+        paths.retain(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir));
+    }
+    std::env::join_paths(paths).map_err(|e| format!("invalid terminal PATH: {e}"))
 }
 
 /// PATH for child processes that may run shebang shims (`#!/usr/bin/env …`).
@@ -556,7 +876,7 @@ fn build_search_paths(custom_bin: Option<&str>) -> std::ffi::OsString {
 /// locations. Plugin exec must set this on the child — resolving an absolute
 /// shim path is not enough for `/usr/bin/env` to find the interpreter.
 pub(crate) fn cli_search_path() -> std::ffi::OsString {
-    build_search_paths(None)
+    std::env::join_paths(build_seed_search_paths(&cached_extra_search_paths())).unwrap_or_default()
 }
 /// [`cli_search_path`] merged after a caller-supplied PATH: caller entries
 /// keep priority (its intent wins on conflicts), the CLI search dirs are
@@ -597,7 +917,7 @@ fn prefer_windows_executable_variant(path: PathBuf) -> PathBuf {
     let Some(parent) = path.parent() else {
         return path;
     };
-    for preferred_ext in ["cmd", "exe", "bat", "com", "ps1"] {
+    for preferred_ext in ["exe", "cmd", "bat", "com", "ps1"] {
         let candidate = parent.join(format!("{file_name}.{preferred_ext}"));
         if candidate.is_file() {
             return candidate;
@@ -617,22 +937,28 @@ pub(super) fn upgrade_executable_variant(path: PathBuf) -> PathBuf {
     }
 }
 
+pub(crate) fn is_windows_batch(bin: &str) -> bool {
+    Path::new(bin.trim()).extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+    })
+}
+
 /// The (program, leading args) a batch wrapper needs, or None for binaries
 /// CreateProcess can launch directly. Test-gated so the mapping is exercised
 /// on every platform.
 #[cfg(any(windows, test))]
 fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
     let trimmed = bin.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        Some(("cmd", vec!["/c".to_string(), trimmed.to_string()]))
-    } else if lower.ends_with(".ps1") {
+    if is_windows_batch(trimmed) {
+        Some((
+            "cmd",
+            vec!["/d".to_string(), "/c".to_string(), trimmed.to_string()],
+        ))
+    } else if trimmed.to_ascii_lowercase().ends_with(".ps1") {
         Some((
             "powershell",
             vec![
                 "-NoProfile".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
                 "-File".to_string(),
                 trimmed.to_string(),
             ],
@@ -648,7 +974,18 @@ fn windows_wrapper(bin: &str) -> Option<(&'static str, Vec<String>)> {
 pub(crate) fn command_for_binary(bin: &str) -> Command {
     #[cfg(windows)]
     if let Some((program, leading)) = windows_wrapper(bin) {
-        let mut cmd = Command::new(program);
+        // These wrappers are non-interactive. Resolve them from Windows'
+        // system directory, never from an inherited workspace PATH.
+        let relative = if program == "cmd" {
+            "cmd.exe"
+        } else {
+            r"WindowsPowerShell\v1.0\powershell.exe"
+        };
+        let mut cmd = Command::new(
+            known_folder(&windows::Win32::UI::Shell::FOLDERID_System)
+                .map(|root| root.join(relative))
+                .unwrap_or_default(),
+        );
         cmd.args(leading);
         return cmd;
     }
@@ -686,43 +1023,41 @@ pub(crate) fn is_desktop_codex(_bin: &str) -> bool {
 /// directly first (more reliable than PATH/PATHEXT), and any extensionless
 /// shim result is upgraded to its executable variant.
 pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
-    if let Some(bin) = custom_bin.filter(|v| !v.trim().is_empty()) {
-        let bin_path = Path::new(bin.trim());
-        if bin_path.exists() {
-            return Some(strip_verbatim(upgrade_executable_variant(
-                bin_path.to_path_buf(),
-            )));
+    #[cfg(windows)]
+    for shell in ["pwsh", "powershell", "cmd"] {
+        let executable = format!("{shell}.exe");
+        if name.eq_ignore_ascii_case(shell) || name.eq_ignore_ascii_case(&executable) {
+            return windows_shell_candidates()
+                .into_iter()
+                .find(|path| path.ends_with(&executable));
         }
+    }
+    if let Some(path) = custom_bin.and_then(|bin| crate::settings::validate_bin_override(bin).ok())
+    {
+        return Some(strip_verbatim(upgrade_executable_variant(path)));
     }
 
     #[cfg(windows)]
     {
-        let extra = cached_extra_search_paths();
+        let dirs = build_seed_search_paths(&cached_extra_search_paths());
         if name.eq_ignore_ascii_case("codex") {
             let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let custom_parent = custom_bin.and_then(|bin| Path::new(bin).parent()).map(Path::to_owned);
-            let dirs = extra.into_iter().chain(custom_parent).chain(std::env::split_paths(&path));
             return windows_codex::find(local.as_deref(), dirs);
         }
-        for search_path in extra {
-            for ext in ["cmd", "exe", "bat", "com", "ps1"] {
-                let candidate = search_path.join(format!("{name}.{ext}"));
-                if candidate.exists() {
-                    return Some(candidate);
-                }
+        dirs.into_iter()
+            .map(|dir| prefer_windows_executable_variant(dir.join(name)))
+            .find(|bin| bin.extension().is_some() && bin.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let search_paths = cli_search_path();
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(found) = which::which_in(name, Some(&search_paths), &cwd) {
+                return Some(found);
             }
         }
+        which::which(name).ok()
     }
-
-    let search_paths = build_search_paths(custom_bin);
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(found) = which::which_in(name, Some(&search_paths), &cwd) {
-            return Some(upgrade_executable_variant(found));
-        }
-    }
-
-    which::which(name).ok().map(upgrade_executable_variant)
 }
 
 /// Resolve a CLI name or path to something CreateProcess can actually launch:
@@ -855,7 +1190,9 @@ mod tests {
             "caller PATH must keep priority: {dirs:?}"
         );
         assert_eq!(
-            dirs.iter().filter(|d| d.as_path() == Path::new("/opt/plugin/bin")).count(),
+            dirs.iter()
+                .filter(|d| d.as_path() == Path::new("/opt/plugin/bin"))
+                .count(),
             1,
             "caller dir must be deduped: {dirs:?}"
         );
@@ -973,7 +1310,12 @@ mod tests {
         let elapsed = started.elapsed();
         std::fs::write(
             &binary,
-            "@echo off\r\n:output\r\necho repeated-prefix-output\r\ngoto output\r\n",
+            // Reach the byte budget in a few writes, independently of the
+            // time needed for hundreds of GOTO scans on busy Windows hosts.
+            format!(
+                "@echo off\r\n:output\r\necho {}\r\ngoto output\r\n",
+                "repeated-prefix-output".repeat(200)
+            ),
         )
         .unwrap();
         let output_started = Instant::now();
@@ -995,14 +1337,16 @@ mod tests {
     fn npm_probe_windows_sweeps_descendant_after_parent_exit() {
         let root = std::env::temp_dir().join(format!("ccgui npm orphan {}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
+        // Synchronize on a real child startup instead of spending half of
+        // the probe deadline on an unrelated ping in the parent wrapper.
         std::fs::write(
             root.join("child.cmd"),
-            "@echo off\r\nping -n 5 127.0.0.1 > nul\r\necho leaked > \"%~dp0leaked\"\r\n",
+            "@echo off\r\necho ready > \"%~dp0ready\"\r\nping -n 5 127.0.0.1 > nul\r\necho leaked > \"%~dp0leaked\"\r\n",
         )
         .unwrap();
         std::fs::write(
             root.join("npm.cmd"),
-            "@echo off\r\nstart \"\" /b cmd /d /c call \"%~dp0child.cmd\"\r\nping -n 2 127.0.0.1 > nul\r\necho C:\\prefix\r\n",
+            "@echo off\r\nstart \"\" /b cmd /d /c call \"%~dp0child.cmd\"\r\n:wait\r\nif not exist \"%~dp0ready\" goto wait\r\necho C:\\prefix\r\n",
         )
         .unwrap();
         let mut paths = vec![root.clone()];
@@ -1010,9 +1354,11 @@ mod tests {
             &std::env::var_os("PATH").unwrap_or_default(),
         ));
         let prefix = discover_npm_global_bin_dir(&paths);
+        let started = root.join("ready").exists();
         std::thread::sleep(Duration::from_secs(5));
         let leaked = root.join("leaked").exists();
         std::fs::remove_dir_all(root).unwrap();
+        assert!(started, "npm wrapper never started its descendant");
         assert_eq!(prefix, Some(PathBuf::from(r"C:\prefix")));
         assert!(!leaked, "descendant survived the npm wrapper");
     }
@@ -1062,24 +1408,15 @@ mod tests {
     fn windows_wrapper_maps_batch_and_ps1() {
         let (program, leading) = windows_wrapper(r"C:\npm\claude.cmd").unwrap();
         assert_eq!(program, "cmd");
-        assert_eq!(leading, vec!["/c", r"C:\npm\claude.cmd"]);
+        assert_eq!(leading, vec!["/d", "/c", r"C:\npm\claude.cmd"]);
 
         let (program, leading) = windows_wrapper(r"C:\npm\claude.BAT").unwrap();
         assert_eq!(program, "cmd");
-        assert_eq!(leading[0], "/c");
+        assert_eq!(leading, vec!["/d", "/c", r"C:\npm\claude.BAT"]);
 
         let (program, leading) = windows_wrapper(r"C:\npm\claude.ps1").unwrap();
         assert_eq!(program, "powershell");
-        assert_eq!(
-            leading,
-            vec![
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                r"C:\npm\claude.ps1"
-            ]
-        );
+        assert_eq!(leading, vec!["-NoProfile", "-File", r"C:\npm\claude.ps1"]);
 
         assert!(windows_wrapper(r"C:\npm\claude.exe").is_none());
         assert!(windows_wrapper("/usr/local/bin/claude").is_none());
@@ -1210,15 +1547,21 @@ mod tests {
 
     #[test]
     fn windows_extra_search_paths_prioritize_native_installers_over_npm() {
-        let temp = std::env::temp_dir().join(format!("ccgui-native-order-{}", uuid::Uuid::new_v4()));
+        let temp =
+            std::env::temp_dir().join(format!("ccgui-native-order-{}", uuid::Uuid::new_v4()));
         let programs = temp.join("Programs");
         std::fs::create_dir_all(&programs).expect("create Programs dir");
         let appdata = Path::new(r"C:\Users\demo\AppData\Roaming");
         let user_profile = Path::new(r"C:\Users\demo");
 
-        let paths =
-            build_windows_extra_search_paths(Some(appdata), Some(user_profile), Some(&temp), None, None);
-        let codex_native = programs.join("OpenAI\\Codex\\bin");
+        let paths = build_windows_extra_search_paths(
+            Some(appdata),
+            Some(user_profile),
+            Some(&temp),
+            None,
+            None,
+        );
+        let codex_native = programs.join("OpenAI").join("Codex").join("bin");
         let local_bin = user_profile.join(".local\\bin");
         let npm_global = appdata.join("npm");
 
@@ -1235,9 +1578,188 @@ mod tests {
             .position(|p| p == &npm_global)
             .expect("missing npm global dir");
 
-        assert!(codex_idx < npm_idx, "codex native dir must precede npm global dir");
-        assert!(local_bin_idx < npm_idx, ".local\\bin must precede npm global dir");
+        assert!(
+            codex_idx < npm_idx,
+            "codex native dir must precede npm global dir"
+        );
+        assert!(
+            local_bin_idx < npm_idx,
+            ".local\\bin must precede npm global dir"
+        );
 
         let _ = std::fs::remove_dir_all(temp);
+    }
+    #[test]
+    fn old_probe_cannot_repopulate_after_clear() {
+        let cache = StdMutex::new(SearchPathsCache::new());
+        let first = std::sync::Barrier::new(2);
+        let resume = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let slow = scope.spawn(|| {
+                cached_paths(&cache, || {
+                    first.wait();
+                    resume.wait();
+                    vec![PathBuf::from("stale")]
+                })
+            });
+            first.wait();
+            cache.lock().unwrap().invalidate();
+            let fresh = cached_paths(&cache, || vec![PathBuf::from("fresh")]);
+            resume.wait();
+            assert_eq!(slow.join().unwrap(), fresh);
+            assert_eq!(cached_paths(&cache, || panic!("unexpected probe")), fresh);
+        });
+    }
+
+    #[test]
+    fn store_alias_requires_app_execution_tag_and_exact_family() {
+        let root = Path::new("Program Files");
+        let alias = |family: &str, executable: &str| {
+            let mut data = vec![0x1b, 0, 0, 0x80, 0, 0, 0, 0, 3, 0, 0, 0];
+            let target = root
+                .join("WindowsApps/Microsoft.PowerShell_7.5.0.0_x64__8wekyb3d8bbwe")
+                .join(executable);
+            let payload = format!("{family}\0{family}!PowerShell\0{}\0", target.display());
+            data.extend(payload.encode_utf16().flat_map(u16::to_le_bytes));
+            let len = (data.len() - 8) as u16;
+            data[4..6].copy_from_slice(&len.to_le_bytes());
+            data
+        };
+        let family = "Microsoft.PowerShell_8wekyb3d8bbwe";
+        let mut real = alias(family, "pwsh.exe");
+        assert!(powershell_alias_data(&real, root));
+        assert!(!powershell_alias_data(
+            &alias("Microsoft.PowerShell_8wekyb3d8bbwe.fake", "pwsh.exe"),
+            root
+        ));
+        assert!(!powershell_alias_data(&alias(family, "pwsh.cmd"), root));
+        assert!(!powershell_alias_data(&real, Path::new("workspace")));
+        assert!(!powershell_alias_data(&real[..real.len() - 2], root));
+        real[0] = 0;
+        assert!(!powershell_alias_data(&real, root));
+        assert!(!powershell_alias_data(&[], root));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_powershell_lookup_uses_zero_npm_probes_and_only_trusted_exes() {
+        clear_search_paths_cache();
+        NPM_PROBES.with(|count| count.set(0));
+        let shells = windows_shell_candidates();
+        assert!(shells.last().is_some_and(|p| p.ends_with("cmd.exe")));
+        for shell in &shells {
+            assert!(shell.is_absolute());
+            assert!(["pwsh.exe", "powershell.exe", "cmd.exe"]
+                .iter()
+                .any(|name| shell.ends_with(name)));
+        }
+        assert_eq!(preferred_windows_powershell().unwrap(), shells[0]);
+        assert_eq!(
+            find_cli_binary("pwsh", None),
+            shells.iter().find(|s| s.ends_with("pwsh.exe")).cloned()
+        );
+        assert_eq!(
+            find_cli_binary("powershell", None),
+            shells
+                .iter()
+                .find(|s| s.ends_with("powershell.exe"))
+                .cloned()
+        );
+        assert_eq!(find_cli_binary("cmd.exe", None).as_ref(), shells.last());
+        NPM_PROBES.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_path_keeps_the_callers_priority_and_terminal_excludes_the_private_runtime() {
+        let first = PathBuf::from(r"C:\Caller\bin");
+        let base = std::env::join_paths([first.clone(), PathBuf::from(r"c:\caller\BIN\")]).unwrap();
+        let merged = merge_cli_search_path(Some(&base));
+        let dirs: Vec<_> = std::env::split_paths(&merged).collect();
+        assert_eq!(dirs.first(), Some(&first));
+        assert_eq!(dirs.iter().filter(|p| paths_equal(p, &first)).count(), 1);
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        let private = local.join(r"OpenAI\Codex\bin\abcdef0123456789");
+        let path = terminal_search_path(&Default::default(), Some(private.as_os_str())).unwrap();
+        assert!(!std::env::split_paths(&path).any(|dir| paths_equal(&dir, &private)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cli_version_and_path_follow_user_native_home_and_override_precedence() {
+        use crate::settings::AppSettings;
+        let root = std::env::temp_dir().join(format!("ccgui path {}", uuid::Uuid::new_v4()));
+        let user = root.join("user");
+        let machine = root.join("machine");
+        let native = root.join("native");
+        let inherited = root.join("inherited");
+        let home = root.join("home");
+        let custom = root.join("custom");
+        for (dir, version) in [
+            (&user, "1.0"),
+            (&machine, "2.0"),
+            (&inherited, "3.0"),
+            (&home.join("bin"), "4.0"),
+            (&custom, "5.0"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("codex.cmd"), format!("@echo {version}\r\n")).unwrap();
+        }
+        let version = |path: &Path| {
+            let output = std::process::Command::new(path)
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        let mut dirs = vec![
+            user.clone(),
+            machine.clone(),
+            native.clone(),
+            inherited.clone(),
+        ];
+        let selected = windows_codex::find(None, dirs.clone()).unwrap();
+        assert_eq!(selected, user.join("codex.cmd"));
+        assert_eq!(version(&selected), "1.0");
+        std::fs::remove_file(user.join("codex.cmd")).unwrap();
+        let selected = windows_codex::find(None, dirs.clone()).unwrap();
+        assert_eq!(selected, machine.join("codex.cmd"));
+        assert_eq!(version(&selected), "2.0");
+        std::fs::create_dir_all(&native).unwrap();
+        // A copied cmd.exe loses its localized .mui resources. Node is
+        // the project build runtime and can report its version when renamed.
+        let node = which::which("node.exe").expect("Node.js for the CLI fixture");
+        let expected = version(&node);
+        assert!(expected.starts_with('v'), "{expected}");
+        std::fs::copy(&node, native.join("codex.exe")).unwrap();
+        prioritize_native(&mut dirs, &[("codex", native.clone())]);
+        let selected = windows_codex::find(None, dirs).unwrap();
+        assert_eq!(selected, native.join("codex.exe"));
+        assert_eq!(version(&selected), expected);
+
+        let mut settings = AppSettings::default();
+        settings.codex_home = Some(home.to_string_lossy().into_owned());
+        let check = |settings: &AppSettings, expected: &Path, expected_version: &str| {
+            let path = terminal_search_path(settings, Some(inherited.as_os_str())).unwrap();
+            let selected = windows_codex::find(None, std::env::split_paths(&path)).unwrap();
+            assert!(paths_equal(&selected, expected));
+            assert_eq!(version(&selected), expected_version);
+        };
+        check(&settings, &home.join("bin/codex.cmd"), "4.0");
+        settings.bin_overrides.insert(
+            "codexBin".into(),
+            serde_json::json!(custom.join("codex.cmd")),
+        );
+        check(&settings, &custom.join("codex.cmd"), "5.0");
+        let renamed = custom.join("other.cmd");
+        std::fs::rename(custom.join("codex.cmd"), &renamed).unwrap();
+        settings
+            .bin_overrides
+            .insert("codexBin".into(), serde_json::json!(renamed));
+        let actual = super::super::engine_bin(&settings, "codex");
+        assert!(paths_equal(Path::new(&actual), &renamed));
+        assert_eq!(version(Path::new(&actual)), "5.0");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

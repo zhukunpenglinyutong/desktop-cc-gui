@@ -96,6 +96,7 @@ export function TerminalDock({ workspacePath }: { workspacePath: string }) {
   if (!open) return null;
 
   const tabList = tabs ?? [];
+  const active = tabList.find((tab) => tab.id === activeId);
 
   return (
     <section
@@ -196,7 +197,9 @@ export function TerminalDock({ workspacePath }: { workspacePath: string }) {
         </div>
       </div>
 
-      {activeId && <TerminalView key={activeId} id={activeId} cwd={workspacePath} />}
+      {active && (
+        <TerminalView key={active.id} id={active.id} cwd={workspacePath} purpose={active.purpose} />
+      )}
     </section>
   );
 }
