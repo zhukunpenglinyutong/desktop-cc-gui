@@ -103,6 +103,11 @@ pub struct SessionMeta {
     /// onto the child; native CLI files stay official. Absent until a send
     /// remembers one — the engine default `current` then applies.
     pub provider: Option<String>,
+    /// Monotonic write stamp for the saved model selector. This is separate
+    /// from the transcript's `updated_at`, which says nothing about model
+    /// ownership or freshness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_stamp: Option<String>,
     /// Plugin-fed remote sessions have no local transcript. Archive snapshots
     /// preserve their route so Settings can restore or delete them too.
     #[serde(default, skip_serializing_if = "Option::is_none")]

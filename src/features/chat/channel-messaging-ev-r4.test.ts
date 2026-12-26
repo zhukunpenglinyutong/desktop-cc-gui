@@ -5,6 +5,9 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     sendMessage: vi.fn(async () => ({ runId: "mock-run", sessionId: null })),
     interruptSession: vi.fn(async () => true),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
+    rememberSessionProvider: vi.fn(async () => {}),
+    rememberSessionModel: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
@@ -35,7 +38,7 @@ const { useChatStore } = await import("./store");
 const { handleEngineEvents, interruptingRunTerminals, settledRuns } = await import("./store/engine-events");
 type EngineEventDeps = import("./store/engine-events").EngineEventDeps;
 const { sessionKey } = await import("./store/persistence");
-const { EMPTY_SESSION, runRouting, stoppingRuns } = await import("./store/stream");
+const { EMPTY_SESSION, flushPendingStreams, runRouting, stoppingRuns } = await import("./store/stream");
 
 function deps(): EngineEventDeps {
   return {
@@ -68,6 +71,8 @@ function resetStore() {
     openTabs: [],
     active: null,
     activeEngine: "codex",
+    providers: {},
+    sessions: [],
     models: {},
     efforts: {},
     bySession: {},
@@ -77,8 +82,152 @@ function resetStore() {
   });
 }
 
+async function sendWithEarlyEvents(sessionId: string | null, emit: (runId: string) => void) {
+  const ack = Promise.withResolvers<void>();
+  const backendId = (requested: string) => `${requested}-backend`;
+  vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+    await ack.promise;
+    return { runId: backendId(runId!), sessionId };
+  });
+  const sending = useChatStore.getState().send("hello", []);
+  try {
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+    const backendRunId = backendId(vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!);
+    emit(backendRunId);
+    return backendRunId;
+  } finally {
+    ack.resolve();
+    await sending;
+  }
+}
+
 describe("engine events ownership regressions", () => {
   beforeEach(resetStore);
+
+  it.each([false, true])("adopts only the stopped launch's identity after a null ACK (backend chose run id: %s)", async (remapped) => {
+    const ws = "/tmp/ws-stop-id";
+    const pending = sessionKey("codex", null, ws);
+    const native = sessionKey("codex", "stopped-id", ws);
+    useChatStore.setState({ providers: { codex: "A" }, models: { codex: "A-model" } });
+    useChatStore.getState().startNewChat(ws, "codex");
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({
+      runId: remapped ? `${runId}-backend` : runId!, sessionId: null,
+    }));
+    await useChatStore.getState().send("first", []);
+    const requested = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const old = remapped ? `${requested}-backend` : requested;
+    const detached = `launch:${requested}:${pending}`;
+    handleEngineEvents([ev(old, "delta", 1, "prefix", null)], deps());
+
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const stopping = useChatStore.getState().interrupt();
+    const handlers = { ...deps(), drainQueue: vi.fn(), upsertSessionMeta: vi.fn(), cancelSubagentStatusRefresh: vi.fn() };
+    const queue = [{ id: "next", text: "queued", images: [], queuedAt: 1 }];
+    const assertRetry = () => {
+      const retry = vi.mocked(ipc.sendMessage).mock.calls[1][0].runId!;
+      const state = useChatStore.getState();
+      expect(state.active).toMatchObject({ sessionId: null, launchId: retry });
+      expect(state.openTabs).toEqual([state.active]);
+      expect(state.bySession[pending]).toMatchObject({ activeRunId: retry, streaming: true, interrupted: false, queue });
+      expect(state.bySession[pending].messages.map(m => m.text)).toEqual(["retry"]);
+      expect(state.streamingByKey).toEqual({ [pending]: true });
+      expect(state.drafts[pending]).toBe("draft");
+      expect(runRouting.get(retry)).toBe(pending);
+    };
+    try {
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(old));
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: null }));
+      await useChatStore.getState().send("retry", []);
+      useChatStore.setState(s => ({
+        bySession: { ...s.bySession, [pending]: { ...s.bySession[pending], queue } },
+        drafts: { [pending]: "draft" },
+      }));
+      expect(runRouting.get(old)).toBe(detached);
+      const identity = ev(old, "session", 2, "stopped-id", remapped ? null : "stopped-id");
+      handleEngineEvents([
+        ev(old, "delta", 1, "late text", null),
+        identity,
+        ev(old, "message", 3, { role: "assistant", text: "late snapshot" }, "stopped-id"),
+        ev(old, "done", 4, {}, "stopped-id"),
+        ev(old, "error", 5, "late error", "stopped-id"),
+      ], handlers);
+      flushPendingStreams(useChatStore.setState);
+      const state = useChatStore.getState();
+      expect(state.bySession[detached]).toBeUndefined();
+      expect(state.bySession[native]?.messages.map(m => m.text)).toEqual(["first", "prefix"]);
+      expect(state.bySession[native]).toMatchObject({ interrupted: true, streaming: false, activeProvider: "A", error: null });
+      expect(state.bySession[native].observedTurn).toBeUndefined();
+      expect(runRouting.get(old)).toBe(native);
+      expect(settledRuns.has(old)).toBe(false);
+      assertRetry();
+      if (remapped) {
+        handleEngineEvents([identity, ev(old, "session", 6, "different", "different")], handlers);
+        expect(useChatStore.getState().bySession[native]).toBe(state.bySession[native]);
+        expect(useChatStore.getState().bySession["codex/different"]).toBeUndefined();
+      }
+      expect(handlers.upsertSessionMeta).toHaveBeenCalledTimes(1);
+      expect(handlers.cancelSubagentStatusRefresh).not.toHaveBeenCalled();
+      expect(handlers.drainQueue).not.toHaveBeenCalled();
+      expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledExactlyOnceWith("codex", "stopped-id", "A", "A-model");
+      expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
+      expect(ipc.rememberSessionModel).not.toHaveBeenCalled();
+    } finally {
+      stop.resolve(true);
+      await stopping;
+    }
+    expect(runRouting.has(old)).toBe(false);
+    expect(useChatStore.getState().bySession[native].settledRunIds).toContain(old);
+    expect(useChatStore.getState().bySession[native].activeRunId).toBeUndefined();
+    assertRetry();
+    const retry = vi.mocked(ipc.sendMessage).mock.calls[1][0].runId!;
+    handleEngineEvents([ev(retry, "delta", 1, "new reply", null), ev(retry, "done", 2, {}, null)], handlers);
+    expect(useChatStore.getState().bySession[pending].messages.at(-1)?.text).toBe("new reply");
+    expect(handlers.drainQueue).toHaveBeenCalledExactlyOnceWith(pending, retry);
+  });
+
+  it("rejects malformed, foreign and misrouted identities while Stop owns the pending tab", async () => {
+    const ws = "/tmp/ws-stop-owner";
+    const pending = sessionKey("codex", null, ws);
+    useChatStore.getState().startNewChat(ws, "codex");
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: null }));
+    await useChatStore.getState().send("first", []);
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const stopping = useChatStore.getState().interrupt();
+    try {
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(runId));
+      const identity = ev(runId, "session", 1, "native", "native");
+      useChatStore.setState(s => ({
+        bySession: { ...s.bySession, "codex/busy": { ...EMPTY_SESSION, activeRunId: "other", streaming: true } },
+        streamingByKey: { "codex/busy": true },
+      }));
+      const before = useChatStore.getState().bySession;
+      stoppingRuns.add("foreign");
+      runRouting.set("foreign", pending);
+      handleEngineEvents([
+        { ...identity, runId: "foreign" },
+        { ...identity, engine: "claude" },
+        { ...identity, sessionId: "other" },
+        { ...identity, sessionId: "busy", data: "busy" },
+        ...[null, 123, "", "  ", "invalid/id", "界".repeat(86)].map(data => ({ ...identity, data, sessionId: null })),
+      ], deps());
+      expect(useChatStore.getState().bySession).toBe(before);
+      expect(runRouting.get(runId)).toBe(pending);
+      expect(ipc.bindSessionProviderIfAbsent).not.toHaveBeenCalled();
+      handleEngineEvents([identity], deps());
+      expect(useChatStore.getState().active?.sessionId).toBe("native");
+      expect(useChatStore.getState().bySession["codex/native"]).toMatchObject({ streaming: false, interrupted: true });
+      expect(useChatStore.getState().bySession["codex/busy"]).toBe(before["codex/busy"]);
+      expect(useChatStore.getState().streamingByKey).toEqual({ "codex/busy": true });
+    } finally {
+      stoppingRuns.delete("foreign");
+      runRouting.delete("foreign");
+      stop.resolve(true);
+      await stopping;
+    }
+  });
 
   it("settles an observed continuation after this client stopped the previous turn", async () => {
     const ws = "/tmp/ws-stop";
@@ -110,17 +259,20 @@ describe("engine events ownership regressions", () => {
     handleEngineEvents([ev("old-run", "session", 1, "tid-retry", "tid-retry")], deps());
 
     const stop = Promise.withResolvers<boolean>();
-    vi.mocked(ipc.interruptSession).mockImplementation(() => stop.promise);
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
     const stopping = useChatStore.getState().interrupt(null, "old-run");
-    await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledTimes(1));
+    try {
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledTimes(1));
 
-    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "new-run", sessionId: null });
-    await useChatStore.getState().send("retry", []);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "new-run", sessionId: null });
+      await useChatStore.getState().send("retry", []);
 
-    // Late OLD text from the stopped run lands before the stop IPC resolves.
-    handleEngineEvents([ev("old-run", "delta", 2, "OLD", "tid-retry")], deps());
-    stop.resolve(true);
-    await stopping;
+      // Late OLD text from the stopped run lands before the stop IPC resolves.
+      handleEngineEvents([ev("old-run", "delta", 2, "OLD", "tid-retry")], deps());
+    } finally {
+      stop.resolve(true);
+      await stopping;
+    }
     handleEngineEvents([ev("old-run", "delta", 3, "OLD2", "tid-retry")], deps());
 
     handleEngineEvents([ev("new-run", "delta", 1, "NEW", "tid-retry")], deps());
@@ -138,23 +290,15 @@ describe("engine events ownership regressions", () => {
     const pending = sessionKey("codex", null, ws);
     const native = sessionKey("codex", "tid-early", ws);
     useChatStore.getState().startNewChat(ws);
-    const response = Promise.withResolvers<{ runId: string; sessionId: null }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-    const inflight = useChatStore.getState().send("hello", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
-    const backendRunId = `${requested}-backend`;
-
-    handleEngineEvents(
-      [
-        ev(backendRunId, "session", 1, "tid-early", "tid-early"),
-        ev(backendRunId, "message", 2, { role: "assistant", text: "hi there" }, "tid-early"),
-      ],
-      deps(),
-    );
-
-    response.resolve({ runId: backendRunId, sessionId: null });
-    await inflight;
+    const backendRunId = await sendWithEarlyEvents(null, (runId) => {
+      handleEngineEvents(
+        [
+          ev(runId, "session", 1, "tid-early", "tid-early"),
+          ev(runId, "message", 2, { role: "assistant", text: "hi there" }, "tid-early"),
+        ],
+        deps(),
+      );
+    });
     handleEngineEvents([ev(backendRunId, "done", 3, { usage: null }, "tid-early")], deps());
 
     const s = useChatStore.getState();
@@ -168,23 +312,16 @@ describe("engine events ownership regressions", () => {
     const ws = "/tmp/ws-early-done";
     const pending = sessionKey("codex", null, ws);
     useChatStore.getState().startNewChat(ws);
-    const response = Promise.withResolvers<{ runId: string; sessionId: null }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-    const sending = useChatStore.getState().send("hello", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
-    const backendRunId = `${requested}-backend`;
-
-    handleEngineEvents(
-      [
-        ev(backendRunId, "session", 1, "tid-early-done", "tid-early-done"),
-        ev(backendRunId, "message", 2, { role: "assistant", text: "complete" }, "tid-early-done"),
-        ev(backendRunId, "done", 3, { usage: null }, "tid-early-done"),
-      ],
-      deps(),
-    );
-    response.resolve({ runId: backendRunId, sessionId: null });
-    await sending;
+    const backendRunId = await sendWithEarlyEvents(null, (runId) => {
+      handleEngineEvents(
+        [
+          ev(runId, "session", 1, "tid-early-done", "tid-early-done"),
+          ev(runId, "message", 2, { role: "assistant", text: "complete" }, "tid-early-done"),
+          ev(runId, "done", 3, { usage: null }, "tid-early-done"),
+        ],
+        deps(),
+      );
+    });
 
     expect(runRouting.has(backendRunId)).toBe(false);
     handleEngineEvents([ev(backendRunId, "warn", 4, "shutdown notice", "tid-early-done")], deps());
@@ -244,22 +381,15 @@ describe("engine events ownership regressions", () => {
     const pending = sessionKey("codex", null, ws);
     const native = sessionKey("codex", "tid-ack-native", ws);
     useChatStore.getState().startNewChat(ws);
-    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-    const sending = useChatStore.getState().send("hello", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
-    const backendRunId = `${requested}-backend`;
-
-    handleEngineEvents(
-      [
-        ev(backendRunId, "session", 1, "tid-ack-native", "tid-ack-native"),
-        ev(backendRunId, "message", 2, { role: "assistant", text: "hi there" }, "tid-ack-native"),
-      ],
-      deps(),
-    );
-    response.resolve({ runId: backendRunId, sessionId: "tid-ack-native" });
-    await sending;
+    const backendRunId = await sendWithEarlyEvents("tid-ack-native", (runId) => {
+      handleEngineEvents(
+        [
+          ev(runId, "session", 1, "tid-ack-native", "tid-ack-native"),
+          ev(runId, "message", 2, { role: "assistant", text: "hi there" }, "tid-ack-native"),
+        ],
+        deps(),
+      );
+    });
 
     const s = useChatStore.getState();
     expect(s.bySession[pending]).toBeUndefined();
@@ -314,31 +444,24 @@ describe("engine events ownership regressions", () => {
       bySession: { [native]: { ...EMPTY_SESSION } },
       streamingByKey: {},
     });
-    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-    const sending = useChatStore.getState().send("hello", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const requested = vi.mocked(ipc.sendMessage).mock.calls.at(-1)![0].runId!;
-    const backendRunId = `${requested}-backend`;
-
-    handleEngineEvents(
-      [
-        ev(backendRunId, "session", 1, "tid-isolation", "tid-isolation"),
-        ev(backendRunId, "delta", 2, "MINE", "tid-isolation"),
-      ],
-      deps(),
-    );
-    // Another client starts a run on the same session while our send is pending.
-    handleEngineEvents(
-      [
-        ev("foreign-run", "delta", 1, "FOREIGN", "tid-isolation"),
-        ev("foreign-run", "message", 2, { role: "assistant", text: "FOREIGNMSG" }, "tid-isolation"),
-        ev("foreign-run", "done", 3, { usage: null }, "tid-isolation"),
-      ],
-      deps(),
-    );
-    response.resolve({ runId: backendRunId, sessionId: "tid-isolation" });
-    await sending;
+    const backendRunId = await sendWithEarlyEvents("tid-isolation", (runId) => {
+      handleEngineEvents(
+        [
+          ev(runId, "session", 1, "tid-isolation", "tid-isolation"),
+          ev(runId, "delta", 2, "MINE", "tid-isolation"),
+        ],
+        deps(),
+      );
+      // Another client starts a run on the same session while our send is pending.
+      handleEngineEvents(
+        [
+          ev("foreign-run", "delta", 1, "FOREIGN", "tid-isolation"),
+          ev("foreign-run", "message", 2, { role: "assistant", text: "FOREIGNMSG" }, "tid-isolation"),
+          ev("foreign-run", "done", 3, { usage: null }, "tid-isolation"),
+        ],
+        deps(),
+      );
+    });
     handleEngineEvents([ev(backendRunId, "done", 4, { usage: null }, "tid-isolation")], deps());
 
     const assistant = (useChatStore.getState().bySession[native]?.messages ?? [])

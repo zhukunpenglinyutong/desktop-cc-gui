@@ -12,6 +12,7 @@ import { readPersistedTabs, readWorkspaceModels } from "./store/persistence";
 vi.mock("@/lib/ipc", () => ({ ipc: {
   setCurrentProvider: vi.fn(async () => {}),
   interruptSession: vi.fn(async () => true),
+  bindSessionProviderIfAbsent: vi.fn(async () => true),
   rememberSessionProvider: vi.fn(async () => {}),
   sendMessage: vi.fn(),
   getAppSettings: vi.fn(async () => ({ defaultModels: {} })),
@@ -71,6 +72,7 @@ beforeEach(() => {
     bySession: {}, sessions: [], models: {}, streamingByKey: {}, drafts: {}, workspaces: [],
     workspaceModels: {}, activeEngine: "codex", engines: [],
     refreshSessionUsage: vi.fn(async () => {}),
+    refreshSessions: vi.fn(async () => {}),
   });
 });
 
@@ -83,14 +85,17 @@ it("preserves the old selection when the backend refuses a channel switch", asyn
 });
 
 it("does not stamp a different tab after a delayed successful switch", async () => {
-  let resolve!: () => void;
-  vi.mocked(ipc.setCurrentProvider).mockImplementationOnce(() => new Promise<void>((done) => { resolve = done; }));
+  const write = Promise.withResolvers<void>();
+  vi.mocked(ipc.setCurrentProvider).mockReturnValueOnce(write.promise);
   const pending = useChatStore.getState().setProvider("codex", "new");
-  expect(useChatStore.getState().providers.codex).toBe("old");
-  const other = { ...tab, workspacePath: "/other", provider: "other" };
-  useChatStore.setState({ active: other, openTabs: [tab, other] });
-  resolve();
-  await pending;
+  try {
+    expect(useChatStore.getState().providers.codex).toBe("old");
+    const other = { ...tab, workspacePath: "/other", provider: "other" };
+    useChatStore.setState({ active: other, openTabs: [tab, other] });
+  } finally {
+    write.resolve();
+    await pending;
+  }
   expect(useChatStore.getState().providers.codex).toBe("new");
   expect(useChatStore.getState().active?.provider).toBe("other");
 });
@@ -224,18 +229,23 @@ it("a settings default change clears the old default model without rerouting a b
 
 it("applies a default channel change before its settings write can finish", async () => {
   const native = { ...tab, sessionId: "native" };
-  let finishRead!: (value: Awaited<ReturnType<typeof ipc.getAppSettings>>) => void;
+  const read = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getAppSettings>>>();
   useChatStore.setState({
     active: native, openTabs: [native], providers: { codex: "old" },
     models: { codex: "old-model" },
   });
-  vi.mocked(ipc.getAppSettings).mockImplementationOnce(() => new Promise((resolve) => { finishRead = resolve; }));
+  vi.mocked(ipc.getAppSettings).mockReturnValueOnce(read.promise);
 
   const applying = useChatStore.getState().applyDefaultProvider("codex", "new", "old");
-  expect(useChatStore.getState().providers.codex).toBe("new");
-  expect(useChatStore.getState().models.codex).toBeUndefined();
-  finishRead(appSettings({ codex: "old-model" }));
-  await applying;
+  try {
+    expect(useChatStore.getState().providers.codex).toBe("new");
+    expect(useChatStore.getState().models.codex).toBeUndefined();
+    await vi.waitFor(() => expect(ipc.getAppSettings).toHaveBeenCalledTimes(1));
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+  } finally {
+    read.resolve(appSettings({ codex: "old-model" }));
+    await applying;
+  }
 });
 
 it("keeps a pending tab's model scoped to its original channel after the default changes", async () => {
@@ -291,6 +301,62 @@ function eventDeps() {
     upsertSessionMeta: vi.fn(), refreshSessionUsage: vi.fn(async () => {}) };
 }
 
+// Keep the ACK order under test control. A failed assertion must release
+// every outstanding send, including a retry awaiting its own ACK.
+type DelayedSend = (prompt: string, sessionId: string | null) => Promise<{
+  request: Parameters<typeof ipc.sendMessage>[0];
+  acknowledge: () => Promise<void>;
+}>;
+
+async function withDelayedSends(test: (send: DelayedSend) => Promise<void>) {
+  const releases: Array<() => Promise<void>> = [];
+  const send: DelayedSend = async (prompt, sessionId) => {
+    const response = Promise.withResolvers<void>();
+    const mock = vi.mocked(ipc.sendMessage);
+    const index = mock.mock.calls.length;
+    mock.mockImplementationOnce(async ({ runId }) => {
+      await response.promise;
+      return { runId: runId!, sessionId };
+    });
+    const sending = useChatStore.getState().send(prompt, []);
+    const acknowledge = async () => {
+      response.resolve();
+      await sending;
+    };
+    releases.push(acknowledge);
+    await vi.waitFor(() => expect(mock).toHaveBeenCalledTimes(index + 1));
+    return { request: mock.mock.calls[index][0], acknowledge };
+  };
+  try {
+    await test(send);
+  } finally {
+    await Promise.all(releases.map(release => release()));
+  }
+}
+
+it.each(["conflict", "failure"])("keeps provider and model writes atomic on a native binding %s", async (result) => {
+  const bind = vi.mocked(ipc.bindSessionProviderIfAbsent);
+  if (result === "conflict") bind.mockResolvedValueOnce(false);
+  else bind.mockRejectedValueOnce(new Error("binding failed"));
+  useChatStore.setState({ models: { codex: "requested" } });
+  vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: null }));
+  await useChatStore.getState().send("new session", []);
+  const { runId } = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  const event = { engine: "codex", runId: runId!, sessionId: "native", seq: 1, kind: "session" as const, data: "native" };
+  handleEngineEvents([event, event], eventDeps());
+  expect(bind).toHaveBeenCalledExactlyOnceWith("codex", "native", "old", "requested");
+  if (result === "conflict") {
+    await vi.waitFor(() => expect(useChatStore.getState().refreshSessions).toHaveBeenCalledTimes(1));
+    expect(useChatStore.getState().actionError).toBeNull();
+  } else {
+    await vi.waitFor(() => expect(useChatStore.getState().actionError).toBe("binding failed"));
+    expect(useChatStore.getState().refreshSessions).not.toHaveBeenCalled();
+  }
+  expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
+  expect(ipc.rememberSessionModel).not.toHaveBeenCalled();
+  handleEngineEvents([{ ...event, kind: "done", seq: 2, data: {} }], eventDeps());
+});
+
 it.each([false, true])("keeps consecutive request channels A,A unless the session explicitly switches to B (%s)", async (explicit) => {
   const native = { ...tab, sessionId: "bound", provider: undefined };
   useChatStore.setState({ active: native, openTabs: [native],
@@ -306,7 +372,7 @@ it.each([false, true])("keeps consecutive request channels A,A unless the sessio
   expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.providerId)).toEqual(explicit ? ["A", "B"] : ["A", "A"]);
 });
 
-it.each([true, false])("binds the first actual channel on an unbound existing session when the default changes before acknowledgement (session event first: %s)", async (eventFirst) => {
+it.each([true, false])("binds the first actual channel on an unbound existing session when the default changes before acknowledgement (session event first: %s)", (eventFirst) => withDelayedSends(async send => {
   const native = { ...tab, sessionId: "legacy-unbound", provider: undefined };
   const key = "codex/legacy-unbound";
   useChatStore.setState({
@@ -316,11 +382,7 @@ it.each([true, false])("binds the first actual channel on an unbound existing se
     bySession: { [key]: { ...EMPTY_SESSION } },
     refreshSessionUsage: vi.fn(async () => {}),
   });
-  const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-  const firstSend = useChatStore.getState().send("first on A", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const firstRequest = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  const { request: firstRequest, acknowledge } = await send("first on A", native.sessionId);
   expect(firstRequest.providerId).toBe("A");
 
   await useChatStore.getState().applyDefaultProvider("codex", "B");
@@ -329,8 +391,7 @@ it.each([true, false])("binds the first actual channel on an unbound existing se
     seq: 1, kind: "session" as const, data: native.sessionId,
   }];
   if (eventFirst) handleEngineEvents(sessionEvent, eventDeps());
-  response.resolve({ runId: firstRequest.runId!, sessionId: native.sessionId });
-  await firstSend;
+  await acknowledge();
   if (!eventFirst) handleEngineEvents(sessionEvent, eventDeps());
   expect(useChatStore.getState().bySession[key].activeProvider).toBe("A");
   handleEngineEvents([{
@@ -345,7 +406,7 @@ it.each([true, false])("binds the first actual channel on an unbound existing se
   await useChatStore.getState().send("second on A", []);
 
   expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.providerId)).toEqual(["A", "A"]);
-});
+}));
 
 it.each([false, true])("clears a pending tab's old model before settings persistence and after reopen (%s)", async (reopen) => {
   const pending = { ...tab, model: "A-model" };
@@ -354,21 +415,24 @@ it.each([false, true])("clears a pending tab's old model before settings persist
   const settings = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getAppSettings>>>();
   vi.mocked(ipc.getAppSettings).mockReturnValueOnce(settings.promise);
   const switching = useChatStore.getState().setProvider("codex", "B");
-  await vi.waitFor(() => expect(useChatStore.getState().active?.provider).toBe("B"));
-  if (reopen) {
-    const saved = readPersistedTabs();
-    expect(saved[0]).toMatchObject({ provider: "B", model: "" });
-    useChatStore.getState().closeTab("codex", null, "/ws");
-    const restored = readPersistedTabs();
-    expect(restored).toEqual([]);
-    // Restore the saved selection as a fresh renderer would.
-    useChatStore.setState({ active: saved[0], openTabs: saved, bySession: {} });
+  try {
+    await vi.waitFor(() => expect(useChatStore.getState().active?.provider).toBe("B"));
+    if (reopen) {
+      const saved = readPersistedTabs();
+      expect(saved[0]).toMatchObject({ provider: "B", model: "" });
+      useChatStore.getState().closeTab("codex", null, "/ws");
+      const restored = readPersistedTabs();
+      expect(restored).toEqual([]);
+      // Restore the saved selection as a fresh renderer would.
+      useChatStore.setState({ active: saved[0], openTabs: saved, bySession: {} });
+    }
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async (request) => ({ runId: request.runId!, sessionId: null }));
+    await useChatStore.getState().send("immediate", []);
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
+  } finally {
+    settings.resolve(appSettings({ codex: "A-model" }));
+    await switching;
   }
-  vi.mocked(ipc.sendMessage).mockImplementationOnce(async (request) => ({ runId: request.runId!, sessionId: null }));
-  await useChatStore.getState().send("immediate", []);
-  expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
-  settings.resolve(appSettings({ codex: "A-model" }));
-  await switching;
 });
 
 it("persists remote choices by workspace and engine across retargets and reloads", async () => {
@@ -439,40 +503,32 @@ it("clears a failed first round before retrying after the default channel change
   }));
 });
 
-it.each(["session event", "launch response"])("does not bind a late %s from channel A to the pending tab switched to B", async (first) => {
-  const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-  const firstSend = useChatStore.getState().send("first on A", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+it.each(["session event", "launch response"])("does not bind a late %s from channel A to the pending tab switched to B", (first) => withDelayedSends(async send => {
+  const { request, acknowledge } = await send("first on A", "A-session");
+  const runId = request.runId!;
   await useChatStore.getState().setProvider("codex", "B");
   useChatStore.setState({ drafts: { "new:codex:/ws": "B draft" } });
   if (first === "session event") handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "A-session" }], eventDeps());
-  response.resolve({ runId, sessionId: "A-session" });
-  await firstSend;
+  await acknowledge();
   if (first === "launch response") handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "A-session" }], eventDeps());
   expect(useChatStore.getState().active).toMatchObject({ sessionId: null, provider: "B", model: "" });
   expect(useChatStore.getState().openTabs).toHaveLength(1);
   expect(useChatStore.getState().drafts["new:codex:/ws"]).toBe("B draft");
   expect(useChatStore.getState().bySession["codex/A-session"].activeProvider).toBe("old");
-  expect(ipc.rememberSessionProvider).toHaveBeenCalledWith("codex", "A-session", "old");
-  expect(ipc.rememberSessionProvider).not.toHaveBeenCalledWith("codex", "A-session", "B");
+  expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledExactlyOnceWith("codex", "A-session", "old", null);
+  expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
   vi.mocked(ipc.sendMessage).mockImplementationOnce(async (request) => ({ runId: request.runId!, sessionId: null }));
   await useChatStore.getState().send("next on B", []);
   expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: null, providerId: "B", model: null }));
-});
+}));
 
-it.each(["session event", "launch response"])("does not let a stopped A run adopt the B retry when its %s arrives", async (first) => {
+it.each(["session event", "launch response"])("does not let a stopped A run adopt the B retry when its %s arrives", (first) => withDelayedSends(async send => {
   useChatStore.setState({
     active: { ...tab, provider: "A" },
     openTabs: [{ ...tab, provider: "A" }],
     providers: { codex: "A" },
   });
-  const oldResponse = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(oldResponse.promise);
-  const oldSending = useChatStore.getState().send("first on A", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const oldRequest = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  const { request: oldRequest, acknowledge: ackOld } = await send("first on A", "old-A-session");
   expect(oldRequest.providerId).toBe("A");
 
   await useChatStore.getState().interrupt({ ...tab, provider: "A" });
@@ -481,11 +537,7 @@ it.each(["session event", "launch response"])("does not let a stopped A run adop
   )!;
   expect(useChatStore.getState().bySession[oldRouteKey]).toMatchObject({ interrupted: true, activeProvider: "A" });
   await useChatStore.getState().setProvider("codex", "B");
-  const newResponse = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(newResponse.promise);
-  const newSending = useChatStore.getState().send("retry on B", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
-  const newRequest = vi.mocked(ipc.sendMessage).mock.calls[1][0];
+  const { request: newRequest, acknowledge: ackRetry } = await send("retry on B", null);
   expect(newRequest).toMatchObject({ providerId: "B", sessionId: null });
 
   if (first === "session event") {
@@ -494,8 +546,7 @@ it.each(["session event", "launch response"])("does not let a stopped A run adop
       seq: 1, kind: "session", data: "old-A-session",
     }], eventDeps());
   }
-  oldResponse.resolve({ runId: oldRequest.runId!, sessionId: "old-A-session" });
-  await oldSending;
+  await ackOld();
   if (first === "launch response") {
     handleEngineEvents([{
       engine: "codex", runId: oldRequest.runId!, sessionId: null,
@@ -508,58 +559,48 @@ it.each(["session event", "launch response"])("does not let a stopped A run adop
   expect(useChatStore.getState().bySession["codex/old-A-session"]?.activeProvider).toBe("A");
   expect(useChatStore.getState().bySession["new:codex:/ws"]?.messages.map((message) => message.text)).toContain("retry on B");
 
-  newResponse.resolve({ runId: newRequest.runId!, sessionId: null });
-  await newSending;
+  await ackRetry();
   expect(useChatStore.getState().active).toMatchObject({ sessionId: null, provider: "B" });
-});
+}));
 
-it("applies a channel switch to the native session when its id arrives during the config write", async () => {
-  const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-  const sending = useChatStore.getState().send("A turn", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+it("applies a channel switch to the native session when its id arrives during the config write", () => withDelayedSends(async send => {
+  const { request, acknowledge } = await send("A turn", "native-race");
+  const runId = request.runId!;
   const configWrite = Promise.withResolvers<void>();
   vi.mocked(ipc.setCurrentProvider).mockReturnValueOnce(configWrite.promise);
   const switching = useChatStore.getState().setProvider("codex", "B");
-  handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "native-race" }], eventDeps());
-  configWrite.resolve();
-  await switching;
-  response.resolve({ runId, sessionId: "native-race" });
-  await sending;
+  try {
+    handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "native-race" }], eventDeps());
+  } finally {
+    configWrite.resolve();
+    await switching;
+  }
+  await acknowledge();
   expect(sessionSelection(useChatStore.getState(), "codex", "native-race", "/ws")).toEqual({ provider: "B", model: null });
   expect(ipc.rememberSessionProvider).toHaveBeenLastCalledWith("codex", "native-race", "B", true);
-});
+}));
 
-it.each(["session event", "launch response"])("does not let a late %s adopt a tab closed and recreated at the same key", async (first) => {
-  const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-  const sending = useChatStore.getState().send("old tab", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+it.each(["session event", "launch response"])("does not let a late %s adopt a tab closed and recreated at the same key", (first) => withDelayedSends(async send => {
+  const { request, acknowledge } = await send("old tab", "closed-native");
+  const runId = request.runId!;
   useChatStore.getState().closeTab("codex", null, "/ws");
   useChatStore.getState().startNewChat("/ws");
   await useChatStore.getState().setModel("codex", "replacement-model", false);
   if (first === "session event") handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "closed-native" }], eventDeps());
-  response.resolve({ runId, sessionId: "closed-native" });
-  await sending;
+  await acknowledge();
   if (first === "launch response") handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session", data: "closed-native" }], eventDeps());
   expect(useChatStore.getState().active).toMatchObject({ sessionId: null, model: "replacement-model" });
   expect(useChatStore.getState().bySession["codex/closed-native"].messages[0].text).toBe("old tab");
-});
+}));
 
 it.each([
   { order: "session event before launch response", eventFirst: true, responseSessionId: "A-native" },
   { order: "session event before launch response without id", eventFirst: true, responseSessionId: null },
   { order: "launch response before session event", eventFirst: false, responseSessionId: "A-native" },
   { order: "launch response without id before session event", eventFirst: false, responseSessionId: null },
-].flatMap((scenario) => [false, true].map((reopen) => ({ ...scenario, reopen }))))("moves the detached A run to its native key when $order (reopen B: $reopen)", async ({ eventFirst, responseSessionId, reopen }) => {
+].flatMap((scenario) => [false, true].map((reopen) => ({ ...scenario, reopen }))))("moves the detached A run to its native key when $order (reopen B: $reopen)", ({ eventFirst, responseSessionId, reopen }) => withDelayedSends(async send => {
   await useChatStore.getState().setModel("codex", "A-model", false);
-  const response = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
-  const sending = useChatStore.getState().send("A request", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const requestA = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  const { request: requestA, acknowledge } = await send("A request", responseSessionId);
   const runId = requestA.runId!;
   expect(requestA).toMatchObject({ sessionId: null, providerId: "old", model: "A-model" });
 
@@ -579,8 +620,7 @@ it.each([
   const nativeKey = "codex/A-native";
   const sessionEvent = [{ engine: "codex", runId, sessionId: null, seq: 1, kind: "session" as const, data: "A-native" }];
   if (eventFirst) handleEngineEvents(sessionEvent, eventDeps());
-  response.resolve({ runId, sessionId: responseSessionId });
-  await sending;
+  await acknowledge();
   if (!eventFirst) handleEngineEvents(sessionEvent, eventDeps());
   handleEngineEvents([{ engine: "codex", runId, sessionId: null, seq: 2, kind: "delta", data: " A suffix" }], eventDeps());
   flushPendingStreams(useChatStore.setState);
@@ -606,27 +646,19 @@ it.each([
   vi.mocked(ipc.sendMessage).mockImplementationOnce(async (request) => ({ runId: request.runId!, sessionId: "A-native" }));
   await useChatStore.getState().send("A continuation", []);
   expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ sessionId: "A-native", providerId: "old", model: "A-model" }));
-});
+}));
 
-it.each(["session event", "launch response"])("does not move a same-channel Grok retry to an old stopped run's session when its late %s arrives", async (first) => {
+it.each(["session event", "launch response"])("does not move a same-channel Grok retry to an old stopped run's session when its late %s arrives", (first) => withDelayedSends(async send => {
   useChatStore.setState({
     active: { ...tab, provider: "Grok" },
     openTabs: [{ ...tab, provider: "Grok" }],
     providers: { codex: "Grok" },
   });
-  const oldResponse = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(oldResponse.promise);
-  const oldSending = useChatStore.getState().send("first on Grok", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const oldRequest = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  const { request: oldRequest, acknowledge: ackOld } = await send("first on Grok", "old-grok-session");
   expect(oldRequest.providerId).toBe("Grok");
 
   await useChatStore.getState().interrupt({ ...tab, provider: "Grok" });
-  const retryResponse = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(retryResponse.promise);
-  const retrySending = useChatStore.getState().send("retry on Grok", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
-  const retryRequest = vi.mocked(ipc.sendMessage).mock.calls[1][0];
+  const { request: retryRequest, acknowledge: ackRetry } = await send("retry on Grok", null);
   expect(retryRequest).toMatchObject({ providerId: "Grok", sessionId: null });
 
   if (first === "session event") {
@@ -635,8 +667,7 @@ it.each(["session event", "launch response"])("does not move a same-channel Grok
       seq: 1, kind: "session", data: "old-grok-session",
     }], eventDeps());
   }
-  oldResponse.resolve({ runId: oldRequest.runId!, sessionId: "old-grok-session" });
-  await oldSending;
+  await ackOld();
   if (first === "launch response") {
     handleEngineEvents([{
       engine: "codex", runId: oldRequest.runId!, sessionId: null,
@@ -649,75 +680,66 @@ it.each(["session event", "launch response"])("does not move a same-channel Grok
   expect(useChatStore.getState().bySession["new:codex:/ws"]?.messages.map((message) => message.text)).toEqual(["retry on Grok"]);
   expect(useChatStore.getState().bySession["codex/old-grok-session"]?.messages.map((message) => message.text)).toEqual(["first on Grok"]);
 
-  retryResponse.resolve({ runId: retryRequest.runId!, sessionId: null });
-  await retrySending;
+  await ackRetry();
   expect(useChatStore.getState().active).toMatchObject({ sessionId: null, provider: "Grok" });
-});
+}));
 
 it.each([false, true].flatMap((stopPending) => [false, true].flatMap((retryAdopted) =>
   ["session event", "launch response"].map((first) => ({ stopPending, retryAdopted, first })),
-)))("keeps a same-channel retry isolated after $first (stop pending: $stopPending, retry adopted: $retryAdopted)", async ({ stopPending, retryAdopted, first }) => {
+)))("keeps a same-channel retry isolated after $first (stop pending: $stopPending, retry adopted: $retryAdopted)", ({ stopPending, retryAdopted, first }) => withDelayedSends(async send => {
   const pendingKey = "new:codex:/ws";
-  const oldResponse = Promise.withResolvers<{ runId: string; sessionId: string }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(oldResponse.promise);
-  const oldSending = useChatStore.getState().send("stopped turn", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-  const oldRunId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+  const old = await send("stopped turn", "stopped-native");
+  const oldRunId = old.request.runId!;
   const stopAck = Promise.withResolvers<boolean>();
   if (stopPending) vi.mocked(ipc.interruptSession).mockReturnValueOnce(stopAck.promise);
   const stopping = useChatStore.getState().interrupt();
-  if (!stopPending) await stopping;
-  // Stop retains the transcript until a replacement actually starts.
-  expect(useChatStore.getState().bySession[pendingKey].messages.map((row) => row.text)).toEqual(["stopped turn"]);
-  const queue = [{ id: "queued", text: "queued turn", images: [], queuedAt: 1 }];
-  useChatStore.setState((s) => ({
-    bySession: { ...s.bySession, [pendingKey]: { ...s.bySession[pendingKey], queue } },
-    drafts: { [pendingKey]: "next draft" },
-  }));
-  const retryResponse = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
-  vi.mocked(ipc.sendMessage).mockReturnValueOnce(retryResponse.promise);
-  const retrySending = useChatStore.getState().send("replacement turn", []);
-  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
-  const retryRunId = vi.mocked(ipc.sendMessage).mock.calls[1][0].runId!;
-  const detachedKey = "launch:" + oldRunId + ":" + pendingKey;
-  expect(useChatStore.getState().bySession[detachedKey]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
-  expect(useChatStore.getState().bySession[detachedKey]?.queue).toEqual([]);
-  if (retryAdopted) {
-    retryResponse.resolve({ runId: retryRunId, sessionId: "retry-native" });
-    await retrySending;
-  }
-  const retryKey = retryAdopted ? "codex/retry-native" : pendingKey;
-  const assertRetry = () => {
-    const state = useChatStore.getState();
-    expect(state.active).toMatchObject({ sessionId: retryAdopted ? "retry-native" : null, launchId: retryRunId });
-    expect(state.openTabs).toHaveLength(1);
-    expect(state.bySession[retryKey]?.messages.map((row) => row.text)).toEqual(["replacement turn"]);
-    expect(state.bySession[retryKey]).toMatchObject({ activeRunId: retryRunId, streaming: true, interrupted: false, queue });
-    expect(state.bySession[retryKey]?.settledRunIds ?? []).not.toContain(oldRunId);
-    expect(state.streamingByKey[retryKey]).toBe(true);
-    expect(state.drafts[retryKey]).toBe("next draft");
-    if (retryAdopted) expect(state.bySession[pendingKey]).toBeUndefined();
-  };
-  const sessionEvent = [{ engine: "codex", runId: oldRunId, sessionId: null, seq: 1, kind: "session" as const, data: "stopped-native" }];
-  if (first === "session event") {
-    handleEngineEvents(sessionEvent, eventDeps());
+  try {
+    if (!stopPending) await stopping;
+    // Stop retains the transcript until a replacement actually starts.
+    expect(useChatStore.getState().bySession[pendingKey].messages.map((row) => row.text)).toEqual(["stopped turn"]);
+    const queue = [{ id: "queued", text: "queued turn", images: [], queuedAt: 1 }];
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [pendingKey]: { ...s.bySession[pendingKey], queue } },
+      drafts: { [pendingKey]: "next draft" },
+    }));
+    const retry = await send("replacement turn", retryAdopted ? "retry-native" : null);
+    const retryRunId = retry.request.runId!;
+    const detachedKey = "launch:" + oldRunId + ":" + pendingKey;
+    expect(useChatStore.getState().bySession[detachedKey]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
+    expect(useChatStore.getState().bySession[detachedKey]?.queue).toEqual([]);
+    if (retryAdopted) await retry.acknowledge();
+    const retryKey = retryAdopted ? "codex/retry-native" : pendingKey;
+    const assertRetry = () => {
+      const state = useChatStore.getState();
+      expect(state.active).toMatchObject({ sessionId: retryAdopted ? "retry-native" : null, launchId: retryRunId });
+      expect(state.openTabs).toHaveLength(1);
+      expect(state.bySession[retryKey]?.messages.map((row) => row.text)).toEqual(["replacement turn"]);
+      expect(state.bySession[retryKey]).toMatchObject({ activeRunId: retryRunId, streaming: true, interrupted: false, queue });
+      expect(state.bySession[retryKey]?.settledRunIds ?? []).not.toContain(oldRunId);
+      expect(state.streamingByKey[retryKey]).toBe(true);
+      expect(state.drafts[retryKey]).toBe("next draft");
+      if (retryAdopted) expect(state.bySession[pendingKey]).toBeUndefined();
+    };
+    const sessionEvent = [{ engine: "codex", runId: oldRunId, sessionId: null, seq: 1, kind: "session" as const, data: "stopped-native" }];
+    if (first === "session event") {
+      handleEngineEvents(sessionEvent, eventDeps());
+      assertRetry();
+      if (stopPending) expect(useChatStore.getState().bySession["codex/stopped-native"]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
+    }
+    await old.acknowledge();
     assertRetry();
-    if (stopPending) expect(useChatStore.getState().bySession["codex/stopped-native"]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
+    handleEngineEvents([...sessionEvent, { ...sessionEvent[0], seq: 2, kind: "done", data: {} }], eventDeps());
+    assertRetry();
+    stopAck.resolve(true);
+    await stopping;
+    assertRetry();
+    expect(useChatStore.getState().bySession["codex/stopped-native"]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
+    expect(useChatStore.getState().bySession[detachedKey]).toBeUndefined();
+    expect(ipc.interruptSession).toHaveBeenCalledWith(oldRunId);
+    expect(ipc.interruptSession).not.toHaveBeenCalledWith(retryRunId);
+    if (!retryAdopted) await retry.acknowledge();
+  } finally {
+    stopAck.resolve(true);
+    await stopping;
   }
-  oldResponse.resolve({ runId: oldRunId, sessionId: "stopped-native" });
-  await oldSending;
-  assertRetry();
-  handleEngineEvents([...sessionEvent, { ...sessionEvent[0], seq: 2, kind: "done", data: {} }], eventDeps());
-  assertRetry();
-  stopAck.resolve(true);
-  await stopping;
-  assertRetry();
-  expect(useChatStore.getState().bySession["codex/stopped-native"]?.messages.map((row) => row.text)).toEqual(["stopped turn"]);
-  expect(useChatStore.getState().bySession[detachedKey]).toBeUndefined();
-  expect(ipc.interruptSession).toHaveBeenCalledWith(oldRunId);
-  expect(ipc.interruptSession).not.toHaveBeenCalledWith(retryRunId);
-  if (!retryAdopted) {
-    retryResponse.resolve({ runId: retryRunId, sessionId: null });
-    await retrySending;
-  }
-});
+}));

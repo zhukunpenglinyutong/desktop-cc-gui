@@ -53,12 +53,20 @@ export interface SessionState {
    * request must never settle, migrate, or drain a newer turn. */
   activeRunId?: string;
   activeModel?: string | null;
-  /** The model id this app last SENT for the session — the request side.
+  /** The request selector, including a local change waiting to be sent.
    *  `activeModel` also takes what the engine reported RUNNING, and a gateway
    *  may rename that id (e.g. a `-code` SKU suffix); the launch model is
    *  resolved from this record so a served name never becomes a request
    *  (see resolveLaunchModel, #1554). */
   requestedModel?: string | null;
+  /** A native tab's choice until the session list confirms or supersedes it.
+   *  The transcript timestamp is unrelated to the model write. */
+  localModelPick?: {
+    provider: string | null;
+    model: string;
+    baseModel: string | null;
+    baseStamp: string | null;
+  };
   /** The model id the ENGINE last reported RUNNING. That is response-side
    *  evidence — a gateway may rename it — so the launch resolver refuses to
    *  start a turn with it even when it is the only name a session has left

@@ -1,5 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import type { EngineEventPayload } from "@/lib/events";
+import i18n from "@/lib/i18n";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
 import { settledRuns } from "./store/engine-events";
@@ -16,6 +18,7 @@ vi.mock("@/lib/ipc", () => ({
     listEngines: vi.fn(async () => []),
     sendMessage: vi.fn(),
     interruptSession: vi.fn(async () => true),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
     rememberSessionProvider: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
@@ -54,7 +57,7 @@ const SESSION_ID = "s-msg-r4";
 const KEY = sessionKey("claude", SESSION_ID, WS);
 const TAB = { engine: "claude", sessionId: SESSION_ID, workspacePath: WS };
 
-function sessionMeta(provider: string) {
+function sessionMeta(provider?: string, model = "") {
   return {
     engine: "claude",
     sessionId: SESSION_ID,
@@ -70,7 +73,7 @@ function sessionMeta(provider: string) {
     pinned: false,
     customTitle: null,
     provider,
-    model: "",
+    model,
   };
 }
 
@@ -103,7 +106,11 @@ function resetStore() {
     sessionId: request.sessionId ?? null,
   }));
   vi.mocked(ipc.interruptSession).mockResolvedValue(true);
+  vi.mocked(ipc.listSessions).mockResolvedValue([]);
+  vi.mocked(ipc.bindSessionProviderIfAbsent).mockResolvedValue(true);
+  vi.mocked(ipc.rememberSessionProvider).mockResolvedValue(undefined);
   useChatStore.setState({
+    actionError: null,
     active: TAB,
     activeEngine: "claude",
     openTabs: [TAB],
@@ -154,36 +161,165 @@ describe("messaging r4 regressions", () => {
 
   beforeEach(resetStore);
 
-  it("does not let a late send ack overwrite a provider switched by another window", async () => {
-    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+  it.each([
+    { initial: "A", refreshFirst: true },
+    { initial: "A", refreshFirst: false },
+    { initial: undefined, refreshFirst: true },
+    { initial: undefined, refreshFirst: false },
+  ])("keeps another window's B across A's ACK (initial=$initial, refreshFirst=$refreshFirst)", async ({ initial, refreshFirst }) => {
+    let saved = sessionMeta(initial, "model-A");
+    useChatStore.setState({ sessions: [saved] });
+    vi.mocked(ipc.rememberSessionProvider).mockImplementation(async (_engine, _id, provider) => {
+      saved = { ...saved, provider };
+    });
+    vi.mocked(ipc.bindSessionProviderIfAbsent).mockImplementation(async (_engine, _id, provider, model) => {
+      if (saved.provider != null) return false;
+      saved = sessionMeta(provider, model ?? "");
+      return true;
+    });
+    const ack = Promise.withResolvers<void>();
+    const list = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      await ack.promise;
+      return { runId: runId!, sessionId: SESSION_ID };
+    });
+    vi.mocked(ipc.listSessions).mockImplementation(async () => {
+      await list.promise;
+      return [saved];
+    });
     const sending = useChatStore.getState().send("first on A", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const request = vi.mocked(ipc.sendMessage).mock.calls[0][0];
-    expect(request.providerId).toBe("A");
+    let refreshing: Promise<void> | undefined;
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      const { runId } = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+      if (!initial) expect(ipc.rememberSessionModel).not.toHaveBeenCalled();
+      // Window 2 has committed B. This window may still see the old snapshot at ACK.
+      saved = sessionMeta("B", "model-B");
+      refreshing = useChatStore.getState().refreshSessions();
+      if (refreshFirst) {
+        list.resolve();
+        await refreshing;
+      }
+      ack.resolve();
+      expect(await sending).toBe(true);
+      if (refreshFirst) expect(useChatStore.getState().bySession[KEY].activeProvider).toBe("B");
+      list.resolve();
+      await refreshing;
+      expect(saved).toMatchObject({ provider: "B", model: "model-B" });
+      expect(useChatStore.getState().sessions[0].provider).toBe("B");
+      if (!initial && !refreshFirst) {
+        expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledExactlyOnceWith("claude", SESSION_ID, "A", "model-A");
+        expect(ipc.listSessions).toHaveBeenCalledTimes(2);
+      } else {
+        expect(ipc.bindSessionProviderIfAbsent).not.toHaveBeenCalled();
+      }
+      expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
+      deliver!([ev(runId!, "done", 1, {})]);
+      expect(await useChatStore.getState().send("next on B", [])).toBe(true);
+      expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.providerId)).toEqual(["A", "B"]);
+      expect(vi.mocked(ipc.sendMessage).mock.calls[1][0].model).toBe("model-B");
+      expect(saved.provider).toBe("B");
+    } finally {
+      ack.resolve();
+      list.resolve();
+      await Promise.all([sending, refreshing]);
+    }
+  });
 
-    // Window 2 switches the session to B; this window learns it via sessions.
-    useChatStore.setState((state) => ({
-      sessions: state.sessions.map((meta) =>
-        meta.engine === "claude" && meta.sessionId === SESSION_ID
-          ? { ...meta, provider: "B" }
-          : meta,
-      ),
-    }));
+  it.each(["conflict", "rejection", "synchronous error"])("handles a first binding %s when the ACK assigns the native id", async result => {
+    resetPendingChat();
+    useChatStore.setState({ models: { claude: "model-A" } });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: SESSION_ID }));
+    if (result === "conflict") {
+      vi.mocked(ipc.bindSessionProviderIfAbsent).mockResolvedValueOnce(false);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([sessionMeta("B", "model-B")]);
+    } else if (result === "synchronous error") {
+      vi.mocked(ipc.bindSessionProviderIfAbsent).mockImplementationOnce(() => { throw new Error("binding failed"); });
+    } else {
+      vi.mocked(ipc.bindSessionProviderIfAbsent).mockRejectedValueOnce(new Error("binding failed"));
+    }
+    expect(await useChatStore.getState().send("first", [])).toBe(true);
+    expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledExactlyOnceWith("claude", SESSION_ID, "A", "model-A");
+    expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
+    expect(ipc.rememberSessionModel).not.toHaveBeenCalled();
+    if (result === "conflict") {
+      await vi.waitFor(() => expect(useChatStore.getState().sessions[0]?.provider).toBe("B"));
+    } else {
+      await vi.waitFor(() => expect(useChatStore.getState().actionError).toBe("binding failed"));
+    }
+  });
 
-    response.resolve({ runId: request.runId!, sessionId: SESSION_ID });
-    await sending;
+  it.each([
+    ["zh-CN", "CCGUI_PROVIDER_NOT_FOUND: C", "渠道 C 已不可用，请在模型菜单中重新选择。"],
+    ["en", "CCGUI_PROVIDER_NOT_FOUND: C", "Channel C is unavailable. Choose another channel in the model menu."],
+    ["en", new Error("launch failed"), "launch failed"],
+  ] as const)("releases a rejected first launch and keeps its images for retry (%s, %s)", async (language, error, expected) => {
+    const previousLanguage = i18n.language;
+    try {
+      await i18n.changeLanguage(language);
+      resetPendingChat();
+      const key = sessionKey("claude", null, WS);
+      const images = ["image.png"];
+      vi.mocked(ipc.sendMessage).mockRejectedValueOnce(error);
+      expect(await useChatStore.getState().send("retry me", images)).toBe(false);
+      const failed = useChatStore.getState().bySession[key];
+      expect(failed.activeRunId).toBeUndefined();
+      expect(failed.pendingRunId).toBeUndefined();
+      expect(failed.streaming).toBe(false);
+      expect(failed.error).toBe(expected);
+      expect(failed.messages).toMatchObject([{ role: "user", text: "retry me", images }]);
+      useChatStore.getState().dismissSessionError(key);
+      expect(await useChatStore.getState().resendLastUser(key)).toBe(true);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ prompt: "retry me", imagePaths: images }));
+    } finally {
+      await i18n.changeLanguage(previousLanguage);
+    }
+  });
 
-    expect(
-      useChatStore.getState().sessions.find((meta) => meta.sessionId === SESSION_ID)?.provider,
-    ).toBe("B");
-    expect(ipc.rememberSessionProvider).not.toHaveBeenCalledWith("claude", SESSION_ID, "A");
-    expect(useChatStore.getState().bySession[KEY]?.activeProvider).toBe("B");
-
-    await useChatStore.getState().send("next on B", []);
-    expect(ipc.sendMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ providerId: "B" }),
-    );
+  it.each(["Send Now", "Stop then Send Now", "replacement during Stop"])("releases only the cancelled beforeTurn owner on %s", async action => {
+    const preparation = Promise.withResolvers<void>();
+    const interrupt = Promise.withResolvers<boolean>();
+    const beforeTurn = vi.fn().mockReturnValueOnce(preparation.promise);
+    const dispose = registerTurnHooks("test.queue-preparation", { beforeTurn });
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(interrupt.promise);
+    const store = useChatStore.getState();
+    const first = store.send("first", []);
+    let stopping: Promise<boolean | void> | undefined;
+    try {
+      await vi.waitFor(() => expect(beforeTurn).toHaveBeenCalledTimes(1));
+      const owner = useChatStore.getState().bySession[KEY].activeRunId!;
+      expect(owner).toBeTruthy();
+      expect(runRouting.has(owner)).toBe(false);
+      store.queueMessage("second", []);
+      const [item] = queueOf();
+      stopping = action === "Stop then Send Now" ? store.interrupt() : store.sendQueuedNow(item.id);
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledWith(SESSION_ID));
+      expect(useChatStore.getState().bySession[KEY].activeRunId).toBeUndefined();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      if (action === "replacement during Stop") {
+        expect(await store.send("replacement", [])).toBe(true);
+      }
+      interrupt.resolve(true);
+      const accepted = await stopping;
+      if (action === "Stop then Send Now") {
+        expect(queueOf()).toEqual([item]);
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(await store.sendQueuedNow(item.id)).toBe(true);
+      } else {
+        expect(accepted).toBe(action === "Send Now");
+      }
+      preparation.resolve();
+      expect(await first).toBe(false);
+      const replaced = action === "replacement during Stop";
+      expect(sentPrompts()).toEqual([replaced ? "replacement" : "second"]);
+      expect(queueOf()).toEqual(replaced ? [item] : []);
+      expect(useChatStore.getState().bySession[KEY].activeRunId).toBe(vi.mocked(ipc.sendMessage).mock.calls[0][0].runId);
+    } finally {
+      interrupt.resolve(true);
+      preparation.resolve();
+      dispose();
+      await Promise.all([first, stopping]);
+    }
   });
 
   it("sends both messages when the user clicks send-now on the running turn", async () => {

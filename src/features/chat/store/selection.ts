@@ -23,7 +23,7 @@ export interface SelectionState {
   openTabs: ActiveSession[];
   bySession: Record<
     string,
-    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel"> & { streaming?: boolean }
+    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel" | "localModelPick"> & { streaming?: boolean }
   >;
   providers: Record<string, string>;
   models: Record<string, string>;
@@ -33,7 +33,7 @@ export interface SelectionState {
   workspaces?: { path: string; meta?: { wsl?: unknown } | null }[];
   /** Session rows: the only place that remembers a session's last model
    *  before its history has loaded. */
-  sessions: { engine: string; sessionId: string; workspacePath?: string; remote?: boolean; model?: string | null; provider?: string | null }[];
+  sessions: { engine: string; sessionId: string; workspacePath?: string; remote?: boolean; model?: string | null; modelStamp?: string | null; provider?: string | null }[];
 }
 
 export function isRemoteWorkspace(state: Pick<SelectionState, "workspaces" | "sessions">, path: string): boolean {
@@ -48,25 +48,61 @@ export function selectionDefaultModel(state: SelectionState, tab: ActiveSession,
   return usesEngineDefaultProvider(state, tab.engine, provider) ? state.models[tab.engine] : undefined;
 }
 
+export function canonicalProvider(id?: string | null) {
+  return isOfficialProvider(id ?? "") ? PSEUDO_LOCAL : id;
+}
+
+/** A stamp is a decimal database clock, potentially larger than a JS safe
+ * integer. A legacy list without that clock can only compare the baseline. */
+export function outstandingModelPick(
+  pick: SessionState["localModelPick"],
+  provider: string | null | undefined,
+  meta: SelectionState["sessions"][number] | undefined,
+): SessionState["localModelPick"] {
+  if (!pick || canonicalProvider(pick.provider) !== canonicalProvider(provider)) return undefined;
+  if (!meta) return pick;
+  if (pick.baseStamp != null && meta.modelStamp != null) {
+    const stamp = BigInt(meta.modelStamp);
+    const base = BigInt(pick.baseStamp);
+    if (stamp < base) return pick;
+    if (stamp > base) return undefined;
+  } else if ((meta.model ?? null) !== pick.baseModel) {
+    return undefined;
+  }
+  return meta.model === pick.model ? undefined : pick;
+}
+
 export function sessionLaunchModel(state: SelectionState, tab: ActiveSession): string | undefined {
   const session = state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
   const meta = tab.sessionId ? state.sessions.find((item) =>
     item.engine === tab.engine && item.sessionId === tab.sessionId,
   ) : undefined;
-  const own = resolveLaunchModel(tab, session);
   const provider = sessionProvider(state, tab);
-  const providerChanged = !session?.streaming && session?.activeProvider != null &&
-    meta?.provider != null && provider !== meta.provider;
-  const staleOwn = own !== undefined && meta?.provider != null && !session?.streaming && (
-    providerChanged ||
-    (meta.model != null && own !== meta.model &&
-      (session?.requestedModel == null || own === session.requestedModel)) ||
-    (meta.model == null && session?.requestedModel != null && own === session.requestedModel)
-  );
-  if (own !== undefined && !staleOwn) return own;
-  const saved = tab.sessionId ? meta?.model : undefined;
-  if (saved !== undefined && saved !== null && (staleOwn || own === undefined)) return saved;
-  return selectionDefaultModel(state, tab);
+  const changed = session?.activeProvider != null &&
+    canonicalProvider(session.activeProvider) !== canonicalProvider(provider);
+  if (tab.sessionId === null) {
+    // The tab owns an explicit binding. A previous attempt only owns a
+    // request on its original channel, even if the error was dismissed.
+    if (tab.provider && tab.model !== undefined) return tab.model;
+    return (changed ? undefined : resolveLaunchModel(tab, session)) ??
+      selectionDefaultModel(state, tab, provider);
+  }
+  const own = resolveLaunchModel(tab, session);
+  if (session?.streaming) {
+    if (own !== undefined) return own;
+    if (meta?.provider != null && canonicalProvider(meta.provider) !== canonicalProvider(provider)) return "";
+    return meta?.model ?? selectionDefaultModel(state, tab, provider);
+  }
+  const pick = outstandingModelPick(session?.localModelPick, provider, meta);
+  if (pick) return pick.model;
+  // A settled native binding is authoritative over a restored tab and a
+  // cached request (including a request from the preceding channel).
+  if (changed || session?.localModelPick || meta?.provider != null || meta?.modelStamp != null) {
+    if (meta?.model != null) return meta.model;
+    if (changed || own === "") return "";
+    return selectionDefaultModel(state, tab, provider);
+  }
+  return own ?? meta?.model ?? selectionDefaultModel(state, tab, provider);
 }
 
 /** Preserve a bound id even if it is missing from the current config. The
@@ -82,6 +118,7 @@ export function sessionProvider(
     : undefined;
   // During a turn activeProvider is the request that is actually in flight.
   // After it settles, refreshed persistence is the next-turn source of truth.
+  if (session?.streaming && session.activeProvider) return session.activeProvider;
   if (!session?.streaming && meta?.provider !== undefined && meta.provider !== null) {
     return meta.provider;
   }
@@ -97,8 +134,7 @@ export function usesEngineDefaultProvider(
   engine: string,
   provider?: string | null,
 ): boolean {
-  const normalize = (id?: string | null) => isOfficialProvider(id ?? "") ? PSEUDO_LOCAL : id;
-  return normalize(provider) === normalize(state.providers[engine]);
+  return canonicalProvider(provider) === canonicalProvider(state.providers[engine]);
 }
 
 /**
@@ -169,6 +205,8 @@ export function watchSessionSelection(
       session?.activeProvider,
       session?.activeModel,
       session?.requestedModel,
+      session?.localModelPick,
+      session?.streaming,
       session?.messages,
       state.providers,
       state.models,

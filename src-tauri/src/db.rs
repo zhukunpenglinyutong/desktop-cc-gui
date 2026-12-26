@@ -470,6 +470,38 @@ impl Db {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Bind the first provider observed for a session without allowing a
+    /// delayed launch acknowledgement to replace an established binding.
+    /// The initial model belongs to the same insert-only transaction, so a
+    /// losing first bind cannot overwrite the winner's model record either.
+    pub fn bind_session_provider_if_absent(
+        &self,
+        engine: &str,
+        session_id: &str,
+        provider_id: &str,
+        model: Option<&str>,
+        now: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(engine, session_id) DO NOTHING",
+                rusqlite::params![engine, session_id, provider_id, now],
+            )
+            .map_err(|e| e.to_string())?
+            != 0;
+        if inserted {
+            if let Some(model) = model {
+                Self::write_session_model(&tx, engine, session_id, model, now)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
+    }
+
     /// Approve (or re-approve) a device. Unknown ids are ignored: the row is
     /// created by the device's own request, never by the UI.
     pub fn web_device_approve(&self, id: &str, now: i64) -> Result<bool, String> {
@@ -1487,6 +1519,132 @@ mod tests {
             Some("__local_settings_json__"),
             "stale stamp is ignored"
         );
+    }
+
+    #[test]
+    fn session_provider_first_bind_is_insert_only_and_keeps_its_model() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+
+        assert!(db
+            .bind_session_provider_if_absent("claude", "s1", "chan-a", Some("chan-a/model"), 10)
+            .unwrap());
+        assert!(!db
+            .bind_session_provider_if_absent("claude", "s1", "chan-b", Some("chan-b/model"), 20)
+            .unwrap());
+
+        let saved: (String, String, i64) = db
+            .read()
+            .query_row(
+                "SELECT p.provider_id, m.model, m.updated_at
+                 FROM session_providers p
+                 LEFT JOIN session_models m ON m.engine=p.engine AND m.session_id=p.session_id
+                 WHERE p.engine='claude' AND p.session_id='s1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("chan-a".into(), "chan-a/model".into(), 10));
+    }
+
+    #[test]
+    fn session_provider_explicit_choice_wins_before_a_stale_first_bind() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+
+        db.remember_session_provider("claude", "s1", "chan-b", 20, false)
+            .unwrap();
+        db.remember_session_model("claude", "s1", "chan-b/model", 20)
+            .unwrap();
+        assert!(!db
+            .bind_session_provider_if_absent("claude", "s1", "chan-a", Some("chan-a/model"), 10)
+            .unwrap());
+
+        let saved: (String, String) = db
+            .read()
+            .query_row(
+                "SELECT p.provider_id, m.model
+                 FROM session_providers p
+                 LEFT JOIN session_models m ON m.engine=p.engine AND m.session_id=p.session_id
+                 WHERE p.engine='claude' AND p.session_id='s1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("chan-b".into(), "chan-b/model".into()));
+    }
+
+    #[test]
+    fn session_provider_explicit_switch_can_overwrite_a_first_bind() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+
+        assert!(db
+            .bind_session_provider_if_absent("claude", "s1", "chan-a", Some("chan-a/model"), 10)
+            .unwrap());
+        db.remember_session_provider("claude", "s1", "chan-b", 20, true)
+            .unwrap();
+
+        let saved: (String, String, i64) = db
+            .read()
+            .query_row(
+                "SELECT p.provider_id, m.model, m.updated_at
+                 FROM session_providers p
+                 LEFT JOIN session_models m ON m.engine=p.engine AND m.session_id=p.session_id
+                 WHERE p.engine='claude' AND p.session_id='s1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("chan-b".into(), "".into(), 20));
+    }
+
+    #[test]
+    fn session_provider_late_first_bind_cannot_replace_the_winning_model() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+
+        assert!(db
+            .bind_session_provider_if_absent("omp", "s1", "chan-b", Some("chan-b/model"), 20)
+            .unwrap());
+        assert!(!db
+            .bind_session_provider_if_absent("omp", "s1", "chan-a", Some("chan-a/model"), 30)
+            .unwrap());
+
+        let saved: (String, String, i64) = db
+            .read()
+            .query_row(
+                "SELECT p.provider_id, m.model, m.updated_at
+                 FROM session_providers p
+                 LEFT JOIN session_models m ON m.engine=p.engine AND m.session_id=p.session_id
+                 WHERE p.engine='omp' AND p.session_id='s1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, ("chan-b".into(), "chan-b/model".into(), 20));
+    }
+
+    #[test]
+    fn session_provider_first_bind_rolls_back_when_the_model_write_fails() {
+        let scratch = Scratch::new();
+        let db = Db::open_at(&scratch.path("app.db")).unwrap();
+        db.0.lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_model BEFORE INSERT ON session_models
+                 BEGIN SELECT RAISE(ABORT, 'model write rejected'); END;",
+            )
+            .unwrap();
+
+        let error = db
+            .bind_session_provider_if_absent("claude", "s1", "chan-a", Some("a-model"), 10)
+            .unwrap_err();
+        assert!(error.contains("model write rejected"), "{error}");
+
+        // A failed model insert must leave the provider slot available, too.
+        assert!(db
+            .bind_session_provider_if_absent("claude", "s1", "chan-b", None, 20)
+            .unwrap());
     }
 
     #[test]

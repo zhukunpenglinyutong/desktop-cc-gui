@@ -1021,10 +1021,38 @@ function onMessage(
   });
 }
 
+/** During Stop, only the first native identity of the routed launch is still
+ * useful. Never infer ownership from a broadcast session id or the active tab. */
+function adoptStoppedSession(event: ChatEngineEvent, deps: EngineEventDeps) {
+  const key = runRouting.get(event.runId);
+  const lifecycle = runLifecycles.get(event.runId);
+  if (!key || !lifecycle || lifecycle.engine !== event.engine || lifecycle.sessionId !== null) return;
+  const nativeId = event.data;
+  // Match the native id restrictions in history/edit.rs and the binding IPC.
+  if (typeof nativeId !== "string" || !nativeId || nativeId !== nativeId.trim() ||
+      nativeId === "." || nativeId === ".." || /[\p{Cc}/\\:]/u.test(nativeId) ||
+      new TextEncoder().encode(nativeId).length > 256 ||
+      (event.sessionId !== null && event.sessionId !== nativeId)) return;
+
+  // A backend-chosen run id routes the events, but the original turn id
+  // still owns pendingRunId and the detached launch key.
+  const pendingKey = sessionKey(event.engine, null, lifecycle.workspace.path);
+  if (key !== pendingKey && key !== `launch:${lifecycle.turnId}:${pendingKey}`) return;
+  const state = deps.get();
+  const owner = state.bySession[key];
+  if (!owner?.interrupted || owner.streaming || owner.pendingRunId !== lifecycle.turnId ||
+      (owner.activeRunId && owner.activeRunId !== event.runId && owner.activeRunId !== lifecycle.turnId)) return;
+  const nativeKey = sessionKey(event.engine, nativeId, lifecycle.workspace.path);
+  const target = state.bySession[nativeKey];
+  if (target?.activeRunId || target?.streaming || state.streamingByKey[nativeKey]) return;
+  onSession(event, key, deps, true);
+}
+
 function onSession(
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
+  identityOnly = false,
 ) {
   const nativeId = event.data as string;
   // Init can arrive after this event: SessionStart hooks emit
@@ -1084,7 +1112,7 @@ function onSession(
   // A channel switch may have detached this launch before its id arrived.
   // Find the state owned by this lifecycle, independently of tab adoption:
   // routing the run to native while leaving its rows detached loses its prefix.
-  const runOwnedKey = lifecycle
+  const runOwnedKey = lifecycle && routedSession?.pendingRunId !== lifecycle.turnId
     ? Object.keys(state.bySession).find(
         (candidate) => state.bySession[candidate]?.pendingRunId === lifecycle.turnId,
       )
@@ -1102,22 +1130,25 @@ function onSession(
   const ownsTab = (t: ActiveSession) => ownsPendingTab &&
     (!launchId || t.launchId === launchId);
   const ownsComposer = ownsPendingTab || fromKey.startsWith("launch:");
-  const sentModel = launchId && fromKey !== newKey ? state.bySession[fromKey]?.requestedModel : undefined;
-  if (sentModel) {
+  const launch = launchId && fromKey !== newKey ? state.bySession[fromKey] : undefined;
+  const sentModel = launch?.requestedModel || null;
+  if (launch?.activeProvider) {
+    // A different client may already have bound this id. Its model and
+    // channel must win together, including when the launch used a default.
+    void ipc.bindSessionProviderIfAbsent(event.engine, nativeId, launch.activeProvider, sentModel)
+      .then(inserted => {
+        if (!inserted) return deps.get().refreshSessions();
+      })
+      .catch(error => deps.set(() => ({ actionError: errorText(error) })));
+  } else if (sentModel) {
     void ipc
       .rememberSessionModel?.(event.engine, nativeId, sentModel)
       ?.catch(() => {});
   }
-  const sentEffort = launchId && fromKey !== newKey ? state.bySession[fromKey]?.activeEffort : undefined;
+  const sentEffort = launch?.activeEffort;
   if (sentEffort) {
     void ipc
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
-      ?.catch(() => {});
-  }
-  const sentProvider = fromKey !== newKey ? state.bySession[fromKey]?.activeProvider : undefined;
-  if (sentProvider) {
-    void ipc
-      .rememberSessionProvider?.(event.engine, nativeId, sentProvider)
       ?.catch(() => {});
   }
 
@@ -1150,7 +1181,7 @@ function onSession(
         ...cur,
         ...prev,
         pendingRunId: undefined,
-        activeRunId: prev.activeRunId ?? event.runId,
+        activeRunId: identityOnly ? undefined : prev.activeRunId ?? event.runId,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -2346,9 +2377,14 @@ export function handleEngineEvents(
       event.kind === "plan_review_settled";
     const isCardSettlement =
       event.kind === "question_settled" || event.kind === "plan_review_settled";
-    // User Stop has already settled the visible turn. In particular, its
-    // late done/error must not finish or drain a newer send on this key.
-    if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) continue;
+    // The identity may only be announced once. Bypass observer activation
+    // and leave settlement to Stop, even if a retry already owns the tab.
+    const stopPending = stoppingRuns.has(event.runId);
+    if (stopPending && event.kind === "session") {
+      adoptStoppedSession(event, deps);
+      continue;
+    }
+    if (stopPending && !isPlanEvent && !isCardSettlement) continue;
     const stopping = interruptingRunTerminals.get(event.runId);
     if (stopping && (event.kind === "done" || event.kind === "error")) {
       stopping.push(event);

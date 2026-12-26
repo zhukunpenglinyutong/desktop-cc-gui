@@ -5,13 +5,15 @@ import { useChatStore, sessionKey } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
 import { useTabModelDisplay } from "./use-tab-model-display";
 import { useEngineModels } from "./use-engine-models";
-import { ipc, type CliConfig, type EngineInfo } from "@/lib/ipc";
+import { ipc, type CliConfig, type EngineInfo, type SessionMeta } from "@/lib/ipc";
 import { handleEngineEvents } from "../store/engine-events";
 import { CliMenu } from "@/components/application/ai-chat/cli-menu";
 
 vi.mock("@/lib/ipc", () => ({ ipc: {
   sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: "s-1" })),
   rememberSessionModel: vi.fn(async () => {}),
+  listSessions: vi.fn(async () => []),
+  listArchivedSessions: vi.fn(async () => []),
   loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
   getCliConfig: vi.fn(async () => ({})),
   getAppSettings: vi.fn(async () => ({})),
@@ -52,6 +54,7 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  vi.clearAllMocks();
   vi.stubGlobal("matchMedia", (query: string) => ({
     matches: false, media: query, onchange: null,
     addEventListener: () => {}, removeEventListener: () => {},
@@ -81,7 +84,7 @@ function ModelProbe() {
       onChange={() => {}}
       modelsByEngine={menu.modelsByEngine}
       models={menu.selectedModels}
-      onModelChange={() => {}}
+      onModelChange={(engine, model) => void state.setModel(engine, model)}
       efforts={{}}
       onEffortChange={() => {}}
       channelsByEngine={menu.channelsByEngine}
@@ -107,33 +110,6 @@ async function openEngineFlyout(): Promise<HTMLElement> {
     expect(flyout?.querySelector('[role="radio"]')).not.toBeNull();
   });
   return flyout!;
-}
-
-function RequestModelPicker({ onSend }: { onSend: (model: string | null) => void }) {
-  const state = useChatStore();
-  const display = useTabModelDisplay({ active: state.active, activeEngine: state.activeEngine,
-    sessionKey: KEY, models: state.models, providers: state.providers, efforts: {} });
-  const menu = useEngineModels(ENGINES, state.models, noPin, state.activeEngine,
-    display.displayProviders, state.active?.workspacePath, display.requestModels, state.providers);
-  const chooseModel = (_engine: string, model: string) => {
-    const current = useChatStore.getState();
-    const session = current.bySession[KEY];
-    useChatStore.setState({ bySession: { ...current.bySession,
-      [KEY]: { ...session, requestedModel: model, activeModel: model } } });
-    onSend(useChatStore.getState().bySession[KEY].requestedModel ?? null);
-  };
-  return <>
-    <span data-testid="model-state">{display.displayModels.omp}|{menu.selectedModels.omp}</span>
-    <CliMenu
-      options={ENGINES.map(({ id }) => ({ id, label: id, available: true }))}
-      value="omp" onChange={() => {}}
-      modelsByEngine={menu.modelsByEngine} models={menu.selectedModels}
-      onModelChange={chooseModel} efforts={{}} onEffortChange={() => {}}
-      channelsByEngine={menu.channelsByEngine} selectedChannels={menu.selectedChannels}
-      onChannelChange={() => {}} ompServiceTier={null} onOmpServiceTierChange={async () => {}}
-      codexServiceTier={null} onCodexServiceTierChange={async () => {}}
-    />
-  </>;
 }
 
 it("keeps a relay response alias out of the picker and whitelist reset through real model events", async () => {
@@ -171,7 +147,7 @@ it("displays the remembered history model while keeping the request model select
 
 it("selects and sends a newly chosen request model after an earlier request", async () => {
   const tab = { engine: "omp", sessionId: SID, workspacePath: WS };
-  const onSend = vi.fn();
+  const saved = { ...tab, provider: "relay", model: "request-model", modelStamp: "42" } as SessionMeta;
   vi.mocked(ipc.getCliConfig).mockResolvedValue({ omp: { current: "relay", providers: {
     relay: { name: "Relay", models: ["first-model", "request-model", "new-model"] },
   } } } as unknown as CliConfig);
@@ -179,9 +155,10 @@ it("selects and sends a newly chosen request model after an earlier request", as
     { id: "request-model", label: "request-model" }, { id: "new-model", label: "new-model" },
   ], authoritative: true } as never);
   useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp", providers: { omp: "relay" },
+    sessions: [saved],
     bySession: { [KEY]: { ...EMPTY_SESSION, activeProvider: "relay", requestedModel: "request-model",
       activeModel: "request-model", messages: [{ seq: 1, role: "assistant", text: "reply", ts: null, model: "history-model" }] } } });
-  await act(async () => root.render(<RequestModelPicker onSend={onSend} />));
+  await act(async () => root.render(<ModelProbe />));
   const flyout = await openEngineFlyout();
   let modelRow: Element | undefined;
   await vi.waitFor(() => {
@@ -190,11 +167,17 @@ it("selects and sends a newly chosen request model after an earlier request", as
     expect(modelRow).toBeTruthy();
   });
   await act(async () => (modelRow as HTMLElement).click());
-  expect(onSend).toHaveBeenCalledWith("new-model");
-  expect(useChatStore.getState().bySession[KEY].requestedModel).toBe("new-model");
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([saved]);
+  await act(async () => useChatStore.getState().refreshSessions());
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
   expect([...flyout.querySelectorAll('[role="radio"]')].find((row) => row.textContent?.includes("new-model"))
     ?.getAttribute("aria-checked")).toBe("true");
-  expect(container.querySelector("[data-testid='model-state']")?.textContent).toBe("new-model|new-model");
+  expect(container.querySelector("[data-testid='model']")?.textContent).toBe("new-model|new-model|");
+  await act(async () => { await useChatStore.getState().send("next", []); });
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    providerId: "relay", model: "new-model",
+  }));
+  expect(useChatStore.getState().bySession[KEY].requestedModel).toBe("new-model");
 });
 
 it("shows the active tab request in CliMenu and sends that model despite an older requestedModel", async () => {

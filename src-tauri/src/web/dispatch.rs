@@ -388,6 +388,14 @@ struct RememberProviderArgs {
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct BindProviderIfAbsentArgs {
+    engine: String,
+    session_id: String,
+    provider_id: String,
+    model: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ListDirArgs {
     path: String,
     /// File tree root: opts into per-entry Git ignore flags.
@@ -1142,6 +1150,17 @@ pub(super) async fn dispatch(
                 a.session_id,
                 a.provider_id,
                 a.reset_model,
+            )
+            .await)
+        }
+        "bind_session_provider_if_absent" => {
+            let a: BindProviderIfAbsentArgs = parse_args(&raw)?;
+            ser(crate::history::reader::bind_session_provider_if_absent(
+                app.state(),
+                a.engine,
+                a.session_id,
+                a.provider_id,
+                a.model,
             )
             .await)
         }

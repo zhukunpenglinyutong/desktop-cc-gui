@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { ActiveSession } from "./persistence";
+import { sessionKey, type ActiveSession } from "./persistence";
 import { sessionLaunchModel, sessionSelection, type SelectionState } from "./selection";
 import type { SessionState } from "./stream";
 
@@ -36,6 +36,47 @@ function session(
 }
 
 describe("sessionSelection", () => {
+  it("rejects a pending model from the last provider even without a preference action or a banner", () => {
+    const pending = tab({ sessionId: null, model: "a-model" });
+    const key = sessionKey("pi", null, WORKSPACE);
+    const current = state({
+      active: null, openTabs: [pending], providers: { pi: "B" }, models: { pi: "b-model" },
+      bySession: { [key]: session({ activeProvider: "A", requestedModel: "a-model" }) },
+    });
+    expect(sessionLaunchModel(current, pending)).toBe("b-model");
+    expect(sessionLaunchModel(current, { ...pending, provider: "C", model: "c-model" })).toBe("c-model");
+    expect(sessionLaunchModel(current, { ...pending, provider: "C", model: undefined })).toBeUndefined();
+    current.workspaces = [{ path: WORKSPACE, meta: { wsl: {} } }];
+    current.workspaceModels = { [WORKSPACE]: { pi: "remote-model" } };
+    expect(sessionLaunchModel(current, pending)).toBe("remote-model");
+  });
+
+  it("distinguishes the local baseline from a later choice before caches are reconciled", () => {
+    const picked = tab({ model: "new-model" });
+    const saved = { engine: "pi", sessionId: "s-1", provider: "A", model: "old-model", modelStamp: "9" };
+    const current = state({
+      sessions: [saved],
+      bySession: { "pi/s-1": {
+        ...session({ activeProvider: "A", requestedModel: "new-model" }),
+        localModelPick: { provider: "A", model: "new-model", baseModel: "old-model", baseStamp: "9" },
+      } },
+    });
+    expect(sessionLaunchModel(current, picked)).toBe("new-model");
+    current.sessions = [{ ...saved, modelStamp: "10" }];
+    expect(sessionLaunchModel(current, picked)).toBe("old-model");
+    current.sessions = [{ ...saved, provider: "B", model: "b-model", modelStamp: "1" }];
+    expect(sessionLaunchModel(current, picked)).toBe("b-model");
+  });
+
+  it("keeps the empty channel selector when the refreshed binding has no model", () => {
+    const current = state({
+      providers: { pi: "B" }, models: { pi: "engine-model" },
+      sessions: [{ engine: "pi", sessionId: "s-1", provider: "B", model: null }],
+      bySession: { "pi/s-1": session({ activeProvider: "B", requestedModel: "" }) },
+    });
+    expect(sessionLaunchModel(current, tab())).toBe("");
+  });
+
   it("ignores reported aliases while keeping a saved request including an empty default selector", () => {
     for (const model of ["request-model", ""]) {
       expect(sessionSelection(state({

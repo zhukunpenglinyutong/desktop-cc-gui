@@ -32,6 +32,7 @@ vi.mock("@/lib/ipc", () => ({
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
     rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
@@ -2757,31 +2758,44 @@ describe("session://selection-changed emissions", () => {
       active: pending, openTabs: [pending], sessions: [], providers: { claude: "channel-a" },
     });
     const saved = new Map<string, string>();
-    vi.mocked(ipc.rememberSessionProvider).mockImplementation(async (_engine, id, provider) => { saved.set(id, provider); });
-    const response = Promise.withResolvers<{ runId: string; sessionId: string }>();
-    vi.mocked(ipc.sendMessage).mockReturnValueOnce(response.promise);
+    const bind = vi.mocked(ipc.bindSessionProviderIfAbsent).mockClear();
+    bind.mockImplementationOnce(async (_engine, id, provider) => {
+      if (saved.has(id)) return false;
+      saved.set(id, provider);
+      return true;
+    });
+    vi.mocked(ipc.rememberSessionProvider).mockClear();
+    const response = Promise.withResolvers<void>();
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      await response.promise;
+      return { runId: runId!, sessionId };
+    });
     const firstSend = useChatStore.getState().send("first", []);
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
-    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
-    // A disappears after launch while B becomes the default.
-    useChatStore.setState({ providers: { claude: "channel-b" } });
-    const deps = engineDeps();
+    try {
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      // A disappears after launch while B becomes the default.
+      useChatStore.setState({ providers: { claude: "channel-b" } });
+      const deps = engineDeps();
 
-    if (first === "session event") {
+      if (first === "session event") {
+        handleEngineEvents([
+          { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+        ], deps);
+      } else {
+        response.resolve();
+        await firstSend;
+      }
+      expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
       handleEngineEvents([
-        { engine: "claude", runId, sessionId: null, seq: 1, kind: "session", data: sessionId },
+        { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
       ], deps);
-    } else {
-      response.resolve({ runId, sessionId });
+    } finally {
+      response.resolve();
       await firstSend;
     }
-    expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
-    handleEngineEvents([
-      { engine: "claude", runId, sessionId, seq: 2, kind: "done", data: {} },
-    ], deps);
-    response.resolve({ runId, sessionId });
-    await firstSend;
-    expect(ipc.rememberSessionProvider).toHaveBeenCalledWith("claude", sessionId, "channel-a");
+    expect(bind).toHaveBeenCalledExactlyOnceWith("claude", sessionId, "channel-a", null);
+    expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
     // Reload metadata as a new process would, without runtime SessionState.
     const row = useChatStore.getState().sessions.find((meta) => meta.sessionId === sessionId)!;
     useChatStore.setState({ bySession: {}, sessions: [{ ...row, engine: "claude", sessionId, provider: saved.get(sessionId) }], streamingByKey: {} });

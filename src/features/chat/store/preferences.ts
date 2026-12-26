@@ -4,12 +4,13 @@ import { writeStored } from "@/lib/storage";
 import {
   PERMISSION_PREF_KEY,
   WORKSPACE_MODELS_KEY,
+  persistTabs,
   sessionKey,
   type ActiveSession,
 } from "./persistence";
 import { EMPTY_SESSION, patchSession, detachPendingLaunch } from "./stream";
-import { isOfficialProvider, notifyCliConfigChanged, PSEUDO_LOCAL } from "@/features/settings/providers";
-import { isRemoteWorkspace, sessionProvider, usesEngineDefaultProvider } from "./selection";
+import { notifyCliConfigChanged } from "@/features/settings/providers";
+import { canonicalProvider, isRemoteWorkspace, sessionProvider, usesEngineDefaultProvider } from "./selection";
 import { persistSettings } from "./settings-persist";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
@@ -48,8 +49,6 @@ export function createPreferenceActions(
   | "setWideLayout"
 > {
   const { set, get, stampActiveTab, stampTab } = deps;
-  const canonicalProvider = (id?: string) => isOfficialProvider(id ?? "") ? PSEUDO_LOCAL : id;
-
 
   // The caller has saved the new channel in CLI config. Clear the default
   // model belonging to the previous channel without touching bound tabs.
@@ -60,41 +59,30 @@ export function createPreferenceActions(
       if (!changed) return { providers };
       const models = { ...state.models };
       delete models[engine];
-      const active = state.active?.engine === engine ? state.active : null;
-      if (!active || active.sessionId !== null) return { providers, models };
-      const key = sessionKey(engine, null, active.workspacePath);
-      const current = state.bySession[key];
-      // A failed first launch has no native session to own its selector. Only
-      // a tab that was following the old engine default may be retargeted;
-      // an explicit provider must remain bound, even when it was deleted.
-      if (!current?.error || current.streaming) return { providers, models };
-      const tab = state.openTabs.find((candidate) =>
-        candidate.engine === engine && candidate.sessionId === null && candidate.workspacePath === active.workspacePath,
-      );
-      const explicitProvider = tab?.provider !== undefined ||
-        (current.activeProvider !== undefined &&
-          canonicalProvider(current.activeProvider ?? undefined) !== canonicalProvider(previousId));
-      if (explicitProvider) return { providers, models };
-      const bySession = {
-        ...state.bySession,
-        [key]: {
+      // A default belongs to all local workspaces. Tab bindings, not focus
+      // or a dismissible error banner, decide which attempts follow it.
+      const bySession = { ...state.bySession };
+      const retarget = (tab: ActiveSession) => {
+        if (tab.engine !== engine || tab.sessionId !== null || tab.provider !== undefined ||
+            isRemoteWorkspace(state, tab.workspacePath)) return tab;
+        const key = sessionKey(engine, null, tab.workspacePath);
+        const current = state.bySession[key];
+        if (current?.streaming || current?.pendingRunId) return tab;
+        if (current) bySession[key] = {
           ...current,
           activeModel: undefined,
           requestedModel: undefined,
           reportedModel: undefined,
           activeProvider: undefined,
-        },
+          localModelPick: undefined,
+        };
+        return { ...tab, model: undefined, provider: undefined, launchId: undefined };
       };
-      const openTabs = state.openTabs.map((tab) =>
-        tab.engine === engine && tab.sessionId === null && tab.workspacePath === active.workspacePath
-          ? { ...tab, model: undefined, provider: undefined, launchId: undefined }
-          : tab,
-      );
-      const nextActive = state.active && state.active.sessionId === null &&
-        state.active.engine === engine && state.active.workspacePath === active.workspacePath
-        ? { ...state.active, model: undefined, provider: undefined, launchId: undefined }
-        : state.active;
-      return { providers, models, bySession, openTabs, active: nextActive };
+      const openTabs = state.openTabs.map(retarget);
+      const activeIndex = state.active ? state.openTabs.indexOf(state.active) : -1;
+      const active = activeIndex >= 0 ? openTabs[activeIndex] : state.active && retarget(state.active);
+      persistTabs(openTabs, active);
+      return { providers, models, bySession, openTabs, active };
     });
     if (changed) {
       await persistSettings((settings) => {
@@ -139,7 +127,27 @@ export function createPreferenceActions(
       const state = get();
       const active = state.active;
       const provider = active?.engine === engine ? sessionProvider(state, active) : undefined;
-      if (active?.engine === engine) {
+      if (active?.engine === engine && active.sessionId) {
+        const key = sessionKey(engine, active.sessionId, active.workspacePath);
+        const current = state.bySession[key] ?? EMPTY_SESSION;
+        const meta = state.sessions.find(row => row.engine === engine && row.sessionId === active.sessionId);
+        stampTab(active, { model }, {
+          sessions: state.sessions,
+          bySession: {
+            ...state.bySession,
+            [key]: {
+              ...current,
+              ...(!current.streaming ? { requestedModel: model } : {}),
+              localModelPick: {
+                provider: provider ?? null,
+                model,
+                baseModel: meta?.model ?? null,
+                baseStamp: meta?.modelStamp ?? null,
+              },
+            },
+          },
+        });
+      } else if (active?.engine === engine) {
         stampActiveTab({
           model,
           ...(active.sessionId === null && model && provider ? { provider } : {}),
@@ -177,27 +185,32 @@ export function createPreferenceActions(
       if (!id) return;
       const changed = canonicalProvider(active ? sessionProvider(state, active) : state.providers[engine])
         !== canonicalProvider(id);
+      // An empty selector asks the new channel for its default. A tab that
+      // gained its native id during the config write uses the same reset.
+      const resetModel = {
+        activeModel: "", requestedModel: "", reportedModel: null, localModelPick: undefined,
+      };
+      const switchNative = async (tab: ActiveSession, sessionId: string) => {
+        await ipc.rememberSessionProvider(engine, sessionId, id, changed);
+        const key = sessionKey(engine, sessionId, tab.workspacePath);
+        const { bySession, sessions } = get();
+        stampTab(tab, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
+          bySession: {
+            ...bySession,
+            [key]: {
+              ...(bySession[key] ?? EMPTY_SESSION),
+              activeProvider: id,
+              ...(changed ? resetModel : {}),
+            },
+          },
+          sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId
+            ? { ...meta, provider: id, ...(changed ? { model: "", modelStamp: null } : {}) }
+            : meta),
+        });
+      };
       try {
         if (active?.sessionId) {
-          const { sessionId, workspacePath } = active;
-          await ipc.rememberSessionProvider(engine, sessionId, id, changed);
-          const key = sessionKey(engine, sessionId, workspacePath);
-          const { bySession, sessions } = get();
-          // An empty selector asks the new channel for its default. Both the
-          // cached session and the sidebar row must override the old transcript.
-          stampTab(active, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
-            bySession: {
-              ...bySession,
-              [key]: {
-                ...(bySession[key] ?? EMPTY_SESSION),
-                activeProvider: id,
-                ...(changed ? { activeModel: "", requestedModel: "", reportedModel: null } : {}),
-              },
-            },
-            sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId
-              ? { ...meta, provider: id, ...(changed ? { model: "" } : {}) }
-              : meta),
-          });
+          await switchNative(active, active.sessionId);
         } else {
           await ipc.setCurrentProvider(engine, id);
           // Its session event may have won the race with the config write.
@@ -205,26 +218,30 @@ export function createPreferenceActions(
             tab.workspacePath === active.workspacePath && tab.sessionId &&
             active.launchId !== undefined && tab.launchId === active.launchId);
           if (adopted?.sessionId) {
-            await ipc.rememberSessionProvider(engine, adopted.sessionId, id, changed);
-            const key = sessionKey(engine, adopted.sessionId, adopted.workspacePath);
-            stampTab(adopted, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
-              bySession: { ...get().bySession, [key]: { ...(get().bySession[key] ?? EMPTY_SESSION),
-                activeProvider: id, ...(changed ? { activeModel: "", requestedModel: "", reportedModel: null } : {}) } },
-              sessions: get().sessions.map((meta) => meta.engine === engine && meta.sessionId === adopted.sessionId
-                ? { ...meta, provider: id, ...(changed ? { model: "" } : {}) } : meta),
-            });
+            await switchNative(adopted, adopted.sessionId);
           } else if (active && get().openTabs.some((tab) => tab.engine === engine &&
               tab.workspacePath === active.workspacePath && tab.sessionId === null && tab.launchId === active.launchId)) {
             const key = sessionKey(engine, null, active.workspacePath);
             // A first launch still owns its old channel, rows and events.
             // Detach that run before giving the pending tab a new selection.
-            if (changed) set((s) => {
-              const detached = detachPendingLaunch(s, key);
-              const bySession = { ...(detached.bySession ?? s.bySession) };
-              bySession[key] = { ...EMPTY_SESSION, requestedModel: "", activeModel: "" };
-              return { ...detached, bySession };
-            });
-            stampTab(active, { provider: id, ...(changed ? { model: "", launchId: undefined } : {}) });
+            const current = get();
+            const detached = changed ? detachPendingLaunch(current, key) : {};
+            const bySession = detached.bySession ?? current.bySession;
+            // An already rejected launch has no run to detach. Keep its
+            // retryable row, attachments, queue and error on the pending key.
+            stampTab(active, { provider: id, ...(changed ? { model: "", launchId: undefined } : {}) },
+              changed ? {
+                ...detached,
+                sessions: current.sessions,
+                bySession: {
+                  ...bySession,
+                  [key]: {
+                    ...(bySession[key] ?? EMPTY_SESSION),
+                    activeProvider: id,
+                    ...resetModel,
+                  },
+                },
+              } : undefined);
           }
           if (changed && active && isRemoteWorkspace(get(), active.workspacePath)) {
             const workspaceModels = { ...get().workspaceModels,

@@ -70,6 +70,8 @@ export interface SessionMeta {
   /** In-app channel this session last ran. Spawn injects that channel's env;
    * native CLI files stay official. Absent until a send remembers one. */
   provider?: string | null;
+  /** Decimal write stamp for the saved model selector, when one exists. */
+  modelStamp?: string | null;
 }
 
 export type TodoStatus = "pending" | "active" | "complete" | "blocked" | "dropped";
@@ -1922,6 +1924,20 @@ export const ipc = {
    *  channel without rewriting the CLI's own config file. */
   rememberSessionProvider: (engine: string, sessionId: string, providerId: string, resetModel?: boolean) =>
     invoke<void>("remember_session_provider", { engine, sessionId, providerId, resetModel }),
+  /** Atomically record the first channel observed for a session. A losing
+   * first bind returns false and cannot overwrite the winner's model. */
+  bindSessionProviderIfAbsent: (
+    engine: string,
+    sessionId: string,
+    providerId: string,
+    model: string | null,
+  ) =>
+    invoke<boolean>("bind_session_provider_if_absent", {
+      engine,
+      sessionId,
+      providerId,
+      model,
+    }),
   rescanSessions: () => invoke<void>("rescan_sessions"),
   listWorkspaces: () => invoke<Workspace[]>("list_workspaces"),
   addWorkspace: (path: string, meta?: Record<string, unknown>) =>
