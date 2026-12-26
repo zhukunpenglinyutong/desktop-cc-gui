@@ -579,6 +579,22 @@ describe("assistant message actions", () => {
     expect(container.textContent).not.toContain("缓存 60% · 600");
   });
 
+  it("keeps a long provider/model identifier wrap-safe alongside both badges", async () => {
+    const model = "tenant/" + "x".repeat(180);
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, model, generationMs: 300,
+        usage: { input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30 },
+      }} workspacePath="/ws" turnFinal />);
+    });
+    const footer = container.querySelector('[class*="overflow-wrap:anywhere"]');
+    expect(footer?.classList.contains("max-w-full")).toBe(true);
+    expect(footer?.textContent).toContain("↑200 ↓30");
+    expect(footer?.textContent).toContain("100 tok/s");
+    expect(footer?.textContent).toContain("50%");
+    expect(footer?.textContent).toContain("x".repeat(180));
+  });
+
   it("hides unsupported metrics instead of presenting fabricated zeros", async () => {
     await act(async () => {
       root.render(

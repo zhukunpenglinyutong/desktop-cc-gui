@@ -56,8 +56,6 @@ export const en: Messages = {
       "Quit CC GUI? All running sessions and terminals will be terminated.",
   },
   chat: {
-    qoderMcpLoginIncomplete: "Qoder did not accept the prompt after an MCP login request. Complete login in Qoder CLI and retry.",
-    qoderModelIdUnsupported: "The Qoder model ID contains characters that cannot be passed safely to the CLI.",
     processHistoryPages: "Process history pages",
     processPreviousPage: "Previous page",
     processNextPage: "Next page",
@@ -73,7 +71,9 @@ export const en: Messages = {
     notifyInterruptedBody: "API connection or response was interrupted",
     notifyErrorTitle: "Conversation error",
     notifyErrorBodyFallback: "Encountered an error during conversation, click to view details",
+    qoderMcpLoginIncomplete: "Qoder did not accept the prompt after an MCP login request. Complete login in Qoder CLI and retry.",
     opencodePermissionReplyFailed: "Could not send the OpenCode permission reply. This turn ended locally. Check the session status before retrying. {{detail}}",
+    qoderModelIdUnsupported: "The Qoder model ID contains characters that cannot be passed safely to the CLI.",
     notifyQuestionTitle: "Input required",
     notifyPlanReviewTitle: "Plan awaiting review",
     notifyPlanReviewBodyFallback: "A proposed plan is awaiting your review",

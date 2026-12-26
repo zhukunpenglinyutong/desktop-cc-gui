@@ -110,6 +110,37 @@ describe("late backend acknowledgement after an early terminal", () => {
     },
   );
 
+  it.each(["buffer", "row"])("migrates provisional %s and its usage before settlement", async (stage) => {
+    const id = "ack-" + stage;
+    const deps = {
+      get: useChatStore.getState, set: useChatStore.setState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    };
+    let provisional = "";
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => {
+      provisional = runId!;
+      const base = { runId: provisional, engine: ENGINE, sessionId: SESSION };
+      handleEngineEvents([
+        { ...base, seq: 1, kind: "usage", genMs: 200, data: { input: 10, output: 7, cacheRead: 0 } },
+        { ...base, seq: 2, kind: stage === "buffer" ? "delta" : "message",
+          data: stage === "buffer" ? "response" : { role: "assistant", text: "response" } },
+      ], deps);
+      return { runId: id, sessionId: SESSION };
+    });
+    expect(await useChatStore.getState().send("hello", [])).toBe(true);
+    handleEngineEvents([
+      { runId: id, engine: ENGINE, sessionId: SESSION, seq: 3, kind: "done", data: {} },
+      { runId: provisional, engine: ENGINE, sessionId: SESSION, seq: 4, kind: "delta", data: "late" },
+    ], deps);
+    const session = useChatStore.getState().bySession[KEY];
+    expect(session.messages.at(-1)).toMatchObject({
+      text: "response", runId: id, generationMs: 200, usage: { output_tokens: 7 },
+    });
+    expect(session.messages.some(row => row.live)).toBe(false);
+    expect(session.streaming).toBe(false);
+    expect(hasRunGenerationMetrics(provisional)).toBe(false);
+  });
+
   it("drains the queue exactly once after retiring P and R", async () => {
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
       markBackendSettled("done");
@@ -246,6 +277,59 @@ describe("usage_step_id revision replacement", () => {
     expect(metrics.tokensPerSecond).toBeCloseTo(output === 20 ? 66.7 : 100, 1);
     expect(metrics.cacheHitPercent).toBe(cache);
     expect(hasRunGenerationMetrics(base.runId)).toBe(false);
+  });
+
+  it.each([
+    { name: "terminal correction", output: 20, cache: 10, ms: undefined },
+    { name: "cache repair", output: 10, cache: 10, ms: 100 },
+  ])("accepts a keyed $name even without additional timing", ({ name, output, cache, ms }) => {
+    const base = { engine: "opencode", runId: name, sessionId: SESSION };
+    const key = sessionKey(base.engine, SESSION, WS);
+    const data = { usage_step_id: "a", input_tokens: 10, output_tokens: 10 };
+    const usage = { ...data, input_tokens: 90, output_tokens: output, cache_read_input_tokens: cache };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "response" },
+      { ...base, seq: 2, kind: "usage", genMs: 100, data },
+      { ...base, seq: 3, kind: "done", data: { usage } },
+    ], deps);
+    const session = useChatStore.getState().bySession[key];
+    const reply = session.messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ output_tokens: output, cache_read_input_tokens: cache });
+    expect(reply.generationMs).toBe(ms);
+    expect(session.usage).toMatchObject(usage);
+  });
+
+  it.each(["empty", "revision"])("does not rewind occupancy on a late %s step", (kind) => {
+    const base = { engine: "opencode", runId: "latest-" + kind, sessionId: SESSION };
+    const key = sessionKey(base.engine, SESSION, WS);
+    const a = { usage_step_id: "a", input: 10, output: 10, cacheRead: 90 };
+    const b = { usage_step_id: "b", input: 90, output: 20, cacheRead: 10, model_context_window: 1000 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "response" },
+      { ...base, seq: 2, kind: "usage", genMs: 100, data: a },
+      { ...base, seq: 3, kind: "usage", genMs: 200, data: b },
+      { ...base, seq: 4, kind: "usage", data: kind === "empty" ? {} : { ...a, input: 12, model_context_window: 500 } },
+      { ...base, seq: 5, kind: "done", data: { usage: kind === "empty" ? b : { ...a, input: 12, model_context_window: 500 } } },
+    ], deps);
+    const session = useChatStore.getState().bySession[key];
+    expect(session.usage).toEqual(b);
+    const reply = session.messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ input_tokens: kind === "empty" ? 100 : 102, output_tokens: 30 });
+    expect(reply.cacheReadReported).toBe(kind !== "empty");
+    expect(reply.generationMs).toBe(kind === "empty" ? undefined : 300);
+  });
+
+  it.each(["qoder", "qoder-cn"])("uses %s terminal totals including an explicit zero output", (engine) => {
+    const base = { engine, runId: "total-" + engine, sessionId: SESSION };
+    const key = sessionKey(engine, SESSION, WS);
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "reply" },
+      { ...base, seq: 2, kind: "usage", genMs: 100, data: { input: 100, output: 5, cacheRead: 50 } },
+      { ...base, seq: 3, kind: "done", data: { usage: { input: 10, output: 0, cacheRead: 0 } } },
+    ], deps);
+    const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+    expect(reply.usage).toMatchObject({ input_tokens: 10, output_tokens: 0, cache_read_input_tokens: 0 });
+    expect(reply.generationMs).toBeUndefined();
   });
 
   it("replaces an earlier usage report with the same usage_step_id instead of double-counting", () => {

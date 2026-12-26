@@ -17,9 +17,10 @@ export function turnPerformance(
   const outputTokens = typeof generationOutputTokens === "number"
     ? generationOutputTokens
     : parsed?.output;
-  const tokensPerSecond = outputTokens != null && validGenerationMs && outputTokens > 0
+  const rate = outputTokens != null && validGenerationMs && outputTokens > 0
     ? outputTokens * 1000 / generationMs
     : null;
+  const tokensPerSecond = rate != null && Number.isFinite(rate) ? rate : null;
   const hasCacheRead = cacheReadReported ?? hasReportedCacheRead(usage);
   const promptTokens = parsed ? parsed.input + parsed.cacheRead + parsed.cacheWrite : 0;
   const cacheHitPercent = parsed && hasCacheRead && hasReportedInput(usage) && promptTokens > 0

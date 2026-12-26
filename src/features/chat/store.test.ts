@@ -1931,6 +1931,26 @@ describe("reloadSession renders the edited native history", () => {
     },
   );
 
+  it.each(["same", "edited prompt", "edited reply", "recount"] as const)(
+    "retains measured speed only for an unchanged turn on reload (%s)", async change => {
+      const prompt = { ...row(1, "Question"), role: "user" };
+      const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
+      useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [prompt, measured] } } });
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+        ...page,
+        messages: [
+          change === "edited prompt" ? { ...prompt, text: "Another question" } : prompt,
+          { ...latest, ...(change === "edited reply" && { text: "Edited" }),
+            ...(change === "recount" && { usage: { ...billed, output_tokens: 20 } }) },
+        ],
+      });
+      await useChatStore.getState().reloadSession(target);
+      const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+      expect(reply.generationMs).toBe(change === "same" ? 300 : undefined);
+      expect(reply.generationOutputTokens).toBe(change === "same" ? 30 : undefined);
+    },
+  );
+
   it.each(["initial", "reload"] as const)("preserves newer occupancy during the %s read", async (action) => {
     const pending = Promise.withResolvers<SessionPage>();
     vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);

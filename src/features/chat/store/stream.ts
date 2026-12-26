@@ -700,7 +700,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         indexSeq(seq, index);
       }
       lastSeq = seq;
-      if (message.role !== "tool") return;
+      if (message.role !== "tool" || (runId && message.runId && runId !== message.runId)) return;
       if (hasResults) toolIndices.push(index);
       if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
       if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
@@ -777,6 +777,7 @@ export function appendToolMessages<T extends BySessionSlice>(
       if (target < 0) continue;
       for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
         const message = messages[index];
+        if (runId && message.runId && message.runId !== runId) continue;
         // Legacy histories with duplicate sequence numbers share argument
         // patches and plain text that fills an empty row. Never copy a
         // structured receipt across ids or overwrite another call's result.

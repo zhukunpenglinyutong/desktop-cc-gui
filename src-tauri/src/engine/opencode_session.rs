@@ -16,6 +16,7 @@
 //!   same net outcome; config denies never reach us.
 //! - Interrupt sends `POST /session/:id/abort`.
 
+use super::opencode::normalize_usage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -351,9 +352,9 @@ async fn handle_v2_event(
             let usage = data
                 .get("tokens")
                 .filter(|tokens| !tokens.is_null())
-                .map(|tokens| attach_v2_context(v2_usage(tokens), view, &view.context_windows))
+                .map(|tokens| attach_v2_context(normalize_usage(tokens), view, &view.context_windows))
                 .unwrap_or_else(|| json!({}));
-            if !usage.as_object().is_some_and(serde_json::Map::is_empty) {
+            if usage.get("total_tokens").is_some() {
                 view.last_usage = Some(usage.clone());
             }
             core.dispatch_event(state, EngineEvent::Usage(usage));
@@ -406,49 +407,6 @@ async fn handle_v2_event(
         }
         _ => {}
     }
-}
-
-fn v2_usage(tokens: &Value) -> Value {
-    // The schema types token counts as `number`; accept integer-valued floats.
-    fn count(value: Option<&Value>) -> u64 {
-        value
-            .and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
-            })
-            .unwrap_or(0)
-    }
-    let input = count(tokens.get("input"));
-    let output = count(tokens.get("output"));
-    let reasoning = count(tokens.get("reasoning"));
-    let cache_read = tokens
-        .pointer("/cache/read")
-        .filter(|value| value.is_number())
-        .map(|value| count(Some(value)));
-    let cache_write = tokens
-        .pointer("/cache/write")
-        .filter(|value| value.is_number())
-        .map(|value| count(Some(value)));
-    let mut usage = serde_json::Map::new();
-    if tokens.get("input").is_some_and(Value::is_number) {
-        usage.insert("input_tokens".into(), json!(input));
-    }
-    if tokens.get("output").is_some_and(Value::is_number) {
-        usage.insert("output_tokens".into(), json!(output));
-    }
-    usage.insert("reasoning_tokens".into(), json!(reasoning));
-    if let Some(cache_read) = cache_read {
-        usage.insert("cache_read_input_tokens".into(), json!(cache_read));
-    }
-    if let Some(cache_write) = cache_write {
-        usage.insert("cache_creation_input_tokens".into(), json!(cache_write));
-    }
-    usage.insert(
-        "total_tokens".into(),
-        json!(input + output + reasoning + cache_read.unwrap_or(0) + cache_write.unwrap_or(0)),
-    );
-    Value::Object(usage)
 }
 
 fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u64>) -> Value {
@@ -947,10 +905,15 @@ async fn handle_server_event(
                 return;
             }
             // Finished assistant messages carry the authoritative token usage.
-            if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-                let message_id = info.get("id").and_then(Value::as_str);
+            // A finished v1 step may lack counters. Emit that boundary once
+            // unless we already received the message's measured snapshot.
+            let message_id = info.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+            let finished = info["time"]["completed"].is_number() || info["finish"].is_string();
+            let known = message_id.is_some_and(|id| view.usage_message_snapshots.contains_key(id));
+            let tokens = &info["tokens"];
+            if tokens.is_object() || (finished && !known) {
                 let mut usage =
-                    attach_context_window(v2_usage(tokens), &info, &view.context_windows);
+                    attach_context_window(normalize_usage(tokens), &info, &view.context_windows);
                 if let Some(id) = message_id {
                     if let Some(object) = usage.as_object_mut() {
                         object.insert("usage_step_id".to_string(), Value::from(id));
@@ -966,7 +929,9 @@ async fn handle_server_event(
                     }
                 });
                 if should_emit {
-                    view.last_usage = Some(usage.clone());
+                    if usage.get("total_tokens").is_some() {
+                        view.last_usage = Some(usage.clone());
+                    }
                     core.dispatch_event(state, EngineEvent::Usage(usage));
                 }
             }
@@ -1425,6 +1390,15 @@ mod tests {
             )
             .await;
         }
+        for _ in 0..2 {
+            handle_server_event(
+                &core, &mut state, &mut view,
+                &json!({"type":"message.updated","properties":{"info":{
+                    "id":"missing","role":"assistant","time":{"completed":123}
+                }}}),
+                &server, "", "once",
+            ).await;
+        }
         core.sink.flush();
         let events = sink.0.lock().unwrap();
         let usages = events
@@ -1432,7 +1406,8 @@ mod tests {
             .filter(|event| event["kind"] == "usage")
             .map(|event| &event["data"])
             .collect::<Vec<_>>();
-        assert_eq!(usages.len(), 4);
+        assert_eq!(usages.len(), 5);
+        assert_eq!(usages[4], &json!({"usage_step_id":"missing"}));
         assert_eq!(usages[0]["input_tokens"], 40);
         assert_eq!(usages[0]["cache_read_input_tokens"], 50);
         assert_eq!(usages[0]["cache_creation_input_tokens"], 10);
@@ -2135,7 +2110,7 @@ mod tests {
 
     #[test]
     fn v2_usage_sums_token_buckets() {
-        let usage = v2_usage(&json!({
+        let usage = normalize_usage(&json!({
             "input": 10, "output": 5, "reasoning": 2,
             "cache": { "read": 3, "write": 1 }
         }));
@@ -2148,11 +2123,20 @@ mod tests {
     }
 
     #[test]
+    fn malformed_token_buckets_cannot_fabricate_zero_or_overflow() {
+        let usage = normalize_usage(&json!({"input": 1, "output": 10, "cache":{"read": -1}}));
+        assert!(usage.get("cache_read_input_tokens").is_none());
+        let usage = normalize_usage(&json!({"input": u64::MAX, "output": 10}));
+        assert_eq!(usage["total_tokens"], 10);
+        assert_eq!(normalize_usage(&json!({})), json!({}));
+    }
+
+    #[test]
     fn v2_usage_preserves_absent_and_explicit_zero_cache_counters() {
-        let absent = v2_usage(&json!({ "input": 10, "output": 5 }));
+        let absent = normalize_usage(&json!({ "input": 10, "output": 5 }));
         assert!(absent.get("cache_read_input_tokens").is_none());
 
-        let reported_zero = v2_usage(&json!({
+        let reported_zero = normalize_usage(&json!({
             "input": 10, "output": 5, "cache": { "read": 0 }
         }));
         assert_eq!(reported_zero["cache_read_input_tokens"], 0);

@@ -354,7 +354,7 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
   if (parts.length === 0 && !check && !hasPerformance) return null;
   return (
     <span className={cx(
-      "inline-flex min-w-0 flex-wrap items-center gap-1.5",
+      "inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]",
       !alwaysVisible && "opacity-0 transition-opacity duration-150 group-hover:opacity-100",
     )}>
       {hasPerformance && performance.tokensPerSecond !== null && (

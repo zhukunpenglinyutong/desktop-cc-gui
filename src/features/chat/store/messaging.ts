@@ -37,6 +37,7 @@ import { EMPTY_ATTACHMENTS, mergeAttachments, moveComposerState } from "./attach
 import {
   bindRunLifecycle,
   isRunSettled,
+  migrateRunOutput,
   finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
@@ -393,6 +394,7 @@ export function createMessagingActions(
 
     function abandonedDuringPreparation() {
       if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+      clearPendingSessionMetadata(hookRunId);
       releaseUnacked();
       withdrawUnsent(key);
       if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
@@ -523,7 +525,12 @@ export function createMessagingActions(
         ? sessionKey(engine, result.sessionId, tab.workspacePath)
         : null;
       pendingSend.runId = result.runId;
-      if (changedId) retireRunRoute(requestedRunId);
+      if (changedId) {
+        if (ownerKey && !settled && !pendingSend.cancelled) {
+          migrateRunOutput(requestedRunId, result.runId, ownerKey, replayDeps);
+        }
+        retireRunRoute(requestedRunId);
+      }
       if (ownerKey && !settled && !pendingSend.cancelled) {
         const destination = ownerKey === key && adoptedKey ? adoptedKey : ownerKey;
         if (destination !== confirmedKey) {

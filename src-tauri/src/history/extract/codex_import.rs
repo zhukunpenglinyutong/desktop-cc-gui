@@ -179,22 +179,24 @@ impl Compaction {
     }
 
     fn finish_record(&mut self) -> Option<LineRow> {
-        let UsageRecord::Current {
-            key,
-            usage: Some(usage),
-        } = self.record.take()?
+        let UsageRecord::Current { key, usage } = self.record.take()?
         else {
             return None;
         };
+        // An identified but unmeasured response still has a place in the
+        // turn. An unkeyed, window-only token_count is not a new response.
+        if usage.is_none() && key == CodexUsageKey::Snapshot {
+            return None;
+        }
         if let Some(pending) = &mut self.pending {
-            pending.usage = Some(usage);
+            pending.usage = usage;
             pending.codex_usage_key = Some(key);
             return None;
         }
         Some(LineRow {
             request_scope: self.request_scope,
             codex_usage_key: Some(key),
-            usage: Some(usage),
+            usage,
             ..LineRow::new("__usage__", String::new(), None)
         })
     }
@@ -696,6 +698,33 @@ mod tests {
         assert_eq!(100 * cached / usage["input_tokens"].as_u64().unwrap(), 50);
         assert_eq!(usage["context_usage"]["output_tokens"], 20);
         assert_eq!(usage["model_context_window"], 128_000);
+    }
+
+    #[test]
+    fn codex_missing_response_counters_invalidate_the_rate_until_repaired() {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            json!({"type":"response_item","payload":{"type":"function_call","name":"read","call_id":"c"}}),
+            response_record("t", "A"),
+            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"ok"}}),
+            codex_turn_message("assistant", "done", "t"),
+            response_record("t", "B"),
+            response_count(20, 10, 128_000),
+        ];
+        let parsed = collect_session(
+            codex_log(&lines).as_bytes(),
+            &extractor_for("codex", ImageMode::Collect),
+            &HashSet::new(),
+        );
+        let usage = parsed.messages.last().unwrap().usage.as_ref().unwrap();
+        assert!(usage.get("cached_input_tokens").is_none(), "{usage}");
+        assert_eq!(usage["output_tokens"], 20);
+        lines.extend([response_record("t", "A"), response_count(10, 90, 64_000)]);
+        assert_two_responses(&lines);
+        lines.insert(4, response_count(10, 90, 64_000));
+        lines.push(codex_event("task_complete", "t"));
+        assert_two_responses(&lines);
     }
 
     #[test]

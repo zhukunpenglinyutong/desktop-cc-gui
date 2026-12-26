@@ -53,8 +53,6 @@ export const zh = {
     confirmCloseApp: "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。",
   },
   chat: {
-    qoderMcpLoginIncomplete: "Qoder 的 MCP 登录尚未完成。请在 Qoder CLI 中完成登录后重试。",
-    qoderModelIdUnsupported: "Qoder 模型标识含有无法安全传给命令行的字符。",
     processHistoryPages: "过程历史分页",
     processPreviousPage: "上一页",
     processNextPage: "下一页",
@@ -69,7 +67,9 @@ export const zh = {
     notifyInterruptedTitle: "会话已中断",
     notifyInterruptedBody: "API 连接或响应异常中断",
     notifyErrorTitle: "对话异常",
+    qoderMcpLoginIncomplete: "Qoder 的 MCP 登录尚未完成。请在 Qoder CLI 中完成登录后重试。",
     opencodePermissionReplyFailed: "无法发送 OpenCode 权限答复，本轮已在本地结束。请确认会话状态后再重试。{{detail}}",
+    qoderModelIdUnsupported: "Qoder 模型标识含有无法安全传给命令行的字符。",
     notifyErrorBodyFallback: "对话执行遇到错误，请查看详情",
     notifyQuestionTitle: "需要你的回复",
     notifyPlanReviewTitle: "计划待审批",

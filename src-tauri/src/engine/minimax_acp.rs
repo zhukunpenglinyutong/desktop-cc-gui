@@ -665,21 +665,15 @@ fn usage_update(params: &Value) -> Option<Value> {
 /// frontend's usage parser reads (same convention as grok).
 fn prompt_usage(result: &Value) -> Option<Value> {
     let meta = result.get("_meta").filter(|meta| meta.is_object())?;
-    let input = meta.get("inputTokens").and_then(Value::as_u64);
-    let output = meta.get("outputTokens").and_then(Value::as_u64);
-    let total = match meta.get("totalTokens").and_then(Value::as_u64) {
-        Some(total) => total,
-        None => input? + output?,
-    };
-    let mut usage = Map::new();
-    usage.insert("totalTokens".to_string(), json!(total));
-    if let Some(input) = input {
-        usage.insert("inputTokens".to_string(), json!(input));
+    let mut usage = super::minimax::normalize_exec_usage(Some(meta))?;
+    if usage.get("totalTokens").is_none() {
+        let mut total = usage["inputTokens"].as_u64()?.checked_add(usage["outputTokens"].as_u64()?)?;
+        for name in ["cacheRead", "cacheWrite"] {
+            total = total.checked_add(usage[name].as_u64().unwrap_or(0))?;
+        }
+        usage["totalTokens"] = json!(total);
     }
-    if let Some(output) = output {
-        usage.insert("outputTokens".to_string(), json!(output));
-    }
-    Some(Value::Object(usage))
+    Some(usage)
 }
 
 /// Live model catalog via a throwaway `mcode acp` handshake in the temp
@@ -1193,6 +1187,12 @@ mod tests {
         );
         assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
         assert!(prompt_usage(&json!({})).is_none());
+        let cached = prompt_usage(&json!({"_meta":{
+            "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
+        }})).unwrap();
+        assert_eq!(cached["totalTokens"], 120);
+        assert_eq!(cached["cacheRead"], 50);
+        assert_eq!(cached["cacheWrite"], 10);
     }
 
     #[tokio::test]

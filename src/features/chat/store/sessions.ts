@@ -43,7 +43,7 @@ import {
   withoutPendingPlanReviews,
 } from "./plan-review";
 import { dropComposerState } from "./attachments";
-import { historyOccupancy } from "../usage";
+import { historyOccupancy, parseUsage } from "../usage";
 import i18n from "@/lib/i18n";
 import {
   listExternalSessionMetas,
@@ -207,12 +207,38 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
     (saved.role === "user" && sameToolValue(saved.images, incoming.images));
 }
 
+/** Native transcripts lack host generation spans. During a same-session
+ * reload keep a measured pair only for an unchanged prompt and reply at the
+ * same positions with matching billing. Never infer a speed from wall time. */
+function retainMeasuredSpans(history: Message[], prior: Message[]): Message[] {
+  if (!prior.some(row => row.generationMs != null)) return history;
+  const bySeq = new Map(prior.map(row => [row.seq, row]));
+  let samePrompt = false;
+  return history.map(row => {
+    const old = bySeq.get(row.seq);
+    if (row.role === "user") samePrompt = !!old && matchesTranscriptRow(row, old);
+    else if (!old || !matchesTranscriptRow(row, old)) samePrompt = false;
+    if (!samePrompt || row.role !== "assistant" || !old || old.live ||
+        old.generationMs == null || old.generationOutputTokens == null ||
+        row.generationMs != null || (row.model && old.model && row.model !== old.model)) return row;
+    const saved = parseUsage(row.usage);
+    const measured = parseUsage(old.usage);
+    if (!saved || !measured || saved.output !== old.generationOutputTokens ||
+        saved.total !== measured.total || saved.input !== measured.input ||
+        saved.cacheRead !== measured.cacheRead || saved.cacheWrite !== measured.cacheWrite) return row;
+    const restored = { ...row, generationMs: old.generationMs, generationOutputTokens: old.generationOutputTokens };
+    transcriptRows.add(restored);
+    return restored;
+  });
+}
+
 /** The transcript may already include the beginning of a turn observed while
  * its first page was in flight. Compare only a contiguous suffix/prefix, never
  * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
 function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
+  if (priorCount) history = retainMeasuredSpans(history, live.slice(0, priorCount));
   const arrivals = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
   const joined = joinCodexPatches(history, arrivals, matchesTranscriptRow);
   if (joined) history = joined.messages;
@@ -1473,7 +1499,7 @@ export function createSessionActions(
           subagentHistory = page.subagentHistory;
           if (page.messages.length === 0) break;
         } while (remaining > 0 && before !== null);
-        let messages = pages.reverse().flat();
+        let messages = retainMeasuredSpans(pages.reverse().flat(), snapshot.messages);
         const plans = await plansPromise;
         if (!unchanged()) return;
         const reviews = plans ?? [...planReviewsIn(snapshot.messages), ...(get().pendingPlanReviewsByKey[key] ?? [])];

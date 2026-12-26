@@ -65,6 +65,13 @@ describe("turnPerformance", () => {
     });
   });
 
+  it("never renders invalid rates or negative counters", () => {
+    expect(turnPerformance({ input_tokens: 1, cacheRead: 2, cacheWrite: -2 }, 1)
+      .cacheHitPercent).toBeCloseTo(200 / 3);
+    expect(turnPerformance({ output_tokens: 5 }, Number.MIN_VALUE).tokensPerSecond).toBeNull();
+    expect(turnPerformance({}, 10, false, Infinity).tokensPerSecond).toBeNull();
+  });
+
   it("rejects invalid generation windows and empty prompt denominators", () => {
     expect(turnPerformance({ output_tokens: 50, cacheRead: 0 }, -10)).toEqual({
       tokensPerSecond: null,

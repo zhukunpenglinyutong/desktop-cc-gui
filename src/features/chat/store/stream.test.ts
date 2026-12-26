@@ -65,6 +65,19 @@ describe("single tool events across flushes", () => {
     expect(current.live).toBe(true);
   });
 
+  it("scopes same-name and same-id receipts to their concurrent run", () => {
+    const h = harness();
+    for (const id of ["a", "b"]) {
+      appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "call" }], null, id);
+    }
+    appendToolMessages(h.set, "k", [{ text: "Read", patch: true, result: "first" }], null, "a");
+    expect(h.messages()[0].result).toBe("first");
+    expect(h.messages()[1].result).toBeUndefined();
+    appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "call", patch: true, result: "updated" }], null, "a");
+    expect(h.messages()[0].result).toBe("updated");
+    expect(h.messages()[1].result).toBeUndefined();
+  });
+
   it("stores args on a new tool row", () => {
     const h = harness();
     appendToolMessages(h.set, "k", [{ text: "Read", path: "src/a.ts", args: { file_path: "src/a.ts" } }], null);

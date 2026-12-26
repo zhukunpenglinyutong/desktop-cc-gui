@@ -23,35 +23,21 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
 }
 
-/** Whether a usage payload explicitly contains a cache-read counter. Zero is
- *  a valid reported value; absence means the engine does not expose the metric. */
-export function hasReportedCacheRead(usage: unknown): boolean {
+const inputKeys = ["input_tokens", "input", "inputTokens"];
+const outputKeys = ["output_tokens", "output", "outputTokens"];
+const readKeys = ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"];
+
+function reportedCounter(usage: unknown, keys: string[]): boolean {
   const raw = asRecord(usage);
   const info = asRecord(raw?.info) ?? raw;
   const counters = asRecord(info?.last_token_usage) ?? info;
-  return ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
-    .some((key) => typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0);
+  return !!counters && reportedNumber(counters, keys).present;
 }
 
-/** A cache percentage also needs its fresh-input denominator. */
-export function hasReportedInput(usage: unknown): boolean {
-  const raw = asRecord(usage);
-  const info = asRecord(raw?.info) ?? raw;
-  const counters = asRecord(info?.last_token_usage) ?? info;
-  return ["input_tokens", "input", "inputTokens"].some((key) =>
-    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
-  );
-}
-
-/** Zero output is measured; an omitted output counter is unknown. */
-export function hasReportedOutput(usage: unknown): boolean {
-  const raw = asRecord(usage);
-  const info = asRecord(raw?.info) ?? raw;
-  const counters = asRecord(info?.last_token_usage) ?? info;
-  return ["output_tokens", "output", "outputTokens"].some((key) =>
-    typeof counters?.[key] === "number" && Number.isFinite(counters[key]) && counters[key] >= 0,
-  );
-}
+/** Zero is evidence. Missing and invalid counters are not. */
+export const hasReportedCacheRead = (usage: unknown) => reportedCounter(usage, readKeys);
+export const hasReportedInput = (usage: unknown) => reportedCounter(usage, inputKeys);
+export const hasReportedOutput = (usage: unknown) => reportedCounter(usage, outputKeys);
 
 function reportedNumber(
   u: Record<string, unknown>,
@@ -59,7 +45,7 @@ function reportedNumber(
 ): { present: boolean; value: number } {
   for (const key of keys) {
     const value = u[key];
-    if (typeof value === "number" && Number.isFinite(value)) {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
       return { present: true, value };
     }
   }
@@ -91,7 +77,7 @@ export function reportedContextWindow(usage: unknown): number | undefined {
  *  it bills (`total_tokens` = input + output), while Claude and the pi family
  *  report `cache_read_input_tokens` / `cacheRead` outside it. */
 function cacheInsideInput(u: Record<string, unknown>): boolean {
-  return typeof u.cached_input_tokens === "number";
+  return reportedNumber(u, ["cached_input_tokens", "cache_write_input_tokens"]).present;
 }
 
 /** Normalize the per-engine usage shapes (snake_case for claude/codex, bare
@@ -110,20 +96,14 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // 的输入，缓存另计。缺这几个别名时四桶全为 0——只剩 totalTokens 撑起一个总量，
   // 于是弹层分桶退化成一行、每条消息的 token 读数不显示（formatUsage 全 0 时返回
   // null），台账更会把整行丢掉（后端在四桶和为 0 时不写行）。
-  const inputReport = reportedNumber(u, ["input_tokens", "input", "inputTokens"]);
-  const outputReport = reportedNumber(u, ["output_tokens", "output", "outputTokens"]);
+  const inputReport = reportedNumber(u, inputKeys);
+  const outputReport = reportedNumber(u, outputKeys);
   const reportedInput = inputReport.value;
   const output = outputReport.value;
   // Codex names its cache fields differently (cached_input_tokens /
   // cache_write_input_tokens): without them a codex report's cache hits land
   // in the ledger as zero.
-  const cacheReadReport = reportedNumber(u, [
-    "cache_read_input_tokens",
-    "cache_read",
-    "cacheRead",
-    "cached_input_tokens",
-    "cacheReadTokens",
-  ]);
+  const cacheReadReport = reportedNumber(u, readKeys);
   const cacheWriteReport = reportedNumber(u, [
     "cache_creation_input_tokens",
     "cacheWrite",

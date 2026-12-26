@@ -1,8 +1,6 @@
-import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { pendingInteractions } from "../pending-interactions";
 import { useChatStore } from "../store";
-import { memoizeMessageHistory } from "./memoize-message-history";
 import { centerColumnClass } from "../chat-column";
 import { useScopedSessionKey } from "../split/session-scope";
 import { QuestionCard } from "./QuestionCard";
@@ -14,8 +12,10 @@ import { QuestionCard } from "./QuestionCard";
  */
 function usePendingQuestionQueue() {
   const key = useScopedSessionKey();
-  const selectQuestion = useMemo(() => memoizeMessageHistory((messages) => pendingInteractions(messages).question), []);
-  return useChatStore((s) => key ? selectQuestion(s.bySession[key]?.messages) : null);
+  return useChatStore((s) => {
+    const messages = key && s.bySession[key]?.messages;
+    return messages ? pendingInteractions(messages).question : null;
+  });
 }
 
 export function usePendingQuestion() {

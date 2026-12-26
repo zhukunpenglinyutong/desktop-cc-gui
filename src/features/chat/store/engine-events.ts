@@ -1300,6 +1300,7 @@ interface UsageStep {
 
 interface TurnMetrics {
   steps: Map<string, UsageStep>;
+  latestStepId?: string;
   totals: ParsedUsage;
   reportedSteps: number;
   generationMs: number;
@@ -1332,6 +1333,32 @@ function releaseRunMetrics(runId: string) {
   turnMetrics.delete(runId);
   dropStreamDisplayContext(runId);
   return published;
+}
+
+/** A legacy ACK can change the id after the first chunks and usage already
+ * arrived under the requested id. Drain before relabeling to keep frame order. */
+export function migrateRunOutput(from: string, to: string, key: string, deps: EngineEventDeps) {
+  rememberSettledRunTombstone(from, deps);
+  const metrics = turnMetrics.get(from);
+  if (metrics) {
+    turnMetrics.delete(from);
+    turnMetrics.set(to, metrics);
+  }
+  const display = streamDisplayContexts.get(from);
+  if (display) {
+    streamDisplayContexts.delete(from);
+    streamDisplayContexts.set(to, display);
+  }
+  const session = deps.get().bySession[key];
+  if (!session) return;
+  const rows = applyPendingStream(session, drainPending(key));
+  if (rows.some(row => row.runId === from)) {
+    patchSession(deps.set, key, {
+      messages: rows.map(row => row.runId === from ? { ...row, runId: to } : row),
+    });
+  } else if (rows !== session.messages) {
+    patchSession(deps.set, key, { messages: rows });
+  }
 }
 
 /** Stop may have retired the route already, and session adoption may have
@@ -1485,14 +1512,29 @@ function onUsage(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const turn = recordUsageStep(event, event.data, parseUsage(event.data), generationSpan(event));
+  const billing = parseUsage(event.data);
+  const turn = recordUsageStep(event, event.data, billing, generationSpan(event));
+  const previous = deps.get().bySession[key]?.usage;
+  const usage = stepOccupancy(turn, event, event.data, previous);
   // Keep the latest occupancy for the meter and whole-turn billing for the strip.
   const turnUsage = turn.reportedSteps ? usageSnapshot(turn.totals, turn.incompleteCaches === 0) : null;
   turn.published = turnUsage ? { snapshot: turnUsage, get: deps.get, set: deps.set } : undefined;
   patchSession(deps.set, key, {
-    usage: mergeUsage(occupancyUsageOf(event.data), deps.get().bySession[key]?.usage),
+    usage,
     turnUsage,
   });
+}
+
+/** A tokenless boundary affects completeness, not the last known occupancy.
+ * An update for an earlier id may revise billing without moving the gauge. */
+function stepOccupancy(turn: TurnMetrics, event: ChatEngineEvent, data: unknown, previous: unknown) {
+  const occupancy = occupancyUsageOf(data);
+  if (usageStepIdOf(event) !== turn.latestStepId) return previous;
+  if (!parseUsage(occupancy)) {
+    const window = reportedContextWindow(occupancy);
+    return window ? mergeUsage({ model_context_window: window }, previous) : previous;
+  }
+  return mergeUsage(occupancy, previous);
 }
 
 function generationSpan(event: ChatEngineEvent): number {
@@ -1550,10 +1592,13 @@ function recordUsageStep(
     cacheComplete: hasReportedCacheRead(data) && hasReportedInput(data),
   };
   if (previous) applyUsageStep(turn, previous, -1);
+  else turn.latestStepId = id;
   if (id) turn.steps.set(id, step);
   applyUsageStep(turn, step, 1);
   turn.generationMs += span;
-  turn.totals.contextWindow = reportedContextWindow(data) ?? turn.totals.contextWindow;
+  if (turn.latestStepId === id) {
+    turn.totals.contextWindow = reportedContextWindow(data) ?? turn.totals.contextWindow;
+  }
   return turn;
 }
 
@@ -1566,10 +1611,10 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
   let doneMs = generationSpan(event);
   // These adapters can supply an authoritative whole-turn output count.
   // Codex app-server and OpenCode instead repeat the last response at done.
-  const hasTurnTotal = ["claude", "omp", "qoder", "minimax", "grok", "agy", "kimi"]
-    .includes(event.engine) && doneBilling != null && doneBilling.output > 0;
+  const hasTurnTotal = ["claude", "omp", "qoder", "qoder-cn", "minimax", "grok", "agy", "kimi"]
+    .includes(event.engine) && doneBilling != null && hasReportedOutput(usage);
   const stepId = usageStepIdOf(event);
-  if (turn && !hasTurnTotal && doneBilling && stepId && (doneMs > 0 || !turn.steps.has(stepId))) {
+  if (turn && !hasTurnTotal && doneBilling && stepId) {
     // A keyed terminal can finish a step. An untimed echo of an existing
     // snapshot contributes neither new counters nor a missing timing window.
     recordUsageStep(event, usage, doneBilling, doneMs);
@@ -1597,8 +1642,12 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
   // A dedicated context_usage can update the meter even after step reports.
   // Otherwise keep the latest step's occupancy, never the multi-step sum.
   const occupancy = occupancyUsageOf(usage);
-  let settledUsage = mergeUsage(totals && occupancy === usage ? null : occupancy, previousUsage);
-  const window = reportedContextWindow(usage) ?? reportedContextWindow(settledUsage);
+  let settledUsage = turn && stepId && !hasTurnTotal
+    ? stepOccupancy(turn, event, usage, previousUsage)
+    : mergeUsage(totals && occupancy === usage ? null : occupancy, previousUsage);
+  const window = turn && stepId && stepId !== turn.latestStepId && !hasTurnTotal
+    ? reportedContextWindow(settledUsage)
+    : reportedContextWindow(usage) ?? reportedContextWindow(settledUsage);
   if (window && settledUsage && typeof settledUsage === "object") {
     settledUsage = { ...settledUsage, model_context_window: window };
   }
@@ -2392,7 +2441,11 @@ function onDone(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
     const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
     if (event.engine === "claude" || event.engine === "omp" || compactTurn) {
+      const settledIds = deps.get().bySession[key]?.settledRunIds;
       setTimeout(() => {
+        const current = deps.get().bySession[key];
+        if (!current || current.streaming || current.usage !== settledUsage ||
+            current.settledRunIds !== settledIds) return;
         deps.refreshSessionUsage?.(key)?.catch(() => {});
       }, 400);
     }
@@ -2676,7 +2729,9 @@ export function handleEngineEvents(
       // retries briefly for exactly that.
       if (!state.bySession[key]) continue;
       if (event.kind === "usage") {
-        void deps.refreshSessionUsage?.(key)?.catch(() => {});
+        if (!state.bySession[key].streaming) {
+          void deps.refreshSessionUsage?.(key)?.catch(() => {});
+        }
       } else if (
         (event.kind === "warn" || event.kind === "error") &&
         !state.bySession[key]?.streaming

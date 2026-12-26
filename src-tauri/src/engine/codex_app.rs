@@ -592,6 +592,11 @@ fn handle_notification(
                         // without emitting another usage report.
                         view.last_usage = Some(payload);
                     }
+                } else if let Some(window) = context_window.cloned() {
+                    // A capacity-only update must not consume a generation
+                    // window, erase the last response or bill a phantom step.
+                    let latest = view.last_usage.get_or_insert_with(|| json!({}));
+                    latest["model_context_window"] = window;
                 }
             }
         }
@@ -1441,11 +1446,11 @@ fn usage_payload(usage: &Value, context_window: Option<&Value>) -> Option<Value>
             out.insert(to.to_string(), field.clone());
         }
     }
-    if let Some(window) = context_window.filter(|window| !window.is_null()) {
-        out.insert("model_context_window".to_string(), window.clone());
-    }
     if out.is_empty() {
         return None;
+    }
+    if let Some(window) = context_window.filter(|window| !window.is_null()) {
+        out.insert("model_context_window".to_string(), window.clone());
     }
     Some(Value::Object(out))
 }
@@ -4155,6 +4160,25 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         let done = events.iter().find(|(kind, _)| kind == "done").unwrap();
         assert_eq!(done.1["usage"]["model_context_window"], 128_000);
         assert_eq!(done.1["usage"]["output_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn empty_last_updates_the_window_without_erasing_the_response() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for usage in [
+            json!({"last":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":0}}),
+            json!({"modelContextWindow":128_000,"last":{}}),
+        ] {
+            route(&core, &mut state, &mut view, &json!({
+                "method":"thread/tokenUsage/updated","params":{"tokenUsage":usage}
+            }));
+        }
+        assert_eq!(flushed(&core, &emitter).len(), 1);
+        let latest = view.last_usage.unwrap();
+        assert_eq!(latest["output_tokens"], 5);
+        assert_eq!(latest["model_context_window"], 128_000);
     }
 
     #[tokio::test]

@@ -186,7 +186,7 @@ fn item_events(item: &Value) -> Vec<EngineEvent> {
 /// The exec result's usage block (`input`/`output`/`totalTokens` per the
 /// docs) projected onto the camelCase keys the frontend's usage parser
 /// reads. Absent or shapeless usage yields None.
-fn normalize_exec_usage(usage: Option<&Value>) -> Option<Value> {
+pub(crate) fn normalize_exec_usage(usage: Option<&Value>) -> Option<Value> {
     let usage = usage?;
     let object = usage.as_object()?;
     let mut normalized = serde_json::Map::new();
@@ -206,8 +206,11 @@ fn normalize_exec_usage(usage: Option<&Value>) -> Option<Value> {
     if let Some(output) = grab(&["outputTokens", "output"]) {
         normalized.insert("outputTokens".to_string(), Value::from(output));
     }
-    if let Some(cache_read) = grab(&["cacheRead", "cachedReadTokens", "cache_read"]) {
+    if let Some(cache_read) = grab(&["cacheRead", "cacheReadTokens", "cachedReadTokens", "cache_read"]) {
         normalized.insert("cacheRead".to_string(), Value::from(cache_read));
+    }
+    if let Some(cache_write) = grab(&["cacheWrite", "cacheWriteTokens", "cache_write"]) {
+        normalized.insert("cacheWrite".to_string(), Value::from(cache_write));
     }
     if normalized.is_empty() {
         None

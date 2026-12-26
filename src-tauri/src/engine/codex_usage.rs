@@ -127,8 +127,13 @@ impl UsageTail {
             // One per model response: the response's own tokens, so a turn's
             // usage is the sum of its records.
             "token_usage_record" => {
-                let usage = value.get("payload")?.get("usage")?;
-                Some(self.with_window(usage))
+                let payload = value.get("payload")?;
+                let mut usage = self.with_window(payload.get("usage")?);
+                let object = usage.as_object_mut()?;
+                if let Some(id) = payload["response_id"].as_str().filter(|id| !id.is_empty()) {
+                    object.insert("usage_step_id".into(), Value::from(id));
+                }
+                Some(usage)
             }
             // A context-only snapshot: its `last_token_usage` repeats until
             // the next response, so it updates the window and reports nothing.
@@ -587,6 +592,24 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
         file.write_all(text.as_bytes()).unwrap();
         file.flush().unwrap();
+    }
+
+    #[test]
+    fn response_ids_reach_the_live_step_reducer() {
+        let dir = scratch("responses");
+        let (mut tail, path) = tail_over(&dir, T1);
+        for (id, output) in [("a", 9), ("b", 20), ("a", 10)] {
+            let mut record: Value = serde_json::from_str(&record_line(1000, output, 1000 + output)).unwrap();
+            record["payload"]["response_id"] = Value::from(id);
+            append(&path, &format!("{record}\n"));
+        }
+        let reports = tail.poll();
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0]["usage_step_id"], "a");
+        assert_eq!(reports[1]["usage_step_id"], "b");
+        assert_eq!(reports[2]["usage_step_id"], "a");
+        drop(tail);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
