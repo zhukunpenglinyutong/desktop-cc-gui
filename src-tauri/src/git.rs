@@ -673,14 +673,37 @@ fn head_branch_label(repo: &Repository) -> String {
 /// far too heavy for the IPC main thread.
 fn git_status_blocking(path: &str) -> Result<GitStatus, String> {
     let repo = open_repo(path)?;
-    let branch = head_branch_label(&repo);
+    let mut status = repository_status(&repo, false)?;
+    fill_line_stats(
+        &repo,
+        &mut status.staged,
+        &mut status.unstaged,
+        &mut status.untracked,
+    );
+    Ok(status)
+}
+
+pub(crate) fn repository_status(
+    repo: &Repository,
+    require_complete: bool,
+) -> Result<GitStatus, String> {
+    let branch = head_branch_label(repo);
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
     let index = repo.index().map_err(|e| e.to_string())?;
     let statuses = repo.statuses(Some(&mut opts)).map_err(|e| e.to_string())?;
-    let (mut staged, mut unstaged, mut untracked) = collect_status_entries(&index, &statuses);
-    fill_line_stats(&repo, &mut staged, &mut unstaged, &mut untracked);
-    let (ahead, behind) = ahead_behind(&repo).unzip();
+    // The ordinary status view can skip paths it cannot display. Never
+    // authorize discarding edits from a partial list.
+    if require_complete
+        && (index.has_conflicts()
+            || statuses.iter().any(|entry| {
+                entry.path().is_none_or(str::is_empty) || entry.status().is_conflicted()
+            }))
+    {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    let (staged, unstaged, untracked) = collect_status_entries(&index, &statuses);
+    let (ahead, behind) = ahead_behind(repo).unzip();
     Ok(GitStatus {
         branch,
         staged,

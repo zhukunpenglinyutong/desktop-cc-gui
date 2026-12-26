@@ -29,6 +29,38 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
+    version: "1.3.2",
+    date: "2026-12-26",
+    content: {
+      zh: `🛠 Codex 与历史记录
+- **本地 Codex 手动模式支持原生权限审批**。可以在对话里查看请求范围，选择允许或拒绝。
+- **与 Codex 同步会话名称**。支持读取本地和远程的压缩历史，压缩会话文件暂不支持编辑。删除远程记录时会核对会话和备份，无法确认归属时保留文件。
+- 历史工具调用保留输入和输出。通过命令执行的补丁会按回执合并到同一条记录，修改清单只列出已确认的文件。
+- Windows 优先使用独立安装的 Codex CLI，找不到时再查找桌面端自带的版本。
+
+🌿 Git Worktree
+- **在侧栏发现并添加已有 Worktree**，查看当前分支和占用位置。MCP 也可以从指定起点创建分支或检出已有分支。
+- 创建请求冲突时保留已有目录。登记失败后可以在进度行重试。删除前会核对改动和分离的 HEAD 提交，无法安全删除时可仅移除侧栏登记。
+
+💬 对话与远程访问
+- 新增默认折叠思考内容的选项。发送确认后自动跟随最新消息，保留随后手动选择的阅读位置。修复输入法选字时回车、方向键和 Esc 误触的问题。
+- Web 端按版本复用会话历史，支持 gzip 传输。限制远程历史的接收和解压大小，修复 WSL 读取可能超时后继续等待的问题。`,
+      en: `🛠 Codex and history
+- **Review native permission requests in local Codex manual mode.** Check the requested scope and approve or decline in the conversation.
+- **Session names sync with Codex.** Read compressed local and remote history in the conversation view. Compressed transcripts are read-only. Remote deletion checks the identity of the transcript and its backups and keeps files whose ownership is unclear.
+- Tool history retains inputs and outputs. Patches applied through a command appear once, with confirmed edits in the file list.
+- On Windows, CC GUI looks for a standalone Codex CLI first, then checks the copy bundled with the desktop app.
+
+🌿 Git worktrees
+- **Discover and add existing worktrees from the sidebar.** See which branches are checked out and where. MCP can create a branch from an explicit base or check out an existing branch.
+- Concurrent requests preserve existing directories. Retry failed registration from the progress row. Removal checks for changes and detached commits. When deletion is unsafe you can remove just the sidebar entry.
+
+💬 Chat and remote access
+- Collapse thinking by default with a new setting. Accepted sends follow the latest message while respecting subsequent manual scrolling. Enter, arrow keys and Esc now respect IME composition.
+- Web history supports revision checks and gzip transfers. Remote history has receive and decompression limits. WSL reads now time out even when the process stays open after closing its output.`,
+    },
+  },
+  {
     version: "1.3.1",
     date: "2026-12-20",
     content: {

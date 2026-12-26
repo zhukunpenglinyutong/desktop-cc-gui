@@ -2170,13 +2170,19 @@ export const ipc = {
     invoke<void>("git_worktree_create", { creationId, args }),
   gitWorktreeCreateCancel: (creationId: string) =>
     invoke<boolean>("git_worktree_create_cancel", { creationId }),
+  gitWorktreeRemovalStatus: (repoPath: string, worktreePath: string) =>
+    invoke<GitStatus & { head: string; headSaved: boolean; revision: string }>(
+      "git_worktree_removal_status", { repoPath, worktreePath },
+    ),
   gitWorktreeRemove: (
     repoPath: string,
     worktreePath: string,
     branch: string | null,
     deleteBranch: boolean,
+    reviewedRevision?: string,
   ) =>
     invoke<WorktreeRemoveResult>("git_worktree_remove", {
+      reviewedRevision,
       repoPath,
       worktreePath,
       branch,

@@ -50,6 +50,9 @@ function parentId(event: FileEvent): string | undefined {
 /** The native transcript has one row per patch. Fold per-file receipts into
  * that row, retaining raw input, original seq and any authoritative output. */
 function withReceipts(parent: Message, updates: FileEvent[]): Message {
+  // An item_completed FileChange from disk is authoritative, even when
+  // declined or empty. A late stream receipt must not revive a rejected edit.
+  if (fields(parent.result)?.status != null) return parent;
   const prior = fields(fields(parent.result)?.details)?.perFileResults;
   const files = new Map<string, Fields>();
   if (parent.result != null) {
@@ -70,7 +73,7 @@ function withReceipts(parent: Message, updates: FileEvent[]): Message {
     files.set(id, { ...status, ...(confirmed ? fields(details) : { isError: true }), toolCallId: id });
   }
   if (count === files.size) return parent;
-  return { ...parent, result: { details: { perFileResults: [...files.values()] } } };
+  return { ...parent, result: { ...fields(parent.result), details: { perFileResults: [...files.values()] } } };
 }
 
 /** Works both ways around the first-page race, including observers that only
@@ -89,7 +92,8 @@ export function joinCodexPatches<T extends FileEvent>(
       prompt = row;
       break;
     }
-    if (row.role !== "tool" || row.text !== "apply_patch" || !row.toolCallId) continue;
+    if (row.role !== "tool" || !row.toolCallId ||
+        (row.text !== "apply_patch" && row.text !== "exec_command")) continue;
     parents.set(row.toolCallId, parents.has(row.toolCallId) ? -1 : i);
   }
   const groups = new Map<number, T[]>();
@@ -113,7 +117,15 @@ export function joinCodexPatches<T extends FileEvent>(
   let messages = history;
   const matched = new Set<Message>();
   for (const [index, group] of groups) {
-    const row = withReceipts(history[index], group);
+    // A transcript can end after the exec_command request, before the
+    // structured FileChange. Its live child ID identifies the patch.
+    const saved = history[index];
+    const patch = saved.text === "exec_command" ? {
+      ...saved,
+      text: "apply_patch",
+      result: saved.result == null ? saved.result : { output: saved.result, details: { perFileResults: [] } },
+    } : saved;
+    const row = withReceipts(patch, group);
     if (row !== history[index]) {
       if (messages === history) messages = history.slice();
       messages[index] = row;

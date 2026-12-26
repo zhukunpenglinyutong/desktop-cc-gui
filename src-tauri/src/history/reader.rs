@@ -1500,6 +1500,8 @@ pub async fn delete_session(
     Ok(())
 }
 
+mod codex_delete;
+
 fn remote_session_delete_script(engine: &str, remote_path: &str) -> Result<String, String> {
     if !is_plausible_remote_session_path(engine, remote_path) {
         return Err(format!("远程会话路径不合法: {remote_path}"));
@@ -1509,29 +1511,8 @@ fn remote_session_delete_script(engine: &str, remote_path: &str) -> Result<Strin
     // Only empty-directory cleanup may mask a failure, never transcript rm.
     // The editor's previous-version backup (`<source>.ccgui-backup`) goes with it.
     if engine == "codex" {
-        let plain = remote_path.strip_suffix(".zst");
-        let sibling = match plain {
-            Some(path) => crate::engine::wsl_transport::sh_quote(path),
-            None => format!("{quoted}.zst"),
-        };
-        let guard = format!(
-            "if [ -e {sibling} ] || [ -L {sibling} ]; then echo CCGUI_SESSION_DELETE_REFUSED >&2; exit 3; fi"
-        );
-        // Only the editor creates remote backups. Do not glob neighbouring
-        // filenames or delete a replacement rollout on a stale request.
-        let mut script = format!("{guard}\n");
-        if plain.is_some() {
-            script.push_str(&format!(
-                "[ -f {quoted} ] && [ ! -L {quoted} ] || {{ echo CCGUI_SESSION_DELETE_REFUSED >&2; exit 3; }}\n"
-            ));
-        }
-        script.push_str(&format!(
-            "rm -f -- {quoted} || exit $?\n{guard}\nrm -f -- {quoted}.ccgui-backup"
-        ));
-        if plain.is_some() {
-            script.push_str(&format!(" {sibling}.ccgui-backup"));
-        }
-        return Ok(script);
+        // No path-only deletion. The caller must validate a remote snapshot.
+        return Err("CCGUI_SESSION_DELETE_REFUSED".into());
     }
     let mut script = format!("rm -f -- {quoted} || exit $?\nrm -f -- {quoted}.ccgui-backup || exit $?");
     if engine == "dsh" {
@@ -1552,7 +1533,7 @@ async fn delete_remote_session_and_frames(
     session_id: String,
     delete_disk: impl Future<Output = Result<String, String>>,
 ) -> Result<(), String> {
-    delete_disk.await?;
+    delete_disk.await.map_err(codex_delete::remote_error)?;
     tauri::async_runtime::spawn_blocking(move || {
         let conn = db.0.lock();
         conn.execute(
@@ -1579,9 +1560,14 @@ pub async fn delete_remote_session(
     session_id: String,
     remote_path: String,
 ) -> Result<(), String> {
-    let script = remote_session_delete_script(&engine, &remote_path)?;
-    let transport = crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
-        .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let transport =
+        crate::engine::wsl_transport::transport_for_workspace(&state.db, &workspace_path)
+            .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let script = if engine == "codex" {
+        codex_delete::prepare(&transport, &remote_path, &session_id).await?
+    } else {
+        remote_session_delete_script(&engine, &remote_path)?
+    };
     delete_remote_session_and_frames(
         Arc::clone(&state.db),
         engine,
@@ -4036,7 +4022,8 @@ mod tests {
         assert!(is_plausible_remote_session_path("codex", COMPRESSED_ROLLOUT));
         assert!(!is_plausible_remote_session_path("claude", COMPRESSED_ROLLOUT));
         for path in [PLAIN_ROLLOUT, COMPRESSED_ROLLOUT] {
-            let script = remote_session_delete_script("codex", path).unwrap();
+            assert!(remote_session_delete_script("codex", path).is_err());
+            let script = codex_delete::snapshot_script(path).unwrap();
             assert!(script.contains("CCGUI_SESSION_DELETE_REFUSED"));
         }
         let invalid = "/home/dev/.codex/sessions/other.jsonl.zst";
@@ -5277,12 +5264,113 @@ mod tests {
     // Unix runs the actual production script. Windows CI still exercises the
     // async deletion/identity gate above without depending on an installed sh.
     #[cfg(unix)]
-    fn run_remote_delete_script(engine: &str, path: &Path) -> std::process::Output {
-        let script = remote_session_delete_script(engine, path.to_str().unwrap()).unwrap();
-        std::process::Command::new("/bin/sh")
+    fn run_remote_delete_script(engine: &str, path: &Path) -> Result<std::process::Output, String> {
+        let path = path.to_str().unwrap();
+        let script = if engine == "codex" {
+            let snapshot = std::process::Command::new("/bin/bash")
+                .args(["-c", &codex_delete::snapshot_script(path).unwrap()])
+                .output()
+                .unwrap();
+            if !snapshot.status.success() {
+                return Ok(snapshot);
+            }
+            let raw = String::from_utf8(snapshot.stdout).unwrap();
+            codex_delete::verified_script(path, SESSION_A, &raw)?
+        } else {
+            remote_session_delete_script(engine, path).unwrap()
+        };
+        std::process::Command::new("/bin/bash")
             .args(["-c", &script])
             .output()
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_codex_delete_refuses_mismatched_or_unreadable_sources_and_backups() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("archived_sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        for suffix in ["", ".zst"] {
+            let path = dir.join(format!("rollout-test.jsonl{suffix}"));
+            let backup = dir.join("rollout-test.jsonl.ccgui-backup");
+            let original = codex_rollout(SESSION_A, "original");
+            for bad in [
+                b"corrupt".as_slice(),
+                br#"{"type":"session_meta","payload":{"id":"other"}}"#,
+            ] {
+                let bytes = if suffix.is_empty() || bad == b"corrupt" {
+                    bad.to_vec()
+                } else {
+                    zstd::encode_all(bad, 1).unwrap()
+                };
+                std::fs::write(&path, &bytes).unwrap();
+                std::fs::write(&backup, &original).unwrap();
+                assert_eq!(
+                    run_remote_delete_script("codex", &path).unwrap_err(),
+                    "CCGUI_SESSION_DELETE_REFUSED"
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert_eq!(std::fs::read(&backup).unwrap(), original);
+            }
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&backup, &path).unwrap();
+            assert!(!run_remote_delete_script("codex", &path)
+                .unwrap()
+                .status
+                .success());
+            assert!(path.is_symlink());
+            assert_eq!(std::fs::read(&backup).unwrap(), original);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_codex_delete_rechecks_files_and_restores_a_replaced_backup() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rollout-a.jsonl");
+        let backup = dir.join("rollout-a.jsonl.ccgui-backup");
+        let source = codex_rollout(SESSION_A, "first");
+        let other = codex_rollout("other", "second");
+        for replaced in [&path, &backup] {
+            std::fs::write(&path, &source).unwrap();
+            std::fs::write(&backup, &source).unwrap();
+            let name = path.to_str().unwrap();
+            let snapshot = std::process::Command::new("/bin/bash")
+                .args(["-c", &codex_delete::snapshot_script(name).unwrap()])
+                .output()
+                .unwrap();
+            assert!(snapshot.status.success());
+            let script = codex_delete::verified_script(
+                name,
+                SESSION_A,
+                std::str::from_utf8(&snapshot.stdout).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(replaced, &other).unwrap();
+            assert!(!std::process::Command::new("/bin/bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap()
+                .status
+                .success());
+            assert!(path.exists() && backup.exists());
+            assert_eq!(std::fs::read(replaced).unwrap(), other);
+            assert_eq!(
+                run_remote_delete_script("codex", &path).unwrap_err(),
+                "CCGUI_SESSION_DELETE_REFUSED"
+            );
+            assert!(path.exists() && backup.exists());
+        }
+        std::fs::remove_file(&backup).unwrap();
+        assert!(run_remote_delete_script("codex", &path)
             .unwrap()
+            .status
+            .success());
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]
@@ -5294,16 +5382,26 @@ mod tests {
         let plain = dir.join("rollout-abc.jsonl");
         let packed = dir.join("rollout-abc.jsonl.zst");
         let backup = dir.join("rollout-abc.jsonl.ccgui-backup");
-        for path in [&plain, &packed, &backup] {
-            std::fs::write(path, "private").unwrap();
-        }
+        let source = codex_rollout(SESSION_A, "private");
+        std::fs::write(&plain, &source).unwrap();
+        std::fs::write(&packed, zstd_rollout(&source)).unwrap();
+        std::fs::write(&backup, &source).unwrap();
         for path in [&plain, &packed] {
-            assert!(!run_remote_delete_script("codex", path).status.success());
+            assert!(!run_remote_delete_script("codex", path)
+                .unwrap()
+                .status
+                .success());
             assert!(plain.exists() && packed.exists() && backup.exists());
         }
         std::fs::remove_file(&plain).unwrap();
-        assert!(!run_remote_delete_script("codex", &plain).status.success());
-        assert!(run_remote_delete_script("codex", &packed).status.success());
+        assert!(!run_remote_delete_script("codex", &plain)
+            .unwrap()
+            .status
+            .success());
+        assert!(run_remote_delete_script("codex", &packed)
+            .unwrap()
+            .status
+            .success());
         assert!(!packed.exists() && !backup.exists());
     }
 
@@ -5318,7 +5416,7 @@ mod tests {
         let old = dir.join("session.v1.jsonl.zstd");
         std::fs::write(&old, "old transcript").unwrap();
 
-        let output = run_remote_delete_script("dsh", &transcript);
+        let output = run_remote_delete_script("dsh", &transcript).unwrap();
 
         assert!(!output.status.success());
         assert!(transcript.is_dir());
@@ -5335,7 +5433,7 @@ mod tests {
         let transcript = dir.join("session.v2.jsonl.zstd");
         std::fs::write(&transcript, "current transcript").unwrap();
 
-        let output = run_remote_delete_script("dsh", &transcript);
+        let output = run_remote_delete_script("dsh", &transcript).unwrap();
 
         assert!(!output.status.success());
         assert!(!transcript.exists());
@@ -5363,7 +5461,7 @@ mod tests {
             std::fs::write(dir.join(name), "previous transcript").unwrap();
         }
 
-        let output = run_remote_delete_script("dsh", &dir.join("session.v2.jsonl.zstd"));
+        let output = run_remote_delete_script("dsh", &dir.join("session.v2.jsonl.zstd")).unwrap();
 
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         for name in generations {

@@ -175,8 +175,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         assert!(rename("exit").await.unwrap_err().contains("closed stdout"));
     }
 
-    #[tokio::test(start_paused = true)]
+    // The peer uses real OS pipes. Windows Tokio keeps a blocking read
+    // active until teardown, which inhibits paused-clock auto-advance.
+    #[tokio::test]
     async fn rename_deadline_bounds_unresponsive_app_server() {
-        assert!(rename("stall").await.unwrap_err().contains("timed out"));
+        let error = timeout(
+            RPC_HANDSHAKE_TIMEOUT + Duration::from_secs(10),
+            rename("stall"),
+        )
+        .await
+        .expect("rename did not tear down its child after the RPC deadline")
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
     }
 }

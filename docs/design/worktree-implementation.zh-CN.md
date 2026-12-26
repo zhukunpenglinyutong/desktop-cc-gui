@@ -139,7 +139,7 @@ export interface WorktreeMeta {
 | 操作 | 实现 | 理由 |
 |---|---|---|
 | `git_worktree_create`（fetch + add） | `tokio::process::Command` 调 `git` CLI | 可 kill 实现**取消**；stderr 实时行可作**阶段进度**；错误文本与 git CLI 一致（网络/认证/冲突都是成熟文案） |
-| `git_worktree_remove` | `git` CLI | `git worktree remove --force` 一步完成注销+检查；git2 没有等价删除 API |
+| `git_worktree_removal_status` / `git_worktree_remove` | git2 和 Git CLI | 检查关联目录、分离提交可达性和改动。移除前重新验证确认时的版本 |
 | `git_worktree_list` | `git worktree list --porcelain` | 同时取得主工作区分支、关联目录、锁定和可清理状态 |
 | 删除预检（status/ahead/merged） | git2（复用现有函数） | `git_status` 已提供文件数与 ahead/behind；merged 判定用 git2 graph |
 | PR 元信息（可选增强） | `tokio::process` 调 `gh` CLI | 仅做存在性探测 + 标题读取，失败静默降级 |
@@ -178,9 +178,9 @@ pub struct WorktreeCreateArgs {
 2. **拉取**（PR 流程）：`git -C <repo> fetch origin +refs/pull/<N>/head:refs/heads/<branch>`。stderr 行转进度事件（"正在 fetch pull/N…"）。失败分类：ref 不存在 → `pr_not_found`；网络/认证 → `fetch_failed`。
 3. **拉取**（新分支流程）：`git -C <repo> fetch origin <base_ref>` 失败不阻断——base 可能是本地 ref；解析 base 失败才报 `base_not_found`。
 4. **创建**：`git -C <repo> worktree add --no-track -b <branch> <path> <base>`（`existing_branch=true` 时不带 `-b`）。`--no-track` + 随后写 `git config push.autoSetupRemote=true`（仓库级已有则不覆写）——避免 status 误报 behind（借鉴 Orca `worktree-add.ts`）。
-5. **失败清理**：步骤 4 失败时若分支是新建的，保留分支（无害）；若目录残留，尝试 `git worktree remove --force <path>` 清理半成品。
+5. **失败与冲突**。创建与删除按规范化目标路径互斥。Git 创建失败或取消时保留原路径，外部 Git 可能已占用该目录。成功创建但被稀疏规则完全排除的目录，在核实引用后仅尝试普通移除。
 
-**取消**：`creation_id → Child` 存入 `AppState` 的 `Mutex<HashMap>`；cancel 命令 kill 子进程并执行步骤 5 的清理。进程正常退出后从 map 移除。前端取消后把进度行置为「已取消」并允许关闭。
+**取消**。按 creation_id 通知当前任务，终止本次启动的 Git 子进程。任务退出后释放目标路径占用。已创建的目录可通过侧栏发现和添加。
 
 **进度事件载荷**：
 
@@ -198,9 +198,9 @@ pub struct WorktreeCreateArgs {
 
 ### 3.4 `git_worktree_remove`
 
-1. `git -C <repo> worktree remove --force <path>`（`--force` 覆盖脏目录；预检已在前端确认）；
-2. 若残留目录（git 报 removed 但目录仍在，如权限问题）→ `tokio::fs::remove_dir_all` 兜底，仍失败则返回 `orphan_directory`（UI 提示「已在 git 中注销，目录可手动删除」）；
-3. `delete_branch=true` 时：先 `git branch -d <branch>`（保守）；失败且 `delete_branch` 是用户显式勾选 → `git branch -D <branch>`。返回 `RemoveResult { branchDeleted: bool, branchKeptReason?: "unmerged" | "checked_out_elsewhere" }`——**「保留了分支」不能报成「已删除」**（对齐规范「禁用目标不能谎报」）。
+1. 预检和执行均验证父仓库、双向 Git 关联和 HEAD。分离提交须可从本地分支、远程跟踪分支或标签到达。校验失败时仅允许用户移除侧栏登记。
+2. 对已确认的状态版本进行复核，覆盖 HEAD、Git 登记、状态列表、暂存对象和改动路径元数据。默认执行普通 git worktree remove。存在未提交改动时，只有带匹配版本的请求才能强制移除。旧调用方和插件无法直接丢弃未确认的改动。缺少 Git 登记的目录原样保留。
+3. 用户显式选择删除分支后，核对分支名和提交，再尝试 git branch -d，失败时再尝试 -D。分支已变化或被占用时保留并提示。
 
 `git_worktree_list` 返回 `{ path, branch, head, isMain, locked, lockReason?, prunable }`。侧栏按路径合并已登记工作区与 Git 清单，用主目录确认父仓库，Worktrees 分组不展示主目录，也不将其计入数量。未登记的关联目录提供「添加」。点击前不写库，点击后复用 `add_workspace`，无需执行 Git 创建或切换分支。
 
@@ -390,7 +390,7 @@ interface WorktreePrefs {
 
 ### 7.1 后端（`src-tauri`，`cargo test`）
 
-- `git_worktree.rs`：PR 输入解析（`1842` / `#1842` / URL / 非法输入）；remote URL → owner/repo（https/ssh/非 GitHub）；分支名推导与冲突检测；`git_branch_merged`（已合入/未合入/无 base）；worktree add + list + remove 端到端（Scratch 仓库模式，参考 git.rs:1344 起的现有测试基建）；取消创建清理半成品；
+- `git_worktree.rs`：PR 输入解析（`1842` / `#1842` / URL / 非法输入）；remote URL → owner/repo（https/ssh/非 GitHub）；分支名推导与冲突检测；`git_branch_merged`（已合入/未合入/无 base）；worktree add + list + remove 端到端（Scratch 仓库模式，参考 git.rs:1344 起的现有测试基建）；取消创建保留外部目录、登记失败重试和删除状态复核；
 - `db.rs`：workspaces 表两列迁移（旧库升级）；worktree 子项 upsert；旧版导入恢复（改造 :894 测试：worktree child 落库、父缺失跳过、目录不存在跳过）。
 
 ### 7.2 前端（vitest）
@@ -431,4 +431,4 @@ interface WorktreePrefs {
 - **git CLI 依赖**：创建/删除依赖用户机器有 `git` 命令。开发者桌面场景可假定存在；启动时探测一次，缺失则 worktree 入口整体禁用并说明（与 CLI 引擎缺失同一表达）。
 - **gh CLI 增强的缓存**：`gh` 存在性探测结果缓存到进程生命周期；用户中途安装 gh 只需重开对话框（探测随对话框打开重跑）。
 - **非 GitHub 远端**：v1 「从 PR 创建」只支持 GitHub；GitLab 等提示改用「已有分支」。若用户后续需要，`glab`/API 是 v2 议题。
-- **meta 与 kind/parentId 双写一致性**：注册失败（`add_workspace` 报错）时磁盘 worktree 已存在——进度行转为失败并给「已创建但未登记，重试将复用现有目录」的恢复路径（重试时 `dir_exists` 分支识别该目录是合法 worktree 且分支匹配 → 直接补登记）。
+- **登记失败后的重试**。创建完成但数据库登记失败时，进程内最多保留 64 条待恢复记录。重试须匹配原参数、Git 管理目录、登记文件修改时间和 HEAD，并重新核对父仓库与分支。复用已有目录只补登记，成功后移除恢复记录。重启或记录被淘汰后，通过侧栏显式添加。

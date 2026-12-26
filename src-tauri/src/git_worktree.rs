@@ -10,10 +10,10 @@
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tauri::Emitter;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -40,7 +40,7 @@ pub struct WorktreeInfo {
     pub prunable: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeCreateArgs {
     /// Parent repo (main checkout) the worktree is added to.
@@ -78,7 +78,7 @@ pub struct CreateProgress {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeRemoveResult {
-    /// git had no registration for the directory (already pruned manually).
+    /// Retained for plugin compatibility. Unregistered directories are refused.
     pub orphan_directory: bool,
     pub branch_deleted: bool,
     /// Why the branch survived: "not_requested" is not reported (None).
@@ -170,7 +170,8 @@ impl CreationRegistry {
             return false;
         };
         cancel.cancelled.store(true, Ordering::SeqCst);
-        cancel.notify.notify_waiters();
+        // A single git step may still be spawning. Keep the cancellation permit.
+        cancel.notify.notify_one();
         true
     }
 
@@ -442,15 +443,98 @@ fn split_remote<'a>(repo: &git2::Repository, base: &'a str) -> Option<(&'a str, 
     None
 }
 
-/// Best-effort cleanup after a failed/canceled `worktree add`: drop the
-/// half-created checkout and its registration. Branch refs are kept on
-/// purpose — harmless, and the user may want them.
-async fn cleanup_partial_add(repo: &Path, target: &Path) {
-    if target.exists() {
-        let target = target.to_string_lossy().into_owned();
-        let _ = run_git(repo, &["worktree", "remove", "--force", &target], None).await;
+// One target across all windows, MCP and plugins. This is not proof of
+// ownership: an external Git client can still win the race during fetch.
+static ACTIVE_TARGETS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+struct TargetLease(PathBuf);
+
+impl TargetLease {
+    fn acquire(target: &Path) -> Result<Self, CreateFailure> {
+        if !target.is_absolute() {
+            return Err(fail("invalid_args", "worktree path must be absolute"));
+        }
+        let key = normalize_lexically(&canonical_lossy(target));
+        #[cfg(any(windows, target_os = "macos"))]
+        let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+        if !ACTIVE_TARGETS.lock().insert(key.clone()) {
+            return Err(fail("dir_exists", "worktree target is in use"));
+        }
+        Ok(Self(key))
     }
-    let _ = run_git(repo, &["worktree", "prune"], None).await;
+}
+
+impl Drop for TargetLease {
+    fn drop(&mut self) {
+        ACTIVE_TARGETS.lock().remove(&self.0);
+    }
+}
+
+// A failed DB insert is the *only* resumable stage. Keep bounded recovery
+// evidence for the lifetime of the sidebar task. After restart, discovery
+// still lets the user explicitly attach an existing checkout.
+#[derive(PartialEq)]
+struct Registration {
+    args: WorktreeCreateArgs,
+    gitdir: PathBuf,
+    gitfile_modified: std::time::SystemTime,
+    head: git2::Oid,
+}
+
+static UNREGISTERED: Mutex<VecDeque<Registration>> = Mutex::new(VecDeque::new());
+
+impl Registration {
+    fn capture(args: &WorktreeCreateArgs) -> Option<Self> {
+        let path = Path::new(&args.worktree_path);
+        let gitfile = path.join(".git").symlink_metadata().ok()?;
+        if !gitfile.is_file() || !is_plain_dir(path) {
+            return None;
+        }
+        let gitfile_modified = gitfile.modified().ok()?;
+        let repo = git2::Repository::open(path).ok()?;
+        let gitdir = repo.path().canonicalize().ok()?;
+        let head = repo.refname_to_id("HEAD").ok()?;
+        Some(Self {
+            args: args.clone(),
+            gitdir,
+            gitfile_modified,
+            head,
+        })
+    }
+
+    fn remember(self) {
+        let mut pending = UNREGISTERED.lock();
+        pending.retain(|item| item.args.worktree_path != self.args.worktree_path);
+        if pending.len() >= 64 {
+            pending.pop_front();
+        }
+        pending.push_back(self);
+    }
+}
+
+/// A failed or interrupted add does not establish ownership of the path.
+/// Git cleans up its own failed checkout; never force-remove a winner or
+/// prune unrelated registrations, even when the path was absent at validate.
+async fn add_checkout(
+    repo: &Path,
+    args: &[&str],
+    cancel: &Arc<CreationCancel>,
+) -> Result<(), CreateFailure> {
+    let (out, cancelled) = run_git(repo, args, Some(cancel))
+        .await
+        .map_err(|e| fail("unknown", e))?;
+    if cancelled {
+        return Err(fail("canceled", String::new()));
+    }
+    if !out.status.success() {
+        let kind = if out.stderr.contains("already checked out") {
+            "branch_checked_out"
+        } else {
+            "add_failed"
+        };
+        return Err(fail(kind, summarize_stderr(&out.stderr)));
+    }
+    Ok(())
 }
 
 /// New branches push without an upstream; with --no-track git would
@@ -521,6 +605,15 @@ async fn run_create(
         ));
     }
 
+    let target = PathBuf::from(&args.worktree_path);
+    let _lease = TargetLease::acquire(&target)?;
+    let pending = UNREGISTERED.lock().iter().any(|item| item.args == *args);
+    let recovery = if pending {
+        Registration::capture(args).filter(|record| UNREGISTERED.lock().contains(record))
+    } else {
+        None
+    };
+    let resume = recovery.is_some();
     let branch_exists = repo
         .find_branch(&args.branch, git2::BranchType::Local)
         .is_ok();
@@ -530,35 +623,24 @@ async fn run_create(
             format!("branch {} does not exist", args.branch),
         ));
     }
-    if !args.existing_branch && branch_exists {
+    if !resume && !args.existing_branch && branch_exists {
         return Err(fail(
             "branch_exists",
             format!("branch {} already exists", args.branch),
         ));
     }
 
-    // Resume detection: a previous attempt created the worktree but failed
-    // before/during registration — the directory is already this repo's
-    // worktree on the wanted branch, so skip straight to registration.
-    let target = PathBuf::from(&args.worktree_path);
-    let mut resume = false;
-    if target.exists() {
-        let list = list_worktrees_cli(&repo_path)
-            .await
-            .map_err(|e| fail("unknown", e))?;
-        resume = list.iter().any(|w| {
-            same_path(&w.path, &args.worktree_path)
-                && w.branch.as_deref() == Some(args.branch.as_str())
-        });
-        if !resume {
-            return Err(fail(
-                "dir_exists",
-                format!("{} already exists", args.worktree_path),
-            ));
-        }
+    if resume {
+        validate_linked_checkout(&args.repo_path, &args.worktree_path, Some(&args.branch))
+            .map_err(|e| fail("register_failed", e))?;
+    } else if target.symlink_metadata().is_ok() {
+        return Err(fail(
+            "dir_exists",
+            format!("{} already exists", args.worktree_path),
+        ));
     }
 
-    if args.existing_branch {
+    if !resume && args.existing_branch {
         let list = list_worktrees_cli(&repo_path)
             .await
             .map_err(|e| fail("unknown", e))?;
@@ -647,22 +729,7 @@ async fn run_create(
         } else {
             vec!["worktree", "add", &args.worktree_path, &args.branch]
         };
-        let (out, cancelled) = run_git(&repo_path, &add_args, Some(cancel))
-            .await
-            .map_err(|e| fail("unknown", e))?;
-        if cancelled {
-            cleanup_partial_add(&repo_path, &target).await;
-            return Err(fail("canceled", String::new()));
-        }
-        if !out.status.success() {
-            cleanup_partial_add(&repo_path, &target).await;
-            let kind = if out.stderr.contains("already checked out") {
-                "branch_checked_out"
-            } else {
-                "add_failed"
-            };
-            return Err(fail(kind, summarize_stderr(&out.stderr)));
-        }
+        add_checkout(&repo_path, &add_args, cancel).await?;
         ensure_push_auto_setup(&repo_path).await;
     }
 
@@ -672,8 +739,17 @@ async fn run_create(
     // A resumed directory is left on disk (the user may be mid-repair) but is
     // still not registered until it holds files.
     if worktree_is_empty_checkout(&target) {
-        if !resume {
-            cleanup_partial_add(&repo_path, &target).await;
+        if !resume
+            && validate_linked_checkout(&args.repo_path, &args.worktree_path, Some(&args.branch))
+                .is_ok()
+        {
+            // Successful, verified add only. Let Git refuse a changed checkout.
+            let _ = run_git(
+                &repo_path,
+                &["worktree", "remove", &args.worktree_path],
+                None,
+            )
+            .await;
         }
         return Err(fail(
             "sparse_checkout_empty",
@@ -688,6 +764,14 @@ async fn run_create(
     // ---- register ----------------------------------------------------------
     if let Some(db) = db {
         emit_progress(app, creation_id, "register", None, None, None);
+        let registration = Registration::capture(args)
+            .ok_or_else(|| fail("register_failed", "WORKTREE_CHANGED"))?;
+        if recovery
+            .as_ref()
+            .is_some_and(|original| original != &registration)
+        {
+            return Err(fail("register_failed", "WORKTREE_CHANGED"));
+        }
         let mut meta = serde_json::Map::new();
         meta.insert("branch".into(), args.branch.clone().into());
         if let Some(base) = &args.base_ref {
@@ -695,12 +779,8 @@ async fn run_create(
         }
         if let Some(number) = args.pr_number {
             meta.insert("prNumber".into(), number.into());
-        } else if let Ok(oid) =
-            git2::Repository::open(&target).and_then(|checkout| checkout.refname_to_id("HEAD"))
-        {
-            // Capture the actual checkout at creation, not the parent HEAD
-            // or a base ref that can move before the MCP client reads it.
-            meta.insert("baseCommit".into(), oid.to_string().into());
+        } else {
+            meta.insert("baseCommit".into(), registration.head.to_string().into());
         }
         if let Some(title) = &args.pr_title {
             meta.insert("prTitle".into(), title.clone().into());
@@ -709,16 +789,18 @@ async fn run_create(
             meta.insert("prUrl".into(), url.clone().into());
         }
         let meta = serde_json::json!({ "worktree": serde_json::Value::Object(meta) });
-        crate::history::reader::upsert_workspace(
+        if let Err(error) = crate::history::reader::attach_worktree(
             db,
             &args.worktree_path,
             Some(meta),
-            Some("worktree".to_string()),
-            Some(args.parent_workspace_id.clone()),
-        )
-        // The worktree exists on disk now; only the sidebar row is missing.
-        // A retry hits the resume path above and lands here again.
-        .map_err(|e| fail("register_failed", e))?;
+            args.parent_workspace_id.clone(),
+        ) {
+            registration.remember();
+            return Err(fail("register_failed", error));
+        }
+        UNREGISTERED
+            .lock()
+            .retain(|item| item.args.worktree_path != args.worktree_path);
     }
 
     Ok(())
@@ -775,67 +857,77 @@ pub fn git_worktree_create_cancel(
     state.worktree_creations.cancel(&creation_id)
 }
 
+pub mod removal;
+use removal::git_worktree_removal_status;
+
 #[tauri::command]
 pub async fn git_worktree_remove(
     repo_path: String,
     worktree_path: String,
     branch: Option<String>,
     delete_branch: bool,
+    reviewed_revision: Option<String>,
 ) -> Result<WorktreeRemoveResult, String> {
     let repo = PathBuf::from(&repo_path);
-    // git resolves a relative path against `-C repo`, the fallbacks below
-    // against the process CWD: refuse the ambiguity outright.
+    // Git and the filesystem would resolve relative paths against different roots.
     if !Path::new(&worktree_path).is_absolute() {
         return Err(format!("worktree path must be absolute: {worktree_path}"));
     }
-    // Only the common dir is kept: git2::Repository is not Send, so the
-    // handle must not live across the awaits below.
-    let common_dir = crate::git::open_repo(&repo_path)?.commondir().to_path_buf();
-
-    let mut orphan_directory = false;
-    let (out, _) = run_git(
-        &repo,
-        &["worktree", "remove", "--force", &worktree_path],
-        None,
-    )
-    .await?;
-    if !out.status.success() {
-        // Orphan: git lost the registration (manually pruned, moved). Drop
-        // the directory ourselves and reconcile the registry — but only when
-        // it provably was a linked worktree of THIS repo. Anything else
-        // (locked tree, main checkout, an arbitrary directory a caller passed
-        // in) keeps git's refusal instead of a recursive delete.
-        let dir = Path::new(&worktree_path);
-        if is_orphan_worktree_dir(&repo, &common_dir, dir).await {
-            tokio::fs::remove_dir_all(&worktree_path)
-                .await
-                .map_err(|e| format!("remove {}: {e}", worktree_path))?;
-        } else if is_plain_dir(dir) && !dir.join(".git").exists() {
-            // --force already dropped the .git file and the registration but
-            // could not remove a busy root (Windows: a terminal's cwd). On
-            // retry only an EMPTY leftover goes — remove_dir is not recursive.
-            tokio::fs::remove_dir(dir)
-                .await
-                .map_err(|_| summarize_stderr(&out.stderr))?;
-        } else {
-            return Err(summarize_stderr(&out.stderr));
+    let target = Path::new(&worktree_path);
+    let _lease = TargetLease::acquire(target).map_err(|_| "WORKTREE_CHANGED")?;
+    // A missing link cannot prove ownership, even for an empty directory.
+    let check = git_worktree_removal_status(repo_path.clone(), worktree_path.clone()).await?;
+    if !check.head_saved
+        || branch.as_ref().is_some_and(|b| b != &check.status.branch)
+        || reviewed_revision
+            .as_ref()
+            .is_some_and(|r| r != &check.revision)
+        || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
+    {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    // Legacy callers and plugins cannot consent to discarding unseen edits.
+    // Clean checkouts also keep Git's last-moment dirty-tree guard.
+    let mut args = vec!["worktree", "remove"];
+    if check.dirty() {
+        if reviewed_revision.is_none() {
+            return Err("WORKTREE_CHANGED".into());
         }
-        let _ = run_git(&repo, &["worktree", "prune"], None).await;
-        orphan_directory = true;
+        args.push("--force");
+    }
+    args.push(&worktree_path);
+    let (out, _) = run_git(&repo, &args, None).await?;
+    if !out.status.success() {
+        return Err(summarize_stderr(&out.stderr));
     }
 
     let mut branch_deleted = false;
     let mut branch_kept_reason = None;
     if delete_branch {
         if let Some(branch) = branch.as_deref().filter(|b| !b.trim().is_empty()) {
+            let still_reviewed = || {
+                crate::git::open_repo(&repo_path)
+                    .ok()
+                    .and_then(|repo| repo.refname_to_id(&format!("refs/heads/{branch}")).ok())
+                    .is_some_and(|oid| oid.to_string() == check.head)
+            };
+            if !still_reviewed() {
+                return Ok(WorktreeRemoveResult {
+                    orphan_directory: false,
+                    branch_deleted: false,
+                    branch_kept_reason: Some("unknown"),
+                });
+            }
             // Conservative first: -d refuses unmerged branches. The user
             // explicitly opted into deletion after seeing the merged check,
             // so a refusal is followed by -D.
-            let (soft, _) = run_git(&repo, &["branch", "-d", branch], None).await?;
+            let (soft, _) = run_git(&repo, &["branch", "-d", "--", branch], None).await?;
             if soft.status.success() {
                 branch_deleted = true;
+            } else if !still_reviewed() {
+                branch_kept_reason = Some("unknown");
             } else {
-                let (hard, _) = run_git(&repo, &["branch", "-D", branch], None).await?;
+                let (hard, _) = run_git(&repo, &["branch", "-D", "--", branch], None).await?;
                 if hard.status.success() {
                     branch_deleted = true;
                 } else {
@@ -852,15 +944,13 @@ pub async fn git_worktree_remove(
     }
 
     Ok(WorktreeRemoveResult {
-        orphan_directory,
+        orphan_directory: false,
         branch_deleted,
         branch_kept_reason,
     })
 }
 
-/// Canonical form of a path that may not exist (a pruned worktree's gitdir):
-/// canonicalize the deepest existing ancestor, re-append the rest. Keeps
-/// /var vs /private/var style symlinks from defeating prefix checks.
+/// Use the same key before and after Git creates the worktree directory.
 fn canonical_lossy(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
@@ -881,8 +971,7 @@ fn canonical_lossy(path: &Path) -> PathBuf {
     }
 }
 
-/// Lexically drop `.` / `..` so a gitdir like `<common>/worktrees/../..`
-/// cannot climb out of the worktrees directory.
+/// Resolve dot segments in the not-yet-created part of a target path.
 fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
@@ -897,80 +986,10 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-/// The `gitdir:` target of a linked worktree's `.git` FILE (the main
-/// checkout has a `.git` directory, which never qualifies).
-fn worktree_gitdir(dir: &Path) -> Option<PathBuf> {
-    let dot_git = dir.join(".git");
-    if !std::fs::symlink_metadata(&dot_git).ok()?.is_file() {
-        return None;
-    }
-    let text = std::fs::read_to_string(&dot_git).ok()?;
-    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let target = Path::new(target);
-    Some(if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        dir.join(target)
-    })
-}
-
-/// A real directory, not a symlink to one.
 fn is_plain_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir)
         .map(|m| m.is_dir())
         .unwrap_or(false)
-}
-
-/// Recursive-delete gate for git_worktree_remove's orphan fallback. True only
-/// when `dir` is a directory that git no longer lists for this repo, is not
-/// the repo itself or one of its ancestors, and whose `.git` file points to
-/// exactly `<common_dir>/worktrees/<name>` while that admin directory is gone
-/// — i.e. a linked worktree of this repo whose registration was lost.
-async fn is_orphan_worktree_dir(repo: &Path, common_dir: &Path, dir: &Path) -> bool {
-    if !is_plain_dir(dir) {
-        return false;
-    }
-    let dir_real = canonical_lossy(dir);
-    if canonical_lossy(repo).starts_with(&dir_real)
-        || canonical_lossy(common_dir).starts_with(&dir_real)
-    {
-        return false;
-    }
-    // Still registered (locked, main, or a real git failure): not an orphan.
-    match list_worktrees_cli(repo).await {
-        Ok(list)
-            if list
-                .iter()
-                .any(|w| same_path(&w.path, &dir.to_string_lossy())) =>
-        {
-            return false
-        }
-        Ok(_) => {}
-        Err(_) => return false,
-    }
-    let Some(gitdir) = worktree_gitdir(dir) else {
-        return false;
-    };
-    let worktrees = canonical_lossy(&common_dir.join("worktrees"));
-    let gitdir = normalize_lexically(&canonical_lossy(&gitdir));
-    // Exactly one level below worktrees/: deeper paths are submodule gitdirs
-    // (<common>/worktrees/<wt>/modules/<sub>) of a possibly locked worktree.
-    let Ok(rel) = gitdir.strip_prefix(&worktrees) else {
-        return false;
-    };
-    let mut parts = rel.components();
-    if !matches!(
-        (parts.next(), parts.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    ) {
-        return false;
-    }
-    // An admin dir that still exists means git still tracks this tree under
-    // another path (moved / remounted, maybe locked): not lost, not ours.
-    !gitdir.exists()
 }
 
 /// Whether `branch`'s tip is an ancestor of `base` (i.e. fully merged).
@@ -1417,6 +1436,7 @@ mod tests {
             target.to_string_lossy().into_owned(),
             Some("feat-x".to_string()),
             true,
+            None,
         )
         .await
         .unwrap();
@@ -1581,7 +1601,214 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resume_skips_git_steps_when_worktree_already_exists() {
+    async fn losing_add_never_removes_the_winner_or_its_untracked_files() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        init_repo(&root);
+        let target = scratch.join("fix-a");
+        let lease = TargetLease::acquire(&target).unwrap();
+        assert!(TargetLease::acquire(&root.join("../fix-a")).is_err());
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(TargetLease::acquire(&scratch.join("Fix-A")).is_err());
+        // An external client does not participate in our in-memory lock.
+        let path = target.to_str().unwrap();
+        let (out, _) = run_git(&root, &["worktree", "add", "-b", "fix-a", path], None)
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        std::fs::write(target.join("untracked"), "preserve").unwrap();
+        let result = add_checkout(
+            &root,
+            &["worktree", "add", "-b", "fix/a", path],
+            &cancel_handle(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind, "add_failed");
+        assert_eq!(
+            std::fs::read_to_string(target.join("untracked")).unwrap(),
+            "preserve"
+        );
+        assert_eq!(list_worktrees_cli(&root).await.unwrap().len(), 2);
+        drop(lease);
+        assert!(TargetLease::acquire(&target).is_ok());
+    }
+
+    #[tokio::test]
+    async fn registration_retry_only_reuses_our_unregistered_checkout() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        let repo = init_repo(&root);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let parent =
+            crate::history::reader::upsert_workspace(&db, root.to_str().unwrap(), None, None, None)
+                .unwrap();
+        for existing in [false, true] {
+            let branch = if existing { "topic" } else { "fresh" };
+            if existing {
+                repo.branch(
+                    branch,
+                    &repo.head().unwrap().peel_to_commit().unwrap(),
+                    false,
+                )
+                .unwrap();
+            }
+            let target = scratch.join(branch);
+            let mut args = create_args(&root, branch, &target);
+            args.existing_branch = existing;
+            if existing {
+                args.base_ref = None;
+            }
+            args.parent_workspace_id = parent.id.clone();
+            db.0.lock()
+                .execute_batch(
+                    "CREATE TRIGGER refuse_child BEFORE INSERT ON workspaces
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+            let err = run_create(None, Some(&db), "first", &args, &cancel_handle())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, "register_failed");
+            db.0.lock()
+                .execute_batch("DROP TRIGGER refuse_child")
+                .unwrap();
+            std::fs::write(target.join("untracked"), "keep").unwrap();
+            run_create(None, Some(&db), "retry", &args, &cancel_handle())
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(target.join("untracked")).unwrap(),
+                "keep"
+            );
+            let rows = crate::history::reader::list_workspaces_from(&db).unwrap();
+            assert_eq!(
+                rows.iter().filter(|w| w.path == args.worktree_path).count(),
+                1
+            );
+            assert!(
+                run_create(None, Some(&db), "again", &args, &cancel_handle())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_checks_the_reviewed_revision_and_requires_consent_to_discard_changes() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        init_repo(&root);
+        let target = scratch.join("review");
+        let args = create_args(&root, "review", &target);
+        run_create(None, None, "create", &args, &cancel_handle())
+            .await
+            .unwrap();
+        let inspect =
+            || git_worktree_removal_status(args.repo_path.clone(), args.worktree_path.clone());
+        let remove = |review| {
+            git_worktree_remove(
+                args.repo_path.clone(),
+                args.worktree_path.clone(),
+                Some("review".into()),
+                false,
+                review,
+            )
+        };
+        let clean = inspect().await.unwrap();
+        std::fs::write(target.join("notes"), "first").unwrap();
+        assert!(remove(Some(clean.revision)).await.is_err());
+        assert!(remove(None).await.is_err());
+        let dirty = inspect().await.unwrap();
+        std::fs::write(target.join("notes"), "updated").unwrap();
+        assert!(remove(Some(dirty.revision)).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("notes")).unwrap(),
+            "updated"
+        );
+        remove(Some(inspect().await.unwrap().revision))
+            .await
+            .unwrap();
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn removal_never_accepts_a_partial_status_during_a_merge_conflict() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        let repo = init_repo(&root);
+        let target = scratch.join("conflict");
+        let args = create_args(&root, "conflict", &target);
+        run_create(None, None, "create", &args, &cancel_handle())
+            .await
+            .unwrap();
+        let linked = git2::Repository::open(&target).unwrap();
+        commit_file(&linked, &target, "init.txt", "local\n");
+        let incoming = commit_file(&repo, &root, "init.txt", "upstream\n");
+        linked
+            .merge(
+                &[&linked.find_annotated_commit(incoming).unwrap()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(linked.index().unwrap().has_conflicts());
+        std::fs::write(target.join("untracked"), "also visible").unwrap();
+        assert!(
+            git_worktree_removal_status(args.repo_path, args.worktree_path)
+                .await
+                .is_err()
+        );
+        assert!(target.join("init.txt").is_file());
+    }
+
+    #[tokio::test]
+    async fn detached_commit_must_have_a_durable_ref_before_removal() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        let repo = init_repo(&root);
+        let target = scratch.join("detached");
+        let (out, _) = run_git(
+            &root,
+            &["worktree", "add", "--detach", target.to_str().unwrap()],
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(out.status.success());
+        let before = git_worktree_removal_status(
+            root.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before.status.branch, "HEAD");
+        assert!(before.head_saved);
+        let oid = commit_file(
+            &git2::Repository::open(&target).unwrap(),
+            &target,
+            "saved.txt",
+            "local",
+        );
+        assert!(remove_path(&root, &target).await.is_err());
+        assert!(target.join("saved.txt").exists());
+        repo.branch("saved", &repo.find_commit(oid).unwrap(), false)
+            .unwrap();
+        assert!(git_worktree_remove(
+            root.to_string_lossy().into_owned(),
+            target.to_string_lossy().into_owned(),
+            None,
+            false,
+            Some(before.revision)
+        )
+        .await
+        .is_err());
+        assert!(target.join("saved.txt").exists());
+        remove_path(&root, &target).await.unwrap();
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn successful_create_is_not_a_registration_retry() {
         let scratch = Scratch::new();
         let repo_dir = scratch.join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1592,8 +1819,7 @@ mod tests {
         run_create(None, None, "t9", &args, &cancel_handle())
             .await
             .unwrap();
-        // Second run with the branch now existing must not fail on
-        // branch_exists: the directory is recognized as our own worktree.
+        // No failed registration was recorded. An unrelated caller cannot claim it.
         let err = run_create(None, None, "t10", &args, &cancel_handle())
             .await
             .unwrap_err();
@@ -1601,7 +1827,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_directory_remove_falls_back_to_prune() {
+    async fn lost_registration_cannot_authorize_recursive_deletion() {
         let scratch = Scratch::new();
         let repo_dir = scratch.join("repo");
         std::fs::create_dir_all(&repo_dir).unwrap();
@@ -1621,17 +1847,21 @@ mod tests {
             let _ = std::fs::remove_dir_all(entry.path());
         }
 
+        std::fs::write(target.join("untracked"), "local").unwrap();
         let result = git_worktree_remove(
             repo_dir.to_string_lossy().into_owned(),
             target.to_string_lossy().into_owned(),
             Some("orphan-branch".to_string()),
             false,
+            None,
         )
-        .await
-        .unwrap();
-        assert!(result.orphan_directory);
-        assert!(!result.branch_deleted);
-        assert!(!target.exists());
+        .await;
+        assert!(result.is_err());
+        assert!(target.join("init.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("untracked")).unwrap(),
+            "local"
+        );
     }
 
     async fn remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRemoveResult, String> {
@@ -1640,6 +1870,7 @@ mod tests {
             target.to_string_lossy().into_owned(),
             None,
             false,
+            None,
         )
         .await
     }
@@ -1797,7 +2028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn leftover_empty_directory_without_git_is_cleaned_up() {
+    async fn even_an_empty_directory_without_a_git_link_is_preserved() {
         // Windows：--force 已删掉 .git 与登记，但根目录被终端占用没删掉；重试时目录是空的。
         let scratch = Scratch::new();
         let repo_dir = scratch.join("repo");
@@ -1806,9 +2037,8 @@ mod tests {
         let leftover = scratch.join("wt-leftover");
         std::fs::create_dir_all(&leftover).unwrap();
 
-        let result = remove_path(&repo_dir, &leftover).await.unwrap();
-        assert!(result.orphan_directory);
-        assert!(!leftover.exists());
+        assert!(remove_path(&repo_dir, &leftover).await.is_err());
+        assert!(leftover.is_dir());
     }
 
     #[tokio::test]
@@ -1823,6 +2053,7 @@ mod tests {
             "some/relative/dir".to_string(),
             None,
             false,
+            None,
         )
         .await
         .unwrap_err();

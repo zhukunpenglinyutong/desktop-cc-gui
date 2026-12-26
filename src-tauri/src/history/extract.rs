@@ -425,6 +425,13 @@ fn try_collect_session(
         if let (Some(kind), Some(id)) = (row.codex_tool, &row.tool_call_id) {
             let key = (row.request_scope, kind, id.clone());
             let call = calls.entry(key).or_insert_with(CodexCall::default);
+            if row.role == "__codex_file_change__" {
+                if call.file_change.is_some() && call.file_change != row.result {
+                    call.conflicting_changes = true;
+                }
+                call.file_change = row.result.take();
+                return;
+            }
             if row.role == "__tool_result__" {
                 if call.output.is_none() {
                     call.output = row.result.take();
@@ -438,8 +445,23 @@ fn try_collect_session(
         rows.push(row);
     })?;
     for call in calls.into_values() {
-        if let (false, Some(index), Some(result)) = (call.ambiguous, call.row, call.output) {
-            let row = &mut rows[index];
+        let (false, Some(index)) = (call.ambiguous, call.row) else {
+            continue;
+        };
+        let row = &mut rows[index];
+        if row.text == "exec_command" && !call.conflicting_changes {
+            if let Some(mut change) = call.file_change {
+                // The CLI can execute a patch through exec_command. Only the
+                // matching structured receipt proves this was a file change.
+                row.text = "apply_patch".into();
+                if let Some(output) = call.output {
+                    change["output"] = output;
+                }
+                row.result = Some(change);
+                continue;
+            }
+        }
+        if let Some(result) = call.output {
             row.todos = crate::engine::parse_todo_result(&row.text, &result);
             row.result = Some(result);
         }
@@ -847,6 +869,8 @@ struct CodexCall {
     row: Option<usize>,
     ambiguous: bool,
     output: Option<Value>,
+    file_change: Option<Value>,
+    conflicting_changes: bool,
 }
 
 /// One extracted row from a native session line.
@@ -3744,6 +3768,49 @@ mod tests {
             "payload": {"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "hidden"}]}
         });
         assert!(extract_codex_line(&encrypted, ImageMode::Collect).is_empty());
+    }
+
+    #[test]
+    fn codex_exec_patch_uses_only_matching_structured_file_changes() {
+        use serde_json::json;
+        for (turn, status, expected) in [
+            ("this", "completed", Some(1)),
+            ("this", "declined", Some(0)),
+            ("other", "completed", None),
+        ] {
+            let log = [
+                json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"this"}}),
+                json!({"type":"response_item","payload":{"type":"function_call","name":"exec_command",
+                       "call_id":"patch","arguments":"{\"cmd\":\"apply_patch <<'PATCH'\"}"}}),
+                json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":turn,
+                       "item":{"type":"FileChange","id":"patch","status":status,
+                       "changes":{"/work/marker.txt":{"type":"add","content":"marker\n"}}}}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output",
+                       "call_id":"patch","output":"Success. Updated the following files:\nA bogus.txt\n"}}),
+            ].map(|v| v.to_string()).join("\n");
+            let rows = collect_session(
+                std::io::Cursor::new(log),
+                &extractor_for("codex", ImageMode::Collect),
+                &HashSet::new(),
+            )
+            .messages;
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.args.as_ref().unwrap()["cmd"], "apply_patch <<'PATCH'");
+            let result = row.result.as_ref().unwrap();
+            if let Some(n) = expected {
+                assert_eq!(row.text, "apply_patch");
+                let files = result["details"]["perFileResults"].as_array().unwrap();
+                assert_eq!(files.len(), n);
+                if n > 0 {
+                    assert_eq!(files[0]["path"], "/work/marker.txt");
+                }
+                assert!(result["output"].as_str().unwrap().contains("bogus.txt"));
+            } else {
+                assert_eq!(row.text, "exec_command");
+                assert!(result.is_string());
+            }
+        }
     }
 
     #[test]

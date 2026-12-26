@@ -105,6 +105,7 @@ interface WorktreeStore {
     repoPath: string;
     branch: string | null;
     deleteBranch: boolean;
+    reviewedRevision?: string;
     silent?: boolean;
     onResult?: (
       outcome: { ok: true; value: WorktreeRemoveResult } | { ok: false; error: unknown },
@@ -170,7 +171,7 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
 
     gitByParent: {},
 
-    remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, silent, onResult }) => {
+    remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult }) => {
       void (async () => {
         const [{ useChatStore }, { useTerminalStore }, i18n] = await Promise.all([
           import("@/features/chat/store"),
@@ -178,7 +179,10 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
           import("@/lib/i18n"),
         ]);
         try {
-          const result = await ipc.gitWorktreeRemove(repoPath, worktreePath, branch, deleteBranch);
+          const result = await ipc.gitWorktreeRemove(
+            repoPath, worktreePath, branch, deleteBranch,
+            ...(reviewedRevision ? [reviewedRevision] : []),
+          );
           useTerminalStore.getState().removeWorkspace(worktreePath);
           await useChatStore.getState().removeWorkspace(workspaceId);
           // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
@@ -192,7 +196,9 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
           if (notes.length > 0 && !silent) useChatStore.setState({ actionError: notes.join(" ") });
           onResult?.({ ok: true, value: result });
         } catch (error) {
-          if (!silent) useChatStore.setState({ actionError: String(error) });
+          if (!silent) useChatStore.setState({
+            actionError: error === "WORKTREE_CHANGED" ? i18n.default.t("worktree.deleteChanged") : String(error),
+          });
           onResult?.({ ok: false, error });
         }
       })();

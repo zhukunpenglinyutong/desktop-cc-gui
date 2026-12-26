@@ -10,6 +10,7 @@ import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/a
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { copyText } from "@/lib/clipboard";
 import { errorText } from "@/lib/errors";
+import { isCompressedCodexSession } from "@/lib/session-file";
 import { ipc, worktreeMetaOf, type SessionMeta, type Workspace } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
@@ -343,6 +344,10 @@ export function useChatSidebar({
           });
         } else if (action === "edit") {
           if (session.engine === "agy") return;
+          if (isCompressedCodexSession(session)) {
+            useChatStore.setState({ actionError: t("chat.sessionEditCompressed") });
+            return;
+          }
           const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
           const state = useChatStore.getState();
           if (state.streamingByKey[key] || state.bySession[key]?.streaming) {

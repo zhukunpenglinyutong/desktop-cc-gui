@@ -659,6 +659,7 @@ pub fn run() {
             git_worktree::git_worktree_list,
             git_worktree::git_worktree_create,
             git_worktree::git_worktree_create_cancel,
+            git_worktree::removal::git_worktree_removal_status,
             git_worktree::git_worktree_remove,
             git_worktree::git_branch_merged,
             git_worktree::git_resolve_pr,

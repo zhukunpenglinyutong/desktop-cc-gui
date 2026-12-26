@@ -1515,6 +1515,38 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     expect(session).toMatchObject({ streaming: false, loading: false, error: "session failed" });
   });
 
+  it.each(["early", "late", "declined", "output"])("joins exec_command FileChange receipts once (%s)", async (order) => {
+    const event = { engine: "codex", sessionId: "exec-patch-" + order, runId: "exec-patch-run-" + order };
+    const page = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(page.promise);
+    const loading = useChatStore.getState().selectSession(event.engine, event.sessionId, WS);
+    const start = { role: "tool", text: "apply_patch", toolCallId: "codex:file:patch:0", args: { path: "marker.txt" } };
+    const receipt = { ...start, patch: true, result: { status: "completed", details: { path: "marker.txt" } } };
+    let seq = 0;
+    function send(data: typeof start) {
+      handleEngineEvents([{ ...event, seq: ++seq, kind: "message", data }], engineDeps());
+    }
+    if (order === "early") send(start);
+    const declined = order === "declined";
+    const result = declined ? { status: "declined", isError: true, details: { perFileResults: [] } }
+      : order === "output" ? "archived command output" : undefined;
+    page.resolve({ messages: [
+      { role: "user", text: "edit", ts: null, seq: 1 },
+      { role: "tool", text: declined ? "apply_patch" : "exec_command", args: { cmd: "apply_patch <<'PATCH'" },
+        toolCallId: "patch", ts: null, seq: 2, result },
+    ], nextBefore: null, subagentHistory: [] });
+    await loading;
+    if (order !== "early") send(start);
+    send(receipt);
+    send(receipt);
+    const rows = useChatStore.getState().bySession["codex/" + event.sessionId].messages;
+    expect(rows).toHaveLength(2);
+    expect(rows[1]).toMatchObject({ text: "apply_patch", args: { cmd: "apply_patch <<'PATCH'" } });
+    expect(deriveEditedFiles(rows, WS)).toEqual(declined ? [] : ["marker.txt"]);
+    if (order === "output") expect(rows[1].result).toMatchObject({ output: result });
+    runRouting.delete(event.runId);
+  });
+
   it.each(["starts", "receipts", "late", "interleaved"])(
     "reconciles one Codex patch with its per-file updates (%s)", async (order) => {
       const event = { engine: "codex", sessionId: "patch-" + order, runId: "patch-run-" + order };

@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { sessionMenuRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
+import type { SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { useWorktreeStore } from "@/features/worktree/store";
 import { AiChatSidebar } from "./ai-chat-sidebar";
@@ -39,7 +40,7 @@ let root: Root;
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
-  useChatStore.setState({ workspaces: [], archivedWorkspaces: [], actionError: null });
+  useChatStore.setState({ workspaces: [], archivedWorkspaces: [], sessions: [], actionError: null });
   useWorktreeStore.setState({ collapsedGroups: {} });
   localStorage.clear();
   node = document.createElement("div");
@@ -453,6 +454,27 @@ it("keeps hover actions to pin / rename / delete (archive is context-menu only)"
   const menu = openMenu();
   await act(async () => menuItem(menu, "chat.archiveSession").click());
   expect(onThreadAction).toHaveBeenCalledWith("claude/hover-1", "archive");
+});
+
+it.each([false, true])("explains why a compressed Codex session is read-only (remote=%s)", async (remote) => {
+  const onThreadAction = vi.fn();
+  useChatStore.setState({ sessions: [{
+    sessionId: "compressed", engine: "codex", remote,
+    filePath: remote ? "" : "/sessions/one.jsonl.zst",
+    remotePath: remote ? "/archived_sessions/one.jsonl.zst" : undefined,
+  } as SessionMeta] });
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={[{ id: "a", label: "a", defaultOpen: true, threads: [{ id: "codex/compressed", label: "compressed session", time: "1m" }] }]}
+      onThreadAction={onThreadAction}
+    />,
+  ));
+  await rightClick(threadRow("compressed session"));
+  const edit = menuItem(openMenu(), "chat.editSession") as HTMLButtonElement;
+  expect(edit.disabled).toBe(true);
+  expect(edit.title).toBe("chat.sessionEditCompressed");
+  await act(async () => edit.click());
+  expect(onThreadAction).not.toHaveBeenCalled();
 });
 
 it("hides agy editing but keeps Refresh rendering actionable", async () => {

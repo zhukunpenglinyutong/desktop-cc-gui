@@ -31,6 +31,21 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
         let payload = &value["payload"];
         match type_str(value) {
             "event_msg" => match type_str(payload) {
+                "item_completed"
+                    if images == ImageMode::Collect
+                        && turn.get() == Turn::Native
+                        && type_str(&payload["item"]) == "FileChange" =>
+                {
+                    let scope = compact.borrow();
+                    if scope.turn_id.is_none()
+                        || scope.turn_id.as_deref() != payload["turn_id"].as_str()
+                    {
+                        return vec![];
+                    }
+                    return file_change(&payload["item"], scope.request_scope)
+                        .into_iter()
+                        .collect();
+                }
                 "task_started" => {
                     let imported = payload["turn_id"]
                         .as_str()
@@ -55,6 +70,36 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
         compact
             .borrow_mut()
             .observe(value, extract_codex_line(value, images), turn.get())
+    })
+}
+
+// Only supply a receipt to the scoped call matcher. Never emit a second
+// history message or infer a successful edit from shell output.
+fn file_change(item: &Value, request_scope: usize) -> Option<LineRow> {
+    let id = crate::engine::tool_call_identity(item["id"].as_str())?;
+    let status = item["status"].as_str()?;
+    let mut files = Vec::new();
+    if status == "completed" {
+        for (path, change) in item["changes"].as_object()? {
+            if path.trim().is_empty() || !matches!(type_str(change), "add" | "update" | "delete") {
+                continue;
+            }
+            let mut file = json!({ "path": path, "status": "completed" });
+            if let Some(diff) = change["unified_diff"].as_str() {
+                file["diff"] = json!(diff);
+            }
+            files.push(file);
+        }
+    }
+    Some(LineRow {
+        request_scope,
+        codex_tool: Some(super::CodexTool::Function),
+        tool_call_id: Some(id),
+        result: Some(json!({
+            "status": status, "isError": status != "completed",
+            "details": {"perFileResults": files}
+        })),
+        ..LineRow::new("__codex_file_change__", String::new(), None)
     })
 }
 
