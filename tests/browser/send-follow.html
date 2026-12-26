@@ -1,0 +1,14 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Send and follow</title></head>
+<body><main id="fixture"></main><output>Running…</output>
+<script type="module">
+  // Isolate draft/history writes and settings listeners before importing the app.
+  if ("__TAURI_INTERNALS__" in window) throw new Error("Open this fixture in a browser");
+  for (const name of ["localStorage", "sessionStorage"]) {
+    Object.defineProperty(window, name, { value: { getItem: () => null, setItem() {}, removeItem() {} } });
+  }
+  window.WebSocket = class { static CONNECTING = 0; readyState = 0; };
+  import("./send-follow.tsx").catch(error => {
+    document.querySelector("output").textContent = "FAIL " + error;
+  });
+</script></body></html>

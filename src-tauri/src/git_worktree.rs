@@ -449,7 +449,7 @@ fn worktree_is_empty_checkout(path: &Path) -> bool {
 /// / AppState needed: pass None to skip event emission and registration).
 async fn run_create(
     app: Option<&tauri::AppHandle>,
-    state: Option<&crate::AppState>,
+    db: Option<&crate::db::Db>,
     creation_id: &str,
     args: &WorktreeCreateArgs,
     cancel: &Arc<CreationCancel>,
@@ -536,6 +536,16 @@ async fn run_create(
     check_cancel(cancel)?;
 
     // ---- fetch -------------------------------------------------------------
+    let new_branch_base = if !resume && !args.existing_branch && args.pr_number.is_none() {
+        Some(
+            args.base_ref
+                .as_deref()
+                .filter(|b| !b.trim().is_empty())
+                .ok_or_else(|| fail("invalid_args", "base_ref is required for a new branch"))?,
+        )
+    } else {
+        None
+    };
     if let Some(number) = args.pr_number.filter(|_| !resume) {
         let detail = format!("pull/{number}/head");
         emit_progress(app, creation_id, "fetch", Some(detail), None, None);
@@ -554,12 +564,7 @@ async fn run_create(
             };
             return Err(fail(kind, summarize_stderr(&out.stderr)));
         }
-    } else if !args.existing_branch && !resume {
-        let base = args
-            .base_ref
-            .as_deref()
-            .filter(|b| !b.trim().is_empty())
-            .ok_or_else(|| fail("invalid_args", "base_ref is required for a new branch"))?;
+    } else if let Some(base) = new_branch_base {
         // Refresh the remote-tracking base when there is one; a failed fetch
         // only blocks creation when the base doesn't resolve locally at all.
         if let Some((remote, rest)) = split_remote(&repo, base) {
@@ -590,9 +595,7 @@ async fn run_create(
     // ---- add ---------------------------------------------------------------
     if !resume {
         emit_progress(app, creation_id, "add", Some(args.branch.clone()), None, None);
-        let add_args: Vec<&str> = if args.existing_branch || args.pr_number.is_some() {
-            vec!["worktree", "add", &args.worktree_path, &args.branch]
-        } else {
+        let add_args: Vec<&str> = if let Some(base) = new_branch_base {
             vec![
                 "worktree",
                 "add",
@@ -600,8 +603,10 @@ async fn run_create(
                 "-b",
                 &args.branch,
                 &args.worktree_path,
-                args.base_ref.as_deref().unwrap_or("HEAD"),
+                base,
             ]
+        } else {
+            vec!["worktree", "add", &args.worktree_path, &args.branch]
         };
         let (out, cancelled) = run_git(&repo_path, &add_args, Some(cancel))
             .await
@@ -642,7 +647,7 @@ async fn run_create(
     check_cancel(cancel)?;
 
     // ---- register ----------------------------------------------------------
-    if let Some(state) = state {
+    if let Some(db) = db {
         emit_progress(app, creation_id, "register", None, None, None);
         let mut meta = serde_json::Map::new();
         meta.insert("branch".into(), args.branch.clone().into());
@@ -651,6 +656,12 @@ async fn run_create(
         }
         if let Some(number) = args.pr_number {
             meta.insert("prNumber".into(), number.into());
+        } else if let Ok(oid) =
+            git2::Repository::open(&target).and_then(|checkout| checkout.refname_to_id("HEAD"))
+        {
+            // Capture the actual checkout at creation, not the parent HEAD
+            // or a base ref that can move before the MCP client reads it.
+            meta.insert("baseCommit".into(), oid.to_string().into());
         }
         if let Some(title) = &args.pr_title {
             meta.insert("prTitle".into(), title.clone().into());
@@ -659,9 +670,8 @@ async fn run_create(
             meta.insert("prUrl".into(), url.clone().into());
         }
         let meta = serde_json::json!({ "worktree": serde_json::Value::Object(meta) });
-        crate::history::reader::add_workspace_inner(
-            &state.db,
-            &state.sink,
+        crate::history::reader::upsert_workspace(
+            db,
             &args.worktree_path,
             Some(meta),
             Some("worktree".to_string()),
@@ -672,7 +682,6 @@ async fn run_create(
         .map_err(|e| fail("register_failed", e))?;
     }
 
-    emit_progress(app, creation_id, "done", None, None, None);
     Ok(())
 }
 
@@ -698,10 +707,14 @@ pub async fn git_worktree_create(
         return Err("empty creation_id".to_string());
     }
     let cancel = state.worktree_creations.register(&id);
-    let result = run_create(Some(&app), Some(&state), &id, &args, &cancel).await;
+    let result = run_create(Some(&app), Some(&state.db), &id, &args, &cancel).await;
     state.worktree_creations.finish(&id);
     match result {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            crate::history::scanner::spawn_scan(Arc::clone(&state.db), Arc::clone(&state.sink));
+            emit_progress(Some(&app), &id, "done", None, None, None);
+            Ok(())
+        }
         Err(f) if f.kind == "canceled" => {
             emit_progress(Some(&app), &id, "canceled", None, None, None);
             Ok(())
@@ -1170,6 +1183,82 @@ mod tests {
     }
 
     // ---- end-to-end against real (local) git --------------------------------
+
+    #[tokio::test]
+    async fn missing_branch_or_base_never_falls_back_to_parent_head() {
+        let scratch = Scratch::new();
+        let root = scratch.join("repo");
+        let repo = init_repo(&root);
+        let target = scratch.join("wt");
+        for (existing, base, kind) in [
+            (false, None, "invalid_args"),
+            (false, Some("release/missing"), "base_not_found"),
+            (true, None, "branch_not_found"),
+        ] {
+            let mut args = create_args(&root, "fix/missing", &target);
+            args.existing_branch = existing;
+            args.base_ref = base.map(str::to_owned);
+            let error = run_create(None, None, "missing", &args, &cancel_handle())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, kind);
+            assert!(!target.exists());
+            assert!(repo
+                .find_branch(&args.branch, git2::BranchType::Local)
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_worktrees_record_the_checked_out_commit_instead_of_parent_head() {
+        let scratch = Scratch::new();
+        let root = scratch.join("示例 repo");
+        let repo = init_repo(&root);
+        let db = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+        let parent = crate::history::reader::upsert_workspace(
+            &db,
+            &root.to_string_lossy(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let release = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("release/1.0.3", &release, false).unwrap();
+        let tip = commit_file(&repo, &root, "later.txt", "only on parent\n");
+        assert_ne!(release.id(), tip);
+        for (branch, existing, directory) in [
+            ("fix/issue42", false, "fix-issue42"),
+            ("release/1.0.3", true, "release-1.0.3"),
+        ] {
+            let target = scratch.join("示例 repo-worktrees").join(directory);
+            let mut args = create_args(&root, branch, &target);
+            args.base_ref = (!existing).then(|| "release/1.0.3".to_string());
+            args.existing_branch = existing;
+            args.parent_workspace_id = parent.id.clone();
+            run_create(None, Some(&db), "test", &args, &cancel_handle())
+                .await
+                .unwrap();
+            assert!(!target.join("later.txt").exists());
+            assert!(target.join("init.txt").exists());
+            let child = crate::history::reader::list_workspaces_from(&db)
+                .unwrap()
+                .into_iter()
+                .find(|row| row.path == args.worktree_path)
+                .unwrap();
+            assert_eq!(child.kind.as_deref(), Some("worktree"));
+            assert_eq!(child.parent_id.as_ref(), Some(&parent.id));
+            assert!(!child.id.is_empty());
+            let meta = child.meta.unwrap();
+            assert_eq!(meta["worktree"]["branch"], branch);
+            assert_eq!(
+                meta["worktree"]["baseRef"].as_str(),
+                args.base_ref.as_deref()
+            );
+            assert_eq!(meta["worktree"]["baseCommit"], release.id().to_string());
+            assert_eq!(repo.head().unwrap().target(), Some(tip));
+        }
+    }
 
     #[tokio::test]
     async fn create_list_merged_remove_round_trip() {

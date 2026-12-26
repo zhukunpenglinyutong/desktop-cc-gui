@@ -44,6 +44,9 @@
 //! execution (`mode:"default"`) or follow-up planning turn.
 
 mod approvals;
+mod rename;
+
+pub(crate) use rename::rename_codex_thread;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -559,6 +562,16 @@ fn handle_notification(
                 if let Some(payload) = usage_payload(usage, params.get("modelContextWindow")) {
                     view.last_usage = Some(payload);
                 }
+            }
+        }
+        "thread/name/updated" => {
+            // Notifications are scoped to this connection and may be late.
+            // Wake the same reader that watches external edits so the latest
+            // persisted name wins, without blocking the streaming turn.
+            if view.isolated_home.is_none()
+                && view.thread_id.as_deref().is_some_and(|id| params["threadId"] == id)
+            {
+                crate::history::codex_titles::request_sync();
             }
         }
         "thread/started" => {

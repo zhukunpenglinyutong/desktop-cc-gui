@@ -22,7 +22,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{parse_session_file, parse_ts_ms_str};
+use super::parse_ts_ms_str;
+#[cfg(test)]
+use super::parse_session_file;
 
 /// v2 added Pi/OMP compaction rows. v3 also reclassifies Codex summaries
 /// and filters accepted internal frames from summaries. v4 corrects Codex
@@ -233,6 +235,13 @@ fn stamp_failure(db: &crate::db::Db, row: &PendingSession) -> Result<(), String>
 /// (e.g. deleted transcript) neither retries nor counts as pending until
 /// its stat moves.
 fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
+    // Until the scanner can identify this rollout, a damaged header could
+    // parse as an empty session and erase the last good index. Its real
+    // mtime will requeue the session as soon as a scan succeeds.
+    if row.engine == "codex" && row.file_mtime_ms == -1 {
+        stamp_failure(db, row)?;
+        return Ok(false);
+    }
     // Index the same text the reader shows: parse with this session's accepted
     // internal frames, so hidden frames stay out of the index (an empty set
     // would re-reveal every frame the capture validator hid). The signature
@@ -245,7 +254,7 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // summary (#1618). Other engines keep the cheap empty-session guard.
     let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
     let parsed = if parse_file {
-        match parse_session_file(&row.engine, Path::new(&row.file_path), &accepted_frames) {
+        match super::extract::parse_for_index(&row.engine, Path::new(&row.file_path), &accepted_frames) {
             Ok(parsed) => parsed,
             Err(error) => {
                 eprintln!(

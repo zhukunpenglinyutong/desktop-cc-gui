@@ -10,7 +10,7 @@ import { cx } from "@/utils/cx";
 import { resultFailed } from "../edit-results";
 import { useCopied } from "@/hooks/use-copied";
 import { MessageImages } from "./MessageImages";
-import { SAFE_DATA_IMAGE_URL } from "./markdown-image-source";
+import { toolImageSource } from "./raster-image";
 import {
   parseEditArgs,
   previewEditLines,
@@ -28,6 +28,8 @@ interface ToolPayloadViewerProps {
 /** Cap rendered payload size in DOM so MB-scale tool outputs (e.g. bash logs,
  *  big diffs) do not freeze layout/scrolling when expanded. */
 const TOOL_TEXT_PREVIEW_CHARS = 32_000;
+const TOOL_PREVIEW_PARTS = 128;
+const TOOL_PREVIEW_IMAGES = 12;
 const TOOL_DIFF_PREVIEW_LINES = 400;
 
 /** A diff narrowed to the rendered window. Built once per tool-call args
@@ -76,59 +78,53 @@ function formatToolArgs(args: unknown): string | null {
   return text;
 }
 
-function truncatePreviewText(text: string): {
+function truncatePreviewText(text: string, limit = TOOL_TEXT_PREVIEW_CHARS): {
   text: string;
   truncated: boolean;
-  totalChars: number;
 } {
-  if (text.length <= TOOL_TEXT_PREVIEW_CHARS) {
-    return { text, truncated: false, totalChars: text.length };
+  if (text.length <= limit) {
+    return { text, truncated: false };
   }
   // Do not split a surrogate pair (emoji) at the cut, or a stray "\uFFFD" shows.
-  const end = /[\uD800-\uDBFF]/.test(text[TOOL_TEXT_PREVIEW_CHARS - 1])
-    ? TOOL_TEXT_PREVIEW_CHARS - 1
-    : TOOL_TEXT_PREVIEW_CHARS;
+  const end = /[\uD800-\uDBFF]/.test(text[limit - 1])
+    ? limit - 1
+    : limit;
   return {
     text: text.slice(0, end),
     truncated: true,
-    totalChars: text.length,
   };
 }
 
-function BoundedPre({
-  text,
-  className,
-}: {
-  text: string;
-  className?: string;
-}) {
+function ShowAll({ shown, total, onClick }: { shown: number; total: number; onClick: () => void }) {
   const { t, i18n } = useTranslation();
+  return (
+    <div className="flex items-center justify-between border-t border-border-secondary/60 bg-background-secondary-default/40 px-3 py-1.5 text-[11px] text-text-tertiary">
+      {shown < total && (
+        <span>{t("chat.toolPayloadTruncated", {
+          shown: shown.toLocaleString(i18n.language),
+          total: total.toLocaleString(i18n.language),
+        })}</span>
+      )}
+      <button type="button" onClick={onClick} className="cursor-pointer font-medium text-accent-500 hover:underline">
+        {t("chat.toolPayloadShowAll")}
+      </button>
+    </div>
+  );
+}
+
+function BoundedPre({ text, className }: { text: string; className?: string }) {
   const [showFull, setShowFull] = useState(false);
   const preview = useMemo(() => truncatePreviewText(text), [text]);
-  const visibleText = showFull ? text : preview.text;
   return (
     <>
-      <pre className={className}>{visibleText}</pre>
-      {preview.truncated && !showFull ? (
-        <div className="flex items-center justify-between border-t border-border-secondary/60 bg-background-secondary-default/40 px-3 py-1.5 text-[11px] text-text-tertiary">
-          <span>
-            {t("chat.toolPayloadTruncated", {
-              shown: preview.text.length.toLocaleString(i18n.language),
-              total: preview.totalChars.toLocaleString(i18n.language),
-            })}
-          </span>
-          <button
-            type="button"
-            onClick={() => setShowFull(true)}
-            className="cursor-pointer font-medium text-accent-500 hover:underline"
-          >
-            {t("chat.toolPayloadShowAll")}
-          </button>
-        </div>
-      ) : null}
+      <pre className={className}>{showFull ? text : preview.text}</pre>
+      {preview.truncated && !showFull && (
+        <ShowAll shown={preview.text.length} total={text.length} onClick={() => setShowFull(true)} />
+      )}
     </>
   );
 }
+
 /** Check if the tool is an edit/diff operation. */
 function isEditTool(name: string): boolean {
   const lower = name.toLowerCase();
@@ -302,14 +298,13 @@ function formatExecutionResult(result: unknown): {
 } | null {
   if (result == null) return null;
   if (typeof result === "string") {
-    const trimmed = result.trim();
-    return trimmed ? { text: trimmed, isError: false } : null;
+    return { text: result, isError: false };
   }
   if (typeof result === "object") {
     const obj = result as Record<string, unknown>;
     // Check for standard stdout/stderr wrapper
-    const stdout = typeof obj.stdout === "string" ? obj.stdout.trim() : "";
-    const stderr = typeof obj.stderr === "string" ? obj.stderr.trim() : "";
+    const stdout = typeof obj.stdout === "string" ? obj.stdout : "";
+    const stderr = typeof obj.stderr === "string" ? obj.stderr : "";
     const isError = resultFailed(obj) || Boolean(stderr && !stdout);
 
     if (stdout && stderr) {
@@ -317,7 +312,7 @@ function formatExecutionResult(result: unknown): {
     }
     if (stderr) return { text: stderr, isError: true };
     if (stdout) {
-      const diagnostic = isError && typeof obj.text === "string" ? obj.text.trim() : "";
+      const diagnostic = isError && typeof obj.text === "string" ? obj.text : "";
       return { text: diagnostic && diagnostic !== stdout ? `${stdout}\n${diagnostic}` : stdout, isError };
     }
 
@@ -350,36 +345,60 @@ type ToolResultPart =
   | { image: string }
   | { text: string; isError: boolean };
 
+type Fields = Record<string, unknown>;
+
+function fields(value: unknown): Fields | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Fields : null;
+}
+
+function imageSource(item: unknown): string | null {
+  const block = fields(item);
+  const src = block?.type === "input_image" ? block.image_url
+    : block?.type === "inputImage" ? block.imageUrl
+    : block?.type === "image" ? block.ccguiImage : null;
+  return typeof src === "string" ? toolImageSource(src) : null;
+}
+
+/** Recognize known tool envelopes only. Arbitrary nested data stays inert text. */
 function toolResultParts(result: unknown): ToolResultPart[] | null {
-  if (!Array.isArray(result)) return null;
-  let hasImage = false;
+  const outer = fields(result);
+  const nested = fields(outer?.result);
+  const body = Array.isArray(nested?.content) ? nested : outer;
+  const key = Array.isArray(body?.contentItems) ? "contentItems" : "content";
+  const items = Array.isArray(result) ? result : body?.[key];
+  if (!Array.isArray(items) || !items.some(imageSource)) return null;
+
   const parts: ToolResultPart[] = [];
-  for (const item of result) {
-    const block = item && typeof item === "object" ? item as Record<string, unknown> : null;
-    let image: string | null = null;
-    if (block?.type === "input_image" && typeof block.image_url === "string") {
-      image = block.image_url;
-    } else if (block?.type === "image" && typeof block.ccguiImage === "string") {
-      image = block.ccguiImage;
-    }
-    if (image && (SAFE_DATA_IMAGE_URL.test(image) || image.startsWith("ccgui-image:"))) {
-      hasImage = true;
+  for (const item of items) {
+    const image = imageSource(item);
+    if (image) {
       parts.push({ image });
       continue;
     }
-    if ((block?.type === "input_text" || block?.type === "text") && typeof block.text === "string") {
-      parts.push({ text: block.text, isError: false });
-      continue;
+    const block = fields(item);
+    if ((block?.type === "input_text" || block?.type === "inputText" || block?.type === "text")
+        && typeof block.text === "string") {
+      parts.push({ text: block.text, isError: resultFailed(block) });
+    } else {
+      const formatted = executionResultOf(item);
+      if (formatted) parts.push(formatted);
     }
-    const formatted = executionResultOf(item);
-    if (formatted) parts.push(formatted);
   }
-  return hasImage ? parts : null;
+  // Keep status, diagnostics and structured data without serializing the images again.
+  if (body && outer) {
+    const metadata = { ...body };
+    delete metadata[key];
+    const remaining = body === outer ? metadata : { ...outer, result: metadata };
+    if (body !== outer && !Object.keys(metadata).length) delete remaining.result;
+    const formatted = executionResultOf(remaining);
+    if (formatted) parts.push({ ...formatted, isError: formatted.isError || resultFailed(body) });
+  }
+  return parts;
 }
 
 function ToolResultImage({ src }: { src: string }) {
   const images = useMemo(() => [src], [src]);
-  return <MessageImages images={images} />;
+  return <MessageImages images={images} toolResult />;
 }
 
 function ToolResultContent({
@@ -391,18 +410,38 @@ function ToolResultContent({
   formatted: { text: string; isError: boolean } | null;
   className: string;
 }) {
-  const rows = parts ?? (formatted ? [formatted] : []);
-  return rows.map((part, index) =>
-    "image" in part ? (
-      <ToolResultImage key={index} src={part.image} />
-    ) : (
-      <BoundedPre
-        key={index}
-        text={part.text}
-        className={cx(className, part.isError && "text-red-600 dark:text-red-400")}
-      />
-    ),
-  );
+  const [showFull, setShowFull] = useState(false);
+  if (!parts) {
+    return formatted && <BoundedPre text={formatted.text}
+      className={cx(className, formatted.isError && "text-red-600 dark:text-red-400")} />;
+  }
+
+  const total = parts.reduce((n, part) => n + ("text" in part ? part.text.length : 0), 0);
+  const rows = [];
+  let shown = 0;
+  let images = 0;
+  let truncated = false;
+  for (const part of parts) {
+    // A single preview budget covers the entire receipt. Cap initial loads
+    // and element count even for arrays of only images or tiny text parts.
+    if (!showFull && (rows.length >= TOOL_PREVIEW_PARTS || ("image" in part && images >= TOOL_PREVIEW_IMAGES))) {
+      truncated = true;
+      break;
+    }
+    if ("image" in part) {
+      images++;
+      rows.push(<ToolResultImage key={rows.length} src={part.image} />);
+    } else {
+      const text = showFull ? part.text : truncatePreviewText(part.text, TOOL_TEXT_PREVIEW_CHARS - shown).text;
+      shown += text.length;
+      rows.push(<pre key={rows.length} className={cx(className, part.isError && "text-red-600 dark:text-red-400")}>{text}</pre>);
+      if (text.length < part.text.length) {
+        truncated = true;
+        break;
+      }
+    }
+  }
+  return <>{rows}{truncated && <ShowAll shown={shown} total={total} onClick={() => setShowFull(true)} />}</>;
 }
 
 /** Terminal-style Bash Command & Result Viewer. */
@@ -579,7 +618,14 @@ export const ToolPayloadViewer = memo(function ToolPayloadViewer({
   // 1. Check if it is an edit tool with diffable args
   if (isEditTool(toolName)) {
     const preview = diffPreviewOf(args);
-    if (preview) return <FileDiffViewer preview={preview} path={path} />;
+    if (preview) {
+      return (
+        <>
+          <FileDiffViewer preview={preview} path={path} />
+          {result != null && <GenericToolViewer result={result} />}
+        </>
+      );
+    }
   }
 
   // 2. Check if it is a bash/terminal command

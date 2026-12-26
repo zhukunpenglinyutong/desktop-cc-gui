@@ -3,9 +3,9 @@ import { resolveFilePath } from "@/lib/fileLinks";
 import { readRemoteAware } from "@/features/files/remote-files";
 import { fileName, parentPath } from "@/features/files/store";
 import { resolveChatFileLink } from "@/features/chat/file-link-resolution";
+import { SAFE_DATA_IMAGE_URL } from "./raster-image";
 
-/** Raster data URLs a reply may inline. SVG is left out on purpose. */
-export const SAFE_DATA_IMAGE_URL = /^data:image\/(?:apng|avif|bmp|gif|jpeg|png|webp|x-icon);base64,/i;
+export { SAFE_DATA_IMAGE_URL };
 
 /** A `..` segment in either separator style. */
 const DOT_DOT_SEGMENT = /(^|[\\/])\.\.([\\/]|$)/;
