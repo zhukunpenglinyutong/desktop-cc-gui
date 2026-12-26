@@ -14,9 +14,15 @@ const imageIpc = vi.hoisted(() => ({
   listDir: vi.fn(),
   listFileIndex: vi.fn(),
   readFile: vi.fn(),
+  revealInFileManager: vi.fn(),
 }));
 
 vi.mock("@/lib/ipc", () => ({ ipc: imageIpc }));
+const platform = vi.hoisted(() => ({ isWeb: false }));
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/platform")>(),
+  get isWeb() { return platform.isWeb; },
+}));
 vi.mock("react-markdown", { spy: true });
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
@@ -34,9 +40,11 @@ let container: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
+  platform.isWeb = false;
   imageIpc.listDir.mockReset();
   imageIpc.listFileIndex.mockReset();
   imageIpc.readFile.mockReset();
+  imageIpc.revealInFileManager.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -902,6 +910,101 @@ describe("Markdown images", () => {
     await act(async () => {});
 
     expect(imageIpc.readFile).toHaveBeenCalledWith("c:/Users/Me/ws/img/a.png");
+  });
+
+  it("uses the scoped image preview for a diagram beyond read_file's 5 MiB limit", async () => {
+    imageIpc.listDir.mockResolvedValue([{ ...dirEntry("diagram.png"), size: 6 * 1024 * 1024 }]);
+    await renderMarkdown("![diagram](/ws/diagram.png)");
+    const image = container.querySelector("img")!;
+    expect(image.getAttribute("src")).toContain(encodeURIComponent("/ws/diagram.png"));
+    expect(imageIpc.readFile).not.toHaveBeenCalled();
+    await act(async () => image.dispatchEvent(new Event("error")));
+    expect(container.querySelector("img")).toBeNull();
+    expect(container.textContent).toBe("diagram");
+  });
+
+  it("renders a Windows diagram with encoded filename characters and a URL suffix", async () => {
+    imageIpc.listDir.mockResolvedValue([dirEntry("流程 #1.svg")]);
+    imageIpc.readFile.mockResolvedValue(imageFile(candidateUrl));
+
+    await renderIn("![极早期紧急请求](C:\\ws\\流程%20%231.svg?v=2#start)", "C:\\ws");
+
+    expect(imageIpc.readFile).toHaveBeenCalledWith("C:/ws/流程 #1.svg");
+    expect(container.querySelector("img")?.getAttribute("src")).toBe(candidateUrl);
+  });
+
+  it.each(["C:\\outside\\a.png", "C:%5Cws%5C..%5Ca.png", "C:\\ws\\%2e%2e\\a.png"])(
+    "does not read an out-of-workspace Windows image %s",
+    async (path) => {
+      await renderIn("![diagram](" + path + ")", "C:\\ws");
+      expect(container.querySelector("img")).toBeNull();
+      expect(fileCalls()).toEqual([]);
+    },
+  );
+
+  it("shows local PDF attachments without probing them until the user acts", async () => {
+    await renderIn("完成。\n\n[](C:\\ws\\设计%20v1.pdf)\n![](SDK.pdf)", "C:\\ws");
+
+    const cards = container.querySelectorAll<HTMLElement>(".md-pdf");
+    expect(Array.from(cards, card => card.textContent)).toEqual([
+      expect.stringContaining("设计 v1.pdf"), expect.stringContaining("SDK.pdf"),
+    ]);
+    expect(fileCalls()).toEqual([]);
+    expect(imageIpc.revealInFileManager).not.toHaveBeenCalled();
+
+    imageIpc.listDir.mockResolvedValue([dirEntry("设计 v1.pdf")]);
+    imageIpc.revealInFileManager.mockResolvedValue(undefined);
+    await act(async () => cards[0].querySelector("button")!.click());
+    expect(imageIpc.revealInFileManager).toHaveBeenCalledWith("C:/ws/设计 v1.pdf");
+  });
+
+  it("keeps one copy of each attachment when a streaming reply settles", async () => {
+    vi.useFakeTimers();
+    try {
+      const first = "文档已生成。\n\n[设计](./design.pdf)";
+      const complete = first + "  \n![接口](./sdk.pdf)";
+      await renderStream(first);
+      expect(container.querySelectorAll(".md-pdf")).toHaveLength(1);
+      await renderStream(complete);
+      await renderStream(complete, false);
+      const links = container.querySelectorAll(".md-pdf .md-file-link");
+      expect(Array.from(links, link => link.textContent)).toEqual(["设计", "接口"]);
+      expect(fileCalls()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the PDF label and filename on web without offering a host-side reveal", async () => {
+    platform.isWeb = true;
+    await renderMarkdown("[设计稿](./review.pdf)");
+    const card = container.querySelector(".md-pdf")!;
+    expect(card.textContent).toContain("设计稿");
+    expect(card.textContent).toContain("review.pdf");
+    expect(card.querySelector("button")).toBeNull();
+    expect(fileCalls()).toEqual([]);
+  });
+
+  it("shows a failed PDF reveal on the card", async () => {
+    await renderMarkdown("[报告](./review.pdf)");
+    imageIpc.listDir.mockResolvedValue([dirEntry("review.pdf")]);
+    imageIpc.revealInFileManager.mockRejectedValue(new Error("missing"));
+    await act(async () => container.querySelector<HTMLButtonElement>(".md-pdf button")!.click());
+    expect(container.querySelector('[role="alert"]')).not.toBeNull();
+  });
+
+  it("keeps inline prose, linked images, web URLs and code examples out of PDF cards", async () => {
+    await renderMarkdown([
+      "参见 [报告](./a.pdf) 的图。",
+      "[![图](https://example.org/a.png)](./a.pdf)",
+      "[PDF](https://example.org/a.pdf)",
+      "[blocked](javascript:bad.pdf)",
+      "    [code](./code.pdf)",
+    ].join("\n\n"));
+    expect(container.querySelector(".md-pdf")).toBeNull();
+    expect(container.querySelector("a img")).not.toBeNull();
+    expect(container.querySelector("a.md-file-link")?.textContent).toBe("报告");
+    expect(fileCalls()).toEqual([]);
   });
 
   it("keeps Windows drive-letter link targets clickable", async () => {

@@ -1,6 +1,8 @@
 import { ipc, type DirEntry } from "@/lib/ipc";
+import { fileUrl } from "@/lib/platform";
 import { resolveFilePath } from "@/lib/fileLinks";
 import { readRemoteAware } from "@/features/files/remote-files";
+import { IMAGE_EXTENSION_RE } from "@/features/files/markdown-image-src";
 import { fileName, parentPath } from "@/features/files/store";
 import { resolveChatFileLink } from "@/features/chat/file-link-resolution";
 
@@ -141,7 +143,7 @@ function listShared(dir: string): Promise<DirEntry[]> {
   return listing;
 }
 
-type FileState = { state: "found"; version: string } | { state: "absent" } | { state: "unknown" };
+type FileState = { state: "found"; version: string; size: number } | { state: "absent" } | { state: "unknown" };
 
 /** Look the file up in its parent listing. `list_dir` reports lstat data, so
  *  a symlink's version follows the link, not its target. */
@@ -156,7 +158,9 @@ async function statInParent(path: string): Promise<FileState> {
   const entry =
     entries.find((item) => item.name === name) ??
     entries.find((item) => item.name.toLowerCase() === name.toLowerCase());
-  return entry ? { state: "found", version: `${entry.size}:${entry.mtimeMs}` } : { state: "absent" };
+  return entry
+    ? { state: "found", version: `${entry.size}:${entry.mtimeMs}`, size: entry.size }
+    : { state: "absent" };
 }
 
 /**
@@ -189,7 +193,14 @@ export async function loadWorkspaceImage(
   if (cached && version !== null && cached.path === path && cached.version === version) {
     return cached;
   }
-  const content = await readRemoteAware(path, (localPath) => ipc.readFile(localPath));
+  const content = await readRemoteAware(path, async (localPath) => {
+    // read_file caps inline images at 5 MiB. The same scoped image route
+    // as MarkdownPreview handles larger diagrams without base64 over IPC.
+    if (file.state === "found" && file.size > 5 * 1024 * 1024 && IMAGE_EXTENSION_RE.test(localPath)) {
+      return { kind: "image", text: null, dataUrl: fileUrl(localPath), truncated: false };
+    }
+    return ipc.readFile(localPath);
+  });
   return content.kind === "image" && content.dataUrl ? { path, version, dataUrl: content.dataUrl } : null;
 }
 

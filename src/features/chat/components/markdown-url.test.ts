@@ -28,9 +28,14 @@ describe("transformMarkdownUrl", () => {
     "data:image/svg+xml;base64,PHN2Zz4=",
     "data:text/html;base64,PGI+",
     "tel:123",
-    // `C:\…` reaches urlTransform as `C:%5C…` and stays blanked, as before.
-    "C:%5Cws%5Ca.ts",
+    "C:relative.png",
+    "file:///C:/ws/a.png",
   ])("blanks %s", (url) => {
     expect(transformMarkdownUrl(url)).toBe("");
   });
+
+  it.each(["C:%5Cws%5Ca.ts", "/C:%5cws%5ca.ts", "C:\\ws\\a.ts"])(
+    "normalizes drive separators in %s before checking the scheme",
+    (url) => expect(transformMarkdownUrl(url)).toBe("C:/ws/a.ts"),
+  );
 });
