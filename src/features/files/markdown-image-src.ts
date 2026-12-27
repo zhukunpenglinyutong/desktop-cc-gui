@@ -12,7 +12,7 @@ const EXPLICIT_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 /** Only these extensions are worth turning into a file URL — the same allow-list
  *  the backend serves (files::image_content_type), so a preview never asks for a
  *  type the reader will refuse. */
-const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jpe|png|svg|webp)$/i;
+export const IMAGE_EXTENSION_RE = /\.(?:apng|avif|bmp|gif|ico|jpe?g|jpe|png|svg|webp)$/i;
 
 /** Drive-letter, POSIX-root and UNC paths are files, not URL schemes. */
 const ABSOLUTE_PATH_RE = /^([a-zA-Z]:[\\/]|\/|\\\\)/;
