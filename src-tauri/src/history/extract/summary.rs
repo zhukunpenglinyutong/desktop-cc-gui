@@ -23,7 +23,7 @@ impl ScanAcc {
             self.first_ts = row.ts.clone();
         }
         self.count += 1;
-        self.last_ts = row.ts.clone();
+        self.last_ts = row.ts;
         match row.role.as_str() {
             "user" if self.title.is_none() && !row.text.is_empty() => {
                 // Never restore the raw text of an attachment or injected

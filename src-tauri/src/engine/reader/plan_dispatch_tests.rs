@@ -283,20 +283,7 @@ async fn cancelled_dsh_resume_preserves_the_current_runs_question_and_plan() {
         session_id: Some("sess-plan".into()),
         workspace: std::env::temp_dir(),
         prompt: "fixture".into(),
-        images: vec![],
-        model: None,
-        prompt_contributions: vec![],
-        native_compact: false,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     // A cancelled resume exits before reading settings or contacting a host.
     crate::engine::dsh_session::run_host_turn(

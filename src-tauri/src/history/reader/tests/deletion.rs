@@ -1,30 +1,5 @@
 use super::*;
-
-struct CodebuddyConfigGuard {
-    _lock: parking_lot::MutexGuard<'static, ()>,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl CodebuddyConfigGuard {
-    fn set(config_dir: &Path) -> Self {
-        let lock = crate::history::scanner::tests::HOME_LOCK.lock();
-        let previous = std::env::var_os("CODEBUDDY_CONFIG_DIR");
-        std::env::set_var("CODEBUDDY_CONFIG_DIR", config_dir);
-        Self {
-            _lock: lock,
-            previous,
-        }
-    }
-}
-
-impl Drop for CodebuddyConfigGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => std::env::set_var("CODEBUDDY_CONFIG_DIR", value),
-            None => std::env::remove_var("CODEBUDDY_CONFIG_DIR"),
-        }
-    }
-}
+use crate::history::fixtures::HomeGuard;
 
 fn write_codebuddy_copy(
     config_dir: &Path,
@@ -49,7 +24,7 @@ fn write_codebuddy_copy(
 #[test]
 fn delete_session_preserves_database_errors() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     db.0.lock().execute("DROP TABLE sessions", []).unwrap();
 
     let error = delete_session_blocking(&db, "codex", "missing").unwrap_err();
@@ -65,7 +40,7 @@ fn delete_session_keeps_records_when_disk_removal_fails() {
     // remove_file on a directory fails on both Unix and Windows.
     let path = scratch.0.join(".claude/projects/project/failed.jsonl");
     std::fs::create_dir_all(&path).unwrap();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     for engine in ["claude", "codex"] {
         db.0.lock().execute(
             "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms) VALUES(?1,'failed','/ws',?2,0,0)",
@@ -117,7 +92,7 @@ fn delete_session_keeps_records_when_disk_removal_fails() {
 fn delete_codebuddy_missing_recorded_copy_removes_all_duplicates() {
     let scratch = Scratch::new();
     let config_dir = scratch.0.join("codebuddy-config");
-    let _guard = CodebuddyConfigGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let recorded = write_codebuddy_copy(&config_dir, "newest", "dup.jsonl", "dup");
     let older = write_codebuddy_copy(&config_dir, "older", "older.jsonl", "dup");
     let damaged = config_dir
@@ -143,7 +118,7 @@ fn delete_codebuddy_missing_recorded_copy_removes_all_duplicates() {
 fn delete_codebuddy_damaged_recorded_copy_uses_stem() {
     let scratch = Scratch::new();
     let config_dir = scratch.0.join("codebuddy-config");
-    let _guard = CodebuddyConfigGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let recorded = config_dir
         .join("projects")
         .join("recorded")
@@ -162,7 +137,7 @@ fn delete_codebuddy_damaged_recorded_copy_uses_stem() {
 fn delete_codebuddy_skips_unreadable_same_stem_with_different_id() {
     let scratch = Scratch::new();
     let config_dir = scratch.0.join("codebuddy-config");
-    let _guard = CodebuddyConfigGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let recorded = write_codebuddy_copy(&config_dir, "recorded", "a.jsonl", "a");
     let confirmed = write_codebuddy_copy(&config_dir, "confirmed", "copy.jsonl", "a");
     let unreadable = write_codebuddy_copy(&config_dir, "uncertain", "a.jsonl", "B");
@@ -184,7 +159,7 @@ fn delete_codebuddy_skips_unreadable_same_stem_with_different_id() {
 fn delete_codebuddy_returns_real_io_errors() {
     let scratch = Scratch::new();
     let config_dir = scratch.0.join("codebuddy-config");
-    let _guard = CodebuddyConfigGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     // remove_file on a directory fails on both Unix and Windows.
     let recorded = scratch.0.join("not-a-transcript.jsonl");
     std::fs::create_dir(&recorded).unwrap();
@@ -362,7 +337,7 @@ fn delete_kimi_anchors_every_discovery_root() {
 #[test]
 fn deleting_a_session_removes_its_editor_backups() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let transcript = scratch.0.join("2026-10-29_sid-one.jsonl");
     let backup = scratch.0.join("2026-10-29_sid-one.jsonl.ccgui-backup");
     std::fs::write(&transcript, "{}\n").unwrap();
@@ -434,7 +409,7 @@ fn deleting_a_session_removes_its_editor_backups() {
 fn codex_zst_delete_refuses_transitions_then_cleans_original_backups() {
     use crate::history::scanner::tests::write_zstd_jsonl;
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let dir = scratch.0.join("sessions");
     let plain = dir.join("rollout-abc.jsonl");
     let packed = dir.join("rollout-abc.jsonl.zst");
@@ -542,7 +517,7 @@ fn delete_unknown_engine_errors() {
 #[test]
 fn opencode_delete_blocking_refusal_keeps_source_and_both_backups() {
     let scratch = Scratch::new();
-    let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let app_db = scratch.db();
     let stray = scratch.0.join("random").join("ses_blocked.json");
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, "{\"id\":\"ses_blocked\"}").unwrap();
@@ -576,7 +551,7 @@ fn opencode_delete_blocking_refusal_keeps_source_and_both_backups() {
 #[test]
 fn opencode_delete_blocking_removes_tree_and_sqlite_backups_only_after_delete() {
     let scratch = Scratch::new();
-    let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let app_db = scratch.db();
     let storage = scratch.0.join("data/storage");
     let meta = storage.join("session/proj/ses_ok.json");
     std::fs::create_dir_all(meta.parent().unwrap()).unwrap();

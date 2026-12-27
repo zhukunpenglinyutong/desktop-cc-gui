@@ -50,6 +50,7 @@ mod updates;
 pub(crate) use agent_requests::*;
 pub(crate) use framing::*;
 use handshake::handshake_and_prompt;
+pub(super) use handshake::prompt_blocks;
 pub(crate) use model_probe::*;
 pub(crate) use updates::*;
 
@@ -419,6 +420,52 @@ struct TurnView {
     tool_names: HashMap<String, String>,
 }
 
+/// Most ACP drivers prefer a nonempty RPC message, then stderr, then
+/// the raw transport error. Qoder keeps its own held-message handling.
+pub(super) fn acp_terminal_message(raw: String, stderr_buf: &Mutex<String>) -> String {
+    let bare = raw
+        .strip_prefix("rpc:")
+        .and_then(|rest| rest.split_once(':'))
+        .map(|(_, message)| message.trim())
+        .filter(|message| !message.is_empty());
+    if let Some(message) = bare {
+        return message.to_string();
+    }
+    let stderr_tail = stderr_buf
+        .lock()
+        .map(|tail| tail.trim().to_string())
+        .unwrap_or_default();
+    if !stderr_tail.is_empty() {
+        return stderr_tail;
+    }
+    raw
+}
+
+/// Called after any pending cards are settled, before registry cleanup.
+/// Interrupts commit partial output without reporting an error or usage.
+pub(super) fn finish_acp_turn(
+    core: &TurnCore,
+    state: &mut TurnState,
+    killed: &AtomicBool,
+    result: Result<(), String>,
+    last_usage: Option<Value>,
+) {
+    if let Err(error) = result {
+        if !killed.load(Ordering::SeqCst) {
+            core.dispatch_event(state, EngineEvent::Error(error));
+        }
+    }
+    if !state.saw_done && !state.saw_error {
+        let usage = if killed.load(Ordering::SeqCst) {
+            None
+        } else {
+            last_usage
+        };
+        let session_id = state.native_session_id.clone();
+        core.dispatch_event(state, EngineEvent::Done { session_id, usage });
+    }
+}
+
 /// Drive one send as a qoder ACP turn. Mirrors run_host_turn's settle
 /// contract: dispatch events until a terminal done/error, then drain this
 /// run's registry entries. Transport/rpc failures surface as
@@ -440,20 +487,7 @@ pub(crate) async fn run_acp_turn(
     let _registry_guard =
         VirtualRunGuard::new(Arc::clone(&core.registry), core.run_id.clone(), virtual_pid);
     let result = turn_inner(&core, &mut state, &mut view, &req, &bin, &killed).await;
-    if let Err(error) = result {
-        if !killed.load(Ordering::SeqCst) {
-            core.dispatch_event(&mut state, EngineEvent::Error(error));
-        }
-    }
-    if !state.saw_done && !state.saw_error {
-        let usage = if killed.load(Ordering::SeqCst) {
-            None
-        } else {
-            view.last_usage.clone()
-        };
-        let session_id = state.native_session_id.clone();
-        core.dispatch_event(&mut state, EngineEvent::Done { session_id, usage });
-    }
+    finish_acp_turn(&core, &mut state, &killed, result, view.last_usage);
     core.registry.remove_if_pid(&core.run_id, virtual_pid);
     // Clean up both the native session id (if the engine reported one) and
     // the preassigned session id (if we resumed an existing conversation).

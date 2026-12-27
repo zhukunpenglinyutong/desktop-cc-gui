@@ -1,4 +1,5 @@
 use super::*;
+use crate::history::fixtures::HomeGuard;
 
 use crate::history::extract::opencode::opencode_message_rows;
 use base64::Engine as _;
@@ -113,7 +114,7 @@ fn pi_user_image_part_becomes_data_url() {
 #[test]
 fn omp_blob_image_ref_resolves_against_the_cli_blob_store() {
     let agent = blob_scratch("resolve");
-    let _env = BlobDirGuard::set(&agent);
+    let _env = HomeGuard::set_var("PI_CODING_AGENT_DIR", &agent);
     // A real 1x1 PNG: the assertion below compares bytes, so the fixture
     // must be a decodable image rather than a header prefix.
     let png = base64::engine::general_purpose::STANDARD
@@ -162,7 +163,7 @@ fn omp_blob_image_ref_resolves_against_the_cli_blob_store() {
 #[test]
 fn unresolvable_blob_refs_yield_no_image_instead_of_a_broken_data_url() {
     let agent = blob_scratch("missing");
-    let _env = BlobDirGuard::set(&agent);
+    let _env = HomeGuard::set_var("PI_CODING_AGENT_DIR", &agent);
     let hash = "f".repeat(64);
 
     for data in [
@@ -195,7 +196,7 @@ fn unresolvable_blob_refs_yield_no_image_instead_of_a_broken_data_url() {
 #[test]
 fn scan_mode_skips_blob_refs_entirely() {
     let agent = blob_scratch("scan");
-    let _env = BlobDirGuard::set(&agent);
+    let _env = HomeGuard::set_var("PI_CODING_AGENT_DIR", &agent);
     let hash = "82ec3bc7b7179684ad63fdc690fc17a776f7a1cd208a58d0862c262859cfa562";
     let blobs = agent.join("blobs");
     std::fs::create_dir_all(&blobs).unwrap();
@@ -222,33 +223,6 @@ fn blob_scratch(tag: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
-}
-
-/// Steer `PI_CODING_AGENT_DIR` (what the CLI and `agent_dir` both read)
-/// at a scratch agent dir for the duration of a test. Held under the
-/// crate-wide env lock: HOME-steering tests elsewhere share it, since two
-/// tests mutating engine-home env in parallel would clobber each other.
-struct BlobDirGuard {
-    _lock: parking_lot::MutexGuard<'static, ()>,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl BlobDirGuard {
-    fn set(agent: &Path) -> Self {
-        let lock = crate::paths::HOME_ENV_LOCK.lock();
-        let prev = std::env::var_os("PI_CODING_AGENT_DIR");
-        std::env::set_var("PI_CODING_AGENT_DIR", agent);
-        Self { _lock: lock, prev }
-    }
-}
-
-impl Drop for BlobDirGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(value) => std::env::set_var("PI_CODING_AGENT_DIR", value),
-            None => std::env::remove_var("PI_CODING_AGENT_DIR"),
-        }
-    }
 }
 
 #[test]

@@ -1,6 +1,7 @@
+import { computerUseIpc, engine } from "./chat-ipc-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
-import { ipc, type EngineInfo, type SessionMeta } from "@/lib/ipc";
+import { ipc, type SessionMeta } from "@/lib/ipc";
 
 /**
  * 电脑操控 (computer use) send path: the `/ccgui-cua <task>` flag has to
@@ -17,25 +18,10 @@ vi.mock("@/lib/platform", async (original) => ({
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
+    ...computerUseIpc(),
     liveRuns: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
-    computerUseSetActive: vi.fn(async () => {}),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-    refreshSessionUsage: vi.fn(async () => null),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 const WS = "/tmp/ws";
@@ -45,17 +31,6 @@ const { sessionKey } = await import("./store/persistence");
 const { engineSupportsComputerUse } = await import("./computer-use");
 
 const KEY = sessionKey("omp", "s-1", WS);
-
-function engine(id: string, supportsComputerUse: boolean): EngineInfo {
-  return {
-    id,
-    available: true,
-    enabled: true,
-    supportsImages: true,
-    supportsComputerUse,
-    permissions: ["auto"],
-  };
-}
 
 describe("engineSupportsComputerUse", () => {
   it("reads the engine's own capability flag", () => {

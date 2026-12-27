@@ -23,15 +23,28 @@ export class ToolPatchIndex {
   private readonly toolIndices: number[] = [];
   private readonly resultTargets = new Map<string, { scanned: number; index: number }>();
   private readonly callRows = new Map<string, number>();
-  private readonly hasResults: boolean;
+  private hasResults = false;
+  private unscanned: number;
 
-  constructor(tools: readonly ToolMessageInput[]) {
-    this.hasResults = tools.some((tool) => tool.patch && tool.result !== undefined);
+  constructor(tools: readonly ToolMessageInput[], messages: readonly Message[], ordered: number) {
     for (const tool of tools) {
       if (!tool.patch) continue;
       if (tool.toolCallId) this.callRows.set(tool.toolCallId, -1);
-      if (tool.result === undefined) this.emptyTools.set(tool.text, { indices: [], cursor: 0 });
+      else if (tool.result === undefined) this.emptyTools.set(tool.text, { indices: [], cursor: 0 });
+      else this.hasResults = true;
     }
+    // Name-based matching still needs the whole history. For id-only
+    // batches, index just the unverified suffix and look back on demand.
+    this.unscanned = this.hasResults || this.emptyTools.size ? 0 : ordered;
+    if (this.unscanned) this.lastSeq = messages[this.unscanned - 1].seq;
+  }
+
+  get start() {
+    return this.unscanned;
+  }
+
+  get ordered() {
+    return !this.indicesBySeq.size;
   }
 
   private indexSeq(seq: number, index: number) {
@@ -66,7 +79,18 @@ export class ToolPatchIndex {
   private findTarget(messages: readonly Message[], tool: ToolMessageInput): number {
     // Neither an explicit unknown id nor partial command output can
     // fall back to a different call with a similar name.
-    if (tool.toolCallId) return this.callRows.get(tool.toolCallId) ?? -1;
+    if (tool.toolCallId) {
+      // Keep the latest occurrence for each requested id, scanning each
+      // older position at most once, even for missing or repeated ids.
+      while (this.unscanned && this.callRows.get(tool.toolCallId) === -1) {
+        const index = --this.unscanned;
+        const row = messages[index];
+        if (row.role === "tool" && row.toolCallId && this.callRows.get(row.toolCallId) === -1) {
+          this.callRows.set(row.toolCallId, index);
+        }
+      }
+      return this.callRows.get(tool.toolCallId) ?? -1;
+    }
     if (tool.partialResult) return -1;
     if (tool.result !== undefined) return this.latestResultTarget(messages, tool.text);
     const queue = this.emptyTools.get(tool.text);

@@ -2,23 +2,12 @@ use super::*;
 
 pub(super) fn sample_req() -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: PathBuf::from("/tmp/ws"),
         prompt: "hello".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
         model: Some("prov/model-a".into()),
         effort: Some("high".into()),
-        service_tier: None,
         permission: Some("auto".into()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 

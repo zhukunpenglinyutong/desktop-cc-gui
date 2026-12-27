@@ -7,7 +7,7 @@ import {
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
 import type { AppSettings } from "@/lib/ipc";
-import { IS_WINDOWS, isWeb } from "@/lib/platform";
+import { notificationAnchor, visibleNotifications } from "./settings-catalog";
 import { AppearanceCard, SELECT_TRIGGER } from "./GeneralAppearance";
 import { useGeneralSettings, type GeneralSettings } from "./useGeneralSettings";
 import { PromptHistoryManager, PromptHistoryToggleRow } from "./PromptHistorySettings";
@@ -15,72 +15,22 @@ import { FileTreeHideIgnoredRow } from "./FileTreeHideIgnoredRow";
 
 export { LANGUAGE_STORAGE_KEY } from "./useGeneralSettings";
 
-const NOTIFICATION_EVENTS = [
-  "notifyOnCompletion",
-  "notifyOnQuestion",
-  "notifyOnInterrupted",
-  "notifyOnError",
-  "notifyWhenUnfocusedOnly",
-] as const;
-
 type Behavior = GeneralSettings["behavior"];
 
-function NotificationRows({
-  settings,
-  onNotificationPrefChange,
+function BehaviorSwitch({
+  field, anchor = field, selected, onChange,
 }: {
-  settings: AppSettings;
-  onNotificationPrefChange: Behavior["onNotificationPrefChange"];
+  field: keyof AppSettings;
+  anchor?: string;
+  selected: boolean;
+  onChange: (value: boolean) => void;
 }) {
   const { t } = useTranslation();
+  const label = t(`settings.${field}`);
   return (
-    <>
-      <SettingsRow
-        anchor="notifications"
-        label={t("settings.notificationsEnabled")}
-        description={t("settings.notificationsEnabledDesc")}
-      >
-        <Switch
-          size="sm"
-          aria-label={t("settings.notificationsEnabled")}
-          isSelected={settings.notificationsEnabled ?? true}
-          onChange={(enabled) => onNotificationPrefChange({ notificationsEnabled: enabled })}
-        />
-      </SettingsRow>
-      {(settings.notificationsEnabled ?? true) && (
-        <>
-          {IS_WINDOWS && !isWeb && (
-            <SettingsRow
-              anchor="notificationSoundEnabled"
-              label={t("settings.notificationSoundEnabled")}
-              description={t("settings.notificationSoundEnabledDesc")}
-            >
-              <Switch
-                size="sm"
-                aria-label={t("settings.notificationSoundEnabled")}
-                isSelected={settings.notificationSoundEnabled ?? false}
-                onChange={(enabled) => onNotificationPrefChange({ notificationSoundEnabled: enabled })}
-              />
-            </SettingsRow>
-          )}
-          {NOTIFICATION_EVENTS.map((field) => (
-            <SettingsRow
-              key={field}
-              anchor={field}
-              label={t(`settings.${field}`)}
-              description={t(`settings.${field}Desc`)}
-            >
-              <Switch
-                size="sm"
-                aria-label={t(`settings.${field}`)}
-                isSelected={settings[field] ?? true}
-                onChange={(enabled) => onNotificationPrefChange({ [field]: enabled })}
-              />
-            </SettingsRow>
-          ))}
-        </>
-      )}
-    </>
+    <SettingsRow anchor={anchor} label={label} description={t(`settings.${field}Desc`)}>
+      <Switch size="sm" aria-label={label} isSelected={selected} onChange={onChange} />
+    </SettingsRow>
   );
 }
 
@@ -117,44 +67,33 @@ function BehaviorCard({
           </Select>
         </SettingsRow>
 
-        <SettingsRow
-          anchor="thinkingDefaultCollapsed"
-          label={t("settings.thinkingDefaultCollapsed")}
-          description={t("settings.thinkingDefaultCollapsedDesc")}
-        >
-          <Switch
-            size="sm"
-            aria-label={t("settings.thinkingDefaultCollapsed")}
-            isSelected={settings.thinkingDefaultCollapsed ?? false}
-            onChange={onThinkingDefaultCollapsedChange}
-          />
-        </SettingsRow>
-
-        <SettingsRow
-          anchor="thinkingAutoCollapse"
-          label={t("settings.thinkingAutoCollapse")}
-          description={t("settings.thinkingAutoCollapseDesc")}
-        >
-          <Switch
-            size="sm"
-            aria-label={t("settings.thinkingAutoCollapse")}
-            isSelected={settings.thinkingAutoCollapse ?? true}
-            onChange={onThinkingAutoCollapseChange}
-          />
-        </SettingsRow>
-        <SettingsRow
-          anchor="alwaysShowReplyDetails"
-          label={t("settings.alwaysShowReplyDetails")}
-          description={t("settings.alwaysShowReplyDetailsDesc")}
-        >
-          <Switch
-            size="sm"
-            aria-label={t("settings.alwaysShowReplyDetails")}
-            isSelected={settings.alwaysShowReplyDetails === true}
-            onChange={onAlwaysShowReplyDetailsChange}
-          />
-        </SettingsRow>
-        <NotificationRows settings={settings} onNotificationPrefChange={onNotificationPrefChange} />
+        <BehaviorSwitch
+          field="thinkingDefaultCollapsed"
+          selected={settings.thinkingDefaultCollapsed ?? false}
+          onChange={onThinkingDefaultCollapsedChange}
+        />
+        <BehaviorSwitch
+          field="thinkingAutoCollapse"
+          selected={settings.thinkingAutoCollapse ?? true}
+          onChange={onThinkingAutoCollapseChange}
+        />
+        <BehaviorSwitch
+          field="alwaysShowReplyDetails"
+          selected={settings.alwaysShowReplyDetails === true}
+          onChange={onAlwaysShowReplyDetailsChange}
+        />
+        {visibleNotifications.map(({ field }) => {
+          if (field !== "notificationsEnabled" && !(settings.notificationsEnabled ?? true)) return null;
+          return (
+            <BehaviorSwitch
+              key={field}
+              field={field}
+              anchor={notificationAnchor(field)}
+              selected={settings[field] ?? (field !== "notificationSoundEnabled")}
+              onChange={(enabled) => onNotificationPrefChange({ [field]: enabled })}
+            />
+          );
+        })}
         <PromptHistoryToggleRow />
         <FileTreeHideIgnoredRow />
       </SettingsCard>

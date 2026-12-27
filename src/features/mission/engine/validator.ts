@@ -360,11 +360,6 @@ export function hasBlockingIssues(issues: MissionValidationIssue[]): boolean {
   return issues.some((item) => item.severity === "error");
 }
 
-/** 是否有能力缺口（草稿可保存，但不可运行）。 */
-export function hasUnavailableCapabilities(issues: MissionValidationIssue[]): boolean {
-  return issues.some((item) => item.severity === "unavailable");
-}
-
 /** 是否可运行：无结构错误且无能力缺口。 */
 export function isFlowRunnable(issues: MissionValidationIssue[]): boolean {
   return !issues.some((item) => item.severity === "error" || item.severity === "unavailable");

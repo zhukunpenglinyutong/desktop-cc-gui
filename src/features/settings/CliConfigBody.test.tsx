@@ -234,10 +234,12 @@ describe("CliEngineSettingsCard official edit entry", () => {
   });
 
   it("codex: the executable and config home are distinct, and clearing the override preserves home", async () => {
+    vi.mocked(ipc.getAppSettings).mockClear();
     const settings = { codexBin: "/old/codex", codexHome: "/my/home", customModels: {} };
     vi.mocked(ipc.getAppSettings).mockResolvedValue(settings as Awaited<ReturnType<typeof ipc.getAppSettings>>);
     try {
       await render(makeCli({ engine: "codex" }));
+      expect(ipc.getAppSettings).toHaveBeenCalledTimes(1);
       const bin = container.querySelector<HTMLElement>('[data-setting-anchor="cliBinPath"]')!;
       const home = container.querySelector('[data-setting-anchor="cliHomePath"]')!;
       expect(home.textContent).toContain(i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }));

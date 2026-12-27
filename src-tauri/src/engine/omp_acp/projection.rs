@@ -39,44 +39,12 @@ pub(crate) fn handle_session_update(
         }
         return;
     }
-    match session_update_from_notification(params) {
-        QoderSessionUpdate::AgentMessageChunk { text } => {
-            core.dispatch_event(state, EngineEvent::Delta(text));
-        }
-        QoderSessionUpdate::AgentThoughtChunk { text } => {
-            core.dispatch_event(state, EngineEvent::Thinking(text));
-        }
-        QoderSessionUpdate::ToolStarted {
-            tool_id,
-            tool_name,
-            input,
-        } => {
-            view.tool_names.insert(tool_id.clone(), tool_name.clone());
-            core.dispatch_event(
-                state,
-                crate::engine::tool_call_message_with_id(tool_name, input.as_ref(), Some(&tool_id)),
-            );
-        }
-        QoderSessionUpdate::ToolCompleted {
-            tool_id,
-            tool_name,
-            output,
-            error,
-            failed,
-        } => {
-            let name = view
-                .tool_names
-                .remove(&tool_id)
-                .or(tool_name)
-                .unwrap_or_else(|| "tool".to_string());
-            let result = crate::engine::qoder_session::tool_completed_result(output, error, failed);
-            core.dispatch_event(
-                state,
-                crate::engine::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
-            );
-        }
-        QoderSessionUpdate::Ignore => {}
-    }
+    dispatch_update(
+        core,
+        state,
+        &mut view.tool_names,
+        session_update_from_notification(params),
+    );
 }
 
 /// prompt 应答的 usage（acp-agent.ts:2187-2206 buildTurnUsage：

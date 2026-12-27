@@ -4,7 +4,7 @@ use super::*;
 fn failed_scan_transaction_suppresses_completion_and_retries_same_files() -> Result<(), String> {
     let home = scratch_dir("scan-meta-rollback");
     let codex = home.join(".codex");
-    let (_home, _codex, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_home, workspace, db) = codex_gc_fixture(&home, &codex)?;
     write_codex_rollout(&codex, &workspace, "existing")?;
     scan_with(&db, || {})?;
     let signature = || {

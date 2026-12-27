@@ -1,20 +1,6 @@
 use super::*;
+use crate::history::fixtures::Scratch;
 use serde_json::json;
-
-pub(super) struct Scratch(pub(super) PathBuf);
-impl Scratch {
-    pub(super) fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("ccgui-opencode-edit-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(std::fs::canonicalize(path).unwrap())
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn tree_fixture(scratch: &Scratch) -> PathBuf {
     let storage = scratch.0.join("storage");

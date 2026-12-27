@@ -1,28 +1,6 @@
 use super::*;
-use crate::history::scanner::tests::{scratch_dir, HOME_LOCK};
-
-/// Env-mutating guard for CODEBUDDY_CONFIG_DIR; shares HOME_LOCK so every
-/// env-dependent scanner test stays serialized.
-struct CodebuddyConfigDirGuard {
-    _lock: parking_lot::MutexGuard<'static, ()>,
-    prev: Option<std::ffi::OsString>,
-}
-impl CodebuddyConfigDirGuard {
-    fn set(dir: &Path) -> Self {
-        let lock = HOME_LOCK.lock();
-        let prev = std::env::var_os("CODEBUDDY_CONFIG_DIR");
-        std::env::set_var("CODEBUDDY_CONFIG_DIR", dir);
-        Self { _lock: lock, prev }
-    }
-}
-impl Drop for CodebuddyConfigDirGuard {
-    fn drop(&mut self) {
-        match &self.prev {
-            Some(value) => std::env::set_var("CODEBUDDY_CONFIG_DIR", value),
-            None => std::env::remove_var("CODEBUDDY_CONFIG_DIR"),
-        }
-    }
-}
+use crate::history::fixtures::HomeGuard;
+use crate::history::scanner::tests::scratch_dir;
 
 #[test]
 fn discover_codebuddy_attributes_by_transcript_cwd_not_dir_name() {
@@ -54,7 +32,7 @@ fn discover_codebuddy_attributes_by_transcript_cwd_not_dir_name() {
         )
         .unwrap();
 
-    let _guard = CodebuddyConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let found = discover_codebuddy(&workspace);
     assert_eq!(found.len(), 1, "expected only the workspace session");
     assert_eq!(found[0].session_id, "sess-1");
@@ -82,7 +60,7 @@ fn discover_codebuddy_retries_io_error_with_unchanged_stat() {
     std::fs::write(&path, format!("{line}\n")).unwrap();
     let original_stat = crate::history::stat_signature(&path);
 
-    let _guard = CodebuddyConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     inject_codebuddy_head_io_error(&path);
     assert!(discover_codebuddy(&workspace).is_empty());
     assert_eq!(crate::history::stat_signature(&path), original_stat);
@@ -122,7 +100,7 @@ fn discover_codebuddy_matches_symlink_and_raw_workspace_paths() {
     let linked_cwd = alias.join("nested");
     write_transcript("linked", "linked.jsonl", "linked", &linked_cwd);
 
-    let _guard = CodebuddyConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     // The recorded cwd uses the alias while the registered workspace is
     // its real path. Raw starts_with alone cannot attribute this session.
     let found = discover_codebuddy(&workspace);
@@ -157,7 +135,7 @@ fn discover_codebuddy_falls_back_to_file_stem_without_session_id() {
         )
         .unwrap();
 
-    let _guard = CodebuddyConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let found = discover_codebuddy(&workspace);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].session_id, "stem-id");
@@ -196,7 +174,7 @@ fn codebuddy_transcripts_pick_newest_duplicate_deterministically() {
         .set_modified(newer)
         .unwrap();
 
-    let _guard = CodebuddyConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
     let transcripts = codebuddy_transcripts();
     assert_eq!(transcripts.len(), 1);
     assert_eq!(transcripts[0].path, paths[1]);

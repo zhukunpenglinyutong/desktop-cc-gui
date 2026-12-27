@@ -33,9 +33,7 @@ export function sessionFileLocation(session: SessionMeta): string {
 }
 
 interface SidebarOptions {
-  sessionById: Map<string, SessionMeta>;
-  threadStreaming: boolean[];
-  threadRetrying: boolean[];
+  sessionById: ReadonlyMap<string, SessionMeta>;
   collapseSidebarOnMobile: () => void;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
   setDialog: (dialog: ChatPageDialog) => void;
@@ -53,6 +51,8 @@ function useSidebarData() {
       workspaceAliases: s.workspaceAliases,
       archivedWorkspaces: s.archivedWorkspaces,
       unseen: s.unseen,
+      streamingByKey: s.streamingByKey,
+      retryingByKey: s.retryingByKey,
     })),
   );
 }
@@ -416,7 +416,7 @@ export function useChatSidebar(options: SidebarOptions) {
   const { t, i18n } = useTranslation();
   const data = useSidebarData();
   const actions = useSidebarActions();
-  const tree = useChatSidebarRepos(data, options.threadStreaming, options.threadRetrying, t, i18n.language);
+  const tree = useChatSidebarRepos(data, t, i18n.language);
   const threads = useThreadActions(options, actions, t);
   const workspaces = useWorkspaceActions(data, actions, options.setDialog, t);
   const create = useNewChatActions(data, actions, tree, options, t);

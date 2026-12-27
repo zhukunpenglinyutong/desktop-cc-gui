@@ -42,7 +42,8 @@ mod questions;
 mod session;
 mod transport;
 
-use follow::{attach_context_window, handle_follow};
+use super::usage::attach_context_window;
+use follow::handle_follow;
 use plan::{ensure_plan_command, prepare_plan};
 use prompt::{confirm_route, select_route, send_prompt};
 pub(crate) use questions::*;

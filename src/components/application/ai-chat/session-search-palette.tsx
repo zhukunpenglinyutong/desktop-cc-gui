@@ -207,8 +207,9 @@ interface SessionSearchPaletteProps {
   onThreadSelect?: (id: string) => void;
 }
 
-function useTitleMatches(repos: AiChatRepo[], query: string) {
+function useTitleMatches(open: boolean, repos: AiChatRepo[], query: string) {
   return useMemo<SessionMatch[]>(() => {
+    if (!open) return EMPTY_MATCHES;
     const normalized = query.trim().toLocaleLowerCase();
     const out: SessionMatch[] = [];
     for (const repo of repos) {
@@ -228,14 +229,14 @@ function useTitleMatches(repos: AiChatRepo[], query: string) {
           id: thread.id,
           label: thread.label,
           engine: thread.engine,
-          time: thread.time,
+          time: relativeTime(thread.time),
           workspace: repo.label,
         });
         if (out.length >= MAX_RESULTS) return out;
       }
     }
     return out;
-  }, [repos, query]);
+  }, [open, repos, query]);
 }
 
 function usePaletteSearch(open: boolean, repos: AiChatRepo[]) {
@@ -249,7 +250,7 @@ function usePaletteSearch(open: boolean, repos: AiChatRepo[]) {
   const { contentHits, contentPending, contentStats, contentLoading, contentFailed } =
     useContentSearchLane(open, trimmedQuery, showContent);
 
-  const titleMatches = useTitleMatches(repos, query);
+  const titleMatches = useTitleMatches(open, repos, query);
   // The chips only exist once the content lane can be live (≥2 chars); under
   // that the stored filter is not applied, so a hidden chip can never blank
   // the list out from under the user.

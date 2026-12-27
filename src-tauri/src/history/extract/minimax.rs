@@ -1,4 +1,4 @@
-use super::{embedded_image_paths, flush_text, type_str, LineRow, LineRows, Value};
+use super::{flush_text, images::marked_prompt, text_of_parts, LineRow, LineRows, Value};
 
 /// MiniMax Code transcript lines: `{message_id, turn_id, message:{role,
 /// content:[parts], timestamp(ms), usage?, model?, toolCallId?, toolName?}}`
@@ -10,47 +10,24 @@ pub(super) fn extract_minimax_line(value: &Value) -> LineRows {
     let Some(message) = value.get("message") else {
         return Vec::new();
     };
-    let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-    let ts = message
-        .get("timestamp")
-        .and_then(Value::as_i64)
-        .map(|ms| ms.to_string());
-    match role {
-        "user" => {
-            let text = minimax_text_of_content(message.get("content"));
-            // Strip the ACP image-injection marker block (same `<image
-            // path>` tag format as kimi, so one tag parser serves both).
-            let (display, images) = match text.find(crate::engine::images::MINIMAX_IMAGE_MARKER) {
-                Some(idx) => (
-                    text[..idx].trim_end().to_string(),
-                    embedded_image_paths(&text[idx..]),
-                ),
-                None => (text, Vec::new()),
-            };
-            if display.trim().is_empty() && images.is_empty() {
-                Vec::new()
-            } else {
-                vec![LineRow {
-                    images,
-                    ..LineRow::new("user", display, ts)
-                }]
-            }
-        }
-
+    let ts = message["timestamp"].as_i64().map(|ms| ms.to_string());
+    let text = || {
+        message["content"]
+            .as_array()
+            .map(|parts| text_of_parts(parts, true, ""))
+            .unwrap_or_default()
+    };
+    match message["role"].as_str().unwrap_or_default() {
+        "user" => marked_prompt(text(), crate::engine::images::MINIMAX_IMAGE_MARKER, ts),
         "assistant" => assistant_rows(message, ts),
         "toolResult" => {
-            let text = minimax_text_of_content(message.get("content"));
-            let mut result = serde_json::Map::new();
-            result.insert("text".to_string(), serde_json::Value::String(text));
-            if message.get("isError").and_then(Value::as_bool) == Some(true) {
-                result.insert("isError".to_string(), serde_json::Value::Bool(true));
+            let mut result = serde_json::json!({"text":text()});
+            if message["isError"].as_bool() == Some(true) {
+                result["isError"] = Value::Bool(true);
             }
             vec![LineRow {
-                tool_call_id: message
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                result: Some(serde_json::Value::Object(result)),
+                tool_call_id: message["toolCallId"].as_str().map(str::to_owned),
+                result: Some(result),
                 ..LineRow::new("__tool_result__", String::new(), ts)
             }]
         }
@@ -59,47 +36,10 @@ pub(super) fn extract_minimax_line(value: &Value) -> LineRows {
 }
 
 fn assistant_rows(message: &Value, ts: Option<String>) -> LineRows {
-    let mut out = Vec::new();
-    let mut text = String::new();
-    for part in message
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        match part.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(t);
-                }
-            }
-            Some("thinking") => {
-                flush_text(&mut out, &mut text, &ts, "assistant");
-                if let Some(t) = part.get("thinking").and_then(Value::as_str) {
-                    out.push(LineRow::new("thinking", t.to_string(), ts.clone()));
-                }
-            }
-            Some("toolCall") => {
-                flush_text(&mut out, &mut text, &ts, "assistant");
-                let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let arguments = part.get("arguments");
-                out.push(LineRow {
-                    path: arguments.and_then(crate::engine::tool_path_arg),
-                    args: arguments.and_then(crate::engine::parse_tool_args_value),
-                    tool_call_id: part.get("id").and_then(Value::as_str).map(str::to_string),
-                    todos: arguments.and_then(crate::engine::parse_todo_args),
-                    ..LineRow::new("tool", name.to_string(), ts.clone())
-                });
-            }
-            _ => {}
-        }
-    }
+    let (mut out, mut text) = super::pi::assistant_parts(message, &ts, |name, _| name.to_owned());
     flush_text(&mut out, &mut text, &ts, "assistant");
     if let Some(row) = out.iter_mut().rev().find(|row| row.role == "assistant") {
-        row.model = message
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        row.model = message["model"].as_str().map(str::to_owned);
     }
     if let Some(usage) = minimax_usage(message.get("usage")) {
         out.push(LineRow {
@@ -108,21 +48,6 @@ fn assistant_rows(message: &Value, ts: Option<String>) -> LineRows {
         });
     }
     out
-}
-
-/// Join the `text` payloads of a minimax content block list.
-fn minimax_text_of_content(content: Option<&Value>) -> String {
-    content
-        .and_then(Value::as_array)
-        .map(|parts| {
-            parts
-                .iter()
-                .filter(|part| type_str(part) == "text")
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .unwrap_or_default()
 }
 
 /// minimax usage `{input, output, totalTokens, cacheRead…}` → the snake_case

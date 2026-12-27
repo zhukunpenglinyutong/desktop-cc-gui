@@ -144,46 +144,10 @@ fn scan_prunes_transcripts_deleted_outside_the_app() -> Result<(), String> {
     // A transcript deleted outside the app (CLI cleanup, home migration)
     // must not stay listed forever (upstream #1083 / #1086 / #1103).
     let home = scratch_dir(&format!("gc-external-{}", uuid::Uuid::new_v4()));
-    let _guard = HomeGuard::set(&home);
-    struct HomeEnv(Option<std::ffi::OsString>);
-    impl Drop for HomeEnv {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("CODEX_HOME", value),
-                None => std::env::remove_var("CODEX_HOME"),
-            }
-        }
-    }
-    let _env = HomeEnv(std::env::var_os("CODEX_HOME"));
-    std::env::set_var("CODEX_HOME", home.join(".codex"));
-    let workspace = home.join("ws");
-    std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
-    let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
-    db.0.lock()
-        .execute(
-            "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
-            [workspace.to_string_lossy().to_string()],
-        )
-        .map_err(|e| e.to_string())?;
-    let rollout = |id: &str| -> Result<PathBuf, String> {
-        let path = home
-            .join(".codex")
-            .join("sessions")
-            .join("2026")
-            .join("10")
-            .join("26")
-            .join(format!("rollout-2026-10-26T00-00-00-{id}.jsonl"));
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        let text = serde_json::json!({"type": "session_meta", "payload": {
-            "id": id, "cwd": workspace.to_string_lossy()
-        }})
-        .to_string()
-            + "\n";
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        Ok(path)
-    };
-    rollout("keep")?;
-    let gone = rollout("gone")?;
+    let codex = home.join(".codex");
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    write_codex_rollout(&codex, &workspace, "keep")?;
+    let gone = write_codex_rollout(&codex, &workspace, "gone")?;
     scan_with(&db, || {})?;
     assert_eq!(session_count(&db, "codex", "keep"), 1);
     assert_eq!(session_count(&db, "codex", "gone"), 1);
@@ -274,7 +238,7 @@ fn file_gc_runs_even_when_disk_is_unchanged() -> Result<(), String> {
     // build ever scanned, so no stat signature change will announce it.
     let home = scratch_dir(&format!("gc-unchanged-{}", uuid::Uuid::new_v4()));
     let codex_home = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex_home)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex_home)?;
     let keep = write_codex_rollout(&codex_home, &workspace, "keep")?;
     scan_with(&db, || {})?;
     let ghost = keep.with_file_name("rollout-2026-10-26T00-00-00-old.jsonl");
@@ -309,7 +273,7 @@ fn file_gc_keeps_rows_on_detached_storage() -> Result<(), String> {
     std::fs::create_dir_all(disk.join("codex")).map_err(|e| e.to_string())?;
     let codex_home = home.join(".codex");
     std::os::unix::fs::symlink(disk.join("codex"), &codex_home).map_err(|e| e.to_string())?;
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex_home)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex_home)?;
     let rollout = write_codex_rollout(&codex_home, &workspace, "pinned")?;
     scan_with(&db, || {})?;
     db.0.lock()

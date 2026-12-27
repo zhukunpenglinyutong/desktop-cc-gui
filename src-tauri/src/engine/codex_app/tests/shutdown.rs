@@ -45,23 +45,9 @@ async fn plugin_codex_interrupt_during_handshake_waits_for_process_exit() {
         ),
     ]);
     let request = SendRequest {
-        session_id: None,
         workspace: directory.clone(),
         prompt: "hi".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: vec![],
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let built = BuiltCommand {
         command,

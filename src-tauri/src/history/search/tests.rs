@@ -1,18 +1,5 @@
 use super::*;
-
-pub(super) struct Scratch(pub(super) std::path::PathBuf);
-impl Scratch {
-    pub(super) fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("ccgui-search-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use crate::history::fixtures::Scratch;
 
 pub(super) fn claude_user_line(text: &str) -> String {
     serde_json::json!({

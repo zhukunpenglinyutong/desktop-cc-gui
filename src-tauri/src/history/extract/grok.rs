@@ -52,12 +52,7 @@ pub(super) fn extract_grok_line(value: &Value) -> LineRows {
                         .and_then(|f| f.get("arguments"))
                         .or_else(|| call.get("arguments"))
                         .or_else(|| call.get("input"));
-                    out.push(LineRow {
-                        path: args.and_then(crate::engine::tool_path_arg),
-                        args: args.and_then(crate::engine::parse_tool_args_value),
-                        todos: args.and_then(crate::engine::parse_todo_args),
-                        ..LineRow::new("tool", name, ts.clone())
-                    });
+                    out.push(LineRow::tool(name, args, None, ts.clone()));
                 }
             }
             out

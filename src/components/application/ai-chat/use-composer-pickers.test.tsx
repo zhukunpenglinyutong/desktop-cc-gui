@@ -44,9 +44,9 @@ function expectSelection(text: string, offset: number) {
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.clearAllMocks();
-  vi.spyOn(useMentionIndexStore.getState(), "ensure").mockImplementation(() => {});
-  vi.spyOn(useSlashCommandStore.getState(), "ensure").mockImplementation(() => {});
-  vi.spyOn(usePromptStore.getState(), "ensure").mockImplementation(() => {});
+  vi.spyOn(useMentionIndexStore.getState(), "ensure").mockResolvedValue(undefined);
+  vi.spyOn(useSlashCommandStore.getState(), "ensure").mockResolvedValue(undefined);
+  vi.spyOn(usePromptStore.getState(), "ensure").mockResolvedValue(undefined);
   vi.spyOn(useBotStore.getState(), "refresh").mockResolvedValue(undefined);
   host = document.createElement("div");
   document.body.append(host);

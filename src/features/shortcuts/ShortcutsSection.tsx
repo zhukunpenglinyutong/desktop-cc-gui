@@ -18,7 +18,7 @@ import {
   resolveShortcut,
   shortcutActions,
   type ShortcutAction,
-  type ShortcutCategory,
+  shortcutCategories,
 } from "./actions";
 import {
   buildShortcutValue,
@@ -26,15 +26,6 @@ import {
   matchesShortcutForPlatform,
   splitShortcutForPlatform,
 } from "./shortcuts";
-
-/** 分组展示顺序。 */
-const CATEGORY_ORDER: ShortcutCategory[] = [
-  "sessions",
-  "app",
-  "panels",
-  "editor",
-  "view",
-];
 
 /** 键位 chips：可解析拆成修饰键+主键，否则整体展示格式化文本。 */
 function ShortcutChips({ value }: { value: string }) {
@@ -57,7 +48,7 @@ function ShortcutChips({ value }: { value: string }) {
 
 function shortcutGroups(query: string, t: TFunction) {
   const normalizedQuery = query.trim().toLowerCase();
-  return CATEGORY_ORDER.map((category) => ({
+  return shortcutCategories.map((category) => ({
     category,
     actions: shortcutActions.filter(
       (action) =>

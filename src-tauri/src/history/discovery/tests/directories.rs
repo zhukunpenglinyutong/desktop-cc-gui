@@ -30,7 +30,7 @@ fn discover_claude_matches_trailing_slash_spelling_under_config_dir() {
     std::fs::create_dir_all(&project_dir).unwrap();
     std::fs::write(project_dir.join("s1.jsonl"), "{}\n").unwrap();
 
-    let _guard = ClaudeConfigDirGuard::set(&config_dir);
+    let _guard = HomeGuard::set_var("CLAUDE_CONFIG_DIR", &config_dir);
     let spelled = PathBuf::from(format!("{}/", workspace.to_string_lossy()));
     let found = discover_claude(&spelled);
     assert_eq!(found.len(), 1);
@@ -148,13 +148,8 @@ fn discover_minimax_links_runtime_rows_to_transcripts() {
         ))
         .unwrap();
 
-    let prev = std::env::var_os("MINIMAX_DATA_DIR");
-    std::env::set_var("MINIMAX_DATA_DIR", &data);
+    let _guard = HomeGuard::set_var("MINIMAX_DATA_DIR", &data);
     let found = discover_minimax(&workspace);
-    match &prev {
-        Some(value) => std::env::set_var("MINIMAX_DATA_DIR", value),
-        None => std::env::remove_var("MINIMAX_DATA_DIR"),
-    }
     assert_eq!(found.len(), 1, "only the matching visible conversation");
     assert_eq!(found[0].session_id, "mvs_hit");
     assert!(found[0].file_path.ends_with("messages.jsonl"));

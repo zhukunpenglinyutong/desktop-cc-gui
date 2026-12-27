@@ -6,18 +6,10 @@ import { useChatStore } from "@/features/chat/store";
 import {
   resolveShortcut,
   shortcutActions,
-  type ShortcutCategory,
+  shortcutCategories,
 } from "./actions";
 import { splitShortcutForPlatform } from "./shortcuts";
 import { useShortcutsStore } from "./store";
-
-const CATEGORY_ORDER: ShortcutCategory[] = [
-  "sessions",
-  "app",
-  "panels",
-  "editor",
-  "view",
-];
 
 function GuideRow({ label, value }: { label: string; value: string }) {
   const keys = splitShortcutForPlatform(value);
@@ -49,7 +41,7 @@ export function ShortcutsGuideModal() {
 
   if (!open) return null;
 
-  const groups = CATEGORY_ORDER.map((category) => ({
+  const groups = shortcutCategories.map((category) => ({
     category,
     rows: shortcutActions
       .filter((action) => action.category === category)

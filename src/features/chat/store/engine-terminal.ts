@@ -480,7 +480,7 @@ export function onDone(
     // breakdown — so re-read the latest per-message snapshot from the session
     // file once the engine has settled it (preserving `model_context_window`
     // via `mergeUsage`). /compact turns need the same re-read on every engine.
-    const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
+    const lastUser = prev.messages.findLast((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
     if (event.engine === "claude" || event.engine === "omp" || compactTurn) {
       setTimeout(() => {

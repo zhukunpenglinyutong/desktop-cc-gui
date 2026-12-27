@@ -301,12 +301,10 @@ export default function ChatPage() {
   const composerInputRef = useComposerBridge();
   const layout = useResponsivePanels();
   const tabs = useChatTabs({ setDialog });
-  const { sessionById, threadStreaming, threadRetrying, activeTabKey, handleTabClose } = tabs;
+  const { sessionById, activeTabKey, handleTabClose } = tabs;
   const { collapseSidebarOnMobile, dragging } = layout;
   const sidebar = useChatSidebar({
     sessionById,
-    threadStreaming,
-    threadRetrying,
     collapseSidebarOnMobile,
     composerInputRef,
     setDialog,

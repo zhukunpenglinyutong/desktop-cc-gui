@@ -1,11 +1,11 @@
 use super::super::{search, tests::*};
 use super::*;
-use crate::history::parse_session_file;
+use crate::history::{fixtures::Scratch, parse_session_file};
 
 #[test]
 fn index_pending_parses_changed_files_only() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let path = write_session_file(
         &scratch,
         "s1.jsonl",
@@ -46,7 +46,7 @@ fn indexing_does_not_copy_session_images_into_the_store() {
     use base64::Engine as _;
     use sha2::Digest as _;
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let seed = uuid::Uuid::new_v4();
     let image = image::RgbImage::from_fn(64, 64, |x, y| {
         image::Rgb([seed.as_bytes()[(x % 16) as usize], y as u8, 9])
@@ -85,7 +85,7 @@ fn indexing_does_not_copy_session_images_into_the_store() {
 #[test]
 fn reindexing_unchanged_messages_keeps_their_rows_and_ids() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let path = write_session_file(
         &scratch,
         "stable.jsonl",
@@ -126,7 +126,7 @@ fn reindexing_unchanged_messages_keeps_their_rows_and_ids() {
 #[test]
 fn incremental_reindex_updates_changed_text_and_drops_removed_seqs() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let path = write_session_file(
         &scratch,
         "edit.jsonl",
@@ -191,7 +191,7 @@ fn incremental_reindex_updates_changed_text_and_drops_removed_seqs() {
 #[test]
 fn a_frame_recorded_mid_parse_never_gets_indexed_as_visible() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let frame =
         "<CCGUI_INTERNAL_race-1>{\"note\":\"racehidden\"}</CCGUI_INTERNAL_race-1>".to_string();
     let path = write_session_file(
@@ -253,7 +253,7 @@ fn a_frame_recorded_mid_parse_never_gets_indexed_as_visible() {
 #[test]
 fn index_pending_stamps_unparseable_file_until_file_changes() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let path = scratch.0.join("missing.jsonl");
     let register = |size: i64, mtime: i64| {
         db.0
@@ -283,7 +283,7 @@ fn index_pending_stamps_unparseable_file_until_file_changes() {
 #[test]
 fn index_pending_survives_a_head_batch_of_permanent_failures() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     // More dead rows than one batch used to hold, inserted first so the
     // old refetch loop met them at the head of every pending query.
     for i in 0..24 {

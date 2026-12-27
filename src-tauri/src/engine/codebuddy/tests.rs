@@ -61,23 +61,12 @@ fn identical_channel_launches_share_a_reuse_signature() {
 
 fn sample_req() -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: PathBuf::from("D:\\ws"),
         prompt: "say hello".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
         model: Some("hy4-preview".to_string()),
         effort: Some("high".to_string()),
-        service_tier: None,
         permission: Some("auto".to_string()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 

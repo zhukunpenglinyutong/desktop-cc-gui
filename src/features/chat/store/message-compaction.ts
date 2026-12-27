@@ -149,7 +149,7 @@ export function createRefreshSessionUsage({ get, set, loadHistoryPage }: Messagi
           100,
         );
         const latestUsage =
-          [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null;
+          page.messages.findLast((m) => m.usage)?.usage ?? page.latestUsage ?? null;
         if (!latestUsage) return;
         const current = get().bySession[targetKey]?.usage;
         // A report that landed while this read was in flight replaced the

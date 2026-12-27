@@ -182,6 +182,20 @@ fn web_clipboard_commands_report_only_browser_state() {
 }
 
 #[test]
+fn argument_decoding_reuses_owned_strings_and_rejects_wrong_types() {
+    let raw = serde_json::json!({"paths": ["目录/🚀".repeat(1024)]});
+    let address = raw["paths"][0].as_str().unwrap().as_ptr();
+    let args: PathsArgs = parse_args(raw).unwrap();
+    assert_eq!(args.paths[0].as_ptr(), address);
+    for invalid in [Value::Null, serde_json::json!({"paths":[false]})] {
+        let Err(message) = parse_args::<PathsArgs>(invalid) else {
+            panic!("invalid argument accepted");
+        };
+        assert!(message.starts_with("invalid args: "), "{message}");
+    }
+}
+
+#[test]
 fn malformed_args_fail_before_attachment_io() {
     let Route::Attachments(action) = resolve("import_attachments").unwrap() else {
         panic!("wrong attachment route");

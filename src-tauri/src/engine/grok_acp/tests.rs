@@ -1,49 +1,13 @@
 use super::*;
+use crate::engine::acp_turn::{
+    run_acp_turn,
+    tests::{self as acp_tests, resume_request, test_core},
+};
 use crate::engine::plan_review;
-use crate::engine::registry::ChildEntry;
-use crate::engine::ProcessRegistry;
-use crate::event_sink::{Emit, EventSink};
-use std::sync::Mutex as StdMutex;
-
-/// Keeps the raw event JSON: parking is only observable through what the
-/// frontend receives and what the registry holds for the answer.
-struct CollectingEmitter(StdMutex<Vec<String>>);
-
-impl Emit for CollectingEmitter {
-    fn emit_json(&self, _name: &str, raw_json: &str) {
-        self.0.lock().unwrap().push(raw_json.to_string());
-    }
-}
-
-fn test_core() -> (TurnCore, Arc<ProcessRegistry>, Arc<CollectingEmitter>) {
-    let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
-    let registry = Arc::new(ProcessRegistry::default());
-    // A virtual run: the entry exists before the driver task (which then
-    // hands over its child's stdin) and carries the shared question map.
-    registry.insert(
-        "test-run".to_string(),
-        ChildEntry {
-            child: None,
-            pid: 4_000_000_099,
-            run_id: "test-run".to_string(),
-            killed: Arc::new(AtomicBool::new(false)),
-            reader_abort: Arc::new(std::sync::OnceLock::new()),
-            stdin: None,
-            questions: Arc::new(StdMutex::new(HashMap::new())),
-            plans: Arc::new(StdMutex::new(HashMap::new())),
-        },
-    );
-    let core = TurnCore {
-        sink: EventSink::new(emitter.clone()),
-        registry: Arc::clone(&registry),
-        engine_id: "grok".to_string(),
-        run_id: "test-run".to_string(),
-        db: None,
-        followup: None,
-    };
-    (core, registry, emitter)
-}
-
+use crate::engine::qoder_session::{acp_terminal_message as terminal_message, finish_acp_turn};
+use crate::engine::BuiltCommand;
+use std::sync::{atomic::AtomicBool, Arc, Mutex as StdMutex};
+use tokio::process::Command;
 fn ask_params() -> Value {
     // The live shape: no `header`, and an explicit null `multiSelect`.
     json!({
@@ -139,7 +103,7 @@ fn answer_frame_dismisses_and_rejects_malformed_answers() {
 /// The sink schedules its flush on the runtime, so this one needs a reactor.
 #[tokio::test]
 async fn parked_question_answers_through_the_registry_context() {
-    let (core, registry, emitter) = test_core();
+    let (core, registry, emitter) = test_core("grok");
     let mut state = TurnState::new(None);
     assert!(park_question(&core, &mut state, &json!(7), &ask_params()).is_none());
     let parked = registry
@@ -182,8 +146,7 @@ async fn parked_question_answers_through_the_registry_context() {
 
 #[tokio::test]
 async fn kimi_form_parks_all_questions_with_reply_context() {
-    let (mut core, registry, emitter) = test_core();
-    core.engine_id = "kimi".into();
+    let (core, registry, emitter) = test_core("kimi");
     let mut state = TurnState::new(None);
     let params = json!({"mode": "form", "toolCallId": "ask-1", "message": "选哪种？", "requestedSchema": {
         "required": ["q0"], "properties": {"q0": {
@@ -242,7 +205,7 @@ async fn settle_parked_expires_plan_reviews_under_every_run_key() {
         superseded_by: None,
     };
     let revision = plan_review::record_review(&db, &review).unwrap();
-    let (mut core, registry, emitter) = test_core();
+    let (mut core, registry, emitter) = test_core("grok");
     core.db = Some(Arc::new(db));
     let mut state = TurnState::new(None);
     // Park the review under the run-id key exactly as the reader's
@@ -283,8 +246,7 @@ async fn settle_parked_expires_plan_reviews_under_every_run_key() {
 /// exercises this branch.
 #[tokio::test]
 async fn settle_parked_keeps_the_question_contract_and_no_ops_when_empty() {
-    let (mut core, registry, emitter) = test_core();
-    core.engine_id = "kimi".into();
+    let (core, registry, emitter) = test_core("kimi");
     let mut state = TurnState::new(None);
     assert!(park_question(&core, &mut state, &json!(7), &ask_params()).is_none());
     crate::engine::reader::settle_pending_cards(&core, &mut state, 4_000_000_099);
@@ -309,202 +271,15 @@ async fn settle_parked_keeps_the_question_contract_and_no_ops_when_empty() {
     crate::engine::reader::settle_pending_cards(&core, &mut state, 4_000_000_099);
 }
 
-#[test]
-fn session_id_comes_from_the_handshake_shape_grok_returns() {
-    // `session/new` (live): top level. `session/load` (live): only
-    // `_meta.sessionId`, and that one is what later resumes must send.
-    assert_eq!(
-        extract_session_id(&json!({ "sessionId": "s-new", "models": {} })),
-        Some("s-new".to_string())
-    );
-    assert_eq!(
-        extract_session_id(&json!({ "_meta": { "sessionId": "s-loaded" } })),
-        Some("s-loaded".to_string())
-    );
-    assert_eq!(extract_session_id(&json!({ "session_id": " " })), None);
-}
-
-fn assert_edit_results(emitter: &CollectingEmitter) {
-    let events: Vec<Value> = emitter
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
-        .filter(|event| event["kind"] == "message")
-        .map(|event| event["data"].clone())
-        .collect();
-    let ids: Vec<_> = events
-        .iter()
-        .map(|event| event["toolCallId"].as_str())
-        .collect();
-    assert_eq!(
-        ids,
-        ["call-1", "call-ok", "call-2", "call-1", "call-2", "call-ok"].map(Some)
-    );
-    let results: Vec<_> = events
-        .iter()
-        .filter_map(|event| event.get("result"))
-        .collect();
-    assert_eq!(
-        results.len(),
-        3,
-        "expected 3 tool result events: {results:?}"
-    );
-    assert_eq!(results[0]["isError"], json!(true));
-    assert_eq!(results[0]["details"]["isError"], json!(true));
-    assert_eq!(results[1], &json!({ "isError": true }));
-    assert!(results[2].get("isError").is_none());
-    assert_eq!(results[2]["details"]["path"], json!("ok.md"));
-}
-
 #[tokio::test]
 async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
-    let (core, _registry, emitter) = test_core();
-    let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-
-    // Start all three edits before any of the same-name receipts arrives.
-    for id in ["call-1", "call-ok", "call-2"] {
-        handle_session_update(
-            &core,
-            &mut state,
-            &mut view,
-            &json!({
-                "update": { "sessionUpdate": "tool_call", "toolCallId": id,
-                    "name": "edit", "status": "pending", "rawInput": { "path": id } }
-            }),
-        );
-    }
-    // 1. failed 带 rawOutput（含 details.isError）。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "name": "edit",
-                "status": "failed",
-                "content": [{ "type": "content", "content": { "type": "text", "text": "Validation failed" } }],
-                "rawOutput": {
-                    "content": [{ "type": "text", "text": "Validation failed" }],
-                    "details": { "isError": true, "error": "Validation failed" }
-                }
-            }
-        }),
-    );
-    // 2. 仅 status=failed（无文本、无 rawOutput）。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-2",
-                "name": "edit",
-                "status": "failed"
-            }
-        }),
-    );
-    // 3. 成功对照：正常完成不打失败标记。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-ok",
-                "name": "edit",
-                "status": "completed",
-                "rawOutput": { "details": { "path": "ok.md" } }
-            }
-        }),
-    );
-    core.sink.flush();
-    assert_edit_results(&emitter);
+    acp_tests::check_failed_tool_completion("grok").await;
 }
 
 #[tokio::test]
 async fn failed_resume_keeps_a_different_runs_questions() {
-    let (core, registry, emitter) = test_core();
-    let own = registry.get(&core.run_id).unwrap();
-    let mut other = test_core().1.get("test-run").unwrap();
-    other.run_id = "other-run".into();
-    other.pid += 1;
-    other
-        .questions
-        .lock()
-        .unwrap()
-        .insert("other-question".into(), json!({}));
-    other
-        .plans
-        .lock()
-        .unwrap()
-        .insert("other-plan".into(), json!({"revision":1}));
-    registry.insert_alias("resumed".into(), other.clone());
-    own.questions
-        .lock()
-        .unwrap()
-        .insert("own-question".into(), json!({}));
-    let req = resume_request();
-
-    // A path under a non-existent directory forces spawn failure without
-    // executing an installed engine or consulting the user's configuration.
-    let missing = req
-        .workspace
-        .join(uuid::Uuid::new_v4().to_string())
-        .join("missing-cli");
-    let built = BuiltCommand {
-        command: tokio::process::Command::new(missing),
-        keep_stdin_open: true,
-        stdin_payload: None,
-        cleanup_files: Vec::new(),
-        mcp_restore: None,
-        preassigned_session_id: req.session_id.clone(),
-    };
-    run_acp_turn(core, req, built, own.killed, own.pid).await;
-    assert!(own.questions.lock().unwrap().is_empty());
-    assert!(registry.get("test-run").is_none());
-    assert_eq!(registry.get("resumed").unwrap().run_id, "other-run");
-    assert!(other
-        .questions
-        .lock()
-        .unwrap()
-        .contains_key("other-question"));
-    assert!(other.plans.lock().unwrap().contains_key("other-plan"));
-    let emitted = emitter.0.lock().unwrap().join(" ");
-    assert!(emitted.contains("own-question") && emitted.contains("failed to spawn"));
-    assert!(!emitted.contains("other-question"));
+    acp_tests::check_failed_resume("grok").await;
 }
-fn resume_request() -> SendRequest {
-    SendRequest {
-        session_id: Some("resumed".into()),
-        workspace: std::env::temp_dir(),
-        prompt: "测试提问".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
-    }
-}
-
 /// Launch this test binary as a blocked ACP peer. Its only action is to
 /// drain stdin. No user CLI, startup files, or workspace scripts are used.
 #[tokio::test]
@@ -515,14 +290,13 @@ async fn abort_after_first_poll_discards_acp_private_staging() {
         return;
     }
     let mut leftovers = Vec::new();
-    for engine in ["grok", "minimax", "omp"] {
+    for engine in ["grok", "kimi", "minimax", "omp"] {
         let root = std::env::temp_dir().join(format!("ccgui-acp-drop-{}", uuid::Uuid::new_v4()));
         let stage = root.join("private");
         std::fs::create_dir_all(&stage).unwrap();
         std::fs::write(stage.join("config.toml"), b"fixture=true").unwrap();
 
-        let (mut core, registry, _) = test_core();
-        core.engine_id = engine.to_string();
+        let (core, registry, _) = test_core(engine);
         let entry = registry.get(&core.run_id).unwrap();
         let mut req = resume_request();
         if engine == "omp" {
@@ -542,23 +316,7 @@ async fn abort_after_first_poll_discards_acp_private_staging() {
             mcp_restore: None,
             preassigned_session_id: req.session_id.clone(),
         };
-        let mut turn = Box::pin(async move {
-            if engine == "grok" {
-                run_acp_turn(core, req, built, entry.killed, entry.pid).await;
-            } else if engine == "omp" {
-                crate::engine::pi_family::omp_acp::run_acp_turn(
-                    core,
-                    req,
-                    built,
-                    entry.killed,
-                    entry.pid,
-                )
-                .await;
-            } else {
-                crate::engine::minimax_acp::run_acp_turn(core, req, built, entry.killed, entry.pid)
-                    .await;
-            }
-        });
+        let mut turn = Box::pin(run_acp_turn(core, req, built, entry.killed, entry.pid));
         assert!(futures_util::poll!(&mut turn).is_pending());
         assert!(registry.get("test-run").unwrap().stdin.is_some());
         assert!(stage.is_dir());
@@ -573,4 +331,50 @@ async fn abort_after_first_poll_discards_acp_private_staging() {
         leftovers.is_empty(),
         "private staging survived abort: {leftovers:?}"
     );
+}
+
+#[test]
+fn terminal_message_prioritizes_rpc_then_stderr_then_raw() {
+    let err = Arc::new(StdMutex::new("  fatal  \n".into()));
+    assert_eq!(
+        terminal_message("rpc:1:  bad: value ".into(), &err),
+        "bad: value"
+    );
+    for raw in ["rpc:1: ", "rpc:incomplete", "plain"] {
+        assert_eq!(terminal_message(raw.into(), &err), "fatal");
+    }
+    err.lock().unwrap().clear();
+    assert_eq!(terminal_message("rpc:1: ".into(), &err), "rpc:1: ");
+}
+
+#[tokio::test]
+async fn acp_terminal_keeps_usage_only_on_success_and_emits_once() {
+    for (cancelled, failed, kind) in [
+        (false, false, "done"),
+        (false, true, "error"),
+        (true, true, "done"),
+        (true, false, "done"),
+    ] {
+        let (core, _, emitter) = test_core("grok");
+        let mut state = TurnState::new(None);
+        let usage = json!({"input_tokens": 456});
+        let killed = AtomicBool::new(cancelled);
+        let result = if failed { Err("broken".into()) } else { Ok(()) };
+        finish_acp_turn(&core, &mut state, &killed, result, Some(usage.clone()));
+        finish_acp_turn(&core, &mut state, &killed, Ok(()), None);
+        core.sink.flush();
+        let raw = emitter.0.lock().unwrap();
+        let events: Vec<Value> = raw
+            .iter()
+            .flat_map(|s| serde_json::from_str::<Vec<Value>>(s).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], kind);
+        if kind == "done" {
+            assert_eq!(
+                events[0]["data"]["usage"],
+                if cancelled { Value::Null } else { usage }
+            );
+        }
+    }
 }

@@ -1,3 +1,4 @@
+import { conversationIpc } from "../chat-ipc-test-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,32 +13,7 @@ import {
 } from "../auto-compact-context";
 import { ConversationFooter } from "./ConversationFooter";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    listArchivedSessions: vi.fn(async () => []),
-    listPlanReviews: vi.fn(async () => []),
-    archiveSession: vi.fn(async () => {}),
-    restoreSession: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    loadRemoteSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    deleteSession: vi.fn(async () => {}),
-    deleteRemoteSession: vi.fn(async () => {}),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-// The footer's heavy children are irrelevant here; only its compaction
+vi.mock("@/lib/ipc", () => ({ ipc: conversationIpc() }));// The footer's heavy children are irrelevant here; only its compaction
 // orchestration and the props handed to StatusBar are under test.
 const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({

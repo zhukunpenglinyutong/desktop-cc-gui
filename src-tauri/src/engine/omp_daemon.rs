@@ -42,13 +42,14 @@ use tokio::time::timeout;
 
 use crate::engine::pi_family::omp_acp::{
     elicitation_form_declared, extract_session_id, finalize_turn_usage, handle_session_update,
-    omp_initialize_params, prompt_blocks, session_dir_name, terminal_message, TurnView,
+    omp_initialize_params, session_dir_name, TurnView,
 };
 use crate::engine::pi_family::CONFIRM_YES_LABEL;
 use crate::engine::qoder_session::{
-    answer_agent_request, encode_ndjson, jsonrpc_error_response, jsonrpc_id_key,
-    jsonrpc_notification, jsonrpc_request, jsonrpc_result_response, parse_acp_line, AcpLine,
-    AcpRpcError, JSONRPC_INTERNAL_ERROR, KILL_POLL, SESSION_NEW_TIMEOUT,
+    acp_terminal_message as terminal_message, answer_agent_request, encode_ndjson,
+    jsonrpc_error_response, jsonrpc_id_key, jsonrpc_notification, jsonrpc_request,
+    jsonrpc_result_response, parse_acp_line, prompt_blocks, AcpLine, AcpRpcError,
+    JSONRPC_INTERNAL_ERROR, KILL_POLL, SESSION_NEW_TIMEOUT,
 };
 use crate::engine::{
     command_for_binary, kill_process_group, spawn_stderr_capture, EngineEvent, SendRequest,

@@ -202,7 +202,7 @@ fn deleting_a_session_drops_its_recorded_frame_identities() {
 #[tokio::test]
 async fn remote_delete_failure_preserves_all_frame_identities() {
     let scratch = Scratch::new();
-    let db = Arc::new(crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap());
+    let db = Arc::new(scratch.db());
     for (engine, session_id, hash) in [
         ("dsh", "remote-1", "a"),
         ("dsh", "kept", "b"),
@@ -239,7 +239,7 @@ async fn remote_delete_failure_preserves_all_frame_identities() {
 #[tokio::test]
 async fn remote_delete_success_reclaims_only_its_session_frame_identities() {
     let scratch = Scratch::new();
-    let db = Arc::new(crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap());
+    let db = Arc::new(scratch.db());
     // Remote identities have no local sessions row to join against.
     for (engine, session_id, hash) in [
         ("dsh", "remote-1", "a"),

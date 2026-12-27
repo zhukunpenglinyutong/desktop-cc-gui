@@ -29,6 +29,45 @@ fn workspace_pin_migration_defaults_to_unpinned() {
     assert_eq!(pinned, 1);
 }
 
+#[test]
+fn partial_title_upgrade_invalidates_the_scan_only_once() {
+    let conn = Connection::open_in_memory().unwrap();
+    migrate(&conn).unwrap();
+    conn.execute_batch(
+        "DROP INDEX idx_sessions_recency;
+         ALTER TABLE sessions DROP COLUMN native_title_signature;
+         INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size,
+             file_mtime_ms, native_title) VALUES('claude', 's', '/ws', '', 1, 2, 'kept');
+         INSERT INTO meta VALUES('stat_signature', 'old');",
+    )
+    .unwrap();
+    migrate(&conn).unwrap();
+    let snapshot = || {
+        conn.query_row(
+            "SELECT native_title, native_title_signature,
+                (SELECT value FROM meta WHERE key='stat_signature')
+         FROM sessions INDEXED BY idx_sessions_recency",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(snapshot(), ("kept".into(), String::new(), None));
+    conn.execute("INSERT INTO meta VALUES('stat_signature', 'new')", [])
+        .unwrap();
+    migrate(&conn).unwrap();
+    assert_eq!(
+        snapshot(),
+        ("kept".into(), String::new(), Some("new".into()))
+    );
+}
+
 struct Scratch(std::path::PathBuf);
 impl Scratch {
     fn new() -> Self {

@@ -91,23 +91,9 @@ fn fixture(run_id: &str) -> (TurnCore, SendRequest, Arc<CollectingEmitter>) {
         },
     );
     let req = SendRequest {
-        session_id: None,
         workspace: std::path::PathBuf::from("/tmp"),
         prompt: "测试提问".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     (core, req, emitter)
 }

@@ -77,19 +77,7 @@ fn plain(seq: i64, role: &str) -> Message {
     Message {
         seq,
         role: role.into(),
-        text: String::new(),
-        ts: None,
-        path: None,
-        compact_command_seq: None,
-        tool_call_id: None,
-        args: None,
-        result: None,
-        todos: None,
-        usage: None,
-        model: None,
-        effort: None,
-        duration_ms: None,
-        images: Vec::new(),
+        ..Message::default()
     }
 }
 
@@ -156,12 +144,7 @@ fn session_page_keeps_older_async_status_and_timestamp_in_subagent_history() {
         status,
     ];
     messages.extend((4..124).map(|seq| plain(seq, "assistant")));
-    let fold = subagent_fold(&messages);
-    let cached = CachedSession {
-        parsed: ParsedSession { messages },
-        fold,
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(ParsedSession { messages });
     let page = page_from_cached(&cached, Some(100), None);
     assert_eq!(page.messages.len(), 100);
     assert!(page
@@ -196,14 +179,7 @@ fn session_page_trips_the_byte_budget_instead_of_the_frame_limit() {
         row.result = Some(json!({ "log": "x".repeat(1_000_000) }));
         messages.push(row);
     }
-    let fold = subagent_fold(&messages);
-    let cached = CachedSession {
-        parsed: ParsedSession {
-            messages: messages.clone(),
-        },
-        fold,
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(ParsedSession { messages });
     let page = page_from_cached(&cached, Some(100), None);
     assert!(page.messages.len() >= 1 && page.messages.len() < 10);
     let bytes: usize = page.messages.iter().map(message_footprint).sum();
@@ -221,13 +197,9 @@ fn session_page_trips_the_byte_budget_instead_of_the_frame_limit() {
     // forever on the same cursor.
     let mut huge = plain(0, "assistant");
     huge.result = Some(json!({ "log": "y".repeat(5_000_000) }));
-    let cached = CachedSession {
-        parsed: ParsedSession {
-            messages: vec![huge],
-        },
-        fold: Vec::new(),
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(ParsedSession {
+        messages: vec![huge],
+    });
     let page = page_from_cached(&cached, Some(100), None);
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.next_before, None);
@@ -240,11 +212,7 @@ fn budget_trimmed_page_still_reports_the_newest_usage() {
     let mut huge = plain(1, "tool");
     huge.result = Some(json!({ "log": "z".repeat(3_000_000) }));
     let messages = vec![with_usage, huge];
-    let cached = CachedSession {
-        fold: subagent_fold(&messages),
-        parsed: ParsedSession { messages },
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(ParsedSession { messages });
     let page = page_from_cached(&cached, Some(100), None);
     assert_eq!(page.messages.len(), 1, "the budget keeps only the huge row");
     assert_eq!(page.latest_usage, Some(json!({ "input_tokens": 42 })));
@@ -463,12 +431,7 @@ fn consecutive_image_edit_turns_stay_referenced_and_bounded() {
     .unwrap();
 
     let parsed = parse_for_page("claude", &file, &HashSet::new()).unwrap();
-    let fold = subagent_fold(&parsed.messages);
-    let cached = CachedSession {
-        parsed,
-        fold,
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(parsed);
     let page = page_from_cached(&cached, Some(100), None);
     assert_eq!(page.next_before, None);
     let wire = serde_json::to_string(&page).unwrap();
@@ -537,12 +500,7 @@ fn session_page_counts_visible_rows_not_hidden_async_status() {
         ]}}));
         status
     }));
-    let fold = subagent_fold(&messages);
-    let cached = CachedSession {
-        parsed: ParsedSession { messages },
-        fold,
-        footprint: 0,
-    };
+    let cached = CachedSession::untracked(ParsedSession { messages });
 
     let page = page_from_cached(&cached, Some(100), None);
     let visible: Vec<_> = page

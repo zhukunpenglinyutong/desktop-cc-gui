@@ -1,3 +1,5 @@
+import "./chat-ipc-test-fixture";
+import "./conversation-shell-test-fixture";
 import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,37 +29,10 @@ vi.mock("@/lib/ipc", () => ({
     listArchivedSessions: vi.fn(async () => []),
   },
 }));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("@/features/browser/BrowserPane", () => ({ useBrowserNavSync: vi.fn() }));
 vi.mock("@/features/git/DiffView", () => ({ DiffView: () => null }));
 vi.mock("@/features/update/ReleaseNotesPane", () => ({ ReleaseNotesPane: () => null }));
 vi.mock("@/features/mcp/McpCommandPanel", () => ({ McpCommandPanel: () => null }));
-vi.mock("@/features/plugins/runtime/loader", () => ({
-  notePluginRenderOk: vi.fn(),
-  reportPluginCrash: vi.fn(),
-}));
-vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: () => null }));
-vi.mock("@/components/application/ai-chat/add-menu", () => ({ AddMenu: () => null }));
-vi.mock("@/components/application/ai-chat/permission-menu", () => ({
-  PermissionMenu: () => null,
-}));
-vi.mock("@/features/chat/components/use-branch-switcher", () => ({
-  useBranchSwitcher: () => ({}),
-}));
-vi.mock("@/features/chat/components/use-engine-models", () => ({
-  useEngineModels: () => ({
-    catalogs: {},
-    modelsByEngine: {},
-    channelsByEngine: {},
-    pendingEngines: {},
-    refresh: vi.fn(),
-  }),
-}));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
   ConversationFooter: () => <div data-testid="footer" />,
 }));

@@ -2,7 +2,7 @@
 
 > **版本**：v0.1（首版，随实现增量维护）
 > **适用范围**：`src/styles`、`src/components`、`src/features` 中所有用户可见的界面与交互
-> **关联代码**：`src/styles/theme.css`（设计 token）、`src/styles/typography.css`（文本样式）、`src/components/base/*`（基础组件）、`src/i18n/{zh,en}.ts`（文案）
+> **关联代码**：`src/styles/theme.css`（设计 token）、`src/styles/typography.css`（文本样式）、`src/components/base/*`（基础组件）、`src/i18n/catalog.ts`（文案）
 
 这是本项目界面与交互的**唯一约定来源**。凡是"两个地方长得不一样、动得不一样"的问题，先在这里定一条规则，再改代码；代码里出现的做法如果值得复用，就回写成规则。
 
@@ -56,7 +56,7 @@
 
 ### 2.3 文案与无障碍
 
-- 用户可见文案一律从 `src/i18n/zh.ts`、`src/i18n/en.ts`、`src/i18n/ko.ts` 取，三个语言文件同步新增 key，组件里不写死中文。
+- 用户可见文案按功能维护在 `src/i18n/catalog.ts` 和它引入的各模块中。一个 key 只声明一次，用 `text(中文, 英文, 韩文)` 同步提供三种语言，保留各自的插值变量和复数形式。三种语言都相同的品牌名或符号可以直接写字符串。现有 `zh.ts`、`en.ts`、`ko.ts` 入口提供各自独立的资源对象。组件仍使用 i18n 翻译，不写死中文。
 - **独立语言选项**：设置 → 通用的语言菜单保留「中文」「English」，第三项为「한국어」。切换即时应用并保存到后端设置与启动缓存；重启恢复所选语言，`html lang` 同步为 `zh-CN` / `en` / `ko`。韩语不能覆盖 English 资源或依赖翻译 overlay 插件。启动 watchdog 在主模块加载前按同一语言缓存更新占位文案、`html lang` 与失败恢复文案；独立经典脚本保留最小三语文案，以免主模块加载失败时无法恢复。存储不可用或缓存未知时回落中文。
 - 图标按钮必须同时有 `aria-label`（可访问名）和 `title`（指针悬停）。可访问名用**动作名**（"刷新"、"重新加载"），不用"点这里"。
 - 需要解释性文案、快捷键或多行说明时才用 `Tooltip`（`src/components/base/tooltip/tooltip.tsx`）：它基于 react-aria，trigger 必须是 react-aria 组件或包在 `Focusable` 里的元素；触屏上不可达，所以**关键信息不能只放在 tooltip 里**。

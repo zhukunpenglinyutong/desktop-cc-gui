@@ -84,19 +84,8 @@ fn compact_request() -> SendRequest {
         session_id: Some("thread-123".into()),
         workspace: std::env::temp_dir(),
         prompt: "/compact".into(),
-        prompt_contributions: Vec::new(),
         native_compact: true,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: Some("auto".into()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }

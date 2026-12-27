@@ -12,34 +12,6 @@ fn qoder_is_sidechain(value: &Value) -> bool {
     }
 }
 
-/// A `toolUseResult` user record: forward its tool_result blocks, keeping the
-/// call id so results pair with their call instead of arrival order.
-fn qoder_tool_result_rows(value: &Value, ts: &Option<String>) -> LineRows {
-    let mut out = Vec::new();
-    let Some(blocks) = value
-        .get("message")
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array)
-    else {
-        return out;
-    };
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-            continue;
-        }
-        out.push(LineRow {
-            tool_call_id: block
-                .get("tool_use_id")
-                .or_else(|| block.get("toolUseId"))
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            result: block.get("content").cloned(),
-            ..LineRow::new("__tool_result__", String::new(), ts.clone())
-        });
-    }
-    out
-}
-
 pub(super) fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
     if qoder_is_sidechain(value) {
         return Vec::new();
@@ -50,7 +22,13 @@ pub(super) fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
     }
     let ts = ts_string(value, &["timestamp"]);
     if line_type == "user" && value.get("toolUseResult").is_some() {
-        return qoder_tool_result_rows(value, &ts);
+        return value["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| type_str(block) == "tool_result")
+            .map(|block| super::claude::tool_result(block, ts.clone()))
+            .collect();
     }
     let mut rows = extract_claude_line(value, images);
     if line_type == "assistant" {

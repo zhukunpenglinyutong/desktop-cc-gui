@@ -8,7 +8,7 @@ use super::*;
 #[test]
 fn a_stale_index_version_reindexes_without_the_file_changing() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let lines = [
         serde_json::json!({
             "type": "message", "timestamp": "2026-12-11T02:09:09.900Z",
@@ -87,7 +87,7 @@ fn a_stale_index_version_reindexes_without_the_file_changing() {
 #[test]
 fn a_zero_message_count_pi_session_still_parses_on_upgrade() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let lines = [
         serde_json::json!({
             "type": "message", "timestamp": "2026-12-12T03:00:00.000Z",
@@ -136,7 +136,7 @@ fn a_zero_message_count_pi_session_still_parses_on_upgrade() {
 #[test]
 fn compaction_upgrade_rechecks_claude_summaries_only_with_accepted_frames() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let frame = r#"<CCGUI_INTERNAL_abc>{"note":"quotedframe保密"}</CCGUI_INTERNAL_abc>"#;
     let line = serde_json::json!({
         "type":"user", "isCompactSummary":true,
@@ -177,7 +177,7 @@ fn compaction_upgrade_rechecks_claude_summaries_only_with_accepted_frames() {
 #[test]
 fn compact_summary_reindex_drops_only_accepted_internal_frames() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
     let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
     let line = serde_json::json!({
@@ -249,7 +249,7 @@ fn compact_summary_reindex_drops_only_accepted_internal_frames() {
 #[test]
 fn codex_compacted_summary_drops_only_accepted_internal_frames() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let accepted = r#"<CCGUI_INTERNAL_a>{"note":"hiddenphrase保密"}</CCGUI_INTERNAL_a>"#;
     let ordinary = r#"<CCGUI_INTERNAL_b>{"note":"visiblephrase"}</CCGUI_INTERNAL_b>"#;
     let body = format!("summary {accepted} {ordinary}");

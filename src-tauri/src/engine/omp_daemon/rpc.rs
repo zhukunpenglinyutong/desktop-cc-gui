@@ -109,7 +109,7 @@ pub(super) async fn run_daemon_reader(
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        match parse_acp_line(&value) {
+        match parse_acp_line(value) {
             AcpLine::Response { id, result, error } => {
                 let Some(key) = jsonrpc_id_key(&id) else {
                     continue;

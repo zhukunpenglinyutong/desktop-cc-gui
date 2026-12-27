@@ -1,32 +1,7 @@
 use super::TurnView;
 use crate::engine::{EngineEvent, TurnCore, TurnState};
 use serde_json::{json, Value};
-
-/// 提取并规范化上下文窗口字段
-pub(super) fn attach_context_window(mut usage: Value) -> Value {
-    if usage.get("model_context_window").is_some() {
-        return usage;
-    }
-
-    let window = usage
-        .get("context_window")
-        .or_else(|| usage.get("contextWindow"))
-        .or_else(|| usage.get("model_context_window"))
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        })
-        .filter(|&w| w > 0);
-
-    if let Some(w) = window {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), Value::Number(w.into()));
-        }
-    }
-
-    usage
-}
+use std::collections::HashMap;
 
 // ==================== session/update mapping ====================
 
@@ -54,43 +29,34 @@ pub(crate) enum QoderSessionUpdate {
 }
 
 pub(crate) fn extract_content_text(content: Option<&Value>) -> String {
-    let Some(content) = content else {
-        return String::new();
-    };
-    if let Some(text) = content.as_str() {
-        return text.to_string();
+    fn text(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .or_else(|| value["text"].as_str())
+            .or_else(|| value["thinking"].as_str())
     }
-    if let Some(text) = content.get("text").and_then(Value::as_str) {
-        return text.to_string();
+
+    // Only array elements may wrap another content block. Write borrowed
+    // fragments directly into the result instead of allocating one per part.
+    fn append(content: &Value, out: &mut String) {
+        if let Some(s) = text(content) {
+            out.push_str(s);
+        } else if let Some(parts) = content.as_array() {
+            for part in parts {
+                if let Some(s) = text(part) {
+                    out.push_str(s);
+                } else if let Some(nested) = part.get("content") {
+                    append(nested, out);
+                }
+            }
+        }
     }
-    if let Some(thinking) = content.get("thinking").and_then(Value::as_str) {
-        return thinking.to_string();
+
+    let mut out = String::new();
+    if let Some(value) = content {
+        append(value, &mut out);
     }
-    if let Some(parts) = content.as_array() {
-        return parts
-            .iter()
-            .filter_map(|part| {
-                part.as_str()
-                    .map(str::to_string)
-                    .or_else(|| part.get("text").and_then(Value::as_str).map(str::to_string))
-                    .or_else(|| {
-                        part.get("thinking")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        let nested = extract_content_text(part.get("content"));
-                        if nested.is_empty() {
-                            None
-                        } else {
-                            Some(nested)
-                        }
-                    })
-            })
-            .collect::<Vec<_>>()
-            .join("");
-    }
-    String::new()
+    out
 }
 
 fn extract_tool_call_id(update: &Value) -> Option<String> {
@@ -151,84 +117,51 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
         .and_then(Value::as_str)
         .unwrap_or("");
     match kind {
-        "agent_message_chunk" => {
+        "agent_message_chunk" | "agent_thought_chunk" => {
             let text = extract_content_text(update.get("content"));
             if text.is_empty() {
                 QoderSessionUpdate::Ignore
-            } else {
+            } else if kind == "agent_message_chunk" {
                 QoderSessionUpdate::AgentMessageChunk { text }
-            }
-        }
-        "agent_thought_chunk" => {
-            let text = extract_content_text(update.get("content"));
-            if text.is_empty() {
-                QoderSessionUpdate::Ignore
             } else {
                 QoderSessionUpdate::AgentThoughtChunk { text }
             }
         }
-        "tool_call" => {
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("pending");
+        "tool_call" | "tool_call_update" => {
+            let snapshot = kind == "tool_call";
+            let status = update["status"].as_str().unwrap_or("pending");
             let Some(tool_id) = extract_tool_call_id(update) else {
                 return QoderSessionUpdate::Ignore;
             };
-            let tool_name = extract_tool_name(update).unwrap_or_else(|| "tool".to_string());
-            let input = update
-                .get("rawInput")
-                .cloned()
-                .or_else(|| update.get("input").cloned());
-            // Replay compresses a tool into one status=completed tool_call
-            // snapshot; accepting only pending would drop the block whole.
-            if status == "completed" || status == "failed" {
-                let failed = status == "failed";
-                let output = update
-                    .get("rawOutput")
-                    .cloned()
-                    .or_else(|| update.get("output").cloned())
-                    .or_else(|| update.get("content").cloned());
-                let error = failed
-                    .then(|| extract_tool_content_text(update).trim().to_string())
-                    .filter(|value| !value.is_empty());
-                return QoderSessionUpdate::ToolCompleted {
+            // Only a full call provides a default name. A receipt without a
+            // name must resolve against the original call in dispatch_update.
+            let tool_name = extract_tool_name(update);
+            if snapshot && matches!(status, "pending" | "in_progress") {
+                return QoderSessionUpdate::ToolStarted {
                     tool_id,
-                    tool_name: Some(tool_name),
-                    output,
-                    error,
-                    failed,
+                    tool_name: tool_name.unwrap_or_else(|| "tool".to_string()),
+                    input: update
+                        .get("rawInput")
+                        .or_else(|| update.get("input"))
+                        .cloned(),
                 };
             }
-            if status != "pending" && status != "in_progress" {
+            // Replay may compress a start and its receipt into one snapshot.
+            if !matches!(status, "completed" | "failed") {
                 return QoderSessionUpdate::Ignore;
             }
-            QoderSessionUpdate::ToolStarted {
-                tool_id,
-                tool_name,
-                input,
-            }
-        }
-        "tool_call_update" => {
-            let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-            if status != "completed" && status != "failed" {
-                return QoderSessionUpdate::Ignore;
-            }
-            let Some(tool_id) = extract_tool_call_id(update) else {
-                return QoderSessionUpdate::Ignore;
-            };
             let failed = status == "failed";
             let output = update
                 .get("rawOutput")
-                .cloned()
-                .or_else(|| update.get("output").cloned())
-                .or_else(|| update.get("content").cloned());
+                .or_else(|| update.get("output"))
+                .or_else(|| update.get("content"))
+                .cloned();
             let error = failed
                 .then(|| extract_tool_content_text(update).trim().to_string())
                 .filter(|value| !value.is_empty());
             QoderSessionUpdate::ToolCompleted {
                 tool_id,
-                tool_name: extract_tool_name(update),
+                tool_name: tool_name.or_else(|| snapshot.then(|| "tool".to_owned())),
                 output,
                 error,
                 failed,
@@ -298,11 +231,54 @@ pub(super) fn handle_session_update(
     params: &Value,
 ) {
     match session_update_from_notification(params) {
+        QoderSessionUpdate::AgentMessageChunk { text } if is_error_prefixed_text(&text) => {
+            view.pending_error_chunks.push(text);
+        }
+        update => dispatch_update(core, state, &mut view.tool_names, update),
+    }
+}
+
+/// Grok, Kimi and MiniMax consume the same text, thinking and tool updates.
+#[derive(Default)]
+pub(crate) struct AcpTurnView {
+    pub(crate) last_usage: Option<Value>,
+    tool_names: HashMap<String, String>,
+}
+
+pub(crate) fn project_session_update(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut AcpTurnView,
+    params: &Value,
+) {
+    dispatch_update(
+        core,
+        state,
+        &mut view.tool_names,
+        session_update_from_notification(params),
+    );
+}
+
+/// Kimi and MiniMax send current occupancy and window as a pair.
+pub(crate) fn usage_update(params: &Value) -> Option<Value> {
+    let update = &params["update"];
+    if update["sessionUpdate"] != "usage_update" {
+        return None;
+    }
+    Some(
+        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
+    )
+}
+
+/// Keep tool names by id across updates. Some completions omit the name.
+pub(crate) fn dispatch_update(
+    core: &TurnCore,
+    state: &mut TurnState,
+    tool_names: &mut HashMap<String, String>,
+    update: QoderSessionUpdate,
+) {
+    match update {
         QoderSessionUpdate::AgentMessageChunk { text } => {
-            if is_error_prefixed_text(&text) {
-                view.pending_error_chunks.push(text);
-                return;
-            }
             core.dispatch_event(state, EngineEvent::Delta(text));
         }
         QoderSessionUpdate::AgentThoughtChunk { text } => {
@@ -313,7 +289,7 @@ pub(super) fn handle_session_update(
             tool_name,
             input,
         } => {
-            view.tool_names.insert(tool_id.clone(), tool_name.clone());
+            tool_names.insert(tool_id.clone(), tool_name.clone());
             core.dispatch_event(
                 state,
                 crate::engine::tool_call_message_with_id(tool_name, input.as_ref(), Some(&tool_id)),
@@ -326,8 +302,7 @@ pub(super) fn handle_session_update(
             error,
             failed,
         } => {
-            let name = view
-                .tool_names
+            let name = tool_names
                 .remove(&tool_id)
                 .or(tool_name)
                 .unwrap_or_else(|| "tool".to_string());

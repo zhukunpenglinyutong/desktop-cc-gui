@@ -3,13 +3,7 @@ import X from "lucide-react/dist/esm/icons/x";
 import { Button } from "@/components/base/buttons/button";
 import { ModalShell } from "@/components/dialogs";
 import type { EngineId } from "./providers";
-import {
-  ClaudeFormSections,
-  CodexFormSections,
-  FlatModelSection,
-  ProviderBasicFields,
-  ProviderPresetSections,
-} from "./ProviderFormSections";
+import { ProviderFormSections } from "./ProviderFormSections";
 import { useProviderForm } from "./useProviderForm";
 
 /**
@@ -83,11 +77,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, bus
           if (!busy) form.submit();
         }}
       >
-        <ProviderPresetSections engine={engine} form={form} />
-        <ProviderBasicFields engine={engine} form={form} />
-        <ClaudeFormSections engine={engine} form={form} />
-        <FlatModelSection engine={engine} form={form} />
-        <CodexFormSections engine={engine} form={form} />
+        <ProviderFormSections engine={engine} form={form} />
 
         {error && <p role="alert" className="text-body-2-regular text-text-error-primary">{error}</p>}
         <div className="flex justify-end gap-2">

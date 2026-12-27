@@ -192,18 +192,18 @@ pub(super) enum ImageMode {
 
 type LineExtractor<'a> = Box<dyn Fn(&Value) -> LineRows + 'a>;
 
-fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'static> {
-    if engine == "dsh" {
-        Box::new(extract_dsh_line)
-    } else if engine == "codex" {
-        codex_import::extractor(images)
-    } else if engine == "codebuddy" {
-        Box::new(move |value| extract_codebuddy_line(value, images))
-    } else if engine == "claude" {
-        claude::extractor(images)
-    } else {
-        let engine = engine.to_string();
-        Box::new(move |value| extract_line_messages(&engine, value, images))
+fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'_> {
+    match engine {
+        "dsh" => Box::new(extract_dsh_line),
+        "codex" => codex_import::extractor(images),
+        "claude" => claude::extractor(images),
+        "codebuddy" => Box::new(move |value| extract_codebuddy_line(value, images)),
+        "kimi" => Box::new(extract_kimi_line),
+        "grok" => Box::new(extract_grok_line),
+        "pi" | "omp" => Box::new(move |value| extract_pi_family_line(engine, value, images)),
+        "qoder" | "qoder-cn" => Box::new(move |value| extract_qoder_line(value, images)),
+        "minimax" => Box::new(extract_minimax_line),
+        _ => Box::new(|_| Vec::new()),
     }
 }
 
@@ -235,7 +235,7 @@ fn wrapped_tag_only(text: &str, tag: &str) -> bool {
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
 /// 折进 `Message` 就与源码位置脱钩了）。
 fn walk_lines(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
@@ -249,8 +249,16 @@ fn walk_lines(
     };
     // Malformed JSON or non-UTF8 is a bad record. A stream error (including
     // truncated zstd) must stop the scan before a partial title is cached.
-    for (line, bytes) in reader.split(b'\n').enumerate() {
-        let bytes = bytes?;
+    // Reuse the line buffer without holding onto an oversized image record.
+    let mut bytes = Vec::new();
+    for line in 0.. {
+        bytes.clear();
+        if bytes.capacity() > 1024 * 1024 {
+            bytes = Vec::new();
+        }
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
@@ -381,6 +389,7 @@ enum CodexTool {
 }
 
 /// One extracted row from a native session line.
+#[derive(Default)]
 struct LineRow {
     role: String,
     /// The Codex adapter separates requests before normalization hides boundaries.
@@ -413,40 +422,30 @@ impl LineRow {
     fn new(role: &str, text: String, ts: Option<String>) -> Self {
         Self {
             role: role.to_string(),
-            request_scope: 0,
-            confirmed_compact: false,
             text,
             ts,
-            path: None,
-            args: None,
-            tool_call_id: None,
-            codex_tool: None,
-            result: None,
-            todos: None,
-            usage: None,
-            model: None,
-            effort: None,
-            duration_ms: None,
-            images: Vec::new(),
-            images_omitted: false,
+            ..Self::default()
+        }
+    }
+
+    /// These transcript formats derive path and todos from the raw arguments.
+    /// Codex and CodeBuddy instead inspect the decoded object in their adapters.
+    fn tool(name: String, input: Option<&Value>, id: Option<&str>, ts: Option<String>) -> Self {
+        Self {
+            path: input.and_then(crate::engine::tool_path_arg),
+            args: input.and_then(crate::engine::parse_tool_args_value),
+            todos: input.and_then(crate::engine::parse_todo_args),
+            tool_call_id: id.map(str::to_owned),
+            ..Self::new("tool", name, ts)
         }
     }
 }
 
 type LineRows = Vec<LineRow>;
 
-/// Per-engine NDJSON line -> zero or more (role, text, ts, usage, model) tuples.
+#[cfg(test)]
 fn extract_line_messages(engine: &str, value: &Value, images: ImageMode) -> LineRows {
-    match engine {
-        "claude" => extract_claude_line(value, images),
-        "codebuddy" => extract_codebuddy_line(value, images),
-        "kimi" => extract_kimi_line(value),
-        "grok" => extract_grok_line(value),
-        "pi" | "omp" => extract_pi_family_line(engine, value, images),
-        "qoder" | "qoder-cn" => extract_qoder_line(value, images),
-        "minimax" => extract_minimax_line(value),
-        _ => Vec::new(),
-    }
+    extractor_for(engine, images)(value)
 }
 
 /// Flush buffered assistant text ahead of a toolCall/thinking part so the

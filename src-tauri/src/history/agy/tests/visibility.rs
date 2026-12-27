@@ -1,15 +1,14 @@
 use super::*;
+use crate::history::fixtures::HomeGuard;
 
 #[test]
 fn user_turns_strip_the_internal_prompt_tail() {
-    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // agy's history.jsonl records the effective prompt verbatim, internal
     // system/request tail included; user rows must strip it like every
     // other engine's.
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let previous = std::env::var_os("ANTIGRAVITY_HOME");
-    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
     let id = "conv-strip-tail";
     std::fs::write(
         scratch.join("history.jsonl"),
@@ -23,10 +22,7 @@ fn user_turns_strip_the_internal_prompt_tail() {
     let session = scratch.join(format!("{id}.db"));
     std::fs::write(&session, b"").unwrap();
     let parsed = parse_agy_session(&session, &HashSet::new());
-    match previous {
-        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
-        None => std::env::remove_var("ANTIGRAVITY_HOME"),
-    }
+    drop(guard);
     let _ = std::fs::remove_dir_all(&scratch);
     let users: Vec<&str> = parsed
         .messages
@@ -160,14 +156,12 @@ fn recorded_frames_preserve_agy_replies_and_summary() {
 
 #[test]
 fn user_turns_fall_back_to_step_payload_without_history_jsonl() {
-    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // Newer agy builds do not write history.jsonl; the STEP_USER payload
     // (depth 1 / field 2) is then the only record of the prompt. Without
     // the fallback every user row disappears on reload (upstream #1388).
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let previous = std::env::var_os("ANTIGRAVITY_HOME");
-    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
     // No history.jsonl in scratch on purpose.
     let payload = {
         let inner = encode_string_field(2, "第一轮提问");
@@ -191,10 +185,7 @@ fn user_turns_fall_back_to_step_payload_without_history_jsonl() {
         .unwrap();
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
-    match previous {
-        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
-        None => std::env::remove_var("ANTIGRAVITY_HOME"),
-    }
+    drop(guard);
     std::fs::remove_dir_all(&scratch).unwrap();
     let users: Vec<&str> = parsed
         .messages
@@ -292,14 +283,12 @@ fn user_message_extracts_image_attachments_and_strips_internal_tails() {
 
 #[test]
 fn image_only_prompt_survives_history_jsonl_trim() {
-    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // An image-only send puts the marker at the very start of the prompt,
     // and load_user_turns trims each history.jsonl row — eating the
     // marker's leading blank lines.
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let previous = std::env::var_os("ANTIGRAVITY_HOME");
-    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
     let prompt = crate::engine::images::agy_prompt_with_images(
         "",
         &["/tmp/a.png".to_string()],
@@ -325,10 +314,7 @@ fn image_only_prompt_survives_history_jsonl_trim() {
         .unwrap();
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
-    match previous {
-        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
-        None => std::env::remove_var("ANTIGRAVITY_HOME"),
-    }
+    drop(guard);
     std::fs::remove_dir_all(&scratch).unwrap();
     let user = parsed
         .messages

@@ -2,6 +2,7 @@ import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { newId } from "@/lib/id";
+import { prunePrompts } from "@/features/prompts/prompt-store";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
@@ -184,6 +185,7 @@ function removeWorkspaceAction(deps: WorkspaceDeps): ChatStore["removeWorkspace"
       // The composer's per-root picker caches die with the workspace.
       pruneMentionIndex(removedPath);
       pruneSlashCommands(removedPath);
+      prunePrompts(removedPath);
       dropWorkspaceSessions(deps, removedPath);
     } catch (error) {
       set({ actionError: errorText(error) });

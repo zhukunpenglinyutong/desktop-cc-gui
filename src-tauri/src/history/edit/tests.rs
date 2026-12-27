@@ -1,28 +1,6 @@
 use super::*;
+use crate::history::fixtures::Scratch;
 use serde_json::Value;
-
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("ccgui-session-edit-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-    fn db(&self) -> crate::db::Db {
-        crate::db::Db::open_at(&self.path("app.db")).unwrap()
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn register(db: &crate::db::Db, engine: &str, sid: &str, path: &Path) {
     db.0.lock().execute(

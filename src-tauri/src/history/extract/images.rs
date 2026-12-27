@@ -127,3 +127,20 @@ fn pi_blob_base64(engine: &str, hash: &str, mime: &str) -> Option<String> {
 pub(super) fn image_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
     part.get(key)?.as_str().filter(|value| !value.is_empty())
 }
+
+/// Kimi and MiniMax append a private image-path block after the actual prompt.
+pub(super) fn marked_prompt(mut text: String, marker: &str, ts: Option<String>) -> super::LineRows {
+    let mut images = Vec::new();
+    if let Some(start) = text.find(marker) {
+        images = embedded_image_paths(&text[start..]);
+        text.truncate(text[..start].trim_end().len());
+    }
+    if super::user_row_is_visible(&text, !images.is_empty()) {
+        vec![LineRow {
+            images,
+            ..LineRow::new("user", text, ts)
+        }]
+    } else {
+        Vec::new()
+    }
+}

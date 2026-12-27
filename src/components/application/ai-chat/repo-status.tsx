@@ -5,19 +5,22 @@ import type { AiChatRepo } from "@/components/application/ai-chat/sidebar-types"
 import { cx } from "@/utils/cx";
 import { threadMatchesEngines } from "@/components/application/ai-chat/session-engine-filter";
 
-/** Streaming/unseen status dot on a thread row; renders nothing when the
- *  thread is neither streaming nor waiting to be seen. */
+/** Sidebar rows and tabs share activity dots. An unread tab notice has
+ * lower priority than a running turn or unseen activity. */
 export function ThreadStatusDot({
   streaming,
   retrying,
   unseen,
+  unread,
 }: {
   streaming: boolean;
-  retrying: boolean;
-  unseen: boolean;
+  retrying?: boolean;
+  unseen?: boolean;
+  unread?: string;
 }) {
   const { t } = useTranslation();
   if (streaming) {
+    const label = t("chat.sessionRunning");
     return (
       <span
         className={cx(
@@ -25,17 +28,28 @@ export function ThreadStatusDot({
           retrying && "sidebar-thread-status-retrying",
         )}
         role="status"
-        aria-label={t("chat.sessionRunning")}
-        title={t("chat.sessionRunning")}
+        aria-label={label}
+        title={label}
       />
     );
   }
   if (unseen) {
+    const label = t("chat.sessionUnseen");
     return (
       <span
         className="sidebar-thread-status sidebar-thread-status-unseen"
-        aria-label={t("chat.sessionUnseen")}
-        title={t("chat.sessionUnseen")}
+        aria-label={label}
+        title={label}
+      />
+    );
+  }
+  if (unread) {
+    return (
+      <span
+        className="size-1.5 shrink-0 rounded-full bg-accent-500"
+        role="status"
+        aria-label={unread}
+        title={unread}
       />
     );
   }

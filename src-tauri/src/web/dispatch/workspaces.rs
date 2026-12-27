@@ -1,4 +1,3 @@
-use super::Route::Workspaces;
 use super::*;
 
 #[derive(Deserialize)]
@@ -28,73 +27,26 @@ struct SetWorkspaceGroupArgs {
     group_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Action {
-    AddWorkspace,
-    PluginAddWorkspace,
-    ListWorkspaces,
-    ReorderWorkspaces,
-    SetWorkspacePinned,
-    RemoveWorkspace,
-    SetWorkspaceGroup,
-}
+routes! {
+    Workspaces(app) async;
 
-pub(super) const ROUTES: &[(&str, Route)] = &[
-    ("add_workspace", Workspaces(Action::AddWorkspace)),
-    (
-        "plugin_add_workspace",
-        Workspaces(Action::PluginAddWorkspace),
-    ),
-    ("list_workspaces", Workspaces(Action::ListWorkspaces)),
-    ("reorder_workspaces", Workspaces(Action::ReorderWorkspaces)),
-    (
-        "set_workspace_pinned",
-        Workspaces(Action::SetWorkspacePinned),
-    ),
-    ("remove_workspace", Workspaces(Action::RemoveWorkspace)),
-    ("set_workspace_group", Workspaces(Action::SetWorkspaceGroup)),
-];
-
-pub(super) async fn invoke(
-    action: Action,
-    app: &tauri::AppHandle,
-    raw: Value,
-) -> Result<Value, String> {
-    match action {
-        Action::AddWorkspace => {
-            let a: PathArgs = parse_args(&raw)?;
-            ser(crate::history::reader::add_workspace(
-                app.state(),
-                a.path,
-                a.meta,
-                a.kind,
-                a.parent_id,
-            )
-            .await)
-        }
-        Action::PluginAddWorkspace => {
-            let a: PluginAddWorkspaceArgs = parse_args(&raw)?;
-            ser(
-                crate::plugin_caps::plugin_add_workspace(app.state(), a.plugin_id, a.path, a.meta)
-                    .await,
-            )
-        }
-        Action::ListWorkspaces => ser(crate::history::reader::list_workspaces(app.state()).await),
-        Action::ReorderWorkspaces => {
-            let a: IdsArgs = parse_args(&raw)?;
-            ser(crate::history::reader::reorder_workspaces(app.state(), a.ids).await)
-        }
-        Action::SetWorkspacePinned => {
-            let a: SetWorkspacePinnedArgs = parse_args(&raw)?;
-            ser(crate::history::reader::set_workspace_pinned(app.state(), a.id, a.pinned).await)
-        }
-        Action::RemoveWorkspace => {
-            let a: IdArgs = parse_args(&raw)?;
-            ser(crate::history::reader::remove_workspace(app.state(), a.id).await)
-        }
-        Action::SetWorkspaceGroup => {
-            let a: SetWorkspaceGroupArgs = parse_args(&raw)?;
-            ser(crate::history::reader::set_workspace_group(app.state(), a.id, a.group_id).await)
-        }
-    }
+    add_workspace(a: PathArgs) =>
+        ser(
+            crate::history::reader::add_workspace(app.state(), a.path, a.meta, a.kind, a.parent_id)
+                .await,
+        ),
+    plugin_add_workspace(a: PluginAddWorkspaceArgs) =>
+        ser(
+            crate::plugin_caps::plugin_add_workspace(app.state(), a.plugin_id, a.path, a.meta)
+                .await,
+        ),
+    list_workspaces => ser(crate::history::reader::list_workspaces(app.state()).await),
+    reorder_workspaces(a: IdsArgs) =>
+        ser(crate::history::reader::reorder_workspaces(app.state(), a.ids).await),
+    set_workspace_pinned(a: SetWorkspacePinnedArgs) =>
+        ser(crate::history::reader::set_workspace_pinned(app.state(), a.id, a.pinned).await),
+    remove_workspace(a: IdArgs) =>
+        ser(crate::history::reader::remove_workspace(app.state(), a.id).await),
+    set_workspace_group(a: SetWorkspaceGroupArgs) =>
+        ser(crate::history::reader::set_workspace_group(app.state(), a.id, a.group_id).await),
 }

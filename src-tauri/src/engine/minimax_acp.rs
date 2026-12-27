@@ -1,9 +1,5 @@
-//! MiniMax Code ACP turn driver (`mcode acp`). Same settle contract as the
-//! shared grok/kimi driver (`grok_acp.rs`): events until a terminal
-//! done/error, pending question cards settled first, then this run's
-//! registry entries drained. Framing and read loop come from the qoder
-//! driver's primitives (`qoder_session.rs`); only the handshake, the
-//! config surface and the permission channel are MiniMax's own.
+//! MiniMax-specific model catalog, configuration and permissions for
+//! the single-turn ACP driver in `acp_turn.rs`.
 //!
 //! Wire notes (live-verified against mcode 0.5.1):
 //! - `initialize` → `session/new {cwd, mcpServers}` (or `session/load` to
@@ -26,21 +22,16 @@
 //!   parks them as question cards and `answer_question` releases them
 //!   through the registry-held stdin, exactly like grok's ask channel.
 
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use serde_json::{json, Map, Value};
-
+use super::acp_turn::Handshake;
 use super::qoder_session::{
-    answer_agent_request, initialize_params, jsonrpc_id_key, jsonrpc_result_response,
-    session_update_from_notification, spawn_piped_acp, teardown, AcpLine, AcpProcess,
-    JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
-    SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
+    initialize_params, jsonrpc_id_key, jsonrpc_result_response, spawn_piped_acp, teardown,
+    AcpProcess, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
 };
-use super::{BuiltCommand, Engine, EngineEvent, SendRequest, TurnCore, TurnState, VirtualRunGuard};
+use super::{Engine, EngineEvent, SendRequest, TurnCore, TurnState};
+use serde_json::{json, Map, Value};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 /// Model catalog probe budget: a temp-dir session/new skips any workspace
 /// scan, so the handshake lands in seconds; the cap is pure slow-machine
@@ -58,206 +49,9 @@ pub(crate) struct ProbeModel {
     pub is_default: bool,
 }
 
-/// Per-turn projection state: usage from the prompt result (the Done payload)
-/// and the tool names seen at tool_call start, so a later name-less
-/// tool_call_update can patch the row it belongs to.
-#[derive(Default)]
-struct TurnView {
-    last_usage: Option<Value>,
-    tool_names: HashMap<String, String>,
-}
-
-/// Drive one send as a MiniMax ACP turn.
-pub(super) async fn run_acp_turn(
-    core: TurnCore,
-    req: SendRequest,
-    mut built: BuiltCommand,
-    killed: Arc<AtomicBool>,
-    virtual_pid: u32,
-) {
-    // Keep ownership across every await. A forced abort drops the driver
-    // without running the normal turn-end code.
-    let _artifacts = super::send::LaunchArtifacts::take(&mut built);
-    let mut command = built.command;
-    let mut state = TurnState::new(req.session_id.clone());
-    let mut view = TurnView::default();
-    // Alias cleanup is keyed by both run and pid, including on forced abort.
-    let registry_guard =
-        VirtualRunGuard::new(Arc::clone(&core.registry), core.run_id.clone(), virtual_pid);
-    let result = turn_inner(&core, &mut state, &mut view, &req, &mut command, &killed).await;
-    // Settle this turn's questions and reviews before its terminal event.
-    super::reader::settle_pending_cards(&core, &mut state, virtual_pid);
-    if let Err(error) = result {
-        if !killed.load(Ordering::SeqCst) {
-            core.dispatch_event(&mut state, EngineEvent::Error(error));
-        }
-    }
-    if !state.saw_done && !state.saw_error {
-        let usage = if killed.load(Ordering::SeqCst) {
-            None
-        } else {
-            view.last_usage.clone()
-        };
-        let session_id = state.native_session_id.clone();
-        core.dispatch_event(&mut state, EngineEvent::Done { session_id, usage });
-    }
-    drop(registry_guard);
-    core.sink.flush();
-}
-
-async fn turn_inner(
-    core: &TurnCore,
-    state: &mut TurnState,
-    view: &mut TurnView,
-    req: &SendRequest,
-    command: &mut tokio::process::Command,
-    killed: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let mut spawned = spawn_piped_acp(command, &core.engine_id, &req.workspace)?;
-    // The registry entry exists before this task runs, so a parked question's
-    // answer always finds this child's stdin (and the session-id alias clones
-    // it later, making `answer_question` work by either key).
-    core.registry
-        .set_stdin(&core.run_id, Arc::clone(&spawned.acp.stdin));
-    let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
-    // ACP is a session protocol: the CLI stays resident after the prompt
-    // response, so every exit path tears the tree down.
-    teardown(&mut spawned.child).await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(terminal_message(error, &spawned.stderr_buf)),
-    }
-}
-
-async fn handshake_and_prompt(
-    acp: &mut AcpProcess,
-    core: &TurnCore,
-    state: &mut TurnState,
-    view: &mut TurnView,
-    req: &SendRequest,
-    killed: &AtomicBool,
-) -> Result<(), String> {
-    acp.routed(
-        "initialize",
-        initialize_params(),
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await?;
-    let (session_id, session_result) = attach_session(acp, req, killed).await?;
-    core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
-
-    apply_session_config(acp, &session_id, &session_result, req, core, state, killed).await?;
-
-    let blocks = prompt_blocks(&req.prompt, &req.images, &req.workspace);
-    let workspace = req.workspace.clone();
-    // One router for the whole prompt: updates, agent requests and the
-    // permission ask all mutate the same turn state, so they cannot live in
-    // separate callbacks.
-    let mut router = |line: &AcpLine| match line {
-        AcpLine::Notification { method, params } if method == "session/update" => {
-            if let Some(usage) = usage_update(params) {
-                view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
-            }
-            handle_session_update(core, state, view, params);
-            None
-        }
-        // The permission ask is the user's line to answer: return None so the
-        // frame is written by `answer_question` (via the registry-held
-        // stdin), not by the read loop.
-        AcpLine::AgentRequest { id, method, params } if method == "session/request_permission" => {
-            park_permission(core, state, id, params)
-        }
-        // Forms this client cannot render release the CLI instead of holding
-        // it parked until the prompt times out.
-        AcpLine::AgentRequest { id, method, .. } if method == "elicitation/create" => {
-            Some(jsonrpc_result_response(id, json!({ "action": "decline" })))
-        }
-        AcpLine::AgentRequest { id, method, params } => {
-            Some(answer_agent_request(&workspace, id, method, params))
-        }
-        _ => None,
-    };
-    let result = acp
-        .routed(
-            "session/prompt",
-            json!({ "sessionId": session_id, "prompt": blocks }),
-            PROMPT_TIMEOUT,
-            killed,
-            Some(&session_id),
-            &mut router,
-        )
-        .await?;
-    if let Some(usage) = prompt_usage(&result) {
-        view.last_usage = Some(usage.clone());
-        core.dispatch_event(state, EngineEvent::Usage(usage));
-    }
-    Ok(())
-}
-
-/// Re-attach the conversation's session, or open a fresh one. An unknown or
-/// expired resume id is the normal failure, and a fresh session keeps the
-/// user's message alive instead of failing the whole send.
-async fn attach_session(
-    acp: &mut AcpProcess,
-    req: &SendRequest,
-    killed: &AtomicBool,
-) -> Result<(String, Value), String> {
-    let cwd = req.workspace.to_string_lossy().to_string();
-    let mut loaded = None;
-    if let Some(session_id) = req.session_id.as_deref() {
-        let load = acp
-            .routed(
-                "session/load",
-                json!({ "cwd": cwd, "mcpServers": [], "sessionId": session_id }),
-                SESSION_RESUME_TIMEOUT,
-                killed,
-                None,
-                &mut |_| None,
-            )
-            .await;
-        match load {
-            Ok(result) => loaded = Some(result),
-            // An interrupt is not a failed resume: retrying it as a new
-            // session would spawn work the user just cancelled.
-            Err(error) => {
-                if killed.load(Ordering::SeqCst) {
-                    return Err(error);
-                }
-            }
-        }
-    }
-    let session_result = match loaded {
-        Some(result) => result,
-        None => {
-            let mut params = json!({ "cwd": cwd, "mcpServers": [] });
-            let additional = existing_dirs(&req.additional_dirs).await;
-            if !additional.is_empty() {
-                params["additionalDirectories"] = json!(additional);
-            }
-            acp.routed(
-                "session/new",
-                params,
-                SESSION_NEW_TIMEOUT,
-                killed,
-                None,
-                &mut |_| None,
-            )
-            .await?
-        }
-    };
-    let session_id = extract_session_id(&session_result)
-        .or_else(|| req.session_id.clone())
-        .ok_or_else(|| "MiniMax session handshake returned no sessionId".to_string())?;
-    Ok((session_id, session_result))
-}
-
 /// Grant only the additional roots that still exist: a stale grant must not
 /// fail the whole handshake.
-async fn existing_dirs(dirs: &[String]) -> Vec<String> {
+pub(super) async fn existing_dirs(dirs: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for dir in dirs {
         match tokio::fs::metadata(dir).await {
@@ -268,111 +62,16 @@ async fn existing_dirs(dirs: &[String]) -> Vec<String> {
     out
 }
 
-/// The session id from a handshake result: `session/new` returns it at the
-/// top level; `session/load` may report it only under `_meta.sessionId`.
-fn extract_session_id(value: &Value) -> Option<String> {
-    value
-        .get("sessionId")
-        .or_else(|| value.get("session_id"))
-        .or_else(|| value.get("_meta").and_then(|meta| meta.get("sessionId")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
 mod config;
-use config::{apply_session_config, parse_model_option_value};
+pub(super) use config::apply_session_config;
+use config::parse_model_option_value;
 
 /// ACP prompt content blocks. mcode advertises `promptCapabilities.image:
 /// false` (live 0.5.1), so pictures ride as absolute paths inside the text
 /// block for the agent's own file tools to read — no image blocks.
-fn prompt_blocks(text: &str, images: &[String], workspace: &Path) -> Vec<Value> {
+pub(super) fn prompt_blocks(text: &str, images: &[String], workspace: &Path) -> Vec<Value> {
     let prompt = super::images::minimax_prompt_with_images(text, images, workspace);
     vec![json!({ "type": "text", "text": prompt })]
-}
-
-/// One `session/update` notification projected to engine events. mcode
-/// speaks the shared ACP update vocabulary, so the mapping matches the
-/// grok/qoder drivers'.
-fn handle_session_update(
-    core: &TurnCore,
-    state: &mut TurnState,
-    view: &mut TurnView,
-    params: &Value,
-) {
-    match session_update_from_notification(params) {
-        super::qoder_session::QoderSessionUpdate::AgentMessageChunk { text } => {
-            core.dispatch_event(state, EngineEvent::Delta(text));
-        }
-        super::qoder_session::QoderSessionUpdate::AgentThoughtChunk { text } => {
-            core.dispatch_event(state, EngineEvent::Thinking(text));
-        }
-        super::qoder_session::QoderSessionUpdate::ToolStarted {
-            tool_id,
-            tool_name,
-            input,
-        } => {
-            view.tool_names.insert(tool_id.clone(), tool_name.clone());
-            core.dispatch_event(
-                state,
-                super::tool_call_message_with_id(tool_name, input.as_ref(), Some(&tool_id)),
-            );
-        }
-        super::qoder_session::QoderSessionUpdate::ToolCompleted {
-            tool_id,
-            tool_name,
-            output,
-            error,
-            failed,
-        } => {
-            let name = view
-                .tool_names
-                .remove(&tool_id)
-                .or(tool_name)
-                .unwrap_or_else(|| "tool".to_string());
-            let result = super::qoder_session::tool_completed_result(output, error, failed);
-            core.dispatch_event(
-                state,
-                super::tool_result_patch_with_id(name, Some(&result), Some(&tool_id)),
-            );
-        }
-        super::qoder_session::QoderSessionUpdate::Ignore => {}
-    }
-}
-
-/// Kimi-style mid-turn usage notifications (`usage_update` with the
-/// window's used/size); absent on builds that only report end-of-turn
-/// totals.
-fn usage_update(params: &Value) -> Option<Value> {
-    let update = &params["update"];
-    if update["sessionUpdate"] != "usage_update" {
-        return None;
-    }
-    Some(
-        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
-    )
-}
-
-/// The prompt result's `_meta` token totals, projected onto the names the
-/// frontend's usage parser reads (same convention as grok).
-fn prompt_usage(result: &Value) -> Option<Value> {
-    let meta = result.get("_meta").filter(|meta| meta.is_object())?;
-    let input = meta.get("inputTokens").and_then(Value::as_u64);
-    let output = meta.get("outputTokens").and_then(Value::as_u64);
-    let total = match meta.get("totalTokens").and_then(Value::as_u64) {
-        Some(total) => total,
-        None => input? + output?,
-    };
-    let mut usage = Map::new();
-    usage.insert("totalTokens".to_string(), json!(total));
-    if let Some(input) = input {
-        usage.insert("inputTokens".to_string(), json!(input));
-    }
-    if let Some(output) = output {
-        usage.insert("outputTokens".to_string(), json!(output));
-    }
-    Some(Value::Object(usage))
 }
 
 /// Live model catalog via a throwaway `mcode acp` handshake in the temp
@@ -398,23 +97,13 @@ async fn probe_handshake(
     acp: &mut AcpProcess,
     killed: &AtomicBool,
 ) -> Result<Vec<ProbeModel>, String> {
-    acp.routed(
-        "initialize",
-        initialize_params(),
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await?;
-    let session_result = acp
-        .routed(
+    let mut setup = Handshake::new(acp, killed);
+    setup.initialize(initialize_params()).await?;
+    let session_result = setup
+        .call(
             "session/new",
-            json!({ "cwd": std::env::temp_dir().to_string_lossy(), "mcpServers": [] }),
+            json!({"cwd":std::env::temp_dir().to_string_lossy(),"mcpServers":[]}),
             MODEL_PROBE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
         )
         .await?;
     Ok(models_from_config_options(&session_result))
@@ -477,7 +166,7 @@ pub(crate) fn models_from_config_options(session_result: &Value) -> Vec<ProbeMod
 /// rebuild the response (`minimaxAcp.rpcId` + option map). Returns `Some`
 /// when there is nothing to ask: a card with no option can never be
 /// answered, and parking it would hold the CLI until the prompt times out.
-fn park_permission(
+pub(super) fn park_permission(
     core: &TurnCore,
     state: &mut TurnState,
     rpc_id: &Value,
@@ -573,27 +262,6 @@ pub(super) fn answer_frame(parked: &Value, answers: Option<&Value>) -> Result<Va
         id,
         json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
     ))
-}
-
-/// Terminal message precedence (mirrors qoder/grok): the rpc error's message
-/// part, then the CLI's stderr tail, then the raw error.
-fn terminal_message(raw: String, stderr_buf: &Arc<Mutex<String>>) -> String {
-    let bare = raw
-        .strip_prefix("rpc:")
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(_, message)| message.trim())
-        .filter(|message| !message.is_empty());
-    if let Some(message) = bare {
-        return message.to_string();
-    }
-    let stderr_tail = stderr_buf
-        .lock()
-        .map(|tail| tail.trim().to_string())
-        .unwrap_or_default();
-    if !stderr_tail.is_empty() {
-        return stderr_tail;
-    }
-    raw
 }
 
 #[cfg(test)]

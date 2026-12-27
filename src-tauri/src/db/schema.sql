@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS sessions(
     PRIMARY KEY(engine, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_path);
+-- Short-token search walks sessions in page order and stops once full.
+CREATE INDEX IF NOT EXISTS idx_sessions_recency ON sessions(updated_at DESC, engine, session_id);
 -- App-owned archive markers. CLI transcripts remain untouched; the
 -- independent marker survives scanner upserts and workspace re-adds.
 -- The snapshot also covers plugin-fed remote sessions, which have no

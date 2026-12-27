@@ -127,6 +127,31 @@ async function type(value: string) {
   });
 }
 
+it("leaves the closed catalog untouched and formats fresh timestamps on reopening", async () => {
+  let reads = 0;
+  const updatedAt = Date.now() - 120_000;
+  const rows = [{ ...repos[0], get threads() {
+    reads++;
+    return [{ id: "recent", label: "Recent", time: updatedAt }];
+  } }];
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  await render(true, vi.fn(), rows);
+  expect(options()[0].textContent).toContain("Recenttime.minutes");
+  await type("missing");
+  await render(false);
+  reads = 0;
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(updatedAt + 3_600_000);
+  try {
+    await render(true, vi.fn(), rows);
+    expect(options()[0].textContent).toContain("Recenttime.hours");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("lists sessions newest-first on open and jumps on click", async () => {
   const { onThreadSelect, onClose } = await render(true);
   expect(options().map((el) => el.textContent)).toEqual([

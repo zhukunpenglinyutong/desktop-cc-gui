@@ -205,54 +205,29 @@ fn link_sessions(source: &std::path::Path, target: &std::path::Path) -> std::io:
 #[cfg(test)]
 mod channel_tests;
 
-/// 提取并规范化上下文窗口字段，确保前端可以识别
-fn attach_context_window(mut usage: Value) -> Value {
-    // 如果已经有标准字段，直接返回
-    if usage.get("model_context_window").is_some() {
-        return usage;
-    }
-
-    // 尝试从多种可能的字段名中提取窗口大小
-    let window = usage
-        .get("context_window")
-        .or_else(|| usage.get("contextWindow"))
-        .or_else(|| usage.get("model_context_window"))
-        .and_then(|v| {
-            // 支持数字或字符串格式（如 "1M"）
-            match v {
-                Value::Number(n) => n.as_i64(),
-                Value::String(s) => {
-                    let s = s.trim();
-                    // 支持 "1M", "1000k" 等格式
-                    if let Some(captures) = regex::Regex::new(r"^(\d+(?:\.\d+)?)\s*([kKmM]?)$")
-                        .ok()
-                        .and_then(|re| re.captures(s))
-                    {
-                        let num: f64 = captures.get(1)?.as_str().parse().ok()?;
-                        let multiplier = match captures.get(2)?.as_str().to_lowercase().as_str() {
-                            "k" => 1000.0,
-                            "m" => 1_000_000.0,
-                            _ => 1.0,
-                        };
-                        Some((num * multiplier) as i64)
-                    } else {
-                        s.parse().ok()
-                    }
-                }
-                _ => None,
-            }
-        });
-
-    // 如果找到窗口大小，附加到标准字段名
-    if let Some(w) = window {
-        if w > 0 {
-            if let Some(obj) = usage.as_object_mut() {
-                obj.insert("model_context_window".to_string(), Value::Number(w.into()));
-            }
+/// Grok's headless transport also reports decimal units ("1M", "1.25 k").
+fn attach_context_window(usage: Value) -> Value {
+    super::usage::with_window_parser(usage, None, |s| {
+        let s = s.trim();
+        let (number, multiplier) = if let Some(n) = s.strip_suffix(['k', 'K']) {
+            (n.trim_end(), 1_000.0)
+        } else if let Some(n) = s.strip_suffix(['m', 'M']) {
+            (n.trim_end(), 1_000_000.0)
+        } else {
+            (s, 1.0)
+        };
+        // f64 also accepts exponents and partial decimals, which are not
+        // window sizes. Keep the signed-integer fallback for bare "+42".
+        let digits = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+        let decimal = match number.split_once('.') {
+            Some((whole, fraction)) => digits(whole) && digits(fraction),
+            None => digits(number),
+        };
+        if !decimal {
+            return s.parse().ok();
         }
-    }
-
-    usage
+        Some((number.parse::<f64>().ok()? * multiplier) as i64)
+    })
 }
 
 impl Engine for GrokEngine {
@@ -434,10 +409,7 @@ impl Engine for GrokEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                let usage = value
-                    .get("usage")
-                    .cloned()
-                    .map(|u| attach_context_window(u));
+                let usage = value.get("usage").cloned().map(attach_context_window);
                 out.push(EngineEvent::Done { session_id, usage });
             }
             "error" => {
@@ -461,25 +433,47 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn headless_window_parses_decimal_units_but_preserves_explicit_values() {
+        use serde_json::json;
+        for (window, expected) in [
+            (json!(" 1.25 M "), Some(1_250_000)),
+            (json!("128K"), Some(128_000)),
+            (json!("+42"), Some(42)),
+            (json!("1e3"), None),
+            (json!(".5M"), None),
+            (json!("1.K"), None),
+            (json!("+3M"), None),
+            (json!("1.5KiB"), None),
+            (json!(0), None),
+            (json!(256), Some(256)),
+        ] {
+            let mut events = Vec::new();
+            let line = json!({"type":"end","usage":{"contextWindow":window}});
+            GrokEngine.parse_line(&line.to_string(), &mut events);
+            let [EngineEvent::Done {
+                usage: Some(usage), ..
+            }] = &events[..]
+            else {
+                panic!("expected terminal usage")
+            };
+            assert_eq!(
+                usage.get("model_context_window").and_then(Value::as_i64),
+                expected
+            );
+        }
+        let usage = json!({"model_context_window":null,"context_window":"2m"});
+        assert_eq!(attach_context_window(usage.clone()), usage);
+    }
+
+    #[test]
     fn build_command_passes_effort_flag() {
         let req = SendRequest {
             session_id: Some("s1".into()),
             prompt: "hi".into(),
-            prompt_contributions: vec![],
-            native_compact: false,
-            images: vec![],
             workspace: PathBuf::from("/tmp"),
             model: Some("grok-3".into()),
             effort: Some("high".into()),
-            service_tier: None,
-            permission: None,
-            additional_dirs: vec![],
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
+            ..Default::default()
         };
         let built = GrokEngine.build_command(&req, "grok").unwrap();
         let args: Vec<String> = built

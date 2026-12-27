@@ -117,11 +117,13 @@ fn pair_tool_result(row: LineRow, calls: &HashMap<String, usize>, messages: &mut
     }
 }
 
-fn inferred_duration(role: &str, user_ts: Option<i64>, reply_ts: Option<i64>) -> Option<i64> {
-    if role != "assistant" {
+fn inferred_duration(row: &LineRow, user_ts: Option<i64>) -> Option<i64> {
+    if row.role != "assistant" {
         return None;
     }
-    let duration = reply_ts?.checked_sub(user_ts?)?;
+    let user_ts = user_ts?;
+    let reply_ts = crate::history::parse_ts_ms_str(row.ts.as_deref()?)?;
+    let duration = reply_ts.checked_sub(user_ts)?;
     (0..24 * 3600 * 1000)
         .contains(&duration)
         .then_some(duration)
@@ -163,14 +165,12 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         {
             continue;
         }
-        let parsed_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         if row.role == "user" {
-            last_user_ts = parsed_ts;
+            last_user_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         }
-
         let duration_ms = row
             .duration_ms
-            .or_else(|| inferred_duration(&row.role, last_user_ts, parsed_ts));
+            .or_else(|| inferred_duration(&row, last_user_ts));
         seq += 1;
         if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
             usage_target = Some((row.request_scope, messages.len()));

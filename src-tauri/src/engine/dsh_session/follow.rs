@@ -1,35 +1,5 @@
 use super::*;
 
-/// 提取并规范化上下文窗口字段。DSH 的 `TokenUsage` 不带窗口，窗口只在
-/// `request/context` 事件里（`RequestContext.contextWindow`），所以调用方把
-/// 该事件缓存下来的值作为 `fallback` 传进来：usage 报告自带窗口时以它为准，
-/// 否则补上 host 声明的真实窗口——缺了它前端只剩 200k 假定值。
-pub(super) fn attach_context_window(mut usage: Value, fallback: Option<i64>) -> Value {
-    if usage.get("model_context_window").is_some() {
-        return usage;
-    }
-
-    let window = usage
-        .get("context_window")
-        .or_else(|| usage.get("contextWindow"))
-        .or_else(|| usage.get("model_context_window"))
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        })
-        .filter(|&w| w > 0)
-        .or(fallback.filter(|&w| w > 0));
-
-    if let Some(w) = window {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), Value::Number(w.into()));
-        }
-    }
-
-    usage
-}
-
 /// `request/context` 的窗口通告（`RequestContext { provider, model,
 /// contextWindow? }`）：DSH 已发布事件里唯一的窗口来源。读出来缓存到 view，
 /// 供本轮的 usage 事件与 done 载荷补窗口。

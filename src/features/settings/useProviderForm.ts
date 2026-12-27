@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
 import type { EngineId } from "./providers";
@@ -127,7 +127,10 @@ function useClaudeFields(
     modelSlots(isClaude && initial?.settingsJson ? readClaudeSettings(initial.settingsJson)?.env ?? {} : {}),
   );
   const [jsonError, setJsonError] = useState("");
-  const jsonValid = !isClaude || readClaudeSettings(value.settingsJson) !== null;
+  const jsonValid = useMemo(
+    () => !isClaude || readClaudeSettings(value.settingsJson) !== null,
+    [isClaude, value.settingsJson],
+  );
 
   const updateClaudeEnv = (key: string, val: string) => {
     // Multiple changes can share a render. Merge against the latest JSON,
@@ -246,13 +249,11 @@ function usePresetSelection(
   return { selectPreset, selectOfficial, selectCustom };
 }
 
-function useModelFetch(isCodex: boolean, value: ProviderFormValue) {
+function useModelFetch(baseUrl: string, apiKey: string) {
   const { t } = useTranslation();
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState("");
-  const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl.trim();
-  const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey;
   const request = useRef(0);
   const resetFetch = useCallback(() => {
     request.current++;
@@ -325,7 +326,7 @@ export function useProviderForm({
   engine: EngineId;
   initial?: ProviderFormValue;
   onSubmit: (value: ProviderFormValue) => void;
-}): ProviderForm {
+}) {
   const { t } = useTranslation();
   const isClaude = engine === "claude";
   const isCodex = engine === "codex";
@@ -333,7 +334,11 @@ export function useProviderForm({
   const [authError, setAuthError] = useState("");
   const presets = PRESETS[engine] ?? [];
   const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
-  const { resetFetch, ...models } = useModelFetch(isCodex, value);
+  const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl;
+  const { resetFetch, ...models } = useModelFetch(
+    isCodex ? baseUrl : baseUrl.trim(),
+    isCodex ? authJsonApiKey(value.authJson) : value.apiKey,
+  );
   const claude = useClaudeFields(isClaude, initial, value, setValue);
   const { slots, setSlots, jsonError, jsonValid, updateClaudeEnv, onJsonChange, handleFormatJson } = claude;
   const selection = usePresetSelection(engine, setValue, claude, resetFetch);
@@ -350,12 +355,9 @@ export function useProviderForm({
   const official = isClaude
     ? value.baseUrl === OFFICIAL_BASE_URL
     : isCodex
-      ? tomlBaseUrl(value.configToml) === OFFICIAL_CODEX_BASE_URL
+      ? baseUrl === OFFICIAL_CODEX_BASE_URL
       : false;
-  const matchedPreset = findMatchedPreset(
-    presets,
-    isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl,
-  );
+  const matchedPreset = findMatchedPreset(presets, baseUrl);
 
   const authValid = !isCodex || !value.authJson.trim() || canParseJson(value.authJson);
   const valid =
@@ -395,30 +397,4 @@ export function useProviderForm({
 
 /** State + handler bundle returned by useProviderForm; the section
  *  components take it as a single `form` prop. */
-export interface ProviderForm {
-  value: ProviderFormValue;
-  patch: (p: Partial<ProviderFormValue>) => void;
-  slots: Record<ClaudeModelSlot, string>;
-  setSlots: Dispatch<SetStateAction<Record<ClaudeModelSlot, string>>>;
-  jsonError: string;
-  authError: string;
-  setAuthError: Dispatch<SetStateAction<string>>;
-  fetchedModels: string[];
-  fetching: boolean;
-  fetchError: string;
-  presets: ProviderPreset[];
-  official: boolean;
-  matchedPreset: ProviderPreset | undefined;
-  jsonValid: boolean;
-  authValid: boolean;
-  valid: boolean;
-  updateClaudeEnv: (key: string, val: string) => void;
-  onJsonChange: (text: string) => void;
-  handleFormatJson: () => void;
-  handleFormatAuthJson: () => void;
-  selectPreset: (preset: ProviderPreset) => void;
-  selectOfficial: () => void;
-  selectCustom: () => void;
-  handleFetchModels: () => Promise<void>;
-  submit: () => void;
-}
+export type ProviderForm = ReturnType<typeof useProviderForm>;

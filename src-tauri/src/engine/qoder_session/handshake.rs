@@ -1,9 +1,10 @@
 //! Verify startup options against the session receipt before prompting.
-use super::updates::{attach_context_window, handle_session_update};
+use super::updates::handle_session_update;
 use super::{
     initialize_params, normalized_effort, AcpProcess, TurnView, PROMPT_TIMEOUT,
     RPC_HANDSHAKE_TIMEOUT, SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT, SESSION_SETTINGS_TIMEOUT,
 };
+use crate::engine::usage::attach_context_window;
 use crate::engine::{EngineEvent, SendRequest, TurnCore, TurnState};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -78,9 +79,8 @@ pub(super) fn validate_session_settings(
     Ok(())
 }
 
-/// ACP prompt content blocks: text plus base64 image blocks (the qoder
-/// image transport — supports_images is true because this exists).
-fn assemble_prompt_blocks(
+/// Qoder, Grok, Kimi and OMP accept inline base64 image blocks.
+pub(crate) fn prompt_blocks(
     text: &str,
     images: &[String],
     workspace: &Path,
@@ -180,11 +180,11 @@ pub(super) async fn handshake_and_prompt(
         .await?;
     }
 
-    let prompt_blocks = assemble_prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
+    let blocks = prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
     let result = acp
         .request(
             "session/prompt",
-            json!({ "sessionId": session_id, "prompt": prompt_blocks }),
+            json!({ "sessionId": session_id, "prompt": blocks }),
             PROMPT_TIMEOUT,
             killed,
             Some(&session_id),
@@ -192,11 +192,9 @@ pub(super) async fn handshake_and_prompt(
         )
         .await?;
     if let Some(usage) = result.get("usage").filter(|usage| !usage.is_null()) {
-        view.last_usage = Some(attach_context_window(usage.clone()));
-        core.dispatch_event(
-            state,
-            EngineEvent::Usage(attach_context_window(usage.clone())),
-        );
+        let usage = attach_context_window(usage.clone(), None);
+        view.last_usage = Some(usage.clone());
+        core.dispatch_event(state, EngineEvent::Usage(usage));
     }
     Ok(())
 }

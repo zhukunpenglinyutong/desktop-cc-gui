@@ -11,23 +11,10 @@ mod terminal;
 mod tools;
 fn plan_req(permission: Option<&str>) -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: std::path::PathBuf::from("/tmp/ccgui-pi-family-test"),
         prompt: "规划一下".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: permission.map(str::to_string),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 
@@ -493,23 +480,10 @@ fn omp_plan_mounts_memory_and_restores_the_workspace_file() {
 fn build_command_passes_effort_through() {
     let engine = omp();
     let req = SendRequest {
-        session_id: None,
         prompt: "hi".into(),
-        prompt_contributions: vec![],
-        native_compact: false,
-        images: vec![],
         workspace: std::path::PathBuf::from("/tmp"),
-        model: None,
         effort: Some("ultra".into()),
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let built = engine.build_command(&req, "omp").unwrap();
     let args: Vec<String> = built
@@ -527,21 +501,9 @@ fn build_command_injects_set_thinking_level_in_rpc_mode() {
     let req = SendRequest {
         session_id: Some("s1".into()),
         prompt: "hi".into(),
-        prompt_contributions: vec![],
-        native_compact: false,
-        images: vec![],
         workspace: std::path::PathBuf::from("/tmp"),
-        model: None,
         effort: Some("high".into()),
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let built = engine.build_command(&req, "omp").unwrap();
     let payload = built.stdin_payload.expect("rpc stdin payload");
@@ -564,23 +526,10 @@ fn build_command_injects_set_thinking_level_in_rpc_mode() {
 fn omp_build_command_includes_bridge_extension() {
     let engine = omp();
     let req = SendRequest {
-        session_id: None,
         prompt: "hi".into(),
-        prompt_contributions: vec![],
-        native_compact: false,
-        images: vec![],
         workspace: std::path::PathBuf::from("/tmp"),
-        model: None,
         effort: Some("high".into()),
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let built = engine.build_command(&req, "omp").unwrap();
     let args: Vec<String> = built

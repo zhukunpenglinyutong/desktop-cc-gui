@@ -233,17 +233,7 @@ fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Mess
         role: role.to_string(),
         text,
         ts: ts_ms.map(|n| n.to_string()),
-        path: None,
-        compact_command_seq: None,
-        tool_call_id: None,
-        args: None,
-        result: None,
-        todos: None,
-        usage: None,
-        model: None,
-        effort: None,
-        duration_ms: None,
-        images: Vec::new(),
+        ..Message::default()
     }
 }
 
