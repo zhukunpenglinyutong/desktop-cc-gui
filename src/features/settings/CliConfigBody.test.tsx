@@ -180,6 +180,18 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(setOfficialEditing).toHaveBeenCalledWith(true);
   });
 
+  it("does not expose the native file editor on the web", async () => {
+    platform.isWeb = true;
+    try {
+      await render(makeCli({ engine: "codex" }));
+      const official = container.querySelector('[data-setting-anchor="cliOfficial"]');
+      expect(official).not.toBeNull();
+      expect(official?.textContent).not.toContain(i18n.t("settings.cliEdit"));
+    } finally {
+      platform.isWeb = false;
+    }
+  });
+
   it("pi/omp: 编辑 is never gated (files are not cc-gui-managed)", async () => {
     await render(makeCli({ engine: "pi", officialActive: false, currentId: "chan-a" }));
     expect(editButton().disabled).toBe(false);

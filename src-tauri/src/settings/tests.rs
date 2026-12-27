@@ -80,13 +80,13 @@ fn full_update_without_the_analytics_choice_keeps_the_stored_one() {
     stored.analytics_enabled = Some(false);
     // A full-object write from a surface that never saw the field.
     let mut incoming = AppSettings::default();
-    keep_unset_dedicated_fields(&mut incoming, &stored);
+    preserve_dedicated_fields(&mut incoming, &stored);
     assert_eq!(incoming.analytics_enabled, Some(false));
 
     // An explicit value is never overridden.
     let mut explicit = AppSettings::default();
     explicit.analytics_enabled = Some(true);
-    keep_unset_dedicated_fields(&mut explicit, &stored);
+    preserve_dedicated_fields(&mut explicit, &stored);
     assert_eq!(explicit.analytics_enabled, Some(true));
 }
 
@@ -372,4 +372,43 @@ fn concurrent_settings_writers_preserve_both_changes_under_the_shared_lock() {
     });
     let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(saved, serde_json::json!({"first":true,"second":true}));
+}
+
+#[test]
+fn access_edits_and_ordinary_settings_cannot_overwrite_each_other() {
+    let mut current = AppSettings {
+        web_relay_unattended: Some(true),
+        web_relay_key: Some("new".into()),
+        web_relay_url: Some("https://new.example".into()),
+        ..AppSettings::default()
+    };
+    let stale = AppSettings {
+        web_auth_enabled: true,
+        web_auth_key: Some("spent".into()),
+        web_relay_unattended: Some(false),
+        web_relay_key: Some("old".into()),
+        web_relay_url: Some("https://old.example".into()),
+        ..AppSettings::default()
+    };
+    let mut ordinary = stale.clone();
+    preserve_dedicated_fields(&mut ordinary, &current);
+    assert!(!ordinary.web_auth_enabled);
+    assert_eq!(ordinary.web_auth_key, None);
+    assert_eq!(ordinary.web_relay_unattended, Some(true));
+    assert_eq!(ordinary.web_relay_key, current.web_relay_key);
+    assert_eq!(ordinary.web_relay_url, current.web_relay_url);
+
+    AccessEdit::Pairing.apply(&mut current, stale.clone());
+    assert!(current.web_auth_enabled);
+    assert_eq!(current.web_auth_key, None);
+    assert_eq!(current.web_relay_key.as_deref(), Some("new"));
+    let scratch = Scratch::new();
+    persist_settings_to(&mut current, &scratch.path("pair.json")).unwrap();
+    let fresh = current.web_auth_key.clone().unwrap();
+    assert_ne!(fresh, "spent");
+    AccessEdit::Pairing.apply(&mut current, stale.clone());
+    AccessEdit::RelayTarget.apply(&mut current, stale);
+    assert_eq!(current.web_auth_key.as_deref(), Some(fresh.as_str()));
+    assert_eq!(current.web_relay_key.as_deref(), Some("old"));
+    assert_eq!(current.web_relay_unattended, Some(true));
 }

@@ -12,6 +12,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { cancelRefreshCheck } from "./stream";
+import { nextCatalogRevision } from "./selection-persistence";
 import { updatePendingPlanReviews, withoutPendingPlanReviews } from "./plan-review";
 import { dropComposerState } from "./attachments";
 import { listExternalSessionMetas, setSessionSourcesChangedCallback } from "@/features/plugins/runtime/session-source";
@@ -87,6 +88,39 @@ function catalogRows(rows: SessionMeta[], engines: EngineInfo[]) {
     (row) => row.remote && !engines.some((e) => e.enabled && e.id === row.engine),
   );
   return { sessions, hiddenRemoteSessions };
+}
+
+/** A source can miss a scan before an open tab has loaded any messages.
+ * Preserve its last route outside the sidebar. A fresh row in a different
+ * workspace with the same engine/session id cannot replace that route. */
+function keepOpenRemoteRoutes(
+  previous: ChatStore, openTabs: ActiveSession[], rows: SessionMeta[], hidden: SessionMeta[],
+) {
+  const missing = new Map<string, Set<string>>();
+  for (const tab of openTabs) {
+    if (!tab.sessionId) continue;
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    const paths = missing.get(key) ?? new Set();
+    paths.add(tab.workspacePath);
+    missing.set(key, paths);
+  }
+  if (!missing.size) return;
+  function take(row: SessionMeta) {
+    const key = sessionKey(row.engine, row.sessionId, row.workspacePath);
+    const paths = missing.get(key);
+    if (!paths?.delete(row.workspacePath)) return false;
+    if (!paths.size) missing.delete(key);
+    return true;
+  }
+  for (const row of rows) {
+    take(row);
+    if (!missing.size) return;
+  }
+  for (const source of [previous.hiddenRemoteSessions, previous.sessions]) {
+    for (const row of source) {
+      if (row.remote && take(row)) hidden.push(row);
+    }
+  }
 }
 
 /** Keep hidden tabs, but never start a disabled CLI or let an automatic
@@ -210,18 +244,12 @@ function applyPendingPlans(
 
 function reconcileSessions(
   s: ChatStore,
+  request: number,
   sessions: SessionMeta[],
   merged: SessionMeta[],
   archivedSessionKeys: Record<string, true>,
   engines = s.engines,
 ) {
-  const catalog = catalogRows(
-    withoutArchived(
-      preserveUnscannedSessions(merged, s.sessions, s.bySession),
-      archivedSessionKeys,
-    ),
-    engines,
-  );
   const bySession = { ...s.bySession };
   const drafts = { ...s.drafts };
   const unseen = { ...s.unseen };
@@ -234,10 +262,15 @@ function reconcileSessions(
     delete streamingByKey[key];
     delete retryingByKey[key];
   }
-  for (const meta of merged) {
+  for (const [index, meta] of merged.entries()) {
     const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
     const current = bySession[key];
     if (!current) continue;
+    // A successful local selection can be newer than this scan even when
+    // the sessions_changed read it triggered has yet to return.
+    const provider = (current.providerChoice?.committed ?? 0) > request
+      ? current.activeProvider : meta.provider;
+    if (provider !== meta.provider) merged[index] = { ...meta, provider };
     bySession[key] = {
       ...current,
       // Saved selectors drive the next send, not the model already running.
@@ -252,7 +285,7 @@ function reconcileSessions(
           ? current.requestedModel
           : meta.model ?? current.requestedModel,
       activeEffort: meta.effort ?? current.activeEffort,
-      activeProvider: meta.provider ?? current.activeProvider,
+      activeProvider: provider ?? current.activeProvider,
     };
   }
   const survivingTabs = s.openTabs.filter(
@@ -264,6 +297,11 @@ function reconcileSessions(
   const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
     ? dedupeTabs(syncedTabs)
     : survivingTabs;
+  const rows = withoutArchived(
+    preserveUnscannedSessions(merged, s.sessions, s.bySession), archivedSessionKeys,
+  );
+  const catalog = catalogRows(rows, engines);
+  keepOpenRemoteRoutes(s, openTabs, rows, catalog.hiddenRemoteSessions);
   const activeArchived = !!s.active?.sessionId &&
     !!archivedSessionKeys[sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)];
   const active = activeArchived
@@ -288,7 +326,6 @@ function reconcileSessions(
 /** Catalog and engine snapshots share a request sequence. Failures never
  * advance an applied revision, and each successful lane advances independently. */
 export class SessionCatalog {
-  private listRequest = 0;
   private appliedList = 0;
   private appliedEngines = 0;
   // Until restoreTabs reads storage, the empty tab strip is a placeholder.
@@ -320,7 +357,7 @@ export class SessionCatalog {
     // Remember revisions changed live until the startup database snapshot is applied.
     const changedPlans = new Set<string>();
     const finishTracking = this.subscribe(changedPlans);
-    const request = ++this.listRequest;
+    const request = nextCatalogRevision();
     const [workspaces, initialSessions, archivedSessions, initialEngines, settings, pendingPlans] = await Promise.all([
       ipc.listWorkspaces().catch(() => [] as Workspace[]),
       ipc.listSessions().catch(() => [] as SessionMeta[]),
@@ -333,7 +370,7 @@ export class SessionCatalog {
     // scan so WSL 等远端会话进侧栏,且重启时已开标签不至于因“会话表无
     // 此会话”被清掉。
     setSessionSourcesChangedCallback(() => void get().refreshSessions());
-    const sourceRequest = ++this.listRequest;
+    const sourceRequest = nextCatalogRevision();
     const external = this.acceptExternal(sourceRequest, await listExternalSessionMetas());
     const stale = request < this.appliedList;
     const engines = request < this.appliedEngines ? get().engines : initialEngines;
@@ -369,7 +406,7 @@ export class SessionCatalog {
   };
 
   readonly refreshSessions: ChatStore["refreshSessions"] = async () => {
-    const request = ++this.listRequest;
+    const request = nextCatalogRevision();
     const [sessions, external, archivedSessions] = await Promise.all([
       ipc.listSessions().catch(() => null),
       listExternalSessionMetas(),
@@ -408,7 +445,7 @@ export class SessionCatalog {
       if (tab) dispatchSessionClosed(sessionLifecycleBase(get, tab));
     }
     const { activeArchived, ...next } = reconcileSessions(
-      get(), sessions, merged, archivedSessionKeys, engineUpdate?.engines,
+      get(), request, sessions, merged, archivedSessionKeys, engineUpdate?.engines,
     );
     if (!this.restoring) persistTabs(next.openTabs, next.active);
     set({ ...engineUpdate, ...next });
@@ -419,7 +456,7 @@ export class SessionCatalog {
 
   readonly refreshEngines: ChatStore["refreshEngines"] = async () => {
     const { set, get } = this.deps;
-    const request = ++this.listRequest;
+    const request = nextCatalogRevision();
     const [engines, sessions, external, archivedSessions, config] = await Promise.all([
       ipc.listEngines().catch(() => null),
       ipc.listSessions().catch(() => null),

@@ -247,6 +247,7 @@ function registerLaunch(
   const lifecycle = {
     turnId: hookRunId,
     engine,
+    computerUse: options?.computerUse === true,
     sessionId: tab.sessionId,
     workspace,
     captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
@@ -348,8 +349,8 @@ function rejectTurn(
   }
   untrackRun(hookRunId);
   dropRunUsage(hookRunId);
+  if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
   if (ownsSend) {
-    if (options?.computerUse) releaseComputerUseIfIdle(get());
     if (!resumed) {
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
       patchSession(set, failedKey, {

@@ -147,7 +147,7 @@ fn exclusive_rename_unsupported(_error: &std::io::Error) -> bool {
 const WINDOWS_LEGACY_MAX_PATH: usize = 248;
 
 #[cfg(windows)]
-pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
 
     let from = wide_path(from)?;
@@ -272,7 +272,7 @@ fn win32_io_error(error: windows::core::Error) -> std::io::Error {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -290,7 +290,7 @@ pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 

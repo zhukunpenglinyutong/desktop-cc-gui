@@ -61,6 +61,7 @@ import {
   onDone,
   onWarn,
   onError,
+  uncertainOpenCodeResult,
   reapOrphanedRuns,
   settleOrphanedRuns,
   dropRunUsage,
@@ -253,7 +254,16 @@ function deferEvent(
 ) {
   // User Stop has already settled the visible turn. In particular, its
   // late done/error must not finish or drain a newer send on this key.
-  if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) return true;
+  if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) {
+    // The local stop may finish before the server confirms interruption.
+    // Keep that diagnostic without settling a replacement turn on the key.
+    const key = runRouting.get(event.runId);
+    const session = key && deps.get().bySession[key];
+    if (key && session && session.interrupted && !session.streaming && uncertainOpenCodeResult(event)) {
+      onWarn(event, key, deps);
+    }
+    return true;
+  }
   const stopping = interruptingRunTerminals.get(event.runId);
   if (stopping && (event.kind === "done" || event.kind === "error")) {
     stopping.push(event);

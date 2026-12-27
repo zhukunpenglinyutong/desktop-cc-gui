@@ -27,7 +27,9 @@ use super::scan::*;
 use super::target_sync::*;
 // ===== mutations：install / uninstall / restore / set_targets / import_local / delete_local =====
 
+mod promotion;
 mod remote;
+use promotion::{promote_install, staging_name, StagingDir};
 pub(super) use remote::install_skill;
 
 /// Move the managed copy into the restore window before detaching any targets.
@@ -39,7 +41,7 @@ pub(super) fn uninstall_with_registry(
     id: &str,
     persist: impl FnOnce(&Registry) -> SkillResult<()>,
 ) -> SkillResult<Value> {
-    let mut registry = read_registry();
+    let (guard, mut registry) = registry_for_update()?;
     let Some(position) = find_skill_position(&registry.skills, id) else {
         return Err(SkillError::coded("not_found", "Managed skill not found"));
     };
@@ -48,6 +50,7 @@ pub(super) fn uninstall_with_registry(
         return Err(SkillError::coded("not_found", "Skill already uninstalled"));
     }
     let directory = js_string(skill.get("directory"));
+    check_directory_overlap(&registry, &directory)?;
     let entry_id = skill.get("id").and_then(Value::as_str);
     let ssot_path = managed_skill_path(&directory)?;
     let skill_name = skill.get("name").cloned().unwrap_or(Value::Null);
@@ -89,13 +92,17 @@ pub(super) fn uninstall_with_registry(
     // Once the registry is updated it no longer yields sourcePath for this
     // skill. Keep using the original entry to protect the user's source copy.
     let all_targets: Vec<String> = TARGETS.iter().map(|target| target.id.to_string()).collect();
-    let target_results =
-        remove_targets_preserving(&directory, &all_targets, imported_source(&skill));
+    let target_results = remove_targets_with_results(
+        &directory,
+        &all_targets,
+        Some(TargetOwner::existing(&skill)),
+    );
     append_activity(json!({"action": "uninstall", "name": skill_name, "directory": directory}));
     if trash.is_some() {
         if let Some(parent) = ssot_path.parent() {
             remove_empty_ancestors(parent, &ssot_dir());
         }
+        drop(guard);
         purge_expired_trash();
         return Ok(json!({
             "ok": true,
@@ -110,7 +117,7 @@ pub(super) fn uninstall_with_registry(
 
 /// upstream restoreSkill：trash 窗口内 rename 回 SSOT 并按 previousTargets 重新 symlink。
 pub(super) fn restore_skill(id: &str) -> SkillResult<Value> {
-    let mut registry = read_registry();
+    let (_guard, mut registry) = registry_for_update()?;
     let Some(index) = find_skill_position(&registry.skills, id) else {
         return Err(SkillError::other("Nothing to restore"));
     };
@@ -122,16 +129,19 @@ pub(super) fn restore_skill(id: &str) -> SkillResult<Value> {
         return Err(SkillError::coded("conflict", "Restore window expired"));
     }
     let directory = js_string(skill.get("directory"));
-    let trash_path = trash_dir().join(js_string(skill.get("trashedDirectory")));
+    check_directory_overlap(&registry, &directory)?;
+    let trash_path = target_skill_path(&trash_dir(), &js_string(skill.get("trashedDirectory")))
+        .ok_or_else(|| SkillError::other("Invalid trash directory"))?;
     let ssot_path = managed_skill_path(&directory)?;
     if !trash_path.exists() {
         return Err(SkillError::coded("not_found", "Trashed copy is missing"));
     }
-    if let Some(parent) = ssot_path.parent() {
-        ensure_dir(parent)?;
+    if ssot_path.try_exists()? || is_symlink(&ssot_path) {
+        return Err(SkillError::coded(
+            "conflict",
+            "Restore destination already exists",
+        ));
     }
-    remove_path(&ssot_path);
-    fs::rename(&trash_path, &ssot_path)?;
     let targets: Vec<String> = skill
         .get("previousTargets")
         .and_then(Value::as_array)
@@ -148,9 +158,10 @@ pub(super) fn restore_skill(id: &str) -> SkillResult<Value> {
     restored.remove("trashedDirectory");
     restored.remove("previousTargets");
     registry.skills[index] = Value::Object(restored.clone());
-    save_registry(&registry)?;
-    validate_targets(&targets)?;
-    let (_, target_results) = sync_targets_with_results(&directory, &targets);
+    let owner = TargetOwner::existing(&skill);
+    owner.validate(&directory, &targets)?;
+    promote_install(&trash_path, &ssot_path, || save_registry(&registry))?;
+    let (_, target_results) = sync_targets_with_results(&directory, &targets, owner);
     append_activity(json!({
         "action": "restore",
         "name": restored.get("name").cloned().unwrap_or(Value::Null),
@@ -163,36 +174,36 @@ pub(super) fn restore_skill(id: &str) -> SkillResult<Value> {
 
 /// upstream setSkillTargets：对新开 target sync、对关闭 target remove。
 pub(super) fn set_skill_targets(id: &str, target_ids: &[String]) -> SkillResult<Value> {
-    let mut registry = read_registry();
+    let (_guard, mut registry) = registry_for_update()?;
     let Some(index) = find_skill_position(&registry.skills, id) else {
         return Err(SkillError::other("Managed skill not found"));
     };
+    update_targets(&mut registry, index, target_ids)
+}
+
+fn update_targets(
+    registry: &mut Registry,
+    index: usize,
+    target_ids: &[String],
+) -> SkillResult<Value> {
     let skill = registry.skills[index].clone();
-    let directory = js_string(skill.get("directory"));
-    validate_targets(target_ids)?;
-    let selected: Vec<String> = target_ids.to_vec();
-    let mut target_results: Vec<Value> = Vec::new();
-    for target in TARGETS.iter() {
-        if selected.iter().any(|tid| tid == target.id) {
-            let result = sync_skill_to_target(&directory, target.id);
-            target_results.push(match result {
-                Ok(()) => json!({"target": target.id, "ok": true, "error": Value::Null}),
-                Err(error) => json!({"target": target.id, "ok": false, "error": error.to_string()}),
-            });
-        } else {
-            let removed = remove_targets_with_results(&directory, &[target.id.to_string()]);
-            target_results.extend(removed);
-        }
+    if trashed_at_of(&skill).is_some() {
+        return Err(SkillError::coded("not_found", "Skill already uninstalled"));
     }
+    let directory = js_string(skill.get("directory"));
+    check_directory_overlap(&registry, &directory)?;
+    let owner = TargetOwner::existing(&skill);
+    owner.validate(&directory, target_ids)?;
     let mut updated = skill.as_object().cloned().unwrap_or_default();
-    updated.insert("targets".to_string(), json!(&selected));
+    updated.insert("targets".to_string(), json!(target_ids));
     registry.skills[index] = Value::Object(updated.clone());
-    save_registry(&registry)?;
+    save_registry(registry)?;
+    let target_results = reconcile_local_targets(&directory, target_ids, owner);
     append_activity(json!({
         "action": "set_targets",
         "name": updated.get("name").cloned().unwrap_or(Value::Null),
         "directory": directory,
-        "targets": &selected,
+        "targets": target_ids,
     }));
     updated.insert("managed".to_string(), json!(true));
     Ok(json!({"ok": true, "skill": Value::Object(updated), "targetResults": target_results}))
@@ -215,10 +226,18 @@ pub(super) fn find_local_skill_source(directory: &str) -> Option<(PathBuf, Strin
 }
 
 fn reuse_local_install(
-    existing: &Value,
+    registry: &mut Registry,
+    index: usize,
     source_dir: &str,
     target_ids: &[String],
 ) -> SkillResult<Value> {
+    let existing = &registry.skills[index];
+    if trashed_at_of(existing).is_some() {
+        return Err(SkillError::coded(
+            "conflict",
+            "Restore the trashed skill before importing it",
+        ));
+    }
     let existing_id = js_string(existing.get("id"));
     let existing_key = js_string(existing.get("key"));
     let id_or_key = if existing_id.is_empty() {
@@ -245,20 +264,25 @@ fn reuse_local_install(
         skill.insert("targets".to_string(), Value::Array(targets));
         return Ok(json!({"ok": true, "skill": Value::Object(skill)}));
     }
-    set_skill_targets(&existing_id, target_ids)
+    update_targets(registry, index, target_ids)
 }
 
-fn reconcile_local_targets(source_dir: &str, selected: &[String]) -> Vec<Value> {
+fn reconcile_local_targets(
+    source_dir: &str,
+    selected: &[String],
+    owner: TargetOwner<'_>,
+) -> Vec<Value> {
     let mut target_results: Vec<Value> = Vec::new();
     for target in TARGETS.iter() {
         if selected.iter().any(|tid| tid == target.id) {
-            let result = sync_skill_to_target(source_dir, target.id);
+            let result = sync_skill_to_target(source_dir, target.id, owner);
             target_results.push(match result {
                 Ok(()) => json!({"target": target.id, "ok": true, "error": Value::Null}),
                 Err(error) => json!({"target": target.id, "ok": false, "error": error.to_string()}),
             });
         } else {
-            let removed = remove_targets_with_results(source_dir, &[target.id.to_string()]);
+            let removed =
+                remove_targets_with_results(source_dir, &[target.id.to_string()], Some(owner));
             target_results.extend(removed);
         }
     }
@@ -281,13 +305,14 @@ pub(super) fn import_local_skill(directory: &str, target_ids: &[String]) -> Skil
             ),
         ));
     }
-    let mut registry = read_registry();
+    let (_guard, mut registry) = registry_for_update()?;
+    check_directory_overlap(&registry, &source_dir)?;
     let existing = registry
         .skills
         .iter()
-        .find(|entry| eq_ignore_case(&js_string(entry.get("directory")), &source_dir));
-    if let Some(existing) = existing {
-        return reuse_local_install(existing, &source_dir, target_ids);
+        .position(|entry| eq_ignore_case(&js_string(entry.get("directory")), &source_dir));
+    if let Some(index) = existing {
+        return reuse_local_install(&mut registry, index, &source_dir, target_ids);
     }
 
     let Some((source_path, _target_id)) = find_local_skill_source(&source_dir) else {
@@ -296,8 +321,19 @@ pub(super) fn import_local_skill(directory: &str, target_ids: &[String]) -> Skil
     // 记下来源目录：它属于用户，同步/移除/卸载都不得覆盖或删除它。
     let preserved_source = source_path.to_string_lossy().into_owned();
     let dest = managed_skill_path(&source_dir)?;
-    copy_dir(&source_path, &dest)?;
-    let marker = find_skill_marker(&dest);
+    validate_targets(target_ids)?;
+    if dest.try_exists()? || is_symlink(&dest) {
+        return Err(SkillError::coded(
+            "conflict",
+            "Import destination already exists",
+        ));
+    }
+    let temp = tmp_dir().join(staging_name());
+    assert_not_nested(&source_path, &dest)?;
+    assert_not_nested(&source_path, &temp)?;
+    let _staging = StagingDir::new(&temp)?;
+    copy_dir_recursive(&source_path, &temp)?;
+    let marker = find_skill_marker(&temp);
     let markdown = marker.and_then(|m| read_text(&m)).unwrap_or_default();
     let fallback = install_name_from_directory(&source_dir).unwrap_or_default();
     let metadata = read_skill_metadata(&markdown, &fallback);
@@ -306,13 +342,14 @@ pub(super) fn import_local_skill(directory: &str, target_ids: &[String]) -> Skil
         .filter(|t| scan_target_skill(&source_dir, t.id))
         .map(|t| t.id.to_string())
         .collect();
-    validate_targets(target_ids)?;
     let selected: Vec<String> = if target_ids.is_empty() {
         discovered
     } else {
         target_ids.to_vec()
     };
 
+    let owner = TargetOwner::importing(&source_path);
+    owner.validate(&source_dir, &selected)?;
     let local_id = format!("local:{source_dir}");
     let mut skill = Map::new();
     skill.insert("id".to_string(), json!(local_id));
@@ -326,12 +363,13 @@ pub(super) fn import_local_skill(directory: &str, target_ids: &[String]) -> Skil
     skill.insert("repoName".to_string(), Value::Null);
     skill.insert("repoBranch".to_string(), Value::Null);
     skill.insert("installedAt".to_string(), json!(now_ms()));
-    skill.insert("contentHash".to_string(), json!(hash_directory(&dest)));
+    let content_hash = complete_directory_hash(&temp).unwrap_or_else(|| hash_directory(&temp));
+    skill.insert("contentHash".to_string(), json!(content_hash));
     skill.insert("sourcePath".to_string(), json!(preserved_source));
     skill.insert("targets".to_string(), json!(&selected));
     registry.skills.push(Value::Object(skill.clone()));
-    save_registry(&registry)?;
-    let target_results = reconcile_local_targets(&source_dir, &selected);
+    promote_install(&temp, &dest, || save_registry(&registry))?;
+    let target_results = reconcile_local_targets(&source_dir, &selected, owner);
     append_activity(json!({
         "action": "import",
         "name": skill.get("name").cloned().unwrap_or(Value::Null),
@@ -358,7 +396,8 @@ pub(super) fn delete_local_skill(directory: &str, target_ids: &[String]) -> Skil
             ),
         ));
     }
-    let registry = read_registry();
+    let (_guard, registry) = registry_for_update()?;
+    check_directory_overlap(&registry, &install_name)?;
     let managed = registry.skills.iter().any(|entry| {
         trashed_at_of(entry).is_none()
             && eq_ignore_case(&js_string(entry.get("directory")), &install_name)
@@ -375,7 +414,7 @@ pub(super) fn delete_local_skill(directory: &str, target_ids: &[String]) -> Skil
         target_ids.to_vec()
     };
     validate_targets(&selected)?;
-    let target_results = remove_targets_with_results(&install_name, &selected);
+    let target_results = remove_targets_with_results(&install_name, &selected, None);
     append_activity(
         json!({"action": "delete_local", "directory": install_name, "targets": &selected}),
     );

@@ -5,7 +5,7 @@
  */
 import { type MutableRefObject, useCallback, useEffect, useRef, useState } from "react";
 import { skillsHubApi } from "./api";
-import type { DiscoveredSkill, SkillDiscoverResult, SkillRepo, SkillTargetId } from "./types";
+import type { DiscoveredSkill, SkillDiscoverResult, SkillRepo, SkillMutationResult, SkillTargetId } from "./types";
 
 export interface SkillDiscoveryStore {
   repos: SkillRepo[];
@@ -26,8 +26,8 @@ export interface SkillDiscoveryStore {
   loadDiscover: (force?: boolean) => Promise<void>;
   addRepo: (repo: { owner: string; name: string; branch: string }) => Promise<void>;
   removeRepo: (owner: string, name: string) => Promise<void>;
-  install: (skill: DiscoveredSkill, targets: SkillTargetId[]) => Promise<void>;
-  installingKey: string | null;
+  install: (skill: DiscoveredSkill, targets: SkillTargetId[]) => Promise<SkillMutationResult>;
+  installingKeys: ReadonlySet<string>;
 }
 
 function useSkillRepos(mounted: MutableRefObject<boolean>, clearSearch: () => void) {
@@ -139,7 +139,7 @@ function useDiscoveryResults(
 
 export function useSkillDiscovery(active: boolean, mode: BrowseMode = "popular"): SkillDiscoveryStore {
   const [query, setQuery] = useState("");
-  const [installingKey, setInstallingKey] = useState<string | null>(null);
+  const [installingKeys, setInstallingKeys] = useState<ReadonlySet<string>>(new Set());
 
   const sequence = useRef(0);
   const mounted = useRef(true);
@@ -165,13 +165,17 @@ export function useSkillDiscovery(active: boolean, mode: BrowseMode = "popular")
   }, [active, loadRepos, loadPopular]);
 
   const install = useCallback(async (skill: DiscoveredSkill, targets: SkillTargetId[]) => {
-    setInstallingKey(skill.key);
+    setInstallingKeys((current) => new Set(current).add(skill.key));
     try {
-      await skillsHubApi.install(skill, targets);
+      return await skillsHubApi.install(skill, targets);
     } finally {
-      if (mounted.current) setInstallingKey(null);
+      if (mounted.current) setInstallingKeys((current) => {
+        const next = new Set(current);
+        next.delete(skill.key);
+        return next;
+      });
     }
   }, []);
 
-  return { ...repos, ...results, query, setQuery, install, installingKey };
+  return { ...repos, ...results, query, setQuery, install, installingKeys };
 }

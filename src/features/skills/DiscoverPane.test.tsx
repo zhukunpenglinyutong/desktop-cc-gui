@@ -117,6 +117,30 @@ async function openDetails(name = "grill-with-docs") {
 }
 
 describe("DiscoverPane", () => {
+  it("tracks simultaneous installs independently and reports failed targets", async () => {
+    const second = { ...popularSkill, key: "owner/repo/second", name: "second", directory: "second" };
+    api.popular.mockResolvedValue({ skills: [popularSkill, second], cached: false, generatedAt: Date.now() });
+    const firstInstall = Promise.withResolvers<unknown>();
+    const secondInstall = Promise.withResolvers<unknown>();
+    api.install.mockReturnValueOnce(firstInstall.promise).mockReturnValueOnce(secondInstall.promise);
+    await renderPane();
+    const buttons = [...container.querySelectorAll("button")].filter((b) => b.textContent === "安装");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    expect(buttons.map((button) => button.disabled)).toEqual([true, true]);
+    await act(async () => secondInstall.resolve({ ok: true }));
+    expect(buttons[0].disabled).toBe(true);
+    expect(buttons[1].textContent).toBe("已安装");
+    await act(async () => firstInstall.resolve({
+      ok: true,
+      targetResults: [{ target: "codex", ok: false, error: "conflict" }],
+    }));
+    expect(buttons[0].textContent).toBe("已安装");
+    expect(container.textContent).toContain("部分同步失败：codex");
+    expect(api.install).toHaveBeenCalledTimes(2);
+  });
+
   it("lists a skills.sh entry with repo and installs exactly once", async () => {
     await renderPane();
     const text = rowText();

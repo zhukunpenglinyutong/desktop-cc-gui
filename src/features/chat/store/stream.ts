@@ -66,6 +66,8 @@ export interface SessionState {
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
+  /** Local request order handles reversed ACKs. Commit order guards older scans. */
+  providerChoice?: { requested: number; committed: number };
   /** Requested vs served model/effort for the run in flight: the `launch`
    *  event opens it, `served` events fill the response side. Null outside a
    *  checked turn (reset on send and by the next launch). */

@@ -1444,6 +1444,17 @@ export function settingsMessages(text: Localize) {
     ),
     cliOfficialDesc: text("使用该 CLI 自身的配置文件", "Use the CLI's own config file", "CLI 자체 설정 파일 사용"),
     cliOfficialEditTitle: text("编辑 {{name}} 官方配置", "Edit {{name}} official config", "{{name}} 공식 설정 편집"),
+    cliOfficialReadConsent: text(
+      "允许本次读取并显示 {{name}} 的配置文件吗？文件可能含有登录凭据。",
+      "Allow this editor to read and display the following {{name}} files for this edit? They may contain login credentials.",
+      "이번 편집을 위해 다음 {{name}} 설정 파일을 읽고 표시할까요? 로그인 정보가 포함될 수 있습니다.",
+    ),
+    cliOfficialReadAllow: text("允许本次读取", "Allow once", "이번만 허용"),
+    cliOfficialChanged: text(
+      "配置文件或路径已更改。请保留需要的草稿，重新打开编辑器后再保存。",
+      "A file or its path has changed. Copy any edits you want to keep, then reopen the editor.",
+      "파일 또는 경로가 변경되었습니다. 필요한 수정 내용을 복사한 후 편집기를 다시 여세요.",
+    ),
     cliOfficialEditDesc: text(
       "直接编辑该 CLI 自身的配置文件，保存前会做格式校验。",
       "Edit the CLI's own config file directly; validated before saving.",

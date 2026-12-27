@@ -69,11 +69,11 @@ export const configurationCommands = {
     invoke<string[]>("provider_file_paths", { engine }),
   /** Editable files of the engine's 官方配置 (pane order); empty for
    *  pi/omp/dsh, whose official state lives in auth stores. */
-  officialConfigRead: (engine: string) =>
-    invoke<OfficialConfigFile[]>("official_config_read", { engine }),
-  /** Gated backend-side on 官方配置 being the active configuration. */
-  officialConfigWrite: (engine: string, files: OfficialConfigDraft[]) =>
-    invoke<void>("official_config_write", { engine, files }),
+  officialConfigRead: (engine: string, confirmedPaths: string[]) =>
+    invoke<OfficialConfigFile[]>("official_config_read", { engine, confirmedPaths }),
+  /** The backend checks the same confirmed paths and each edited file's revision. */
+  officialConfigWrite: (engine: string, files: OfficialConfigDraft[], confirmedPaths: string[]) =>
+    invoke<void>("official_config_write", { engine, files, confirmedPaths }),
   reorderProviders: (engine: string, ids: string[]) =>
     invoke<void>("reorder_providers", { engine, ids }),
   setEngineEnabled: (engine: string, enabled: boolean) =>
@@ -125,8 +125,8 @@ export const configurationCommands = {
     settingsPromise = null;
     return engines;
   },
-  updateAppSettings: (settings: AppSettings) =>
-    afterSettingsWrite(invoke<void>("update_app_settings", { settings })),
+  updateAppSettings: (settings: AppSettings, accessEdit?: "pairing" | "relayTarget") =>
+    afterSettingsWrite(invoke<void>("update_app_settings", { settings, accessEdit })),
   listPets: () => invoke<PetSummary[]>("pet_list"),
   /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
    *  webview cannot read the native dialog's file itself. */

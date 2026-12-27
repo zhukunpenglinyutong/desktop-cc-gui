@@ -14,6 +14,7 @@
 //! Legacy renderers identify old managed content before one-time restoration.
 //! Unknown edits stop migration; the original and pre-migration files survive.
 
+use crate::usage_limits::consent::{self, CredentialAccess};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item};
@@ -83,10 +84,15 @@ fn absent_marker(backup: &Path) -> PathBuf {
 /// Native config files of `engine` (the 官方配置 editor's pane list). Empty for
 /// engines whose official state lives in auth stores (pi/omp/dsh).
 #[tauri::command]
-pub fn provider_file_paths(engine: String) -> Vec<String> {
+pub fn provider_file_paths(engine: String) -> Result<Vec<String>, String> {
     targets(&engine)
         .iter()
-        .map(|t| t.path.display().to_string())
+        .map(|target| {
+            crate::files::canonicalize_lenient(&target.path)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "official config path is not valid UTF-8".to_string())
+        })
         .collect()
 }
 
@@ -103,6 +109,7 @@ pub struct OfficialConfigFile {
     /// Live file content; "" when absent (`exists` distinguishes).
     pub content: String,
     pub exists: bool,
+    pub version: String,
 }
 
 /// Editable draft of one official file, matched back to a declared target by
@@ -111,6 +118,7 @@ pub struct OfficialConfigFile {
 pub struct OfficialConfigDraft {
     pub path: String,
     pub content: String,
+    pub version: String,
 }
 
 fn file_format(path: &Path) -> &'static str {
@@ -120,66 +128,108 @@ fn file_format(path: &Path) -> &'static str {
     }
 }
 
-/// Files of the engine's 官方配置, in pane order. Empty for engines without
-/// a native config file (pi/omp/dsh — their official state lives in auth
-/// stores edited by their own sections).
-#[tauri::command]
-pub fn official_config_read(engine: String) -> Result<Vec<OfficialConfigFile>, String> {
+const CONFIG_CHANGED: &str = "CCGUI_OFFICIAL_CONFIG_CHANGED";
+const ABSENT: &str = "absent";
+
+fn official_version(content: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    match content {
+        Some(text) => format!("{:x}", Sha256::digest(text.as_bytes())),
+        None => ABSENT.into(),
+    }
+}
+
+/// The desktop user confirms the actual files, including symlink destinations.
+/// Check the whole set before migration can inspect a single native file.
+fn confirmed_targets(engine: &str, confirmed_paths: &[String]) -> Result<Vec<Target>, String> {
+    let targets = targets(engine);
+    if targets.len() != confirmed_paths.len() {
+        return Err(CONFIG_CHANGED.into());
+    }
+    for (target, path) in targets.iter().zip(confirmed_paths) {
+        let resolved = crate::files::canonicalize_lenient(&target.path)?;
+        consent::require(CredentialAccess::ConfigFile {
+            path: &resolved,
+            confirmed_path: Some(path),
+        })
+        .map_err(|_| CONFIG_CHANGED.to_string())?;
+    }
+    Ok(targets)
+}
+
+fn prepare_editor(engine: &str, targets: &[Target]) -> Result<(), String> {
     let config = crate::config::read_config()?;
     let section = config
-        .section(&engine)
+        .section(engine)
         .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    migrate_legacy(&engine, section)?;
-    targets(&engine)
+    if section.current.as_deref() == Some(crate::config::DISABLED_PROVIDER_ID) {
+        return Err(format!("engine {engine} is disabled"));
+    }
+    migration::migrate_targets(engine, section, targets)
+}
+
+#[tauri::command]
+pub fn official_config_read(
+    engine: String,
+    confirmed_paths: Vec<String>,
+) -> Result<Vec<OfficialConfigFile>, String> {
+    let targets = confirmed_targets(&engine, &confirmed_paths)?;
+    prepare_editor(&engine, &targets)?;
+    targets
         .iter()
-        .map(|t| {
-            let content = match std::fs::read_to_string(&t.path) {
-                Ok(content) => Ok(content),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-                Err(e) => Err(format!("read {}: {e}", t.path.display())),
-            }?;
+        .zip(confirmed_paths)
+        .map(|(target, path)| {
+            let content = migration::read_optional(Path::new(&path))?;
             Ok(OfficialConfigFile {
-                path: t.path.display().to_string(),
-                format: file_format(&t.path),
-                content,
-                exists: t.path.exists(),
+                path,
+                format: file_format(&target.path),
+                version: official_version(content.as_deref()),
+                exists: content.is_some(),
+                content: content.unwrap_or_default(),
             })
         })
         .collect()
 }
 
-/// Overwrite 官方配置 files. Native files stay the official configuration
-/// (channels inject env at spawn and never rewrite them), so editing is
-/// always allowed. Everything is validated before any write.
 #[tauri::command]
 pub fn official_config_write(
     store: tauri::State<'_, crate::config::ConfigStore>,
     engine: String,
     files: Vec<OfficialConfigDraft>,
+    confirmed_paths: Vec<String>,
 ) -> Result<(), String> {
     let _guard = store.0.lock().map_err(|e| e.to_string())?;
-    let config = crate::config::read_config()?;
-    let section = config
-        .section(&engine)
-        .ok_or_else(|| format!("unknown engine: {engine}"))?;
-    let targets = targets(&engine);
+    let targets = confirmed_targets(&engine, &confirmed_paths)?;
     if targets.is_empty() {
         return Err(format!("engine {engine} has no editable official config"));
     }
+    let mut seen = std::collections::HashSet::new();
     for draft in &files {
-        let target = targets
+        let index = confirmed_paths
             .iter()
-            .find(|t| t.path.display().to_string() == draft.path)
-            .ok_or_else(|| format!("{} is not an official config file of {engine}", draft.path))?;
-        validate_official(target, &draft.content)?;
+            .position(|path| path == &draft.path)
+            .ok_or_else(|| format!("not an official config file of {engine}"))?;
+        if !seen.insert(index) {
+            return Err("duplicate official config draft".into());
+        }
+        validate_official(&targets[index], &draft.content)?;
     }
-    migrate_legacy(&engine, section)?;
+    prepare_editor(&engine, &targets)?;
+    // Reject an already stale multi-file edit before publishing any part.
     for draft in &files {
-        let target = targets
-            .iter()
-            .find(|t| t.path.display().to_string() == draft.path)
-            .expect("validated above");
-        write_official(target, &draft.content)?;
+        check_version(Path::new(&draft.path), &draft.version)?;
+    }
+    for draft in &files {
+        write_official(Path::new(&draft.path), &draft.content, &draft.version)?;
+    }
+    Ok(())
+}
+
+fn check_version(path: &Path, expected: &str) -> Result<(), String> {
+    if crate::files::canonicalize_lenient(path)? != path
+        || official_version(migration::read_optional(path)?.as_deref()) != expected
+    {
+        return Err(CONFIG_CHANGED.into());
     }
     Ok(())
 }
@@ -202,12 +252,24 @@ fn validate_official(target: &Target, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_official(target: &Target, content: &str) -> Result<(), String> {
-    if let Some(dir) = target.path.parent() {
+fn write_official(path: &Path, content: &str, expected: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     }
-    // Legacy snapshots are recovery material, never an editor write target.
-    crate::settings::atomic_write(&target.path, content)
+    crate::settings::publish_staged(path, content, |tmp| {
+        // Never replace a file the CLI created while the editor was open.
+        if expected == ABSENT {
+            return crate::files::rename_exclusive(tmp, path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    CONFIG_CHANGED.to_string()
+                } else {
+                    format!("create {}: {e}", path.display())
+                }
+            });
+        }
+        check_version(path, expected)?;
+        std::fs::rename(tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    })
 }
 
 /// Minimal channel fields needed by the internal model-catalog service. This

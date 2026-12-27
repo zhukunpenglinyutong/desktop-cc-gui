@@ -33,6 +33,21 @@ export function chatMessages(text: Localize) {
       "Qoder did not accept the prompt after an MCP login request. Complete login in Qoder CLI and retry.",
       "Qoder MCP 로그인이 완료되지 않았습니다. Qoder CLI에서 로그인한 후 다시 시도하세요.",
     ),
+    opencodeSessionBusy: text(
+      "OpenCode 会话仍有任务在运行。请等上一轮结束后重试。",
+      "This OpenCode session is still busy. Retry after the previous turn ends.",
+      "OpenCode 세션이 사용 중입니다. 이전 작업이 끝난 후 다시 시도하세요.",
+    ),
+    opencodeStopUnconfirmed: text(
+      "无法确认 OpenCode 服务端已停止任务。请先检查会话状态，再重试。",
+      "Could not confirm that OpenCode stopped the task. Check the session status before retrying.",
+      "OpenCode 서버에서 작업이 중지되었는지 확인할 수 없습니다. 세션 상태를 확인한 후 다시 시도하세요.",
+    ),
+    opencodeReceiptLost: text(
+      "未收到 OpenCode 的提交回执，已请求中断。请检查会话状态后再重试。{{detail}}",
+      "No receipt arrived from OpenCode. An interrupt was requested. Check the session status before retrying. {{detail}}",
+      "OpenCode의 제출 응답을 받지 못해 중단을 요청했습니다. 세션 상태를 확인한 후 다시 시도하세요. {{detail}}",
+    ),
     opencodePermissionReplyFailed: text(
       "无法发送 OpenCode 权限答复，本轮已在本地结束。请确认会话状态后再重试。{{detail}}",
       "Could not send the OpenCode permission reply. This turn ended locally. Check the session status before retrying. {{detail}}",

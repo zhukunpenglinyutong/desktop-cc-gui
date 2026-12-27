@@ -11,7 +11,7 @@ vi.mock("@/lib/ipc", () => ({
     webRelayStatus: () => webRelayStatus(),
     webRelayStart: (url: string, key: string) => webRelayStart(url, key),
     webRelayStop: () => webRelayStop(),
-    webRelayUnattended: (enabled: boolean) => webRelayUnattended(enabled),
+    webRelayUnattended: (...args: unknown[]) => webRelayUnattended(...args),
     refreshAppSettings: () => refreshAppSettings(),
   },
 }));
@@ -98,7 +98,7 @@ describe("WebRelayCard 无人值守", () => {
       container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
     });
 
-    expect(webRelayUnattended).toHaveBeenCalledWith(true);
+    expect(webRelayUnattended).toHaveBeenCalledWith(true, { url: "https://relay.example", key: "KEY" });
     // The point of the switch is a tunnel that is up, not one that waits for
     // the next launch.
     expect(webRelayStart).toHaveBeenCalledWith("https://relay.example", "KEY");
@@ -121,7 +121,7 @@ describe("WebRelayCard 无人值守", () => {
       container.querySelector<HTMLInputElement>('input[type="checkbox"]')?.click();
     });
 
-    expect(webRelayUnattended).toHaveBeenCalledWith(false);
+    expect(webRelayUnattended).toHaveBeenCalledWith(false, undefined);
     expect(webRelayStop).not.toHaveBeenCalled();
     expect(
       container.querySelector<HTMLInputElement>('input[type="checkbox"]')
@@ -156,6 +156,16 @@ describe("WebRelayCard 无人值守", () => {
       container.querySelector<HTMLInputElement>('input[type="checkbox"]')
         ?.disabled,
     ).toBe(true);
+  });
+
+  it("saves edited restart fields even while another relay is live", async () => {
+    webRelayStatus.mockResolvedValue({ ...CONNECTED, url: "https://old.example/" });
+    await render();
+    await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(webRelayUnattended).toHaveBeenCalledExactlyOnceWith(true, {
+      url: "https://relay.example", key: "KEY",
+    });
+    expect(webRelayStart).not.toHaveBeenCalled();
   });
 });
 
@@ -226,7 +236,9 @@ it.each([true, false])("finishes the accepted unattended change to %s after leav
     first.resolve();
     await blocking;
   });
-  expect(webRelayUnattended).toHaveBeenCalledExactlyOnceWith(enabled);
+  expect(webRelayUnattended).toHaveBeenCalledExactlyOnceWith(
+    enabled, enabled ? { url: "https://relay.example", key: "KEY" } : undefined,
+  );
   expect(webRelayStart).not.toHaveBeenCalled();
 });
 
@@ -242,4 +254,41 @@ it("refreshes the LAN parent when a running dial finishes after leaving WAN", as
   await act(async () => dial.resolve(CONNECTED));
   expect(refresh).toHaveBeenCalledOnce();
   expect(webRelayStatus).toHaveBeenCalledOnce();
+});
+
+it("never auto-connect to the previous target after changing it and leaving", async () => {
+  const disk = {
+    webRelayUrl: "https://old.example",
+    webRelayKey: "OLD_KEY",
+    webRelayUnattended: false,
+  };
+  refreshAppSettings.mockImplementation(async () => ({ ...disk }));
+  const gate = Promise.withResolvers<void>();
+  webRelayUnattended.mockImplementation(async (enabled, target) => {
+    await gate.promise;
+    if (target) {
+      disk.webRelayUrl = target.url;
+      disk.webRelayKey = target.key;
+    }
+    disk.webRelayUnattended = enabled;
+  });
+  webRelayStart.mockImplementation(async (url, key) => {
+    disk.webRelayUrl = url;
+    disk.webRelayKey = key;
+    return CONNECTED;
+  });
+
+  // The fixture displays a new URL and key while the relay is stopped.
+  await render();
+  await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  expect(webRelayUnattended).toHaveBeenCalledWith(true, { url: "https://relay.example", key: "KEY" });
+  await act(async () => root.render(null));
+  await act(async () => gate.resolve());
+
+  // Match relay::autostart_target. No network requests are made.
+  const url = disk.webRelayUrl.trim();
+  const key = disk.webRelayKey.trim();
+  const next = disk.webRelayUnattended && url && key ? [url, key] : null;
+  expect(next).toEqual(["https://relay.example", "KEY"]);
+  expect(webRelayStart).not.toHaveBeenCalled();
 });

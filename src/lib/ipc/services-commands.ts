@@ -27,10 +27,9 @@ export const servicesCommands = {
   webRelayStart: (url: string, key: string) =>
     afterSettingsWrite(invoke<RelayInfo>("web_relay_start", { url, key })),
   webRelayStop: () => afterSettingsWrite(invoke<void>("web_relay_stop")),
-  /** 无人值守 marker: remembers the relay across launches. Turning it on also
-   *  needs a dial (`webRelayStart`) — the card does both. */
-  webRelayUnattended: (enabled: boolean) =>
-    afterSettingsWrite(invoke<void>("web_relay_unattended_set", { enabled })),
+  /** Commit the restart target even if navigation cancels the immediate dial. */
+  webRelayUnattended: (enabled: boolean, target?: { url: string; key: string }) =>
+    afterSettingsWrite(invoke<void>("web_relay_unattended_set", { enabled, target })),
   /** Is a browser driving this machine through the relay right now? */
   remoteControlActive: () => invoke<boolean>("remote_control_active"),
   /** Replace the pairing key now instead of waiting for the automatic

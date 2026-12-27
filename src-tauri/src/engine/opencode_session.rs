@@ -29,6 +29,7 @@ use super::opencode_server::{self, ApiFlavor, OpencodeServerState, ServerHandle}
 use super::{EngineEvent, SendRequest, TurnCore, TurnState};
 
 mod questions;
+mod submission;
 mod v1;
 mod v2;
 
@@ -99,7 +100,9 @@ async fn run_server_turn_with_probe_port(
     virtual_pid: u32,
     probe_port: u16,
 ) {
-    let mut state = TurnState::new(req.session_id.clone());
+    // Before claiming the alias, failures belong to the sender's run alone.
+    // A session id would let observers settle the other client's live turn.
+    let mut state = TurnState::new(None);
     let mut view = TurnView::default();
 
     // Also releases the aliases on forced abort while starting or streaming.
@@ -144,6 +147,14 @@ async fn turn_inner(
     if killed.load(Ordering::SeqCst) {
         return Ok(());
     }
+    if let Some(id) = req.session_id.as_deref() {
+        // A queue replacement can start while its predecessor still owns
+        // the session interrupt. Do not announce or configure it until free.
+        if !submission::claim_session(core, id, killed).await? {
+            return Ok(());
+        }
+        state.native_session_id = Some(id.to_owned());
+    }
     let server = opencode_server::ensure_server(server, bin, probe_port).await?;
     if killed.load(Ordering::SeqCst) {
         return Ok(());
@@ -167,9 +178,8 @@ async fn turn_inner(
     // server even though the transcript renders here.
     let session_id = match req.session_id.as_deref() {
         Some(id) => {
-            let id = id.to_string();
-            prepare_session(&server, &directory, &id, req, killed).await?;
-            id
+            prepare_session(&server, &directory, id, req, killed).await?;
+            id.to_owned()
         }
         None => create_session(&server, &directory, req).await?,
     };
@@ -222,7 +232,7 @@ async fn stream_prompt(
         return Ok(());
     }
 
-    if !prompt(server, directory, session_id, req, killed).await? {
+    if !submission::prompt(core, state, server, directory, session_id, req, killed).await? {
         return Ok(());
     }
 
@@ -250,7 +260,7 @@ async fn stream_prompt(
             },
             _ = kill_poll.tick() => {
                 if killed.load(Ordering::SeqCst) {
-                    let _ = interrupt_session(server, directory, session_id).await;
+                    submission::stop(core, state, server, directory, session_id, killed).await;
                     return Ok(());
                 }
             }
@@ -487,74 +497,6 @@ async fn prepare_session(
         )
         .await?;
     Ok(())
-}
-
-async fn prompt(
-    server: &ServerHandle,
-    directory: &str,
-    session_id: &str,
-    req: &SendRequest,
-    killed: &AtomicBool,
-) -> Result<bool, String> {
-    let body = match server.api {
-        ApiFlavor::V1 => {
-            let mut parts = vec![json!({ "type": "text", "text": req.prompt })];
-            for raw in &req.images {
-                let (mime, data) = super::images::load_image(raw, &req.workspace)?;
-                parts.push(json!({
-                    "type": "file",
-                    "mime": mime,
-                    "url": format!("data:{mime};base64,{data}"),
-                }));
-            }
-            let mut body = json!({ "parts": parts });
-            if let Some(model) = req.model.as_deref().and_then(|m| m.split_once('/')) {
-                body["model"] = json!({ "providerID": model.0, "modelID": model.1 });
-            }
-            if req.permission.as_deref() == Some("plan") {
-                body["agent"] = json!("plan");
-            }
-            if let Some(effort) = req
-                .effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-            {
-                body["variant"] = json!(effort);
-            }
-            body
-        }
-        ApiFlavor::V2 => {
-            let mut files = Vec::new();
-            for raw in &req.images {
-                let (mime, data) = super::images::load_image(raw, &req.workspace)?;
-                files.push(json!({
-                    "uri": format!("data:{mime};base64,{data}"),
-                    "source": { "type": "inline" },
-                }));
-            }
-            let mut body = json!({ "text": req.prompt });
-            if !files.is_empty() {
-                body["files"] = Value::Array(files);
-            }
-            body
-        }
-    };
-    let path = match server.api {
-        ApiFlavor::V1 => format!("/session/{session_id}/prompt_async"),
-        ApiFlavor::V2 => format!("/api/session/{session_id}/prompt"),
-    };
-
-    // Image reads can race a stop. Do not interrupt an earlier turn on this
-    // session if this one never actually submitted its prompt.
-    if killed.load(Ordering::SeqCst) {
-        return Ok(false);
-    }
-    server
-        .post(&path, directory, Some(body))
-        .await
-        .map(|()| true)
-        .map_err(|e| format!("opencode 任务下发失败:{e}"))
 }
 
 /// Spawn the global SSE reader (`GET /event`) and forward decoded frames for

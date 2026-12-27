@@ -46,7 +46,12 @@ fn legacy_migration_restores_once_and_preserves_both_recovery_files() {
             managed
         );
         let edited = format!("{original}\n");
-        write_official(&target, &edited).unwrap();
+        write_official(
+            &target.path.canonicalize().unwrap(),
+            &edited,
+            &official_version(Some(original)),
+        )
+        .unwrap();
         migrate_targets(engine, &section, std::slice::from_ref(&target)).unwrap();
         assert_eq!(std::fs::read_to_string(&target.path).unwrap(), edited);
         assert_eq!(std::fs::read_to_string(&target.backup).unwrap(), original);

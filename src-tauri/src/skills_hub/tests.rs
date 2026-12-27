@@ -74,14 +74,14 @@ impl Drop for TestDir {
 }
 
 /// 同时隔离 SSOT 和 HOME 的测试环境。
-struct Sandbox {
+pub(super) struct Sandbox {
     home: TestDir,
     _store: TestDir,
     _env: EnvGuard,
 }
 
 impl Sandbox {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let home = TestDir::new(&format!("{tag}-home"));
         let store = TestDir::new(&format!("{tag}-store"));
         let env = EnvGuard::new(&[

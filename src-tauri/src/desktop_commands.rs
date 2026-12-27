@@ -33,7 +33,7 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     provider_models::fetch_provider_models,
     // settings
     settings::get_app_settings,
-    settings::update_app_settings,
+    settings::ipc::update_app_settings,
     settings::set_workspace_default_engine,
     workspace_extensions::prepare_pi_workspace_trust,
     workspace_extensions::get_pi_workspace_trust,

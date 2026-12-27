@@ -29,13 +29,6 @@ struct SetEngineEnabledArgs {
     enabled: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct OfficialConfigWriteArgs {
-    engine: String,
-    files: Vec<crate::provider_files::OfficialConfigDraft>,
-}
-
 routes! {
     Providers(app);
 
@@ -47,12 +40,6 @@ routes! {
         ser(crate::config::delete_provider(app.state(), a.engine, a.id)),
     set_current_provider(a: EngineIdArgs) =>
         ser(crate::config::set_current_provider(app.state(), a.engine, a.id)),
-    provider_file_paths(a: EngineArgs) =>
-        ser(Ok::<_, String>(crate::provider_files::provider_file_paths(a.engine))),
-    official_config_read(a: EngineArgs) =>
-        ser(crate::provider_files::official_config_read(a.engine)),
-    official_config_write(a: OfficialConfigWriteArgs) =>
-        ser(crate::provider_files::official_config_write(app.state(), a.engine, a.files)),
     reorder_providers(a: ReorderProvidersArgs) =>
         ser(crate::config::reorder_providers(app.state(), a.engine, a.ids)),
     set_engine_enabled(a: SetEngineEnabledArgs) =>

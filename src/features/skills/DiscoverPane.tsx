@@ -14,10 +14,11 @@ import { Input } from "@/components/base/input/input";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { ModalShell } from "@/components/dialogs";
 import { ActionFeedbackIcon, useActionFeedback, type ActionFeedback } from "@/components/base/action-feedback";
-import { useSkillFeedback } from "./useSkillFeedback";
+import { skillErrorText, useSkillFeedback } from "./useSkillFeedback";
 import { FeedbackLine } from "./components";
 import { SkillDiscoverDialog } from "./SkillDiscoverDialog";
 import { type BrowseMode, useSkillDiscovery } from "./useSkillDiscovery";
+import { summarizeTargetResults } from "./utils";
 import type { DiscoveredSkill } from "./types";
 
 function DiscoverRow({
@@ -219,7 +220,7 @@ function DiscoverResults({
   listed,
   busy,
   isSearch,
-  installingKey,
+  installingKeys,
   installedKeys,
   onOpen,
   onInstall,
@@ -227,7 +228,7 @@ function DiscoverResults({
   listed: DiscoveredSkill[];
   busy: boolean;
   isSearch: boolean;
-  installingKey: string | null;
+  installingKeys: ReadonlySet<string>;
   installedKeys: ReadonlySet<string>;
   onOpen: (skill: DiscoveredSkill) => void;
   onInstall: (skill: DiscoveredSkill) => void;
@@ -251,7 +252,7 @@ function DiscoverResults({
         <DiscoverRow
           key={skill.key}
           skill={skill}
-          busy={installingKey === skill.key}
+          busy={installingKeys.has(skill.key)}
           installed={installedKeys.has(skill.key)}
           onOpen={() => onOpen(skill)}
           onInstall={() => onInstall(skill)}
@@ -278,11 +279,17 @@ function useDiscoverPane() {
 
   const install = async (skill: DiscoveredSkill) => {
     try {
-      await discovery.install(skill, ["claude", "codex"]);
+      const result = await discovery.install(skill, ["claude", "codex"]);
       setInstalledKeys((previous) => new Set(previous).add(skill.key));
+      const { failed } = summarizeTargetResults(result.targetResults);
+      if (failed.length) {
+        const targets = failed.map(({ target }) => target).join(", ");
+        flash({ tone: "error", text: t("skills.feedback.syncedPartial", { name: skill.name, failed: targets }) }, 0);
+        return;
+      }
       flash({ tone: "success", text: t("skills.feedback.installed", { name: skill.name }) });
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -391,7 +398,7 @@ export function DiscoverPane() {
         listed={listed}
         busy={busy}
         isSearch={isSearch}
-        installingKey={discovery.installingKey}
+        installingKeys={discovery.installingKeys}
         installedKeys={installedKeys}
         onOpen={(skill) => setDetailKey(skill.key)}
         onInstall={(skill) => void install(skill)}
@@ -401,7 +408,7 @@ export function DiscoverPane() {
         <SkillDiscoverDialog
           skill={detailSkill}
           installed={installedKeys.has(detailSkill.key)}
-          busy={discovery.installingKey === detailSkill.key}
+          busy={discovery.installingKeys.has(detailSkill.key)}
           onInstall={() => void install(detailSkill)}
           onClose={() => setDetailKey(null)}
         />

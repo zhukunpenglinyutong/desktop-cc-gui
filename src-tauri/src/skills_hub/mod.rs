@@ -12,7 +12,7 @@
 //! 变更接口的返回里，多目标同步逐目标给出 `targetResults`；`ok` 只描述主操作
 //! （注册表变更）是否成功，部分目标的失败不会伪装成整体成功。
 //! 错误统一序列化为 `{ code, message }`，code 区分 rate_limited /
-//! invalid_input / not_found / conflict / readonly / permission / network /
+//! invalid_input / not_found / conflict / stale_install / readonly / permission / network /
 //! http / internal，前端据此给出对应恢复路径。
 
 use serde::Serialize;

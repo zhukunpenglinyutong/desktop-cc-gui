@@ -72,7 +72,12 @@ function useRelay(props: RelayProps) {
     try {
       // Finish the explicit setting edit. Only initiate a new connection
       // when the user is still on the WAN pane.
-      await queueSettingsEdit(() => ipc.webRelayUnattended(enabled));
+      const target = enabled ? { url, key } : undefined;
+      const acceptResult = target && reserveRelayResult();
+      await queueSettingsEdit(async () => {
+        await ipc.webRelayUnattended(enabled, target);
+        acceptResult?.();
+      });
       if (!task.mounted.current) return;
       unattended.publish(enabled);
       if (enabled && !status.value) await dial();
@@ -89,6 +94,7 @@ function useRelay(props: RelayProps) {
     relayBusy: task.busy,
     error: task.error ?? status.error ?? unattended.error ?? status.value?.error,
     disabled: task.busy || (!status.value && (!url || !key)),
+    unattendedDisabled: task.busy || (!unattended.value && (!url || !key)),
     startRelay: () => task.run(dial),
     stopRelay,
     toggleUnattended,
@@ -133,7 +139,7 @@ export function WebRelayCard(props: RelayProps) {
   const { t } = useTranslation();
   const { relayUrl, relayKey, onRelayUrlChange, onRelayKeyChange } = props;
   const {
-    relay, relayBusy, unattended, error, disabled, toggleUnattended, stopRelay, startRelay,
+    relay, relayBusy, unattended, error, disabled, unattendedDisabled, toggleUnattended, stopRelay, startRelay,
   } = useRelay(props);
 
   return (
@@ -160,7 +166,7 @@ export function WebRelayCard(props: RelayProps) {
                 size="sm"
                 shape="pill"
                 isSelected={unattended}
-                isDisabled={disabled}
+                isDisabled={unattendedDisabled}
                 onChange={(enabled) => void toggleUnattended(enabled)}
               />
             </Focusable>

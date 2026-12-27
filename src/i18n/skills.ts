@@ -126,6 +126,11 @@ export function skillsMessages(text: Localize) {
       ),
     },
     feedback: {
+      installChanged: text(
+        "技能文件、安装目录或同步目标已变化或有冲突。请刷新并核对后再试。",
+        "The skill files, install location or sync targets changed or conflict with another copy. Refresh and review them before retrying.",
+        "스킬 파일, 설치 폴더 또는 동기화 대상이 변경되었거나 충돌합니다. 새로고침 후 확인하고 다시 시도하세요.",
+      ),
       syncedAll: text("{{name}} 已在全部目标同步完成", "{{name}} synced to every target", "{{name}} 모든 대상에 동기화됨"),
       syncedPartial: text(
         "{{name}} 部分同步失败：{{failed}}",

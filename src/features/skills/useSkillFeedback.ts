@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import type { Feedback } from "./components";
 
 /** A persistent failure or a newer message supersedes any pending expiry. */
@@ -18,4 +19,11 @@ export function useSkillFeedback() {
   }
 
   return { feedback, flash };
+}
+
+export function skillErrorText(error: unknown, t: TFunction) {
+  if (error && typeof error === "object" && "code" in error && error.code === "stale_install") {
+    return t("skills.feedback.installChanged");
+  }
+  return error instanceof Error ? error.message : String(error);
 }

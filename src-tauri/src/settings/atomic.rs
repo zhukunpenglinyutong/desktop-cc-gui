@@ -15,6 +15,18 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
 }
 
 pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
+    publish_staged(target, content, |tmp| {
+        std::fs::rename(tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
+    })
+}
+
+/// Stage private bytes before the caller's final conflict check and rename.
+/// The callback consumes the staged file on success.
+pub(crate) fn publish_staged(
+    target: &std::path::Path,
+    content: &str,
+    publish: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
     let dir = target
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -24,9 +36,7 @@ pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, target, content).and_then(|()| {
-        std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
-    });
+    let result = write_staged(&tmp, target, content).and_then(|()| publish(&tmp));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

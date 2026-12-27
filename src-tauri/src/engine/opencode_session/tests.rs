@@ -3,6 +3,7 @@ use crate::engine::{registry::ChildEntry, ProcessRegistry};
 use crate::event_sink::EventSink;
 use std::sync::Mutex as StdMutex;
 mod mock_server;
+mod submission;
 use mock_server::*;
 struct CollectingEmitter(StdMutex<Vec<String>>);
 impl crate::event_sink::Emit for CollectingEmitter {

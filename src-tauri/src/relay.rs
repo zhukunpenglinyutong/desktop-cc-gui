@@ -85,9 +85,9 @@ pub struct RelayInfo {
 
 /// `https://host` → `wss://host/agent?key=…`, `http://host` → `ws://…`.
 fn agent_url(base: &str, key: &str) -> Result<String, String> {
-    let base = base.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("relay address is empty".into());
+    let base = base.trim();
+    if base.is_empty() || base.ends_with("://") || key.trim().is_empty() {
+        return Err("relay address and key are required".into());
     }
     let ws = if let Some(rest) = base.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -95,9 +95,21 @@ fn agent_url(base: &str, key: &str) -> Result<String, String> {
         format!("ws://{rest}")
     } else if base.starts_with("ws://") || base.starts_with("wss://") {
         base.to_string()
+    } else if base.contains("://") {
+        return Err("invalid relay scheme".into());
     } else {
         format!("wss://{base}")
     };
+    let parsed = reqwest::Url::parse(&ws).map_err(|_| "invalid relay address")?;
+    if parsed.host().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("invalid relay address".into());
+    }
+    let ws = ws.trim_end_matches('/');
     Ok(format!("{ws}/agent?key={}", urlencode(key)))
 }
 
@@ -136,11 +148,44 @@ pub fn autostart_target(settings: &crate::settings::AppSettings) -> Option<(Stri
     Some((url.to_string(), key.to_string()))
 }
 
-/// Write the 无人值守 marker. Caller must hold
-/// `crate::settings::settings_write_lock()`.
-fn persist_relay_unattended(enabled: bool) -> Result<Option<String>, String> {
-    let mut settings = crate::settings::read_settings()?;
+#[derive(serde::Deserialize)]
+pub(crate) struct RelayTarget {
+    url: String,
+    key: String,
+}
+
+fn set_unattended(
+    settings: &mut crate::settings::AppSettings,
+    enabled: bool,
+    target: Option<RelayTarget>,
+) -> Result<(), String> {
+    if enabled {
+        // Older callers use the already committed pair. The WAN editor
+        // supplies both fields together, even while another relay is live.
+        if let Some(target) = target {
+            let url = target.url.trim();
+            let key = target.key.trim();
+            agent_url(url, key)?;
+            settings.web_relay_url = Some(url.into());
+            settings.web_relay_key = Some(key.into());
+        } else {
+            agent_url(
+                settings.web_relay_url.as_deref().unwrap_or_default(),
+                settings.web_relay_key.as_deref().unwrap_or_default(),
+            )?;
+        }
+    }
     settings.web_relay_unattended = Some(enabled);
+    Ok(())
+}
+
+/// Caller holds settings_write_lock for the entire read, validate and commit.
+fn persist_relay_unattended(
+    enabled: bool,
+    target: Option<RelayTarget>,
+) -> Result<Option<String>, String> {
+    let mut settings = crate::settings::read_settings()?;
+    set_unattended(&mut settings, enabled, target)?;
     crate::settings::persist_settings_committed(&mut settings)
 }
 
@@ -225,15 +270,17 @@ pub async fn web_relay_start(
     Ok(info)
 }
 
-/// 无人值守 switch (设置 → 远程访问 → 外网访问). On writes the autostart marker —
-/// the card then dials the tunnel right away through `web_relay_start`, so this
-/// command stays a settings write. Off only clears the marker: dropping the
-/// current tunnel is the relay button's job, not this one's.
+/// Save restart intent and its destination together. The WAN card can cancel
+/// the immediate dial on navigation without leaving an old target enabled.
 #[tauri::command]
-pub fn web_relay_unattended_set(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+pub(crate) fn web_relay_unattended_set(
+    app: tauri::AppHandle,
+    enabled: bool,
+    target: Option<RelayTarget>,
+) -> Result<(), String> {
     let warning = {
         let _guard = crate::settings::settings_write_lock();
-        persist_relay_unattended(enabled)?
+        persist_relay_unattended(enabled, target)?
     };
     if let Some(warning) = warning {
         eprintln!("[relay] settings committed with warning: {warning}");
@@ -252,7 +299,7 @@ pub fn web_relay_stop(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
     let warning = {
         let _guard = crate::settings::settings_write_lock();
-        persist_relay_unattended(false)?
+        persist_relay_unattended(false, None)?
     };
     if let Some(running) = state.relay.inner.lock().take() {
         let _ = running.stop.send(true);

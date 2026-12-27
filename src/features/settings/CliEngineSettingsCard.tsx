@@ -138,11 +138,11 @@ function OfficialRow({
   const { t, engine, officialActive, busy, activate } = cli;
   // Official files stay live regardless of which in-app channel is the
   // engine default, so the editor is never gated on 官方配置 being current.
-  const editButton = (
+  const editButton = (!isWeb || engine === "pi" || engine === "omp") && (
     <Button
       variant="secondary"
       size="small"
-      disabled={busy}
+      disabled={busy || !cli.enabled}
       onClick={onEdit}
     >
       {t("settings.cliEdit")}

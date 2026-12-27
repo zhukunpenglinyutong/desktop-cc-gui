@@ -13,7 +13,10 @@ export function saveAccessSettings(patch: Partial<AppSettings>, isCurrent = () =
     const latest = await ipc.refreshAppSettings();
     if (!isCurrent()) return;
     const next = { ...latest, ...patch };
-    await ipc.updateAppSettings(next);
+    // Only these explicit edits may change the backend-owned WAN settings.
+    if ("webAuthEnabled" in patch) await ipc.updateAppSettings(next, "pairing");
+    else if ("webRelayUrl" in patch) await ipc.updateAppSettings(next, "relayTarget");
+    else await ipc.updateAppSettings(next);
     return next;
   });
 }

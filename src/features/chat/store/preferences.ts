@@ -7,6 +7,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { patchSession } from "./stream";
+import { nextCatalogRevision } from "./selection-persistence";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings, updateSettings } from "@/features/settings/settings-write";
 import type { ChatStore } from "./types";
@@ -73,9 +74,16 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
       const active = get().active;
       try {
         if (active?.engine === engine && active.sessionId) {
+          const requested = nextCatalogRevision();
           await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
           const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          patchSession(set, key, { activeProvider: providerId });
+          const current = get();
+          if (current.archivedSessionKeys[key] ||
+              (current.bySession[key]?.providerChoice?.requested ?? 0) > requested) return;
+          patchSession(set, key, {
+            activeProvider: providerId,
+            providerChoice: { requested, committed: nextCatalogRevision() },
+          });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
           await ipc.setCurrentProvider(engine, providerId);

@@ -133,7 +133,7 @@ it("prevents overlapping exports or a competing relay dial during deployment", a
   await act(async () => deploy.resolve({ url: "https://new.example", key: "new", accountName: "mock" }));
   expect(pickSavePath).not.toHaveBeenCalled();
   expect(ipc.webRelayStart).not.toHaveBeenCalled();
-  expect(ipc.updateAppSettings).toHaveBeenCalledWith(expect.objectContaining({ webRelayKey: "new" }));
+  expect(ipc.updateAppSettings).toHaveBeenCalledWith(expect.objectContaining({ webRelayKey: "new" }), "relayTarget");
   expect(input("Cloudflare API Token").value).toBe("");
 });
 
@@ -197,7 +197,7 @@ it("finishes saving the one-time key for an explicit deployment even after closi
   await show(null);
   await act(async () => deployment.resolve({ url: "https://example.test", key: "fresh" }));
   expect(ipc.updateAppSettings).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ webRelayKey: "fresh" }),
+    expect.objectContaining({ webRelayKey: "fresh" }), "relayTarget",
   );
   expect(ipc.webRelayStart).not.toHaveBeenCalled();
 });
@@ -211,7 +211,7 @@ it("never overwrites a later deployment after reopening the page", async () => {
   await deployFromPane();
   await act(async () => old.resolve({ url: "https://old.test", key: "first" }));
   expect(ipc.updateAppSettings).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({ webRelayKey: "second" }),
+    expect.objectContaining({ webRelayKey: "second" }), "relayTarget",
   );
 });
 
@@ -249,6 +249,7 @@ it("waits for an earlier editor and merges proxy changes into a fresh settings r
   ipc.refreshAppSettings.mockResolvedValue({ webAuthEnabled: true, webAuthKey: "fresh" });
   await act(async () => first.resolve());
   expect(pendingWrites).toBe(1);
+  expect(ipc.updateAppSettings).toHaveBeenNthCalledWith(1, expect.objectContaining({ webAuthEnabled: true }), "pairing");
   expect(ipc.updateAppSettings).toHaveBeenCalledTimes(2);
   expect(ipc.updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({
     webAuthEnabled: true,
@@ -305,7 +306,7 @@ it("queues native relay persistence behind an older deployment save already in f
   const startsBeforeWrite = ipc.webRelayStart.mock.calls.length;
   await act(async () => read.resolve({}));
   expect(startsBeforeWrite).toBe(0);
-  expect(ipc.updateAppSettings).toHaveBeenCalledWith(expect.objectContaining({ webRelayKey: "first" }));
+  expect(ipc.updateAppSettings).toHaveBeenCalledWith(expect.objectContaining({ webRelayKey: "first" }), "relayTarget");
   expect(ipc.webRelayStart).toHaveBeenCalledExactlyOnceWith("https://new.test", "second");
   expect(ipc.updateAppSettings.mock.invocationCallOrder[0]).toBeLessThan(
     ipc.webRelayStart.mock.invocationCallOrder[0],
