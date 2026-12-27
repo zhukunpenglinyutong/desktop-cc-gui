@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useFilesStore } from "@/features/files/store";
+import { useFilesStore, type ScopedChatFileLink } from "@/features/files/store";
 import { resolveFilePath } from "@/lib/fileLinks";
 import { resolveChatFileLink } from "./file-link-resolution";
 
@@ -17,6 +17,10 @@ export function openChatFilePath(rawPath: string, workspacePath: string): void {
     if (!path) return;
     void useFilesStore.getState().openFile(path);
   });
+}
+
+export function openChatLocalFile(source: ScopedChatFileLink): Promise<void> {
+  return useFilesStore.getState().openScopedChatFile(source);
 }
 
 /** Opener bound to one session workspace, handed down to the tool chips. */

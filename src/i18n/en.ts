@@ -531,6 +531,7 @@ export const en: Messages = {
     effortXhigh: "xhigh",
     effortMax: "max",
     effortUltra: "ultra",
+    scopedFileUnavailable: "This file isn’t available in this local conversation’s workspace.",
     effortFaster: "Faster",
     effortSmarter: "Smarter",
     proxyOn: "Proxy: on - click to turn off",

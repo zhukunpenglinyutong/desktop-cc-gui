@@ -44,7 +44,8 @@ import {
   markdownImageCache,
 } from "./markdown-image-source";
 import { transformMarkdownUrl } from "./markdown-url";
-import { openChatFilePath } from "@/features/chat/open-chat-file";
+import { openChatFilePath, openChatLocalFile } from "@/features/chat/open-chat-file";
+import type { ScopedChatFileLink } from "@/features/files/store";
 import {
   decodeFileLink,
   isFileLinkUrl,
@@ -165,7 +166,45 @@ function FileLink({
   );
 }
 
+type LocalFileSession = Omit<ScopedChatFileLink, "uri">;
+type UrlTransform = NonNullable<ComponentProps<typeof ReactMarkdown>["urlTransform"]>;
+
+/** The URI stays in the click closure, never in the DOM's href or src. */
+function ScopedFileButton({ uri, session, children }: {
+  uri: string;
+  session: LocalFileSession;
+  children: ReactNode;
+}) {
+  const [pending, setPending] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const { t } = useTranslation();
+  return <>
+    <button
+      type="button"
+      disabled={pending}
+      className="md-file-link inline cursor-pointer text-left underline decoration-dotted underline-offset-4 focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      onClick={async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        setPending(true);
+        setFailed(false);
+        try {
+          await openChatLocalFile({ ...session, uri });
+        } catch {
+          setFailed(true);
+        } finally {
+          setPending(false);
+        }
+      }}
+    >
+      {children}
+    </button>
+    {failed && <span role="status" className="ml-1 text-text-secondary">{t("chat.scopedFileUnavailable")}</span>}
+  </>;
+}
+
 type RenderOptions = {
+  urlTransform: UrlTransform;
   remarkPlugins: PluginListProp;
   rehypePlugins: PluginListProp;
   components: Components;
@@ -181,7 +220,6 @@ const LivePart = memo(function LivePart({
     <ReactMarkdown
       {...options}
       rehypePlugins={[...rehypePlugins, part.plan.plugin]}
-      urlTransform={transformMarkdownUrl}
     >
       {part.source}
     </ReactMarkdown>
@@ -197,6 +235,7 @@ const MarkdownChunk = memo(function MarkdownChunk({
   remarkPlugins,
   rehypePlugins,
   components,
+  urlTransform,
 }: RenderOptions & { text: string; builtInOnly: boolean; growing: boolean }) {
   const fence = builtInOnly && text.length > PROGRESSIVE_MARKDOWN_FROM ? readLongFence(text) : undefined;
   const direct = fence && fence.value.length >= PROGRESSIVE_MARKDOWN_FROM ? fence : undefined;
@@ -220,7 +259,7 @@ const MarkdownChunk = memo(function MarkdownChunk({
           remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
           components={components}
-          urlTransform={transformMarkdownUrl}
+          urlTransform={urlTransform}
         >
           {markdown}
         </ReactMarkdown>
@@ -380,11 +419,27 @@ export default memo(function Markdown({
   text: source,
   workspacePath,
   streaming = false,
+  localFileSession,
 }: {
   text: string;
   workspacePath: string;
   streaming?: boolean;
+  localFileSession?: LocalFileSession;
 }) {
+  const localUris = useMemo(() => new WeakMap<object, string>(), []);
+  const urlTransform = useMemo<UrlTransform>(() =>
+    !localFileSession ? transformMarkdownUrl : (url, key, node) => {
+      // Only standard local-drive link targets. Images and other protocols
+      // still use the existing URL filter. The native opener validates again.
+      if (key === "href" && node.tagName === "a") {
+        if (/^file:\/\/\/[A-Za-z]:\/[^/?\\]/i.test(url) && url.length <= 8192) {
+          localUris.set(node, url);
+          return "";
+        }
+        localUris.delete(node);
+      }
+      return transformMarkdownUrl(url);
+    }, [localFileSession, localUris]);
   const contributions = useRegistry(markdownRegistry);
   const builtInOnly = contributions.length === 0;
   // Flush a pending parse on hide. The first visible snapshot can include
@@ -502,7 +557,11 @@ export default memo(function Markdown({
       img: ({ src, alt, title }) => (
         <MarkdownImage src={src} alt={alt} title={title} workspacePath={workspacePath} />
       ),
-      a: ({ href, children }) => {
+      a: ({ href, node, children }) => {
+        const uri = node && localUris.get(node);
+        if (uri && localFileSession) {
+          return <ScopedFileButton key={uri} uri={uri} session={localFileSession}>{children}</ScopedFileButton>;
+        }
         const url = href ?? "";
         if (isFileLinkUrl(url)) {
           return (
@@ -567,7 +626,7 @@ export default memo(function Markdown({
         );
       },
     }),
-    [workspacePath, controller],
+    [workspacePath, controller, localFileSession, localUris],
   );
   // Plugin pipeline contributions (plan §4.2 #5): host defaults first, then
   // each plugin's in registration order. Plugin halves arrive as `unknown[]`
@@ -631,6 +690,7 @@ export default memo(function Markdown({
               text={chunk.text}
               builtInOnly={builtInOnly}
               growing={isGrowingTail}
+              urlTransform={urlTransform}
               remarkPlugins={remarkPlugins}
               rehypePlugins={isGrowingTail ? rehypePlugins : chunkRehypePlugins}
               components={components}
@@ -646,6 +706,7 @@ export default memo(function Markdown({
           <LivePart
             key={part.start}
             part={part}
+            urlTransform={urlTransform}
             remarkPlugins={remarkPlugins}
             rehypePlugins={rehypePlugins}
             components={components}
@@ -656,7 +717,7 @@ export default memo(function Markdown({
           remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
           components={components}
-          urlTransform={transformMarkdownUrl}
+          urlTransform={urlTransform}
         >
           {mathText}
         </MemoMarkdown>
