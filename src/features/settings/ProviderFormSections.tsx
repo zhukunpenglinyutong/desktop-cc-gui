@@ -312,9 +312,8 @@ export function ClaudeFormSections({
   form: ProviderForm;
 }) {
   const { t } = useTranslation();
-  const [jsonOpen, setJsonOpen] = useState(true);
   if (engine !== "claude") return null;
-  const { value, slots, setSlots } = form;
+  const { value } = form;
   return (
     <>
       {!isOfficialAnthropicEndpoint(value.baseUrl) && (
@@ -324,87 +323,103 @@ export function ClaudeFormSections({
         </div>
       )}
 
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-body-medium text-text-primary">
-            {t("settings.cliModelMapping")}
-          </p>
-          <FetchModelsControl
-            fetching={form.fetching}
-            error={form.fetchError}
-            count={form.fetchedModels.length}
-            disabled={!value.baseUrl.trim()}
-            onFetch={() => void form.handleFetchModels()}
-          />
-        </div>
-        <datalist id={FETCH_DATALIST_ID}>
-          {form.fetchedModels.map((model) => (
-            <option key={model} value={model} />
-          ))}
-        </datalist>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {CLAUDE_MODEL_SLOTS.map(({ slot, envKey }) => (
-            <Input
-              key={slot}
-              label={t(slotLabelKey(slot))}
-              size="small"
-              list={FETCH_DATALIST_ID}
-              placeholder={t(`${slotLabelKey(slot)}Placeholder`)}
-              value={slots[slot]}
-              onChange={(model) => {
-                setSlots((s) => ({ ...s, [slot]: model }));
-                form.updateClaudeEnv(envKey, model);
-              }}
-            />
-          ))}
-        </div>
-        <p className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliModelMappingHint")}
-        </p>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            aria-expanded={jsonOpen}
-            onClick={() => setJsonOpen((o) => !o)}
-            className="flex items-center gap-1 text-body-medium text-text-primary"
-          >
-            <ChevronDown
-              className={cx("size-3.5 transition-transform", !jsonOpen && "-rotate-90")}
-              aria-hidden
-            />
-            {t("settings.cliJsonConfig")}
-          </button>
-          <button
-            type="button"
-            onClick={form.handleFormatJson}
-            className="rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
-          >
-            {t("settings.cliFormatJson")}
-          </button>
-        </div>
-        {jsonOpen && (
-          <>
-            <p className="text-body-2-regular text-text-tertiary">
-              {t("settings.cliJsonConfigDesc")}
-            </p>
-            <TextArea
-              mono
-              rows={14}
-              spellCheck={false}
-              aria-label={t("settings.cliJsonConfig")}
-              value={value.settingsJson}
-              onChange={form.onJsonChange}
-              isInvalid={!form.jsonValid}
-              hint={form.jsonError || undefined}
-              inputClassName="whitespace-pre"
-            />
-          </>
-        )}
-      </div>
+      <ClaudeModelMapping form={form} />
+      <ClaudeJsonEditor form={form} />
     </>
+  );
+}
+
+function ClaudeModelMapping({ form }: { form: ProviderForm }) {
+  const { t } = useTranslation();
+  const { value, slots, setSlots } = form;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-body-medium text-text-primary">
+          {t("settings.cliModelMapping")}
+        </p>
+        <FetchModelsControl
+          fetching={form.fetching}
+          error={form.fetchError}
+          count={form.fetchedModels.length}
+          disabled={!value.baseUrl.trim()}
+          onFetch={() => void form.handleFetchModels()}
+        />
+      </div>
+      <datalist id={FETCH_DATALIST_ID}>
+        {form.fetchedModels.map((model) => (
+          <option key={model} value={model} />
+        ))}
+      </datalist>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {CLAUDE_MODEL_SLOTS.map(({ slot, envKey }) => (
+          <Input
+            key={slot}
+            label={t(slotLabelKey(slot))}
+            size="small"
+            list={FETCH_DATALIST_ID}
+            placeholder={t(`${slotLabelKey(slot)}Placeholder`)}
+            value={slots[slot]}
+            onChange={(model) => {
+              setSlots((s) => ({ ...s, [slot]: model }));
+              form.updateClaudeEnv(envKey, model);
+            }}
+          />
+        ))}
+      </div>
+      <p className="text-body-2-regular text-text-tertiary">
+        {t("settings.cliModelMappingHint")}
+      </p>
+    </div>
+  );
+}
+
+function ClaudeJsonEditor({ form }: { form: ProviderForm }) {
+  const { t } = useTranslation();
+  const { value } = form;
+  const [jsonOpen, setJsonOpen] = useState(true);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          aria-expanded={jsonOpen}
+          onClick={() => setJsonOpen((o) => !o)}
+          className="flex items-center gap-1 text-body-medium text-text-primary"
+        >
+          <ChevronDown
+            className={cx("size-3.5 transition-transform", !jsonOpen && "-rotate-90")}
+            aria-hidden
+          />
+          {t("settings.cliJsonConfig")}
+        </button>
+        <button
+          type="button"
+          onClick={form.handleFormatJson}
+          className="rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
+        >
+          {t("settings.cliFormatJson")}
+        </button>
+      </div>
+      {jsonOpen && (
+        <>
+          <p className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliJsonConfigDesc")}
+          </p>
+          <TextArea
+            mono
+            rows={14}
+            spellCheck={false}
+            aria-label={t("settings.cliJsonConfig")}
+            value={value.settingsJson}
+            onChange={form.onJsonChange}
+            isInvalid={!form.jsonValid}
+            hint={form.jsonError || undefined}
+            inputClassName="whitespace-pre"
+          />
+        </>
+      )}
+    </div>
   );
 }
 

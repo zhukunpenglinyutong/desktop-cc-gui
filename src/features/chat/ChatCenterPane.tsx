@@ -1,4 +1,6 @@
 import { lazy, Suspense, useCallback, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { useFilesStore } from "@/features/files/store";
 import { centerTabRegistry, pluginIdFromRegistryKey, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -135,30 +137,8 @@ export function centerSurfaces(input: {
   };
 }
 
-/** Center tab content: the chat conversation, open file editors, and the
- * changes diff, stacked so only the active surface is visible. */
-export function ChatCenterPane({
-  active,
-  engines,
-  workspaces,
-  startNewChat,
-  composerInputRef,
-  openFiles,
-  activeFilePath,
-  browserTabs,
-  activeBrowserId,
-  pluginTabs,
-  activePluginTabId,
-  pluginHubOpen,
-  pluginHubActive,
-  missionOpen,
-  missionActive,
-  notesOpen,
-  notesActive,
-  diffView,
-  diffStatus,
-  closeDiff,
-}: {  active: ActiveSession | null;
+interface ChatCenterProps {
+  active: ActiveSession | null;
   engines: EngineInfo[];
   workspaces: Workspace[];
   startNewChat: (workspacePath: string) => void;
@@ -185,13 +165,18 @@ export function ChatCenterPane({
   diffView: { workspacePath: string; target: DiffTarget } | null;
   diffStatus: GitStatus | undefined;
   closeDiff: () => void;
-}) {
-  // 原生 nav/title events → store, mounted once while this pane lives.
-  useBrowserNavSync();
+}
+
+interface SurfaceProps {
+  pane: ChatCenterProps;
+  surfaces: ReturnType<typeof centerSurfaces>;
+}
+
+function useCreatorChat({ active, workspaces, composerInputRef }: ChatCenterProps) {
   // 插件中心「创建插件」：开一个新会话并把内置 skill 的调用预填进输入框
   // （skill 由 Rust 侧装进各引擎的 skills 根，见 creator-chat.ts）。聚焦只能在
   // 这里做——composerInputRef 归本层所有。
-  const handleCreatePluginChat = useCallback(() => {
+  return useCallback(() => {
     const workspace = creatorChatWorkspace(active, workspaces);
     if (!workspace) return;
     startCreatorChat(workspace.path);
@@ -199,33 +184,21 @@ export function ChatCenterPane({
     // 浏览器忽略，交给等待可见的助手（详见 focus-composer.ts）。
     focusComposerWhenVisible(composerInputRef);
   }, [active, workspaces, composerInputRef]);
-  const surfaces = centerSurfaces({
-    activeFilePath,
-    activeBrowserId,
+}
+
+function DocumentSurfaces({ pane, surfaces }: SurfaceProps) {
+  const {
+    openFiles, activeFilePath, browserTabs, activeBrowserId, pluginTabs,
     activePluginTabId,
-    pluginHubActive,
-    missionActive,
-    notesActive,
-    diffOpen: diffView !== null,
-  });
+  } = pane;
+  const editorKeys = useFilesStore(useShallow((s) => openFiles.map((path) => s.fileStates[path]?.editorId ?? path)));
   return (
     <>
-      <Surface visible={surfaces.chat}>
-        <TimelineVisibleContext.Provider value={surfaces.chat}>
-          <SplitLayout
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-          />
-        </TimelineVisibleContext.Provider>
-      </Surface>
-
       {openFiles.length > 0 && (
         <Surface visible={surfaces.editor}>
           <Suspense fallback={<CenteredSpinner />}>
-            {openFiles.map((path) => (
-              <SurfaceItem key={path} active={path === activeFilePath}>
+            {openFiles.map((path, index) => (
+              <SurfaceItem key={editorKeys[index]} active={path === activeFilePath}>
                 <EditorPane path={path} />
               </SurfaceItem>
             ))}
@@ -254,7 +227,17 @@ export function ChatCenterPane({
           ))}
         </Surface>
       )}
+    </>
+  );
+}
 
+function WorkspaceSurfaces({ pane, surfaces }: SurfaceProps) {
+  const {
+    workspaces, pluginHubOpen, missionOpen, notesOpen, diffView, diffStatus, closeDiff,
+  } = pane;
+  const handleCreatePluginChat = useCreatorChat(pane);
+  return (
+    <>
       {/* 插件 hub（原生单实例页签）：商店/已安装管理，页签关闭后保持挂载。 */}
       {pluginHubOpen && (
         <Surface visible={surfaces.hub}>
@@ -296,6 +279,43 @@ export function ChatCenterPane({
           />
         </div>
       )}
+    </>
+  );
+}
+
+/** Center tab content: the chat conversation, open file editors, and the
+ * changes diff, stacked so only the active surface is visible. */
+export function ChatCenterPane(pane: ChatCenterProps) {
+  const {
+    active, engines, workspaces, startNewChat, activeFilePath, activeBrowserId, activePluginTabId,
+    pluginHubActive, missionActive, notesActive, diffView,
+  } = pane;
+  // 原生 nav/title events → store, mounted once while this pane lives.
+  useBrowserNavSync();
+  const surfaces = centerSurfaces({
+    activeFilePath,
+    activeBrowserId,
+    activePluginTabId,
+    pluginHubActive,
+    missionActive,
+    notesActive,
+    diffOpen: diffView !== null,
+  });
+  return (
+    <>
+      <Surface visible={surfaces.chat}>
+        <TimelineVisibleContext.Provider value={surfaces.chat}>
+          <SplitLayout
+            active={active}
+            engines={engines}
+            workspaces={workspaces}
+            startNewChat={startNewChat}
+          />
+        </TimelineVisibleContext.Provider>
+      </Surface>
+
+      <DocumentSurfaces pane={pane} surfaces={surfaces} />
+      <WorkspaceSurfaces pane={pane} surfaces={surfaces} />
     </>
   );
 }

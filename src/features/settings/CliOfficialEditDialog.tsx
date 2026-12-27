@@ -31,27 +31,17 @@ function jsonErrorOf(format: string, content: string): string | null {
 }
 
 export function CliOfficialEditDialog({ cli }: { cli: CliConfigState }) {
-  const { t, engine, officialEditing, setOfficialEditing, saveOfficialConfig, busy } = cli;
+  if (!cli.officialEditing) return null;
+  // Mount a fresh set of panes synchronously for each engine and reopen.
+  return <OfficialEditor key={cli.engine} cli={cli} />;
+}
+
+function useOfficialFiles(engine: CliConfigState["engine"]) {
   const [files, setFiles] = useState<OfficialConfigFile[] | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [loadError, setLoadError] = useState("");
-  const [saveError, setSaveError] = useState("");
-
-  // Adjust state during render (React's recommended pattern): a changed edit
-  // target — dialog reopened or another engine picked — restarts from fresh
-  // panes without the stale flash a reset effect would paint after commit.
-  const editTarget = officialEditing ? engine : null;
-  const [prevEditTarget, setPrevEditTarget] = useState(editTarget);
-  if (editTarget !== prevEditTarget) {
-    setPrevEditTarget(editTarget);
-    setFiles(null);
-    setDrafts({});
-    setLoadError("");
-    setSaveError("");
-  }
 
   useEffect(() => {
-    if (!officialEditing) return;
     let cancelled = false;
     ipc
       .officialConfigRead(engine)
@@ -62,7 +52,10 @@ export function CliOfficialEditDialog({ cli }: { cli: CliConfigState }) {
         // the must-be-an-object validation.
         setDrafts(
           Object.fromEntries(
-            read.map((f) => [f.path, f.exists || f.content ? f.content : "{\n}\n"]),
+            read.map((file) => {
+              const emptyJson = file.format === "json" && !file.exists && !file.content;
+              return [file.path, emptyJson ? "{\n}\n" : file.content];
+            }),
           ),
         );
       })
@@ -72,31 +65,82 @@ export function CliOfficialEditDialog({ cli }: { cli: CliConfigState }) {
     return () => {
       cancelled = true;
     };
-  }, [officialEditing, engine]);
+  }, [engine]);
+  return { files, drafts, setDrafts, loadError };
+}
 
-  if (!officialEditing) return null;
-
-  const invalid = (files ?? []).some((f) => jsonErrorOf(f.format, drafts[f.path] ?? "") != null);
-
-  const formatJson = (path: string) => {
-    try {
-      const parsed: unknown = JSON.parse(drafts[path] ?? "");
-      setDrafts((d) => ({ ...d, [path]: JSON.stringify(parsed, null, 2) + "\n" }));
-    } catch {
-      // Malformed JSON stays as typed; the per-pane hint already flags it.
-    }
+function OfficialFilePane({
+  file, draft, multiple, onChange, t,
+}: {
+  file: OfficialConfigFile;
+  draft: string;
+  multiple: boolean;
+  onChange: (content: string) => void;
+  t: CliConfigState["t"];
+}) {
+  const jsonError = jsonErrorOf(file.format, draft);
+  const formatJson = () => {
+    if (jsonError) return;
+    onChange(JSON.stringify(JSON.parse(draft), null, 2) + "\n");
   };
+  return (
+    <div key={file.path} className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <code className="min-w-0 flex-1 truncate font-mono text-body-2-regular text-text-secondary">
+          {file.path}
+        </code>
+        {file.format === "json" && (
+          <button
+            type="button"
+            onClick={formatJson}
+            className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
+          >
+            {t("settings.cliFormatJson")}
+          </button>
+        )}
+      </div>
+      <TextArea
+        mono
+        rows={file.format === "json" && multiple ? 6 : 12}
+        spellCheck={false}
+        aria-label={file.path}
+        value={draft}
+        onChange={onChange}
+        isInvalid={jsonError != null}
+        hint={
+          jsonError === "object"
+            ? t("settings.cliOfficialEditJsonObject")
+            : jsonError
+              ? t("settings.cliOfficialEditJsonInvalid")
+              : undefined
+        }
+        inputClassName="whitespace-pre"
+      />
+    </div>
+  );
+}
+
+function OfficialEditor({ cli }: { cli: CliConfigState }) {
+  const { t, engine, setOfficialEditing, saveOfficialConfig, busy } = cli;
+  const { files, drafts, setDrafts, loadError } = useOfficialFiles(engine);
+  const [saveError, setSaveError] = useState("");
+  const invalid = (files ?? []).some((f) => jsonErrorOf(f.format, drafts[f.path] ?? "") != null);
 
   const save = async () => {
     setSaveError("");
-    const error = await saveOfficialConfig(
-      (files ?? []).map((f) => ({ path: f.path, content: drafts[f.path] ?? "" })),
-    );
+    // A CLI may have rotated its login while the user edited the adjacent
+    // TOML pane. Do not write an unchanged file from the original snapshot.
+    const changes = (files ?? [])
+      .filter(file => !file.exists || drafts[file.path] !== file.content)
+      .map(file => ({ path: file.path, content: drafts[file.path] ?? "" }));
+    if (changes.length === 0) return setOfficialEditing(false);
+    const error = await saveOfficialConfig(changes);
     if (error) setSaveError(error);
   };
 
   return (
     <ModalShell
+      label={t("settings.cliOfficialEditTitle", { name: CLI_DISPLAY_NAMES[engine] })}
       onClose={() => setOfficialEditing(false)}
       className="max-h-[calc(100vh-48px)] w-[640px] max-w-[calc(100vw-32px)] overflow-y-auto p-6"
     >
@@ -122,47 +166,16 @@ export function CliOfficialEditDialog({ cli }: { cli: CliConfigState }) {
         {!files && !loadError && (
           <p className="text-body-2-regular text-text-tertiary">{t("common.loading")}</p>
         )}
-        {files?.map((file) => {
-          const draft = drafts[file.path] ?? "";
-          const jsonError = jsonErrorOf(file.format, draft);
-          return (
-            <div key={file.path} className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-2">
-                <code className="min-w-0 flex-1 truncate font-mono text-body-2-regular text-text-secondary">
-                  {file.path}
-                </code>
-                {file.format === "json" && (
-                  <button
-                    type="button"
-                    onClick={() => formatJson(file.path)}
-                    className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
-                  >
-                    {t("settings.cliFormatJson")}
-                  </button>
-                )}
-              </div>
-              <TextArea
-                mono
-                rows={file.format === "json" && files.length > 1 ? 6 : 12}
-                spellCheck={false}
-                aria-label={file.path}
-                value={draft}
-                onChange={(content) =>
-                  setDrafts((d) => ({ ...d, [file.path]: content }))
-                }
-                isInvalid={jsonError != null}
-                hint={
-                  jsonError === "object"
-                    ? t("settings.cliOfficialEditJsonObject")
-                    : jsonError
-                      ? t("settings.cliOfficialEditJsonInvalid")
-                      : undefined
-                }
-                inputClassName="whitespace-pre"
-              />
-            </div>
-          );
-        })}
+        {files?.map((file) => (
+          <OfficialFilePane
+            key={file.path}
+            file={file}
+            draft={drafts[file.path] ?? ""}
+            multiple={files.length > 1}
+            onChange={(content) => setDrafts((d) => ({ ...d, [file.path]: content }))}
+            t={t}
+          />
+        ))}
         {saveError && <p className="text-body-2-regular text-text-error-primary">{saveError}</p>}
       </div>
 

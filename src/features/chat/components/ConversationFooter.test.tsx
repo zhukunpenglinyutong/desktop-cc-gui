@@ -181,6 +181,19 @@ describe("ConversationFooter 自动压缩续接", () => {
 });
 
 describe("ConversationFooter 压缩状态按会话隔离", () => {
+  it("does not start a second manual compaction before React commits the busy state", async () => {
+    const pending = Promise.withResolvers<void>();
+    const compact = vi.fn(() => pending.promise);
+    useChatStore.setState({ compactContext: compact as never });
+    await act(async () => {
+      root.render(<ConversationFooter {...footerProps()} active={TAB_B} />);
+    });
+    const click = statusBarProps.current?.onCompactContext as () => void;
+    act(() => { click(); click(); });
+    await act(async () => pending.resolve());
+    expect(compact).toHaveBeenCalledExactlyOnceWith(KEY_B, { trigger: "manual" });
+  });
+
   it("A 压缩进行中切到 B：B 的压缩按钮可用，切回 A 仍显示压缩中", async () => {
     const deferredA = Promise.withResolvers<void>();
     const compactSpy = vi.fn((key: string) =>
@@ -219,6 +232,8 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
       deferredA.resolve();
       await deferredA.promise;
     });
+    // Returning to A must not arm a second automatic request at the same usage.
+    expect(compactSpy.mock.calls.filter(([key]) => key === KEY_A)).toHaveLength(1);
     expect(statusBarProps.current?.compacting).toBe(false);
   });
 

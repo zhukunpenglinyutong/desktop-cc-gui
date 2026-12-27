@@ -79,3 +79,16 @@ describe("AnalyticsSetting", () => {
     expect(mocks.get).not.toHaveBeenCalled();
   });
 });
+
+it("does not display an uncommitted opt-out after repeated clicks and a failed save", async () => {
+  const first = Promise.withResolvers<void>();
+  mocks.set.mockReturnValueOnce(first.promise).mockRejectedValue(new Error("disk full"));
+  await render();
+  await act(async () => toggle().click());
+  await act(async () => toggle().click());
+  await act(async () => first.reject(new Error("disk full")));
+  expect(toggle().checked).toBe(true);
+  expect(mocks.set).toHaveBeenCalledExactlyOnceWith(false);
+  expect(toggle().disabled).toBe(false);
+  expect(container.querySelector('[role="alert"]')).toBeTruthy();
+});

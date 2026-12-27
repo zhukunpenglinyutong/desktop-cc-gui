@@ -110,6 +110,50 @@ export function gazeAngles(c: AvatarConfig, _phase: number, rig: FaceRig, wander
   return [x * .68 * travel + rig.lookX / 180, y * .62 * travel + rig.lookY / 180];
 }
 
+type EyePoint = (x: number, y: number) => [number, number];
+
+function traceAlienEye(ctx: CanvasRenderingContext2D, eyePoint: EyePoint, w: number, h: number, smile: number) {
+  // Two tapered lids form a slanted almond lens, wrapped onto the same surface.
+  for (let edge = 0; edge < 2; edge++) {
+    for (let i = 0; i <= 24; i++) {
+      const t = edge === 0 ? i / 24 : 1 - i / 24;
+      const x = -w + t * w * 2;
+      const arch = 4 * t * (1 - t);
+      const upper = -h * arch;
+      const lower = h * arch * (1 - 2 * smile) + smile * 4 * arch;
+      const point = eyePoint(x, edge === 0 ? upper : lower);
+      if (!edge && !i) ctx.moveTo(...point); else ctx.lineTo(...point);
+    }
+  }
+}
+
+function traceRoundedEye(ctx: CanvasRenderingContext2D, eyePoint: EyePoint, w: number, h: number, smile: number, lidRadius: number) {
+  const radius = Math.min(w, h);
+  // Morph a vertical capsule into a bent horizontal capsule. Sample both
+  // the round caps and connecting edges so the lid keeps a curved middle.
+  const vertex = (corner: number, a: number) => {
+    const direction = corner === 0 || corner === 3 ? 1 : -1;
+    return [
+      direction * (w - radius) + Math.cos(a) * radius,
+      (corner < 2 ? 1 : -1) * (h - radius) + Math.sin(a) * radius,
+      direction * (w - lidRadius) + Math.cos(a) * lidRadius,
+      Math.sin(a) * lidRadius,
+    ];
+  };
+  let first = true;
+  const plot = ([x, y, lidX, lidY]: number[]) => {
+    const smileY = lidY - h * .6 * (1 - (lidX / w) ** 2);
+    const point = eyePoint(x * (1 - smile) + lidX * smile, y * (1 - smile) + smileY * smile);
+    if (first) { ctx.moveTo(...point); first = false; } else ctx.lineTo(...point);
+  };
+  for (let corner = 0; corner < 4; corner++) {
+    for (let step = 0; step <= 10; step++) plot(vertex(corner, (corner + step / 10) * Math.PI / 2));
+    const end = vertex(corner, (corner + 1) * Math.PI / 2);
+    const next = vertex((corner + 1) % 4, (corner + 1) * Math.PI / 2);
+    for (let step = 1; step <= 8; step++) plot(end.map((value, i) => value + (next[i] - value) * step / 8));
+  }
+}
+
 export function drawFace(ctx: CanvasRenderingContext2D, c: AvatarConfig, _phase: number, rig: FaceRig, angles?: [number, number], cssSize = 200, bodyYaw = 0) {
   const [yaw, pitch] = angles ?? gazeAngles(c, _phase, rig);
   const tilt = c.eyeTilt * Math.PI / 180 + rig.headTilt + yaw * pitch * .8;
@@ -133,46 +177,12 @@ export function drawFace(ctx: CanvasRenderingContext2D, c: AvatarConfig, _phase:
     const w = alien ? Math.min(c.eyeSize * 1.06 * (rig.width / .45) ** .25, c.eyeGap * .43) : c.eyeSize * rig.width;
     const angle = (side === -1 ? rig.leftAngle : rig.rightAngle) + (alien ? .08 - side * .4 : 0);
     const eyePoint = (x: number, y: number) => project(center + x * Math.cos(angle) - y * Math.sin(angle), (alien ? -9 : 0) + x * Math.sin(angle) + y * Math.cos(angle));
-    const radius = Math.min(w, h);
     ctx.beginPath();
     if (alien) {
-      // Two tapered lids form a slanted almond lens, wrapped onto the same surface.
-      for (let edge = 0; edge < 2; edge++) {
-        for (let i = 0; i <= 24; i++) {
-          const t = edge === 0 ? i / 24 : 1 - i / 24;
-          const x = -w + t * w * 2;
-          const arch = 4 * t * (1 - t);
-          const upper = -h * arch;
-          const lower = h * arch * (1 - 2 * rig.smile) + rig.smile * 4 * arch;
-          const point = eyePoint(x, edge === 0 ? upper : lower);
-          if (!edge && !i) ctx.moveTo(...point); else ctx.lineTo(...point);
-        }
-      }
+      traceAlienEye(ctx, eyePoint, w, h, rig.smile);
     } else {
-      // Morph a vertical capsule into a bent horizontal capsule. Sample both
-      // the round caps and connecting edges so the lid keeps a curved middle.
       const lidRadius = Math.min(w, Math.max(minimumLid, c.eyeSize * .16));
-      const vertex = (corner: number, a: number) => {
-        const direction = corner === 0 || corner === 3 ? 1 : -1;
-        return [
-          direction * (w - radius) + Math.cos(a) * radius,
-          (corner < 2 ? 1 : -1) * (h - radius) + Math.sin(a) * radius,
-          direction * (w - lidRadius) + Math.cos(a) * lidRadius,
-          Math.sin(a) * lidRadius,
-        ];
-      };
-      let first = true;
-      const plot = ([x, y, lidX, lidY]: number[]) => {
-        const smileY = lidY - h * .6 * (1 - (lidX / w) ** 2);
-        const point = eyePoint(x * (1 - rig.smile) + lidX * rig.smile, y * (1 - rig.smile) + smileY * rig.smile);
-        if (first) { ctx.moveTo(...point); first = false; } else ctx.lineTo(...point);
-      };
-      for (let corner = 0; corner < 4; corner++) {
-        for (let step = 0; step <= 10; step++) plot(vertex(corner, (corner + step / 10) * Math.PI / 2));
-        const end = vertex(corner, (corner + 1) * Math.PI / 2);
-        const next = vertex((corner + 1) % 4, (corner + 1) * Math.PI / 2);
-        for (let step = 1; step <= 8; step++) plot(end.map((value, i) => value + (next[i] - value) * step / 8));
-      }
+      traceRoundedEye(ctx, eyePoint, w, h, rig.smile, lidRadius);
     }
     ctx.closePath(); ctx.fill();
 

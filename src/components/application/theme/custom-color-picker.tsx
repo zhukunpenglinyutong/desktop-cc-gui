@@ -2,7 +2,7 @@
 
 import {
   useCallback,
-  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -114,7 +114,7 @@ export interface CustomColorPickerProps {
   className?: string;
 }
 
-export function CustomColorPicker({ value, onChange, className }: CustomColorPickerProps) {
+function useColorDraft({ value, onChange }: CustomColorPickerProps) {
   const [hsv, setHsv] = useState<Hsv>(() => hexToHsv(value) ?? { h: 259, s: 0.83, v: 1 });
   const [hexDraft, setHexDraft] = useState(() => value.toLowerCase());
   const [seenValue, setSeenValue] = useState(() => value.toLowerCase());
@@ -137,25 +137,45 @@ export function CustomColorPicker({ value, onChange, className }: CustomColorPic
     }
   }
 
-  const emit = useCallback(
-    (next: Hsv) => {
-      setHsv(next);
-      cancelAnimationFrame(frame.current);
-      frame.current = requestAnimationFrame(() => {
-        const hex = hsvToHex(next);
-        setLastEmitted(hex);
-        setHexDraft(hex);
-        onChange(hex);
-      });
-    },
-    [onChange],
-  );
+  // Once a different preset is committed, an earlier drag can no longer
+  // publish its pending frame. Echoes preserve the full-precision HSV state.
+  useLayoutEffect(() => () => cancelAnimationFrame(frame.current), [lastEmitted]);
 
-  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+  const publish = useCallback((next: Hsv) => {
+    const hex = hsvToHex(next);
+    setLastEmitted(hex);
+    setHexDraft(hex);
+    onChange(hex);
+  }, [onChange]);
 
+  const emit = useCallback((next: Hsv) => {
+    setHsv(next);
+    cancelAnimationFrame(frame.current);
+    frame.current = requestAnimationFrame(() => publish(next));
+  }, [publish]);
+
+  const commitHexDraft = () => {
+    const parsed = hexToHsv(hexDraft);
+    if (!parsed) {
+      setHexDraft(lastEmitted);
+      return;
+    }
+    cancelAnimationFrame(frame.current);
+    setHsv(parsed);
+    publish(parsed);
+  };
+
+  return { hsv, emit, hexDraft, setHexDraft, commitHexDraft };
+}
+
+interface TrackProps {
+  hsv: Hsv;
+  emit: (next: Hsv) => void;
+  hueColor: string;
+}
+
+function ColorField({ hsv, emit, hueColor }: TrackProps) {
   const field = useTrackDrag((x, y) => emit({ ...hsv, s: x, v: 1 - y }));
-  const rail = useTrackDrag((x) => emit({ ...hsv, h: Math.min(x * 360, 359.9) }));
-
   const onFieldKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 0.1 : 0.02;
     const moves: Record<string, Partial<Hsv>> = {
@@ -169,82 +189,81 @@ export function CustomColorPicker({ value, onChange, className }: CustomColorPic
     event.preventDefault();
     emit({ ...hsv, ...move });
   };
+  const current = hsvToHex(hsv);
+  return (
+    <div
+      {...field}
+      role="slider"
+      tabIndex={0}
+      aria-label="Saturation and brightness"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(hsv.v * 100)}
+      aria-valuetext={`saturation ${Math.round(hsv.s * 100)}%, brightness ${Math.round(hsv.v * 100)}%`}
+      onKeyDown={onFieldKeyDown}
+      className="relative aspect-[3/2] w-full cursor-crosshair touch-none rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:ring-offset-2"
+      style={{
+        background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${hueColor})`,
+        backgroundBlendMode: "normal",
+      }}
+    >
+      <span aria-hidden className="pointer-events-none absolute inset-0 rounded-2xl shadow-[inset_0_0_0_1px_rgb(0_0_0/0.06),inset_0_1px_0_rgb(255_255_255/0.12)]" />
+      <span
+        aria-hidden
+        className={THUMB}
+        style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%`, background: current }}
+      />
+    </div>
+  );
+}
 
+function HueRail({ hsv, emit, hueColor }: TrackProps) {
+  const rail = useTrackDrag((x) => emit({ ...hsv, h: Math.min(x * 360, 359.9) }));
   const onRailKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const step = event.shiftKey ? 15 : 3;
-    const delta = event.key === "ArrowLeft" || event.key === "ArrowDown" ? -step : event.key === "ArrowRight" || event.key === "ArrowUp" ? step : null;
+    const delta =
+      event.key === "ArrowLeft" || event.key === "ArrowDown" ? -step
+      : event.key === "ArrowRight" || event.key === "ArrowUp" ? step
+      : null;
     if (delta === null) return;
     event.preventDefault();
     emit({ ...hsv, h: Math.min(Math.max(hsv.h + delta, 0), 359.9) });
   };
+  return (
+    <div
+      {...rail}
+      role="slider"
+      tabIndex={0}
+      aria-label="Hue"
+      aria-valuemin={0}
+      aria-valuemax={360}
+      aria-valuenow={Math.round(hsv.h)}
+      onKeyDown={onRailKeyDown}
+      className="relative h-3 w-full cursor-pointer touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:ring-offset-2"
+      style={{
+        background:
+          "linear-gradient(to right, hsl(0 100% 50%), hsl(60 100% 50%), hsl(120 100% 50%), hsl(180 100% 50%), hsl(240 100% 50%), hsl(300 100% 50%), hsl(360 100% 50%))",
+      }}
+    >
+      <span aria-hidden className="pointer-events-none absolute inset-0 rounded-full shadow-[inset_0_0_0_1px_rgb(0_0_0/0.06)]" />
+      <span
+        aria-hidden
+        className={cx(THUMB, "top-1/2")}
+        style={{ left: `${(hsv.h / 360) * 100}%`, background: hueColor }}
+      />
+    </div>
+  );
+}
 
-  const commitHexDraft = () => {
-    const parsed = hexToHsv(hexDraft);
-    if (!parsed) {
-      setHexDraft(lastEmitted);
-      return;
-    }
-    const hex = hsvToHex(parsed);
-    setLastEmitted(hex);
-    setHsv(parsed);
-    setHexDraft(hex);
-    onChange(hex);
-  };
-
+export function CustomColorPicker(props: CustomColorPickerProps) {
+  const { hsv, emit, hexDraft, setHexDraft, commitHexDraft } = useColorDraft(props);
   const hueColor = hsvToHex({ h: hsv.h, s: 1, v: 1 });
   const current = hsvToHex(hsv);
 
   return (
-    <div className={cx("flex flex-col gap-2.5", className)}>
-      {/* Saturation / brightness field */}
-      <div
-        {...field}
-        role="slider"
-        tabIndex={0}
-        aria-label="Saturation and brightness"
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(hsv.v * 100)}
-        aria-valuetext={`saturation ${Math.round(hsv.s * 100)}%, brightness ${Math.round(hsv.v * 100)}%`}
-        onKeyDown={onFieldKeyDown}
-        className="relative aspect-[3/2] w-full cursor-crosshair touch-none rounded-2xl outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:ring-offset-2"
-        style={{
-          background: `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, ${hueColor})`,
-          backgroundBlendMode: "normal",
-        }}
-      >
-        <span aria-hidden className="pointer-events-none absolute inset-0 rounded-2xl shadow-[inset_0_0_0_1px_rgb(0_0_0/0.06),inset_0_1px_0_rgb(255_255_255/0.12)]" />
-        <span
-          aria-hidden
-          className={THUMB}
-          style={{ left: `${hsv.s * 100}%`, top: `${(1 - hsv.v) * 100}%`, background: current }}
-        />
-      </div>
-
-      {/* Hue rail */}
-      <div
-        {...rail}
-        role="slider"
-        tabIndex={0}
-        aria-label="Hue"
-        aria-valuemin={0}
-        aria-valuemax={360}
-        aria-valuenow={Math.round(hsv.h)}
-        onKeyDown={onRailKeyDown}
-        className="relative h-3 w-full cursor-pointer touch-none rounded-full outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:ring-offset-2"
-        style={{
-          background:
-            "linear-gradient(to right, hsl(0 100% 50%), hsl(60 100% 50%), hsl(120 100% 50%), hsl(180 100% 50%), hsl(240 100% 50%), hsl(300 100% 50%), hsl(360 100% 50%))",
-        }}
-      >
-        <span aria-hidden className="pointer-events-none absolute inset-0 rounded-full shadow-[inset_0_0_0_1px_rgb(0_0_0/0.06)]" />
-        <span
-          aria-hidden
-          className={cx(THUMB, "top-1/2")}
-          style={{ left: `${(hsv.h / 360) * 100}%`, background: hueColor }}
-        />
-      </div>
-
+    <div className={cx("flex flex-col gap-2.5", props.className)}>
+      <ColorField hsv={hsv} emit={emit} hueColor={hueColor} />
+      <HueRail hsv={hsv} emit={emit} hueColor={hueColor} />
       {/* Hex row */}
       <div className="flex items-center gap-2">
         <span

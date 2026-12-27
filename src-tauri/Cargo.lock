@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "ccgui-next"
-version = "1.3.2"
+version = "1.3.3"
 dependencies = [
  "axum",
  "base64 0.22.1",

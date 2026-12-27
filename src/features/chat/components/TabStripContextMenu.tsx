@@ -18,23 +18,7 @@ import { copyText } from "@/lib/clipboard";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import type { SessionTabItem } from "./SessionTab";
 
-/**
- * Tab right-click context menu offering:
- * - Batch close actions: Close Others, Close Left, Close Right, Close All
- * - Session actions (for session tabs): Refresh rendering
- * - Conversation split actions (for session tabs): Split Right, Split Down, Unsplit
- * - File actions (for file tabs): Copy Path, Send Path to Composer, Reveal in Explorer/Finder
- */
-export function TabStripContextMenu({
-  menu,
-  tabs,
-  onCloseAll,
-  onCloseInactive,
-  onCloseLeft,
-  onCloseRight,
-  onExportSession,
-  onDismiss,
-}: {
+interface TabMenuProps {
   /** Anchor position and target tab; null when the menu is closed. */
   menu: { x: number; y: number; tab: SessionTabItem } | null;
   tabs: SessionTabItem[];
@@ -44,26 +28,16 @@ export function TabStripContextMenu({
   onCloseRight?: (targetKey: string) => void;
   onExportSession?: (session: SessionMeta) => void;
   onDismiss: () => void;
-}) {
-  const { t } = useTranslation();
-  const split = useSplitStore((s) => s.root !== null);
-  const resetLayout = useSplitStore((s) => s.resetLayout);
+}
 
-  if (!menu) return null;
+type Translate = ReturnType<typeof useTranslation>["t"];
 
-  const targetTab = menu.tab;
+function closeActions(
+  { tabs, onCloseInactive, onCloseLeft, onCloseRight, onCloseAll }: TabMenuProps,
+  targetTab: SessionTabItem,
+  t: Translate,
+) {
   const targetIndex = tabs.findIndex((item) => item.key === targetTab.key);
-  const isSession = Boolean(targetTab.session);
-  const isFile = targetTab.key.startsWith("file:");
-
-  const isMac = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
-  const isWindows = typeof navigator !== "undefined" && navigator.platform.includes("Win");
-  const revealLabel = isMac
-    ? t("files.revealInFinder")
-    : isWindows
-      ? t("files.revealInExplorer")
-      : t("files.revealInFileManager");
-
   const closeEntries: ContextMenuEntry[] = [];
   if (onCloseInactive) {
     closeEntries.push({
@@ -102,7 +76,14 @@ export function TabStripContextMenu({
       onSelect: onCloseAll,
     });
   }
+  return closeEntries;
+}
 
+function sessionActions(
+  targetTab: SessionTabItem,
+  onExportSession: ((session: SessionMeta) => void) | undefined,
+  t: Translate,
+) {
   // Same action as the sidebar row's "Refresh rendering": re-read only this
   // session from its native history. A tab that has no native session yet
   // has nothing on disk to re-read.
@@ -152,9 +133,12 @@ export function TabStripContextMenu({
       },
     });
   }
+  return sessionEntries;
+}
 
+function splitActions(targetTab: SessionTabItem, split: boolean, resetLayout: () => void, t: Translate) {
   const splitEntries: ContextMenuEntry[] = [];
-  if (isSession && targetTab.session) {
+  if (targetTab.session) {
     splitEntries.push(
       {
         id: "split-right",
@@ -178,6 +162,19 @@ export function TabStripContextMenu({
       onSelect: resetLayout,
     });
   }
+  return splitEntries;
+}
+
+function fileActions(targetTab: SessionTabItem, t: Translate) {
+  const isFile = targetTab.key.startsWith("file:");
+
+  const isMac = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
+  const isWindows = typeof navigator !== "undefined" && navigator.platform.includes("Win");
+  const revealLabel = isMac
+    ? t("files.revealInFinder")
+    : isWindows
+      ? t("files.revealInExplorer")
+      : t("files.revealInFileManager");
 
   const fileEntries: ContextMenuEntry[] = [];
   if (isFile) {
@@ -209,22 +206,36 @@ export function TabStripContextMenu({
       },
     );
   }
+  return fileEntries;
+}
 
+/**
+ * Tab right-click context menu offering:
+ * - Batch close actions: Close Others, Close Left, Close Right, Close All
+ * - Session actions (for session tabs): Refresh rendering
+ * - Conversation split actions (for session tabs): Split Right, Split Down, Unsplit
+ * - File actions (for file tabs): Copy Path, Send Path to Composer, Reveal in Explorer/Finder
+ */
+export function TabStripContextMenu(props: TabMenuProps) {
+  const { menu, onDismiss } = props;
+  const { t } = useTranslation();
+  const split = useSplitStore((s) => s.root !== null);
+  const resetLayout = useSplitStore((s) => s.resetLayout);
+
+  if (!menu) return null;
+
+  const targetTab = menu.tab;
+  const groups = [
+    closeActions(props, targetTab, t),
+    sessionActions(targetTab, props.onExportSession, t),
+    splitActions(targetTab, split, resetLayout, t),
+    fileActions(targetTab, t),
+  ];
   const entries: (ContextMenuEntry | "separator")[] = [];
-  if (closeEntries.length > 0) {
-    entries.push(...closeEntries);
-  }
-  if (sessionEntries.length > 0) {
-    if (entries.length > 0) entries.push("separator");
-    entries.push(...sessionEntries);
-  }
-  if (splitEntries.length > 0) {
-    if (entries.length > 0) entries.push("separator");
-    entries.push(...splitEntries);
-  }
-  if (fileEntries.length > 0) {
-    if (entries.length > 0) entries.push("separator");
-    entries.push(...fileEntries);
+  for (const group of groups) {
+    if (!group.length) continue;
+    if (entries.length) entries.push("separator");
+    entries.push(...group);
   }
 
   if (entries.length === 0) return null;

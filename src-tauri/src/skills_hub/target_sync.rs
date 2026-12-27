@@ -22,7 +22,7 @@
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::core::*;
 use super::fsutil::*;
@@ -77,10 +77,16 @@ fn preserved_source_for(directory: &str) -> Option<PathBuf> {
         .iter()
         .filter(|entry| trashed_at_of(entry).is_none())
         .find(|entry| eq_ignore_case(&js_string(entry.get("directory")), directory))
-        .and_then(|entry| entry.get("sourcePath"))
+        .and_then(imported_source)
+        .map(Path::to_owned)
+}
+
+pub(super) fn imported_source(entry: &Value) -> Option<&Path> {
+    entry
+        .get("sourcePath")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .map(Path::new)
 }
 
 /// upstream syncSkillToTarget：SSOT → target 的 symlink，任何失败回退整目录递归 copy。
@@ -114,16 +120,15 @@ pub(super) fn sync_skill_to_target(directory: &str, target_id: &str) -> SkillRes
 }
 
 /// upstream removeSkillFromTarget：removePath + 逐级清理空祖先到 baseDir。
-pub(super) fn remove_skill_from_target(directory: &str, target_id: &str) {
+fn remove_skill_from_target(directory: &str, target_id: &str, preserved: Option<&Path>) {
     let Some(target) = target_by_id(target_id) else {
         return;
     };
-    let preserved = preserved_source_for(directory);
     for base_dir in target_dirs(target) {
         let Some(target_path) = target_skill_path(&base_dir, directory) else {
             continue;
         };
-        if preserved.as_deref() == Some(target_path.as_path()) {
+        if preserved == Some(target_path.as_path()) {
             continue;
         }
         remove_path(&target_path);
@@ -160,18 +165,29 @@ pub(super) fn sync_targets_with_results(
 /// 哪个引擎副本没删干净。`kept` 标记该目标是用户自己的来源副本（本来就不
 /// 在删除范围内，保留它就是正确结果）——UI 据此不要说成“已移除”。
 pub(super) fn remove_targets_with_results(directory: &str, target_ids: &[String]) -> Vec<Value> {
-    let preserved = preserved_source_for(directory);
+    remove_targets_preserving(
+        directory,
+        target_ids,
+        preserved_source_for(directory).as_deref(),
+    )
+}
+
+pub(super) fn remove_targets_preserving(
+    directory: &str,
+    target_ids: &[String],
+    preserved: Option<&Path>,
+) -> Vec<Value> {
     let mut results = Vec::new();
     for target_id in target_ids {
         // 用户自己的来源副本不在删除范围内：保留它就是正确结果。
-        let keep_preserved = preserved.as_deref().is_some_and(|path| {
+        let keep_preserved = preserved.is_some_and(|path| {
             target_by_id(target_id).is_some_and(|target| {
                 target_dirs(target)
                     .iter()
                     .any(|base_dir| target_skill_path(base_dir, directory).as_deref() == Some(path))
             })
         });
-        remove_skill_from_target(directory, target_id);
+        remove_skill_from_target(directory, target_id, preserved);
         let gone = !scan_target_skill(directory, target_id);
         results.push(json!({
             "target": target_id,
@@ -207,6 +223,18 @@ pub(super) fn find_skill_position(skills: &[Value], id: &str) -> Option<usize> {
 /// upstream listInstalledSkills：先 purge trash，再 managed + unmanaged 合并按 name 排序。
 pub(super) fn list_installed_skills() -> Vec<Value> {
     purge_expired_trash();
+    let mut managed = managed_skills();
+    let managed_dirs: HashSet<String> = managed
+        .iter()
+        .map(|skill| js_string(skill.get("directory")).to_lowercase())
+        .collect();
+    managed.extend(unmanaged_skills(&managed_dirs));
+    // codepoint 排序（upstream localeCompare 的计划内偏差）；Rust sort_by 稳定。
+    managed.sort_by(|a, b| js_string(a.get("name")).cmp(&js_string(b.get("name"))));
+    managed
+}
+
+fn managed_skills() -> Vec<Value> {
     let registry = read_registry();
     let mut managed: Vec<Value> = Vec::new();
     for skill in &registry.skills {
@@ -244,26 +272,88 @@ pub(super) fn list_installed_skills() -> Vec<Value> {
         managed.push(Value::Object(entry));
     }
 
-    let managed_dirs: HashSet<String> = managed
-        .iter()
-        .map(|skill| js_string(skill.get("directory")).to_lowercase())
-        .collect();
+    managed
+}
 
-    // unmanaged：扫描全部 target 的本地 skill + 只读来源（Codex `.system`、
-    // Codex 插件缓存），跨来源按 directory 小写合并。只读来源里的 skill
-    // 标记 sourceKind/readonly，UI 据此禁用删除入口。
-    let mut unmanaged: Vec<Value> = Vec::new();
-    let mut unmanaged_index: HashMap<String, usize> = HashMap::new();
+/// 同类合并时的来源优先级：只读保护重于普通本地条目。
+fn kind_rank(kind: &str) -> u8 {
+    match kind {
+        "builtin" => 4,
+        "system" => 3,
+        "plugin" => 2,
+        _ => 1,
+    }
+}
 
-    /// 同类合并时的来源优先级：只读保护重于普通本地条目。
-    fn kind_rank(kind: &str) -> u8 {
-        match kind {
-            "builtin" => 4,
-            "system" => 3,
-            "plugin" => 2,
-            _ => 1,
+fn record_location(
+    entry: &mut Value,
+    base_dir: &Path,
+    directory: &str,
+    target: Option<&Target>,
+    kind: &str,
+) {
+    let current_kind = js_string(entry.get("sourceKind"));
+    if kind_rank(kind) > kind_rank(&current_kind) {
+        entry["sourceKind"] = json!(kind);
+        entry["readonly"] = json!(kind != "local");
+    }
+    // 只读来源不是某个引擎的受管副本：不参与 targetStates 的 synced 标记。
+    let Some(target) = target else {
+        if let Some(paths) = entry.get_mut("targetPaths").and_then(Value::as_object_mut) {
+            let label = format!("{}:{}", kind, base_dir.to_string_lossy());
+            paths
+                .entry(label)
+                .or_insert_with(|| json!(base_dir.join(directory).to_string_lossy()));
+        }
+        return;
+    };
+    if let Some(targets) = entry.get_mut("targets").and_then(Value::as_array_mut) {
+        if !targets.iter().any(|t| t.as_str() == Some(target.id)) {
+            targets.push(json!(target.id));
         }
     }
+    if let Some(states) = entry.get_mut("targetStates").and_then(Value::as_object_mut) {
+        states.insert(target.id.to_string(), json!("synced"));
+    }
+    if let Some(paths) = entry.get_mut("targetPaths").and_then(Value::as_object_mut) {
+        // 只记录首个命中的 target 路径。
+        paths
+            .entry(target.id.to_string())
+            .or_insert_with(|| json!(base_dir.join(directory).to_string_lossy()));
+    }
+}
+
+fn local_entry(directory: &str, metadata: SkillMetadata, kind: &str) -> Value {
+    let target_states: Map<String, Value> = TARGETS
+        .iter()
+        .map(|t| (t.id.to_string(), json!("off")))
+        .collect();
+    json!({
+        "id": format!("local:{directory}"),
+        "key": format!("local:{directory}"),
+        "name": metadata.name,
+        "description": metadata.description,
+        "directory": directory,
+        "readmeUrl": Value::Null,
+        "repoOwner": Value::Null,
+        "repoName": Value::Null,
+        "repoBranch": Value::Null,
+        "installedAt": Value::Null,
+        "managed": false,
+        "sourceKind": kind,
+        "readonly": kind != "local",
+        "targets": [],
+        "targetStates": Value::Object(target_states),
+        "targetPaths": {},
+    })
+}
+
+// unmanaged：扫描全部 target 的本地 skill + 只读来源（Codex `.system`、
+// Codex 插件缓存），跨来源按 directory 小写合并。只读来源里的 skill
+// 标记 sourceKind/readonly，UI 据此禁用删除入口。
+fn unmanaged_skills(managed_dirs: &HashSet<String>) -> Vec<Value> {
+    let mut unmanaged: Vec<Value> = Vec::new();
+    let mut unmanaged_index: HashMap<String, usize> = HashMap::new();
 
     let mut roots: Vec<(PathBuf, Option<&'static Target>, Option<&'static str>)> = Vec::new();
     for target in TARGETS.iter() {
@@ -290,79 +380,25 @@ pub(super) fn list_installed_skills() -> Vec<Value> {
             // 内置 skill 名保留（creator_skill 安装到各引擎 skills 根），
             // 以及只读来源目录本身，都按只读处理。
             let kind = if is_bundled_skill_name(&directory) {
-                "builtin".to_string()
+                "builtin"
             } else if let Some(kind) = readonly_kind {
-                kind.to_string()
+                kind
             } else {
-                "local".to_string()
+                "local"
             };
             let key = directory.to_lowercase();
             let index = match unmanaged_index.get(&key) {
                 Some(&i) => i,
                 None => {
-                    let target_states: Map<String, Value> = TARGETS
-                        .iter()
-                        .map(|t| (t.id.to_string(), json!("off")))
-                        .collect();
-                    unmanaged.push(json!({
-                        "id": format!("local:{directory}"),
-                        "key": format!("local:{directory}"),
-                        "name": metadata.name,
-                        "description": metadata.description,
-                        "directory": directory,
-                        "readmeUrl": Value::Null,
-                        "repoOwner": Value::Null,
-                        "repoName": Value::Null,
-                        "repoBranch": Value::Null,
-                        "installedAt": Value::Null,
-                        "managed": false,
-                        "sourceKind": kind,
-                        "readonly": kind != "local",
-                        "targets": [],
-                        "targetStates": Value::Object(target_states),
-                        "targetPaths": {},
-                    }));
+                    unmanaged.push(local_entry(&directory, metadata, kind));
                     unmanaged_index.insert(key, unmanaged.len() - 1);
                     unmanaged.len() - 1
                 }
             };
-            let entry = &mut unmanaged[index];
-            let current_kind = js_string(entry.get("sourceKind"));
-            if kind_rank(&kind) > kind_rank(&current_kind) {
-                entry["sourceKind"] = json!(kind);
-                entry["readonly"] = json!(kind != "local");
-            }
-            // 只读来源不是某个引擎的受管副本：不参与 targetStates 的 synced 标记。
-            let Some(target) = target else {
-                if let Some(paths) = entry.get_mut("targetPaths").and_then(Value::as_object_mut) {
-                    let label = format!("{}:{}", kind, base_dir.to_string_lossy());
-                    paths
-                        .entry(label)
-                        .or_insert_with(|| json!(base_dir.join(&directory).to_string_lossy()));
-                }
-                continue;
-            };
-            if let Some(targets) = entry.get_mut("targets").and_then(Value::as_array_mut) {
-                if !targets.iter().any(|t| t.as_str() == Some(target.id)) {
-                    targets.push(json!(target.id));
-                }
-            }
-            if let Some(states) = entry.get_mut("targetStates").and_then(Value::as_object_mut) {
-                states.insert(target.id.to_string(), json!("synced"));
-            }
-            if let Some(paths) = entry.get_mut("targetPaths").and_then(Value::as_object_mut) {
-                // 只记录首个命中的 target 路径。
-                paths
-                    .entry(target.id.to_string())
-                    .or_insert_with(|| json!(base_dir.join(&directory).to_string_lossy()));
-            }
+            record_location(&mut unmanaged[index], &base_dir, &directory, target, kind);
         }
     }
-
-    managed.extend(unmanaged);
-    // codepoint 排序（upstream localeCompare 的计划内偏差）；Rust sort_by 稳定。
-    managed.sort_by(|a, b| js_string(a.get("name")).cmp(&js_string(b.get("name"))));
-    managed
+    unmanaged
 }
 
 /// 读取一个已安装/本地 skill 的 SKILL.md（详情面板用）。目录参数经过与

@@ -245,12 +245,6 @@ pub(super) fn github_doc_url(owner: &str, name: &str, branch: &str, file_path: &
     )
 }
 
-/// uninstall trash 名：`base64url(directory, 无 padding)`。
-pub(super) fn base64url_no_pad(value: &str) -> String {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.as_bytes())
-}
-
 /// 近似 JS `String(value)`：null/missing → ""，基本类型转字符串，object/array → ""。
 pub(super) fn js_string(value: Option<&Value>) -> String {
     match value {

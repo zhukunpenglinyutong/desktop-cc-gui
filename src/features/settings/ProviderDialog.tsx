@@ -47,11 +47,13 @@ interface ProviderDialogProps {
   initial?: ProviderFormValue;
   onSubmit: (value: ProviderFormValue) => void;
   onCancel: () => void;
+  busy?: boolean;
+  error?: string | null;
 }
 
 /** Dialog shell: header + form wiring. State/mutations live in
  *  useProviderForm; per-engine field groups live in ProviderFormSections. */
-export function ProviderDialog({ engine, title, initial, onSubmit, onCancel }: ProviderDialogProps) {
+export function ProviderDialog({ engine, title, initial, onSubmit, onCancel, busy, error }: ProviderDialogProps) {
   const { t } = useTranslation();
   const form = useProviderForm({ engine, initial, onSubmit });
 
@@ -78,7 +80,7 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel }: P
         className="mt-5 flex flex-col gap-5"
         onSubmit={(e) => {
           e.preventDefault();
-          form.submit();
+          if (!busy) form.submit();
         }}
       >
         <ProviderPresetSections engine={engine} form={form} />
@@ -87,11 +89,12 @@ export function ProviderDialog({ engine, title, initial, onSubmit, onCancel }: P
         <FlatModelSection engine={engine} form={form} />
         <CodexFormSections engine={engine} form={form} />
 
+        {error && <p role="alert" className="text-body-2-regular text-text-error-primary">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button variant="secondary" size="small" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" size="small" disabled={!form.valid}>
+          <Button type="submit" size="small" disabled={busy || !form.valid}>
             {t("common.confirm")}
           </Button>
         </div>

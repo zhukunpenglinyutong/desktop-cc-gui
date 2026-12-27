@@ -50,60 +50,9 @@ const NEEDS_TITLEBAR_HAIRLINE =
 // expandable: the titlebar toggle renders at every width.
 const PANEL_MEDIA = "(max-width: 1279px)";
 
-export default function ChatPage() {
-  const { t } = useTranslation();
-  const titlebarStyle = useTitlebarStyle();
-  // Store actions/slices are stable or low-frequency references. The
-  // high-frequency session/draft subscriptions live in ChatConversation
-  // (components/ChatConversation.tsx).
-  const init = useChatStore((s) => s.init);
-  const engines = useChatStore((s) => s.engines);
-  const actionError = useChatStore((s) => s.actionError);
-  const dismissActionError = useChatStore((s) => s.dismissActionError);
-  const gitRefresh = useGitStore((s) => s.refresh);
-  // Terminal dock: toggled from the header open-actions cluster (and ⌘J).
-  const toggleTerminal = useTerminalStore((s) => s.toggle);
-  const [dialog, updateDialog] = useState<ChatPageDialog | null>(null);
-  const savingExport = useRef(false);
-  const onSavingChange = useCallback((saving: boolean) => { savingExport.current = saving; }, []);
-  const setDialog = useCallback((next: ChatPageDialog | null) => {
-    if (savingExport.current) return;
-    if (next?.kind === "exportMarkdown") {
-      const resolved = resolveExportTarget(next.session, useChatStore.getState());
-      if (resolved.status === "invalid") {
-        useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
-        return;
-      }
-      if (resolved.status === "empty") {
-        useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
-        return;
-      }
-      updateDialog({ kind: "exportMarkdown", session: resolved.session });
-      return;
-    }
-    updateDialog(next);
-  }, [t]);
-  // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
-  // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
-  const composerInputRef = useComposerBridge();
-  const {
-    panelWidth,
-    panelCollapsed,
-    togglePanelCollapsed,
-    panelTab,
-    setPanelTab,
-    sidebarCollapsed,
-    toggleSidebarCollapsed,
-    collapseSidebarOnMobile,
-    sidebarWidth,
-    dragging,
-    handleResizeStart,
-    panelRef,
-    panelHeaderRef,
-    sidebarRef,
-    sidebarResizerRef,
-  } = useLayoutPanels();
-
+function useResponsivePanels(onExportActiveSession?: () => void) {
+  const layout = useLayoutPanels();
+  const { panelWidth, panelCollapsed, togglePanelCollapsed, toggleSidebarCollapsed } = layout;
   // Narrow windows default to a collapsed panel. The override is local and
   // deliberately NOT persisted: toggling while narrow must not clobber the
   // wide-window preference, and every breakpoint crossing re-applies the
@@ -145,71 +94,98 @@ export default function ChatPage() {
       isWeb,
     });
 
-  const {
-    tabItems,
-    activeTabKey,
-    handleTabSelect,
-    handleTabClose,
-    handleTabCloseAll,
-    handleTabCloseInactive,
-    handleTabCloseLeft,
-    handleTabCloseRight,
-    handleTabReorder,
-    sessionById,
-    threadStreaming,
-    threadRetrying,
-    openFiles,
-    activeFilePath,
-    browserTabs,
-    activeBrowserId,
-    pluginTabs,
-    activePluginTabId,
-    pluginHubOpen,
-    pluginHubActive,
-    missionOpen,
-    missionActive,
-    notesOpen,
-    notesActive,
-    diffView,
-    closeDiff,
-  } = useChatTabs({ setDialog });
-  const diffStatus = useGitStore((s) =>
-    s.diffView ? s.statusByWorkspace[s.diffView.workspacePath] : undefined,
-  );
-  const {
-    active,
-    workspaces,
-    startNewChat,
-    repos,
-    sections,
-    archivedRepos,
-    handleAddWorkspace,
-    handleThreadSelect,
-    handleThreadAction,
-    handleCopyThreadId,
-    handleRemoveWorkspace,
-    handleWorkspaceAlias,
-    handleSetWorkspaceArchived,
-    handleSetWorkspacePinned,
-    handleNewSession,
-    handleNewSessionInWorkspace,
-    handleNewBrowser,
-    handleOpenPlugins,
-    handleOpenMission,
-    handleReorderWorkspaces,
-    handleDropWorkspaceToSection,
-    handleCreateGroup,
-    handleNewWorktree,
-    handleDeleteWorktree,
-  } = useChatSidebar({
-    sessionById,
-    threadStreaming,
-    threadRetrying,
-    collapseSidebarOnMobile,
-    composerInputRef,
-    setDialog,
-  });
+  useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed, onExportActiveSession);
+  return {
+    ...layout, panelCollapsedEffective, handleTogglePanel, centerRowRef,
+    panelWidthEffective, panelOverlay,
+  };
+}
 
+type PageLayout = ReturnType<typeof useResponsivePanels>;
+type Sidebar = ReturnType<typeof useChatSidebar>;
+type Tabs = ReturnType<typeof useChatTabs>;
+
+interface ChatFrameProps {
+  layout: PageLayout;
+  sidebar: Sidebar;
+  newBrowser: Sidebar["handleNewBrowser"] | undefined;
+}
+
+function PageSidebar({ layout, sidebar, newBrowser }: ChatFrameProps) {
+  const betaMissionWorkbench = useBetaFeature("missionWorkbench");
+  const {
+    sidebarCollapsed, toggleSidebarCollapsed, sidebarWidth, dragging, handleResizeStart,
+    sidebarRef, sidebarResizerRef,
+  } = layout;
+  const {
+    active, repos, sections, archivedRepos, handleAddWorkspace, handleThreadSelect,
+    handleThreadAction, handleCopyThreadId, handleRemoveWorkspace, handleWorkspaceAlias,
+    handleSetWorkspaceArchived, handleSetWorkspacePinned, handleNewSession,
+    handleNewSessionInWorkspace, handleOpenPlugins, handleOpenMission,
+    handleReorderWorkspaces, handleDropWorkspaceToSection, handleCreateGroup, handleNewWorktree,
+    handleDeleteWorktree,
+  } = sidebar;
+  return (
+    <ChatSidebarFrame
+      active={active}
+      collapsed={sidebarCollapsed}
+      width={sidebarWidth}
+      dragging={dragging}
+      sidebarRef={sidebarRef}
+      resizerRef={sidebarResizerRef}
+      onResizeStart={handleResizeStart("sidebar")}
+      onClose={toggleSidebarCollapsed}
+      repos={repos}
+      sections={sections}
+      onThreadSelect={handleThreadSelect}
+      onThreadAction={handleThreadAction}
+      onCopyThreadId={handleCopyThreadId}
+      onAddWorkspace={handleAddWorkspace}
+      onRemoveWorkspace={handleRemoveWorkspace}
+      onWorkspaceAlias={handleWorkspaceAlias}
+      onSetWorkspaceArchived={handleSetWorkspaceArchived}
+      onSetWorkspacePinned={handleSetWorkspacePinned}
+      archivedRepos={archivedRepos}
+      onNewSessionInWorkspace={handleNewSessionInWorkspace}
+      onNewSession={handleNewSession}
+      onNewBrowser={newBrowser}
+      onOpenPlugins={handleOpenPlugins}
+      onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
+      onReorderWorkspaces={handleReorderWorkspaces}
+      onDropWorkspaceToSection={handleDropWorkspaceToSection}
+      onCreateGroup={handleCreateGroup}
+      onNewWorktree={handleNewWorktree}
+      onDeleteWorktree={handleDeleteWorktree}
+    />
+  );
+}
+
+function PageTabs({
+  layout,
+  tabs,
+  sidebar,
+  newBrowser,
+  onExportSession,
+  onExportActiveSession,
+}: ChatFrameProps & {
+  tabs: Tabs;
+  onExportSession: (session: SessionMeta) => void;
+  onExportActiveSession: () => void;
+}) {
+  const { t } = useTranslation();
+  const {
+    panelTab, setPanelTab, sidebarCollapsed, toggleSidebarCollapsed,
+    dragging, panelHeaderRef, panelCollapsedEffective, handleTogglePanel, panelWidthEffective,
+  } = layout;
+  const {
+    active, handleNewSession,
+  } = sidebar;
+  const {
+    tabItems, activeTabKey, handleTabSelect, handleTabClose, handleTabCloseAll,
+    handleTabCloseInactive, handleTabCloseLeft, handleTabCloseRight, handleTabReorder,
+    activeFilePath, activeBrowserId, activePluginTabId, pluginHubActive, missionActive, notesActive,
+    diffView,
+  } = tabs;
   const activeSessionKey = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
@@ -248,6 +224,155 @@ export default function ChatPage() {
       notesActive,
       diffOpen: diffView !== null,
     }).chat;
+  return (
+    <SessionTabStrip
+      tabs={tabItems}
+      activeKey={activeTabKey}
+      onSelect={handleTabSelect}
+      onClose={handleTabClose}
+      onCloseAll={handleTabCloseAll}
+      onCloseInactive={handleTabCloseInactive}
+      onCloseLeft={handleTabCloseLeft}
+      onCloseRight={handleTabCloseRight}
+      onExportSession={onExportSession}
+      closeLabel={t("common.close")}
+      onReorder={handleTabReorder}
+      onNew={handleNewSession}
+      onNewBrowser={newBrowser}
+      trafficLightInset={sidebarCollapsed && !isWeb}
+      leading={
+        sidebarCollapsed ? (
+          <button
+            type="button"
+            title={t("chat.expandSidebar")}
+            aria-label={t("chat.expandSidebar")}
+            onClick={toggleSidebarCollapsed}
+            className={PANEL_TOGGLE_CLASSES}
+          >
+            <PanelLeftOpen className="size-4" aria-hidden />
+          </button>
+        ) : undefined
+      }
+      actions={
+        active ? (
+          <ChatPanelHeader
+            workspacePath={active.workspacePath}
+            panelTab={panelTab}
+            onPanelTabChange={setPanelTab}
+            panelCollapsed={panelCollapsedEffective}
+            onTogglePanelCollapsed={handleTogglePanel}
+            panelWidth={panelWidthEffective}
+            panelHeaderRef={panelHeaderRef}
+            dragging={dragging}
+            showExportSession={isChatSurface}
+            canExportSession={Boolean(activeExportSession)}
+            onExportSession={onExportActiveSession}
+          />
+        ) : undefined
+      }
+    />
+  );
+}
+
+interface ContentProps {
+  layout: PageLayout;
+  tabs: Tabs;
+  sidebar: Sidebar;
+  composerInputRef: ReturnType<typeof useComposerBridge>;
+}
+
+function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) {
+  const engines = useChatStore((s) => s.engines);
+  const diffStatus = useGitStore((s) =>
+    s.diffView ? s.statusByWorkspace[s.diffView.workspacePath] : undefined,
+  );
+  const {
+    panelTab, dragging, handleResizeStart, panelRef,
+    panelCollapsedEffective, panelWidthEffective, panelOverlay, centerRowRef,
+  } = layout;
+  const {
+    active, workspaces, startNewChat,
+  } = sidebar;
+  const {
+    openFiles, activeFilePath, browserTabs, activeBrowserId, pluginTabs, activePluginTabId,
+    pluginHubOpen, pluginHubActive, missionOpen, missionActive, notesOpen, notesActive, diffView,
+    closeDiff,
+  } = tabs;
+  return (
+    <div
+      id="center-tabpanel"
+      role="tabpanel"
+      ref={centerRowRef}
+      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
+    >
+      <ChatCenterPane
+        active={active}
+        engines={engines}
+        workspaces={workspaces}
+        startNewChat={startNewChat}
+        composerInputRef={composerInputRef}
+        openFiles={openFiles}
+        activeFilePath={activeFilePath}
+        browserTabs={browserTabs}
+        activeBrowserId={activeBrowserId}
+        pluginTabs={pluginTabs}
+        activePluginTabId={activePluginTabId}
+        pluginHubOpen={pluginHubOpen}
+        pluginHubActive={pluginHubActive}
+        missionOpen={missionOpen}
+        missionActive={missionActive}
+        notesOpen={notesOpen}
+        notesActive={notesActive}
+        diffView={diffView}
+        diffStatus={diffStatus}
+        closeDiff={closeDiff}
+      />
+      <ChatSidePanel
+        active={active}
+        panelRef={panelRef}
+        panelWidth={panelWidthEffective}
+        panelCollapsed={panelCollapsedEffective}
+        dragging={dragging}
+        panelTab={panelTab}
+        onResizeStart={handleResizeStart("panel")}
+        overlay={panelOverlay}
+      />
+    </div>
+  );
+}
+
+export default function ChatPage() {
+  const { t } = useTranslation();
+  const titlebarStyle = useTitlebarStyle();
+  // Store actions/slices are stable or low-frequency references. The
+  // high-frequency session/draft subscriptions live in ChatConversation
+  // (components/ChatConversation.tsx).
+  const init = useChatStore((s) => s.init);
+  const actionError = useChatStore((s) => s.actionError);
+  const dismissActionError = useChatStore((s) => s.dismissActionError);
+  const gitRefresh = useGitStore((s) => s.refresh);
+  // Terminal dock: toggled from the header open-actions cluster (and ⌘J).
+  const toggleTerminal = useTerminalStore((s) => s.toggle);
+  const [dialog, updateDialog] = useState<ChatPageDialog | null>(null);
+  const savingExport = useRef(false);
+  const onSavingChange = useCallback((saving: boolean) => { savingExport.current = saving; }, []);
+  const setDialog = useCallback((next: ChatPageDialog | null) => {
+    if (savingExport.current) return;
+    if (next?.kind === "exportMarkdown") {
+      const resolved = resolveExportTarget(next.session, useChatStore.getState());
+      if (resolved.status === "invalid") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+        return;
+      }
+      if (resolved.status === "empty") {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+        return;
+      }
+      updateDialog({ kind: "exportMarkdown", session: resolved.session });
+      return;
+    }
+    updateDialog(next);
+  }, [t]);
   const openExportSessionDialog = useCallback(
     (session: SessionMeta) => setDialog({ kind: "exportMarkdown", session }),
     [setDialog],
@@ -273,12 +398,25 @@ export default function ChatPage() {
       useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
     }
   }, [setDialog, t]);
-
-  useLayoutCommands(handleTogglePanel, toggleSidebarCollapsed, handleExportActiveSession);
-
+  // 全局 composer ref 是一层「读到当前聚焦栏」的桥：单栏就是原来那一个输入框，
+  // 分屏后落到聚焦格（空格子没有输入框时为空，不抢焦点）。
+  const composerInputRef = useComposerBridge();
+  const layout = useResponsivePanels(handleExportActiveSession);
+  const tabs = useChatTabs({ setDialog });
+  const { sessionById, threadStreaming, threadRetrying, activeTabKey, handleTabClose } = tabs;
+  const { collapseSidebarOnMobile, dragging } = layout;
+  const sidebar = useChatSidebar({
+    sessionById,
+    threadStreaming,
+    threadRetrying,
+    collapseSidebarOnMobile,
+    composerInputRef,
+    setDialog,
+  });
+  const { active, handleNewSession, handleNewBrowser } = sidebar;
   // 内测功能（设置 → 其他 → 内测功能，默认关闭）：入口按开关显示/隐藏。
   const betaNewBrowser = useBetaFeature("newBrowser");
-  const betaMissionWorkbench = useBetaFeature("missionWorkbench");
+  const newBrowser = !isWeb && betaNewBrowser ? handleNewBrowser : undefined;
 
   // ⌘W: close the tab in view, same path as the tab strip's × (a dirty file
   // still routes through the save-confirm dialog — unsaved edits are never
@@ -312,83 +450,15 @@ export default function ChatPage() {
         dragging && "cursor-col-resize select-none",
       )}
     >
-      <ChatSidebarFrame
-        active={active}
-        collapsed={sidebarCollapsed}
-        width={sidebarWidth}
-        dragging={dragging}
-        sidebarRef={sidebarRef}
-        resizerRef={sidebarResizerRef}
-        onResizeStart={handleResizeStart("sidebar")}
-        onClose={toggleSidebarCollapsed}
-        repos={repos}
-        sections={sections}
-        onThreadSelect={handleThreadSelect}
-        onThreadAction={handleThreadAction}
-        onCopyThreadId={handleCopyThreadId}
-        onAddWorkspace={handleAddWorkspace}
-        onRemoveWorkspace={handleRemoveWorkspace}
-        onWorkspaceAlias={handleWorkspaceAlias}
-        onSetWorkspaceArchived={handleSetWorkspaceArchived}
-        onSetWorkspacePinned={handleSetWorkspacePinned}
-        archivedRepos={archivedRepos}
-        onNewSessionInWorkspace={handleNewSessionInWorkspace}
-        onNewSession={handleNewSession}
-        onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
-        onOpenPlugins={handleOpenPlugins}
-        onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
-        onReorderWorkspaces={handleReorderWorkspaces}
-        onDropWorkspaceToSection={handleDropWorkspaceToSection}
-        onCreateGroup={handleCreateGroup}
-        onNewWorktree={handleNewWorktree}
-        onDeleteWorktree={handleDeleteWorktree}
-      />
+      <PageSidebar layout={layout} sidebar={sidebar} newBrowser={newBrowser} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background-primary-default md:rounded-l-[14px] md:border-l md:border-separator-border">
-        <SessionTabStrip
-          tabs={tabItems}
-          activeKey={activeTabKey}
-          onSelect={handleTabSelect}
-          onClose={handleTabClose}
-          onCloseAll={handleTabCloseAll}
-          onCloseInactive={handleTabCloseInactive}
-          onCloseLeft={handleTabCloseLeft}
-          onCloseRight={handleTabCloseRight}
+        <PageTabs
+          layout={layout}
+          sidebar={sidebar}
+          tabs={tabs}
+          newBrowser={newBrowser}
           onExportSession={openExportSessionDialog}
-          closeLabel={t("common.close")}
-          onReorder={handleTabReorder}
-          onNew={handleNewSession}
-          onNewBrowser={!isWeb && betaNewBrowser ? handleNewBrowser : undefined}
-          trafficLightInset={sidebarCollapsed && !isWeb}
-          leading={
-            sidebarCollapsed ? (
-              <button
-                type="button"
-                title={t("chat.expandSidebar")}
-                aria-label={t("chat.expandSidebar")}
-                onClick={toggleSidebarCollapsed}
-                className={PANEL_TOGGLE_CLASSES}
-              >
-                <PanelLeftOpen className="size-4" aria-hidden />
-              </button>
-            ) : undefined
-          }
-          actions={
-            active ? (
-              <ChatPanelHeader
-                workspacePath={active.workspacePath}
-                panelTab={panelTab}
-                onPanelTabChange={setPanelTab}
-                panelCollapsed={panelCollapsedEffective}
-                onTogglePanelCollapsed={handleTogglePanel}
-                panelWidth={panelWidthEffective}
-                panelHeaderRef={panelHeaderRef}
-                dragging={dragging}
-                showExportSession={isChatSurface}
-                canExportSession={Boolean(activeExportSession)}
-                onExportSession={handleExportActiveSession}
-              />
-            ) : undefined
-          }
+          onExportActiveSession={handleExportActiveSession}
         />
 
         {actionError && (
@@ -399,45 +469,7 @@ export default function ChatPage() {
           />
         )}
 
-        <div
-          id="center-tabpanel"
-          role="tabpanel"
-          ref={centerRowRef}
-          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
-        >
-          <ChatCenterPane
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-            composerInputRef={composerInputRef}
-            openFiles={openFiles}
-            activeFilePath={activeFilePath}
-            browserTabs={browserTabs}
-            activeBrowserId={activeBrowserId}
-            pluginTabs={pluginTabs}
-            activePluginTabId={activePluginTabId}
-            pluginHubOpen={pluginHubOpen}
-            pluginHubActive={pluginHubActive}
-            missionOpen={missionOpen}
-            missionActive={missionActive}
-            notesOpen={notesOpen}
-            notesActive={notesActive}
-            diffView={diffView}
-            diffStatus={diffStatus}
-            closeDiff={closeDiff}
-          />
-          <ChatSidePanel
-            active={active}
-            panelRef={panelRef}
-            panelWidth={panelWidthEffective}
-            panelCollapsed={panelCollapsedEffective}
-            dragging={dragging}
-            panelTab={panelTab}
-            onResizeStart={handleResizeStart("panel")}
-            overlay={panelOverlay}
-          />
-        </div>
+        <PageContent layout={layout} tabs={tabs} sidebar={sidebar} composerInputRef={composerInputRef} />
         {active && <TerminalDock workspacePath={active.workspacePath} />}
         <AppStatusBar />
       </div>

@@ -49,6 +49,7 @@ export interface AiChatRepo {
 export interface AiChatWorktreeMeta {
   branch: string;
   prNumber?: number;
+  prTitle?: string;
 }
 
 /** A workspace group section (工作区二级分类): named groups render with a

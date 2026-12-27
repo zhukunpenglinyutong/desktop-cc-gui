@@ -8,7 +8,7 @@ import {
 } from "./persistence";
 import { patchSession } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, updateSettings } from "@/features/settings/settings-write";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -24,41 +24,10 @@ export interface PreferenceDeps {
   stampActiveTab: (patch: Partial<ActiveSession>) => void;
 }
 
-export function createPreferenceActions(
-  deps: PreferenceDeps,
-): Pick<
-  ChatStore,
-  | "setPermission"
-  | "setOmpServiceTier"
-  | "setCodexServiceTier"
-  | "setEffort"
-  | "setModel"
-  | "setProvider"
-  | "pinModels"
-  | "setThreadLimit"
-  | "setSendShortcut"
-  | "setThinkingAutoCollapse"
-  | "setThinkingDefaultCollapsed"
-  | "setAlwaysShowReplyDetails"
-  | "setWideLayout"
-> {
-  const { set, get, stampActiveTab } = deps;
+type SelectionActions = Pick<ChatStore, "setEffort" | "setModel" | "setProvider" | "pinModels">;
 
+function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): SelectionActions {
   return {
-    setPermission: (permission) => {
-      writeStored(PERMISSION_PREF_KEY, permission);
-      set({ permission });
-    },
-    setOmpServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, ompOpenaiServiceTier: tier });
-      set({ ompServiceTier: tier });
-    },
-    setCodexServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, codexServiceTier: tier });
-      set({ codexServiceTier: tier });
-    },
     setEffort: async (engine, effort) => {
       const active = get().active;
       if (active?.engine === engine && active.sessionId) {
@@ -75,6 +44,13 @@ export function createPreferenceActions(
     },
     setModel: async (engine, model) => {
       const active = get().active;
+      // Stamp the tab synchronously, before persisting settings can yield
+      // to a workspace switch and stamp the newly focused conversation.
+      if (active?.engine === engine) {
+        // Empty = "CLI default": clear the tab override so the session falls
+        // back to its own history/model default again.
+        stampActiveTab({ model: model || undefined });
+      }
       // Model choice is a property of the CONVERSATION: picking one inside a
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
@@ -91,11 +67,6 @@ export function createPreferenceActions(
           else delete defaultModels[engine];
           return { defaultModels };
         });
-      }
-      if (active?.engine === engine) {
-        // Empty = "CLI default": clear the tab override so the session falls
-        // back to its own history/model default again.
-        stampActiveTab({ model: model || undefined });
       }
     },
     setProvider: async (engine, providerId) => {
@@ -136,6 +107,43 @@ export function createPreferenceActions(
           ...Object.fromEntries(entries),
         },
       }));
+    },
+  };
+}
+
+export function createPreferenceActions(
+  deps: PreferenceDeps,
+): Pick<
+  ChatStore,
+  | "setPermission"
+  | "setOmpServiceTier"
+  | "setCodexServiceTier"
+  | "setEffort"
+  | "setModel"
+  | "setProvider"
+  | "pinModels"
+  | "setThreadLimit"
+  | "setSendShortcut"
+  | "setThinkingAutoCollapse"
+  | "setThinkingDefaultCollapsed"
+  | "setAlwaysShowReplyDetails"
+  | "setWideLayout"
+> {
+  const { set } = deps;
+
+  return {
+    ...createSelectionActions(deps),
+    setPermission: (permission) => {
+      writeStored(PERMISSION_PREF_KEY, permission);
+      set({ permission });
+    },
+    setOmpServiceTier: async (tier) => {
+      await updateSettings(() => ({ ompOpenaiServiceTier: tier }));
+      set({ ompServiceTier: tier });
+    },
+    setCodexServiceTier: async (tier) => {
+      await updateSettings(() => ({ codexServiceTier: tier }));
+      set({ codexServiceTier: tier });
     },
 
     setThreadLimit: (limit) => {

@@ -295,6 +295,41 @@ describe("ChangesPanel virtual rows", () => {
     expect(container.querySelector("header")!.textContent).not.toContain("stage pending");
   });
 
+  function showNestedRepository() {
+    // The file tree can select a second repository under the same workspace,
+    // including one with identical relative paths.
+    act(() => useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: { ...statusByWorkspace, "/repo/nested": statusByWorkspace["/repo"] },
+    })));
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo/nested" />));
+  }
+
+  it("does not retarget a discard confirmation to the newly selected repository", async () => {
+    const discard = container.querySelector<HTMLButtonElement>('[aria-label="git.discard"]')!;
+    const confirm = () => [...container.querySelectorAll("button")].find((b) => b.textContent === "confirm");
+    act(() => discard.click());
+    expect(confirm()).toBeDefined();
+    showNestedRepository();
+    await act(async () => confirm()?.click());
+    expect(useGitStore.getState().discard).not.toHaveBeenCalled();
+    expect(confirm()).toBeUndefined();
+  });
+
+  it("keeps draft text and late action errors with their own repository", async () => {
+    let reject!: (error: Error) => void;
+    useGitStore.setState({ stage: () => new Promise((_, fail) => { reject = fail; }) });
+    act(() => [...container.querySelectorAll("button")].find((b) => b.textContent === "write draft")!.click());
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="git.stage"]')!.click());
+    showNestedRepository();
+    expect(container.querySelector("textarea")!.value).toBe("");
+    expect(container.querySelector("header")!.textContent).not.toContain("stage pending");
+    await act(async () => reject(new Error("parent stage failed")));
+    expect(container.querySelector("header")!.textContent).not.toContain("parent stage failed");
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    expect(container.querySelector("textarea")!.value).toBe("saved draft");
+    expect(container.querySelector("header")!.textContent).toContain("parent stage failed");
+  });
+
   it("keeps an open discard confirmation in place when a refresh fails meanwhile", () => {
     const row = container.querySelectorAll("section")[1].querySelector("li")!;
     act(() => row.querySelector<HTMLButtonElement>('[aria-label="git.discard"]')!.click());

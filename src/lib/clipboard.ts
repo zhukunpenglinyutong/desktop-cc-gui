@@ -78,69 +78,49 @@ export async function copyText(text: string): Promise<boolean> {
   return copyTextWithExecCommand(text);
 }
 
-export function installClipboardPolyfill(): void {
-  if (typeof window === "undefined" || typeof navigator === "undefined") {
-    return;
-  }
+async function writeWithFallback(text: string): Promise<void> {
+  if (!copyTextWithExecCommand(text)) throw new Error("Clipboard copy failed");
+}
 
+function defineClipboardProperty(target: object, key: string, value: unknown): boolean {
+  try {
+    Object.defineProperty(target, key, { value, configurable: true, writable: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function installMissingClipboard(nav: { clipboard?: Clipboard }): void {
+  const clipboard = {
+    writeText: writeWithFallback,
+    readText: async (): Promise<string> => {
+      throw new Error("Clipboard readText is not supported in insecure contexts");
+    },
+  };
+  if (defineClipboardProperty(nav, "clipboard", clipboard)) return;
+  try {
+    nav.clipboard = clipboard as Clipboard;
+    return;
+  } catch {
+    // Some WebViews expose a read-only accessor on the prototype.
+  }
+  if (typeof Navigator !== "undefined" && Navigator.prototype) {
+    defineClipboardProperty(Navigator.prototype, "clipboard", clipboard);
+  }
+}
+
+export function installClipboardPolyfill(): void {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return;
   try {
     const nav = navigator as unknown as { clipboard?: Clipboard };
     if (!nav.clipboard) {
-      const polyfillClipboard = {
-        writeText: async (text: string): Promise<void> => {
-          const success = copyTextWithExecCommand(text);
-          if (!success) {
-            throw new Error("Clipboard copy failed");
-          }
-        },
-        readText: async (): Promise<string> => {
-          throw new Error("Clipboard readText is not supported in insecure contexts");
-        },
-      };
-
-      try {
-        Object.defineProperty(navigator, "clipboard", {
-          value: polyfillClipboard,
-          configurable: true,
-          writable: true,
-        });
-        return;
-      } catch {
-        try {
-          nav.clipboard = polyfillClipboard as Clipboard;
-          return;
-        } catch {
-          if (typeof Navigator !== "undefined" && Navigator.prototype) {
-            try {
-              Object.defineProperty(Navigator.prototype, "clipboard", {
-                value: polyfillClipboard,
-                configurable: true,
-                writable: true,
-              });
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
+      installMissingClipboard(nav);
     } else if (typeof nav.clipboard.writeText !== "function") {
-      try {
-        Object.defineProperty(nav.clipboard, "writeText", {
-          value: async (text: string): Promise<void> => {
-            const success = copyTextWithExecCommand(text);
-            if (!success) {
-              throw new Error("Clipboard copy failed");
-            }
-          },
-          configurable: true,
-          writable: true,
-        });
-      } catch {
-        // ignore
-      }
+      defineClipboardProperty(nav.clipboard, "writeText", writeWithFallback);
     }
   } catch {
-    // Ignore environments where globals cannot be modified
+    // Getter access can be denied. copyText can still use the fallback.
   }
 }
 

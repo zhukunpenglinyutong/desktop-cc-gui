@@ -80,6 +80,23 @@ describe("id and crypto.randomUUID fallback", () => {
     });
   });
 
+  it("does not re-enter the installed fallback on an HTTP context", () => {
+    let reads = 0;
+    const crypto = new Proxy({ getRandomValues: (arr: Uint8Array) => arr.fill(17) }, {
+      get(target, name, receiver) {
+        if (name === "randomUUID" && ++reads > 8) throw new Error("recursive lookup");
+        return Reflect.get(target, name, receiver);
+      },
+    });
+    withMockCrypto(crypto, () => {
+      installCryptoRandomUUIDPolyfill();
+      installCryptoRandomUUIDPolyfill();
+      reads = 0;
+      expect(globalThis.crypto.randomUUID()).toBe("11111111-1111-4111-9111-111111111111");
+      expect(reads).toBeLessThanOrEqual(3);
+    });
+  });
+
   it("newId produces valid UUID", () => {
     const id = newId();
     expect(id).toMatch(UUID_V4_REGEX);

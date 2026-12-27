@@ -73,12 +73,26 @@ describe("file tree preferences", () => {
     const store = useFileTreePreferencesStore.getState();
     const first = store.setHideIgnored(true);
     await vi.waitFor(() => expect(mocks.updateAppSettings).toHaveBeenCalledTimes(1));
-    await store.setHideIgnored(false);
-    await store.setHideIgnored(true);
+    const second = store.setHideIgnored(false);
+    const third = store.setHideIgnored(true);
+    expect(useFileTreePreferencesStore.getState().hideIgnored).toBe(true);
+    expect(mocks.updateAppSettings).toHaveBeenCalledTimes(1);
 
     failFirst(new Error("disk full"));
     await expect(first).rejects.toThrow("disk full");
+    await Promise.all([second, third]);
+    expect(mocks.updateAppSettings).toHaveBeenCalledTimes(3);
+    expect(mocks.updateAppSettings).toHaveBeenLastCalledWith({ fileTreeHideIgnored: true });
     expect(useFileTreePreferencesStore.getState().hideIgnored).toBe(true);
+  });
+
+  it("restores the last saved value when both rapid toggles fail", async () => {
+    mocks.getAppSettings.mockResolvedValue({ fileTreeHideIgnored: false });
+    mocks.updateAppSettings.mockRejectedValue(new Error("disk full"));
+    const store = useFileTreePreferencesStore.getState();
+    const results = await Promise.allSettled([store.setHideIgnored(true), store.setHideIgnored(false)]);
+    expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
+    expect(useFileTreePreferencesStore.getState().hideIgnored).toBe(false);
   });
 
   it("rolls the switch back when the write fails", async () => {

@@ -1,0 +1,121 @@
+use super::WorkspaceOwner;
+use git2::{Repository, StatusOptions};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceVcsMetadata {
+    pub git_branch: Option<String>,
+    pub git_head: Option<String>,
+    pub dirty: bool,
+}
+
+/// Small read-only VCS summary used by the generic workspace metadata API.
+pub fn workspace_vcs_metadata(path: &Path) -> Option<WorkspaceVcsMetadata> {
+    let repo = Repository::discover(path).ok()?;
+    let head = repo.head().ok();
+    // A detached HEAD's shorthand is the literal "HEAD" — that is not a
+    // branch name, and plugins key per-branch state off this field.
+    let git_branch = head
+        .as_ref()
+        .filter(|_| !repo.head_detached().unwrap_or(false))
+        .and_then(|head| head.shorthand().map(str::to_owned));
+    let git_head = head
+        .as_ref()
+        .and_then(|head| head.target())
+        .map(|oid| oid.to_string());
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    // Unknown is not clean: a failed status read must not report a spotless
+    // worktree. Conservative dirty=true only makes a plugin refresh more.
+    let dirty = repo
+        .statuses(Some(&mut opts))
+        .map(|statuses| !statuses.is_empty())
+        .unwrap_or(true);
+    Some(WorkspaceVcsMetadata {
+        git_branch,
+        git_head,
+        dirty,
+    })
+}
+
+/// Open `path` only when that directory is itself a worktree root. Standard
+/// worktrees have a `.git` directory; linked worktrees carry a `.git` file.
+/// The cheap `.git` existence guard avoids `Repository::discover` walking up
+/// and mislabeling every ordinary folder under the workspace repo. The
+/// canonicalized comparison then rejects a parent repo opened through a
+/// stale/odd `.git` layout.
+pub(super) fn open_exact_repo(path: &std::path::Path) -> Option<Repository> {
+    if !path.join(".git").exists() {
+        return None;
+    }
+    let repo = Repository::open(path).ok()?;
+    let workdir = repo.workdir()?;
+    let expected = std::fs::canonicalize(path).ok()?;
+    let actual = std::fs::canonicalize(workdir).ok()?;
+    (actual == expected).then_some(repo)
+}
+
+/// Sync body of `git_workspace_owners`. `Repository::discover` matches
+/// `git_status`: a workspace opened on a repo subdirectory still counts.
+pub(super) fn workspace_owners_blocking(paths: Vec<String>) -> Vec<WorkspaceOwner> {
+    paths
+        .into_iter()
+        .filter_map(|path| {
+            let repo = Repository::discover(&path).ok()?;
+            let url = repo.find_remote("origin").ok()?.url()?.to_string();
+            let slug = crate::git_worktree::github_owner_repo(&url)?;
+            let login = slug.split('/').next()?.to_string();
+            Some(WorkspaceOwner { path, login })
+        })
+        .collect()
+}
+
+pub(crate) fn open_repo(path: &str) -> Result<Repository, String> {
+    Repository::discover(path).map_err(map_open_repo_error)
+}
+
+/// libgit2 打开仓库失败的分类。
+///
+/// 旧实现把**所有**错误都报成 `NOT_A_REPO`：Windows 上常见的「所有权不受
+/// 信任」（仓库由其它用户/管理员创建）、路径过长、仓库损坏、无权限等，
+/// 在界面上全部被误报成「不是 Git 仓库」，用户无法判断真正原因。
+/// 这里按错误类型分流：确实不是仓库才给 `NOT_A_REPO`（前端据此显示空态），
+/// 其余错误保留可操作的具体信息。
+fn map_open_repo_error(error: git2::Error) -> String {
+    if error.code() == git2::ErrorCode::NotFound {
+        return "NOT_A_REPO".to_string();
+    }
+    let message = error.message().trim().to_string();
+    // libgit2 的属主校验以 GIT_EOWNER 失败（git2 的 `ErrorCode::Owner`）；
+    // 提示语只作兜底，措辞变了也不会退回成通用失败。
+    if error.code() == git2::ErrorCode::Owner
+        || message.to_lowercase().contains("not owned by current user")
+    {
+        return format!("GIT_UNSAFE_REPO:{message}");
+    }
+    format!("GIT_OPEN_FAILED:{message}")
+}
+
+pub(super) fn init_repository(path: &str) -> Result<(), String> {
+    let dir = Path::new(path);
+    if !dir.is_dir() {
+        return Err(format!("not a directory: {path}"));
+    }
+    match Repository::discover(dir) {
+        // The panel's NOT_A_REPO can be stale (`git init` ran in a terminal
+        // meanwhile); a nested repository would hide the outer one's changes.
+        Ok(_) => return Ok(()),
+        // Anything but "none found" — e.g. libgit2's ownership check on a
+        // repository cloned by another account — may hide one above us.
+        Err(e) if e.code() != git2::ErrorCode::NotFound => return Err(e.message().to_string()),
+        Err(_) => {}
+    }
+    let mut opts = git2::RepositoryInitOptions::new();
+    opts.mkdir(false).mkpath(false).no_reinit(true);
+    Repository::init_opts(dir, &opts)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests;

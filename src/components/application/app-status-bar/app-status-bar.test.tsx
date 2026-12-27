@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 
 // Minimal stubs: the status bar polls ipc.appMetrics / rescanSessions and
-// subscribes via listenScanProgress; none of that is under test here.
+// subscribes via listenScanProgress. Metrics responses are opt-in per test.
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     appMetrics: vi.fn(() => Promise.withResolvers<unknown>().promise),
@@ -25,6 +25,7 @@ vi.mock("@/lib/platform", () => ({
   pickFile: vi.fn(async () => null),
 }));
 
+import { ipc, type AppMetrics } from "@/lib/ipc";
 import { AppStatusBar } from "./app-status-bar";
 import { getAppVersion } from "@/lib/platform";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
@@ -178,4 +179,52 @@ describe("AppStatusBar version chip", () => {
       container.remove();
     }
   });
+});
+
+it("polls metrics only when visible and idle, ignoring results from the previous mount", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const first = Promise.withResolvers<AppMetrics>();
+  const late = Promise.withResolvers<AppMetrics>();
+  const poll = vi.mocked(ipc.appMetrics).mockClear()
+    .mockReturnValueOnce(first.promise)
+    .mockRejectedValueOnce(new Error("metric unavailable"))
+    .mockReturnValueOnce(late.promise)
+    .mockResolvedValueOnce({ memoryBytes: 3 * 1024 ** 2, cpuPercent: 3 });
+  const tick = async (ms: number) => act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+
+  try {
+    await act(async () => root.render(<AppStatusBar />));
+    await tick(6000);
+    expect(poll).toHaveBeenCalledTimes(1);
+    await act(async () => first.resolve({ memoryBytes: 2 * 1024 ** 2, cpuPercent: 1 }));
+    expect(container.textContent).toContain("2 MB");
+    hidden.mockReturnValue(true);
+    await tick(6000);
+    expect(poll).toHaveBeenCalledTimes(1);
+    hidden.mockReturnValue(false);
+    await tick(3000);
+    expect(container.textContent).not.toContain("2 MB");
+    await tick(3000);
+    expect(poll).toHaveBeenCalledTimes(3);
+
+    await act(async () => root.render(null));
+    await act(async () => root.render(<AppStatusBar />));
+    await act(async () => late.resolve({ memoryBytes: 4 * 1024 ** 2, cpuPercent: 2 }));
+    expect(container.textContent).toContain("3 MB");
+    expect(container.textContent).not.toContain("4 MB");
+    await tick(3000);
+    expect(poll).toHaveBeenCalledTimes(5);
+    await act(async () => root.render(null));
+    await tick(6000);
+    expect(poll).toHaveBeenCalledTimes(5);
+  } finally {
+    await act(async () => root.unmount());
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
 });

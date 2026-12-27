@@ -1,6 +1,9 @@
 import { joinCodexPatches } from "../codex-patches";
-import type { Message, TodosPayload } from "@/lib/ipc";
+import type { Message } from "@/lib/ipc";
+import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
+
+export { sameToolValue, type ToolMessageInput } from "./tool-patches";
 
 /**
  * Streaming buffers and bySession write helpers. Leaf module: functions are
@@ -238,6 +241,13 @@ export const runRouting = new Map<string, string>();
  * can still be explicitly resumed without retaining that transcript. */
 export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
+// An older backend may allocate a different id after the user has already
+// stopped the pending launch. There may no longer be a session to mark.
+export function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
+  settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
+  if (settledRuns.size > 256) settledRuns.delete(settledRuns.keys().next().value!);
+}
+
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);
   for (const id of runIds) {
@@ -398,6 +408,11 @@ interface PendingStream {
   parts: StreamPart[];
 }
 /** sessionKey -> ordered stream chunks not yet flushed into rows */
+/** Sessions whose run is inside a provider-retry backoff. Kept out of the
+ *  store read path on purpose: the delta handlers test this set (O(1)) rather
+ *  than reading `bySession` for every streamed token. */
+export const retryingKeys = new Set<string>();
+
 const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
@@ -552,6 +567,7 @@ export function drainPending(key: string): PendingStream | null {
  * adopts its native id), or the next flush resurrects the old key with
  * orphaned content. */
 export function migratePendingStream(fromKey: string, toKey: string) {
+  if (retryingKeys.delete(fromKey)) retryingKeys.add(toKey);
   const pending = pendingStreams.get(fromKey);
   if (!pending) return;
   pendingStreams.delete(fromKey);
@@ -564,20 +580,6 @@ export function migratePendingStream(fromKey: string, toKey: string) {
   );
 }
 
-export interface ToolMessageInput {
-  text: string;
-  path?: string | null;
-  todos?: TodosPayload | null;
-  args?: unknown;
-  patch?: boolean;
-  result?: unknown;
-  partialResult?: boolean;
-  /** The engine's id for the call. A result patch pairs to its call on this
-   *  rather than on the tool name, which collides across parallel calls of
-   *  the same tool (four `TaskCreate` in one batch all share a name). */
-  toolCallId?: string | null;
-}
-
 export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
   if (!receipts?.size) return rows;
   rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
@@ -586,37 +588,6 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
     if (!receipt) return row;
     return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
   });
-}
-
-export function sameToolValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  const pending: Array<[unknown, unknown]> = [[left, right]];
-  const seen = new WeakMap<object, object>();
-  while (pending.length) {
-    const [current, incoming] = pending.pop()!;
-    if (Object.is(current, incoming)) continue;
-    if (!current || !incoming || typeof current !== "object" || typeof incoming !== "object") return false;
-    const prototype = Object.getPrototypeOf(current);
-    if (prototype !== Object.getPrototypeOf(incoming)) return false;
-    if (Array.isArray(current)) {
-      if (current.length !== (incoming as unknown[]).length) return false;
-    } else if (prototype !== Object.prototype && prototype !== null) {
-      return false;
-    }
-    const previous = seen.get(current);
-    if (previous) {
-      if (previous !== incoming) return false;
-      continue;
-    }
-    seen.set(current, incoming);
-    const keys = Object.keys(current);
-    if (keys.length !== Object.keys(incoming).length) return false;
-    for (const key of keys) {
-      if (!Object.hasOwn(incoming, key)) return false;
-      pending.push([(current as Record<string, unknown>)[key], (incoming as Record<string, unknown>)[key]]);
-    }
-  }
-  return true;
 }
 
 /** Flush and settle preceding stream chunks first, so even a single tool
@@ -639,42 +610,7 @@ export function appendToolMessages<T extends BySessionSlice>(
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
-    const hasResults = tools.some((tool) => tool.patch && tool.result !== undefined);
-    const emptyTools = new Map<string, { indices: number[]; cursor: number }>();
-    const indicesBySeq = new Map<number, number[]>();
-    let lastSeq = -Infinity;
-    const toolIndices: number[] = [];
-    const resultTargets = new Map<string, { scanned: number; index: number }>();
-    /** tool call id -> row index. An engine that reports ids lets a result
-     *  patch land on its own call; the name+watermark scan below is the
-     *  fallback for engines that do not. */
-    const callRows = new Map<string, number>();
-    for (const tool of tools) {
-      if (tool.patch && tool.toolCallId) callRows.set(tool.toolCallId, -1);
-      if (tool.patch && tool.result === undefined) emptyTools.set(tool.text, { indices: [], cursor: 0 });
-    }
-    const hasPatches = hasResults || emptyTools.size > 0;
-    const indexSeq = (seq: number, index: number) => {
-      const indices = indicesBySeq.get(seq);
-      if (indices) indices.push(index);
-      else indicesBySeq.set(seq, [index]);
-    };
-    const indexMessage = (message: Message, index: number) => {
-      // Strictly increasing seqs make the target unique. Only pay for a
-      // full seq index if we must support legacy patches across equal seqs.
-      const seq = message.seq;
-      if (indicesBySeq.size || !(seq > lastSeq)) {
-        if (!indicesBySeq.size) {
-          for (let i = 0; i < index; i++) indexSeq(messages[i].seq, i);
-        }
-        indexSeq(seq, index);
-      }
-      lastSeq = seq;
-      if (message.role !== "tool") return;
-      if (hasResults) toolIndices.push(index);
-      if (message.toolCallId && callRows.has(message.toolCallId)) callRows.set(message.toolCallId, index);
-      if (message.args == null) emptyTools.get(message.text)?.indices.push(index);
-    };
+    const patches = tools.some((tool) => tool.patch) ? new ToolPatchIndex(tools) : undefined;
     // Settle and index in one pass, reusing the private copy made when a
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = 0; i < messages.length; i++) {
@@ -683,7 +619,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         writable();
         messages[i] = { ...message, live: false };
       }
-      if (hasPatches) indexMessage(message, i);
+      patches?.add(messages, message, i);
     }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
@@ -701,66 +637,26 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(result !== undefined ? { result } : {}),
         };
         writable();
-        if (hasPatches) indexMessage(message, messages.length);
+        patches?.add(messages, message, messages.length);
         messages.push(message);
         continue;
       }
-      let target = -1;
-      if (toolCallId) {
-        target = callRows.get(toolCallId) ?? -1;
-        // An explicit but unknown id is not permission to patch a same-name
-        // call. This can be a late receipt for a row outside loaded history.
-        if (target < 0) {
-          if (prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
-            receipts ??= new Map(prev.historyReceipts);
-            receipts.set(toolCallId, tool);
-            // A normal history read fetches at most 100 rows.
-            if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
-          }
-          continue;
+      const targets = patches?.targets(messages, tool);
+      if (!targets) {
+        // A late final receipt can belong to a row outside loaded history.
+        if (toolCallId && prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
+          receipts ??= new Map(prev.historyReceipts);
+          receipts.set(toolCallId, tool);
+          // A normal history read fetches at most 100 rows.
+          if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
         }
+        continue;
       }
-      // Command output can only update its original call, even if that row
-      // is missing from the loaded history.
-      if (target < 0 && partialResult) continue;
-      if (target < 0 && result !== undefined) {
-        const cached = resultTargets.get(text);
-        target = cached?.index ?? -1;
-        for (let offset = toolIndices.length - 1; offset >= (cached?.scanned ?? 0); offset--) {
-          const index = toolIndices[offset];
-          if (!text || messages[index].text.includes(text)) {
-            target = index;
-            break;
-          }
-        }
-        resultTargets.set(text, { scanned: toolIndices.length, index: target });
-      } else if (target < 0) {
-        const queue = emptyTools.get(text);
-        if (queue) {
-          while (queue.cursor < queue.indices.length && messages[queue.indices[queue.cursor]].args != null) {
-            queue.cursor++;
-          }
-          target = queue.indices[queue.cursor] ?? -1;
-        }
-      }
-      if (target < 0) continue;
-      for (const index of indicesBySeq.get(messages[target].seq) ?? [target]) {
-        const message = messages[index];
-        // Legacy histories with duplicate sequence numbers share argument
-        // patches and plain text that fills an empty row. Never copy a
-        // structured receipt across ids or overwrite another call's result.
-        if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
-            (partialResult || typeof result !== "string" || message.result !== undefined)) continue;
-        const patchFields = result !== undefined
-          ? { result, ...(todos ? { todos } : {}) }
-          : {
-              path: path ?? message.path,
-              ...(todos ? { todos } : {}),
-              ...(args !== undefined ? { args } : {}),
-            };
-        if (Object.entries(patchFields).every(([field, value]) => sameToolValue(message[field as keyof Message], value))) continue;
+      for (const index of targets) {
+        const updated = applyToolPatch(messages[index], tool);
+        if (updated === messages[index]) continue;
         writable();
-        messages[index] = { ...message, ...patchFields };
+        messages[index] = updated;
       }
     }
     if (messages === prev.messages && !receipts) return s;

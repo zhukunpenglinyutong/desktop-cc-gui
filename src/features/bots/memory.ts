@@ -93,6 +93,9 @@ interface MemoryStore {
   setReview: (botId: string, outcome: MemoryReviewOutcome) => void;
 }
 
+// Two refreshes for one bot can overlap (editor, preview, review).
+let refreshSequence = 0;
+
 export const useMemoryStore = create<MemoryStore>()((set, get) => ({
   botId: null,
   view: null,
@@ -100,13 +103,20 @@ export const useMemoryStore = create<MemoryStore>()((set, get) => ({
   error: null,
   lastReview: null,
   refresh: async (botId) => {
-    set({ botId, loading: true });
+    const sequence = ++refreshSequence;
+    // A cached view can only be served under the same bot identity.
+    set((state) => ({
+      botId,
+      view: state.botId === botId ? state.view : null,
+      error: null,
+      loading: true,
+    }));
     try {
       const view = await ipc.memoryList(botId);
-      if (get().botId !== botId) return;
+      if (sequence !== refreshSequence || get().botId !== botId) return;
       set({ view, error: null, loading: false });
     } catch (error) {
-      if (get().botId !== botId) return;
+      if (sequence !== refreshSequence || get().botId !== botId) return;
       set({ error: memoryErrorMessage(error), loading: false });
     }
   },

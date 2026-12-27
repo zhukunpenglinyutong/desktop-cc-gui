@@ -141,6 +141,33 @@ describe("CommandPalette", () => {
     expect(dialog()!.textContent).toContain("没有匹配的命令");
   });
 
+  it("runs a command once even when two confirmations arrive before close commits", () => {
+    const run = vi.fn();
+    register({ id: "test:once", title: () => "OnceOnly", run });
+    for (let count = 1; count <= 2; count++) {
+      openPalette();
+      typeQuery(document.querySelector("input")!, "OnceOnly");
+      act(() => {
+        for (let i = 0; i < 2; i++) {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+        }
+      });
+      expect(run).toHaveBeenCalledTimes(count);
+      expect(dialog()!.open).toBe(false);
+    }
+  });
+
+  it("keeps a valid cursor when a matching command registers after an empty result", () => {
+    const run = vi.fn();
+    openPalette();
+    typeQuery(document.querySelector("input")!, "New registration");
+    keydown({ key: "ArrowDown" });
+    register({ id: "test:late", title: () => "New registration", run });
+    expect(document.querySelector('[aria-selected="true"]')?.textContent).toBe("New registration");
+    keydown({ key: "Enter" });
+    expect(run).toHaveBeenCalledOnce();
+  });
+
   it("Enter runs the active command and closes the palette", () => {
     const run = vi.fn();
     register({ id: "test:run", title: () => "Runnable", run });

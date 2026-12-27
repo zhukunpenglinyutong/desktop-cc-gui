@@ -414,3 +414,24 @@ it("drops a stale content response that lands after a newer one", async () => {
     vi.useRealTimers();
   }
 });
+
+it("keeps the first result selectable after ArrowDown during a pending content search", async () => {
+  vi.useFakeTimers();
+  try {
+    const pending = Promise.withResolvers<MessageSearchPage>();
+    vi.mocked(ipc.searchMessages).mockReturnValueOnce(pending.promise);
+    const { onThreadSelect, onClose } = await render(true);
+    await type("正文命中");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(options()).toHaveLength(0);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })); });
+    await act(async () => { pending.resolve(page({ hits: [contentHit({})] })); });
+    expect(options()[0]?.getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" })); });
+    expect(onThreadSelect).toHaveBeenCalledWith("claude/s-1");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
