@@ -35,6 +35,98 @@ struct ExportMessage {
     result_lang: Option<&'static str>,
 }
 
+const MAX_EXPORT_TOOL_PAYLOAD_CHARS: usize = 10_000;
+
+/// Match ECMAScript `OrdinaryOwnPropertyKeys` array-index recognition:
+/// canonical decimal integer in `0..=2^32 - 2` (no leading zeros or sign).
+fn js_array_index(key: &str) -> Option<u32> {
+    if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    let index = key.parse::<u32>().ok()?;
+    (index != u32::MAX).then_some(index)
+}
+
+/// Convert integral floats within JS's safe integer range (`1.0` -> `1`, `-0.0` -> `0`)
+/// so host pretty-printing matches browser `JSON.stringify`.
+fn js_safe_integral_float(num: &serde_json::Number) -> Option<i64> {
+    if num.is_i64() || num.is_u64() {
+        return None;
+    }
+    let f = num.as_f64()?;
+    if f.is_finite()
+        && f.fract() == 0.0
+        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
+    {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
+/// Cheap read-only check so ordinary oversized JSON tool payloads (without
+/// out-of-order array-index keys or `.0` integral floats) avoid deep-cloning
+/// the `Value` tree and re-serializing a second time.
+fn needs_js_json_normalization(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let mut seen_non_index = false;
+            let mut last_index: Option<u32> = None;
+            for (k, v) in map {
+                if let Some(idx) = js_array_index(k) {
+                    if seen_non_index || last_index.is_some_and(|prev| idx < prev) {
+                        return true;
+                    }
+                    last_index = Some(idx);
+                } else {
+                    seen_non_index = true;
+                }
+                if needs_js_json_normalization(v) {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(items) => items.iter().any(needs_js_json_normalization),
+        Value::Number(num) => js_safe_integral_float(num).is_some(),
+        _ => false,
+    }
+}
+
+/// Normalize JSON object key ordering (array-index keys ascending first, then
+/// remaining keys in original insertion order) and integral floats (`1.0` -> `1`)
+/// so host-truncated Web tool payloads match browser `JSON.stringify(v, null, 2)`.
+fn normalize_value_for_js_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut indexed: Vec<(u32, &String, &Value)> = Vec::new();
+            let mut others: Vec<(&String, &Value)> = Vec::new();
+            for (k, v) in map {
+                if let Some(idx) = js_array_index(k) {
+                    indexed.push((idx, k, v));
+                } else {
+                    others.push((k, v));
+                }
+            }
+            indexed.sort_by_key(|(idx, _, _)| *idx);
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (_, k, v) in indexed {
+                out.insert(k.clone(), normalize_value_for_js_json(v));
+            }
+            for (k, v) in others {
+                out.insert(k.clone(), normalize_value_for_js_json(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(normalize_value_for_js_json).collect()),
+        Value::Number(num) => match js_safe_integral_float(num) {
+            Some(int) => Value::Number(int.into()),
+            None => Value::Number(num.clone()),
+        },
+        _ => value.clone(),
+    }
+}
+
 fn truncate_export_tool_field(
     slot: &mut Option<Value>,
 ) -> Result<(Option<usize>, Option<&'static str>), String> {
@@ -45,10 +137,21 @@ fn truncate_export_tool_field(
     let (text, lang) = if let Some(text) = value.as_str() {
         (text.trim(), None)
     } else {
-        formatted = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        let initial = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        if initial.char_indices().nth(MAX_EXPORT_TOOL_PAYLOAD_CHARS).is_none() {
+            return Ok((None, None));
+        }
+        if needs_js_json_normalization(value) {
+            // Release the first buffer before allocating the normalized Value and output.
+            drop(initial);
+            let normalized = normalize_value_for_js_json(value);
+            formatted = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
+        } else {
+            formatted = initial;
+        }
         (formatted.as_str(), Some("json"))
     };
-    let Some((boundary, _)) = text.char_indices().nth(10_000) else {
+    let Some((boundary, _)) = text.char_indices().nth(MAX_EXPORT_TOOL_PAYLOAD_CHARS) else {
         return Ok((None, None));
     };
     let omitted = text[boundary..].chars().count();
@@ -1757,6 +1860,98 @@ mod tests {
         let direct_json = export_payload_json(vec![tool], &serde_json::json!({"includeTools":true})).unwrap();
         let reparsed: Value = serde_json::from_str(&direct_json).unwrap();
         assert_eq!(reparsed, visible);
+    }
+
+    #[test]
+    fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
+        // Parse from raw JSON so preserve_order keeps original non-JS key order
+        // and preserves `1.0` as an f64 before truncation.
+        let blob = "z".repeat(10_020);
+        let raw_args: Value = serde_json::from_str(&format!(
+            r#"{{"b":1.0,"negZero":-0.0,"big":1e20,"frac":1.5,"10":"ten","2":"two","00":"z2","01":"pad","+1":"plus","-0":"negStr","4294967294":"maxIdx","4294967295":"max","0":"zero","nested":{{"k":"v","3":"three","1":"one"}},"blob":"{blob}"}}"#
+        ))
+        .unwrap();
+        let raw_result: Value = serde_json::from_str(&format!(
+            r#"{{"tail":"ok","2":"second","0":"first","dump":"{blob}"}}"#
+        ))
+        .unwrap();
+        assert!(needs_js_json_normalization(&raw_args));
+        assert!(needs_js_json_normalization(&raw_result));
+        assert!(!needs_js_json_normalization(&serde_json::json!({
+            "0": "ok",
+            "2": "ok",
+            "blob": blob,
+            "count": 42
+        })));
+
+        let tool = crate::history::Message {
+            seq: 1, compact_command_seq: None, role: "tool".into(), text: "inspect".into(),
+            ts: None, path: None, tool_call_id: None,
+            args: Some(raw_args),
+            result: Some(raw_result),
+            todos: None, usage: None, model: None, effort: None, duration_ms: None, images: vec![],
+        };
+        let visible = export_payload(vec![tool], &serde_json::json!({"includeTools":true})).unwrap();
+        let truncated = visible[0]["args"].as_str().unwrap();
+        assert_eq!(truncated.chars().count(), MAX_EXPORT_TOOL_PAYLOAD_CHARS);
+        assert_eq!(visible[0]["argsLang"], "json");
+        assert!(visible[0]["argsOmitted"].as_u64().unwrap() > 0);
+        // Matches JS JSON.stringify(v, null, 2): array indices ascending first (0..=2^32-2),
+        // then non-index keys in original insertion order, safe integral floats as integers,
+        // and >2^53 floats left intact without i64 saturation.
+        let expected_prefix = concat!(
+            "{\n",
+            "  \"0\": \"zero\",\n",
+            "  \"2\": \"two\",\n",
+            "  \"10\": \"ten\",\n",
+            "  \"4294967294\": \"maxIdx\",\n",
+            "  \"b\": 1,\n",
+            "  \"negZero\": 0,\n",
+            "  \"big\": 1e+20,\n",
+            "  \"frac\": 1.5,\n",
+            "  \"00\": \"z2\",\n",
+            "  \"01\": \"pad\",\n",
+            "  \"+1\": \"plus\",\n",
+            "  \"-0\": \"negStr\",\n",
+            "  \"4294967295\": \"max\",\n",
+            "  \"nested\": {\n",
+            "    \"1\": \"one\",\n",
+            "    \"3\": \"three\",\n",
+            "    \"k\": \"v\"\n",
+            "  },\n",
+            "  \"blob\": \"zzzz"
+        );
+        assert!(
+            truncated.starts_with(expected_prefix),
+            "unexpected prefix:\n{}",
+            &truncated[..truncated.len().min(420)]
+        );
+
+        let truncated_result = visible[0]["result"].as_str().unwrap();
+        assert_eq!(truncated_result.chars().count(), MAX_EXPORT_TOOL_PAYLOAD_CHARS);
+        assert_eq!(visible[0]["resultLang"], "json");
+        assert!(visible[0]["resultOmitted"].as_u64().unwrap() > 0);
+        assert!(truncated_result.starts_with("{\n  \"0\": \"first\",\n  \"2\": \"second\",\n  \"tail\": \"ok\","));
+
+        // If normalizing `.0` floats brings the pretty output back under MAX_EXPORT_TOOL_PAYLOAD_CHARS,
+        // the payload must stay un-truncated.
+        let floats: Vec<String> = (0..1_500).map(|_| "1.0".to_string()).collect();
+        let raw_near_limit: Value = serde_json::from_str(&format!("[{}]", floats.join(","))).unwrap();
+        let pretty_raw = serde_json::to_string_pretty(&raw_near_limit).unwrap();
+        assert!(pretty_raw.chars().count() > MAX_EXPORT_TOOL_PAYLOAD_CHARS);
+        let normalized_pretty =
+            serde_json::to_string_pretty(&normalize_value_for_js_json(&raw_near_limit)).unwrap();
+        assert!(normalized_pretty.chars().count() <= MAX_EXPORT_TOOL_PAYLOAD_CHARS);
+        let near_tool = crate::history::Message {
+            seq: 2, compact_command_seq: None, role: "tool".into(), text: "nums".into(),
+            ts: None, path: None, tool_call_id: None,
+            args: Some(raw_near_limit),
+            result: None,
+            todos: None, usage: None, model: None, effort: None, duration_ms: None, images: vec![],
+        };
+        let near_out = export_payload(vec![near_tool], &serde_json::json!({"includeTools":true})).unwrap();
+        assert!(near_out[0]["args"].is_array());
+        assert!(near_out[0].get("argsOmitted").is_none());
     }
 
     #[test]

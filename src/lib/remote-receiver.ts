@@ -9,6 +9,9 @@ const DRAIN_TIMEOUT_MS = 5_000;
 interface Receiver {
   onOpen: () => void;
   onMessage: (text: string) => boolean | undefined;
+  /** Optional fast-path predicate for plain text frames whose per-request
+   *  routing does not depend on an unrelated in-flight binary decode. */
+  canDeliverImmediately?: (text: string) => boolean;
   disableGzip: () => void;
   onClose: () => void;
 }
@@ -101,10 +104,11 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
   ws.onclose = drain;
   ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
     if (signal.aborted || drainTimer !== undefined) return;
-    // When no prior binary decode is in flight, plain text frames need no async
-    // step and can be delivered synchronously without building a microtask
-    // backlog (e.g. a burst of large chunked export frames).
-    if (queued === 0 && typeof data === "string") {
+    // Plain text frames need no async decode step. Deliver them synchronously
+    // when nothing is ahead in the queue, or when the receiver explicitly marks
+    // a frame as independent of an in-flight binary decode (e.g. chunked text
+    // export frames arriving alongside a concurrent gzip history page).
+    if (typeof data === "string" && (queued === 0 || receiver.canDeliverImmediately?.(data))) {
       deliverText(data);
       return;
     }

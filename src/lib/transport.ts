@@ -65,6 +65,15 @@ function invalidResponse() {
   return new Error(i18n.t("common.webInvalidResponse") || "Invalid web bridge response");
 }
 
+const EXPORT_CHUNK_HEAD_RE =
+  /^\s*\{(?:\s*"(?:id|index)"\s*:\s*\d+\s*,)*\s*"type"\s*:\s*"exportChunk"\s*,/;
+
+/** Inspect only the tiny envelope prefix so chunked text export frames can be
+ *  routed by request id without queuing behind an unrelated gzip decode. */
+function isTextExportChunkFrame(text: string): boolean {
+  return EXPORT_CHUNK_HEAD_RE.test(text.slice(0, 96));
+}
+
 function reportListenerError(error: unknown) {
   console.error("Remote event listener failed", error);
 }
@@ -110,6 +119,7 @@ class WebBridge {
         resolve();
       },
       onMessage: (text) => this.onMessage(text),
+      canDeliverImmediately: isTextExportChunkFrame,
       disableGzip: () => { this.allowGzip = false; },
       onClose: () => {
         try {

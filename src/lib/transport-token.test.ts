@@ -309,3 +309,212 @@ it("refreshes the idle timeout on each exportChunk and rejects stalled chunked e
     vi.unstubAllGlobals();
   }
 });
+
+it("delivers >18 MiB and >256 text exportChunks concurrently while a gzip binary decode is paused", async () => {
+  const NativeGunzip = DecompressionStream;
+  const decodeStarted = Promise.withResolvers<void>();
+  const releaseDecode = Promise.withResolvers<void>();
+  class PausedGunzip {
+    readonly readable: ReadableStream<Uint8Array>;
+    readonly writable: DecompressionStream["writable"];
+    constructor(format: CompressionFormat) {
+      const real = new NativeGunzip(format);
+      this.writable = real.writable;
+      this.readable = real.readable.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          async transform(chunk, controller) {
+            decodeStarted.resolve();
+            await releaseDecode.promise;
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+    }
+  }
+  let socket!: Socket;
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = 1;
+    binaryType = "blob";
+    onopen!: () => void;
+    onclose!: () => void;
+    onmessage!: (e: { data: string | ArrayBuffer }) => void;
+    sent: string[] = [];
+    closed = false;
+    constructor(public url: string) { socket = this; }
+    send(raw: string) { this.sent.push(raw); }
+    close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
+    receive(frame: string | ArrayBuffer) { this.onmessage({ data: frame }); }
+  }
+  vi.stubGlobal("DecompressionStream", PausedGunzip);
+  vi.stubGlobal("WebSocket", Socket);
+  try {
+    const { invoke, listen } = await loadTransport();
+    const events: string[] = [];
+    await listen<string>("audit://order", ({ payload }) => events.push(payload));
+    const pagePending = invoke<{ ok: string }>("load_session_page", { engine: "claude", sessionId: "p1", limit: 10 });
+    const exportPending = invoke<Array<{ seq: number; text: string }>>(
+      "load_all_session_messages",
+      { engine: "claude", sessionId: "big", workspacePath: "/ws", chunked: true },
+    );
+    socket.onopen();
+    socket.receive(JSON.stringify({ type: "hello", version: "1.3.2", protocol: 2, encoding: "gzip" }));
+    await Promise.resolve();
+    const pageReq = JSON.parse(socket.sent[0]) as { id: number };
+    const exportReq = JSON.parse(socket.sent[1]) as { id: number };
+
+    // Start decoding a gzip binary history page and pause mid-decode so queued > 0.
+    const gzPage = Uint8Array.from(
+      gzipSync(JSON.stringify({ type: "response", id: pageReq.id, ok: true, payload: { ok: "page-ready" } })),
+    ).buffer;
+    socket.receive(gzPage);
+    await decodeStarted.promise;
+
+    // An event whose payload mentions `"type":"exportChunk"` must still stay ordered behind the gzip frame.
+    socket.receive(JSON.stringify({ type: "event", name: "audit://order", payload: '{"type":"exportChunk",}' }));
+    expect(events).toEqual([]);
+
+    // Burst 260 text exportChunks totalling >18 MiB (>32 MiB UTF-16) while gzip decode is still paused.
+    const head = '[{"seq":1,"text":"';
+    const tail = '"}]';
+    const partSize = 80 * 1024;
+    let index = 0;
+    socket.receive(JSON.stringify({ type: "exportChunk", id: exportReq.id, index: index++, payload: head }));
+    for (let i = 0; i < 258; i += 1) {
+      socket.receive(JSON.stringify({ type: "exportChunk", id: exportReq.id, index: index++, payload: "x".repeat(partSize) }));
+    }
+    socket.receive(JSON.stringify({ type: "exportChunk", id: exportReq.id, index: index++, payload: tail }));
+    socket.receive(JSON.stringify({ type: "response", id: exportReq.id, ok: true, chunked: true, chunks: index }));
+
+    expect(socket.closed).toBe(false);
+    expect(events).toEqual([]);
+
+    // Release the paused gzip decode; both requests and the ordered event finish cleanly.
+    releaseDecode.resolve();
+    await expect(pagePending).resolves.toEqual({ ok: "page-ready" });
+    const exported = await exportPending;
+    expect(exported).toHaveLength(1);
+    expect(exported[0].text.length).toBe(258 * partSize);
+    expect(events).toEqual(['{"type":"exportChunk",}']);
+    expect(socket.closed).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("drains prior gzip responses on malformed exportChunk and preserves completed chunked exports when prior gzip fails", async () => {
+  // Case 1: Malformed text exportChunk arrives while a healthy gzip frame is paused ->
+  // drains the healthy gzip frame, closes the socket, and disables gzip on reconnect.
+  {
+    const NativeGunzip = DecompressionStream;
+    const decodeStarted = Promise.withResolvers<void>();
+    const releaseDecode = Promise.withResolvers<void>();
+    class PausedGunzip {
+      readonly readable: ReadableStream<Uint8Array>;
+      readonly writable: DecompressionStream["writable"];
+      constructor(format: CompressionFormat) {
+        const real = new NativeGunzip(format);
+        this.writable = real.writable;
+        this.readable = real.readable.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            async transform(chunk, controller) {
+              decodeStarted.resolve();
+              await releaseDecode.promise;
+              controller.enqueue(chunk);
+            },
+          }),
+        );
+      }
+    }
+    const sockets: Socket[] = [];
+    class Socket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 1;
+      binaryType = "blob";
+      onopen!: () => void;
+      onclose!: () => void;
+      onmessage!: (e: { data: string | ArrayBuffer }) => void;
+      sent: string[] = [];
+      closed = false;
+      constructor(public url: string) { sockets.push(this); }
+      send(raw: string) { this.sent.push(raw); }
+      close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
+      receive(frame: string | ArrayBuffer) { this.onmessage({ data: frame }); }
+    }
+    vi.stubGlobal("DecompressionStream", PausedGunzip);
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      const { invoke } = await loadTransport();
+      const pagePending = invoke<{ ok: string }>("load_session_page", { engine: "claude", sessionId: "p1", limit: 5 });
+      const socket = sockets[0];
+      socket.onopen();
+      socket.receive(JSON.stringify({ type: "hello", version: "1.3.2", protocol: 2, encoding: "gzip" }));
+      await Promise.resolve();
+      const pageReq = JSON.parse(socket.sent[0]) as { id: number };
+      socket.receive(
+        Uint8Array.from(gzipSync(JSON.stringify({ type: "response", id: pageReq.id, ok: true, payload: { ok: "drained" } }))).buffer,
+      );
+      await decodeStarted.promise;
+
+      // Corrupt exportChunk trips handleDeliveryError(), closing socket while draining the in-flight gzip reply.
+      socket.receive('{"type":"exportChunk", broken');
+      expect(socket.closed).toBe(true);
+      releaseDecode.resolve();
+      await expect(pagePending).resolves.toEqual({ ok: "drained" });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
+  // Case 2: Prior gzip frame fails decompression while concurrent text exportChunks + response already arrived ->
+  // failed gzip request rejects, while the already-received chunked export completes cleanly during drain.
+  {
+    const sockets: Socket[] = [];
+    class Socket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 1;
+      binaryType = "blob";
+      onopen!: () => void;
+      onclose!: () => void;
+      onmessage!: (e: { data: string | ArrayBuffer }) => void;
+      sent: string[] = [];
+      closed = false;
+      constructor(public url: string) { sockets.push(this); }
+      send(raw: string) { this.sent.push(raw); }
+      close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
+      receive(frame: string | ArrayBuffer) { this.onmessage({ data: frame }); }
+    }
+    vi.stubGlobal("DecompressionStream", class {
+      constructor() { throw new TypeError("corrupt gzip decoder"); }
+    });
+    vi.stubGlobal("WebSocket", Socket);
+    try {
+      const { invoke } = await loadTransport();
+      const pagePending = invoke("load_session_page", { engine: "claude", sessionId: "bad-gz", limit: 5 });
+      const exportPending = invoke<Array<{ seq: number }>>("load_all_session_messages", { chunked: true });
+      const socket = sockets[0];
+      socket.onopen();
+      socket.receive(JSON.stringify({ type: "hello", version: "1.3.2", protocol: 2, encoding: "gzip" }));
+      await Promise.resolve();
+      const exportReq = JSON.parse(socket.sent[1]) as { id: number };
+
+      // Enqueue a gzip frame whose decode fails, immediately followed by the concurrent chunked export.
+      socket.receive(Uint8Array.from(gzipSync(JSON.stringify({ type: "response", id: 1, ok: true, payload: {} }))).buffer);
+      socket.receive(JSON.stringify({ type: "exportChunk", id: exportReq.id, index: 0, payload: '[{"seq":7}]' }));
+      socket.receive(JSON.stringify({ type: "response", id: exportReq.id, ok: true, chunked: true, chunks: 1 }));
+
+      const [pageResult, exportResult] = await Promise.allSettled([pagePending, exportPending]);
+      expect(pageResult.status).toBe("rejected");
+      expect(exportResult).toEqual({ status: "fulfilled", value: [{ seq: 7 }] });
+      expect(socket.closed).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+});

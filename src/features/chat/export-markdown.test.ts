@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { buildBotBlock } from "./components/agent-block";
 import { COMPACT_COMMAND_TEXT, COMPACT_SUMMARY_ROLE } from "./internal-rows";
@@ -18,6 +19,7 @@ vi.mock("@/lib/platform", async (importOriginal) => {
 
 import {
   buildExportFilename,
+  closeOpenFence,
   DEFAULT_EXPORT_MARKDOWN_OPTIONS,
   EXPORT_MARKDOWN_PREFS_KEY,
   fencedCodeBlock,
@@ -733,9 +735,10 @@ it("aligns live tail against host-truncated web tool payloads and re-reads lates
   const q1 = msg({ seq: 1, role: "user", text: "Older" });
   const a1 = msg({ seq: 2, role: "assistant", text: "Earlier reply" });
   const q2 = msg({ seq: 3, role: "user", text: "Analyze huge dump" });
-  const hugeArgs = { data: "z".repeat(10_030) };
+  const hugeArgs = JSON.parse(`{"b":1.0,"10":"ten","2":"two","data":"${"z".repeat(10_030)}"}`) as Record<string, unknown>;
   const prettyArgs = JSON.stringify(hugeArgs, null, 2);
-  const hugeResult = "R".repeat(10_040);
+  const hugeResultObj = JSON.parse(`{"tail":"ok","2":"second","0":"first","dump":"${"R".repeat(10_040)}"}`) as Record<string, unknown>;
+  const prettyResult = JSON.stringify(hugeResultObj, null, 2);
   const savedTruncatedTool: Message = {
     ...msg({
       seq: 4,
@@ -743,11 +746,12 @@ it("aligns live tail against host-truncated web tool payloads and re-reads lates
       text: "inspect",
       path: "dump.json",
       args: prettyArgs.slice(0, 10_000),
-      result: hugeResult.slice(0, 10_000),
+      result: prettyResult.slice(0, 10_000),
     }),
     argsOmitted: prettyArgs.length - 10_000,
     argsLang: "json",
-    resultOmitted: 40,
+    resultOmitted: prettyResult.length - 10_000,
+    resultLang: "json",
   };
   const liveFullTool = msg({
     seq: 4,
@@ -755,7 +759,7 @@ it("aligns live tail against host-truncated web tool payloads and re-reads lates
     text: "inspect",
     path: "dump.json",
     args: hugeArgs,
-    result: hugeResult,
+    result: hugeResultObj,
   });
   const initialReply = msg({ seq: 5, role: "assistant", text: "Working" });
   const newerReply = msg({ seq: 5, role: "assistant", text: "Working — finished!" });
@@ -880,6 +884,130 @@ it("preserves heading boundaries, indented code, millisecond timestamps and safe
     expect(html).toContain("2023-11");
   }
   expect(buildExportFilename(makeSession({ title: "CON.txt" }))).toMatch(/^session-/);
+});
+
+it("keeps valid list-embedded code fences intact and closes only leaking top-level fences", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { default: Markdown } = await import("react-markdown");
+
+  const validUnmodified = [
+    "- ```bash\n  pnpm test\n  ```",
+    "1. ```ts\n   const x = 1;\n   ```",
+    "1. ```bash\n   pnpm i\n   ```\n2. ```bash\n   pnpm build\n   ```\n3. ```bash\n   pnpm test\n   ```",
+    "- step 1\n  ```bash\n  pnpm test",
+    "1. step 1\n   ```bash\n   pnpm test",
+    "> ```js\n> const a = 1;",
+    "- outer\n  - ```js\n    const a = 1;\n    ```",
+    "<pre>\n```ts\nconst x = 1;\n</pre>",
+    "<!--\n```ts\nconst draft = 1;\n-->",
+    "<div>\n```ts\nconst x = 1;\n</div>",
+    "<details>\n<summary>demo</summary>\n```ts\nconst x = 1;\n</details>",
+    ">\tquoted line\nlazy continuation\n-\n  ```js",
+    "- <div>\n  ```js\n  </div>",
+  ];
+  for (const body of validUnmodified) {
+    // Must not inject a stray top-level fence that swallows subsequent turns.
+    expect(closeOpenFence(body)).toBe(body);
+    const { markdown } = formatSessionMarkdown(
+      makeSession(),
+      [
+        msg({ seq: 1, role: "assistant", text: body }),
+        msg({ seq: 2, role: "user", text: "Follow-up question" }),
+        msg({ seq: 3, role: "assistant", text: "Final answer" }),
+      ],
+      DEFAULT_EXPORT_MARKDOWN_OPTIONS,
+      LABELS,
+    );
+    const html = renderToStaticMarkup(createElement(Markdown, { children: markdown }));
+    expect(html.match(/<h2>/g)).toHaveLength(3);
+    expect(html).toContain("Follow-up question");
+    expect(html).toContain("Final answer");
+  }
+
+  // Truly leaking top-level fences (including one opened after exiting a list) are closed.
+  const leakingCases = [
+    "- item\n  ```js\n  const a = 1;\n```",
+    "-\n\n  ```js\n  const x = 1;",
+    "  - item\n  ```js\n  const x = 1;",
+    "> quote\n```ts\nconst y = 2;",
+    "<div>\nhi\n</div>\n\n```ts\nconst x = 1;",
+    "<pre>inline</pre>\n```ts\nconst x = 1;",
+    "<!-- note -->\n```ts\nconst x = 1;",
+  ];
+  for (const body of leakingCases) {
+    expect(closeOpenFence(body)).not.toBe(body);
+    const { markdown } = formatSessionMarkdown(
+      makeSession(),
+      [
+        msg({ seq: 1, role: "user", text: body }),
+        msg({ seq: 2, role: "assistant", text: "Subsequent answer" }),
+      ],
+      DEFAULT_EXPORT_MARKDOWN_OPTIONS,
+      LABELS,
+    );
+    const html = renderToStaticMarkup(createElement(Markdown, { children: markdown }));
+    expect(html.match(/<h2>/g)).toHaveLength(2);
+    expect(html).toContain("Subsequent answer");
+  }
+
+  // Property check: across randomized list/quote/indented/fence combinations,
+  // closeOpenFence always preserves subsequent turn headings and never mutates
+  // messages whose raw Markdown already preserves them.
+  const lineArb = fc.oneof(
+    fc.constant("hello world"),
+    fc.constant(""),
+    fc.constant("```"),
+    fc.constant("```js"),
+    fc.constant("```js`not-fence"),
+    fc.constant("````"),
+    fc.constant("~~~"),
+    fc.constant("~~~py"),
+    fc.constant("  ```"),
+    fc.constant("  ```js"),
+    fc.constant("   ```"),
+    fc.constant("    ```"),
+    fc.constant("\t```"),
+    fc.constant("- item"),
+    fc.constant("- ```js"),
+    fc.constant("-"),
+    fc.constant("  - item"),
+    fc.constant("1. item"),
+    fc.constant("1. ```bash"),
+    fc.constant("2. ```bash"),
+    fc.constant("> quote"),
+    fc.constant(">\tquote"),
+    fc.constant("> ```js"),
+    fc.constant("---"),
+    fc.constant("==="),
+    fc.constant("# heading"),
+    fc.constant("  text"),
+    fc.constant("<div>"),
+    fc.constant("</div>"),
+    fc.constant("<details>"),
+    fc.constant("</details>"),
+    fc.constant("<pre>x</pre>"),
+    fc.constant("<!-- note -->"),
+    fc.constant("<pre>\n```js\n</pre>"),
+    fc.constant("<!--\n```js\n-->"),
+  );
+  const render = (body: string) =>
+    renderToStaticMarkup(
+      createElement(Markdown, {
+        children: `# Title\n\n---\n\n## TURN_1\n\n${body}\n\n---\n\n## TURN_2_SENTINEL\n\nReply\n`,
+      }),
+    );
+  fc.assert(
+    fc.property(fc.array(lineArb, { minLength: 1, maxLength: 10 }), (lines) => {
+      const body = lines.join("\n");
+      const fixed = closeOpenFence(body);
+      const rawPreserves = render(body).includes("<h2>TURN_2_SENTINEL</h2>");
+      const fixedPreserves = render(fixed).includes("<h2>TURN_2_SENTINEL</h2>");
+      expect(fixedPreserves).toBe(true);
+      if (rawPreserves) expect(fixed).toBe(body);
+    }),
+    { numRuns: 300 },
+  );
 });
 
 it("never shares live memory owned by another workspace or remote path", async () => {

@@ -129,19 +129,351 @@ export function exportTitle(session: Pick<SessionMeta, "title" | "customTitle">,
   return conversationTurnSummary(stripAgentBlockTitle(session.title)) || fallback;
 }
 
-function closeOpenFence(text: string) {
-  let fence = "";
-  for (const line of text.split(/\r?\n/)) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (!match) continue;
-    const [, run, rest] = match;
-    if (!fence) {
-      if (run[0] !== "`" || !rest.includes("`")) fence = run;
-    } else if (run[0] === fence[0] && run.length >= fence.length && !rest.trim()) {
-      fence = "";
+const THEMATIC_BREAK_RE = /^([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+const ATX_HEADING_RE = /^#{1,6}(?:[ \t]|$)/;
+const SETEXT_UNDERLINE_RE = /^(?:=+|-+)[ \t]*$/;
+const LIST_MARKER_RE = /^([-*+]|\d{1,9}[.)])(?:([ \t]+)(.*)|$)/;
+const FENCE_RE = /^(`{3,}|~{3,})(.*)$/;
+const HTML_TYPE1_OPEN_RE = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const HTML_TYPE1_CLOSE_RE = /<\/(?:pre|script|style|textarea)>/i;
+const HTML_TYPE6_OPEN_RE =
+  /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h1|h2|h3|h4|h5|h6|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|\/?>|$)/i;
+const HTML_TYPE7_OPEN_RE =
+  /^(?:<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*\s*\/?>|<\/[A-Za-z][A-Za-z0-9-]*\s*>)[ \t]*$/;
+
+/** Advance column-aware leading whitespace. When `limitCols` is given, stop once
+ *  that column is reached, expanding any partially-consumed tab into remaining
+ *  spaces (CommonMark §2.2). */
+function advanceLeadingColumns(
+  text: string,
+  startCol: number,
+  limitCols?: number,
+): { spaces: number; endCol: number; rest: string } {
+  let col = startCol;
+  let i = 0;
+  while (i < text.length && (limitCols === undefined || col < limitCols)) {
+    const ch = text[i];
+    if (ch === " ") {
+      col += 1;
+      i += 1;
+    } else if (ch === "\t") {
+      const next = col + (4 - (col % 4));
+      if (limitCols !== undefined && next > limitCols) {
+        return {
+          spaces: limitCols - startCol,
+          endCol: limitCols,
+          rest: " ".repeat(next - limitCols) + text.slice(i + 1),
+        };
+      }
+      col = next;
+      i += 1;
+    } else {
+      break;
     }
   }
-  return fence ? text + "\n" + fence : text;
+  return { spaces: col - startCol, endCol: col, rest: text.slice(i) };
+}
+
+function matchOpenFence(rest: string): string | null {
+  const match = FENCE_RE.exec(rest);
+  if (!match) return null;
+  const [, run, info] = match;
+  return run[0] === "`" && info.includes("`") ? null : run;
+}
+
+function isClosingFence(rest: string, openFence: string): boolean {
+  const match = FENCE_RE.exec(rest);
+  if (!match) return false;
+  const [, run, tail] = match;
+  return run[0] === openFence[0] && run.length >= openFence.length && !tail.trim();
+}
+
+/** Match CommonMark §4.6 HTML block opener; returns the line-matching end
+ *  pattern, or `null` when the block closes on the next blank line. */
+function matchHtmlBlockStart(rest: string, inParagraph: boolean): RegExp | null | undefined {
+  if (!rest.startsWith("<")) return undefined;
+  if (HTML_TYPE1_OPEN_RE.test(rest)) return HTML_TYPE1_CLOSE_RE;
+  if (rest.startsWith("<!--")) return /-->/;
+  if (rest.startsWith("<?")) return /\?>/;
+  if (/^<![A-Za-z]/.test(rest)) return />/;
+  if (rest.startsWith("<![CDATA[")) return /\]\]>/;
+  if (HTML_TYPE6_OPEN_RE.test(rest)) return null;
+  if (!inParagraph && HTML_TYPE7_OPEN_RE.test(rest)) return null;
+  return undefined;
+}
+
+function canStartListItem(
+  marker: string,
+  after: string,
+  restricted: boolean,
+  exitingContainer: boolean,
+): boolean {
+  if (exitingContainer) return true;
+  if (restricted && /^\d/.test(marker) && !/^1[.)]$/.test(marker)) return false;
+  return !(restricted && !after.trim());
+}
+
+function canInterruptParagraph(
+  lead: { spaces: number; rest: string },
+  exitingContainer: boolean,
+): boolean {
+  if (lead.spaces > 3) return false;
+  const { rest } = lead;
+  if (
+    rest.startsWith(">") ||
+    ATX_HEADING_RE.test(rest) ||
+    THEMATIC_BREAK_RE.test(rest) ||
+    matchOpenFence(rest) !== null ||
+    matchHtmlBlockStart(rest, true) !== undefined
+  ) {
+    return true;
+  }
+  const match = LIST_MARKER_RE.exec(rest);
+  if (!match) return false;
+  const [, marker, , after = ""] = match;
+  return canStartListItem(marker, after, true, exitingContainer);
+}
+
+function quoteLineStartsParagraph(
+  afterGt: string,
+  gtEndCol: number,
+  prevQuoteFence: string,
+): { para: boolean; fence: string } {
+  const afterOptSpace = advanceLeadingColumns(afterGt, gtEndCol, gtEndCol + 1);
+  let col = afterOptSpace.endCol;
+  let lead = advanceLeadingColumns(afterOptSpace.rest, col);
+  if (prevQuoteFence) {
+    return lead.spaces <= 3 && isClosingFence(lead.rest, prevQuoteFence)
+      ? { para: false, fence: "" }
+      : { para: false, fence: prevQuoteFence };
+  }
+  while (lead.spaces <= 3) {
+    if (lead.rest.startsWith(">")) {
+      const nextGtCol = lead.endCol + 1;
+      const stripped = advanceLeadingColumns(lead.rest.slice(1), nextGtCol, nextGtCol + 1);
+      col = stripped.endCol;
+      lead = advanceLeadingColumns(stripped.rest, col);
+      continue;
+    }
+    if (!THEMATIC_BREAK_RE.test(lead.rest)) {
+      const listMatch = LIST_MARKER_RE.exec(lead.rest);
+      if (listMatch) {
+        const [, marker, ws = "", after = ""] = listMatch;
+        const afterMarkerCol = lead.endCol + marker.length;
+        const wsMeasure = advanceLeadingColumns(ws, afterMarkerCol);
+        const isEmpty = !after.trim();
+        const extra = isEmpty || wsMeasure.spaces >= 5 ? 1 : wsMeasure.spaces;
+        col = afterMarkerCol + extra;
+        const rem = isEmpty
+          ? ""
+          : (wsMeasure.spaces >= 5 ? " ".repeat(wsMeasure.spaces - 1) : "") + after;
+        lead = advanceLeadingColumns(rem, col);
+        if (isEmpty) break;
+        continue;
+      }
+    }
+    break;
+  }
+  if (!lead.rest || lead.spaces >= 4) return { para: false, fence: "" };
+  const open = matchOpenFence(lead.rest);
+  if (open) return { para: false, fence: open };
+  if (
+    ATX_HEADING_RE.test(lead.rest) ||
+    THEMATIC_BREAK_RE.test(lead.rest) ||
+    matchHtmlBlockStart(lead.rest, false) !== undefined
+  ) {
+    return { para: false, fence: "" };
+  }
+  return { para: true, fence: "" };
+}
+
+/** Close only an unclosed top-level code fence that would swallow subsequent
+ *  `\n\n---\n\n## Role` turn separators. Fences inside list items, blockquotes,
+ *  or HTML blocks do not open a leaking top-level fence, so we track container
+ *  nesting and HTML blocks to avoid corrupting valid Markdown (e.g.
+ *  `- \`\`\`js\n  ...\n  \`\`\`` or `<pre>\n\`\`\`js\n</pre>`). */
+export function closeOpenFence(text: string): string {
+  if (!text.includes("```") && !text.includes("~~~")) return text;
+
+  let topFence = "";
+  let containerFence: { depth: number; fence: string } | null = null;
+  let htmlBlock: { depth: number; endRe: RegExp | null } | null = null;
+  const listStack: Array<{ contentIndent: number; emptyOnly: boolean }> = [];
+  let inParagraph = false;
+  let inIndented = false;
+  let inQuotePara = false;
+  let quoteFence = "";
+
+  for (const line of text.split(/\r?\n/)) {
+    if (topFence) {
+      const { spaces, rest } = advanceLeadingColumns(line, 0);
+      if (spaces <= 3 && isClosingFence(rest, topFence)) {
+        topFence = "";
+      }
+      continue;
+    }
+
+    if (htmlBlock && htmlBlock.depth === 0) {
+      if (htmlBlock.endRe === null) {
+        if (!line.trim()) htmlBlock = null;
+        continue;
+      }
+      if (htmlBlock.endRe.test(line)) htmlBlock = null;
+      continue;
+    }
+
+    if (!line.trim()) {
+      inParagraph = false;
+      inQuotePara = false;
+      quoteFence = "";
+      if (htmlBlock && htmlBlock.endRe === null) htmlBlock = null;
+      if (!containerFence && !htmlBlock) {
+        while (listStack.length > 0 && listStack[listStack.length - 1].emptyOnly) {
+          listStack.pop();
+        }
+      }
+      continue;
+    }
+
+    const totalIndent = advanceLeadingColumns(line, 0).spaces;
+    let keep = listStack.length;
+    while (keep > 0 && totalIndent < listStack[keep - 1].contentIndent) keep -= 1;
+    const hasSiblingList = keep < listStack.length;
+
+    if ((inParagraph || inQuotePara) && !containerFence && !htmlBlock && hasSiblingList) {
+      const base = keep > 0 ? listStack[keep - 1].contentIndent : 0;
+      const slicedLead = advanceLeadingColumns(advanceLeadingColumns(line, 0, base).rest, base);
+      if (!canInterruptParagraph(slicedLead, true)) {
+        continue;
+      }
+    }
+
+    listStack.length = keep;
+    if (containerFence && listStack.length < containerFence.depth) {
+      containerFence = null;
+    }
+    if (htmlBlock && listStack.length < htmlBlock.depth) {
+      htmlBlock = null;
+    }
+    if (hasSiblingList) {
+      inParagraph = false;
+      inIndented = false;
+      inQuotePara = false;
+      quoteFence = "";
+    }
+
+    let baseCol = listStack.length > 0 ? listStack[listStack.length - 1].contentIndent : 0;
+    const consumed = advanceLeadingColumns(line, 0, baseCol).rest;
+    let lead = advanceLeadingColumns(consumed, baseCol);
+
+    if (htmlBlock) {
+      if (htmlBlock.endRe !== null && htmlBlock.endRe.test(consumed)) {
+        htmlBlock = null;
+      }
+      continue;
+    }
+
+    if (containerFence) {
+      if (lead.spaces <= 3 && isClosingFence(lead.rest, containerFence.fence)) {
+        containerFence = null;
+      }
+      continue;
+    }
+
+    const prevIndented = inIndented;
+    inIndented = false;
+
+    if (inParagraph && lead.spaces <= 3 && SETEXT_UNDERLINE_RE.test(lead.rest)) {
+      inParagraph = false;
+      continue;
+    }
+
+    if (inQuotePara && !canInterruptParagraph(lead, true)) {
+      continue;
+    }
+
+    let openedList = false;
+    let exitingContainer = hasSiblingList || inQuotePara;
+    while (lead.spaces <= 3 && !THEMATIC_BREAK_RE.test(lead.rest)) {
+      const markerMatch = LIST_MARKER_RE.exec(lead.rest);
+      if (!markerMatch) break;
+      const [, marker, ws = "", after = ""] = markerMatch;
+      if (!canStartListItem(marker, after, inParagraph || prevIndented, exitingContainer)) break;
+      const afterMarkerCol = lead.endCol + marker.length;
+      const wsMeasure = advanceLeadingColumns(ws, afterMarkerCol);
+      const isEmpty = !after.trim();
+      const extraSpaces = isEmpty || wsMeasure.spaces >= 5 ? 1 : wsMeasure.spaces;
+      const contentIndent = afterMarkerCol + extraSpaces;
+      listStack.push({ contentIndent, emptyOnly: isEmpty });
+      openedList = true;
+      exitingContainer = false;
+      inParagraph = false;
+      inQuotePara = false;
+      quoteFence = "";
+      baseCol = contentIndent;
+      const remaining = isEmpty
+        ? ""
+        : (wsMeasure.spaces >= 5 ? " ".repeat(wsMeasure.spaces - 1) : "") + after;
+      lead = advanceLeadingColumns(remaining, baseCol);
+      if (isEmpty) break;
+    }
+
+    if (lead.spaces <= 3 && lead.rest.startsWith(">")) {
+      if (listStack.length > 0) listStack[listStack.length - 1].emptyOnly = false;
+      inParagraph = false;
+      const q = quoteLineStartsParagraph(lead.rest.slice(1), lead.endCol + 1, quoteFence);
+      inQuotePara = q.para;
+      quoteFence = q.fence;
+      continue;
+    }
+
+    inQuotePara = false;
+    quoteFence = "";
+
+    if (lead.spaces <= 3) {
+      const htmlEnd = matchHtmlBlockStart(lead.rest, inParagraph);
+      if (htmlEnd !== undefined) {
+        if (listStack.length > 0) listStack[listStack.length - 1].emptyOnly = false;
+        inParagraph = false;
+        if (htmlEnd === null || !htmlEnd.test(lead.rest)) {
+          htmlBlock = { depth: listStack.length, endRe: htmlEnd };
+        }
+        continue;
+      }
+    }
+
+    if (lead.spaces <= 3 && (ATX_HEADING_RE.test(lead.rest) || THEMATIC_BREAK_RE.test(lead.rest))) {
+      if (listStack.length > 0) listStack[listStack.length - 1].emptyOnly = false;
+      inParagraph = false;
+      continue;
+    }
+
+    if (lead.spaces <= 3) {
+      const open = matchOpenFence(lead.rest);
+      if (open) {
+        if (listStack.length > 0) {
+          listStack[listStack.length - 1].emptyOnly = false;
+          containerFence = { depth: listStack.length, fence: open };
+        } else {
+          topFence = open;
+        }
+        inParagraph = false;
+        continue;
+      }
+    }
+
+    if (listStack.length > 0 && !openedList) {
+      listStack[listStack.length - 1].emptyOnly = false;
+    }
+    if (lead.spaces >= 4 && !inParagraph) {
+      inIndented = true;
+    } else {
+      inParagraph = Boolean(lead.rest);
+    }
+  }
+
+  if (!topFence) return text;
+  return `${text.endsWith("\n") ? text : `${text}\n`}${topFence}`;
 }
 
 export function buildExportFilename(
