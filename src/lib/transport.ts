@@ -49,6 +49,7 @@ type Listener = (payload: unknown) => unknown;
 
 interface PendingReq {
   exportChunks?: string[];
+  touch?: () => void;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
 }
@@ -154,6 +155,7 @@ class WebBridge {
       if (msg.type === "exportChunk") {
         if (entry.exportChunks && entry.exportChunks.length === msg.index && typeof msg.payload === "string") {
           entry.exportChunks.push(msg.payload);
+          entry.touch?.();
         } else {
           this.pending.delete(id);
           entry.reject(new Error("Invalid export chunk"));
@@ -165,11 +167,14 @@ class WebBridge {
         entry.reject(invalidResponse());
       } else if (msg.ok === true && msg.chunked === true) {
         const received = entry.exportChunks?.length ?? 0;
-        if (typeof msg.chunks === "number" && received !== msg.chunks) {
+        if (
+          !entry.exportChunks ||
+          (msg.chunks !== undefined && (typeof msg.chunks !== "number" || received !== msg.chunks))
+        ) {
           entry.reject(new Error("Invalid export snapshot"));
         } else {
           try {
-            entry.resolve(JSON.parse(entry.exportChunks?.join("") ?? ""));
+            entry.resolve(JSON.parse(entry.exportChunks.join("")));
           } catch {
             entry.reject(new Error("Invalid export snapshot"));
           }
@@ -227,18 +232,30 @@ class WebBridge {
     }
     const id = this.nextId++;
     const { promise, resolve, reject } = Promise.withResolvers<T>();
+    // A long-running command can legitimately wait for user input. Only
+    // history reads (including chunked full-session export) have a response
+    // deadline, and nothing is auto-replayed.
+    const isHistoryRead =
+      cmd === "load_session_page" ||
+      cmd === "load_remote_session_page" ||
+      cmd === "load_all_session_messages";
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimeout = isHistoryRead
+      ? () => {
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            this.pending.delete(id);
+            reject(new Error(i18n.t("chat.webHistoryTimeout") || "History request timed out"));
+          }, HISTORY_TIMEOUT_MS);
+        }
+      : undefined;
     this.pending.set(id, {
       exportChunks: cmd === "load_all_session_messages" ? [] : undefined,
+      touch: cmd === "load_all_session_messages" ? armTimeout : undefined,
       resolve: resolve as (v: unknown) => void,
       reject,
     });
-    // A long-running command can legitimately wait for user input. Only
-    // history reads have a response deadline, and nothing is auto-replayed.
-    const timer = cmd === "load_session_page" || cmd === "load_remote_session_page"
-      ? setTimeout(() => {
-          reject(new Error(i18n.t("chat.webHistoryTimeout") || "History request timed out"));
-        }, HISTORY_TIMEOUT_MS)
-      : undefined;
+    armTimeout?.();
     try {
       this.ws.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
       return await promise;

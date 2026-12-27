@@ -123,7 +123,9 @@ export interface Message {
   args?: unknown;
   /** Web export truncates tool payloads before transmission. */
   argsOmitted?: number;
+  argsLang?: string;
   resultOmitted?: number;
+  resultLang?: string;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
   /** Engine call id, shared by live events and transcript rows when available.

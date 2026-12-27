@@ -52,6 +52,25 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
     if (ws.readyState === WebSocket.OPEN) ws.close();
   }
 
+  function handleDeliveryError() {
+    if (signal.aborted) return;
+    // The corrupt reply has no usable request id. Preserve other responses
+    // already received, then reject unanswered requests and retry as text.
+    receiver.disableGzip();
+    drain();
+    if (ws.readyState === WebSocket.OPEN) ws.close();
+  }
+
+  function deliverText(text: string) {
+    if (signal.aborted) return;
+    try {
+      const negotiated = receiver.onMessage(text);
+      if (negotiated !== undefined) gzip = offerGzip && negotiated;
+    } catch {
+      handleDeliveryError();
+    }
+  }
+
   async function deliver(data: string | ArrayBuffer) {
     if (signal.aborted) return;
     try {
@@ -66,12 +85,7 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
       const negotiated = receiver.onMessage(text);
       if (negotiated !== undefined) gzip = offerGzip && negotiated;
     } catch {
-      if (signal.aborted) return;
-      // The corrupt reply has no usable request id. Preserve other responses
-      // already received, then reject unanswered requests and retry as text.
-      receiver.disableGzip();
-      drain();
-      if (ws.readyState === WebSocket.OPEN) ws.close();
+      handleDeliveryError();
     } finally {
       clearTimeout(decodeTimer);
     }
@@ -87,6 +101,13 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
   ws.onclose = drain;
   ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
     if (signal.aborted || drainTimer !== undefined) return;
+    // When no prior binary decode is in flight, plain text frames need no async
+    // step and can be delivered synchronously without building a microtask
+    // backlog (e.g. a burst of large chunked export frames).
+    if (queued === 0 && typeof data === "string") {
+      deliverText(data);
+      return;
+    }
     const size = typeof data === "string" ? data.length * 2 : data.byteLength;
     // Bound the backlog, not an individual legacy text reply. The desktop
     // falls back to text even for a single page larger than the gzip limit.

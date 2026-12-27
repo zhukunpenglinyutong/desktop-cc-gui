@@ -92,6 +92,13 @@ export class ConversationModeState {
     return identity !== undefined && this.isExitBlocked(identity);
   }
 
+  /** Read-only check without creating or persisting a new identity entry. */
+  isModeActive(sessionKey: string, workspacePath: string): boolean {
+    const key = JSON.stringify([workspacePath, sessionKey]);
+    const identity = this.identities.get(key) ?? key;
+    return Boolean(this.selected(identity) || this.isExitBlocked(identity));
+  }
+
   removeMode(mode: string): void {
     let changed = false;
     for (const [identity, selected] of this.selections) {

@@ -1011,6 +1011,64 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(ipc.loadSessionPage).not.toHaveBeenCalledWith("codex", "remote-1", 100);
   });
 
+  it("send inherits remote historySource from catalog when bySession has no prior source", async () => {
+    const remoteMeta: SessionMeta = {
+      engine: "codex",
+      sessionId: "remote-send-1",
+      workspacePath: WS,
+      filePath: "",
+      fileSize: 0,
+      fileMtimeMs: 0,
+      title: "remote",
+      preview: "",
+      createdAt: null,
+      updatedAt: null,
+      messageCount: 1,
+      pinned: false,
+      customTitle: null,
+      remote: true,
+      remotePath: "/home/u/.codex/sessions/remote-send-1.jsonl",
+    };
+    const tab = { engine: "codex", sessionId: "remote-send-1", workspacePath: WS };
+    useChatStore.setState({
+      sessions: [remoteMeta],
+      active: tab,
+      openTabs: [tab],
+      bySession: {},
+    });
+    await useChatStore.getState().send("hello remote", []);
+    expect(useChatStore.getState().bySession["codex/remote-send-1"]?.historySource).toEqual({
+      workspacePath: WS,
+      remote: true,
+      remotePath: remoteMeta.remotePath,
+      filePath: "",
+    });
+
+    // When a stale historySource from another workspace (or missing remote info)
+    // is already cached under the shared sessionKey, send refreshes it from the
+    // matching catalog entry rather than keeping the wrong workspace/source.
+    useChatStore.setState({
+      sessions: [remoteMeta],
+      active: tab,
+      openTabs: [tab],
+      bySession: {
+        "codex/remote-send-1": {
+          ...useChatStore.getState().bySession["codex/remote-send-1"],
+          streaming: false,
+          historySource: { workspacePath: "/other/ws", remote: false, filePath: "/other/ws/stale.jsonl" },
+        },
+      },
+      streamingByKey: {},
+    });
+    await useChatStore.getState().send("hello again", []);
+    expect(useChatStore.getState().bySession["codex/remote-send-1"]?.historySource).toEqual({
+      workspacePath: WS,
+      remote: true,
+      remotePath: remoteMeta.remotePath,
+      filePath: "",
+    });
+  });
+
   it("deleteSession routes remote metas through deleteRemoteSession", async () => {
     const remoteMeta: SessionMeta = {
       engine: "dsh",

@@ -41,6 +41,21 @@ function sessionCatalogKey(
   return `${session.engine}\0${session.sessionId}\0${session.workspacePath}`;
 }
 
+/** Verify whether a cached session's recorded source matches a catalog entry. */
+export function matchesHistorySource(
+  session: Pick<SessionMeta, "workspacePath" | "remote" | "remotePath" | "filePath">,
+  source?: SessionState["historySource"],
+): boolean {
+  if (!source) return !session.remote;
+  return (
+    source.workspacePath === session.workspacePath &&
+    Boolean(source.remote) === Boolean(session.remote) &&
+    (session.remote
+      ? source.remotePath === session.remotePath
+      : !source.filePath || source.filePath === session.filePath)
+  );
+}
+
 /** Merge plugin-sourced external sessions under the local scan: local wins
  *  on the same engine/sessionId/workspacePath, rows outside registered
  *  workspaces are dropped (the sidebar groups by workspacePath). */
@@ -80,13 +95,7 @@ export function preserveUnscannedSessions(
     if (scanned.has(sessionCatalogKey(s))) return false;
     const state = bySession[sessionKey(s.engine, s.sessionId, s.workspacePath)];
     if (!state) return false;
-    const source = state.historySource;
-    if (!source) return !s.remote;
-    return (
-      source.workspacePath === s.workspacePath &&
-      Boolean(source.remote) === Boolean(s.remote) &&
-      (s.remote ? source.remotePath === s.remotePath : !source.filePath || source.filePath === s.filePath)
-    );
+    return matchesHistorySource(s, state.historySource);
   });
   return missing.length === 0 ? refreshed : [...refreshed, ...missing];
 }

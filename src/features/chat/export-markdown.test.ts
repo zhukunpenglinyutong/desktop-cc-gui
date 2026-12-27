@@ -690,21 +690,178 @@ it("cleans automatic bot titles, truncated bot headers and nested contexts witho
 
 it("produces identical Markdown for desktop truncation and host-truncated web payloads", () => {
   const longOutput = "x".repeat(10_025);
+  const spacePadded = "a".repeat(9_995) + "     " + "b".repeat(10);
+  const longObj = { content: "y".repeat(10_020) };
+  const prettyObj = JSON.stringify(longObj, null, 2);
   const desktopMessages = [
     msg({ seq: 1, role: "user", text: "Run build" }),
-    msg({ seq: 2, role: "tool", text: "bash", result: longOutput }),
-    msg({ seq: 3, role: "assistant", text: "Done" }),
+    msg({ seq: 2, role: "tool", text: "bash", args: longObj, result: longOutput }),
+    msg({ seq: 3, role: "tool", text: "read", result: spacePadded }),
+    msg({ seq: 4, role: "assistant", text: "Done" }),
   ];
   const webMessages: Message[] = [
     msg({ seq: 1, role: "user", text: "Run build" }),
-    { ...msg({ seq: 2, role: "tool", text: "bash", result: "x".repeat(10_000) }), resultOmitted: 25 },
-    msg({ seq: 3, role: "assistant", text: "Done" }),
+    {
+      ...msg({
+        seq: 2,
+        role: "tool",
+        text: "bash",
+        args: prettyObj.slice(0, 10_000),
+        result: "x".repeat(10_000),
+      }),
+      argsOmitted: prettyObj.length - 10_000,
+      argsLang: "json",
+      resultOmitted: 25,
+    },
+    {
+      ...msg({ seq: 3, role: "tool", text: "read", result: spacePadded.slice(0, 10_000) }),
+      resultOmitted: 10,
+    },
+    msg({ seq: 4, role: "assistant", text: "Done" }),
   ];
   const opts = { includeThinking: false, includeTools: true };
   const fixed = new Date(2026, 0, 2, 3, 4, 5);
   const desktop = formatSessionMarkdown(makeSession(), desktopMessages, opts, LABELS, fixed);
   const web = formatSessionMarkdown(makeSession(), webMessages, opts, LABELS, fixed);
   expect(web).toEqual(desktop);
+  expect(web.markdown).toContain("```json\n");
+});
+
+it("aligns live tail against host-truncated web tool payloads and re-reads latest store state after IPC", async () => {
+  const session = makeSession();
+  const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+  const q1 = msg({ seq: 1, role: "user", text: "Older" });
+  const a1 = msg({ seq: 2, role: "assistant", text: "Earlier reply" });
+  const q2 = msg({ seq: 3, role: "user", text: "Analyze huge dump" });
+  const hugeArgs = { data: "z".repeat(10_030) };
+  const prettyArgs = JSON.stringify(hugeArgs, null, 2);
+  const hugeResult = "R".repeat(10_040);
+  const savedTruncatedTool: Message = {
+    ...msg({
+      seq: 4,
+      role: "tool",
+      text: "inspect",
+      path: "dump.json",
+      args: prettyArgs.slice(0, 10_000),
+      result: hugeResult.slice(0, 10_000),
+    }),
+    argsOmitted: prettyArgs.length - 10_000,
+    argsLang: "json",
+    resultOmitted: 40,
+  };
+  const liveFullTool = msg({
+    seq: 4,
+    role: "tool",
+    text: "inspect",
+    path: "dump.json",
+    args: hugeArgs,
+    result: hugeResult,
+  });
+  const initialReply = msg({ seq: 5, role: "assistant", text: "Working" });
+  const newerReply = msg({ seq: 5, role: "assistant", text: "Working — finished!" });
+
+  const deferred = Promise.withResolvers<Message[]>();
+  const spy = vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
+  try {
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({
+          messages: [q2, liveFullTool, initialReply],
+          streaming: true,
+          nextBefore: 3,
+        }),
+      },
+    });
+    const pending = resolveSessionMessagesForExport(session, { includeTools: true, includeThinking: false });
+    // Newer streaming delta arrives while loadAllSessionMessages is still in flight.
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({
+          messages: [q2, liveFullTool, newerReply],
+          streaming: true,
+          nextBefore: 3,
+        }),
+      },
+    });
+    deferred.resolve([q1, a1, q2, savedTruncatedTool]);
+    const merged = await pending;
+    expect(merged.map((m) => [m.role, m.text])).toEqual([
+      ["user", "Older"],
+      ["assistant", "Earlier reply"],
+      ["user", "Analyze huge dump"],
+      ["tool", "inspect"],
+      ["assistant", "Working — finished!"],
+    ]);
+
+    // Mid-flight eviction discards stale live tail and returns saved snapshot.
+    const evictDeferred = Promise.withResolvers<Message[]>();
+    spy.mockReturnValueOnce(evictDeferred.promise);
+    const pendingEvict = resolveSessionMessagesForExport(session);
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({
+          messages: [q2, newerReply],
+          streaming: true,
+          historyEvicted: true,
+          nextBefore: 3,
+        }),
+      },
+    });
+    evictDeferred.resolve([q1, a1, q2]);
+    expect(await pendingEvict).toEqual([q1, a1, q2]);
+
+    // Short session (nextBefore === null) that started export while loading still merges live tail once loaded.
+    const shortDeferred = Promise.withResolvers<Message[]>();
+    spy.mockReturnValueOnce(shortDeferred.promise);
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({
+          messages: [q2, initialReply],
+          loading: true,
+          streaming: true,
+          nextBefore: null,
+        }),
+      },
+    });
+    const pendingShort = resolveSessionMessagesForExport(session);
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({
+          messages: [q2, newerReply],
+          loading: false,
+          streaming: true,
+          nextBefore: null,
+        }),
+      },
+    });
+    shortDeferred.resolve([q2, initialReply]);
+    expect((await pendingShort).map((m) => [m.role, m.text])).toEqual([
+      ["user", "Analyze huge dump"],
+      ["assistant", "Working — finished!"],
+    ]);
+
+    // Mid-flight catalog removal rejects before returning messages.
+    const vanishDeferred = Promise.withResolvers<Message[]>();
+    spy.mockReturnValueOnce(vanishDeferred.promise);
+    useChatStore.setState({
+      sessions: [session],
+      bySession: {
+        [key]: makeSessionState({ messages: [q2, newerReply], streaming: true, nextBefore: 3 }),
+      },
+    });
+    const pendingVanish = resolveSessionMessagesForExport(session);
+    useChatStore.setState({ sessions: [] });
+    vanishDeferred.resolve([q1, a1, q2]);
+    await expect(pendingVanish).rejects.toThrow();
+  } finally {
+    spy.mockRestore();
+    useChatStore.setState({ sessions: [], bySession: {} });
+  }
 });
 
 it("preserves heading boundaries, indented code, millisecond timestamps and safe names", async () => {

@@ -1,19 +1,24 @@
 import { getConversationModeState } from "@/features/plugins/conversation/state";
 import { sessionKey, type ActiveSession } from "./store/persistence";
+import { matchesHistorySource } from "./store/session-utils";
 import type { SessionState } from "./store/stream";
 import type { SessionMeta } from "@/lib/ipc";
+
+export { matchesHistorySource };
 
 type Target = Pick<SessionMeta, "engine" | "sessionId"> & { workspacePath?: string };
 
 export interface ExportSnapshotLike {
   hasMessages?: boolean;
   messages?: readonly unknown[];
+  streaming?: boolean;
   historySource?: SessionState["historySource"];
 }
 
 export interface ExportStoreSlice {
   sessions: SessionMeta[];
   bySession?: Record<string, ExportSnapshotLike | undefined>;
+  streamingByKey?: Record<string, boolean | undefined>;
   active?: ActiveSession | null;
 }
 
@@ -45,20 +50,6 @@ function sameExportSource(listed: SessionMeta, requested: SessionMeta) {
   if (listed.remote) return listed.remotePath === requested.remotePath;
   // An unpersisted local draft may flush to disk while the dialog is open.
   return !requested.filePath.trim() || listed.filePath === requested.filePath;
-}
-
-export function matchesHistorySource(
-  session: SessionMeta,
-  source?: SessionState["historySource"],
-): boolean {
-  if (!source) return !session.remote;
-  return (
-    source.workspacePath === session.workspacePath &&
-    Boolean(source.remote) === Boolean(session.remote) &&
-    (session.remote
-      ? source.remotePath === session.remotePath
-      : !source.filePath || source.filePath === session.filePath)
-  );
 }
 
 export function hasSessionIdCollision(session: Target, state: ExportStoreSlice): boolean {
@@ -94,6 +85,20 @@ export function resolveExportSnapshot<T extends ExportSnapshotLike>(
   const snapshot = state.bySession?.[key];
   if (!snapshot || !matchesHistorySource(session, snapshot.historySource)) return undefined;
   return snapshot;
+}
+
+export function isExportTargetStreaming(
+  session: SessionMeta,
+  state: ExportStoreSlice,
+): boolean {
+  if (hasSessionIdCollision(session, state)) return false;
+  const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+  const snapshot = state.bySession?.[key];
+  if (snapshot) {
+    if (!matchesHistorySource(session, snapshot.historySource)) return false;
+    return Boolean(snapshot.streaming || state.streamingByKey?.[key]);
+  }
+  return !session.remote && Boolean(state.streamingByKey?.[key]);
 }
 
 export function hasExportContent(session: SessionMeta, live: boolean) {
@@ -195,6 +200,5 @@ export function canExportActiveSession(session: SessionMeta, active: ActiveSessi
   if (!active || active.engine !== engine || active.sessionId !== sessionId ||
       active.workspacePath !== workspacePath) return false;
   const modes = getConversationModeState();
-  const identity = modes.identity(sessionKey(engine, sessionId, workspacePath), workspacePath, false);
-  return !modes.selected(identity) && !modes.isExitBlocked(identity);
+  return !modes.isModeActive(sessionKey(engine, sessionId, workspacePath), workspacePath);
 }

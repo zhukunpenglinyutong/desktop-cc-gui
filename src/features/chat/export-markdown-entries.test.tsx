@@ -473,6 +473,18 @@ describe("Markdown export entry points", () => {
         expect(canExportActiveSession(SAMPLE_SESSION, { ...activeSession, workspacePath: "/other" })).toBe(false);
       });
       expect(observerModeId).toBeUndefined();
+
+      // Checking an unseen session stays read-only and never writes localStorage.
+      const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+      const freshSession = { ...SAMPLE_SESSION, sessionId: "unseen-readonly-check" };
+      expect(
+        canExportActiveSession(freshSession, {
+          engine: freshSession.engine,
+          sessionId: freshSession.sessionId,
+          workspacePath: freshSession.workspacePath,
+        }),
+      ).toBe(true);
+      expect(setItemSpy).not.toHaveBeenCalled();
     } finally {
       act(() => {
         dispose();

@@ -1,3 +1,4 @@
+import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // jsdom has no __TAURI_INTERNALS__, so transport.ts runs as the web client.
@@ -180,6 +181,131 @@ it("replays a chunked host export snapshot through transport into Markdown forma
     expect(markdown).toContain("42 chars truncated");
     expect(markdown).toContain("已检查完成");
   } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("handles >18 MiB burst of text export chunks without disconnecting or disabling gzip", async () => {
+  let socket!: Socket;
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = 1;
+    binaryType = "blob";
+    onopen!: () => void;
+    onclose!: () => void;
+    onmessage!: (e: { data: string | ArrayBuffer }) => void;
+    sent: string[] = [];
+    closed = false;
+    constructor(public url: string) { socket = this; }
+    send(raw: string) { this.sent.push(raw); }
+    close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
+    receive(frame: string | ArrayBuffer) { this.onmessage({ data: frame }); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  try {
+    const { invoke } = await loadTransport();
+    const pending = invoke<Array<{ seq: number; role: string; text: string }>>(
+      "load_all_session_messages",
+      { engine: "claude", sessionId: "huge", workspacePath: "/ws", chunked: true },
+    );
+    socket.onopen();
+    socket.receive(JSON.stringify({ type: "hello", version: "1.3.2", protocol: 2, encoding: "gzip" }));
+    await Promise.resolve();
+    const req = JSON.parse(socket.sent[0]) as { id: number };
+
+    // 72 × 256 KiB = 18 MiB raw JSON (> 32 MiB UTF-16 if buffered asynchronously).
+    const body = "a".repeat(18 * 1024 * 1024);
+    const snapshot = JSON.stringify([{ seq: 1, role: "assistant", text: body }]);
+    const chunkSize = 256 * 1024;
+    let index = 0;
+    for (let offset = 0; offset < snapshot.length; offset += chunkSize) {
+      socket.receive(JSON.stringify({
+        type: "exportChunk",
+        id: req.id,
+        index: index++,
+        payload: snapshot.slice(offset, offset + chunkSize),
+      }));
+    }
+    expect(index).toBeGreaterThanOrEqual(72);
+    socket.receive(JSON.stringify({ type: "response", id: req.id, ok: true, chunked: true, chunks: index }));
+
+    const result = await pending;
+    expect(socket.closed).toBe(false);
+    expect(result).toHaveLength(1);
+    expect(result[0].text.length).toBe(body.length);
+
+    // Also verifies single-frame gzip binary export decodes cleanly and >256 text
+    // chunks survive synchronously on the same gzip-negotiated connection.
+    const second = invoke<Array<{ seq: number; text: string }>>("load_all_session_messages", { chunked: true });
+    await Promise.resolve();
+    const req2 = JSON.parse(socket.sent[1]) as { id: number };
+    const gzPayload = JSON.stringify([{ seq: 1, text: "gzip-ok ".repeat(5000) }]);
+    const gzChunk = Uint8Array.from(
+      gzipSync(JSON.stringify({ type: "exportChunk", id: req2.id, index: 0, payload: gzPayload })),
+    ).buffer;
+    socket.receive(gzChunk);
+    socket.receive(JSON.stringify({ type: "response", id: req2.id, ok: true, chunked: true, chunks: 1 }));
+    await expect(second).resolves.toEqual([{ seq: 1, text: "gzip-ok ".repeat(5000) }]);
+    expect(socket.closed).toBe(false);
+
+    // >256 text chunks (above MAX_QUEUED_FRAMES) still succeed without tripping queue limits.
+    const third = invoke<string[]>("load_all_session_messages", { chunked: true });
+    await Promise.resolve();
+    const req3 = JSON.parse(socket.sent[2]) as { id: number };
+    const manyParts = Array.from({ length: 300 }, (_, i) => (i === 0 ? '["' : i === 299 ? '"]' : "a"));
+    manyParts.forEach((payload, i) => {
+      socket.receive(JSON.stringify({ type: "exportChunk", id: req3.id, index: i, payload }));
+    });
+    socket.receive(JSON.stringify({ type: "response", id: req3.id, ok: true, chunked: true, chunks: manyParts.length }));
+    await expect(third).resolves.toEqual(["a".repeat(298)]);
+    expect(socket.closed).toBe(false);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("refreshes the idle timeout on each exportChunk and rejects stalled chunked exports", async () => {
+  vi.useFakeTimers();
+  let socket!: Socket;
+  class Socket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = 1;
+    onopen!: () => void;
+    onclose!: () => void;
+    onmessage!: (e: { data: string }) => void;
+    closed = false;
+    constructor() { socket = this; }
+    send() {}
+    close() { this.closed = true; this.readyState = 3; this.onclose?.(); }
+    receive(frame: object) { this.onmessage({ data: JSON.stringify(frame) }); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  try {
+    const { invoke } = await loadTransport();
+    const pending = invoke("load_all_session_messages", { chunked: true });
+    socket.onopen();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Chunk arriving at 45s resets the 60s idle deadline so active exports survive past 60s total.
+    await vi.advanceTimersByTimeAsync(45_000);
+    socket.receive({ type: "exportChunk", id: 1, index: 0, payload: '[{"role":"user"' });
+    await vi.advanceTimersByTimeAsync(45_000);
+    // Still alive (90s elapsed total, 45s since last chunk), then stalls past 60s idle.
+    const settled = vi.fn();
+    void pending.then(settled, (error: unknown) => settled(error));
+    await vi.advanceTimersByTimeAsync(15_001);
+    expect(settled).toHaveBeenCalledWith(expect.any(Error));
+    expect(socket.closed).toBe(false);
+    // Late chunks for the timed-out request are safely ignored and timers are cleared.
+    socket.receive({ type: "exportChunk", id: 1, index: 1, payload: '}]' });
+    socket.receive({ type: "response", id: 1, ok: true, chunked: true, chunks: 2 });
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

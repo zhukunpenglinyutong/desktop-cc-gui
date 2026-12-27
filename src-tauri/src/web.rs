@@ -767,17 +767,61 @@ async fn ws_handler(
     }
 }
 
-// Split a single serialized snapshot on UTF-8 boundaries. Even after JSON
-// escaping these frames stay well below the relay's 16 MiB limit.
+// Split a single serialized JSON snapshot on UTF-8 boundaries. Because valid
+// JSON contains no raw control bytes, re-encoding a slice into `exportChunk`
+// escapes only `"` and `\` (at most 2x, <= 512 KiB), staying under the 1 MiB
+// Cloudflare Worker WebSocket frame cap even after the relay's base64 wrapper.
+const EXPORT_CHUNK_BYTES: usize = 256 * 1024;
+// Under gzip negotiation, a snapshot up to 7 MiB stays below the 16 MiB
+// `MAX_GZIP_BYTES` / `MAX_DECODED_BYTES` limit even under worst-case 2x JSON
+// escaping, and fits in a single compressed binary frame when <= 512 KiB.
+const SINGLE_GZIP_EXPORT_MIN_BYTES: usize = 16 * 1024;
+const SINGLE_GZIP_EXPORT_MAX_BYTES: usize = 7 * 1024 * 1024;
+const MAX_RELAY_BINARY_EXPORT_BYTES: usize = 512 * 1024;
+
 fn export_chunks(mut text: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if text.is_empty() { return None; }
-        let mut end = text.len().min(256 * 1024);
+        let mut end = text.len().min(EXPORT_CHUNK_BYTES);
         while !text.is_char_boundary(end) { end -= 1; }
         let (chunk, rest) = text.split_at(end);
         text = rest;
         Some(chunk)
     })
+}
+
+async fn send_export_chunks(
+    out: &mpsc::Sender<Message>,
+    wire: wire::Encoding,
+    req_id: &Value,
+    cmd: &str,
+    snapshot: &str,
+) -> Option<usize> {
+    // Prefer a single compressed frame when it fits safely under the relay
+    // frame cap. Avoid sending many binary export chunks back-to-back: binary
+    // frames bypass the client's synchronous text fast-path and can trip its
+    // 256-frame / 32 MiB async decode backlog limit.
+    if matches!(wire, wire::Encoding::Gzip)
+        && (SINGLE_GZIP_EXPORT_MIN_BYTES..=SINGLE_GZIP_EXPORT_MAX_BYTES).contains(&snapshot.len())
+    {
+        let single =
+            json!({"type":"exportChunk","id":req_id,"index":0,"payload":snapshot}).to_string();
+        if let Message::Binary(bytes) = wire.response(cmd, single).await {
+            if bytes.len() <= MAX_RELAY_BINARY_EXPORT_BYTES {
+                return out.send(Message::Binary(bytes)).await.ok().map(|()| 1);
+            }
+        }
+    }
+    let mut count = 0usize;
+    for (index, part) in export_chunks(snapshot).enumerate() {
+        let chunk =
+            json!({"type":"exportChunk","id":req_id,"index":index,"payload":part}).to_string();
+        if out.send(Message::Text(chunk.into())).await.is_err() {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
 }
 
 #[derive(Deserialize)]
@@ -839,14 +883,17 @@ async fn handle_socket(ctx: WebCtx, socket: WebSocket, device: String, remote: b
                             let frame = if chunked {
                                 match dispatch::dispatch_export_json(&app, req.args).await {
                                     Ok(snapshot) => {
-                                        let mut count = 0usize;
-                                        for (index, part) in export_chunks(&snapshot).enumerate() {
-                                            let chunk = json!({"type":"exportChunk","id":req.id,"index":index,"payload":part});
-                                            if out.send(Message::Text(chunk.to_string().into())).await.is_err() {
-                                                return;
-                                            }
-                                            count += 1;
-                                        }
+                                        let Some(count) = send_export_chunks(
+                                            &out,
+                                            wire,
+                                            &req.id,
+                                            &req.cmd,
+                                            &snapshot,
+                                        )
+                                        .await
+                                        else {
+                                            return;
+                                        };
                                         Message::Text(
                                             json!({"type":"response","id":req.id,"ok":true,"chunked":true,"chunks":count})
                                                 .to_string()
@@ -1460,6 +1507,72 @@ mod tests {
         assert_eq!(reassembled[1]["resultOmitted"], 10);
         assert!(reassembled[1].get("usage").is_none());
         assert!(reassembled[2]["text"].as_str().unwrap().starts_with("最终结论："));
+    }
+
+    #[tokio::test]
+    async fn send_export_chunks_uses_single_gzip_frame_or_relay_safe_text_chunks() {
+        use std::io::Read;
+
+        // 1. Compressible snapshot under 7 MiB sends a single gzip binary frame <= 512 KiB.
+        let compressible = json!([{"seq": 1, "role": "assistant", "text": "hello world ".repeat(40_000)}]).to_string();
+        let (tx, mut rx) = mpsc::channel(16);
+        let count = send_export_chunks(
+            &tx,
+            wire::Encoding::Gzip,
+            &json!(7),
+            "load_all_session_messages",
+            &compressible,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        let Message::Binary(bytes) = rx.recv().await.unwrap() else {
+            panic!("expected single compressed binary exportChunk");
+        };
+        assert!(bytes.len() <= MAX_RELAY_BINARY_EXPORT_BYTES);
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(bytes.as_ref())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        let frame: Value = serde_json::from_str(&decoded).unwrap();
+        assert_eq!(frame["type"], "exportChunk");
+        assert_eq!(frame["id"], 7);
+        assert_eq!(frame["index"], 0);
+        assert_eq!(frame["payload"].as_str().unwrap(), compressible);
+
+        // 2. Oversized snapshot (>7 MiB) uses pure text 256 KiB chunks (no binary frames)
+        // so clients stay on the synchronous text fast-path and every chunk stays under 1 MiB
+        // even after relay base64 expansion.
+        let quote_heavy = format!("[{}]", "\"\\\"x\\\"\"".repeat(1_200_000));
+        assert!(quote_heavy.len() > SINGLE_GZIP_EXPORT_MAX_BYTES);
+        let (tx2, mut rx2) = mpsc::channel(128);
+        let count2 = send_export_chunks(
+            &tx2,
+            wire::Encoding::Gzip,
+            &json!(8),
+            "load_all_session_messages",
+            &quote_heavy,
+        )
+        .await
+        .unwrap();
+        assert!(count2 > 20);
+        let mut rebuilt = String::with_capacity(quote_heavy.len());
+        for expected_index in 0..count2 {
+            let Message::Text(raw) = rx2.recv().await.unwrap() else {
+                panic!("large snapshot must fall back to pure text chunks");
+            };
+            // Base64 expands by 4/3; keep every relayed frame safely below Cloudflare Worker's 1 MiB cap.
+            let relayed_estimate = raw.len().div_ceil(3) * 4 + 64;
+            assert!(
+                relayed_estimate < 1024 * 1024,
+                "relayed chunk {} bytes reached 1 MiB limit",
+                relayed_estimate
+            );
+            let parsed: Value = serde_json::from_str(raw.as_str()).unwrap();
+            assert_eq!(parsed["index"].as_u64().unwrap() as usize, expected_index);
+            rebuilt.push_str(parsed["payload"].as_str().unwrap());
+        }
+        assert_eq!(rebuilt, quote_heavy);
     }
 
     struct SettingsHome {

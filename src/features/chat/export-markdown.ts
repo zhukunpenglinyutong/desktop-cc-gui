@@ -1,5 +1,9 @@
 import { t } from "i18next";
-import { resolveExportSnapshot, resolveExportTarget } from "./export-target";
+import {
+  isExportTargetStreaming,
+  resolveExportSnapshot,
+  resolveExportTarget,
+} from "./export-target";
 import { engineDisplayName } from "@/components/application/ai-chat/session-engine-filter";
 import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
@@ -7,7 +11,7 @@ import { readStoredJson, writeStored } from "@/lib/storage";
 import { stripAgentBlockTitle } from "./components/agent-block";
 import { conversationTurnSummary, stripUserEnvelopes } from "./components/conversation-toc";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "./internal-rows";
-import { sessionKey, useChatStore } from "./store";
+import { useChatStore } from "./store";
 import { sameToolValue } from "./store/stream";
 
 export { stripUserEnvelopes };
@@ -167,11 +171,7 @@ export function fencedCodeBlock(content: string, lang = ""): string {
   return `${fence}${lang}\n${body}${fence}`;
 }
 
-function serializeToolPayload(
-  value: unknown,
-  labels: Pick<ExportMarkdownLabels, "toolOutputTruncated">,
-  omittedByHost = 0,
-): { text: string; lang: string } | null {
+function stringifyToolPayload(value: unknown): { text: string; lang: string } | null {
   if (value === undefined || value === null) return null;
   let raw: string;
   let lang = "";
@@ -186,15 +186,35 @@ function serializeToolPayload(
     }
   }
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const chars = Array.from(trimmed);
+  return trimmed ? { text: trimmed, lang } : null;
+}
+
+function serializeToolPayload(
+  value: unknown,
+  labels: Pick<ExportMarkdownLabels, "toolOutputTruncated">,
+  omittedByHost = 0,
+  langOverride = "",
+): { text: string; lang: string } | null {
+  if (value === undefined || value === null) return null;
+  if (omittedByHost > 0 && typeof value === "string") {
+    // The host already trimmed before slicing to MAX_TOOL_PAYLOAD_CHARS; keep
+    // trailing whitespace inside the prefix intact so desktop and web match.
+    if (!value.trim()) return null;
+    return {
+      text: `${value}\n\n... (${labels.toolOutputTruncated(omittedByHost)})`,
+      lang: langOverride,
+    };
+  }
+  const formatted = stringifyToolPayload(value);
+  if (!formatted) return null;
+  const chars = Array.from(formatted.text);
   if (!omittedByHost && chars.length <= MAX_TOOL_PAYLOAD_CHARS) {
-    return { text: trimmed, lang };
+    return formatted;
   }
   const omitted = omittedByHost || chars.length - MAX_TOOL_PAYLOAD_CHARS;
   return {
     text: `${chars.slice(0, MAX_TOOL_PAYLOAD_CHARS).join("")}\n\n... (${labels.toolOutputTruncated(omitted)})`,
-    lang,
+    lang: langOverride || formatted.lang,
   };
 }
 
@@ -210,11 +230,21 @@ function renderToolDetails(message: Message, labels: ExportMarkdownLabels): stri
   const name = message.text.trim() || "tool";
   const summary = escapeHtmlText(labels.toolSummary(name, message.path));
   const blocks: string[] = [];
-  const argsBlock = serializeToolPayload(message.args, labels, message.argsOmitted);
+  const argsBlock = serializeToolPayload(
+    message.args,
+    labels,
+    message.argsOmitted,
+    message.argsLang,
+  );
   if (argsBlock) {
     blocks.push(`**${labels.toolArgsLabel}**\n\n${fencedCodeBlock(argsBlock.text, argsBlock.lang)}`);
   }
-  const resultBlock = serializeToolPayload(message.result, labels, message.resultOmitted);
+  const resultBlock = serializeToolPayload(
+    message.result,
+    labels,
+    message.resultOmitted,
+    message.resultLang,
+  );
   if (resultBlock) {
     blocks.push(`**${labels.toolResultLabel}**\n\n${fencedCodeBlock(resultBlock.text, resultBlock.lang)}`);
   }
@@ -401,6 +431,22 @@ function missingPrompt(messages: Message[]) {
   return false;
 }
 
+function sameOrTruncatedToolPayload(
+  savedValue: unknown,
+  liveValue: unknown,
+  omittedByHost?: number,
+): boolean {
+  if (!omittedByHost) return sameToolValue(savedValue, liveValue);
+  if (typeof savedValue !== "string") return false;
+  const liveFormatted = stringifyToolPayload(liveValue);
+  if (!liveFormatted) return false;
+  const liveChars = Array.from(liveFormatted.text);
+  return (
+    liveChars.length === MAX_TOOL_PAYLOAD_CHARS + omittedByHost &&
+    liveChars.slice(0, MAX_TOOL_PAYLOAD_CHARS).join("") === savedValue
+  );
+}
+
 function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean): boolean {
   if (savedRow.role !== liveRow.role) return false;
   if (savedRow.role === "user") {
@@ -415,12 +461,15 @@ function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean):
       if (savedRow.toolCallId !== liveRow.toolCallId) return false;
     } else if (
       (savedRow.path ?? null) !== (liveRow.path ?? null) ||
-      !sameToolValue(savedRow.args, liveRow.args)
+      !sameOrTruncatedToolPayload(savedRow.args, liveRow.args, savedRow.argsOmitted)
     ) {
       return false;
     }
     if (savedRow.result === undefined) return true;
-    return liveRow.result !== undefined && sameToolValue(savedRow.result, liveRow.result);
+    return (
+      liveRow.result !== undefined &&
+      sameOrTruncatedToolPayload(savedRow.result, liveRow.result, savedRow.resultOmitted)
+    );
   }
   if (savedRow.role === "assistant" || savedRow.role === "thinking") {
     if (savedRow.text === liveRow.text) return true;
@@ -431,13 +480,19 @@ function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean):
 
 function mergeTailRow(savedRow: Message, liveRow: Message): Message {
   if (savedRow.role === "tool") {
+    const useLiveArgs = liveRow.args !== undefined && (savedRow.args === undefined || Boolean(savedRow.argsOmitted));
+    const useLiveResult = liveRow.result !== undefined;
     return {
       ...savedRow,
       ...liveRow,
       ts: savedRow.ts ?? liveRow.ts,
       path: savedRow.path ?? liveRow.path,
-      args: savedRow.args ?? liveRow.args,
-      result: liveRow.result !== undefined ? liveRow.result : savedRow.result,
+      args: useLiveArgs ? liveRow.args : savedRow.args,
+      argsOmitted: useLiveArgs ? liveRow.argsOmitted : savedRow.argsOmitted,
+      argsLang: useLiveArgs ? liveRow.argsLang : savedRow.argsLang,
+      result: useLiveResult ? liveRow.result : savedRow.result,
+      resultOmitted: useLiveResult ? liveRow.resultOmitted : savedRow.resultOmitted,
+      resultLang: useLiveResult ? liveRow.resultLang : savedRow.resultLang,
     };
   }
   return {
@@ -524,19 +579,18 @@ export async function resolveSessionMessagesForExport(
   const resolved = resolveExportTarget(session, store);
   if (resolved.status === "invalid") throw new Error(t("chat.exportMarkdown.sourceError"));
   const target = resolved.session;
-  const key = sessionKey(target.engine, target.sessionId, target.workspacePath);
   const loaded = resolveExportSnapshot(target, store);
-  const isStreaming = Boolean(store.streamingByKey[key] || loaded?.streaming);
+  const isStreaming = isExportTargetStreaming(target, store);
   const hasPersistedSource = Boolean(target.remote || target.filePath.trim());
   const missingQuestion = loaded && missingPrompt(loaded.messages);
   const memoryComplete =
-      loaded &&
-      !loaded.loading &&
-      !loaded.historyEvicted &&
-      !loaded.recoverEarlyHistory &&
-      loaded.nextBefore === null &&
-      loaded.messages.length > 0 &&
-      !missingQuestion;
+    loaded &&
+    !loaded.loading &&
+    !loaded.historyEvicted &&
+    !loaded.recoverEarlyHistory &&
+    loaded.nextBefore === null &&
+    loaded.messages.length > 0 &&
+    !missingQuestion;
   if (memoryComplete && (isStreaming || !hasPersistedSource)) {
     return loaded.messages;
   }
@@ -548,14 +602,24 @@ export async function resolveSessionMessagesForExport(
     target.remote ? target.remotePath : undefined,
     ...(options ? [options] as const : []),
   );
-  return isStreaming &&
-    loaded &&
-    !loaded.loading &&
-    !loaded.historyEvicted &&
-    !loaded.recoverEarlyHistory &&
-    !missingQuestion &&
-    loaded.nextBefore != null
-    ? withLiveTail(saved, loaded.messages, options)
+  // Re-read store after awaiting IPC so tail merging uses the freshest live
+  // messages and respects any mid-flight eviction, collision, or source loss.
+  const latestStore = useChatStore.getState();
+  const latestResolved = resolveExportTarget(session, latestStore);
+  if (latestResolved.status === "invalid") {
+    throw new Error(t("chat.exportMarkdown.sourceError"));
+  }
+  const latestTarget = latestResolved.session;
+  const latestLoaded = resolveExportSnapshot(latestTarget, latestStore);
+  const latestStreaming = isExportTargetStreaming(latestTarget, latestStore);
+  return (isStreaming || latestStreaming) &&
+    latestLoaded &&
+    !latestLoaded.loading &&
+    !latestLoaded.historyEvicted &&
+    !latestLoaded.recoverEarlyHistory &&
+    !missingPrompt(latestLoaded.messages) &&
+    latestLoaded.messages.length > 0
+    ? withLiveTail(saved, latestLoaded.messages, options)
     : saved;
 }
 

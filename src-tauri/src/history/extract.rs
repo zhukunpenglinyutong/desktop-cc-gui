@@ -1870,8 +1870,8 @@ fn extract_codebuddy_line(value: &Value, images: ImageMode) -> LineRows {
     let ts = codebuddy_ts(value);
     match type_str(value) {
         "message" => codebuddy_message_rows(value, images, ts),
-        "function_call" => vec![function_call_row(value, ts)],
-        "function_call_output" => function_result_row(value, ts).into_iter().collect(),
+        "function_call" => vec![codebuddy_tool_row(value, ts)],
+        "function_call_output" => codebuddy_tool_result_row(value, ts).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -1887,7 +1887,7 @@ fn codebuddy_ts(value: &Value) -> Option<String> {
     ts_string(value, &["timestamp", "ts"])
 }
 
-fn function_call_id(value: &Value) -> Option<String> {
+fn codebuddy_call_id(value: &Value) -> Option<String> {
     value
         .get("call_id")
         .or_else(|| value.get("callId"))
@@ -1896,7 +1896,7 @@ fn function_call_id(value: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn function_call_row(value: &Value, ts: Option<String>) -> LineRow {
+fn codebuddy_tool_row(value: &Value, ts: Option<String>) -> LineRow {
     let name = value
         .get("name")
         .and_then(Value::as_str)
@@ -1910,15 +1910,15 @@ fn function_call_row(value: &Value, ts: Option<String>) -> LineRow {
         path: args.as_ref().and_then(crate::engine::tool_path_arg),
         todos: args.as_ref().and_then(crate::engine::parse_todo_args),
         args,
-        tool_call_id: function_call_id(value),
+        tool_call_id: codebuddy_call_id(value),
         ..LineRow::new("tool", name, ts)
     }
 }
 
-fn function_result_row(value: &Value, ts: Option<String>) -> Option<LineRow> {
+fn codebuddy_tool_result_row(value: &Value, ts: Option<String>) -> Option<LineRow> {
     let result = value.get("output").or_else(|| value.get("result")).cloned();
     result.map(|result| LineRow {
-        tool_call_id: function_call_id(value),
+        tool_call_id: codebuddy_call_id(value),
         result: Some(result),
         ..LineRow::new("__tool_result__", String::new(), ts)
     })
@@ -1972,11 +1972,11 @@ fn codebuddy_message_rows(value: &Value, images: ImageMode, ts: Option<String>) 
             }
             Some("function_call") => {
                 flush_text(&mut out, &mut text, &mut collected);
-                out.push(function_call_row(block, ts.clone()));
+                out.push(codebuddy_tool_row(block, ts.clone()));
             }
             Some("function_call_output") => {
                 flush_text(&mut out, &mut text, &mut collected);
-                out.extend(function_result_row(block, ts.clone()));
+                out.extend(codebuddy_tool_result_row(block, ts.clone()));
             }
             _ => {}
         }
@@ -2306,21 +2306,31 @@ impl OpenCodeReadMode {
     }
 }
 
-/// Sorted `.json` entries of `dir`, capped.
-fn opencode_list_json(dir: &Path, cap: usize) -> Vec<PathBuf> {
+/// Sorted `.json` entries of `dir`, capped. Missing directories yield empty;
+/// other I/O errors fail when `strict` is set and degrade to empty otherwise.
+fn opencode_list_json(dir: &Path, cap: usize, strict: bool) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if strict => return Err(format!("read dir {}: {err}", dir.display())),
+        Err(_) => return Ok(Vec::new()),
+    };
     let mut paths: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                paths.push(path);
-            }
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if strict => return Err(format!("read dir {}: {err}", dir.display())),
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            paths.push(path);
         }
     }
     // msg_/prt_ ids are timestamp-prefixed, so name order is chronological.
     paths.sort();
     paths.truncate(cap);
-    paths
+    Ok(paths)
 }
 
 /// Epoch-millis field as the string form `LineRow.ts` carries.
@@ -2399,8 +2409,19 @@ fn opencode_tree_messages(
             Ok(Vec::new())
         };
     };
+    if mode.strict {
+        match session_meta.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!("opencode session file not found: {}", session_meta.display()));
+            }
+            Err(err) => {
+                return Err(format!("stat {}: {err}", session_meta.display()));
+            }
+        }
+    }
     let message_dir = storage.join("message").join(session_id);
-    let paths = opencode_list_json(&message_dir, mode.message_limit());
+    let paths = opencode_list_json(&message_dir, mode.message_limit(), mode.strict)?;
     if mode.strict && paths.len() > MAX_OPENCODE_MESSAGES {
         return Err("export_opencode_limit".into());
     }
@@ -2425,7 +2446,7 @@ fn opencode_tree_messages(
     for (_, _, message) in messages {
         let message_id = message.get("id").and_then(Value::as_str).unwrap_or("");
         let part_dir = storage.join("part").join(message_id);
-        let paths = opencode_list_json(&part_dir, mode.part_limit());
+        let paths = opencode_list_json(&part_dir, mode.part_limit(), mode.strict)?;
         if mode.strict && paths.len() > MAX_OPENCODE_PARTS_PER_MESSAGE {
             return Err("export_opencode_limit".into());
         }
@@ -5037,6 +5058,81 @@ mod tests {
             .any(|m| m.text == "done"));
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn opencode_tree_export_fails_strictly_on_missing_meta_corrupt_json_overflow_and_unreadable_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-opencode-tree-strict-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = dir.join("storage");
+        let meta = storage.join("session/proj/ses_tree.json");
+        let msg_dir = storage.join("message/ses_tree");
+        let part_dir = storage.join("part/msg_1");
+        std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        std::fs::create_dir_all(&part_dir).unwrap();
+        std::fs::write(&meta, serde_json::json!({"id": "ses_tree"}).to_string()).unwrap();
+        std::fs::write(
+            msg_dir.join("msg_1.json"),
+            serde_json::json!({"id": "msg_1", "role": "user", "time": {"created": 1}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            part_dir.join("prt_1.json"),
+            serde_json::json!({"type": "text", "text": "healthy tree message"}).to_string(),
+        )
+        .unwrap();
+
+        // Healthy tree exports cleanly.
+        let ok_rows = export_opencode_session(&meta, &HashSet::new()).unwrap();
+        assert_eq!(ok_rows.len(), 1);
+        assert_eq!(ok_rows[0].text, "healthy tree message");
+
+        // 1. Corrupt part JSON: normal reader/scanner tolerate and keep healthy parts; strict export fails.
+        let bad_part = part_dir.join("prt_2_bad.json");
+        std::fs::write(&bad_part, "{broken").unwrap();
+        let parsed = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+        std::fs::remove_file(&bad_part).unwrap();
+
+        // 2. Part count overflow (>512): strict export returns export_opencode_limit.
+        for i in 2..=513 {
+            std::fs::write(
+                part_dir.join(format!("prt_{i:04}.json")),
+                serde_json::json!({"type": "text", "text": ""}).to_string(),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            export_opencode_session(&meta, &HashSet::new()).unwrap_err(),
+            "export_opencode_limit"
+        );
+        for i in 2..=513 {
+            std::fs::remove_file(part_dir.join(format!("prt_{i:04}.json"))).unwrap();
+        }
+
+        // 3. Unreadable part directory (non-NotFound I/O error): strict export fails instead of dropping parts.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&part_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            // Skip assertion if running as root (root bypasses 0o000).
+            if std::fs::read_dir(&part_dir).is_err() {
+                assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+                // Normal parse stays tolerant without panicking.
+                let _ = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+            }
+            std::fs::set_permissions(&part_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        // 4. Deleted session metadata file: strict export fails explicitly rather than returning empty.
+        std::fs::remove_file(&meta).unwrap();
+        assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

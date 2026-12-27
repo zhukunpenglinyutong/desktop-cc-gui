@@ -81,4 +81,22 @@ describe("preserveUnscannedSessions", () => {
     const kept = preserveUnscannedSessions([local], [local, vanishedRemote], bySession);
     expect(kept).toEqual([local]);
   });
+
+  it("retains an active remote session when historySource matches its remote route", () => {
+    const remote = meta({
+      workspacePath: "/remote/ws",
+      filePath: "",
+      remote: true,
+      remotePath: "/home/dev/.codex/s-1.jsonl",
+      title: "remote",
+    });
+    const bySession = {
+      "codex/s-1": {
+        ...EMPTY_SESSION,
+        streaming: true,
+        historySource: { workspacePath: "/remote/ws", remote: true, remotePath: remote.remotePath, filePath: "" },
+      },
+    };
+    expect(preserveUnscannedSessions([], [remote], bySession)).toEqual([remote]);
+  });
 });

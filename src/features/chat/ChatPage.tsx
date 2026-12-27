@@ -253,13 +253,22 @@ export default function ChatPage() {
     [setDialog],
   );
   // Keep command-palette handler reference stable across session scans and
-  // switches so useLayoutCommands does not repeatedly churn commandRegistry.
-  const exportTargetRef = useRef<SessionMeta | null>(null);
-  exportTargetRef.current = activeExportSession;
+  // switches while resolving live store state at invocation time.
   const handleExportActiveSession = useCallback(() => {
-    const session = exportTargetRef.current;
-    if (session && canExportActiveSession(session, useChatStore.getState().active)) {
-      setDialog({ kind: "exportMarkdown", session });
+    const store = useChatStore.getState();
+    const current = store.active;
+    if (!current?.sessionId) {
+      useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+      return;
+    }
+    const resolved = resolveExportTargetByIdentity(
+      { engine: current.engine, sessionId: current.sessionId, workspacePath: current.workspacePath },
+      store,
+    );
+    if (resolved.status === "ok" && canExportActiveSession(resolved.session, current)) {
+      setDialog({ kind: "exportMarkdown", session: resolved.session });
+    } else if (resolved.status === "invalid") {
+      useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
     } else {
       useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
     }

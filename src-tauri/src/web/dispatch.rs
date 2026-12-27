@@ -28,26 +28,32 @@ struct ExportMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     args_omitted: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    args_lang: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     result_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_lang: Option<&'static str>,
 }
 
-fn truncate_export_tool_field(slot: &mut Option<Value>) -> Result<Option<usize>, String> {
+fn truncate_export_tool_field(
+    slot: &mut Option<Value>,
+) -> Result<(Option<usize>, Option<&'static str>), String> {
     let Some(value) = slot.as_ref() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let formatted;
-    let text = if let Some(text) = value.as_str() {
-        text.trim()
+    let (text, lang) = if let Some(text) = value.as_str() {
+        (text.trim(), None)
     } else {
         formatted = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        &formatted
+        (formatted.as_str(), Some("json"))
     };
     let Some((boundary, _)) = text.char_indices().nth(10_000) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let omitted = text[boundary..].chars().count();
     *slot = Some(Value::String(text[..boundary].to_owned()));
-    Ok(Some(omitted))
+    Ok((Some(omitted), lang))
 }
 
 // Bound tool text before it enters the relay. The client localizes the omitted count.
@@ -65,21 +71,38 @@ fn prepare_export_messages(
         message.images.iter_mut().for_each(String::clear);
         message.todos = None;
         message.usage = None;
-        let (args_omitted, result_omitted) = if message.role == "tool" {
+        let ((args_omitted, args_lang), (result_omitted, result_lang)) = if message.role == "tool" {
             (
                 truncate_export_tool_field(&mut message.args)?,
                 truncate_export_tool_field(&mut message.result)?,
             )
         } else {
-            (None, None)
+            ((None, None), (None, None))
         };
         rows.push(ExportMessage {
             message,
             args_omitted,
+            args_lang,
             result_omitted,
+            result_lang,
         });
     }
     Ok(rows)
+}
+
+async fn load_export_messages(
+    app: &tauri::AppHandle,
+    raw: &Value,
+) -> Result<Vec<crate::history::Message>, String> {
+    let a: SessionFileArgs = parse_args(raw)?;
+    crate::history::reader::load_all_session_messages(
+        app.state(),
+        a.engine,
+        a.session_id,
+        a.workspace_path,
+        a.remote_path,
+    )
+    .await
 }
 
 pub(super) fn export_payload_json(
@@ -94,15 +117,7 @@ pub(super) async fn dispatch_export_json(
     app: &tauri::AppHandle,
     raw: Value,
 ) -> Result<String, String> {
-    let a: SessionFileArgs = parse_args(&raw)?;
-    let messages = crate::history::reader::load_all_session_messages(
-        app.state(),
-        a.engine,
-        a.session_id,
-        a.workspace_path,
-        a.remote_path,
-    )
-    .await?;
+    let messages = load_export_messages(app, &raw).await?;
     export_payload_json(messages, &raw)
 }
 
@@ -1130,15 +1145,7 @@ pub(super) async fn dispatch(
             super::history_revision::response(page, a.before_seq, a.history_revision.as_deref())
         }
         "load_all_session_messages" => {
-            let a: SessionFileArgs = parse_args(&raw)?;
-            let messages = crate::history::reader::load_all_session_messages(
-                app.state(),
-                a.engine,
-                a.session_id,
-                a.workspace_path,
-                a.remote_path,
-            )
-            .await?;
+            let messages = load_export_messages(app, &raw).await?;
             export_payload(messages, &raw)
         }
         "read_session_file" => {
@@ -1730,7 +1737,8 @@ mod tests {
     fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
         let tool = crate::history::Message {
             seq: 1, compact_command_seq: None, role: "tool".into(), text: "read".into(),
-            ts: None, path: None, tool_call_id: None, args: None,
+            ts: None, path: None, tool_call_id: None,
+            args: Some(serde_json::json!({"blob": "x".repeat(10_010)})),
             result: Some(Value::String("🙂".repeat(10_005))),
             todos: None, usage: None, model: None, effort: None, duration_ms: None, images: vec![],
         };
@@ -1739,8 +1747,12 @@ mod tests {
         let hidden = serde_json::json!({"includeTools":false,"includeThinking":false});
         assert_eq!(export_payload(vec![tool.clone(), thinking], &hidden).unwrap(), serde_json::json!([]));
         let visible = export_payload(vec![tool.clone()], &serde_json::json!({"includeTools":true})).unwrap();
+        assert_eq!(visible[0]["args"].as_str().unwrap().chars().count(), 10_000);
+        assert!(visible[0]["argsOmitted"].as_u64().unwrap() > 10);
+        assert_eq!(visible[0]["argsLang"], "json");
         assert_eq!(visible[0]["result"].as_str().unwrap().chars().count(), 10_000);
         assert_eq!(visible[0]["resultOmitted"], 5);
+        assert!(visible[0].get("resultLang").is_none());
         // Direct JSON serialization matches the Value path without building an intermediate Value array.
         let direct_json = export_payload_json(vec![tool], &serde_json::json!({"includeTools":true})).unwrap();
         let reparsed: Value = serde_json::from_str(&direct_json).unwrap();

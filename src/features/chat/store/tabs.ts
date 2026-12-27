@@ -252,6 +252,7 @@ export function createTabActions(
         if (cards.length || current.queue.length) {
           bySession[cached] = {
             ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            historySource: current.historySource,
             settledRunIds: current.settledRunIds,
             queue: current.queue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,

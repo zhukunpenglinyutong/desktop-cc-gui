@@ -21,8 +21,8 @@ import {
   type ExportMarkdownLabels,
   type ExportMarkdownOptions,
 } from "./export-markdown";
-import { validExportTarget } from "./export-target";
-import { sessionKey, useChatStore } from "./store";
+import { isExportTargetStreaming, validExportTarget } from "./export-target";
+import { useChatStore } from "./store";
 
 const COPY_FEEDBACK_MS = 1500;
 
@@ -44,10 +44,7 @@ export function ExportSessionDialog({
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
-  const streaming = useChatStore((s) =>
-    Boolean(s.streamingByKey[key] || s.bySession[key]?.streaming),
-  );
+  const streaming = useChatStore((s) => isExportTargetStreaming(session, s));
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);

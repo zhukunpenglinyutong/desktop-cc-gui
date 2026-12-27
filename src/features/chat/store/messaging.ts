@@ -331,6 +331,25 @@ export function createMessagingActions(
     set((s) => ({
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
     }));
+    const listedSource = tab.sessionId
+      ? get().sessions.find(
+          (row) =>
+            row.engine === tab.engine &&
+            row.sessionId === tab.sessionId &&
+            row.workspacePath === tab.workspacePath,
+        )
+      : undefined;
+    const existingSource = get().bySession[key]?.historySource;
+    const historySource = listedSource
+      ? {
+          workspacePath: listedSource.workspacePath,
+          remote: listedSource.remote,
+          remotePath: listedSource.remotePath,
+          filePath: listedSource.filePath,
+        }
+      : existingSource?.workspacePath === tab.workspacePath
+        ? existingSource
+        : { workspacePath: tab.workspacePath };
     appendCommittedRows(
       set,
       key,
@@ -344,7 +363,7 @@ export function createMessagingActions(
       ],
       {
         streaming: true,
-        historySource: get().bySession[key]?.historySource ?? { workspacePath: tab.workspacePath },
+        historySource,
         observedTurn: undefined,
         error: null,
         deliveryUncertain: false,

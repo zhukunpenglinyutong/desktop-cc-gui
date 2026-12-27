@@ -311,6 +311,43 @@ describe("ExportSessionDialog", () => {
     expect(document.body.textContent).toMatch(/当前会话正在回复中|currently replying/);
   });
 
+  it("does not show streaming notice for an idle session sharing sessionId with a streaming sibling workspace", () => {
+    const activeLocal = makeSession({ workspacePath: "/ws1" });
+    const idleRemote = makeSession({
+      workspacePath: "/ws2",
+      filePath: "",
+      remote: true,
+      remotePath: "/home/dev/.claude/projects/repo/sess-1664.jsonl",
+    });
+    const key = sessionKey(activeLocal.engine, activeLocal.sessionId, activeLocal.workspacePath);
+    useChatStore.setState({
+      sessions: [activeLocal, idleRemote],
+      streamingByKey: { [key]: true },
+      bySession: {
+        [key]: {
+          historySource: { workspacePath: "/ws1", remote: false, filePath: activeLocal.filePath },
+          messages: [],
+          subagentHistory: [],
+          loading: false,
+          streaming: true,
+          turnStartedAt: null,
+          error: null,
+          nextBefore: null,
+          usage: null,
+          turnUsage: null,
+          retry: null,
+          queue: [],
+          compaction: null,
+          interrupted: false,
+          planReviewResume: null,
+        },
+      },
+    });
+
+    renderDialog(idleRemote);
+    expect(document.body.textContent).not.toMatch(/当前会话正在回复中|currently replying/);
+  });
+
   it("shows inline error when session has no exportable messages or copy fails", async () => {
     const session = makeSession();
     vi.spyOn(ipc, "loadAllSessionMessages")
