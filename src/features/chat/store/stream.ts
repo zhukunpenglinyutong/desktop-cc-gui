@@ -239,6 +239,13 @@ export const runRouting = new Map<string, string>();
  * can still be explicitly resumed without retaining that transcript. */
 export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
+// An older backend may allocate a different id after the user has already
+// stopped the pending launch. There may no longer be a session to mark.
+export function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
+  settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
+  if (settledRuns.size > 256) settledRuns.delete(settledRuns.keys().next().value!);
+}
+
 export function rememberSettledRun(session: SessionState | undefined, ...runIds: string[]): string[] {
   const recent = new Set(session?.settledRunIds);
   for (const id of runIds) {

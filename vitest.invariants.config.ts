@@ -62,6 +62,7 @@ const include = [
   "src/features/chat/store/subagent-status.test.ts",
   "src/features/chat/store/subagent-status-budget.test.ts",
   "src/features/chat/store/session-reading.test.ts",
+  "src/features/chat/store/send-ownership.test.ts",
   "src/features/chat/store/session-contributions.test.ts",
   "src/features/settings/ArchivedSessionsSection.test.tsx",
   "src/features/chat/store/tabs.test.ts",

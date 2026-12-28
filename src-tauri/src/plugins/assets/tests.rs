@@ -1,5 +1,6 @@
 use super::*;
 use crate::plugins::test_support::{create_dir_link, Scratch};
+use std::path::PathBuf;
 
 pub(super) fn fixture(scratch: &Scratch) -> PathBuf {
     let path = scratch.path("plugins.json");

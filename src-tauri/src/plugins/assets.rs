@@ -7,7 +7,7 @@ mod reveal;
 
 use local::read_local_at;
 use reveal::reveal_target_at;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 use axum::http::StatusCode;
 use reqwest::Url;

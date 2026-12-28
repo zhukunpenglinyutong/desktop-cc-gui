@@ -354,6 +354,37 @@ describe("compactContext and refreshSessionUsage", () => {
     );
   });
 
+  it("does not redirect compaction for a closed session into the foreground", async () => {
+    const tab = { engine: "claude", sessionId: "foreground", workspacePath: WS };
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: {
+      "claude/foreground": { ...EMPTY_SESSION },
+    } });
+    const compact = useChatStore.getState().compactContext("claude/closed");
+    expect(useChatStore.getState().bySession["claude/closed"]).toBeUndefined();
+    await compact;
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("uses the original usage key and leaves a later compaction marker intact", async () => {
+    const key = "claude/first";
+    const tab = { engine: "claude", sessionId: "first", workspacePath: WS };
+    const other = { ...tab, sessionId: "second" };
+    useChatStore.setState({ active: tab, openTabs: [tab, other], bySession: {
+      [key]: { ...EMPTY_SESSION }, "claude/second": { ...EMPTY_SESSION },
+    } });
+    const compact = useChatStore.getState().compactContext(key);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalled());
+    vi.mocked(ipc.loadSessionPage).mockClear();
+    const compaction = { automatic: false, startedAt: Date.now(), trigger: "manual" as const };
+    useChatStore.setState(s => ({
+      active: other, openTabs: [other], streamingByKey: {},
+      bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false, compaction } },
+    }));
+    await compact;
+    expect(ipc.loadSessionPage).toHaveBeenLastCalledWith("claude", "first", 100);
+    expect(useChatStore.getState().bySession[key].compaction).toBe(compaction);
+  });
+
   it("compactContext sends /compact and invokes refreshSessionUsage after compaction finishes", async () => {
     const tab = { engine: "claude", sessionId: "sess-compact", workspacePath: WS };
     const key = "claude/sess-compact";
