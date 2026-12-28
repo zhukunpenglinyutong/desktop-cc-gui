@@ -7,6 +7,8 @@ export interface EngineEventPayload {
   sessionId: string | null;
   engine: string;
   seq: number;
+  assistantItemId?: string;
+  assistantPhase?: string;
   workspacePath?: string;
   remoteRequestId?: string;
   remoteTurnStartedAt?: number;

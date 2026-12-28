@@ -70,8 +70,13 @@ export function claimNativePrompt(rows: Message[], id: string, prompt: Prompt): 
   rows[index] = { ...rows[index], remoteRequestId: id, remoteAcceptedAt: prompt.ts,
     ...(prompt.computerUse && { computerUse: true }) };
   transcriptRows.add(rows[index]);
+  beginReplay(rows, index + 1, id);
+  return true;
+}
+
+function beginReplay(rows: Message[], start: number, id: string): void {
   const content: Message[] = [];
-  for (let i = index + 1; i < rows.length && rows[i].role !== "user"; i++) {
+  for (let i = start; i < rows.length && rows[i].role !== "user"; i++) {
     if (["assistant", "thinking", "tool"].includes(rows[i].role)) content.push(rows[i]);
   }
   replays.delete(id);
@@ -79,11 +84,8 @@ export function claimNativePrompt(rows: Message[], id: string, prompt: Prompt): 
     replays.set(id, { rows: content, index: 0, offset: 0 });
     if (replays.size > 64) replays.delete(replays.keys().next().value!);
   }
-  return true;
 }
 
-/** Compare only against the native rows of this specific accepted request.
- * The return value identifies the visible row and any new text beyond it. */
 function sameCall(row: Message, text: string, call?: ToolMessageInput | Message): boolean {
   if (row.role !== "tool") return false;
   if (row.toolCallId && call?.toolCallId) return row.toolCallId === call.toolCallId;
@@ -141,9 +143,9 @@ export function consumeNativeContent(id: string | undefined, role: string, text:
   return { seq: row.seq, remainder: text.slice(matched) };
 }
 
-export function insertReplayTool(rows: Message[], index: number, tool: Message, request: string): void {
+export function insertReplayRow(rows: Message[], index: number, item: Message, request: string): void {
   const replay = replays.get(request)!;
-  rows.splice(index, 0, { ...tool, seq: rows[index].seq, ...(pendingControl(tool) && { actionSeq: tool.actionSeq ?? tool.seq }) });
+  rows.splice(index, 0, { ...item, seq: rows[index].seq, ...(pendingControl(item) && { actionSeq: item.actionSeq ?? item.seq }) });
   let cursor = replay.index;
   for (let position = index + 1; position < rows.length; position++) {
     const previous = rows[position];
@@ -153,6 +155,23 @@ export function insertReplayTool(rows: Message[], index: number, tool: Message, 
     if (replay.rows[cursor]?.seq === previous.seq) replay.rows[cursor++] = next;
     rows[position] = next;
   }
+}
+
+// If the prompt is on an older page, a unique call in the visible suffix
+// identifies the turn even when only the live stream includes thinking.
+function partialTurn(page: Message[], live: Message[]) {
+  const anchor = page[0];
+  if (anchor?.role !== "tool" || !anchor.toolCallId) return;
+  let request: string | undefined;
+  let match: { start: number; request: string } | undefined;
+  for (let i = 0; i < live.length; i++) {
+    const row = live[i];
+    if (row.role === "user") request = row.remoteRequestId;
+    if (row.role !== "tool" || row.toolCallId !== anchor.toolCallId) continue;
+    if (match || !request) return;
+    match = { start: i, request };
+  }
+  return match;
 }
 
 function pagedStart(page: Message[], live: Message[]): number {
@@ -185,8 +204,10 @@ function pagedStart(page: Message[], live: Message[]): number {
 export function mergeInitialHistory(page: Message[], live: Message[], streaming: boolean, hasEarlier = false): Message[] {
   if (!live.length) return page;
   const rows = page.slice();
-  let request: string | undefined;
-  const start = hasEarlier ? pagedStart(page, live) : 0;
+  const partial = hasEarlier ? partialTurn(page, live) : undefined;
+  let request = partial?.request;
+  if (request) beginReplay(rows, 0, request);
+  const start = partial?.start ?? (hasEarlier ? pagedStart(page, live) : 0);
   for (let position = 0; position < live.length; position++) {
     const item = live[position];
     if (position < start && !pendingControl(item) && !item.planReview) continue;
@@ -216,7 +237,7 @@ export function mergeInitialHistory(page: Message[], live: Message[], streaming:
       if (matched) {
         const index = rows.findIndex((row) => row.seq === matched.seq);
         if (matched.insertBefore && request) {
-          insertReplayTool(rows, index, item, request);
+          insertReplayRow(rows, index, item, request);
           continue;
         }
         const native = rows[index];

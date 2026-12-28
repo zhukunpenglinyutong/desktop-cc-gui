@@ -704,10 +704,12 @@ it.each(["live", "history"] as const)(
   },
 );
 
-it.each([98, 99, 100, 101, 102, 103, 104, 105])(
-  "preserves the native cursor and restores one complete turn spanning %i tools",
-  async (count) => {
-    const t = thread(`tool-page-${count}`);
+it.each([98, 99, 100, 101, 102, 103, 104, 105].flatMap(count =>
+  [false, true].map(thinking => ({ count, thinking })),
+))(
+  "preserves the native cursor across $count tools with live-only thinking=$thinking",
+  async ({ count, thinking }) => {
+    const t = thread(`tool-page-${count}-${thinking}`);
     setState({ sessions: [meta(t)] });
     const event = remoteTurn(t, t.sessionId);
     const calls = Array.from({ length: count }, (_, i) => ({
@@ -716,7 +718,8 @@ it.each([98, 99, 100, 101, 102, 103, 104, 105])(
     apply(
       event(1, "session", t.sessionId, latest),
       ...calls.map((call, i) => event(i + 2, "message", call)),
-      event(count + 2, "delta", "Ready"), event(count + 3, "done", done),
+      ...(thinking ? [event(count + 2, "thinking", "Considering")] : []),
+      event(count + 3, "delta", "Ready"), event(count + 4, "done", done),
     );
     const rows = [
       nativeRow(1, "user", latest.text, hostTime + 1),
@@ -727,7 +730,8 @@ it.each([98, 99, 100, 101, 102, 103, 104, 105])(
     const cursor = count === 98 ? null : lastPage[0].seq;
     vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ ...historyPage(lastPage), nextBefore: cursor });
     await select(t);
-    expect(messages(t)).toHaveLength(100);
+    expect(messages(t)).toHaveLength(thinking ? 101 : 100);
+    expect(messages(t).filter(row => row.role === "assistant")).toHaveLength(1);
     expect(getState().bySession[key(t)].nextBefore).toBe(cursor);
     if (cursor != null) {
       vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage(rows.slice(0, -100)));
@@ -735,6 +739,10 @@ it.each([98, 99, 100, 101, 102, 103, 104, 105])(
       expect(ipc.loadSessionPage).toHaveBeenLastCalledWith(t.engine, t.sessionId, 100, cursor);
     }
     const identity = ({ seq, role, text, toolCallId }: Message) => [seq, role, text, toolCallId];
+    if (thinking) {
+      rows.splice(-1, 0, nativeRow(count + 2, "thinking", "Considering", hostTime + 450));
+      rows[rows.length - 1] = { ...rows[rows.length - 1], seq: count + 3 };
+    }
     expect(messages(t).map(identity)).toEqual(rows.map(identity));
     expect(getState().bySession[key(t)].nextBefore).toBeNull();
   },
@@ -886,3 +894,47 @@ it.each(["done", "error", "oversize"] as const)(
     expect(getState().bySession[key(t)].streaming).toBe(false);
   },
 );
+
+it("retains live thinking fragments in order when history has already supplied the answer", async () => {
+  const t = { ...thread("history-before-thinking"), engine: "dsh" };
+  const { opening, page } = startLoading(t);
+  page.resolve(historyPage([
+    nativeRow(1, "user", latest.text, hostTime + 25),
+    nativeRow(2, "assistant", "Ready", hostTime + 500),
+  ]));
+  await opening;
+  const event = remoteTurn(t, t.sessionId);
+  apply(
+    event(1, "session", t.sessionId, latest),
+    event(2, "thinking", "Check "),
+    event(3, "thinking", "files"),
+    event(4, "delta", "Ready"), event(5, "done", done),
+  );
+  expect(shown(t)).toEqual([["user", latest.text], ["thinking", "Check files"], ["assistant", "Ready"]]);
+  expect(messages(t).map(row => row.seq)).toEqual([1, 2, 3]);
+});
+
+it.each(["message", "delta"])("keeps Codex item metadata on the saved answer when history precedes %s", async kind => {
+  const t = thread("history-before-citation-" + kind);
+  const { opening, page } = startLoading(t);
+  page.resolve(historyPage([
+    nativeRow(1, "user", latest.text, hostTime + 25),
+    nativeRow(2, "assistant", "Ready", hostTime + 500),
+  ]));
+  await opening;
+  const event = remoteTurn(t, t.sessionId);
+  const memoryCitation = { entries: [{ path: "MEMORY.md", lineStart: 2, lineEnd: 4, note: "source" }], threadIds: [] };
+  apply(event(1, "session", t.sessionId, latest));
+  if (kind === "delta") {
+    apply({ ...event(2, "delta", "Ready"), assistantItemId: "answer", assistantPhase: "final_answer" });
+  } else {
+    apply({ ...event(2, "message", { role: "assistant", text: "Ready", memoryCitation }),
+      assistantItemId: "answer", assistantPhase: "final_answer" });
+  }
+  apply(event(4, "done", done));
+  expect(shown(t)).toEqual([["user", latest.text], ["assistant", "Ready"]]);
+  expect(messages(t)[1]).toMatchObject({
+    assistantItemKey: JSON.stringify([t.sessionId, "answer"]), assistantPhase: "final_answer",
+  });
+  if (kind === "message") expect(messages(t)[1].memoryCitation).toEqual(memoryCitation);
+});

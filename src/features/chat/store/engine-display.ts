@@ -1,4 +1,5 @@
-import { consumeNativeContent, insertReplayTool } from "./remote-history";
+import type { CodexMemoryCitation } from "@/lib/ipc";
+import { consumeNativeContent, insertReplayRow } from "./remote-history";
 import { runLifecycles } from "./engine-lifecycle";
 import type { ToolMessageInput } from "./stream";
 import { sessionKey } from "./persistence";
@@ -399,6 +400,18 @@ export function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEv
   }
 }
 
+// A remote Codex host may supply the item identity before the citation.
+// Keep it on the historical row so later metadata can find that answer.
+function replayAssistant(event: ChatEngineEvent) {
+  const citation = event.kind === "message"
+    ? (event.data as { memoryCitation?: CodexMemoryCitation }).memoryCitation : undefined;
+  return {
+    ...(event.assistantItemId && { assistantItemKey: JSON.stringify([event.runId, event.assistantItemId]) }),
+    ...(event.assistantPhase && { assistantPhase: event.assistantPhase }),
+    ...(citation && { memoryCitation: citation }),
+  };
+}
+
 export function applyNativeReplay(
   event: ChatEngineEvent, key: string, deps: EngineEventDeps,
   role: string, text: string, delta: boolean, tool?: ToolMessageInput,
@@ -411,13 +424,23 @@ export function applyNativeReplay(
   if (!rows || index < 0) return false;
   const native = rows[index];
   const observedTurn = deps.get().bySession[key]?.observedTurn;
-  if (match.insertBefore && tool && request) {
+  const fields = role === "assistant" && event.engine === "codex" ? replayAssistant(event) : undefined;
+  if (match.insertBefore && request) {
     const updated = rows.slice();
-    insertReplayTool(updated, index, {
-      role: "tool", text, seq: native.seq, ts: new Date(event.ts ?? Date.now()).toISOString(), observedTurn,
-      path: tool.path, args: tool.args, result: tool.result,
-      toolCallId: tool.toolCallId ?? undefined, todos: tool.todos ?? undefined,
-    }, request);
+    const previous = rows[index - 1];
+    if (delta && previous?.role === role && previous.live && previous.observedTurn === observedTurn &&
+        previous.assistantItemKey === fields?.assistantItemKey) {
+      updated[index - 1] = { ...previous, ...fields, text: previous.text + text };
+    } else {
+      insertReplayRow(updated, index, {
+        role, text, seq: native.seq, ts: new Date(event.ts ?? Date.now()).toISOString(), observedTurn,
+        live: delta, ...fields,
+        ...(tool && {
+          path: tool.path, args: tool.args, result: tool.result,
+          toolCallId: tool.toolCallId ?? undefined, todos: tool.todos ?? undefined,
+        }),
+      }, request);
+    }
     patchSession(deps.set, key, { messages: updated });
     return true;
   }
@@ -426,11 +449,11 @@ export function applyNativeReplay(
   const live = delta && index === rows.length - 1;
   // A reply already present in history still belongs to this observed turn:
   // adopting the turn number is what lets done stamp usage/duration on it.
-  if (match.remainder || live !== Boolean(native.live) || tool ||
+  if (match.remainder || live !== Boolean(native.live) || tool || fields ||
       (observedTurn != null && native.observedTurn !== observedTurn)) {
     const updated = rows.slice();
     updated[index] = {
-      ...native, text: native.text + match.remainder, live,
+      ...native, ...fields, text: native.text + match.remainder, live,
       ...(observedTurn != null && { observedTurn }),
       ...(tool?.toolCallId ? { toolCallId: tool.toolCallId } : {}),
       ...(tool?.args != null && native.args == null ? { args: tool.args } : {}),

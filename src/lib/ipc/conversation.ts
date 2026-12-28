@@ -68,6 +68,11 @@ export interface QuestionSpec {
 
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
+export interface CodexMemoryCitation {
+  entries: { path: string; lineStart: number; lineEnd: number; note: string }[];
+  threadIds: string[];
+}
+
 export interface Message {
   /** Identifies a prompt while reconciling live rows with native history. */
   remoteRequestId?: string;
@@ -80,6 +85,11 @@ export interface Message {
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   text: string;
+  /** Codex assistant message phase, when reported by the engine. */
+  assistantPhase?: string | null;
+  /** Run-scoped identity of a streamed Codex assistant item. */
+  assistantItemKey?: string;
+  memoryCitation?: CodexMemoryCitation;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */
