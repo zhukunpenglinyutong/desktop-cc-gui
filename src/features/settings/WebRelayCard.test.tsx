@@ -27,6 +27,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import "@/lib/i18n";
 import { WebRelayCard } from "./WebRelayCard";
+import { queueSettingsEdit } from "./settings-write";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -64,7 +65,7 @@ afterEach(() => {
   container.remove();
 });
 
-async function render() {
+async function render(onInfoRefresh: () => void = noop) {
   await act(async () => {
     root.render(
       <WebRelayCard
@@ -72,8 +73,7 @@ async function render() {
         relayKey="KEY"
         onRelayUrlChange={noop}
         onRelayKeyChange={noop}
-        saveRelayFields={async () => {}}
-        onInfoRefresh={noop}
+        onInfoRefresh={onInfoRefresh}
       />,
     );
   });
@@ -151,7 +151,6 @@ describe("WebRelayCard 无人值守", () => {
           relayKey=""
           onRelayUrlChange={noop}
           onRelayKeyChange={noop}
-          saveRelayFields={async () => {}}
           onInfoRefresh={noop}
         />,
       );
@@ -161,4 +160,89 @@ describe("WebRelayCard 无人值守", () => {
         ?.disabled,
     ).toBe(true);
   });
+});
+
+it("does not dial after leaving while the unattended setting is pending", async () => {
+  const marker = Promise.withResolvers<void>();
+  webRelayUnattended.mockReturnValueOnce(marker.promise);
+  await render();
+  await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  await act(async () => root.render(null));
+  await act(async () => marker.resolve());
+  expect(webRelayStart).not.toHaveBeenCalled();
+});
+
+it("blocks concurrent marker changes and relay commands during a toggle", async () => {
+  const marker = Promise.withResolvers<void>();
+  webRelayUnattended.mockReturnValueOnce(marker.promise);
+  await render();
+  const toggle = container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  await act(async () => toggle.click());
+  expect(toggle.disabled).toBe(true);
+  expect([...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "连接中转")?.disabled).toBe(true);
+  await act(async () => marker.resolve());
+  expect(webRelayStart).toHaveBeenCalledTimes(1);
+});
+
+it("ignores the initial status when it returns after the post-dial refresh", async () => {
+  const previous = Promise.withResolvers<null>();
+  webRelayStatus.mockReturnValueOnce(previous.promise).mockResolvedValue(CONNECTED);
+  await render();
+  await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "连接中转")!.click());
+  await act(async () => previous.resolve(null));
+  expect(container.textContent).toContain("断开中转");
+});
+
+it("shows failure to disconnect even when the last snapshot was connected", async () => {
+  webRelayStatus.mockResolvedValue(CONNECTED);
+  webRelayStop.mockRejectedValue(new Error("stop failed"));
+  await render();
+  await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "断开中转")!.click());
+  expect(container.querySelector('button[aria-label*="stop failed"]')).toBeTruthy();
+});
+
+it("honors an accepted disconnect after navigating away during another settings edit", async () => {
+  webRelayStatus.mockResolvedValue(CONNECTED);
+  await render();
+  const first = Promise.withResolvers<void>();
+  const blocking = queueSettingsEdit(() => first.promise);
+  const stop = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "断开中转");
+  await act(async () => stop!.click());
+  await act(async () => root.render(null));
+  expect(webRelayStop).not.toHaveBeenCalled();
+  await act(async () => {
+    first.resolve();
+    await blocking;
+  });
+  expect(webRelayStop).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])("finishes the accepted unattended change to %s after leaving without dialing", async (enabled) => {
+  refreshAppSettings.mockResolvedValue({ webRelayUnattended: !enabled });
+  await render();
+  const first = Promise.withResolvers<void>();
+  const blocking = queueSettingsEdit(() => first.promise);
+  await act(async () => container.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+  await act(async () => root.render(null));
+  expect(webRelayUnattended).not.toHaveBeenCalled();
+  await act(async () => {
+    first.resolve();
+    await blocking;
+  });
+  expect(webRelayUnattended).toHaveBeenCalledExactlyOnceWith(enabled);
+  expect(webRelayStart).not.toHaveBeenCalled();
+});
+
+it("refreshes the LAN parent when a running dial finishes after leaving WAN", async () => {
+  const refresh = vi.fn();
+  const dial = Promise.withResolvers<typeof CONNECTED>();
+  webRelayStart.mockReturnValueOnce(dial.promise);
+  await render(refresh);
+  const start = [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === "连接中转");
+  await act(async () => start!.click());
+  expect(webRelayStart).toHaveBeenCalledOnce();
+  await act(async () => root.render(null));
+  await act(async () => dial.resolve(CONNECTED));
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(webRelayStatus).toHaveBeenCalledOnce();
 });

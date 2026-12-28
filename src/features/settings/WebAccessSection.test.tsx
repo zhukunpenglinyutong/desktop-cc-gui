@@ -1,3 +1,4 @@
+import { queueSettingsEdit } from "./settings-write";
 import { vi } from "vitest";
 
 const { storage } = vi.hoisted(() => {
@@ -45,9 +46,12 @@ vi.mock("@/lib/ipc", () => ({
     webAccessStop: () => webAccessStop(),
     webAccessRotateToken: () => webAccessRotateToken(),
     getAppSettings: () => getAppSettings(),
+    refreshAppSettings: () => getAppSettings(),
     updateAppSettings: (settings: unknown) => updateAppSettings(settings),
   },
 }));
+
+vi.mock("./WebWanPane", () => ({ WebWanPane: () => <div>WAN</div> }));
 
 vi.mock("@/lib/platform", () => ({
   isWeb: false,
@@ -330,4 +334,160 @@ describe("WebAccessSection", () => {
     );
     expect(container.textContent).toContain("访问凭证太短");
   });
+});
+
+const running = { port: 14200, token: "abcdefghijklmnop", lanIp: "127.0.0.1" };
+const action = (text: string) => [...container.querySelectorAll("button")].find((b) => b.textContent?.trim() === text)!;
+
+it("keeps a completed start when an older status read returns stopped", async () => {
+  const old = Promise.withResolvers<null>();
+  webAccessStatus.mockReturnValueOnce(old.promise);
+  webAccessStart.mockResolvedValue(running);
+  await render();
+  await act(async () => action("启动 Web 访问").click());
+  await act(async () => old.resolve(null));
+  expect(container.textContent).toContain("运行中");
+});
+
+it("clears the live URL when restart stops successfully but start fails", async () => {
+  webAccessStatus.mockResolvedValue(running);
+  getAppSettings.mockResolvedValue({ webAccessPort: 15300 });
+  webAccessStart.mockRejectedValueOnce(new Error("port busy"));
+  await render();
+  await act(async () => action("立即重启服务").click());
+  expect(container.textContent).toContain("port busy");
+  expect(container.textContent).toContain("已停止");
+  expect(container.textContent).not.toContain(running.token);
+});
+
+it("does not start after leaving the page while restart is stopping", async () => {
+  const stopped = Promise.withResolvers<void>();
+  webAccessStatus.mockResolvedValue(running);
+  getAppSettings.mockResolvedValue({ webAccessPort: 15300 });
+  webAccessStop.mockReturnValueOnce(stopped.promise);
+  await render();
+  await act(async () => action("立即重启服务").click());
+  await act(async () => root.render(null));
+  await act(async () => stopped.resolve());
+  expect(webAccessStart).not.toHaveBeenCalled();
+});
+
+it("does not confirm a port change before the settings write succeeds", async () => {
+  webAccessStatus.mockResolvedValue(running);
+  const result = Promise.withResolvers<void>();
+  updateAppSettings.mockReturnValueOnce(result.promise);
+  await render();
+  const input = container.querySelector<HTMLInputElement>('input[aria-label="服务端口"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "15555");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => { input.dispatchEvent(new FocusEvent("focusout", { bubbles: true })); });
+  expect(updateAppSettings).toHaveBeenCalled();
+  const pending = container.textContent;
+  await act(async () => result.resolve());
+  expect(pending).not.toContain("配置已保存");
+  expect(container.textContent).toContain("配置已保存");
+});
+
+it("rolls back autostart on read failure without caching the rejected draft", async () => {
+  await render();
+  const toggle = container.querySelector<HTMLInputElement>('input[role="switch"]')!;
+  getAppSettings.mockRejectedValueOnce(new Error("read failed"));
+  await act(async () => toggle.click());
+  expect(toggle.checked).toBe(false);
+  expect(storage.get(WEB_ACCESS_AUTO_START_KEY)).toBe("0");
+  expect(container.textContent).toContain("read failed");
+});
+
+it("keeps a rotated token when the initial settings arrive later", async () => {
+  const settings = Promise.withResolvers<{ webAccessToken: string }>();
+  getAppSettings.mockReturnValueOnce(settings.promise);
+  webAccessRotateToken.mockResolvedValue("rotated-token-for-fixture");
+  await render();
+  await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("重新生成"))!.click());
+  await act(async () => settings.resolve({ webAccessToken: "initial-token-for-fixture" }));
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="访问凭证 (Token)"]')?.value).toBe("rotated-token-for-fixture");
+});
+
+it("commits a port only once for Enter and ignores IME confirmation", async () => {
+  await render();
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="服务端口"]')!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "15000");
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const enter = async (keyCode: number) => {
+    await act(async () => {
+      field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode, bubbles: true }));
+    });
+  };
+  await enter(229);
+  expect(updateAppSettings).not.toHaveBeenCalled();
+  await enter(13);
+  await act(async () => field.blur());
+  expect(updateAppSettings).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ webAccessPort: 15000 }),
+  );
+});
+
+it("does not resume an old LAN restart when returning from WAN", async () => {
+  storage.set("ccgui-next.webWanRiskAccepted", "1");
+  const stopped = Promise.withResolvers<void>();
+  webAccessStatus.mockResolvedValue(running);
+  getAppSettings.mockResolvedValue({ webAccessPort: 15300 });
+  webAccessStop.mockReturnValueOnce(stopped.promise);
+  await render();
+  await act(async () => action("立即重启服务").click());
+  await act(async () => action("外网访问").click());
+  await act(async () => action("内网访问").click());
+  await act(async () => stopped.resolve());
+  expect(webAccessStart).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["服务端口", "17000", { webAccessPort: 17000 }],
+  ["访问凭证 (Token)", "valid-token-for-fixture", { webAccessToken: "valid-token-for-fixture" }],
+] as const)("persists %s after blurring and leaving during the settings read", async (label, value, patch) => {
+  const read = Promise.withResolvers<object>();
+  await render();
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="' + label + '"]')!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  getAppSettings.mockReturnValueOnce(read.promise);
+  await act(async () => field.blur());
+  await act(async () => root.render(null));
+  await act(async () => read.resolve({}));
+  expect(updateAppSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(patch));
+});
+
+it("persists an accepted auto-start toggle and updates local storage after closing", async () => {
+  const read = Promise.withResolvers<object>();
+  await render();
+  getAppSettings.mockReturnValueOnce(read.promise);
+  await act(async () => container.querySelector<HTMLInputElement>('input[role="switch"]')!.click());
+  await act(async () => root.render(null));
+  await act(async () => read.resolve({}));
+  expect(updateAppSettings).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ webAccessAutoStart: true }),
+  );
+  expect(storage.get(WEB_ACCESS_AUTO_START_KEY)).toBe("1");
+});
+
+it("finishes an explicit LAN token rotation after leaving while queued", async () => {
+  const previous = Promise.withResolvers<void>();
+  webAccessRotateToken.mockReset().mockResolvedValue("fresh-token-for-fixture");
+  await render();
+  const blocking = queueSettingsEdit(() => previous.promise);
+  await act(async () => [...container.querySelectorAll("button")].find((b) => b.textContent?.includes("重新生成"))!.click());
+  await act(async () => root.render(null));
+  await act(async () => {
+    previous.resolve();
+    await blocking;
+  });
+  expect(webAccessRotateToken).toHaveBeenCalledOnce();
 });
