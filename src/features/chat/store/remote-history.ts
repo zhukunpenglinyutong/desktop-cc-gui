@@ -161,13 +161,18 @@ export function insertReplayRow(rows: Message[], index: number, item: Message, r
 // identifies the turn even when only the live stream includes thinking.
 function partialTurn(page: Message[], live: Message[]) {
   const anchor = page[0];
-  if (anchor?.role !== "tool" || !anchor.toolCallId) return;
+  if (anchor?.role !== "tool") return;
+  const hasIdentity = !!anchor.path || (typeof anchor.args === "object" && anchor.args !== null && Object.keys(anchor.args).length > 0);
+  const hasIdMatch = !!anchor.toolCallId && live.some(row =>
+    row.role === "tool" && row.toolCallId === anchor.toolCallId);
+  if (!hasIdMatch && !hasIdentity) return;
   let request: string | undefined;
   let match: { start: number; request: string } | undefined;
   for (let i = 0; i < live.length; i++) {
     const row = live[i];
     if (row.role === "user") request = row.remoteRequestId;
-    if (row.role !== "tool" || row.toolCallId !== anchor.toolCallId) continue;
+    if (row.role !== "tool") continue;
+    if (hasIdMatch ? row.toolCallId !== anchor.toolCallId : !sameCall(anchor, row.text, row)) continue;
     if (match || !request) return;
     match = { start: i, request };
   }

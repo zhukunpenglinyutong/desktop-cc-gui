@@ -705,15 +705,20 @@ it.each(["live", "history"] as const)(
 );
 
 it.each([98, 99, 100, 101, 102, 103, 104, 105].flatMap(count =>
-  [false, true].map(thinking => ({ count, thinking })),
+  ["id", "path", "args"].flatMap(identity =>
+    [false, true].map(thinking => ({ count, thinking, identity })),
+  ),
 ))(
-  "preserves the native cursor across $count tools with live-only thinking=$thinking",
-  async ({ count, thinking }) => {
-    const t = thread(`tool-page-${count}-${thinking}`);
+  "preserves the native cursor across $count tools matched by $identity with live-only thinking=$thinking",
+  async ({ count, thinking, identity: match }) => {
+    const t = thread(`tool-page-${count}-${thinking}-${match}`);
     setState({ sessions: [meta(t)] });
     const event = remoteTurn(t, t.sessionId);
     const calls = Array.from({ length: count }, (_, i) => ({
-      role: "tool", text: "Read", toolCallId: `file-${i}`, path: `${i}.txt`,
+      role: "tool", text: "Read",
+      toolCallId: match === "id" ? `file-${i}` : undefined,
+      path: match === "args" ? undefined : `${i}.txt`,
+      args: match === "args" ? { file_path: `${i}.txt` } : undefined,
     }));
     apply(
       event(1, "session", t.sessionId, latest),
@@ -738,7 +743,7 @@ it.each([98, 99, 100, 101, 102, 103, 104, 105].flatMap(count =>
       await getState().loadEarlier(key(t));
       expect(ipc.loadSessionPage).toHaveBeenLastCalledWith(t.engine, t.sessionId, 100, cursor);
     }
-    const identity = ({ seq, role, text, toolCallId }: Message) => [seq, role, text, toolCallId];
+    const identity = ({ seq, role, text, toolCallId, path, args }: Message) => [seq, role, text, toolCallId, path, args];
     if (thinking) {
       rows.splice(-1, 0, nativeRow(count + 2, "thinking", "Considering", hostTime + 450));
       rows[rows.length - 1] = { ...rows[rows.length - 1], seq: count + 3 };
