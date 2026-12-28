@@ -1,31 +1,12 @@
+import "./chat-observer-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "./store";
-import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents, settledRuns } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
 const KEY = sessionKey("codex", "s-1", "/tmp/ws");
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 /** An event from a run this client never sent — the phone watching the
  *  desktop's turn, or the desktop watching the phone's. */
@@ -35,23 +16,16 @@ function observed(kind: "delta" | "session" | "done" | "error" | "usage" | "warn
 
 describe("a turn this client did not start", () => {
   beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
     settledRuns.clear();
     // Opened from history: no send happened here, so nothing is flagged and
     // no run routes to it.
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
+    resetTurn({
       bySession: {
         [KEY]: {
           ...EMPTY_SESSION,
           messages: [{ seq: 1, role: "user", text: "run the tests", ts: null }],
         },
       },
-      streamingByKey: {},
     });
   });
 

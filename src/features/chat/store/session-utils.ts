@@ -8,6 +8,18 @@ import { EMPTY_SESSION, type SessionState } from "./stream";
 import { sessionKey } from "./persistence";
 import type { ChatStore } from "./types";
 
+// Tabs and the active monitor share the same immutable catalog. Last row
+// wins for duplicate ids. Replacing the array invalidates the entire index.
+const indexes = new WeakMap<SessionMeta[], ReadonlyMap<string, SessionMeta>>();
+export function sessionsByKey(sessions: SessionMeta[]): ReadonlyMap<string, SessionMeta> {
+  const cached = indexes.get(sessions);
+  if (cached) return cached;
+  const index = new Map<string, SessionMeta>();
+  for (const s of sessions) index.set(sessionKey(s.engine, s.sessionId, s.workspacePath), s);
+  indexes.set(sessions, index);
+  return index;
+}
+
 /** Sidebar workspace groups (工作区二级分类), ordered by sortOrder then name. */
 export function sortedWorkspaceGroups(
   groups: WorkspaceGroup[],

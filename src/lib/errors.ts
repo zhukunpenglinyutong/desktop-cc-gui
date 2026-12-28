@@ -1,14 +1,15 @@
 import i18n from "i18next";
 
-/** Git 打开仓库失败的分类前缀 → i18n key。后端按错误类型分流
- * （`map_open_repo_error`），所有权问题与「不是仓库」不再混报。 */
-const GIT_ERROR_PREFIXES: [prefix: string, key: string][] = [
+/** 后端错误前缀对应的文案保留原始错误详情，区分失败阶段。 */
+const ERROR_PREFIXES_WITH_DETAIL: [prefix: string, key: string][] = [
   ["GIT_UNSAFE_REPO:", "git.unsafeRepo"],
   ["GIT_OPEN_FAILED:", "git.openFailed"],
+  ["CCGUI_CODEX_RENAME_FAILED:", "chat.codexRenameFailed"],
+  ["CCGUI_CODEX_TITLE_INDEX_FAILED:", "chat.codexTitleIndexFailed"],
 ];
 
-function gitErrorText(text: string): string | null {
-  for (const [prefix, key] of GIT_ERROR_PREFIXES) {
+function errorWithDetail(text: string): string | null {
+  for (const [prefix, key] of ERROR_PREFIXES_WITH_DETAIL) {
     if (!text.startsWith(prefix)) continue;
     const detail = text.slice(prefix.length).trim();
     const localized = i18n.t(key, { message: detail });
@@ -43,8 +44,8 @@ export function errorText(err: unknown): string {
     if (text.startsWith("CCGUI_SESSION_TITLE_INDEX_FAILED:")) {
       return `${i18n.t("chat.nativeTitleIndexFailed")} (${text.slice("CCGUI_SESSION_TITLE_INDEX_FAILED:".length).trim()})`;
     }
-    const git = gitErrorText(text);
-    if (git !== null) return git;
+    const localized = errorWithDetail(text);
+    if (localized !== null) return localized;
     const prefix = "CCGUI_PROVIDER_MIGRATION_CONFLICT:";
     if (text.startsWith(prefix)) {
       try {

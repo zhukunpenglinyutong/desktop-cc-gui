@@ -42,8 +42,6 @@ function Sidebar() {
   ), [sessions]);
   const actions = useChatSidebar({
     sessionById,
-    threadStreaming: [],
-    threadRetrying: [],
     collapseSidebarOnMobile,
     composerInputRef: { current: null },
     setDialog: () => {},

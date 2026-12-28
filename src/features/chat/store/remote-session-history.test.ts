@@ -18,6 +18,7 @@ vi.mock("@/lib/ipc", async (importOriginal) => {
     ...actual,
     ipc: {
       sendMessage: vi.fn(),
+      grantScope: vi.fn(async () => null),
       loadSessionPage: vi.fn(),
       loadRemoteSessionPage: vi.fn(),
       listPlanReviews: vi.fn(async () => []),
@@ -663,5 +664,225 @@ it.each(["live", "history"] as const)(
       { ...call, result: "File contents" },
       { role: "assistant", text: "File checked" },
     ]);
+  },
+);
+
+it.each(["live", "history"] as const)(
+  "matches a partial Read transcript by ID, then path and arguments when %s arrives first",
+  async (order) => {
+    for (const match of ["id", "path", "args"]) {
+      const t = thread(`read-${match}-${order}`);
+      const event = remoteTurn(t, t.sessionId);
+      const call = (id: string) => ({
+        role: "tool", text: "Read", toolCallId: id,
+        path: match === "args" ? undefined : match === "id" ? "same.txt" : `${id}.txt`,
+        args: match === "args" ? { file_path: `${id}.txt` } : {},
+      });
+      const saved = {
+        ...nativeRow(2, "tool", "Read", hostTime + 50), ...call("B"),
+        toolCallId: match === "id" ? "B" : undefined, result: "B contents",
+      };
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage([
+        nativeRow(1, "user", latest.text, hostTime + 25), saved,
+        nativeRow(3, "assistant", "Read complete", hostTime + 75),
+      ]));
+      setState({ sessions: [meta(t)] });
+      if (order === "history") await select(t);
+      apply(
+        event(1, "session", t.sessionId, latest),
+        event(2, "message", call("A")), event(3, "message", call("B")),
+        event(4, "delta", "Read complete"), event(5, "done", done),
+      );
+      if (order === "live") await select(t);
+      expect(messages(t).map(row => [row.role, row.toolCallId, row.result ?? null])).toEqual([
+        ["user", undefined, null], ["tool", "A", null], ["tool", "B", "B contents"],
+        ["assistant", undefined, null],
+      ]);
+      expect(messages(t)[1].args).toEqual(call("A").args);
+      expect(messages(t)[2].args).toEqual(call("B").args);
+    }
+  },
+);
+
+it.each([98, 99, 100, 101, 102, 103, 104, 105])(
+  "preserves the native cursor and restores one complete turn spanning %i tools",
+  async (count) => {
+    const t = thread(`tool-page-${count}`);
+    setState({ sessions: [meta(t)] });
+    const event = remoteTurn(t, t.sessionId);
+    const calls = Array.from({ length: count }, (_, i) => ({
+      role: "tool", text: "Read", toolCallId: `file-${i}`, path: `${i}.txt`,
+    }));
+    apply(
+      event(1, "session", t.sessionId, latest),
+      ...calls.map((call, i) => event(i + 2, "message", call)),
+      event(count + 2, "delta", "Ready"), event(count + 3, "done", done),
+    );
+    const rows = [
+      nativeRow(1, "user", latest.text, hostTime + 1),
+      ...calls.map((call, i) => ({ ...nativeRow(i + 2, "tool", call.text, hostTime + i + 2), ...call })),
+      nativeRow(count + 2, "assistant", "Ready", hostTime + 500),
+    ];
+    const lastPage = rows.slice(-100);
+    const cursor = count === 98 ? null : lastPage[0].seq;
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ ...historyPage(lastPage), nextBefore: cursor });
+    await select(t);
+    expect(messages(t)).toHaveLength(100);
+    expect(getState().bySession[key(t)].nextBefore).toBe(cursor);
+    if (cursor != null) {
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage(rows.slice(0, -100)));
+      await getState().loadEarlier(key(t));
+      expect(ipc.loadSessionPage).toHaveBeenLastCalledWith(t.engine, t.sessionId, 100, cursor);
+    }
+    const identity = ({ seq, role, text, toolCallId }: Message) => [seq, role, text, toolCallId];
+    expect(messages(t).map(identity)).toEqual(rows.map(identity));
+    expect(getState().bySession[key(t)].nextBefore).toBeNull();
+  },
+);
+
+it("keeps the first visible answer when its prompt is on the preceding page", async () => {
+  const t = thread("page-starts-with-answer");
+  setState({ sessions: [meta(t)] });
+  const first = remoteTurn(t, "paged-first");
+  const next = remoteTurn(t, "paged-next");
+  apply(
+    first(1, "session", t.sessionId, latest), first(2, "delta", "First answer"), first(3, "done", done),
+    next(1, "session", t.sessionId, { text: "Next", ts: hostTime + 1000 }),
+    next(2, "delta", "Next answer"), next(3, "done", done),
+  );
+  const history = [
+    nativeRow(1, "user", latest.text, hostTime + 25), nativeRow(2, "assistant", "First answer", hostTime + 50),
+    nativeRow(3, "user", "Next", hostTime + 1025), nativeRow(4, "assistant", "Next answer", hostTime + 1050),
+  ];
+  vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({ ...historyPage(history.slice(1)), nextBefore: 2 });
+  await select(t);
+  expect(shown(t)).toEqual([["assistant", "First answer"], ["user", "Next"], ["assistant", "Next answer"]]);
+  vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage(history.slice(0, 1)));
+  await getState().loadEarlier(key(t));
+  expect(shown(t)).toEqual(history.map(row => [row.role, row.text]));
+});
+
+it.each(["live thinking", "history thinking", "live grant", "split history"] as const)(
+  "keeps one answer after a difference in intermediate rows or segmentation (%s)",
+  async (variant) => {
+    const t = { ...thread(variant.replace(" ", "-")), engine: "dsh" };
+    const { opening, page } = startLoading(t);
+    const event = remoteTurn(t, t.sessionId);
+    apply(event(1, "session", t.sessionId, latest));
+    if (variant === "live thinking") apply(event(2, "thinking", "Considering"));
+    if (variant === "live grant") apply(event(2, "permission_denied", { tool: "Read", path: "/outside" }));
+    apply(event(3, "delta", "Before. After."), event(4, "done", done));
+    const rows = [nativeRow(1, "user", latest.text, hostTime + 25)];
+    if (variant === "history thinking") rows.push(nativeRow(2, "thinking", "Considering", hostTime + 50));
+    const segments = variant === "split history" ? ["Before. ", "After."] : ["Before. After."];
+    for (const text of segments) rows.push(nativeRow(rows.length + 1, "assistant", text, hostTime + 100));
+    page.resolve(historyPage(rows));
+    await opening;
+    const result = messages(t);
+    const step = variant === "live grant" ? "grant" : "thinking";
+    if (variant !== "split history") expect(result.map(row => row.role)).toEqual(["user", step, "assistant"]);
+    if (variant === "live grant") expect(result[1].grant?.status).toBe("pending");
+    expect(result.filter(row => row.role === "assistant").map(row => row.text).join("")).toBe("Before. After.");
+  },
+);
+
+it.each(["hidden images", "early timestamp"] as const)("recognizes a saved prompt with %s", async (variant) => {
+  const t = thread(variant.replace(" ", "-"));
+  const { opening, page } = startLoading(t);
+  const event = remoteTurn(t, t.sessionId);
+  apply(event(1, "session", t.sessionId, latest), event(2, "delta", "Answer"), event(3, "done", done));
+  expect(messages(t)[0].images).toBeUndefined();
+  const images = variant === "hidden images" ? [`ccgui-image:${"a".repeat(64)}.png`] : undefined;
+  page.resolve(historyPage([
+    nativeRow(1, "user", latest.text, hostTime + (images ? 25 : -1000), images),
+    nativeRow(2, "assistant", "Answer", hostTime + 500),
+  ]));
+  await opening;
+  expect(shown(t)).toEqual([["user", latest.text], ["assistant", "Answer"]]);
+  expect(messages(t)[0].remoteRequestId).toBe(t.sessionId);
+  if (images) expect(messages(t)[0].images).toEqual(images);
+});
+
+it("uses a matching request ID before the timestamp for repeated prompts", async () => {
+  const t = thread("exact-request-id");
+  const { opening, page } = startLoading(t);
+  const event = remoteTurn(t, "second-id");
+  apply(event(1, "session", t.sessionId, latest), event(2, "delta", "Second answer"), event(3, "done", done));
+  page.resolve(historyPage([
+    { ...nativeRow(1, "user", latest.text, hostTime), remoteRequestId: "first-id" },
+    nativeRow(2, "assistant", "First answer", hostTime + 25),
+    { ...nativeRow(3, "user", latest.text, hostTime + 5_000), remoteRequestId: "second-id" },
+    nativeRow(4, "assistant", "Second answer", hostTime + 5_025),
+  ]));
+  await opening;
+  expect(messages(t).map(row => row.role === "user" ? row.remoteRequestId : row.text))
+    .toEqual(["first-id", "First answer", "second-id", "Second answer"]);
+});
+
+it("does not attach a failed request to the successful retry's transcript", async () => {
+  const t = thread("retry");
+  const { opening, page } = startLoading(t);
+  const failed = remoteTurn(t, "failed-attempt");
+  const retry = remoteTurn(t, "successful-retry");
+  apply(failed(1, "session", t.sessionId, latest), failed(2, "error", "failed"));
+  apply(retry(1, "session", t.sessionId, { ...latest, ts: hostTime + 500 }),
+    retry(2, "delta", "Answer"), retry(3, "done", done));
+  page.resolve(historyPage([
+    nativeRow(1, "user", latest.text, hostTime + 525),
+    nativeRow(2, "assistant", "Answer", hostTime + 600),
+  ]));
+  await opening;
+  expect(messages(t).map(row => row.role === "user" ? row.remoteRequestId : row.text))
+    .toEqual(["failed-attempt", "successful-retry", "Answer"]);
+});
+
+it("keeps an explicitly text-only request separate from a saved request with an attachment", async () => {
+  const t = thread("text-only");
+  const { opening, page } = startLoading(t);
+  const event = remoteTurn(t, t.sessionId);
+  apply(event(1, "session", t.sessionId, { ...latest, images: [] }),
+    event(2, "delta", "Without attachment"), event(3, "done", done));
+  page.resolve(historyPage([
+    nativeRow(1, "user", latest.text, hostTime, [`ccgui-image:${"a".repeat(64)}.png`]),
+    nativeRow(2, "assistant", "With attachment", hostTime + 1),
+  ]));
+  await opening;
+  expect(shown(t)).toEqual([
+    ["user", latest.text], ["assistant", "With attachment"],
+    ["user", latest.text], ["assistant", "Without attachment"],
+  ]);
+});
+
+it.each(["done", "error"] as const)("replays a recent prefix settled by %s before the session ID", (kind) => {
+  const t = thread(`recent-prefix-${kind}`);
+  const event = remoteTurn(t, t.sessionId);
+  apply({ ...event(1, "delta", "Recent text"), sessionId: null },
+    { ...event(2, kind, kind === "error" ? "failed" : done), sessionId: null });
+  vi.advanceTimersByTime(5_000);
+  apply(event(3, "session", t.sessionId, latest));
+  expect(shown(t)).toEqual([["user", latest.text], ["assistant", "Recent text"]]);
+  expect(getState().bySession[key(t)].streaming).toBe(false);
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+});
+
+it.each(["done", "error", "oversize"] as const)(
+  "recovers native history instead of replaying a discarded prefix (%s)",
+  async (reason) => {
+    const t = thread(`incomplete-prefix-${reason}`);
+    installOpen(t);
+    const event = remoteTurn(t, t.sessionId);
+    const fragment = reason === "oversize" ? "界".repeat(350_000) : "Expired text";
+    apply({ ...event(1, "delta", fragment), sessionId: null },
+      { ...event(2, reason === "error" ? "error" : "done", reason === "error" ? "failed" : done), sessionId: null });
+    if (reason !== "oversize") await vi.advanceTimersByTimeAsync(61_000);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(historyPage([
+      nativeRow(1, "user", latest.text, hostTime + 25), nativeRow(2, "assistant", "Saved reply", hostTime + 100),
+    ]));
+    apply(event(3, "session", t.sessionId, latest));
+    expect(messages(t).some(row => row.text === fragment)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(ipc.loadSessionPage).toHaveBeenCalledOnce();
+    expect(shown(t)).toEqual([["user", latest.text], ["assistant", "Saved reply"]]);
+    expect(getState().bySession[key(t)].streaming).toBe(false);
   },
 );

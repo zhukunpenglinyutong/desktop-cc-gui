@@ -2,7 +2,8 @@ import i18n from "@/lib/i18n";
 
 /** Compact relative timestamp for sidebar rows ("now" / "5m" / "3h" / "2d",
  * localized via the time.* resource keys). Beyond 30 days, a locale date. */
-export function relativeTime(ms: number | null): string {
+export function relativeTime(ms: number | string | null): string {
+  if (typeof ms === "string") return ms;
   if (!ms) return "";
   const diff = Date.now() - ms;
   if (diff < 60_000) return i18n.t("time.now");

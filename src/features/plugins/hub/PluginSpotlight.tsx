@@ -101,6 +101,30 @@ function SpotlightCover({ entry, image }: { entry: MarketPlugin; image: string |
   );
 }
 
+function SlideByline({ entry, official }: { entry: MarketPlugin; official: boolean }) {
+  const { t } = useTranslation();
+  // 官方插件的作者位是品牌账号：用徽标代替账号，与表格同一规则。
+  const login = official ? null : githubLoginFor(entry);
+  return (
+    <div className="flex min-w-0 items-center gap-2 text-body-2-regular text-text-white/80">
+      {!official && login && (
+        <PluginAvatar id={login} name={entry.author} size={20} shape="circle" />
+      )}
+      <span className="truncate">{entry.author || "—"}</span>
+      {entry.downloads != null && (
+        <>
+          <span aria-hidden className="size-0.5 shrink-0 rounded-full bg-white/50" />
+          <span className="shrink-0 tabular-nums">
+            {t("plugins.hub.downloadsShort", { n: formatInstallCount(entry.downloads) })}
+          </span>
+        </>
+      )}
+      <span aria-hidden className="size-0.5 shrink-0 rounded-full bg-white/50" />
+      <span className="shrink-0 tabular-nums">v{entry.version.replace(/^v/, "")}</span>
+    </div>
+  );
+}
+
 /** 一张幻灯片：封面 + 编辑文案 + 与表格同一套安装动作。 */
 function Slide({
   featured,
@@ -119,8 +143,6 @@ function Slide({
 }) {
   const { t } = useTranslation();
   const official = isOfficialPlugin(entry);
-  // 官方插件的作者位是品牌账号：用徽标代替账号，与表格同一规则。
-  const login = official ? null : githubLoginFor(entry);
   // 精选卡的文案来自同一份摘要译文（含精选语与推荐语），与表格行一致。
   const summary = summarySourceFor(entry, featured);
   const view = useSummaryView(entry.id, summary);
@@ -164,22 +186,7 @@ function Slide({
           </p>
         )}
 
-        <div className="flex min-w-0 items-center gap-2 text-body-2-regular text-text-white/80">
-          {!official && login && (
-            <PluginAvatar id={login} name={entry.author} size={20} shape="circle" />
-          )}
-          <span className="truncate">{entry.author || "—"}</span>
-          {entry.downloads != null && (
-            <>
-              <span aria-hidden className="size-0.5 shrink-0 rounded-full bg-white/50" />
-              <span className="shrink-0 tabular-nums">
-                {t("plugins.hub.downloadsShort", { n: formatInstallCount(entry.downloads) })}
-              </span>
-            </>
-          )}
-          <span aria-hidden className="size-0.5 shrink-0 rounded-full bg-white/50" />
-          <span className="shrink-0 tabular-nums">v{entry.version.replace(/^v/, "")}</span>
-        </div>
+        <SlideByline entry={entry} official={official} />
 
         <div className="mt-1 flex items-center gap-2">
           <MarketActionButton entry={entry} onOpenDetail={onOpenDetail} size="medium" />
@@ -205,6 +212,90 @@ function Slide({
   );
 }
 
+function useFeaturedSlides() {
+  const featured = useMarketplaceStore((s) => s.featured);
+  const entries = useMarketplaceStore((s) => s.entries);
+  // 精选行只带编辑文案；版本、安装状态、截图仍以索引为准。索引里没有的 id
+  // 后端已经丢掉，这里再兜一次，避免「刷新到一半」的中间态读到 undefined。
+  return useMemo(
+    () =>
+      featured.flatMap((row) => {
+        const entry = entries.find((candidate) => candidate.id === row.id);
+        return entry ? [{ featured: row, entry }] : [];
+      }),
+    [featured, entries],
+  );
+}
+
+function useSpotlightPlayback(total: number) {
+  const [rawIndex, setRawIndex] = useState(0);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [hidden, setHidden] = useState(false);
+  const reduceMotion = useReducedMotion() ?? false;
+
+  useEffect(() => {
+    const onVisibility = () => setHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVisibility);
+    onVisibility();
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  // 列表变短（刷新后少了精选）时跟着收，而不是渲染到越界的那一张。
+  const index = total > 0 ? Math.min(rawIndex, total - 1) : 0;
+
+  const go = (next: number) => setRawIndex(((next % total) + total) % total);
+  const paused = hovered || focused || hidden || reduceMotion;
+  return { index, go, paused, setHovered, setFocused };
+}
+
+function SlideProgress({
+  slides, playback,
+}: {
+  slides: ReturnType<typeof useFeaturedSlides>;
+  playback: ReturnType<typeof useSpotlightPlayback>;
+}) {
+  const { t } = useTranslation();
+  const { index, go, paused } = playback;
+  const total = slides.length;
+  return (
+    <div className="absolute inset-x-8 bottom-3 flex items-center gap-2.5 max-lg:inset-x-6">
+      <div role="tablist" aria-label={t("plugins.hub.spotlight")} className="flex items-center">
+        {slides.map((slide, dot) => (
+          <button
+            key={slide.entry.id}
+            type="button"
+            role="tab"
+            aria-selected={dot === index}
+            aria-label={t("plugins.hub.spotlightDot", { n: dot + 1, name: slide.entry.name })}
+            tabIndex={dot === index ? 0 : -1}
+            onClick={() => go(dot)}
+            className="cursor-pointer px-0.5 py-2.5"
+          >
+            <span className="block h-[3px] w-6 overflow-hidden rounded-full bg-white/30">
+              {dot === index && (
+                <span
+                  // key = 当前页：每翻一页重新起跑，手动翻页也不会“接力”上一张的进度
+                  key={index}
+                  onAnimationEnd={() => go(index + 1)}
+                  className={cx(
+                    "block h-full w-full origin-left rounded-full bg-white",
+                    "animate-spotlight-progress motion-reduce:animate-none",
+                    paused && "[animation-play-state:paused]",
+                  )}
+                />
+              )}
+            </span>
+          </button>
+        ))}
+      </div>
+      <span className="text-caption-1-regular text-text-white/70 tabular-nums">
+        {index + 1} / {total}
+      </span>
+    </div>
+  );
+}
+
 /**
  * 编辑精选轮播（方案 A，市场页首屏）。
  *
@@ -218,38 +309,11 @@ function Slide({
  */
 export function PluginSpotlight({ onOpenDetail }: { onOpenDetail: (id: string) => void }) {
   const { t } = useTranslation();
-  const featured = useMarketplaceStore((s) => s.featured);
-  const entries = useMarketplaceStore((s) => s.entries);
-  // 精选行只带编辑文案；版本、安装状态、截图仍以索引为准。索引里没有的 id
-  // 后端已经丢掉，这里再兜一次，避免「刷新到一半」的中间态读到 undefined。
-  const slides = useMemo(
-    () =>
-      featured.flatMap((row) => {
-        const entry = entries.find((candidate) => candidate.id === row.id);
-        return entry ? [{ featured: row, entry }] : [];
-      }),
-    [featured, entries],
-  );
-  const [rawIndex, setRawIndex] = useState(0);
-  const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [hidden, setHidden] = useState(false);
-  const reduceMotion = useReducedMotion() ?? false;
+  const slides = useFeaturedSlides();
   const total = slides.length;
-
-  useEffect(() => {
-    const onVisibility = () => setHidden(document.hidden);
-    document.addEventListener("visibilitychange", onVisibility);
-    onVisibility();
-    return () => document.removeEventListener("visibilitychange", onVisibility);
-  }, []);
-
-  // 列表变短（刷新后少了精选）时跟着收，而不是渲染到越界的那一张。
-  const index = total > 0 ? Math.min(rawIndex, total - 1) : 0;
-  if (total === 0) return null;
-
-  const go = (next: number) => setRawIndex(((next % total) + total) % total);
-  const paused = hovered || focused || hidden || reduceMotion;
+  const playback = useSpotlightPlayback(total);
+  const { index, go, setHovered, setFocused } = playback;
+  if (!total) return null;
 
   return (
     <section
@@ -287,40 +351,7 @@ export function PluginSpotlight({ onOpenDetail }: { onOpenDetail: (id: string) =
 
       {/* 进度条即计时器：整条走满 → animationend → 下一张。悬停/焦点/后台/减少
           动效时 animation-play-state 暂停，翻页随之冻结（不是各跑各的）。 */}
-      <div className="absolute inset-x-8 bottom-3 flex items-center gap-2.5 max-lg:inset-x-6">
-        <div role="tablist" aria-label={t("plugins.hub.spotlight")} className="flex items-center">
-          {slides.map((slide, dot) => (
-            <button
-              key={slide.entry.id}
-              type="button"
-              role="tab"
-              aria-selected={dot === index}
-              aria-label={t("plugins.hub.spotlightDot", { n: dot + 1, name: slide.entry.name })}
-              tabIndex={dot === index ? 0 : -1}
-              onClick={() => go(dot)}
-              className="cursor-pointer px-0.5 py-2.5"
-            >
-              <span className="block h-[3px] w-6 overflow-hidden rounded-full bg-white/30">
-                {dot === index && (
-                  <span
-                    // key = 当前页：每翻一页重新起跑，手动翻页也不会“接力”上一张的进度
-                    key={index}
-                    onAnimationEnd={() => go(index + 1)}
-                    className={cx(
-                      "block h-full w-full origin-left rounded-full bg-white",
-                      "animate-spotlight-progress motion-reduce:animate-none",
-                      paused && "[animation-play-state:paused]",
-                    )}
-                  />
-                )}
-              </span>
-            </button>
-          ))}
-        </div>
-        <span className="text-caption-1-regular text-text-white/70 tabular-nums">
-          {index + 1} / {total}
-        </span>
-      </div>
+      <SlideProgress slides={slides} playback={playback} />
 
       {total > 1 && (
         <div className="absolute right-8 bottom-3 flex items-center gap-2 max-lg:right-6">

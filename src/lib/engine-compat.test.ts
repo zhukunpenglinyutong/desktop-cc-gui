@@ -34,6 +34,7 @@ describe("engine-compat polyfills", () => {
     remove(Object, "hasOwn");
     remove(Promise, "withResolvers");
     remove(Array.prototype, "at");
+    remove(Array.prototype, "findLast");
     remove(String.prototype, "at");
     remove(URL, "canParse");
     remove(globalThis, "structuredClone");
@@ -43,6 +44,8 @@ describe("engine-compat polyfills", () => {
     expect(Object.hasOwn({ a: 1 }, "a")).toBe(true);
     expect(Object.hasOwn({ a: 1 }, "b")).toBe(false);
     expect([1, 2, 3].at(-1)).toBe(3);
+    expect([1, 2, 3].findLast(n => n < 3)).toBe(2);
+    expect([1, 2, 3].findLast(n => n > 3)).toBeUndefined();
     expect("abc".at(-1)).toBe("c");
     expect(URL.canParse("https://example.com/x")).toBe(true);
     expect(URL.canParse(":: not a url")).toBe(false);

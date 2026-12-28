@@ -243,41 +243,98 @@ export interface LoadablePlugin {
   builtinActivate?: (ctx: PluginHandle["ctx"]) => void | Disposer;
 }
 
-export async function loadPlugin(
-  plugin: LoadablePlugin,
-  backend: LoaderBackend = ipcBackend,
-): Promise<void> {
-  const { info } = plugin;
+type Activate = NonNullable<LoadablePlugin["builtinActivate"]>;
+
+function reserveLoad(info: PluginInfo): PendingLoad | undefined {
   const id = info.id;
   // Re-entrancy guard: `loading` is set synchronously before the first
   // await, so two concurrent loads of the same id can't both pass the check
   // and double-activate (orphaning the first handle's disposer stack). The
-  // finally below clears it, so a failed load stays retryable.
+  // finally in loadPlugin clears it, so a failed load stays retryable.
   if (active.has(id) || loading.has(id)) return;
   if (info.quarantined) {
     setState(id, "quarantined", info.lastError ?? undefined);
     return;
   }
   const attempt: PendingLoad = {};
-  const current = () => loading.get(id) === attempt;
   loading.set(id, attempt);
+  return attempt;
+}
+
+function markLoading(id: string, required: string | null, appVersion: string, current: () => boolean) {
+  if (!current()) return false;
+  if (required && compareVersions(required, appVersion) > 0) {
+    setState(id, "incompatible", `requires app ≥ ${required}`);
+    return false;
+  }
+  setState(id, "loading");
+  // A synchronous state listener may have disabled or replaced this plugin.
+  return current();
+}
+
+function supportsManifest(id: string, manifest: PluginManifest): boolean {
+  const problems = validateManifest(manifest);
+  if (problems.length > 0) throw new Error(`invalid manifest: ${problems.join("; ")}`);
+  // SDK version handshake (plan §5.1 sdkVersion): a plugin built against an
+  // incompatible contract range is disabled, never loaded — same treatment
+  // as minAppVersion, one layer down (contract vs app).
+  if (!satisfiesSdkRange(manifest.sdkVersion, SDK_VERSION)) {
+    setState(id, "incompatible", `requires sdk ${manifest.sdkVersion} (host ${SDK_VERSION})`);
+    return false;
+  }
+  return true;
+}
+
+// Both external tiers mount the install-reviewed stylesheet before any JS
+// import. Its disposer belongs to the same handle as all later registrations.
+function prepareActivation(
+  handle: PluginHandle,
+  stylesCss: string | undefined,
+  builtin: Activate | undefined,
+): Activate | undefined {
+  if (stylesCss) injectBundleCss(handle, stylesCss);
+  if (handle.manifest.tier === "declarative") return () => applyDeclarativePlugin(handle);
+  return builtin;
+}
+
+function moduleActivator(mod: Record<string, unknown>): Activate {
+  if (typeof mod.default !== "function") {
+    throw new Error("main.js must `export default function activate(ctx)`");
+  }
+  return mod.default as Activate;
+}
+
+function activatePlugin(id: string, handle: PluginHandle, activate: Activate, current: () => boolean) {
+  const cleanup = runAsPlugin(() => activate(handle.ctx));
+  const entry = { handle, cleanup: typeof cleanup === "function" ? cleanup : undefined };
+  // Synchronous activation can trigger unload from a registration listener.
+  // Its own cleanup must run before unwinding the registration stack.
+  if (!current()) return disposePlugin(entry);
+  active.set(id, entry);
+  setState(id, "active");
+}
+
+export async function loadPlugin(
+  plugin: LoadablePlugin,
+  backend: LoaderBackend = ipcBackend,
+): Promise<void> {
+  const { info } = plugin;
+  const id = info.id;
+  const attempt = reserveLoad(info);
+  if (!attempt) return;
+  const current = () => loading.get(id) === attempt;
   try {
     const appVersion = await backend.appVersion();
-    if (!current()) return;
-    if (info.minAppVersion && compareVersions(info.minAppVersion, appVersion) > 0) {
-      setState(id, "incompatible", `requires app ≥ ${info.minAppVersion}`);
-      return;
-    }
-    setState(id, "loading");
-    if (!current()) return;
+    if (!markLoading(id, info.minAppVersion, appVersion, current)) return;
+
     // Hoisted so the catch can unwind registrations an activate made before
     // throwing — otherwise its CSS/settings/bus listeners leak while the
     // plugin shows quarantined.
     let handle: PluginHandle | undefined;
     try {
       let manifest: PluginManifest;
-      let activate = plugin.builtinActivate;
-      if (plugin.builtinActivate) {
+      const builtin = plugin.builtinActivate;
+      if (builtin) {
         if (!plugin.manifest) throw new Error(`builtin plugin ${id} must carry its manifest`);
         manifest = plugin.manifest;
       } else {
@@ -285,20 +342,12 @@ export async function loadPlugin(
         if (!current()) return;
         manifest = JSON.parse(raw) as PluginManifest;
       }
-      const problems = validateManifest(manifest);
-      if (problems.length > 0) throw new Error(`invalid manifest: ${problems.join("; ")}`);
-      // SDK version handshake (plan §5.1 sdkVersion): a plugin built against an
-      // incompatible contract range is disabled, never loaded — same treatment
-      // as minAppVersion, one layer down (contract vs app).
-      if (!satisfiesSdkRange(manifest.sdkVersion, SDK_VERSION)) {
-        setState(id, "incompatible", `requires sdk ${manifest.sdkVersion} (host ${SDK_VERSION})`);
-        return;
-      }
+      if (!supportsManifest(id, manifest)) return;
 
-      // Both external tiers use the install-reviewed stylesheet. Validate
-      // and mount it before importing any JS, without a runtime theme grant.
+      // Keep the read and its ownership check together. A missing optional
+      // stylesheet can also finish after unload.
       let stylesCss: string | undefined;
-      if (manifest.tier === "declarative" || !activate) {
+      if (manifest.tier === "declarative" || !builtin) {
         try {
           stylesCss = await backend.readFile(id, "styles.css");
         } catch {
@@ -306,30 +355,19 @@ export async function loadPlugin(
         }
         if (!current()) return;
       }
-      const newHandle = createPluginContext(manifest, backend, { appVersion });
-      handle = newHandle;
-      if (stylesCss) injectBundleCss(newHandle, stylesCss);
-      if (manifest.tier === "declarative") {
-        activate = () => applyDeclarativePlugin(newHandle);
-      } else if (!activate) {
-        attempt.handle = newHandle;
+      handle = createPluginContext(manifest, backend, { appVersion });
+      let activate = prepareActivation(handle, stylesCss, builtin);
+      if (!activate) {
+        attempt.handle = handle;
         const code = await backend.readFile(id, "main.js");
         if (!current()) return;
         const mod = await importBlob(code, current);
         if (!current()) return;
-        if (typeof mod.default !== "function") {
-          throw new Error("main.js must `export default function activate(ctx)`");
-        }
-        activate = mod.default as NonNullable<LoadablePlugin["builtinActivate"]>;
+        activate = moduleActivator(mod);
       }
-      // Activation is synchronous but may itself trigger unload through a
-      // registration listener. Wait for its cleanup before unwinding.
+      // From here on cancellation waits for activate to return its cleanup.
       attempt.handle = undefined;
-      const cleanup = runAsPlugin(() => activate(newHandle.ctx));
-      const entry = { handle: newHandle, cleanup: typeof cleanup === "function" ? cleanup : undefined };
-      if (!current()) return disposePlugin(entry);
-      active.set(id, entry);
-      setState(id, "active");
+      activatePlugin(id, handle, activate, current);
     } catch (error) {
       if (handle) disposeHandle(handle);
       if (current()) fail(id, backend, error, true);

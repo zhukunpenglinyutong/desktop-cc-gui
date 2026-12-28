@@ -43,7 +43,6 @@ pub(super) fn register_fork_or_rollback(
     }
 }
 
-
 /// 按能力表回滚分支产物；查不到能力项时退化成"只删文件"（未知引擎本不该走到这里，
 /// 但回滚路径不能因此 panic 或什么都不删）。
 pub(super) fn cleanup_fork_artifact(engine: &str, written: &Path) {
@@ -53,76 +52,9 @@ pub(super) fn cleanup_fork_artifact(engine: &str, written: &Path) {
     cleanup(written);
 }
 
-
 /// 回滚与"坏行"语义的回归用例。
 #[cfg(test)]
-mod artifact_tests {
-    use super::*;
-
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ccgui-{tag}-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// dsh 的分支产物是目录 + 里面的转录本：回滚必须把目录一起删掉，否则那个
-    /// `session-<uuid>` 一直被占着（下次同 id 复用会撞上"目录已被占用"）。
-    #[test]
-    fn dsh_rollback_removes_the_branch_directory_too() {
-        let dir = temp_dir("dsh-rollback");
-        let branch = dir.join("session-3f7a1c2e-9b44-4d18-8a55-6c0d2e7b91af");
-        std::fs::create_dir_all(&branch).unwrap();
-        let written = branch.join("session.v4.jsonl.zstd");
-        std::fs::write(&written, b"x").unwrap();
-
-        cleanup_fork_artifact("dsh", &written);
-
-        assert!(!written.exists(), "转录本应被删掉");
-        assert!(!branch.exists(), "分支目录应被删掉");
-        assert!(dir.exists(), "上层目录不是我们的，不该动");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 单文件引擎（Claude / Codex）只删文件，不碰上层目录——那是引擎的会话目录，
-    /// 里面还有别的会话。
-    #[test]
-    fn rollback_for_file_only_engines_keeps_the_engine_directory() {
-        let dir = temp_dir("claude-rollback");
-        let written = dir.join("8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d.jsonl");
-        std::fs::write(&written, b"x").unwrap();
-
-        cleanup_fork_artifact("claude", &written);
-
-        assert!(!written.exists());
-        assert!(dir.exists(), "引擎会话目录不属于本次分叉，不能删");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// 非 UTF-8 的行必须**原样搬过去**：`BufRead::lines()` 遇到它会直接报错，
-    /// 与"坏行不使整个分叉失败"的契约相反。
-    #[test]
-    fn a_non_utf8_line_is_copied_verbatim_instead_of_failing_the_fork() {
-        let dir = temp_dir("bad-utf8");
-        let source = dir.join("source.jsonl");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"{\"type\":\"x\"}\n");
-        bytes.extend_from_slice(&[0xFF, 0xFE, b'\n']); // 非法 UTF-8 的一行
-        bytes.extend_from_slice(b"\n"); // 空行：不写出去
-        bytes.extend_from_slice(b"{\"type\":\"y\"}\n");
-        std::fs::write(&source, &bytes).unwrap();
-
-        let dest = dir.join("branch.jsonl");
-        copy_plain_jsonl_prefix(&source, &dest, usize::MAX, |_| false).unwrap();
-
-        let mut expected = Vec::new();
-        expected.extend_from_slice(b"{\"type\":\"x\"}\n");
-        expected.extend_from_slice(&[0xFF, 0xFE, b'\n']);
-        expected.extend_from_slice(b"{\"type\":\"y\"}\n");
-        assert_eq!(std::fs::read(&dest).unwrap(), expected);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
+mod artifact_tests;
 
 /// Codex 分支的落盘路径：`<codex home>/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<id>.jsonl`，
 /// 日期与时间都取**本地时间**——与 Codex 自己写 rollout 的规则一致（它的文件名与日期
@@ -164,7 +96,6 @@ where
     Ok(dir.join(name))
 }
 
-
 /// 中间分叉的落盘：把源转录本的前 `keep_records` 条记录复制成目标会话文件。
 ///
 /// **必须在引擎 spawn 之前完成**：两个引擎随后都用普通续接读这个文件
@@ -203,7 +134,6 @@ pub(crate) fn materialize_trimmed_fork(
     )
 }
 
-
 /// 源转录本所在目录：Claude 分支的落盘目录（同目录才能沿用引擎自己的发现规则，也
 /// 绕开 workspace 路径编码的所有拼写假设），也是 Codex 找不到 `sessions` 祖先时的退路。
 pub(super) fn source_dir(source_path: &Path) -> Result<&Path, String> {
@@ -211,7 +141,6 @@ pub(super) fn source_dir(source_path: &Path) -> Result<&Path, String> {
         .parent()
         .ok_or_else(|| format!("源转录本没有父目录: {}", source_path.display()))
 }
-
 
 /// 明文 JSONL 的前缀复制骨架：Claude 与 Codex 共用（dsh 是多帧 zstd，由它自己的
 /// `copy_prefix` 写，不套这一层）。
@@ -226,6 +155,7 @@ pub(super) fn source_dir(source_path: &Path) -> Result<&Path, String> {
 /// 逐引擎不同，故意不统一**——Claude 逐行改 `sessionId`，Codex 只改第一条
 /// `session_meta`（见两个 `*_rewrite_identity` 的注释）。
 pub(super) fn copy_plain_jsonl_prefix(
+    engine: &str,
     source_path: &Path,
     dest: &Path,
     keep_records: usize,
@@ -240,8 +170,7 @@ pub(super) fn copy_plain_jsonl_prefix(
         return Err(format!("分支转录本路径已被占用: {}", dest.display()));
     }
 
-    let file = std::fs::File::open(source_path).map_err(|e| format!("打开源转录本失败: {e}"))?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = crate::history::open_line_reader(engine, source_path)?;
     use std::io::{BufRead, Write};
     let mut out = std::fs::OpenOptions::new()
         .write(true)
@@ -284,7 +213,9 @@ pub(super) fn copy_plain_jsonl_prefix(
             let rewritten: Vec<u8> = match std::str::from_utf8(&buffer) {
                 // 非 UTF-8：原样搬（无法解析 JSON，也就无从改写身份）。
                 Err(_) => buffer.clone(),
-                Ok(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                Ok(text) => match serde_json::from_str::<serde_json::Value>(
+                    text.trim_start_matches('\u{feff}'),
+                ) {
                     Ok(mut value) => {
                         if rewrite_identity(&mut value) {
                             serde_json::to_string(&value)
@@ -315,20 +246,24 @@ pub(super) fn copy_plain_jsonl_prefix(
     Ok(dest.to_path_buf())
 }
 
-
 /// Claude 没被点名落盘路径时的推导（`ForkSupport::derive_landing`）。
 ///
 /// 落盘位置与名字：**与源文件同目录** + `<新id>.jsonl`。`--resume` 按文件名 stem
 /// 定位转录本，所以名字只能由新 id 决定，不能带别的东西；行内的 `sessionId` 必须
 /// 与它一致（见 `claude_rewrite_identity`）。
-pub(super) fn claude_derive_landing(source_path: &Path, target_session_id: &str) -> Result<PathBuf, String> {
+pub(super) fn claude_derive_landing(
+    source_path: &Path,
+    target_session_id: &str,
+) -> Result<PathBuf, String> {
     Ok(source_dir(source_path)?.join(format!("{target_session_id}.jsonl")))
 }
 
-
 /// Claude 的身份改写：**逐行**改顶层 `sessionId`（文件名 stem 与行内 id 必须一致，
 /// CLI 按 stem 定位）。没有这个键的记录（辅助记录、坏行）原样搬。
-pub(super) fn claude_rewrite_identity(value: &mut serde_json::Value, target_session_id: &str) -> bool {
+pub(super) fn claude_rewrite_identity(
+    value: &mut serde_json::Value,
+    target_session_id: &str,
+) -> bool {
     let Some(object) = value.as_object_mut() else {
         return false;
     };
@@ -342,7 +277,6 @@ pub(super) fn claude_rewrite_identity(value: &mut serde_json::Value, target_sess
     true
 }
 
-
 /// Claude 的前缀复制：明文 JSONL 按行搬，逐行改身份（见 `claude_rewrite_identity`）。
 pub(super) fn claude_copy_prefix(
     source_path: &Path,
@@ -350,16 +284,15 @@ pub(super) fn claude_copy_prefix(
     keep_records: usize,
 ) -> Result<PathBuf, String> {
     let dest = claude_derive_landing(source_path, target_session_id)?;
-    copy_plain_jsonl_prefix(source_path, &dest, keep_records, |value| {
+    copy_plain_jsonl_prefix("claude", source_path, &dest, keep_records, |value| {
         claude_rewrite_identity(value, target_session_id)
     })
 }
 
-
-/// Codex 的前缀复制：明文 JSONL 按行搬，身份只改**第一条** `session_meta`
+/// Codex 的前缀复制：按解压后行号写出明文 JSONL，身份只改**第一条** `session_meta`
 /// （见 `codex_rewrite_identity`）。落盘位置与命名见 `codex_branch_path`。
 ///
-/// `discovery.rs` 的 `codex_candidates()` 只收 `rollout-*.jsonl`（按
+/// `discovery.rs` 的 `codex_candidates()` 只收 `rollout-*.jsonl[.zst]`（按
 /// `starts_with("rollout-")` 判断），写成 `<新id>.jsonl` 会被自己的扫描器永久忽略——
 /// 登记时也就拿不到路径、分支页签读不到历史。
 ///
@@ -381,7 +314,7 @@ pub(super) fn codex_copy_prefix(
         std::fs::create_dir_all(dir).map_err(|e| format!("创建分支会话目录失败: {e}"))?;
     }
     let rewritten = std::cell::Cell::new(false);
-    copy_plain_jsonl_prefix(source_path, &dest, keep_records, |value| {
+    copy_plain_jsonl_prefix("codex", source_path, &dest, keep_records, |value| {
         if rewritten.get() || !codex_rewrite_identity(value, target_session_id) {
             return false;
         }
@@ -389,7 +322,6 @@ pub(super) fn codex_copy_prefix(
         true
     })
 }
-
 
 /// Codex 的身份改写：线程身份在 `session_meta.payload`，按 Codex 原生分叉的形状改
 /// （0.164 实测 `codex exec fork` 的写法）：
@@ -407,7 +339,10 @@ pub(super) fn codex_copy_prefix(
 /// **不动 `cwd`**：分支必然与源会话同工作区，rollout 里记的就是正确路径；改写它
 /// 等于引入一个可能不一致的来源（DB 的 workspace_path vs rollout 的 cwd），只会
 /// 在两者拼写不同时悄悄把分支跑到别处。少改一个字段就少一个出错面。
-pub(super) fn codex_rewrite_identity(value: &mut serde_json::Value, target_session_id: &str) -> bool {
+pub(super) fn codex_rewrite_identity(
+    value: &mut serde_json::Value,
+    target_session_id: &str,
+) -> bool {
     let Some(object) = value.as_object_mut() else {
         return false;
     };
@@ -441,7 +376,6 @@ pub(super) fn codex_rewrite_identity(value: &mut serde_json::Value, target_sessi
     }
     true
 }
-
 
 /// 把源会话的内部帧身份整份复制到分支（设计稿 §4.1 步骤 7），**一条语句**。
 ///
@@ -511,7 +445,6 @@ pub(super) fn copy_accepted_frames(
     Ok(())
 }
 
-
 /// 分叉落地后把新会话登记进应用自己的表。
 ///
 /// 前缀文件先由 `materialize_trimmed_fork` 写好，随后必须补上这一行，否则：
@@ -549,7 +482,10 @@ pub(crate) fn register_fork_landing_with_path(
     let (frames, _) = db.accepted_internal_frames(engine, source_session_id)?;
     if engine == "claude" {
         if let Some(path) = target.as_deref() {
-            crate::history::claude_sessions::append_title(path, &branch_custom_title(title, &source))?;
+            crate::history::claude_sessions::append_title(
+                path,
+                &branch_custom_title(title, &source),
+            )?;
         }
     }
     let row = branch_row(engine, target.as_deref(), &frames, &source, title)?;
@@ -565,7 +501,6 @@ pub(crate) fn register_fork_landing_with_path(
     inherit_session_memory(db, engine, target_session_id, &source, degraded);
     Ok(true)
 }
-
 
 /// 分支转录本的落盘路径；`None` = 这个引擎推不出来、调用方也没点名。
 ///
@@ -595,7 +530,6 @@ fn landing_target(
     }
 }
 
-
 /// 分支在 `sessions` 表里那一行的取值。
 struct BranchRow {
     file_path: String,
@@ -610,7 +544,6 @@ struct BranchRow {
     /// 分支标题（`custom_title` 列），分支编号的唯一来源。
     custom_title: String,
 }
-
 
 /// 从真实文件读出分支行的取值（标题/预览/时间/条数都由解析得出，不臆测）。
 /// 路径未知（调用方没点名、能力表也推不出来，见 `landing_target`）时留空统计值，
@@ -671,7 +604,6 @@ fn branch_row(
     })
 }
 
-
 /// `custom_title`（侧栏标签）用**调用方给的分支标题**：`fork_session` 已经用
 /// `next_fork_title` 拼好 `<源会话当前名> (fork #N)`（后缀语言中立，不需要前端
 /// 造句）。调用方没给就退回来源的当前名本身——**不加后缀**：宁可少一个标记，
@@ -691,7 +623,6 @@ fn branch_custom_title(title: Option<&str>, source: &crate::history::SessionMeta
         .trim()
         .to_string()
 }
-
 
 /// 内部帧身份 + `sessions` 行 + `custom_title` 写在**同一个事务**里（形状照
 /// scanner.rs 的既有写法：`db.0.lock()` → `conn.transaction()`）：三条写入要么
@@ -723,8 +654,7 @@ fn insert_branch_rows(
     // 会话重新派生：省略该列会得到 ''（该列 NOT NULL DEFAULT ''），与
     // accepted_internal_frames 派生出来的值不一致——扫描器据此判断"这一行有
     // 哪些帧被隐藏"，签名不对就会重新显示或漏隐藏。
-    let (_, signature) =
-        crate::db::accepted_internal_frames_from(&tx, engine, target_session_id)?;
+    let (_, signature) = crate::db::accepted_internal_frames_from(&tx, engine, target_session_id)?;
     tx.execute(
         "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size,
                               file_mtime_ms, title, preview, created_at, updated_at,
@@ -763,10 +693,8 @@ fn insert_branch_rows(
         rusqlite::params![engine, target_session_id, row.custom_title],
     )
     .map_err(|e| format!("设置分支标题失败: {e}"))?;
-    tx.commit()
-        .map_err(|e| format!("登记分支会话失败: {e}"))
+    tx.commit().map_err(|e| format!("登记分支会话失败: {e}"))
 }
-
 
 /// 会话记忆三行：复用现成 helper，不手写 SQL（设计稿 §4.1 步骤 9）。
 ///
@@ -804,4 +732,3 @@ fn inherit_session_memory(
         }
     }
 }
-

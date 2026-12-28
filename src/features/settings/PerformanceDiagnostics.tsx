@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import Activity from "lucide-react/dist/esm/icons/activity";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -97,60 +97,84 @@ function DiagnosticsActions({
   );
 }
 
-export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void }) {
-  const { t } = useTranslation();
-  const [text, setText] = useState("");
-  const [report, setReport] = useState<PerformanceReport | null>(null);
+function useDiagnosticPreference() {
   const enabled = useSyncExternalStore(subscribePerformancePreference, getPerformancePreference);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    if (getPerformancePreference() === null) {
+      void synchronizePerformancePreference().catch(() => {
+        // A missing preference is surfaced by DiagnosticsPreferenceMessages.
+      });
+    }
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  const toggle = async (next: boolean) => {
+    setSaving(true);
+    setSaveFailed(false);
+    try {
+      await setPerformanceEnabled(next);
+    } catch {
+      if (mounted.current) setSaveFailed(true);
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  };
+
+  return { enabled, saving, saveFailed, toggle };
+}
+
+function useDiagnosticSnapshot(enabled: boolean | null) {
+  const [snapshot, setSnapshot] = useState<{
+    enabled: boolean | null;
+    report: PerformanceReport;
+    text: string;
+  } | null>(null);
+  useEffect(() => {
+    setSnapshot(null);
+    if (enabled === false) return;
+    let cancelled = false;
+    void collectPerformanceReport(() => ipc.performanceDiagnostics(), getAppVersion).then((report) => {
+      if (!cancelled) setSnapshot({ enabled, report, text: summarizePerformanceReport(report) });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled]);
+  return snapshot?.enabled === enabled ? snapshot : null;
+}
+
+// Each snapshot owns its asynchronous feedback. A disabled or refreshed
+// report invalidates both outstanding operations and the copy reset timer.
+function useReportActions(snapshot: ReturnType<typeof useDiagnosticSnapshot>) {
+  const { t } = useTranslation();
+  const report = snapshot?.report;
+  const text = snapshot?.text;
   const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<"saved" | "downloaded" | "failed" | null>(null);
-  const [partial, setPartial] = useState(false);
   const [copying, setCopying] = useState(false);
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
-  const mounted = useRef(false);
   const reportRevision = useRef(0);
   const resetTimer = useRef<ReturnType<typeof setTimeout>>();
 
-  useEffect(() => {
-    if (getPerformancePreference() === null) void synchronizePerformancePreference().catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    reportRevision.current += 1;
-    mounted.current = true;
-    setText("");
-    setReport(null);
+  useLayoutEffect(() => {
     setCopied(false);
     setCopying(false);
     setExporting(false);
     setCopyFailed(false);
     setExportResult(null);
-    setPartial(false);
-    if (enabled !== false) void collectPerformanceReport(() => ipc.performanceDiagnostics(), getAppVersion).then((report) => {
-      if (cancelled) return;
-      setReport(report);
-      setText(summarizePerformanceReport(report));
-      setPartial(report.native.status !== "available");
-    });
     return () => {
-      cancelled = true;
       reportRevision.current += 1;
-      mounted.current = false;
       clearTimeout(resetTimer.current);
     };
-  }, [enabled]);
-
-  const toggle = async (next: boolean) => {
-    setSaving(true);
-    setSaveFailed(false);
-    try { await setPerformanceEnabled(next); }
-    catch { if (mounted.current) setSaveFailed(true); }
-    finally { setSaving((value) => (mounted.current ? false : value)); }
-  };
+  }, [snapshot]);
 
   const exportFile = async () => {
     if (!report || exporting) return;
@@ -159,9 +183,12 @@ export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void 
     setExportResult(null);
     try {
       const result = await exportPerformanceReport(report, t("diagnostics.export"));
-      if (mounted.current && reportRevision.current === revision && result !== "cancelled") setExportResult(result);
-    } catch { if (mounted.current && reportRevision.current === revision) setExportResult("failed"); }
-    finally { if (mounted.current && reportRevision.current === revision) setExporting(false); }
+      if (reportRevision.current === revision && result !== "cancelled") setExportResult(result);
+    } catch {
+      if (reportRevision.current === revision) setExportResult("failed");
+    } finally {
+      if (reportRevision.current === revision) setExporting(false);
+    }
   };
 
   const copy = async () => {
@@ -173,20 +200,30 @@ export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void 
     clearTimeout(resetTimer.current);
     try {
       const ok = await copyText(text);
+      if (reportRevision.current !== revision) return;
       if (!ok) {
-        if (mounted.current && reportRevision.current === revision) setCopyFailed(true);
+        setCopyFailed(true);
         return;
       }
-      if (mounted.current && reportRevision.current === revision) {
-        setCopied(true);
-        resetTimer.current = setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
-      }
+      setCopied(true);
+      resetTimer.current = setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
     } catch {
-      if (mounted.current && reportRevision.current === revision) setCopyFailed(true);
+      if (reportRevision.current === revision) setCopyFailed(true);
     } finally {
-      if (mounted.current && reportRevision.current === revision) setCopying(false);
+      if (reportRevision.current === revision) setCopying(false);
     }
   };
+
+  return { exporting, exportResult, copying, copied, copyFailed, exportFile, copy };
+}
+
+export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void }) {
+  const { t } = useTranslation();
+  const { enabled, saving, saveFailed, toggle } = useDiagnosticPreference();
+  const snapshot = useDiagnosticSnapshot(enabled);
+  const text = snapshot?.text ?? "";
+  const partial = snapshot && snapshot.report.native.status !== "available";
+  const { exporting, exportResult, copying, copied, copyFailed, exportFile, copy } = useReportActions(snapshot);
 
   return (
     <ModalShell
@@ -236,7 +273,7 @@ export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void 
           </p>
         )}
         <DiagnosticsActions
-          hasReport={report !== null}
+          hasReport={snapshot !== null}
           hasText={text.length > 0}
           busy={saving}
           exporting={exporting}

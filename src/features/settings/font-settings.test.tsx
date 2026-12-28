@@ -351,7 +351,7 @@ describe("General section rows", () => {
 
   beforeEach(async () => {
     platform.isWeb = false;
-    useChatStore.setState({ alwaysShowReplyDetails: false, thinkingAutoCollapse: true });
+    useChatStore.setState({ alwaysShowReplyDetails: false, thinkingAutoCollapse: true, thinkingDefaultCollapsed: false });
     localStorage.clear();
     registeredFaces.clear();
     document.documentElement.style.removeProperty("--font-inter");
@@ -366,6 +366,24 @@ describe("General section rows", () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     container.remove();
+  });
+
+  it("edits thread count locally, then saves one bounded value per Enter or blur", async () => {
+    const input = row("sidebarThreadLimit").querySelector("input")!;
+    act(() => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "5x1");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(input.value).toBe("51");
+    expect(updateAppSettings).not.toHaveBeenCalled();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(updateAppSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sidebarThreadLimit: 30 }));
+    await editSize("sidebarThreadLimit", "0");
+    expect(updateAppSettings).toHaveBeenCalledTimes(2);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sidebarThreadLimit: 1 }));
   });
 
   it("independent px sizes and weight persist and restore before paint", async () => {
@@ -703,6 +721,50 @@ describe("General section rows", () => {
     );
     expect(switchInput("alwaysShowReplyDetails").checked).toBe(true);
     expect(useChatStore.getState().alwaysShowReplyDetails).toBe(true);
+  });
+
+  it("thinking default collapse is off for existing settings and persists independently", async () => {
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(true);
+    expect(switchInput("thinkingAutoCollapse").checked).toBe(true);
+    expect(updateAppSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ thinkingDefaultCollapsed: true, thinkingAutoCollapse: true }),
+    );
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ thinkingDefaultCollapsed: false, thinkingAutoCollapse: true }),
+    );
+  });
+
+  it("restores the saved thinking preference after a failed write", async () => {
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(switchInput("thinkingDefaultCollapsed"));
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("write failed");
+  });
+
+  it("keeps the latest thinking choice across a late warning and a failed end-fold save", async () => {
+    const first = Promise.withResolvers<null>();
+    updateAppSettings.mockImplementationOnce(() => first.promise);
+    await press(switchInput("thinkingDefaultCollapsed"));
+    await press(switchInput("thinkingDefaultCollapsed"));
+    getAppSettings.mockResolvedValue({ ...SETTINGS, thinkingDefaultCollapsed: true });
+    first.reject(new Error("committed with warning"));
+    await flush();
+    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ thinkingDefaultCollapsed: false }));
+    expect(switchInput("thinkingDefaultCollapsed").checked).toBe(false);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
+
+    getAppSettings.mockResolvedValue({ ...SETTINGS, thinkingDefaultCollapsed: false });
+    updateAppSettings.mockRejectedValueOnce(new Error("write failed"));
+    await press(switchInput("thinkingAutoCollapse"));
+    expect(switchInput("thinkingAutoCollapse").checked).toBe(true);
+    expect(useChatStore.getState().thinkingAutoCollapse).toBe(true);
+    expect(useChatStore.getState().thinkingDefaultCollapsed).toBe(false);
   });
 
   it("始终显示回复明细 switch updates the chat store and persists the app setting", async () => {

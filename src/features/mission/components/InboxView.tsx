@@ -11,27 +11,8 @@ import { useMissionStore, type MissionInboxFilter } from "../store";
 import type { MissionInboxItem, MissionRun, MissionTaskInstance } from "../types";
 import { countRunUnits } from "../types";
 
-/**
- * 收件箱：人工介入、失败与完成消息。
- * 已读不等于已处理——批准/反馈/重试才会推动任务；排除会明确计入例外。
- */
-export function InboxView() {
-  const { t } = useTranslation();
-  const {
-    inbox,
-    runs,
-    flows,
-    inboxFilter,
-    inboxSearch,
-    selectedInboxId,
-    setInboxFilter,
-    setInboxSearch,
-    selectInbox,
-    markAllInboxRead,
-    selectFlow,
-    selectNode,
-    setActiveView,
-  } = useMissionStore(
+function useInboxModel() {
+  const state = useMissionStore(
     useShallow((s) => ({
       inbox: s.inbox,
       runs: s.runs,
@@ -48,10 +29,7 @@ export function InboxView() {
       setActiveView: s.setActiveView,
     })),
   );
-  const [feedbackFor, setFeedbackFor] = useState<string | null>(null);
-  const [feedbackText, setFeedbackText] = useState("");
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
-
+  const { flows, runs, inbox, selectedInboxId, inboxFilter, inboxSearch } = state;
   const flowsById = useMemo(() => new Map(flows.map((flow) => [flow.id, flow])), [flows]);
   const filtered = useMemo(() => {
     const search = inboxSearch.trim().toLowerCase();
@@ -68,23 +46,33 @@ export function InboxView() {
     inbox.find((item) => item.id === selectedInboxId) ??
     null;
 
-  const contextOf = (item: MissionInboxItem): {
-    run: MissionRun | null;
-    task: MissionTaskInstance | null;
-  } => {
-    const run = runs[item.runId] ?? null;
-    const task = item.taskId ? (run?.tasks.find((row) => row.id === item.taskId) ?? null) : null;
-    return { run, task };
-  };
+  const flow = selected ? flowsById.get(selected.flowId) : undefined;
+  const snapshot = selected ? runs[selected.runId] : undefined;
+  // A restored notice must never approve or locate a different flow's task.
+  const run = flow && snapshot?.flowId === flow.id ? snapshot : null;
+  const task = selected?.taskId ? run?.tasks.find((row) => row.id === selected.taskId) ?? null : null;
+  const actionable = !!task && !!selected && !selected.resolved && (
+    (selected.type === "attention" && task.status === "waiting_human") ||
+    (selected.type === "failed" && task.status === "failed")
+  );
 
-  const actionable = (item: MissionInboxItem): boolean => {
-    const { task } = contextOf(item);
-    if (!task || item.resolved) return false;
-    return (
-      (item.type === "attention" && task.status === "waiting_human") ||
-      (item.type === "failed" && task.status === "failed")
-    );
-  };
+  function locate() {
+    if (!selected || !run) return;
+    state.selectFlow(selected.flowId, "run", run.id);
+    state.selectNode(selected.nodeKey);
+    state.setActiveView("studio");
+  }
+
+  return { ...state, flowsById, filtered, selected, run, task, actionable, locate };
+}
+
+type InboxModel = ReturnType<typeof useInboxModel>;
+
+function useInboxFeedback() {
+  const { t } = useTranslation();
+  const [feedbackFor, setFeedbackFor] = useState<string | null>(null);
+  const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
 
   const runAction = (item: MissionInboxItem, action: Parameters<typeof applyInboxAction>[1]) => {
     const result = applyInboxAction(item.id, action);
@@ -97,13 +85,27 @@ export function InboxView() {
     setFeedbackError(null);
   };
 
-  const locate = (item: MissionInboxItem) => {
-    if (!item.runId) return;
-    selectFlow(item.flowId, "run", item.runId);
-    selectNode(item.nodeKey);
-    setActiveView("studio");
-  };
+  function openFeedback(id: string) {
+    setFeedbackFor(id);
+    setFeedbackText("");
+    setFeedbackError(null);
+  }
 
+  function submitFeedback(item: MissionInboxItem) {
+    const text = feedbackText.trim();
+    if (!text) {
+      setFeedbackError(t("mission.feedbackRequired"));
+      return;
+    }
+    runAction(item, { kind: "feedback", text });
+  }
+
+  return { feedbackFor, feedbackText, feedbackError, setFeedbackText, openFeedback, submitFeedback, runAction };
+}
+
+function InboxControls({ model }: { model: InboxModel }) {
+  const { t } = useTranslation();
+  const { inbox, inboxFilter, setInboxFilter, inboxSearch, setInboxSearch, markAllInboxRead } = model;
   const filters: Array<{ id: MissionInboxFilter; label: string }> = [
     { id: "all", label: t("mission.filterAll") },
     { id: "attention", label: t("mission.filterHuman") },
@@ -114,141 +116,159 @@ export function InboxView() {
   const unread = inbox.filter((item) => !item.read).length;
 
   return (
-    <div className="h-full overflow-auto bg-background-secondary-default/20 px-6 py-8">
-      <div className="mx-auto max-w-5xl">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <div className="text-caption-1-medium uppercase tracking-widest text-text-tertiary">
-              {t("mission.inboxEyebrow")}
-            </div>
-            <h1 className="mt-2 text-title-2-medium text-text-primary">
-              {t("mission.inboxTitle")}
-            </h1>
-            <p className="mt-1.5 text-body-2-regular text-text-tertiary">
-              {t("mission.inboxSubtitle")}
-            </p>
+    <>
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <div className="text-caption-1-medium uppercase tracking-widest text-text-tertiary">
+            {t("mission.inboxEyebrow")}
           </div>
-          <Button size="small" variant="secondary" disabled={unread === 0} onClick={() => markAllInboxRead()}>
-            {t("mission.readAll")}
-          </Button>
+          <h1 className="mt-2 text-title-2-medium text-text-primary">
+            {t("mission.inboxTitle")}
+          </h1>
+          <p className="mt-1.5 text-body-2-regular text-text-tertiary">
+            {t("mission.inboxSubtitle")}
+          </p>
         </div>
+        <Button size="small" variant="secondary" disabled={unread === 0} onClick={() => markAllInboxRead()}>
+          {t("mission.readAll")}
+        </Button>
+      </div>
 
-        <div className="mt-6 flex flex-wrap items-center gap-2">
-          {filters.map((filter) => (
-            <button
-              key={filter.id}
-              type="button"
-              onClick={() => setInboxFilter(filter.id)}
+      <div className="mt-6 flex flex-wrap items-center gap-2">
+        {filters.map((filter) => (
+          <button
+            key={filter.id}
+            type="button"
+            onClick={() => setInboxFilter(filter.id)}
+            className={cx(
+              "cursor-pointer rounded-md border px-2.5 py-1 text-caption-1-medium transition-colors",
+              inboxFilter === filter.id
+                ? "border-status-blue-text/40 bg-status-blue-background/30 text-status-blue-text"
+                : "border-transparent text-text-tertiary hover:text-text-secondary",
+            )}
+          >
+            {filter.label}
+          </button>
+        ))}
+        <input
+          value={inboxSearch}
+          onChange={(event) => setInboxSearch(event.target.value)}
+          placeholder={t("mission.inboxSearchPlaceholder")}
+          aria-label={t("mission.inboxSearchPlaceholder")}
+          className="ml-auto min-w-[180px] rounded-md border border-border-button-default bg-background-primary-default px-3 py-1.5 text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder focus:border-status-blue-text/60"
+        />
+      </div>
+    </>
+  );
+}
+
+function InboxList({ model }: { model: InboxModel }) {
+  const { t } = useTranslation();
+  const { filtered, flowsById, selected, selectInbox } = model;
+  return (
+    <div className="max-h-[600px] overflow-auto border-b border-separator-border lg:border-b-0 lg:border-r">
+      {filtered.length === 0 && (
+        <div className="p-10 text-center text-body-2-regular text-text-tertiary">
+          {t("mission.inboxEmpty")}
+        </div>
+      )}
+      {filtered.map((item) => {
+        const flow = flowsById.get(item.flowId);
+        const icon =
+          item.type === "attention" ? (
+            <Diamond className="size-3.5" aria-hidden />
+          ) : item.type === "failed" ? (
+            <CircleAlert className="size-3.5" aria-hidden />
+          ) : (
+            <Check className="size-3.5" aria-hidden />
+          );
+        return (
+          <button
+            key={item.id}
+            type="button"
+            data-notice={item.id}
+            data-resolved={String(item.resolved)}
+            onClick={() => selectInbox(item.id)}
+            className={cx(
+              "flex w-full cursor-pointer items-start gap-3 border-b border-separator-border px-4 py-3 text-left transition-colors last:border-b-0",
+              selected?.id === item.id
+                ? "bg-status-blue-background/20"
+                : "hover:bg-background-secondary-hover/50",
+            )}
+          >
+            <span
               className={cx(
-                "cursor-pointer rounded-md border px-2.5 py-1 text-caption-1-medium transition-colors",
-                inboxFilter === filter.id
-                  ? "border-status-blue-text/40 bg-status-blue-background/30 text-status-blue-text"
-                  : "border-transparent text-text-tertiary hover:text-text-secondary",
+                "mt-0.5 grid size-6 shrink-0 place-items-center rounded-md",
+                item.type === "attention" && "bg-status-yellow-background/40 text-status-yellow-text",
+                item.type === "failed" && "bg-status-rose-background/40 text-status-rose-text",
+                item.type === "done" && "bg-status-green-background/40 text-status-green-text",
               )}
             >
-              {filter.label}
-            </button>
-          ))}
-          <input
-            value={inboxSearch}
-            onChange={(event) => setInboxSearch(event.target.value)}
-            placeholder={t("mission.inboxSearchPlaceholder")}
-            aria-label={t("mission.inboxSearchPlaceholder")}
-            className="ml-auto min-w-[180px] rounded-md border border-border-button-default bg-background-primary-default px-3 py-1.5 text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder focus:border-status-blue-text/60"
-          />
+              {icon}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-body-2-medium text-text-primary">
+                {item.title}
+              </span>
+              <span className="mt-0.5 block truncate text-caption-1-regular text-text-tertiary">
+                {flow?.name ?? ""}
+                {item.resolved && item.type !== "done" ? " · ✓" : ""}
+              </span>
+            </span>
+            {!item.read && (
+              <span aria-label="unread" className="mt-2 size-1.5 shrink-0 rounded-full bg-status-blue-text" />
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function InboxSelection({ model }: { model: InboxModel }) {
+  const { t } = useTranslation();
+  const { selected, run, task, actionable, locate } = model;
+  const feedback = useInboxFeedback();
+  return (
+    <section className="max-h-[600px] overflow-auto p-5" aria-label={t("mission.inboxTitle")}>
+      {!selected ? (
+        <div className="whitespace-pre-line py-16 text-center text-body-2-regular leading-relaxed text-text-tertiary">
+          {t("mission.inboxDetailEmpty")}
         </div>
+      ) : (
+        <NoticeDetail
+          item={selected}
+          run={run}
+          task={task}
+          actionable={actionable}
+          feedbackOpen={feedback.feedbackFor === selected.id}
+          feedbackText={feedback.feedbackText}
+          feedbackError={feedback.feedbackError}
+          onFeedbackText={feedback.setFeedbackText}
+          onOpenFeedback={() => feedback.openFeedback(selected.id)}
+          onSubmitFeedback={() => feedback.submitFeedback(selected)}
+          onAction={(action) => feedback.runAction(selected, action)}
+          onLocate={locate}
+        />
+      )}
+    </section>
+  );
+}
 
+/**
+ * 收件箱：人工介入、失败与完成消息。
+ * 已读不等于已处理——批准/反馈/重试才会推动任务；排除会明确计入例外。
+ */
+export function InboxView() {
+  const { t } = useTranslation();
+  const model = useInboxModel();
+  return (
+    <div className="h-full overflow-auto bg-background-secondary-default/20 px-6 py-8">
+      <div className="mx-auto max-w-5xl">
+        <InboxControls model={model} />
         <div className="mt-4 grid min-h-[390px] overflow-hidden rounded-xl border border-border-button-default bg-background-primary-default lg:grid-cols-[minmax(260px,1fr)_380px]">
-          <div className="max-h-[600px] overflow-auto border-b border-separator-border lg:border-b-0 lg:border-r">
-            {filtered.length === 0 && (
-              <div className="p-10 text-center text-body-2-regular text-text-tertiary">
-                {t("mission.inboxEmpty")}
-              </div>
-            )}
-            {filtered.map((item) => {
-              const flow = flowsById.get(item.flowId);
-              const icon =
-                item.type === "attention" ? (
-                  <Diamond className="size-3.5" aria-hidden />
-                ) : item.type === "failed" ? (
-                  <CircleAlert className="size-3.5" aria-hidden />
-                ) : (
-                  <Check className="size-3.5" aria-hidden />
-                );
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-notice={item.id}
-                  data-resolved={String(item.resolved)}
-                  onClick={() => selectInbox(item.id)}
-                  className={cx(
-                    "flex w-full cursor-pointer items-start gap-3 border-b border-separator-border px-4 py-3 text-left transition-colors last:border-b-0",
-                    selected?.id === item.id
-                      ? "bg-status-blue-background/20"
-                      : "hover:bg-background-secondary-hover/50",
-                  )}
-                >
-                  <span
-                    className={cx(
-                      "mt-0.5 grid size-6 shrink-0 place-items-center rounded-md",
-                      item.type === "attention" && "bg-status-yellow-background/40 text-status-yellow-text",
-                      item.type === "failed" && "bg-status-rose-background/40 text-status-rose-text",
-                      item.type === "done" && "bg-status-green-background/40 text-status-green-text",
-                    )}
-                  >
-                    {icon}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-body-2-medium text-text-primary">
-                      {item.title}
-                    </span>
-                    <span className="mt-0.5 block truncate text-caption-1-regular text-text-tertiary">
-                      {flow?.name ?? ""}
-                      {item.resolved && item.type !== "done" ? " · ✓" : ""}
-                    </span>
-                  </span>
-                  {!item.read && (
-                    <span aria-label="unread" className="mt-2 size-1.5 shrink-0 rounded-full bg-status-blue-text" />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <section className="max-h-[600px] overflow-auto p-5" aria-label={t("mission.inboxTitle")}>
-            {!selected ? (
-              <div className="whitespace-pre-line py-16 text-center text-body-2-regular leading-relaxed text-text-tertiary">
-                {t("mission.inboxDetailEmpty")}
-              </div>
-            ) : (
-              <NoticeDetail
-                item={selected}
-                run={contextOf(selected).run}
-                task={contextOf(selected).task}
-                actionable={actionable(selected)}
-                feedbackOpen={feedbackFor === selected.id}
-                feedbackText={feedbackText}
-                feedbackError={feedbackError}
-                onFeedbackText={setFeedbackText}
-                onOpenFeedback={() => {
-                  setFeedbackFor(selected.id);
-                  setFeedbackText("");
-                  setFeedbackError(null);
-                }}
-                onSubmitFeedback={() => {
-                  const text = feedbackText.trim();
-                  if (!text) {
-                    setFeedbackError(t("mission.feedbackRequired"));
-                    return;
-                  }
-                  runAction(selected, { kind: "feedback", text });
-                }}
-                onAction={(action) => runAction(selected, action)}
-                onLocate={() => locate(selected)}
-              />
-            )}
-          </section>
+          <InboxList model={model} />
+          <InboxSelection model={model} />
         </div>
         <p className="mt-4 text-caption-1-regular leading-relaxed text-text-tertiary">
           {t("mission.inboxNote")}

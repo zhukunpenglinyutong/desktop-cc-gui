@@ -101,6 +101,7 @@ pub(crate) fn discover(spec: &SourceSpec) -> Discovery {
         roots.push((root.clone(), state));
     }
     if spec.engine == Engine::Codex {
+        crate::engine::codex_usage::prefer_plain_rollouts(&mut files, |file| &file.path);
         // Rollout names start with their creation time: parents are read
         // before the forks that replay them.
         files.sort_by(|a, b| {

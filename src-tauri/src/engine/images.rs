@@ -45,7 +45,12 @@ fn store_image_bytes(bytes: &[u8], ext: &str) -> Result<String, String> {
     }
     let dir = pasted_images_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("create pasted image dir: {e}"))?;
-    let path = dir.join(format!("paste-{:x}-{}.{}", Sha256::digest(bytes), uuid::Uuid::new_v4(), ext));
+    let path = dir.join(format!(
+        "paste-{:x}-{}.{}",
+        Sha256::digest(bytes),
+        uuid::Uuid::new_v4(),
+        ext
+    ));
     std::fs::write(&path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
     Ok(path.to_string_lossy().to_string())
 }

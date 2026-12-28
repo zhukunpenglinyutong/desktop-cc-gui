@@ -4,7 +4,7 @@ import {
   highlightSupported,
   type TextSearchOptions,
 } from "@/lib/dom-text-search";
-import type { TimelineRow } from "./timeline-rows";
+import type { ProcessItem, TimelineRow } from "./timeline-rows";
 
 /**
  * 对话内搜索（⌘F / Ctrl+F）：数据层负责匹配计数与行定位，DOM 层用 CSS
@@ -25,6 +25,33 @@ export interface TimelineMatch {
   /** Offsets into `rowSearchText(row)`, used to find the process item. */
   start: number;
   end: number;
+}
+
+/** Both offsets are local to the corresponding item. The newlines inserted
+ * by rowSearchText are searchable separators, not rendered characters. */
+interface ProcessMatchRange {
+  first: number;
+  last: number;
+  start: number;
+  end: number;
+}
+
+export function processMatchRange(items: ProcessItem[], match: TimelineMatch): ProcessMatchRange | undefined {
+  if (!items.length) return undefined;
+  let offset = 0;
+  let first = 0;
+  while (first < items.length - 1 && match.start >= offset + items[first].text.length) {
+    offset += items[first].text.length + 1;
+    first++;
+  }
+  const start = Math.max(0, match.start - offset);
+  let last = first;
+  while (last < items.length - 1 && match.end > offset + items[last].text.length + 1) {
+    offset += items[last].text.length + 1;
+    last++;
+  }
+  const end = Math.min(items[last].text.length, match.end - offset);
+  return { first, last, start, end };
 }
 
 /** 找出所有命中，按文档顺序每处出现一条（与浏览器查找的 “3/12” 计数
@@ -58,6 +85,27 @@ export function clearSearchHighlights(): void {
   CSS.highlights.delete(HIGHLIGHT_CURRENT);
 }
 
+/** A thought and a tool label each render a single plain text node. Only
+ * visit the mounted page and never include controls between two items. */
+function processRanges(root: HTMLElement, rowIndex: number, match: ProcessMatchRange) {
+  const ranges: Range[] = [];
+  const nodes = root.querySelectorAll<HTMLElement>(`[data-index="${rowIndex}"] [data-process-text]`);
+  for (const element of nodes) {
+    const index = Number(element.dataset.processText);
+    if (index < match.first || index > match.last) continue;
+    const node = element.firstChild;
+    if (!(node instanceof Text)) continue;
+    const start = index === match.first ? match.start : 0;
+    const end = index === match.last ? match.end : node.length;
+    if (end <= start || end > node.length) continue; // Live reveal may still be catching up.
+    const range = new Range();
+    range.setStart(node, start);
+    range.setEnd(node, end);
+    ranges.push(range);
+  }
+  return ranges;
+}
+
 /**
  * 给滚动容器内已挂载行的文本命中建 Range 并注册高亮。当前行里选中的那
  * 一处进 CURRENT 组（更高优先级，盖过普通底色），其余命中进 ALL 组。
@@ -69,10 +117,8 @@ export function clearSearchHighlights(): void {
  * （0 基）；不传 `currentRowTotal` 时，该页尚未挂载就回落到当前行的第一个
  * 可见命中。
  *
- * `currentRowTotal` 是数据层在当前行数到的命中数。计数按原文（Markdown
- * 源码、折叠的过程条目）算，高亮按渲染出的 DOM 算：链接网址、未展开的
- * 条目会让两边对不上，这时按序号挑 Range 会挑错词（“下一个”往回跳）。
- * 对不上就整行标为当前、不返回 Range，只保留按行定位。
+ * 过程行直接按条目和原文偏移定位。普通消息只能核对行内命中数，
+ * Markdown 链接等导致数量不一致时只按行定位，避免猜错词。
  */
 export function paintSearchHighlights(
   root: HTMLElement,
@@ -81,48 +127,43 @@ export function paintSearchHighlights(
   options?: TextSearchOptions,
   currentOccurrence = 0,
   currentRowTotal?: number,
+  processMatch?: ProcessMatchRange,
 ): Range | null {
   clearSearchHighlights();
   if (!query.trim() || !searchHighlightSupported()) return null;
   const all: Range[] = [];
   const currentRowRanges: Range[] = [];
+  const parts = processMatch && currentRowIndex !== null
+    ? processRanges(root, currentRowIndex, processMatch)
+    : undefined;
   for (const match of findTextMatches(root, query, options)) {
-    const rowIndex = Number(
-      match.node.parentElement?.closest("[data-index]")?.getAttribute("data-index"),
-    );
+    const parent = match.node.parentElement;
+    if (parent?.closest("[data-process-row]") && !parent.hasAttribute("data-process-text")) continue;
+    const rowIndex = Number(parent?.closest("[data-index]")?.getAttribute("data-index"));
+    if (rowIndex === currentRowIndex && parts?.some((part) =>
+      part.startContainer === match.node && part.startOffset === match.start && part.endOffset === match.end
+    )) continue;
     const range = new Range();
     range.setStart(match.node, match.start);
     range.setEnd(match.node, match.end);
-    if (rowIndex === currentRowIndex) currentRowRanges.push(range);
+    if (rowIndex === currentRowIndex && !parts) currentRowRanges.push(range);
     else all.push(range);
   }
   const countsAgree =
     currentRowTotal === undefined || currentRowRanges.length === currentRowTotal;
-  if (!countsAgree) {
-    if (all.length > 0) CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...all));
-    if (currentRowRanges.length > 0) {
-      const highlight = new Highlight(...currentRowRanges);
-      highlight.priority = 1;
-      CSS.highlights.set(HIGHLIGHT_CURRENT, highlight);
-    }
-    return null;
-  }
-  const active = currentRowRanges[currentOccurrence] ?? currentRowRanges[0] ?? null;
+  const active = countsAgree ? currentRowRanges[currentOccurrence] ?? currentRowRanges[0] : undefined;
   if (active) {
-    for (const range of currentRowRanges) {
-      if (range !== active) all.push(range);
-    }
-  } else {
-    all.push(...currentRowRanges);
+    for (const range of currentRowRanges) if (range !== active) all.push(range);
   }
+  const current = parts ?? (active ? [active] : currentRowRanges);
   if (all.length > 0) CSS.highlights.set(HIGHLIGHT_ALL, new Highlight(...all));
-  if (active) {
-    const highlight = new Highlight(active);
+  if (current.length > 0) {
+    const highlight = new Highlight(...current);
     // 同一段文本同时命中两组时，当前组必须画在上层。
     highlight.priority = 1;
     CSS.highlights.set(HIGHLIGHT_CURRENT, highlight);
   }
-  return active;
+  return parts?.[0] ?? active ?? null;
 }
 
 /** 命中滚入视口时上下各留的白（px）；已在视口内则不动。 */
