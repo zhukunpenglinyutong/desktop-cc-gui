@@ -41,13 +41,14 @@ const props = {
   branch: undefined, branches: undefined, branchRepoName: undefined, onBranchSelect: noop, startNewChat: noop,
 };
 
-it.each(["unchanged", "focus", "closed", "permission", "restored"])("binds threshold compaction and its continuation to the initiating pane (%s)", async change => {
+it.each(["unchanged", "focus", "closed", "permission", "restored", "remote restore", "other workspace"])("binds threshold compaction and its continuation to the initiating pane (%s)", async change => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.useFakeTimers();
   const engine = "codex";
   const sessionId = "shared-" + change;
   const first = { engine, sessionId, workspacePath: "/a", permission: "bypass" as const };
-  const origin = { engine, sessionId, workspacePath: "/b", permission: "manual" as const };
+  const permission = change === "remote restore" || change === "other workspace" ? "bypass" as const : "manual" as const;
+  const origin = { engine, sessionId, workspacePath: "/b", permission };
   const key = sessionKey(engine, sessionId, origin.workspacePath);
   const root = createRoot(document.createElement("div"));
   const requests = vi.mocked(ipc.sendMessage);
@@ -59,28 +60,37 @@ it.each(["unchanged", "focus", "closed", "permission", "restored"])("binds thres
       active: origin, activeEngine: engine, openTabs: [first, origin], sessions: [],
       bySession: { [key]: { ...EMPTY_SESSION } }, providers: {}, models: {}, efforts: {},
     });
+    const storageKey = (path: string) => "ccgui-next.codexPermission:v1:" + JSON.stringify([path, sessionId]);
+    localStorage.setItem(storageKey("/b"), permission);
     requests.mockImplementation(async args => ({ runId: args.runId!, sessionId }));
     setAutoCompactEnabled(key, true);
     setAutoCompactThreshold(key, 50);
     await act(async () => root.render(<ConversationFooter {...props} active={origin} />));
     expect(requests).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      prompt: "/compact", permission: "manual", workspacePath: "/b", sessionId,
+      prompt: "/compact", permission, workspacePath: "/b", sessionId,
     }));
     await act(async () => {
       const state = useChatStore.getState();
       if (change === "closed") state.closeTab(engine, sessionId, origin.workspacePath);
       if (change === "permission" || change === "restored") state.setPermission("bypass");
       if (change === "restored") state.setPermission("manual");
+      if (change === "remote restore" || change === "other workspace") {
+        const key = storageKey(change === "remote restore" ? "/b" : "/a");
+        // Both writes have completed by the time this window receives the first event.
+        localStorage.setItem(key, "bypass");
+        window.dispatchEvent(new StorageEvent("storage", { key, oldValue: "bypass", newValue: "manual" }));
+        window.dispatchEvent(new StorageEvent("storage", { key, oldValue: "manual", newValue: "bypass" }));
+      }
       if (change === "focus") state.focusTab(engine, sessionId, first.workspacePath);
       done(requests.mock.calls[0][0].runId!);
       await vi.advanceTimersByTimeAsync(500);
     });
-    if (change === "closed" || change === "permission" || change === "restored") {
+    if (change === "closed" || change === "permission" || change === "restored" || change === "remote restore") {
       expect(requests).toHaveBeenCalledTimes(1);
     } else {
       expect(requests).toHaveBeenCalledTimes(2);
       expect(requests).toHaveBeenLastCalledWith(expect.objectContaining({
-        prompt: i18n.t("chat.autoCompactResume"), workspacePath: "/b", sessionId, permission: "manual",
+        prompt: i18n.t("chat.autoCompactResume"), workspacePath: "/b", sessionId, permission,
       }));
       await act(async () => done(requests.mock.calls[1][0].runId!));
     }

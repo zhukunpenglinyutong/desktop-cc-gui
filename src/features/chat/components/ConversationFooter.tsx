@@ -1,4 +1,4 @@
-import { restoreCodexPermission, tabPermission } from "../store/permissions";
+import { restoreCodexPermission, tabPermission, watchCompactionPermission } from "../store/permissions";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -348,6 +348,9 @@ function useSessionCompaction(active: ActiveSession | null, sessionKeyValue: str
           tab.workspacePath === source.workspacePath && tab.engine === source.engine &&
           tab.sessionId === source.sessionId && tabPermission(tab.engine, tab, state.permission) === initial)) valid = false;
       });
+      const stopWatching = trigger === "threshold"
+        ? watchCompactionPermission(source, initial, () => { valid = false; })
+        : undefined;
       inFlight.current.add(key);
       setCompactingKeys((prev) => new Set(prev).add(key));
       try {
@@ -356,6 +359,7 @@ function useSessionCompaction(active: ActiveSession | null, sessionKeyValue: str
           await resumeAfterAutoCompact(key, source, canResume);
         }
       } finally {
+        stopWatching?.();
         unsubscribe();
         inFlight.current.delete(key);
         setCompactingKeys((prev) => {

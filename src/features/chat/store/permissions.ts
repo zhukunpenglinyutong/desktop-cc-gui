@@ -37,6 +37,23 @@ function permissionKey(workspacePath: string, sessionId: string) {
   return PERMISSION_PREFIX + JSON.stringify([workspacePath, sessionId]);
 }
 
+// Reading storage after compaction can miss a revoke followed by a restore.
+// Observe each transition for the initiating workspace until the send settles.
+export function watchCompactionPermission(
+  tab: ActiveSession,
+  initial: ComposerPermission,
+  invalidate: () => void,
+) {
+  if (tab.engine !== "codex" || !tab.sessionId || typeof window === "undefined") return () => {};
+  const key = permissionKey(tab.workspacePath, tab.sessionId);
+  const onStorage = (event: StorageEvent) => {
+    if (event.storageArea && event.storageArea !== window.localStorage) return;
+    if (event.key === null || (event.key === key && event.newValue !== initial)) invalidate();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
 export function rememberCodexPermission(tab: ActiveSession, onlyIfMissing = false) {
   if (tab.engine !== "codex" || !tab.sessionId || !tab.workspacePath) return;
   const key = permissionKey(tab.workspacePath, tab.sessionId);
