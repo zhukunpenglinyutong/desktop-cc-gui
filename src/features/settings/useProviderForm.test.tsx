@@ -1,0 +1,91 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@/lib/i18n";
+import type { EngineId } from "./providers";
+import type { ProviderFormValue } from "./ProviderDialog";
+import { useProviderForm, type ProviderForm } from "./useProviderForm";
+
+const fetchModels = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/ipc", () => ({ ipc: { fetchProviderModels: fetchModels } }));
+
+let root: Root;
+let form: ProviderForm;
+const onSubmit = vi.fn();
+function Probe({ engine, initial }: { engine: EngineId; initial?: ProviderFormValue }) {
+  form = useProviderForm({ engine, initial, onSubmit });
+  return null;
+}
+
+beforeEach(() => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  root = createRoot(document.createElement("div"));
+  vi.resetAllMocks();
+});
+afterEach(() => act(() => root.unmount()));
+
+describe("provider models", () => {
+  it.each(["success", "failure"])("drops a late %s after a preset change", async (outcome) => {
+    const pending = Promise.withResolvers<{ models: string[] }>();
+    fetchModels.mockReturnValueOnce(pending.promise).mockResolvedValue({ models: ["current"] });
+    act(() => root.render(<Probe engine="claude" />));
+    act(() => { void form.handleFetchModels(); });
+    act(() => form.selectPreset(form.presets[0]));
+    await act(async () => { await form.handleFetchModels(); });
+    await act(async () => {
+      if (outcome === "success") pending.resolve({ models: ["stale"] });
+      else pending.reject(new Error("obsolete"));
+    });
+    expect(form.fetchedModels).toEqual(["current"]);
+    expect(form.fetchError).toBe("");
+    expect(form.fetching).toBe(false);
+  });
+
+  it("keeps two field edits in the same batch", () => {
+    act(() => root.render(<Probe engine="claude" />));
+    act(() => {
+      form.updateClaudeEnv("ANTHROPIC_DEFAULT_FABLE_MODEL", "one");
+      form.updateClaudeEnv("ANTHROPIC_DEFAULT_HAIKU_MODEL", "two");
+    });
+    expect(JSON.parse(form.value.settingsJson).env).toMatchObject({
+      ANTHROPIC_DEFAULT_FABLE_MODEL: "one", ANTHROPIC_DEFAULT_HAIKU_MODEL: "two",
+    });
+  });
+
+  it.each(["{broken", "null", "[1]", '{"env":1}'])("keeps invalid Claude JSON %s untouched", (bad) => {
+    act(() => root.render(<Probe engine="claude" />));
+    act(() => {
+      form.patch({ name: "fixture" });
+      form.onJsonChange(bad);
+    });
+    act(() => form.handleFormatJson());
+    act(() => form.updateClaudeEnv("ANTHROPIC_BASE_URL", "https://fixture.invalid"));
+    expect(form.value.settingsJson).toBe(bad);
+    expect(form.jsonError).toBeTruthy();
+    expect(form.valid).toBe(false);
+    act(() => form.submit());
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("mirrors Claude env without dropping unrelated JSON", () => {
+    act(() => root.render(<Probe engine="claude" />));
+    act(() => form.onJsonChange('{"extra":42,"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"m","ANTHROPIC_BASE_URL":"https://fixture.invalid"}}'));
+    expect(form.value.baseUrl).toBe("https://fixture.invalid");
+    expect(form.slots.opus).toBe("m");
+    act(() => form.updateClaudeEnv("ANTHROPIC_DEFAULT_OPUS_MODEL", "next"));
+    expect(JSON.parse(form.value.settingsJson)).toMatchObject({ extra: 42, env: { ANTHROPIC_DEFAULT_OPUS_MODEL: "next" } });
+  });
+
+  it("derives Codex mirrors without rewriting the original files", () => {
+    const initial: ProviderFormValue = {
+      name: "test", remark: "", model: "old", baseUrl: "", apiKey: "", settingsJson: "",
+      configToml: 'model = "model-1"\nbase_url = "https://fixture.invalid"\n# preserved',
+      authJson: '{"OPENAI_API_KEY":"fake","extra":42}',
+    };
+    act(() => root.render(<Probe engine="codex" initial={initial} />));
+    act(() => form.submit());
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
+      ...initial, model: "model-1", baseUrl: "https://fixture.invalid", apiKey: "fake",
+    });
+  });
+});

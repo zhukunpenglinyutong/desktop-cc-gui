@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { ipc, type BranchInfo, type GitStatus } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 
@@ -57,53 +57,14 @@ interface GitStore {
 /** In-flight refresh dedup per workspace. */
 const inflight = new Map<string, Promise<void>>();
 
-export const useGitStore = create<GitStore>((set, get) => {
-  const runMutation = async (
-    workspacePath: string,
-    action: () => Promise<unknown>,
-  ) => {
-    try {
-      return await action();
-    } catch (err) {
-      if (isNotARepo(err)) {
-        set(notRepoPatch(workspacePath));
-      }
-      throw err;
-    } finally {
-      // Status changed (or may have): drop the TTL and refetch.
-      set((s) => ({
-        fetchedAtByWorkspace: { ...s.fetchedAtByWorkspace, [workspacePath]: 0 },
-      }));
-      get()
-        .refresh(workspacePath, true)
-        .catch(() => undefined);
-      // The file tree's git badges/colors are stale after any mutation
-      // (commit/stage/checkout); refreshTree re-walks every loaded level.
-      // 动态引入避免与 files/store 的模块环：文件抢到中心时也要关差异页签。
-      void import("@/features/files/store")
-        .then((m) => m.useFilesStore.getState().refreshTree())
-        .catch(() => undefined);
-    }
-  };
+type SetGitStore = StoreApi<GitStore>["setState"];
+type GetGitStore = StoreApi<GitStore>["getState"];
 
+function createReaders(
+  set: SetGitStore,
+  get: GetGitStore,
+): Pick<GitStore, "refresh" | "loadBranches"> {
   return {
-    statusByWorkspace: {},
-    notRepoByWorkspace: {},
-    errorByWorkspace: {},
-    branchesByWorkspace: {},
-    fetchedAtByWorkspace: {},
-    diffView: null,
-
-    openDiff: (workspacePath, target) => set({ diffView: { workspacePath, target } }),
-    closeDiff: () => {
-      if (get().diffView === null) return;
-      set({ diffView: null });
-    },
-    clearError: (workspacePath) =>
-      set((s) => ({
-        errorByWorkspace: { ...s.errorByWorkspace, [workspacePath]: null },
-      })),
-
     refresh: (workspacePath, force = false) => {
       const last = get().fetchedAtByWorkspace[workspacePath];
       if (!force && last && Date.now() - last < TTL_MS) return Promise.resolve();
@@ -160,19 +121,55 @@ export const useGitStore = create<GitStore>((set, get) => {
         }
       }
     },
+  };
+}
 
+function createWriters(
+  set: SetGitStore,
+  get: GetGitStore,
+): Pick<GitStore, "stage" | "unstage" | "discard" | "commit" | "push" |
+  "pull" | "checkout" | "createBranch" | "init"> {
+  const runMutation = async <Result>(
+    workspacePath: string,
+    action: () => Promise<Result>,
+  ) => {
+    try {
+      return await action();
+    } catch (err) {
+      if (isNotARepo(err)) {
+        set(notRepoPatch(workspacePath));
+      }
+      throw err;
+    } finally {
+      // Status changed (or may have): drop the TTL and refetch.
+      set((s) => ({
+        fetchedAtByWorkspace: { ...s.fetchedAtByWorkspace, [workspacePath]: 0 },
+      }));
+      get()
+        .refresh(workspacePath, true)
+        .catch(() => undefined);
+      // The file tree's git badges/colors are stale after any mutation
+      // (commit/stage/checkout); refreshTree re-walks every loaded level.
+      // 动态引入避免与 files/store 的模块环：文件抢到中心时也要关差异页签。
+      void import("@/features/files/store")
+        .then((m) => m.useFilesStore.getState().refreshTree())
+        .catch(() => undefined);
+    }
+  };
+
+  return {
     stage: (workspacePath, files) =>
-      runMutation(workspacePath, () => ipc.gitStage(workspacePath, files)) as Promise<void>,
+      runMutation(workspacePath, () => ipc.gitStage(workspacePath, files)),
     unstage: (workspacePath, files) =>
-      runMutation(workspacePath, () => ipc.gitUnstage(workspacePath, files)) as Promise<void>,
+      runMutation(workspacePath, () => ipc.gitUnstage(workspacePath, files)),
     discard: (workspacePath, files) =>
-      runMutation(workspacePath, () => ipc.gitDiscard(workspacePath, files)) as Promise<void>,
+      runMutation(workspacePath, () => ipc.gitDiscard(workspacePath, files)),
     commit: (workspacePath, message) =>
-      runMutation(workspacePath, () => ipc.gitCommit(workspacePath, message)) as Promise<string>,
+      runMutation(workspacePath, () => ipc.gitCommit(workspacePath, message)),
     push: (workspacePath) =>
-      runMutation(workspacePath, () => ipc.gitPush(workspacePath)) as Promise<void>,
+      runMutation(workspacePath, () => ipc.gitPush(workspacePath)),
     pull: (workspacePath) =>
-      runMutation(workspacePath, () => ipc.gitPull(workspacePath)) as Promise<void>,
+      runMutation(workspacePath, () => ipc.gitPull(workspacePath)),
     checkout: async (workspacePath, branch) => {
       await runMutation(workspacePath, () => ipc.gitCheckout(workspacePath, branch));
       await get().loadBranches(workspacePath);
@@ -193,4 +190,26 @@ export const useGitStore = create<GitStore>((set, get) => {
       }
     },
   };
-});
+}
+
+export const useGitStore = create<GitStore>((set, get) => ({
+  statusByWorkspace: {},
+  notRepoByWorkspace: {},
+  errorByWorkspace: {},
+  branchesByWorkspace: {},
+  fetchedAtByWorkspace: {},
+  diffView: null,
+
+  openDiff: (workspacePath, target) => set({ diffView: { workspacePath, target } }),
+  closeDiff: () => {
+    if (get().diffView === null) return;
+    set({ diffView: null });
+  },
+  clearError: (workspacePath) =>
+    set((s) => ({
+      errorByWorkspace: { ...s.errorByWorkspace, [workspacePath]: null },
+    })),
+
+  ...createReaders(set, get),
+  ...createWriters(set, get),
+}));

@@ -34,6 +34,63 @@ beforeEach(() => {
 
 afterEach(() => vi.restoreAllMocks());
 
+it.each([
+  { remote: false, customTitle: null, hint: "chat.renameCodexSessionHint", canClear: false },
+  { remote: false, customTitle: "本地名称", hint: "chat.renameCodexSessionOverrideHint", canClear: true },
+  { remote: true, customTitle: "远程名称", hint: "chat.renameRemoteCodexSession", canClear: false },
+])("Codex 仅在本地允许改名和清空自定义名称（remote=$remote，customTitle=$customTitle）", async ({ remote, customTitle, hint, canClear }) => {
+  const session = {
+    engine: "codex", sessionId: "session", workspacePath: "/ws", filePath: "/ws/rollout.jsonl",
+    fileSize: 1, fileMtimeMs: 1, title: "原名", customTitle, remote, preview: "",
+    createdAt: null, updatedAt: null, messageCount: 1, pinned: false,
+  };
+  const rename = vi.spyOn(useChatStore.getState(), "renameSession").mockResolvedValue(undefined);
+  const root = createRoot(document.createElement("div"));
+  const close = vi.fn();
+  try {
+    await act(async () => root.render(
+      <ChatPageDialogs dialog={{ kind: "rename", session }} onClose={close} />,
+    ));
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.getAttribute("aria-label")).toBe(i18n.t("chat.renameSession"));
+    expect(dialog.textContent).toContain(i18n.t(hint));
+    expect(dialog.textContent).toContain("Codex CLI");
+    if (remote) {
+      expect(dialog.querySelector("form, input")).toBeNull();
+      const buttons = dialog.querySelectorAll("button");
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0].textContent).toBe(i18n.t("common.close"));
+      await act(async () => buttons[0].click());
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(rename).not.toHaveBeenCalled();
+      return;
+    }
+    const input = dialog.querySelector("input")!;
+    expect(input.value).toBe(customTitle ?? session.title);
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, input.value.length]);
+    const edit = (text: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    edit("   ");
+    const confirm = dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(confirm.disabled).toBe(!canClear);
+    await act(async () => confirm.click());
+    if (canClear) expect(rename).toHaveBeenCalledWith("codex", "session", "");
+    else expect(rename).not.toHaveBeenCalled();
+    expect(close).toHaveBeenCalledTimes(canClear ? 1 : 0);
+    if (!canClear) {
+      edit("  新名称🙂  ");
+      await act(async () => confirm.click());
+      expect(rename).toHaveBeenCalledWith("codex", "session", "新名称🙂");
+      expect(close).toHaveBeenCalledTimes(1);
+    }
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 it.each([true, false])("归档父工作区的确认框只在确认时写入一次完整清单（确认=%s）", async (confirm) => {
   const host = document.createElement("div");
   document.body.append(host);
@@ -84,4 +141,36 @@ it("保存失败保留原列表并显示错误，随后可重试", async () => {
   await setWorkspaceArchived("parent", true);
   expect(saved.archivedWorkspaces).toEqual(["old", "child1", "parent"]);
   expect(useChatStore.getState().actionError).toBeNull();
+});
+
+it("refuses a stale delete confirmation if a remote row was replaced by a local transcript", async () => {
+  const session = {
+    engine: "codex", sessionId: "reused", workspacePath: "/external", filePath: "",
+    fileSize: 1, fileMtimeMs: 1, title: "远程", customTitle: null, remote: true,
+    remotePath: "/remote.jsonl", preview: "", createdAt: null, updatedAt: null,
+    messageCount: 1, pinned: false,
+  };
+  const deleteLocal = vi.spyOn(ipc, "deleteSession").mockResolvedValue(undefined);
+  const deleteRemote = vi.spyOn(ipc, "deleteRemoteSession").mockResolvedValue(undefined);
+  const root = createRoot(document.createElement("div"));
+  const original = useChatStore.getState().sessions;
+  try {
+    useChatStore.setState({ sessions: [session] });
+    await act(async () => root.render(
+      <ChatPageDialogs dialog={{ kind: "delete", session }} onClose={vi.fn()} />,
+    ));
+    const replaced = { ...session, remote: false, remotePath: undefined, workspacePath: "/local" };
+    await act(async () => useChatStore.setState({ sessions: [replaced] }));
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((button) => button.textContent === i18n.t("common.confirm"));
+    expect(confirm).toBeDefined();
+    await act(async () => confirm!.click());
+    expect(deleteLocal).not.toHaveBeenCalled();
+    expect(deleteRemote).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions).toEqual([replaced]);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+    useChatStore.setState({ sessions: original });
+  }
 });

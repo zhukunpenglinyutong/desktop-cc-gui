@@ -78,6 +78,16 @@ describe("MessageQueue", () => {
     expect(container.querySelector("input[type=checkbox]")).toBeNull();
   });
 
+  it("keeps the computer-use label outside truncated text on a paused row", async () => {
+    const task = { ...QUEUE[0], text: "很长的排队消息".repeat(80), manualOnly: true, computerUse: true };
+    await render({ queue: [task] });
+    const label = [...container.querySelectorAll("*")].find(node =>
+      node.textContent?.trim() === i18n.t("chat.queueComputerUse"));
+    expect(label).toBeDefined();
+    expect(label!.closest(".truncate")).toBeNull();
+    expect(container.textContent).toContain(i18n.t("chat.queuePaused"));
+  });
+
   it("edits full multiline text and keeps Enter available for newlines", async () => {
     const onEdit = vi.fn();
     const onFinishEdit = vi.fn();
@@ -125,6 +135,19 @@ describe("MessageQueue", () => {
     await act(async () => press({ key: "Enter", ctrlKey: true, keyCode: 13 }));
     expect(onFinishEdit).toHaveBeenCalledTimes(1);
     expect(onFinishEdit).toHaveBeenCalledWith(head.id, true);
+  });
+
+  it("shows the manual send prompt when a tab reopens with a message waiting for edits", async () => {
+    const head = { ...QUEUE[0], editText: "编辑中的草稿", waitingForEdit: true };
+    const handlers = { onEdit: vi.fn(), onFinishEdit: vi.fn() };
+    await render({ queue: [head], ...handlers });
+    expect(container.textContent).toContain(i18n.t("chat.queueWaiting"));
+
+    await act(async () => root.render(null));
+    await render({ queue: [{ ...head, manualOnly: true }], ...handlers });
+    expect(container.querySelector("textarea")?.value).toBe(head.editText);
+    expect(container.textContent).toContain(i18n.t("chat.queuePaused"));
+    expect(container.textContent).not.toContain(i18n.t("chat.queueWaiting"));
   });
 
   it("shows how to resume a paused message and sends only on an explicit click", async () => {

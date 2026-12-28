@@ -17,43 +17,13 @@ import { GrantedRootsCard } from "./GrantedRootsCard";
 import { GroupNameEditor, GroupRow } from "./WorkspaceGroupRow";
 import { WorkspaceProjectsCard } from "./WorkspaceProjectsCard";
 
-/**
- * 工作区二级分类 settings: group CRUD (create / rename / drag-reorder /
- * delete) plus per-project group assignment. State lives in the chat store
- * so the sidebar tree reflects edits immediately. Rows reuse the CLI config
- * page's chrome: drag grip (WorkspaceSortableList), inline name editing,
- * ghost icon actions. Row/card rendering lives in WorkspaceGroupRow,
- * WorkspaceProjectsCard, and GrantedRootsCard.
- */
-export function WorkspacesSection() {
-  const { t } = useTranslation();
+function useWorkspaceGroups() {
   const { workspaces, workspaceGroups } = useChatStore(
     useShallow((s) => ({
       workspaces: s.workspaces,
       workspaceGroups: s.workspaceGroups,
     })),
   );
-  const {
-    createWorkspaceGroup,
-    renameWorkspaceGroup,
-    reorderWorkspaceGroups,
-    deleteWorkspaceGroup,
-    assignWorkspaceGroup,
-  } = useChatStore(
-    useShallow((s) => ({
-      createWorkspaceGroup: s.createWorkspaceGroup,
-      renameWorkspaceGroup: s.renameWorkspaceGroup,
-      reorderWorkspaceGroups: s.reorderWorkspaceGroups,
-      deleteWorkspaceGroup: s.deleteWorkspaceGroup,
-      assignWorkspaceGroup: s.assignWorkspaceGroup,
-    })),
-  );
-
-  const [adding, setAdding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<WorkspaceGroup | null>(null);
-
   const orderedGroups = sortedWorkspaceGroups(workspaceGroups);
   const memberCount = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -62,6 +32,43 @@ export function WorkspacesSection() {
     }
     return counts;
   }, [workspaces]);
+
+  return { workspaces, orderedGroups, memberCount };
+}
+
+function useWorkspaceErrors() {
+  const [error, setError] = useState<string | null>(null);
+  // Stable identities: GrantedRootsCard's load effect depends on these.
+  const reportFailure = useCallback(
+    (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
+    [],
+  );
+  const clearError = useCallback(() => setError(null), []);
+
+  return { error, reportFailure, clearError };
+}
+
+type WorkspaceErrors = ReturnType<typeof useWorkspaceErrors>;
+
+function useGroupEditor(orderedGroups: WorkspaceGroup[], { reportFailure, clearError }: WorkspaceErrors) {
+  const { t } = useTranslation();
+  const {
+    createWorkspaceGroup,
+    renameWorkspaceGroup,
+    reorderWorkspaceGroups,
+    deleteWorkspaceGroup,
+  } = useChatStore(
+    useShallow((s) => ({
+      createWorkspaceGroup: s.createWorkspaceGroup,
+      renameWorkspaceGroup: s.renameWorkspaceGroup,
+      reorderWorkspaceGroups: s.reorderWorkspaceGroups,
+      deleteWorkspaceGroup: s.deleteWorkspaceGroup,
+    })),
+  );
+
+  const [adding, setAdding] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<WorkspaceGroup | null>(null);
 
   /** Localized pre-validation; the store re-checks as the source of truth. */
   const validateName = (name: string, excludeId?: string): string | null => {
@@ -73,18 +80,11 @@ export function WorkspacesSection() {
     return null;
   };
 
-  // Stable identities: GrantedRootsCard's load effect depends on these.
-  const reportFailure = useCallback(
-    (e: unknown) => setError(e instanceof Error ? e.message : String(e)),
-    [],
-  );
-  const clearError = useCallback(() => setError(null), []);
-
   const commitCreate = (name: string): string | null => {
     const invalid = validateName(name);
     if (invalid) return invalid;
     setAdding(false);
-    setError(null);
+    clearError();
     void createWorkspaceGroup(name).catch(reportFailure);
     return null;
   };
@@ -93,7 +93,7 @@ export function WorkspacesSection() {
     const invalid = validateName(name, id);
     if (invalid) return invalid;
     setRenamingId(null);
-    setError(null);
+    clearError();
     const group = orderedGroups.find((g) => g.id === id);
     if (group && name.trim() !== group.name) {
       void renameWorkspaceGroup(id, name).catch(reportFailure);
@@ -101,10 +101,113 @@ export function WorkspacesSection() {
     return null;
   };
 
+  return {
+    adding, setAdding, renamingId, setRenamingId, deleting, setDeleting,
+    commitCreate, commitRename, deleteWorkspaceGroup, reorderWorkspaceGroups,
+  };
+}
+
+function WorkspaceGroupsPanel({ groups, feedback, editor }: {
+  groups: ReturnType<typeof useWorkspaceGroups>;
+  feedback: WorkspaceErrors;
+  editor: ReturnType<typeof useGroupEditor>;
+}) {
+  const { t } = useTranslation();
+  const { orderedGroups, memberCount } = groups;
+  const { reportFailure, clearError } = feedback;
+  const {
+    adding, setAdding, renamingId, setRenamingId, setDeleting,
+    commitCreate, commitRename, reorderWorkspaceGroups,
+  } = editor;
+  return (
+    <div className="flex w-full flex-col gap-2">
+      <div className="flex items-center justify-between gap-3">
+        <SettingsSectionLabel anchor="workspaceGroups">
+          {t("settings.workspaceGroups")}
+          <span className="ml-2 text-body-2-regular font-normal text-text-tertiary">
+            {t("settings.workspaceGroupsDesc")}
+          </span>
+        </SettingsSectionLabel>
+        <Button
+          size="small"
+          leadingIcon={Plus}
+          disabled={adding}
+          onClick={() => {
+            setRenamingId(null);
+            setAdding(true);
+          }}
+          className="shrink-0"
+        >
+          {t("settings.addGroup")}
+        </Button>
+      </div>
+
+      {orderedGroups.length === 0 && !adding ? (
+        <div className="rounded-2xl border border-dashed border-border-button-default px-4 py-6 text-center">
+          <p className="text-body-medium text-text-primary">{t("settings.noGroupsYet")}</p>
+          <p className="mt-1 text-body-2-regular text-text-secondary">
+            {t("settings.noGroupsDesc")}
+          </p>
+        </div>
+      ) : (
+        <SettingsCard>
+          <WorkspaceSortableList
+            items={orderedGroups}
+            onReorder={(ids) => {
+              clearError();
+              void reorderWorkspaceGroups(ids).catch(reportFailure);
+            }}
+            renderItem={(group, drag) => (
+              <GroupRow
+                group={group}
+                drag={drag}
+                renaming={renamingId === group.id}
+                memberCount={memberCount[group.id] ?? 0}
+                onRenameStart={() => setRenamingId(group.id)}
+                onRenameCancel={() => setRenamingId(null)}
+                onCommitRename={(name) => commitRename(group.id, name)}
+                onDelete={() => setDeleting(group)}
+              />
+            )}
+          />
+          {adding && (
+            <div className={ROW}>
+              <GroupNameEditor
+                placeholder={t("settings.newGroupPlaceholder")}
+                submitLabel={t("common.create")}
+                onCommit={commitCreate}
+                onCancel={() => setAdding(false)}
+              />
+            </div>
+          )}
+        </SettingsCard>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 工作区二级分类 settings: group CRUD (create / rename / drag-reorder /
+ * delete) plus per-project group assignment. State lives in the chat store
+ * so the sidebar tree reflects edits immediately. Rows reuse the CLI config
+ * page's chrome: drag grip (WorkspaceSortableList), inline name editing,
+ * ghost icon actions. Row/card rendering lives in WorkspaceGroupRow,
+ * WorkspaceProjectsCard, and GrantedRootsCard.
+ */
+export function WorkspacesSection() {
+  const { t } = useTranslation();
+  const groups = useWorkspaceGroups();
+  const { workspaces, orderedGroups } = groups;
+  const feedback = useWorkspaceErrors();
+  const { error, reportFailure, clearError } = feedback;
+  const editor = useGroupEditor(orderedGroups, feedback);
+  const { deleting, setDeleting, setRenamingId, deleteWorkspaceGroup } = editor;
+  const assignWorkspaceGroup = useChatStore((s) => s.assignWorkspaceGroup);
+
   const handleAssign = (workspaceId: string, key: Key | null) => {
     if (key == null) return;
     const groupId = String(key);
-    setError(null);
+    clearError();
     void assignWorkspaceGroup(workspaceId, groupId || null).catch(reportFailure);
   };
 
@@ -116,69 +219,7 @@ export function WorkspacesSection() {
         </p>
       )}
 
-      <div className="flex w-full flex-col gap-2">
-        <div className="flex items-center justify-between gap-3">
-          <SettingsSectionLabel anchor="workspaceGroups">
-            {t("settings.workspaceGroups")}
-            <span className="ml-2 text-body-2-regular font-normal text-text-tertiary">
-              {t("settings.workspaceGroupsDesc")}
-            </span>
-          </SettingsSectionLabel>
-          <Button
-            size="small"
-            leadingIcon={Plus}
-            disabled={adding}
-            onClick={() => {
-              setRenamingId(null);
-              setAdding(true);
-            }}
-            className="shrink-0"
-          >
-            {t("settings.addGroup")}
-          </Button>
-        </div>
-
-        {orderedGroups.length === 0 && !adding ? (
-          <div className="rounded-2xl border border-dashed border-border-button-default px-4 py-6 text-center">
-            <p className="text-body-medium text-text-primary">{t("settings.noGroupsYet")}</p>
-            <p className="mt-1 text-body-2-regular text-text-secondary">
-              {t("settings.noGroupsDesc")}
-            </p>
-          </div>
-        ) : (
-          <SettingsCard>
-            <WorkspaceSortableList
-              items={orderedGroups}
-              onReorder={(ids) => {
-                setError(null);
-                void reorderWorkspaceGroups(ids).catch(reportFailure);
-              }}
-              renderItem={(group, drag) => (
-                <GroupRow
-                  group={group}
-                  drag={drag}
-                  renaming={renamingId === group.id}
-                  memberCount={memberCount[group.id] ?? 0}
-                  onRenameStart={() => setRenamingId(group.id)}
-                  onRenameCancel={() => setRenamingId(null)}
-                  onCommitRename={(name) => commitRename(group.id, name)}
-                  onDelete={() => setDeleting(group)}
-                />
-              )}
-            />
-            {adding && (
-              <div className={ROW}>
-                <GroupNameEditor
-                  placeholder={t("settings.newGroupPlaceholder")}
-                  submitLabel={t("common.create")}
-                  onCommit={commitCreate}
-                  onCancel={() => setAdding(false)}
-                />
-              </div>
-            )}
-          </SettingsCard>
-        )}
-      </div>
+      <WorkspaceGroupsPanel groups={groups} feedback={feedback} editor={editor} />
 
       <WorkspaceProjectsCard
         workspaces={workspaces}
@@ -195,7 +236,7 @@ export function WorkspacesSection() {
             const id = deleting.id;
             setDeleting(null);
             setRenamingId((current) => (current === id ? null : current));
-            setError(null);
+            clearError();
             void deleteWorkspaceGroup(id).catch(reportFailure);
           }}
         />

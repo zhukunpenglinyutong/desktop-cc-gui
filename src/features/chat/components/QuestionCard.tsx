@@ -324,16 +324,17 @@ type ScopedCardProps = { message: Message; sessionKey: string };
 
 function ToolPermissionCard({ message, sessionKey }: ScopedCardProps) {
   const { t } = useTranslation();
-  const respond = useChatStore((s) => s.respondToQuestion);
+  const respond = useChatStore((s) => s.respondToToolPermission);
   const [submitting, setSubmitting] = useState(false);
-  const permission = message.question?.permission;
-  if (!permission) return null;
+  const question = message.question;
+  if (!question?.permission || question.status !== "pending") return null;
+  const { permission, runId, requestId } = question;
 
   const decide = async (allow: boolean) => {
     if (!sessionKey || submitting) return;
     setSubmitting(true);
     try {
-      await respond(sessionKey, message.actionSeq ?? message.seq, allow ? { decision: "allow" } : null);
+      await respond(sessionKey, runId, requestId, allow);
     } finally {
       setSubmitting(false);
     }
@@ -355,7 +356,7 @@ function ToolPermissionCard({ message, sessionKey }: ScopedCardProps) {
         </button>
         <button type="button" disabled={submitting} onClick={() => void decide(true)}
           className="rounded-md bg-button-primary px-2.5 py-1 text-caption-1-medium text-text-white hover:brightness-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-border-focus-ring active:opacity-80 disabled:opacity-50">
-          {t("chat.toolPermissionAllowOnce")}
+          {t(permission.scope === "turn" ? "chat.toolPermissionAllowTurn" : "chat.toolPermissionAllowOnce")}
         </button>
       </div>
     </div>
@@ -372,6 +373,43 @@ export function QuestionCard({ message }: { message: Message }) {
   return question?.permission
     ? <ToolPermissionCard key={key} message={message} sessionKey={sessionKey} />
     : <AskQuestionCard key={key} message={message} sessionKey={sessionKey} />;
+}
+
+function QuestionHeading({
+  current, questions, page, setPage,
+}: {
+  current: QuestionSpec;
+  questions: QuestionSpec[];
+  page: number;
+  setPage: ReturnType<typeof useQuestionAnswers>["setPage"];
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <span className="rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-secondary">
+        {current.header}
+      </span>
+      <span className="text-caption-1-medium text-text-primary">
+        {current.question}
+      </span>
+      {current.required === false && (
+        <span className="text-caption-1-regular text-text-tertiary">{t("chat.questionOptional")}</span>
+      )}
+      {current.multiSelect && (
+        <span className="text-caption-1-regular text-text-tertiary">
+          {t("chat.questionMultiTag")}
+        </span>
+      )}
+      {questions.length > 1 && (
+        <QuestionPager
+          page={Math.min(page, questions.length - 1)}
+          total={questions.length}
+          onPrev={() => setPage((p) => (p - 1 + questions.length) % questions.length)}
+          onNext={() => setPage((p) => (p + 1) % questions.length)}
+        />
+      )}
+    </div>
+  );
 }
 
 function AskQuestionCard({ message, sessionKey }: ScopedCardProps) {
@@ -402,30 +440,7 @@ function AskQuestionCard({ message, sessionKey }: ScopedCardProps) {
 
   return (
     <div ref={rootRef} className="flex w-full flex-col gap-2.5 text-left">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-secondary">
-          {current.header}
-        </span>
-        <span className="text-caption-1-medium text-text-primary">
-          {current.question}
-        </span>
-        {current.required === false && (
-          <span className="text-caption-1-regular text-text-tertiary">{t("chat.questionOptional")}</span>
-        )}
-        {current.multiSelect && (
-          <span className="text-caption-1-regular text-text-tertiary">
-            {t("chat.questionMultiTag")}
-          </span>
-        )}
-        {questions.length > 1 && (
-          <QuestionPager
-            page={Math.min(page, questions.length - 1)}
-            total={questions.length}
-            onPrev={() => setPage((p) => (p - 1 + questions.length) % questions.length)}
-            onNext={() => setPage((p) => (p + 1) % questions.length)}
-          />
-        )}
-      </div>
+      <QuestionHeading current={current} questions={questions} page={page} setPage={setPage} />
       <QuestionOptions
         question={current}
         rootRef={rootRef}
@@ -491,7 +506,7 @@ export function QuestionRecord({ message }: { message: Message }) {
   if (permission) {
     const label = {
       pending: "chat.questionWaiting",
-      answered: "chat.toolPermissionAllowed",
+      answered: permission.scope === "turn" ? "chat.toolPermissionAllowedTurn" : "chat.toolPermissionAllowed",
       dismissed: "chat.toolPermissionDenied",
       cancelled: "chat.questionCancelled",
     } as const;

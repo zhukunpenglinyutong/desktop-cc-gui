@@ -1,5 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import i18n from "@/lib/i18n";
 import { listenEngineEvents } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore, type QueuedMessage } from "./store";
@@ -94,6 +96,7 @@ describe("editing queued messages", () => {
     useChatStore.setState({
       active: tab,
       activeEngine: tab.engine,
+      permission: "auto",
       engines: [],
       drafts: {},
       openTabs: [tab, other],
@@ -334,6 +337,86 @@ describe("editing queued messages", () => {
     }
     expect(await sent(1)).toMatchObject({ ...tab, prompt: "B" });
     expect(queue().map(item => item.text)).toEqual(["C"]);
+  });
+
+  it.each(["permission", "close", "reopen", "focus"])(
+    "rechecks the source of the edited images after a delayed beforeTurn hook (%s)", async action => {
+      const get = useChatStore.getState;
+      get().setPermission("bypass");
+      const id = waitForHeadEdit();
+      const gate = Promise.withResolvers<void>();
+      const beforeTurn = vi.fn(() => gate.promise);
+      const dispose = registerTurnHooks("test.queue-before-turn", { beforeTurn });
+      try {
+        get().finishQueuedEdit(id, true, key);
+        await vi.waitFor(() => expect(beforeTurn).toHaveBeenCalledOnce());
+        if (action === "permission") get().setPermission("manual");
+        else if (action === "focus") get().focusTab(other.engine, other.sessionId, other.workspacePath);
+        else {
+          get().closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+          if (action === "reopen") await get().selectSession(tab.engine, tab.sessionId, tab.workspacePath);
+        }
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+      } finally {
+        gate.resolve();
+        await nextTask();
+        dispose();
+      }
+      if (action === "focus") {
+        expect(await sent(1)).toMatchObject({ ...tab, prompt: "A2", permission: "bypass", imagePaths: ["a.png"] });
+        expect(queue()).toHaveLength(0);
+        return;
+      }
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(queue()).toMatchObject([{ id, text: "A2", images: ["a.png"], manualOnly: true }]);
+      expect(get().bySession[key].streaming).toBe(false);
+      expect(get().bySession[key].messages.some(row => row.text === "A2")).toBe(false);
+      if (action === "permission") expect(get().bySession[key].error).toBe(i18n.t("chat.queuePaused"));
+    },
+  );
+
+  it.each([false, true])("shows a pause when permissions change while loading a preset (edited: %s)", async edited => {
+    const get = useChatStore.getState;
+    get().setPermission("bypass");
+    get().clearQueue(key);
+    get().queueMessage("A", ["a.png"]);
+    const [target] = queue();
+    if (edited) get().editQueued(target.id, "A2", key);
+    const agent = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(agent.promise);
+    selectSelectedBot(tab.workspacePath, tab.sessionId, {
+      id: "builtin", name: "助手", source: "builtIn", avatar: { type: "emoji", value: "🤖" },
+    });
+    try {
+      finishTurn();
+      if (edited) get().finishQueuedEdit(target.id, true, key);
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce());
+      get().setPermission("manual");
+    } finally {
+      agent.resolve({ id: "builtin", name: "助手", icon: null, prompt: "测试", promptHash: "test" });
+      await nextTask();
+      clearSelectedBot(tab.workspacePath, tab.sessionId);
+    }
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queue()).toMatchObject([{ id: target.id, text: edited ? "A2" : "A", images: ["a.png"], manualOnly: true }]);
+    expect(get().bySession[key].streaming).toBe(false);
+  });
+
+  it("restores a queued prompt if its tab closes during before-turn preparation", async () => {
+    const { clearQueue, queueMessage, closeTab, focusTab } = useChatStore.getState();
+    clearQueue(key);
+    queueMessage("first queued", ["one.png"]);
+    const [first] = queue();
+    finishTurn();
+    expect(queue()).toHaveLength(0);
+    closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    focusTab(tab.engine, tab.sessionId, tab.workspacePath);
+    await nextTask();
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(queue()).toMatchObject([{ ...first, manualOnly: true }]);
+    const session = useChatStore.getState().bySession[key];
+    expect(session.streaming).toBe(false);
+    expect(session.messages.some(row => row.text === first.text)).toBe(false);
   });
 
   it("requires a manual send after the previous turn ended while the editing tab was closed", async () => {

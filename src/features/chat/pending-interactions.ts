@@ -9,6 +9,13 @@ interface PendingInteractions {
 // background update must neither rescan another tab nor retain old histories.
 const byHistory = new WeakMap<Message[], PendingInteractions>();
 
+/** Only for snapshots preserving every question and grant by reference.
+ * Don't scan for a result nobody has requested yet. */
+export function carryPendingInteractions(previous: Message[], next: Message[]) {
+  const cached = byHistory.get(previous);
+  if (cached) byHistory.set(next, cached);
+}
+
 export function pendingInteractions(messages: Message[]): PendingInteractions {
   const cached = byHistory.get(messages);
   if (cached) return cached;
@@ -22,7 +29,7 @@ export function pendingInteractions(messages: Message[]): PendingInteractions {
     }
     if (message.role !== "question" || message.question?.status !== "pending") continue;
     // The newest pending question selects the turn. Within that turn,
-    // Claude tool approvals precede ordinary questions in arrival order.
+    // Tool approvals precede ordinary questions in arrival order.
     if (!question) {
       question = { message, count: message.question.permission ? 1 : 0 };
     } else if (message.question.permission && message.question.runId === question.message.question?.runId) {

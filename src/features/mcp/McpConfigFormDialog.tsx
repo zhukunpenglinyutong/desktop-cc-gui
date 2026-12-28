@@ -6,7 +6,7 @@
  * 启停不在这张表单里：它是独立的 `mcp_set_enabled` 通道，表单不碰
  * （编辑态后端也会忽略 `enabled`，避免「改个参数」把停用状态重置）。
  */
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
@@ -87,18 +87,9 @@ function isHttpUrl(value: string): boolean {
   }
 }
 
-export function McpConfigFormDialog({
-  mode,
-  onSubmit,
-  onClose,
-}: {
-  mode: McpConfigFormMode;
-  onSubmit: (input: McpServerInput) => Promise<void>;
-  onClose: (refresh?: boolean) => void;
-}) {
+function useConfigDraft(mode: McpConfigFormMode) {
   const { t } = useTranslation();
   const isEdit = mode.kind === "edit";
-  const fieldId = useId();
   const [form, setForm] = useState<McpServerInput>(EMPTY_INPUT);
   const [argsText, setArgsText] = useState("");
   const [envText, setEnvText] = useState("");
@@ -107,8 +98,6 @@ export function McpConfigFormDialog({
   const [consentPath, setConsentPath] = useState<string | null>(null);
   const [confirmedPath, setConfirmedPath] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
   const [conflict, setConflict] = useState(false);
 
   // 确认路径后回显原始值；读取失败时不渲染表单。
@@ -151,35 +140,200 @@ export function McpConfigFormDialog({
   const argsReadOnly = form.args.some((arg) => /[\r\n]/.test(arg));
   const envReadOnly = kvNeedsRawEditor(form.env);
   const headersReadOnly = kvNeedsRawEditor(form.headers);
-  const validationError = useMemo(() => {
-    if (!form.name.trim()) return t("mcp.form.errorName");
-    if (!isEdit && !/^[a-zA-Z0-9_-]+$/.test(form.name.trim())) return t("mcp.form.nameHint");
-    if (isRemote && !isHttpUrl(form.url)) return t("mcp.form.errorUrl");
-    if (!isRemote && !form.command.trim()) return t("mcp.form.errorCommand");
-    return null;
-  }, [form.name, form.command, form.url, isEdit, isRemote, t]);
 
+  return {
+    form, patch, conflict, setConflict, loading, consentPath, setConfirmedPath, loadError,
+    isEdit, isRemote, argsReadOnly, envReadOnly, headersReadOnly,
+    argsText, setArgsText, envText, setEnvText, headersText, setHeadersText,
+  };
+}
+
+type ConfigDraft = ReturnType<typeof useConfigDraft>;
+
+function validateDraft({ form, isEdit, isRemote }: ConfigDraft) {
+  if (!form.name.trim()) return "mcp.form.errorName";
+  if (!isEdit && !/^[a-zA-Z0-9_-]+$/.test(form.name.trim())) return "mcp.form.nameHint";
+  if (isRemote && !isHttpUrl(form.url)) return "mcp.form.errorUrl";
+  if (!isRemote && !form.command.trim()) return "mcp.form.errorCommand";
+  return null;
+}
+
+function serverInput(draft: ConfigDraft): McpServerInput {
+  const { form, isEdit, isRemote, argsReadOnly, envReadOnly, headersReadOnly } = draft;
+  const { argsText, envText, headersText } = draft;
+  const args = argsReadOnly || argsText === argsToText(form.args) ? form.args : textToArgs(argsText);
+  const env = envReadOnly || envText === kvToText(form.env) ? form.env : textToKv(envText);
+  const headers = headersReadOnly || headersText === kvToText(form.headers) ? form.headers : textToKv(headersText);
+  return {
+    ...form,
+    name: isEdit ? form.name : form.name.trim(),
+    args: isRemote ? [] : args,
+    command: isRemote ? "" : form.command,
+    cwd: isRemote ? "" : form.cwd,
+    env: isRemote ? [] : env,
+    url: isRemote ? form.url : "",
+    headers: isRemote ? headers : [],
+  };
+}
+
+interface FieldProps {
+  draft: ConfigDraft;
+  mode: McpConfigFormMode;
+}
+
+function CommandFields({ draft, mode }: FieldProps) {
+  const { t } = useTranslation();
+  const fieldId = useId();
+  const { form, patch, argsReadOnly, argsText, setArgsText, envReadOnly, envText, setEnvText } = draft;
+  return (
+    <>
+      <Input
+        label={t("mcp.form.command")}
+        placeholder="npx / uvx / node …"
+        value={form.command}
+        onChange={(value) => patch({ command: value })}
+      />
+      <div className="flex flex-col gap-1">
+        <label htmlFor={`${fieldId}-args`} className="text-body-2-medium text-text-secondary">
+          {t("mcp.form.args")}
+        </label>
+        <textarea
+          id={`${fieldId}-args`}
+          readOnly={argsReadOnly}
+          value={argsText}
+          onChange={(event) => setArgsText(event.target.value)}
+          placeholder={t("mcp.form.argsPlaceholder")}
+          rows={2}
+          className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
+        />
+        {argsReadOnly ? <RawEditorHint /> : null}
+      </div>
+      {mode.options.workingDirectory ? (
+        <Input
+          label={t("mcp.form.cwd")}
+          hint={t("mcp.form.cwdHint")}
+          value={form.cwd}
+          onChange={(value) => patch({ cwd: value })}
+        />
+      ) : null}
+      <div className="flex flex-col gap-1">
+        <label htmlFor={`${fieldId}-env`} className="text-body-2-medium text-text-secondary">
+          {t("mcp.form.env")}
+        </label>
+        <textarea
+          id={`${fieldId}-env`}
+          readOnly={envReadOnly}
+          value={envText}
+          onChange={(event) => setEnvText(event.target.value)}
+          placeholder={t("mcp.form.envPlaceholder")}
+          rows={3}
+          className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
+        />
+        {envReadOnly ? <RawEditorHint /> : null}
+      </div>
+    </>
+  );
+}
+
+function RemoteFields({ draft }: Pick<FieldProps, "draft">) {
+  const { t } = useTranslation();
+  const fieldId = useId();
+  const { form, patch, headersReadOnly, headersText, setHeadersText } = draft;
+  return (
+    <>
+      <Input
+        label={t("mcp.form.url")}
+        placeholder="https://…"
+        value={form.url}
+        onChange={(value) => patch({ url: value })}
+      />
+      <div className="flex flex-col gap-1">
+        <label htmlFor={`${fieldId}-headers`} className="text-body-2-medium text-text-secondary">
+          {t("mcp.form.headers")}
+        </label>
+        <textarea
+          id={`${fieldId}-headers`}
+          readOnly={headersReadOnly}
+          value={headersText}
+          onChange={(event) => setHeadersText(event.target.value)}
+          placeholder={t("mcp.form.headersPlaceholder")}
+          rows={3}
+          className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
+        />
+        {headersReadOnly ? <RawEditorHint /> : null}
+      </div>
+    </>
+  );
+}
+
+function ConfigFields({ draft, mode, error }: FieldProps & { error: string | null }) {
+  const { t } = useTranslation();
+  const { form, patch, isEdit, isRemote, conflict } = draft;
+  const fieldId = useId();
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
+      <Input
+        label={t("mcp.form.name")}
+        value={form.name}
+        isDisabled={isEdit}
+        hint={isEdit ? t("mcp.form.nameLocked") : t("mcp.form.nameHint")}
+        onChange={(value) => patch({ name: value })}
+      />
+      <div className="flex flex-col gap-1">
+        <span id={`${fieldId}-transport`} className="text-body-2-medium text-text-secondary">
+          {t("mcp.form.transportLabel")}
+        </span>
+        <Select
+          aria-labelledby={`${fieldId}-transport`}
+          selectedKey={form.transport}
+          onSelectionChange={(key) => {
+            if (key != null) patch({ transport: String(key) as McpServerInput["transport"] });
+          }}
+        >
+          {mode.options.transports.map((kind) => (
+            <SelectItem key={kind} id={kind}>
+              {t(`mcp.form.transport.${kind}`)}
+            </SelectItem>
+          ))}
+        </Select>
+      </div>
+      {isRemote ? <RemoteFields draft={draft} /> : <CommandFields draft={draft} mode={mode} />}
+      {!isEdit && mode.options.enabledOnCreate ? (
+        <Checkbox isSelected={form.enabled} onChange={(enabled) => patch({ enabled })}>
+          {t("mcp.form.enabledOnCreate")}
+        </Checkbox>
+      ) : null}
+      {!isEdit && !mode.options.enabledOnCreate ? (
+        <p className="text-caption-1-regular text-text-secondary">{t("mcp.form.nativeEnablement")}</p>
+      ) : null}
+      {error ? (
+        <p role="status" className="text-body-2-regular text-text-error-primary">
+          {conflict ? t("mcp.form.configChanged") : error}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+function useConfigSubmission(
+  draft: ConfigDraft,
+  onSubmit: (input: McpServerInput) => Promise<void>,
+  onClose: (refresh?: boolean) => void,
+) {
+  const { t } = useTranslation();
+  const { isEdit, loading, consentPath, loadError, conflict, setConflict } = draft;
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const errorKey = validateDraft(draft);
+  const validationError = errorKey ? t(errorKey) : null;
   const close = () => onClose(conflict);
 
   const submit = async () => {
     if (validationError || loading || consentPath || loadError || conflict || submitting) return;
     setSubmitting(true);
     setSubmitError(null);
-    const args = argsReadOnly || argsText === argsToText(form.args) ? form.args : textToArgs(argsText);
-    const env = envReadOnly || envText === kvToText(form.env) ? form.env : textToKv(envText);
-    const headers = headersReadOnly || headersText === kvToText(form.headers) ? form.headers : textToKv(headersText);
-    const input: McpServerInput = {
-      ...form,
-      name: isEdit ? form.name : form.name.trim(),
-      args: isRemote ? [] : args,
-      command: isRemote ? "" : form.command,
-      cwd: isRemote ? "" : form.cwd,
-      env: isRemote ? [] : env,
-      url: isRemote ? form.url : "",
-      headers: isRemote ? headers : [],
-    };
     try {
-      await onSubmit(input);
+      await onSubmit(serverInput(draft));
       onClose();
     } catch (error: unknown) {
       setConflict(isEdit && isConfigConflict(error));
@@ -188,6 +342,22 @@ export function McpConfigFormDialog({
       setSubmitting(false);
     }
   };
+  return { submitting, submitError, validationError, submit, close };
+}
+
+export function McpConfigFormDialog({
+  mode,
+  onSubmit,
+  onClose,
+}: {
+  mode: McpConfigFormMode;
+  onSubmit: (input: McpServerInput) => Promise<void>;
+  onClose: (refresh?: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const draft = useConfigDraft(mode);
+  const { loading, loadError, consentPath, setConfirmedPath, isEdit, conflict } = draft;
+  const { submitting, submitError, validationError, submit, close } = useConfigSubmission(draft, onSubmit, onClose);
 
   const title = mode.kind === "edit"
     ? t("mcp.form.titleEdit", { name: mode.entry.name })
@@ -221,118 +391,7 @@ export function McpConfigFormDialog({
           {conflict ? t("mcp.form.configChanged") : loadError}
         </p>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto pr-1">
-          <Input
-            label={t("mcp.form.name")}
-            value={form.name}
-            isDisabled={isEdit}
-            hint={isEdit ? t("mcp.form.nameLocked") : t("mcp.form.nameHint")}
-            onChange={(value) => patch({ name: value })}
-          />
-          <div className="flex flex-col gap-1">
-            <span id={`${fieldId}-transport`} className="text-body-2-medium text-text-secondary">
-              {t("mcp.form.transportLabel")}
-            </span>
-            <Select
-              aria-labelledby={`${fieldId}-transport`}
-              selectedKey={form.transport}
-              onSelectionChange={(key) => {
-                if (key != null) patch({ transport: String(key) as McpServerInput["transport"] });
-              }}
-            >
-              {mode.options.transports.map((kind) => (
-                <SelectItem key={kind} id={kind}>
-                  {t(`mcp.form.transport.${kind}`)}
-                </SelectItem>
-              ))}
-            </Select>
-          </div>
-          {!isRemote ? (
-            <>
-              <Input
-                label={t("mcp.form.command")}
-                placeholder="npx / uvx / node …"
-                value={form.command}
-                onChange={(value) => patch({ command: value })}
-              />
-              <div className="flex flex-col gap-1">
-                <label htmlFor={`${fieldId}-args`} className="text-body-2-medium text-text-secondary">
-                  {t("mcp.form.args")}
-                </label>
-                <textarea
-                  id={`${fieldId}-args`}
-                  readOnly={argsReadOnly}
-                  value={argsText}
-                  onChange={(event) => setArgsText(event.target.value)}
-                  placeholder={t("mcp.form.argsPlaceholder")}
-                  rows={2}
-                  className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
-                />
-                {argsReadOnly ? <RawEditorHint /> : null}
-              </div>
-              {mode.options.workingDirectory ? (
-                <Input
-                  label={t("mcp.form.cwd")}
-                  hint={t("mcp.form.cwdHint")}
-                  value={form.cwd}
-                  onChange={(value) => patch({ cwd: value })}
-                />
-              ) : null}
-              <div className="flex flex-col gap-1">
-                <label htmlFor={`${fieldId}-env`} className="text-body-2-medium text-text-secondary">
-                  {t("mcp.form.env")}
-                </label>
-                <textarea
-                  id={`${fieldId}-env`}
-                  readOnly={envReadOnly}
-                  value={envText}
-                  onChange={(event) => setEnvText(event.target.value)}
-                  placeholder={t("mcp.form.envPlaceholder")}
-                  rows={3}
-                  className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
-                />
-                {envReadOnly ? <RawEditorHint /> : null}
-              </div>
-            </>
-          ) : (
-            <>
-              <Input
-                label={t("mcp.form.url")}
-                placeholder="https://…"
-                value={form.url}
-                onChange={(value) => patch({ url: value })}
-              />
-              <div className="flex flex-col gap-1">
-                <label htmlFor={`${fieldId}-headers`} className="text-body-2-medium text-text-secondary">
-                  {t("mcp.form.headers")}
-                </label>
-                <textarea
-                  id={`${fieldId}-headers`}
-                  readOnly={headersReadOnly}
-                  value={headersText}
-                  onChange={(event) => setHeadersText(event.target.value)}
-                  placeholder={t("mcp.form.headersPlaceholder")}
-                  rows={3}
-                  className="w-full rounded-lg border border-border-primary bg-background-primary-default px-3 py-2 font-mono text-body-2-regular text-text-primary outline-none focus:border-border-brand"
-                />
-                {headersReadOnly ? <RawEditorHint /> : null}
-              </div>
-            </>
-          )}
-          {!isEdit && mode.options.enabledOnCreate ? (
-            <Checkbox isSelected={form.enabled} onChange={(enabled) => patch({ enabled })}>
-              {t("mcp.form.enabledOnCreate")}
-            </Checkbox>
-          ) : null}
-          {!isEdit && !mode.options.enabledOnCreate ? (
-            <p className="text-caption-1-regular text-text-secondary">{t("mcp.form.nativeEnablement")}</p>
-          ) : null}
-          {submitError || validationError ? (
-            <p role="status" className="text-body-2-regular text-text-error-primary">
-              {conflict ? t("mcp.form.configChanged") : submitError ?? validationError}
-            </p>
-          ) : null}
-        </div>
+        <ConfigFields draft={draft} mode={mode} error={submitError ?? validationError} />
       )}
       <div className="mt-4 flex items-center justify-between gap-2">
         <span className="text-caption-1-regular text-text-tertiary">

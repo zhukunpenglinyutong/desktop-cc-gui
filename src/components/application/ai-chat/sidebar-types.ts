@@ -6,7 +6,8 @@ export interface AiChatThread {
   /** CLI engine id — brand mark rendered left of the label. */
   engine?: string;
   /** Relative-time chip (e.g. "34m"). */
-  time: string;
+  /** Format timestamps only for visible rows. Static callers can supply a label. */
+  time: number | string | null;
   isSelected?: boolean;
   pinned?: boolean;
   /** A turn is streaming in this session — breathing blue dot unless retrying. */
@@ -49,6 +50,7 @@ export interface AiChatRepo {
 export interface AiChatWorktreeMeta {
   branch: string;
   prNumber?: number;
+  prTitle?: string;
 }
 
 /** A workspace group section (工作区二级分类): named groups render with a

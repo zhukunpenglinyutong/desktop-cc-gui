@@ -148,6 +148,50 @@ fn build_shell_command(shell: &str, cwd: &std::path::Path) -> CommandBuilder {
     cmd
 }
 
+/// Keep an incomplete code point between reads. Invalid bytes must not
+/// discard the rest of the chunk (including a following valid character).
+fn emit_decoded(pending: &mut Vec<u8>, emit: &mut impl FnMut(String)) {
+    loop {
+        match std::str::from_utf8(&pending) {
+            Ok(decoded) => {
+                emit(decoded.to_string());
+                pending.clear();
+                break;
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    emit(String::from_utf8_lossy(&pending[..valid_up_to]).into_owned());
+                    pending.drain(..valid_up_to);
+                }
+                // Incomplete trailing sequence: wait for more bytes.
+                if error.error_len().is_none() {
+                    break;
+                }
+                // Invalid bytes: drop them and resync.
+                let invalid_len = error.error_len().unwrap_or(1);
+                pending.drain(..invalid_len.min(pending.len()));
+            }
+        }
+    }
+}
+
+fn pump_output(reader: &mut dyn Read, mut emit: impl FnMut(String)) -> std::io::Result<()> {
+    let mut buffer = [0u8; 8192];
+    let mut pending = Vec::new();
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                pending.extend_from_slice(&buffer[..count]);
+                emit_decoded(&mut pending, &mut emit);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// Blocking PTY reads run on their own thread; decoded chunks go to the
 /// batching sink. Splits only on UTF-8 boundaries so multibyte characters
 /// straddling two reads survive intact.
@@ -182,47 +226,7 @@ fn spawn_reader(
             .unwrap_or(serde_json::Value::Null);
             sink.push(payload);
         };
-        let mut buffer = [0u8; 8192];
-        let mut pending: Vec<u8> = Vec::new();
-        let mut read_failed = false;
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    pending.extend_from_slice(&buffer[..count]);
-                    loop {
-                        match std::str::from_utf8(&pending) {
-                            Ok(decoded) => {
-                                emit(decoded.to_string());
-                                pending.clear();
-                                break;
-                            }
-                            Err(error) => {
-                                let valid_up_to = error.valid_up_to();
-                                if valid_up_to > 0 {
-                                    emit(
-                                        String::from_utf8_lossy(&pending[..valid_up_to])
-                                            .into_owned(),
-                                    );
-                                    pending.drain(..valid_up_to);
-                                }
-                                // Incomplete trailing sequence: wait for more bytes.
-                                if error.error_len().is_none() {
-                                    break;
-                                }
-                                // Invalid bytes: drop them and resync.
-                                let invalid_len = error.error_len().unwrap_or(1);
-                                pending.drain(..invalid_len.min(pending.len()));
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    read_failed = true;
-                    break;
-                }
-            }
-        }
+        let read_failed = pump_output(&mut reader, emit).is_err();
         // Shell exited (or read failed): drop the session so a later write
         // fails with "not found" and the frontend respawns on demand. A read
         // FAILURE with the shell still alive is different from a clean EOF:
@@ -301,10 +305,8 @@ pub async fn terminal_open(
 
     let cmd = build_shell_command(&resolve_shell_path(), cwd_path);
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| format!("failed to spawn shell: {e}"))?;
+    // Acquire both I/O handles before launching the shell. If either
+    // fails there is no child to leak outside the session registry.
     let reader = pair
         .master
         .try_clone_reader()
@@ -313,6 +315,10 @@ pub async fn terminal_open(
         .master
         .take_writer()
         .map_err(|e| format!("failed to open pty writer: {e}"))?;
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("failed to spawn shell: {e}"))?;
 
     let session = Arc::new(TerminalSession {
         master: Mutex::new(pair.master),
@@ -327,6 +333,14 @@ pub async fn terminal_open(
             drop(sessions);
             kill_session(session).await;
             return Ok(());
+        }
+        // Other tabs may have opened while the PTY was being allocated.
+        if sessions.len() >= MAX_TERMINAL_SESSIONS {
+            drop(sessions);
+            kill_session(session).await;
+            return Err(format!(
+                "terminal session limit ({MAX_TERMINAL_SESSIONS}) reached; close one first"
+            ));
         }
         sessions.insert(id.clone(), Arc::clone(&session));
     }
@@ -411,6 +425,43 @@ pub async fn terminal_close(id: String, state: State<'_, AppState>) -> Result<()
 mod tests {
     use super::*;
 
+    #[test]
+    fn terminal_read_boundaries_preserve_utf8_and_escape_sequences() {
+        let bytes = "A中华🙂\x1b[1m回车\r\n".as_bytes();
+        for width in 1..=bytes.len() {
+            let mut pending = Vec::new();
+            let mut output = String::new();
+            for chunk in bytes.chunks(width) {
+                pending.extend_from_slice(chunk);
+                emit_decoded(&mut pending, &mut |value| output.push_str(&value));
+            }
+            assert!(pending.is_empty());
+            assert_eq!(output.as_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn interrupted_read_can_resume_before_a_real_failure() {
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        bytes[..3].copy_from_slice(b"x\xffy");
+                        Ok(3)
+                    }
+                    _ => Err(std::io::ErrorKind::BrokenPipe.into()),
+                }
+            }
+        }
+        let mut output = String::new();
+        let result = pump_output(&mut Reader(0), |s| output.push_str(&s));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(output, "xy");
+    }
+
     /// A `REG_MULTI_SZ` variable handed over by portable-pty keeps its NUL
     /// separators; they must not reach CreateProcessW (#1626).
     #[test]
@@ -428,7 +479,10 @@ mod tests {
     fn normalize_env_value_leaves_ordinary_values_alone() {
         assert_eq!(normalize_env_value("C:\\a;C:\\b"), "C:\\a;C:\\b");
         assert_eq!(normalize_env_value(""), "");
-        assert_eq!(normalize_env_value("%USERPROFILE%\\bin"), "%USERPROFILE%\\bin");
+        assert_eq!(
+            normalize_env_value("%USERPROFILE%\\bin"),
+            "%USERPROFILE%\\bin"
+        );
     }
 
     /// The real spawn path: a command carrying a NUL-separated value must

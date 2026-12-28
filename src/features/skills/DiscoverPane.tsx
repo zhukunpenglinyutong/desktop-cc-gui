@@ -14,12 +14,12 @@ import { Input } from "@/components/base/input/input";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
 import { ModalShell } from "@/components/dialogs";
 import { ActionFeedbackIcon, useActionFeedback, type ActionFeedback } from "@/components/base/action-feedback";
-import { FeedbackLine, type Feedback } from "./components";
+import { skillErrorText, useSkillFeedback } from "./useSkillFeedback";
+import { FeedbackLine } from "./components";
 import { SkillDiscoverDialog } from "./SkillDiscoverDialog";
-import { useSkillDiscovery } from "./useSkillDiscovery";
+import { type BrowseMode, useSkillDiscovery } from "./useSkillDiscovery";
+import { summarizeTargetResults } from "./utils";
 import type { DiscoveredSkill } from "./types";
-
-type BrowseMode = "popular" | "repos";
 
 function DiscoverRow({
   skill,
@@ -220,7 +220,7 @@ function DiscoverResults({
   listed,
   busy,
   isSearch,
-  installingKey,
+  installingKeys,
   installedKeys,
   onOpen,
   onInstall,
@@ -228,7 +228,7 @@ function DiscoverResults({
   listed: DiscoveredSkill[];
   busy: boolean;
   isSearch: boolean;
-  installingKey: string | null;
+  installingKeys: ReadonlySet<string>;
   installedKeys: ReadonlySet<string>;
   onOpen: (skill: DiscoveredSkill) => void;
   onInstall: (skill: DiscoveredSkill) => void;
@@ -252,7 +252,7 @@ function DiscoverResults({
         <DiscoverRow
           key={skill.key}
           skill={skill}
-          busy={installingKey === skill.key}
+          busy={installingKeys.has(skill.key)}
           installed={installedKeys.has(skill.key)}
           onOpen={() => onOpen(skill)}
           onInstall={() => onInstall(skill)}
@@ -262,10 +262,10 @@ function DiscoverResults({
   );
 }
 
-export function DiscoverPane() {
+function useDiscoverPane() {
   const { t } = useTranslation();
-  const discovery = useSkillDiscovery(true);
   const [mode, setMode] = useState<BrowseMode>("popular");
+  const discovery = useSkillDiscovery(true, mode);
   /** Keys installed from this pane (session-local): the row flips to 已安装
    *  instead of inviting a second install. A full list refresh happens in
    *  the 我的 Skills tab. */
@@ -273,26 +273,23 @@ export function DiscoverPane() {
   /** 详情弹窗选中的条目：从当前列表派生，列表换了（搜索 / 切模式）自动关。 */
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const [reposOpen, setReposOpen] = useState(false);
-  const [feedback, setFeedback] = useState<Feedback>(null);
+  const { feedback, flash } = useSkillFeedback();
   const repoRefresh = useActionFeedback({ spin: true });
   const discoverRefresh = useActionFeedback({ spin: true });
 
-  const flash = (next: Feedback, ttlMs = 4000) => {
-    setFeedback(next);
-    if (ttlMs > 0) {
-      window.setTimeout(() => {
-        setFeedback((current) => (current === next ? null : current));
-      }, ttlMs);
-    }
-  };
-
   const install = async (skill: DiscoveredSkill) => {
     try {
-      await discovery.install(skill, ["claude", "codex"]);
+      const result = await discovery.install(skill, ["claude", "codex"]);
       setInstalledKeys((previous) => new Set(previous).add(skill.key));
+      const { failed } = summarizeTargetResults(result.targetResults);
+      if (failed.length) {
+        const targets = failed.map(({ target }) => target).join(", ");
+        flash({ tone: "error", text: t("skills.feedback.syncedPartial", { name: skill.name, failed: targets }) }, 0);
+        return;
+      }
       flash({ tone: "success", text: t("skills.feedback.installed", { name: skill.name }) });
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -339,9 +336,24 @@ export function DiscoverPane() {
   };
 
   const clearSearch = () => {
+    setMode("popular");
     discovery.setQuery("");
     void discovery.loadPopular(false);
   };
+
+  return {
+    discovery, mode, setMode, installedKeys, setDetailKey, reposOpen, setReposOpen,
+    feedback, repoRefresh, discoverRefresh, install, listed, isSearch, busy, error,
+    detailSkill, runSearch, refresh, scan, clearSearch,
+  };
+}
+
+export function DiscoverPane() {
+  const {
+    discovery, mode, setMode, installedKeys, setDetailKey, reposOpen, setReposOpen,
+    feedback, repoRefresh, discoverRefresh, install, listed, isSearch, busy, error,
+    detailSkill, runSearch, refresh, scan, clearSearch,
+  } = useDiscoverPane();
 
   return (
     <div className="flex w-full flex-col gap-3">
@@ -386,7 +398,7 @@ export function DiscoverPane() {
         listed={listed}
         busy={busy}
         isSearch={isSearch}
-        installingKey={discovery.installingKey}
+        installingKeys={discovery.installingKeys}
         installedKeys={installedKeys}
         onOpen={(skill) => setDetailKey(skill.key)}
         onInstall={(skill) => void install(skill)}
@@ -396,7 +408,7 @@ export function DiscoverPane() {
         <SkillDiscoverDialog
           skill={detailSkill}
           installed={installedKeys.has(detailSkill.key)}
-          busy={discovery.installingKey === detailSkill.key}
+          busy={discovery.installingKeys.has(detailSkill.key)}
           onInstall={() => void install(detailSkill)}
           onClose={() => setDetailKey(null)}
         />
@@ -419,20 +431,7 @@ export function DiscoverPane() {
   );
 }
 
-function RepoDialog({
-  repos,
-  loading,
-  onClose,
-  onAdd,
-  onRemove,
-}: {
-  repos: { owner: string; name: string; branch: string; enabled: boolean }[];
-  loading: boolean;
-  onClose: () => void;
-  onAdd: (repo: { owner: string; name: string; branch: string }) => Promise<void>;
-  onRemove: (owner: string, name: string) => Promise<void>;
-}) {
-  const { t } = useTranslation();
+function useRepoForm(onAdd: (repo: { owner: string; name: string; branch: string }) => Promise<void>) {
   const [owner, setOwner] = useState("");
   const [name, setName] = useState("");
   const [branch, setBranch] = useState("main");
@@ -453,6 +452,25 @@ function RepoDialog({
       setBusy(false);
     }
   };
+
+  return { owner, setOwner, name, setName, branch, setBranch, error, busy, add };
+}
+
+function RepoDialog({
+  repos,
+  loading,
+  onClose,
+  onAdd,
+  onRemove,
+}: {
+  repos: { owner: string; name: string; branch: string; enabled: boolean }[];
+  loading: boolean;
+  onClose: () => void;
+  onAdd: (repo: { owner: string; name: string; branch: string }) => Promise<void>;
+  onRemove: (owner: string, name: string) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const { owner, setOwner, name, setName, branch, setBranch, error, busy, add } = useRepoForm(onAdd);
 
   return (
     <ModalShell

@@ -262,6 +262,47 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     );
   }
 
+  it("drops an unconfirmed commit plan and recomputes selection when the repository changes", () => {
+    const render = (repoPath: string) =>
+      act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath={repoPath} />));
+    useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: { ...statusByWorkspace, "/repo/nested": statusByWorkspace["/repo"] },
+    }));
+    render("/repo");
+    const staged = () => container.querySelector<HTMLInputElement>('input[aria-label="staged-root.ts"]')!;
+    const unstaged = () => container.querySelector<HTMLInputElement>('input[aria-label="new-file.ts"]')!;
+    act(() => staged().click());
+    act(() => unstaged().click());
+    typeCommitMessage("only in the parent repository");
+    clickCommitButton();
+    expect(commitDialogButtons()).toHaveLength(2);
+
+    render("/repo/nested");
+    expect(commitDialogButtons()).toHaveLength(0);
+    expect(staged().checked).toBe(true);
+    expect(unstaged().checked).toBe(false);
+    render("/repo");
+    expect(commitDialogButtons()).toHaveLength(0);
+    expect(container.querySelector("textarea")!.value).toBe("only in the parent repository");
+    expect(useGitStore.getState().commit).not.toHaveBeenCalled();
+    expect(useGitStore.getState().unstage).not.toHaveBeenCalled();
+    expect(useGitStore.getState().stage).not.toHaveBeenCalled();
+  });
+
+  it.each(["next draft", "first commit\n\n"])("keeps the edited draft %j when a previous commit finishes", async (draft) => {
+    let finish!: (hash: string) => void;
+    vi.mocked(useGitStore.getState().commit).mockReturnValueOnce(
+      new Promise((resolve) => { finish = resolve; }),
+    );
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    typeCommitMessage("  first commit");
+    clickCommitButton();
+    expect(useGitStore.getState().commit).toHaveBeenCalledWith("/repo", "first commit");
+    typeCommitMessage(draft);
+    await act(async () => finish("123"));
+    expect(container.querySelector("textarea")!.value).toBe(draft);
+  });
+
   it("asks for confirmation before unstaging staged-but-unselected files", async () => {
     act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
 

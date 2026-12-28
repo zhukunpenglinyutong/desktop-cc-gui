@@ -1,38 +1,15 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import "./chat-observer-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
+import { beforeEach, describe, expect, it } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import {
-  handleEngineEvents,
-  settleOrphanedRuns,
-  type EngineEventDeps,
-} from "./store/engine-events";
+import { handleEngineEvents, settleOrphanedRuns } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
-
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
+import { EMPTY_SESSION } from "./store/stream";
 
 const KEY = sessionKey("claude", "s-1", "/tmp/ws");
 let runCounter = 0;
 let runId: string;
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function ev(
   kind: "retry" | "delta" | "done" | "error" | "warn",
@@ -54,13 +31,7 @@ const retry = (seq: number, attempt: number, max = 10, eventRunId = runId) =>
 describe("provider retry progress", () => {
   beforeEach(() => {
     runId = `retry-progress-${++runCounter}`;
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
+    resetTurn({
       retryingByKey: {},
       bySession: {
         [KEY]: {

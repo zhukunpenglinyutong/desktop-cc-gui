@@ -120,7 +120,9 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                 <div className="flex items-center gap-2 text-caption-1-medium">
                   <span className="mr-auto text-text-secondary">
                     #{position} {item.images.length > 0 && t("chat.queueImages", { count: item.images.length })}
-                    {item.waitingForEdit && <span role="status"> {t("chat.queueWaiting")}</span>}
+                    {(item.manualOnly || item.waitingForEdit) && (
+                      <span role="status"> {t(item.manualOnly ? "chat.queuePaused" : "chat.queueWaiting")}</span>
+                    )}
                   </span>
                   <button type="button" className={REORDER_BUTTON} aria-label={t("chat.queueRemove")}
                     title={t("chat.queueRemove")} onClick={() => onRemove(item.id)}>
@@ -144,13 +146,14 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
               <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-button-primary text-caption-2-medium text-text-white">
                 {position}
               </span>
+              <div className="flex min-w-0 items-center">
+                {item.computerUse && <strong className="mr-2 shrink-0">{t("chat.queueComputerUse")}</strong>}
               <span
                 className="min-w-0 truncate text-body-regular text-text-primary"
                 title={item.text}
                 aria-label={item.text}
               >
                 {item.manualOnly && <span className="mr-2 text-text-secondary">{t("chat.queuePaused")}</span>}
-                {item.computerUse && <strong className="mr-2">{t("chat.queueComputerUse")}</strong>}
                 {item.images.length > 0 && (
                   <span
                     className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
@@ -162,6 +165,7 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                 )}
                 {preview(item.text)}
               </span>
+              </div>
               <span className="flex shrink-0 items-center gap-0.5">
                 {onEdit && onFinishEdit && !editing && (
                   <button type="button" className={REORDER_BUTTON} aria-label={t("chat.queueEdit")}

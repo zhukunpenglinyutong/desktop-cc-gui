@@ -21,6 +21,8 @@ import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
 import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
+import { useChatStore } from "@/features/chat/store";
+import { isCompressedCodexSession } from "@/lib/session-file";
 import { isWeb } from "@/lib/platform";
 
 export interface ThreadMenuState {
@@ -54,12 +56,14 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
 function buildHostSections({
   threadId,
   isDraft,
+  compressed,
   t,
   onThreadAction,
   onCopyId,
 }: {
   threadId: string;
   isDraft: boolean;
+  compressed: boolean;
   t: TFunction;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
@@ -111,6 +115,8 @@ function buildHostSections({
     if (parseThreadTarget(threadId)?.engine !== "agy") {
       actions.push({
         id: "edit-session",
+        disabled: compressed,
+        title: compressed ? t("chat.sessionEditCompressed") : undefined,
         label: t("chat.editSession"),
         icon: <FilePenLine className="size-4" aria-hidden />,
         onSelect: () => onThreadAction(threadId, "edit"),
@@ -204,7 +210,13 @@ export function ThreadContextMenu({
   const pluginDefs = useRegistry(sessionMenuRegistry);
   const isDraft = menu.threadId.startsWith("new:");
 
+  const compressed = useChatStore((state) =>
+    state.sessions.some((session) =>
+      "codex/" + session.sessionId === menu.threadId && isCompressedCodexSession(session),
+    ),
+  );
   const hostSections = buildHostSections({
+    compressed,
     threadId: menu.threadId,
     isDraft,
     t,

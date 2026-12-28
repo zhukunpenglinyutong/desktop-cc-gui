@@ -63,6 +63,21 @@ describe("PluginScreenshotCarousel", () => {
     });
   }
 
+  it("steps from the clamped selection and retries a replaced failed image", async () => {
+    const view = await render(<PluginScreenshotCarousel images={[...SHOTS, "third.png"]} name="Demo" />);
+    const previous = () => buttonByLabel(view, i18n.t("plugins.hub.screenshotPrev")).click();
+    act(previous);
+    expect(view.querySelector("img")!.getAttribute("src")).toBe("third.png");
+    act(() => root!.render(<PluginScreenshotCarousel images={SHOTS} name="Demo" />));
+    expect(view.querySelector("img")!.getAttribute("src")).toBe(SHOTS[1]);
+    act(previous);
+    expect(view.querySelector("img")!.getAttribute("src")).toBe(SHOTS[0]);
+    act(() => { view.querySelector("img")!.dispatchEvent(new Event("error")); });
+    expect(view.querySelector("img")).toBeNull();
+    act(() => root!.render(<PluginScreenshotCarousel images={["replacement.png", SHOTS[1]]} name="Demo" />));
+    expect(view.querySelector("img")!.getAttribute("src")).toBe("replacement.png");
+  });
+
   it("closes the zoomed screenshot from the X", async () => {
     const view = await render(<PluginScreenshotCarousel images={SHOTS} name="React Doctor" />);
     await openLightbox(view);

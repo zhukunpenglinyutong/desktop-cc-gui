@@ -163,16 +163,7 @@ const MarkdownDocument = memo(function MarkdownDocument({
   );
 });
 
-export function MarkdownPreview({
-  path,
-  draft,
-  remote = false,
-  active = true,
-  searchOpen = false,
-  onSearchOpenChange,
-  bindSearchShortcut = false,
-  onScrollNode,
-}: {
+interface MarkdownPreviewProps {
   path: string;
   draft: string;
   /** Whether *this body* came from the remote reader — not whether the path is
@@ -195,32 +186,18 @@ export function MarkdownPreview({
   /** Receives the scroll container so the files layer can remember offsets;
    *  dialogs omit it. */
   onScrollNode?: (node: HTMLDivElement | null) => void;
-}) {
-  const { t } = useTranslation();
+}
+
+function useDeferredMarkdown(path: string, remote: boolean, draft: string) {
   // Preview parses a deferred copy of the draft: re-parsing the whole
   // document per keystroke would jank typing.
   const body = useMemo(() => ({ path, remote, draft }), [path, remote, draft]);
   const deferred = useDeferredValue(body);
   // Never resolve a previous body using the new document's path or origin.
-  const deferredDraft = deferred.path === path && deferred.remote === remote ? deferred.draft : draft;
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const setScrollNode = useCallback((node: HTMLDivElement | null) => {
-    scrollRef.current = node;
-    onScrollNode?.(node);
-  }, [onScrollNode]);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const [query, setQuery] = useState("");
-  const [cursor, setCursor] = useState(0);
-  const [matchCount, setMatchCount] = useState(0);
-  const [caseSensitive, setCaseSensitive] = useState(false);
-  const [wholeWord, setWholeWord] = useState(false);
-  const [useRegex, setUseRegex] = useState(false);
-  const rangesRef = useRef<Range[]>([]);
-  // Highlights live in a global registry: only clear them when this preview
-  // actually painted, so a hidden/new preview can't wipe a sibling's search.
-  const paintedRef = useRef(false);
+  return deferred.path === path && deferred.remote === remote ? deferred.draft : draft;
+}
 
+function usePreviewRenderers(path: string, remote: boolean) {
   const components = useMemo<Components>(
     () => ({
       // Both src and srcSet have already been resolved and filtered.
@@ -284,7 +261,12 @@ export function MarkdownPreview({
   // Stable per file: Streamdown keys its parse cache on plugin identity, and a
   // fresh resolver closure per render would throw that cache away.
   const rehypePlugins = useMemo(() => previewRehypePlugins(path, remote), [path, remote]);
-  const translations = useMemo<Partial<StreamdownTranslations>>(
+  return { components, rehypePlugins };
+}
+
+function usePreviewTranslations() {
+  const { t } = useTranslation();
+  return useMemo<Partial<StreamdownTranslations>>(
     () => ({
       close: t("files.markdown.close"),
       copied: t("files.markdown.copied"),
@@ -311,7 +293,14 @@ export function MarkdownPreview({
     }),
     [t],
   );
+}
 
+function usePreviewSearchShortcut(
+  searchOpen: boolean,
+  bindSearchShortcut: boolean,
+  onSearchOpenChange: MarkdownPreviewProps["onSearchOpenChange"],
+) {
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   // ⌘F toggles the find bar (the shared "chatSearch" action is the one
   // content-search binding). Only the visible file tab registers, so the key
   // never opens a search bar on an invisible preview.
@@ -333,6 +322,36 @@ export function MarkdownPreview({
     });
     return () => cancelAnimationFrame(raf);
   }, [searchOpen]);
+  return searchInputRef;
+}
+
+function usePreviewNodes(onScrollNode: MarkdownPreviewProps["onScrollNode"]) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const setScrollNode = useCallback((node: HTMLDivElement | null) => {
+    scrollRef.current = node;
+    onScrollNode?.(node);
+  }, [onScrollNode]);
+  return { scrollRef, contentRef, setScrollNode };
+}
+
+function useSearchHighlights(
+  { scrollRef, contentRef }: ReturnType<typeof usePreviewNodes>,
+  { searchOpen, active, deferredDraft, query, cursor, caseSensitive, wholeWord, useRegex }: {
+    searchOpen: boolean;
+    active: boolean;
+    deferredDraft: string;
+    query: string;
+    cursor: number;
+    caseSensitive: boolean;
+    wholeWord: boolean;
+    useRegex: boolean;
+  },
+) {
+  const [matchCount, setMatchCount] = useState(0);
+  // Highlights live in a global registry: only clear them when this preview
+  // actually painted, so a hidden/new preview can't wipe a sibling's search.
+  const paintedRef = useRef(false);
 
   // Recompute matches on query/content/cursor changes; the MutationObserver
   // picks up content Streamdown renders late (mermaid diagrams, lazy nodes)
@@ -340,7 +359,6 @@ export function MarkdownPreview({
   useEffect(() => {
     const root = contentRef.current;
     if (!searchOpen || !active || !root || !query.trim()) {
-      rangesRef.current = [];
       setMatchCount(0);
       if (paintedRef.current) {
         paintedRef.current = false;
@@ -357,7 +375,6 @@ export function MarkdownPreview({
           wholeWord,
           regexp: useRegex,
         });
-        rangesRef.current = ranges;
         setMatchCount(ranges.length);
         const index = ranges.length > 0 ? Math.min(cursor, ranges.length - 1) : 0;
         paintMarkdownSearchHighlights(ranges, index);
@@ -372,7 +389,7 @@ export function MarkdownPreview({
       cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [searchOpen, active, query, cursor, caseSensitive, wholeWord, useRegex, deferredDraft]);
+  }, [searchOpen, active, query, cursor, caseSensitive, wholeWord, useRegex, deferredDraft, contentRef, scrollRef]);
   // Drop this preview's highlights on unmount.
   useEffect(
     () => () => {
@@ -382,7 +399,24 @@ export function MarkdownPreview({
     },
     [],
   );
+  return matchCount;
+}
 
+function usePreviewSearch(
+  nodes: ReturnType<typeof usePreviewNodes>,
+  searchOpen: boolean,
+  active: boolean,
+  deferredDraft: string,
+) {
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [useRegex, setUseRegex] = useState(false);
+  const matchCount = useSearchHighlights(nodes, {
+    searchOpen, active, deferredDraft,
+    query, cursor, caseSensitive, wholeWord, useRegex,
+  });
   const safeCursor = matchCount > 0 ? Math.min(cursor, matchCount - 1) : 0;
   const handleQueryChange = (value: string) => {
     setQuery(value);
@@ -407,24 +441,48 @@ export function MarkdownPreview({
     if (matchCount > 0) setCursor((safeCursor - 1 + matchCount) % matchCount);
   };
 
+  return {
+    query,
+    onQueryChange: handleQueryChange,
+    caseSensitive,
+    onCaseSensitiveChange: handleCaseSensitiveChange,
+    wholeWord,
+    onWholeWordChange: handleWholeWordChange,
+    useRegex,
+    onUseRegexChange: handleRegexChange,
+    current: matchCount > 0 ? safeCursor + 1 : 0,
+    total: matchCount,
+    onPrev: gotoPrevMatch,
+    onNext: gotoNextMatch,
+  };
+}
+
+export function MarkdownPreview({
+  path,
+  draft,
+  remote = false,
+  active = true,
+  searchOpen = false,
+  onSearchOpenChange,
+  bindSearchShortcut = false,
+  onScrollNode,
+}: MarkdownPreviewProps) {
+  const { t } = useTranslation();
+  const deferredDraft = useDeferredMarkdown(path, remote, draft);
+  const { components, rehypePlugins } = usePreviewRenderers(path, remote);
+  const translations = usePreviewTranslations();
+  const nodes = usePreviewNodes(onScrollNode);
+  const { contentRef, setScrollNode } = nodes;
+  const searchInputRef = usePreviewSearchShortcut(searchOpen, bindSearchShortcut, onSearchOpenChange);
+  const search = usePreviewSearch(nodes, searchOpen, active, deferredDraft);
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {searchOpen && (
         <FindOnlyPanel
           inputRef={searchInputRef}
           placeholder={t("files.markdown.searchPlaceholder")}
-          query={query}
-          onQueryChange={handleQueryChange}
-          caseSensitive={caseSensitive}
-          onCaseSensitiveChange={handleCaseSensitiveChange}
-          wholeWord={wholeWord}
-          onWholeWordChange={handleWholeWordChange}
-          useRegex={useRegex}
-          onUseRegexChange={handleRegexChange}
-          current={matchCount > 0 ? safeCursor + 1 : 0}
-          total={matchCount}
-          onPrev={gotoPrevMatch}
-          onNext={gotoNextMatch}
+          {...search}
           onClose={() => onSearchOpenChange?.(false)}
         />
       )}

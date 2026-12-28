@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Command palette IME regression</title>
+<div id="fixture"></div>
+<script>
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+  window.__TAURI_INTERNALS__ = {
+    transformCallback: () => 1,
+    unregisterCallback() {},
+    metadata: { currentWebview: { label: "main" }, currentWindow: { label: "main" } },
+    invoke: async (cmd) => cmd === "get_app_settings" ? {} : null,
+  };
+</script>
+<script type="module" src="./palette-ime.tsx"></script>
+</html>

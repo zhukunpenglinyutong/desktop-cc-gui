@@ -95,6 +95,17 @@ test("replay interleaved deltas and tool calls against large session histories",
       });
     }
   }
+  // Replayed receipts should neither rescan the transcript nor publish a new snapshot.
+  const published = store.getState();
+  const replay: number[] = [];
+  for (let i = 0; i < toolRounds; i++) {
+    const duplicates = sessions.map(id => event(id, "message", {
+      role: "tool", text: "Read", toolCallId: `call-${toolRounds - 1}`,
+      patch: true, result: `${id}-${toolRounds - 1}`,
+    }));
+    measure(replay, () => handleEngineEvents(duplicates, deps));
+  }
+  expect(store.getState()).toBe(published);
   console.log(`Node ${process.version} / ${process.platform}-${process.arch}, ${sessions.length} sessions × ${historySize} rows, 20% warm-up`);
-  console.table({ buffer: stats(buffer), flush: stats(flush), start: stats(start), result: stats(result) });
+  console.table({ buffer: stats(buffer), flush: stats(flush), start: stats(start), result: stats(result), replay: stats(replay) });
 }, 60_000);

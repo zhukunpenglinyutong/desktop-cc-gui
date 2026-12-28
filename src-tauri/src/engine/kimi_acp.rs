@@ -1,11 +1,7 @@
-use serde_json::{json, Map, Value};
-use std::sync::atomic::AtomicBool;
-
-use super::qoder_session::{
-    initialize_params, jsonrpc_id_key, jsonrpc_result_response, AcpProcess, RPC_HANDSHAKE_TIMEOUT,
-    SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
-};
+use super::acp_turn::Handshake;
+use super::qoder_session::{initialize_params, jsonrpc_id_key, jsonrpc_result_response};
 use super::{Engine, EngineEvent, SendRequest, TurnCore, TurnState};
+use serde_json::{json, Map, Value};
 
 pub(super) fn selected_model(
     model: Option<&str>,
@@ -28,7 +24,7 @@ pub(super) fn initialization() -> Value {
     params
 }
 
-async fn existing_additional_dirs(dirs: &[String]) -> Result<Vec<&str>, String> {
+pub(super) async fn existing_additional_dirs(dirs: &[String]) -> Result<Vec<&str>, String> {
     let mut existing = Vec::new();
     for dir in dirs {
         match tokio::fs::metadata(dir).await {
@@ -45,85 +41,25 @@ async fn existing_additional_dirs(dirs: &[String]) -> Result<Vec<&str>, String> 
     Ok(existing)
 }
 
-pub(super) async fn attach_session(
-    acp: &mut AcpProcess,
+pub(super) async fn configure(
+    setup: &mut Handshake<'_>,
     req: &SendRequest,
-    killed: &AtomicBool,
-) -> Result<(String, Option<String>), String> {
-    let mut params = json!({
-        "cwd": req.workspace.to_string_lossy(), "mcpServers": [],
-    });
-    let (session_id, mut config) = if let Some(session_id) = &req.session_id {
-        let mut params = params;
-        params["sessionId"] = json!(session_id);
-        let result = acp
-            .routed(
-                "session/load",
-                params,
-                SESSION_RESUME_TIMEOUT,
-                killed,
-                None,
-                &mut |_| None,
-            )
-            .await?;
-        (session_id.clone(), result)
-    } else {
-        params["additionalDirectories"] =
-            json!(existing_additional_dirs(&req.additional_dirs).await?);
-        let result = acp
-            .routed(
-                "session/new",
-                params,
-                SESSION_NEW_TIMEOUT,
-                killed,
-                None,
-                &mut |_| None,
-            )
-            .await?;
-        let session_id = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .ok_or("Kimi session handshake returned no sessionId")?
-            .to_string();
-        (session_id, result)
-    };
+    session_id: &str,
+    config: &mut Value,
+) -> Result<Option<String>, String> {
     if let Some(model) = req.model.as_deref() {
-        config = acp
-            .routed(
-                "session/set_config_option",
-                json!({"sessionId": session_id, "configId": "model", "value": model}),
-                RPC_HANDSHAKE_TIMEOUT,
-                killed,
-                None,
-                &mut |_| None,
-            )
-            .await?;
+        *config = setup.set_option(session_id, "model", model).await?;
     }
     let mut actual_effort = None;
     if let Some(effort) = req.effort.as_deref() {
-        let effort = supported_effort(effort, &config);
-        acp.routed(
-            "session/set_config_option",
-            json!({"sessionId": session_id, "configId": "thinking", "value": effort}),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
-        )
-        .await?;
+        let effort = supported_effort(effort, config);
+        setup.set_option(session_id, "thinking", effort).await?;
         actual_effort = Some(effort.to_string());
     }
-    acp.routed(
-        "session/set_mode",
-        json!({"sessionId": session_id, "modeId": mode(req.permission.as_deref())}),
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await?;
-    Ok((session_id, actual_effort))
+    setup
+        .set_mode(session_id, mode(req.permission.as_deref()))
+        .await?;
+    Ok(actual_effort)
 }
 
 fn mode(permission: Option<&str>) -> &'static str {
@@ -287,16 +223,6 @@ pub(super) fn answer_frame(context: &Value, answers: Option<&Value>) -> Result<V
         id,
         json!({"action": "accept", "content": content}),
     ))
-}
-
-pub(super) fn usage(params: &Value) -> Option<Value> {
-    let update = &params["update"];
-    if update["sessionUpdate"] != "usage_update" {
-        return None;
-    }
-    Some(
-        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
-    )
 }
 
 #[cfg(test)]
@@ -474,6 +400,7 @@ mod tests {
 
     #[test]
     fn usage_preserves_context_occupancy_and_window() {
+        use crate::engine::qoder_session::usage_update as usage;
         assert_eq!(
             usage(
                 &json!({"update": {"sessionUpdate": "usage_update", "used": 29000, "size": 262144}})
