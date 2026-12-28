@@ -218,24 +218,7 @@ async fn codebuddy_reuses_idle_process_and_restarts_after_close_or_timeout() {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let cli = bin_dir.join("codebuddy");
-    std::fs::write(&cli, r#"#!/bin/sh
-printf '%s\n' "$$" >> launches
-echo '{"type":"system","subtype":"init","session_id":"buddy-session"}'
-while IFS= read -r line; do
-    case "$line" in
-        *'"type":"user"'*)
-            case "$line" in
-                *buddy-diagnostics*) echo old-stdout; echo old-stderr >&2 ;;
-                *buddy-error*) echo current-stdout; exit 3 ;;
-            esac
-            printf '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"%s"}}}\n' "$$"
-            case "$line" in *buddy-broken*) exec 0<&- ;; esac
-            echo '{"type":"result","subtype":"success","session_id":"buddy-session"}'
-            case "$line" in *buddy-broken*) sleep 60 ;; esac
-            ;;
-    esac
-done
-"#).unwrap();
+    std::fs::write(&cli, include_str!("fixtures/codebuddy-reuse.sh")).unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let (app, events) = build_app(&home);
@@ -301,6 +284,15 @@ done
     assert_eq!(launch_count(), 6);
     send("buddy-after-broken", Some("buddy-session"), "model-b").await;
     assert_eq!(launch_count(), 7);
+    send("buddy-partial", Some("buddy-session"), "model-b").await;
+    let before_partial = launch_count();
+    send("buddy-clean", Some("buddy-session"), "model-b").await;
+    assert_eq!(launch_count(), before_partial + 1, "a partial idle line cannot belong to a new turn");
+    let new_pid = std::fs::read_to_string(&launches).unwrap();
+    let new_pid = new_pid.lines().last().unwrap();
+    assert!(events.lock().unwrap().iter().any(|event| {
+        event["runId"] == "buddy-clean" && event["kind"] == "delta" && event["data"] == new_pid
+    }));
     send("buddy-diagnostics", Some("buddy-session"), "model-b").await;
     engine::close_idle_codebuddy(app.state(), "buddy-session".into()).await.unwrap();
     send("buddy-after-idle-exit", Some("buddy-session"), "model-b").await;

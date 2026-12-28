@@ -158,6 +158,19 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalOpen).not.toHaveBeenCalled();
   });
 
+  it("does not send a startup command when its tab closed during terminal open", async () => {
+    const pending = Promise.withResolvers<void>();
+    mocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    writeLaunchScripts(WORKSPACE, [{ id: "fixture", label: "", script: "fixture" }]);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
+    act(() => useTerminalStore.getState().closeTab(WORKSPACE, id));
+    await act(async () => pending.resolve());
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+    expect(mocks.terminalClose).toHaveBeenLastCalledWith(id);
+  });
+
   it("runs the saved script in a restarted dedicated terminal tab", async () => {
     writeLaunchScripts(WORKSPACE, [{ id: "e1", label: "", script: "npm run dev" }]);
     await render();
