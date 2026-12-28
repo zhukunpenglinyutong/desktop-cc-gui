@@ -89,3 +89,59 @@ fn reinstall_replaces_old_id_or_directory_but_keeps_other_entries() {
     }
     assert_eq!(registry.skills, vec![other, installed]);
 }
+
+#[tokio::test]
+async fn promotion_failure_restores_the_previous_skill() {
+    let root = TestDir::new("failed-promotion");
+    let stage = root.path().join("stage");
+    let dest = root.path().join("managed");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("SKILL.md"), "v1").unwrap();
+    let result = stage_install(&stage, &dest, async {
+        // A successful transfer can still lose the staged directory before rename.
+        fs::remove_dir(&stage)?;
+        Ok(())
+    })
+    .await;
+    assert!(result.is_err());
+    assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "v1");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_transfer_releases_its_partial_download() {
+    let root = TestDir::new("cancel");
+    let stage = root.path().join("stage");
+    let dest = root.path().join("managed");
+    let mut transfer = Box::pin(stage_install(&stage, &dest, async {
+        fs::write(stage.join("SKILL.md"), "partial")?;
+        std::future::pending().await
+    }));
+    tokio::select! {
+        biased;
+        _ = &mut transfer => panic!("transfer settled before cancellation"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(stage.join("SKILL.md").exists());
+    drop(transfer);
+    assert!(!stage.exists());
+    assert!(!dest.exists());
+}
+
+#[tokio::test]
+async fn long_install_names_fit_during_staging_and_backup() {
+    let root = TestDir::new("long-name");
+    let name = "s".repeat(220);
+    let dest = root.path().join(&name);
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("SKILL.md"), "v1").unwrap();
+    let temp = root.path().join(staging_name());
+    stage_install(&temp, &dest, async {
+        fs::write(temp.join("SKILL.md"), "v2")?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(fs::read_to_string(dest.join("SKILL.md")).unwrap(), "v2");
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}

@@ -118,24 +118,9 @@ pub(crate) async fn run_host_turn(
     let _registry_guard =
         VirtualRunGuard::new(Arc::clone(&core.registry), core.run_id.clone(), virtual_pid);
     let result = turn_inner(&core, &mut state, &mut view, &req, &host, &killed).await;
-    // Pending questions die with the turn: settle their cards BEFORE any
-    // terminal dispatch, or the monotonic saw_done/saw_error guard in
-    // dispatch_event would drop these and leave answerable cards pointing at
-    // a settled turn.
-    for key in [
-        state.native_session_id.clone(),
-        Some(core.run_id.clone()),
-        preassigned_session_id.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for request_id in core.registry.take_questions(&key) {
-            core.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id });
-        }
-        // 停住的计划审批随运行消亡即过期（P1 收尾义务，PRD §8 防线 3）。
-        super::reader::expire_parked_plans(&core, &mut state, &key);
-    }
+    // A cancelled resume can still be waiting for a previous run with the
+    // same native session. Only the new run's own cards end here.
+    super::reader::settle_pending_cards(&core, &mut state, virtual_pid);
     if let Err(error) = result {
         core.dispatch_event(&mut state, EngineEvent::Error(error));
     }

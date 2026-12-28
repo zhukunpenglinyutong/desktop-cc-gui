@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import { SettingsCard } from "@/components/application/settings/settings-rows";
 import { errorText } from "@/lib/errors";
 import { readEditorSettings } from "./settings-write";
-import { saveAccessSettings, useAccessTask } from "./useWebAccessTask";
+import { useAccessTask } from "./useWebAccessTask";
 import { isWeb } from "@/lib/platform";
 import { WebRelayDeployCard } from "./WebRelayDeployCard";
 import { WebRelayCard } from "./WebRelayCard";
@@ -62,10 +62,6 @@ function WanControls({ onInfoRefresh }: { onInfoRefresh: () => void }) {
     setKey(key);
   }
 
-  async function saveRelayFields(url: string, key: string, isCurrent = () => relayTasks.mounted.current) {
-    await saveAccessSettings({ webRelayUrl: url || null, webRelayKey: key || null }, isCurrent);
-  }
-
   return (
     <>
       {loadError && <p role="alert" className="text-body-2-regular text-text-error-primary">{loadError}</p>}
@@ -79,7 +75,6 @@ function WanControls({ onInfoRefresh }: { onInfoRefresh: () => void }) {
               setRelayKey(key);
             }}
             relayTasks={relayTasks}
-            saveRelayFields={saveRelayFields}
           />
         </div>
         <div className="flex min-w-0 flex-1">

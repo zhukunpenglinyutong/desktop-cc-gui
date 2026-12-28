@@ -446,3 +446,56 @@ describe("compactContext and refreshSessionUsage", () => {
     expect(useChatStore.getState().bySession[key]?.compaction).toBeNull();
   });
 });
+
+describe("remote history routing", () => {
+  const session: SessionMeta = {
+    engine: "codex", sessionId: "external", workspacePath: WS, remote: true,
+    filePath: "", fileSize: 0, fileMtimeMs: 0, title: "远端", preview: "",
+    createdAt: null, updatedAt: null, messageCount: 0, pinned: false, customTitle: null,
+  };
+
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.loadSessionPage).mockClear();
+    vi.mocked(ipc.loadRemoteSessionPage).mockClear();
+    vi.mocked(ipc.deleteRemoteSession).mockClear();
+    useChatStore.setState({ sessions: [session] });
+  });
+
+  it("does not load a local transcript for an external row without a remote path", async () => {
+    await useChatStore.getState().selectSession(session.engine, session.sessionId, WS);
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(ipc.loadRemoteSessionPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession["codex/external"].messages).toEqual([]);
+  });
+
+  it("does not remove an external row or a local file when remote deletion is unavailable", async () => {
+    await useChatStore.getState().deleteSession(session.engine, session.sessionId);
+    expect(ipc.deleteSession).not.toHaveBeenCalled();
+    expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions).toEqual([session]);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
+  it("preserves the visible remote transcript when a summary-only source cannot reload", async () => {
+    const history = [{ seq: 1, role: "assistant" as const, text: "已有消息🙂", ts: null }];
+    useChatStore.setState({ bySession: { "codex/external": { ...EMPTY_SESSION, messages: history } } });
+    const onAccepted = vi.fn();
+    await useChatStore.getState().reloadSession(session, { onAccepted });
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession["codex/external"].messages).toEqual(history);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
+  it("does not switch a closed remote session usage refresh to the local history", async () => {
+    const remotePath = "/remote/history.jsonl";
+    useChatStore.setState({
+      sessions: [{ ...session, remotePath }],
+      bySession: { "codex/external": { ...EMPTY_SESSION } },
+    });
+    await useChatStore.getState().refreshSessionUsage("codex/external");
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    expect(ipc.loadRemoteSessionPage).toHaveBeenCalledWith(WS, "codex", "external", remotePath, 100, undefined);
+  });
+});

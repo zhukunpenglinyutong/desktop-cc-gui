@@ -39,6 +39,18 @@ describe("app settings cache", () => {
     expect(invoke).toHaveBeenCalledTimes(3);
   });
 
+  it("re-reads committed edits after a backend warning even before the change event", async () => {
+    const before = settings({ theme: "dark" });
+    const persisted = settings({ theme: "light" });
+    invoke.mockResolvedValueOnce(before)
+      .mockRejectedValueOnce(new Error("discarded invalid path"))
+      .mockResolvedValueOnce(persisted);
+    await ipc.getAppSettings();
+    await expect(ipc.updateAppSettings(persisted)).rejects.toThrow("discarded invalid path");
+    expect(await ipc.getAppSettings()).toBe(persisted);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
   it("an older failed read cannot evict the result of an explicit refresh", async () => {
     const old = Promise.withResolvers<never>();
     invoke.mockReturnValueOnce(old.promise).mockResolvedValueOnce(settings({ theme: "dark" }));

@@ -91,6 +91,8 @@ export interface TranslationJobError {
   reason: TranslationErrorReason;
   /** 引擎/IPC 原始报错（failed 时），用于提示的 title。 */
   detail?: string;
+  /** A list refresh can repair the summary, but never a failed README. */
+  includesReadme?: true;
 }
 
 export interface TranslationJob {
@@ -419,7 +421,7 @@ function translationTasks({ getState: get, setState: set }: TranslationApi) {
       jobs: { ...s.jobs, [key]: { controller, done, total: total ?? s.jobs[key].total } },
     }));
   };
-  const finish = (key: string, controller: AbortController, error: unknown | null): void => {
+  const finish = (key: string, controller: AbortController, error: unknown | null, includesReadme = false): void => {
     if (!owns(key, controller)) return;
     release(controller);
     set((s) => ({
@@ -427,7 +429,7 @@ function translationTasks({ getState: get, setState: set }: TranslationApi) {
       errors:
         error === null || error instanceof TranslationCancelledError
           ? s.errors
-          : { ...s.errors, [key]: errorFor(error) },
+          : { ...s.errors, [key]: includesReadme ? { ...errorFor(error), includesReadme: true } : errorFor(error) },
     }));
   };
 
@@ -503,11 +505,13 @@ async function translatePlugin(tasks: TranslationTasks, request: PluginRequest) 
   const displayRevision = tasks.reserveDisplay();
   const summaryKey = translationKey(pluginId, language);
   const controller = begin(key, 1, [summaryKey]);
+  let includesReadme = false;
   try {
     const readme = request.readme === undefined && request.loadReadme
       ? await request.loadReadme()
       : request.readme;
     if (!owns(key, controller)) return;
+    includesReadme = !!readme?.trim();
     const chunks = readme ? chunkMarkdown(readme) : [];
     if (chunks.length > 1) progress(key, controller, 0, chunks.length);
 
@@ -542,7 +546,8 @@ async function translatePlugin(tasks: TranslationTasks, request: PluginRequest) 
     savePlugin(tasks, { ...request, readme }, first, parts, displayRevision, controller);
     finish(key, controller, null);
   } catch (error) {
-    finish(key, controller, tasks.ownsSummary(summaryKey, controller) ? error : null);
+    const relevant = includesReadme || tasks.ownsSummary(summaryKey, controller);
+    finish(key, controller, relevant ? error : null, includesReadme);
   }
 }
 
@@ -573,11 +578,11 @@ function saveBatch(
       })),
       MAX_SUMMARIES,
     ),
-    // 这些插件有了新译文：之前单独翻译留下的失败标记不再适用。
-    errors: done.reduce(
-      (errors, { pluginId }) => without(errors, pluginJobKey(pluginId, language)),
-      s.errors,
-    ),
+    // A new summary resolves a row failure, not the separate README request.
+    errors: done.reduce((errors, { pluginId }) => {
+      const key = pluginJobKey(pluginId, language);
+      return errors[key]?.includesReadme ? errors : without(errors, key);
+    }, s.errors),
   }));
   persist(get());
 }

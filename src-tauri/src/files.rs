@@ -224,14 +224,37 @@ pub async fn rename_item(
     to: String,
 ) -> Result<(), String> {
     let db = Arc::clone(db.inner());
-    tauri::async_runtime::spawn_blocking(move || {
-        let src = ensure_allowed(&from, &db)?;
-        let dst = ensure_allowed(&to, &db)?;
-        std::fs::rename(&src, &dst)
-            .map_err(|e| format!("rename {} -> {}: {e}", src.display(), dst.display()))
+    tauri::async_runtime::spawn_blocking(move || rename_item_in(&db, &from, &to))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn rename_item_in(db: &crate::db::Db, from: &str, to: &str) -> Result<(), String> {
+    // A canonicalized destination can silently restore the old case or
+    // resolve an existing symlink. Check both the full path and the parent,
+    // then operate on the requested directory entry under that parent.
+    let entry = |path: &str| {
+        ensure_allowed(path, db)?;
+        let requested = Path::new(path);
+        let name = requested.file_name().ok_or("invalid rename path")?;
+        let parent = requested
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or("invalid rename path")?;
+        Ok::<_, String>(ensure_allowed(parent, db)?.join(name))
+    };
+    let src = entry(from)?;
+    let dst = entry(to)?;
+    // Never fall back to check-then-replace if a mount lacks this operation.
+    copy::rename_exclusive(&src, &dst).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists
+            || (e.kind() == std::io::ErrorKind::PermissionDenied && dst.symlink_metadata().is_ok())
+        {
+            "RENAME_TARGET_EXISTS".to_string()
+        } else {
+            format!("rename {} -> {}: {e}", src.display(), dst.display())
+        }
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 /// Move `path` to the OS trash in-process. On macOS the trash crate defaults

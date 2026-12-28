@@ -195,7 +195,7 @@ describe("translatePlugin", () => {
       .translatePlugin({ pluginId: "demo", language: "ru", summary, readme, execution });
     const state = usePluginTranslationStore.getState();
     expect(runTranslationPrompt).toHaveBeenCalledTimes(3);
-    expect(state.errors[pluginJobKey("demo", "ru")]).toEqual({ reason: "unparsable" });
+    expect(state.errors[pluginJobKey("demo", "ru")]).toEqual({ reason: "unparsable", includesReadme: true });
     expect(state.summaries).toEqual({});
     expect(state.readmes).toEqual({});
   });
@@ -377,6 +377,32 @@ describe("translateList", () => {
     expect(state.errors[pluginJobKey("demo", "ru")]).toMatchObject({ detail: "detail failed" });
     expect(state.summaries).toEqual({});
     expect(state.jobs).toEqual({});
+  });
+
+  it.each(["list", "detail"])("keeps a README failure when the %s finishes first", async (first) => {
+    const detailResult = Promise.withResolvers<string>();
+    const listResult = Promise.withResolvers<void>();
+    runTranslationPrompt.mockReturnValueOnce(detailResult.promise);
+    runTranslationPrompt.mockImplementationOnce(async (_execution, prompt: string) => {
+      await listResult.promise;
+      return echoTranslation(prompt);
+    });
+    const store = usePluginTranslationStore.getState();
+    const detail = store.translatePlugin({ pluginId: "demo", language: "ru", execution, summary, readme: "说明" });
+    const list = store.translateList({ language: "ru", execution, items: [{ pluginId: "demo", summary }] });
+    if (first === "list") {
+      listResult.resolve();
+      await list;
+    }
+    detailResult.reject(new Error("README failed"));
+    await detail;
+    listResult.resolve();
+    await list;
+    const state = usePluginTranslationStore.getState();
+    expect(state.summaries[translationKey("demo", "ru")].name).toBe("RU 插件");
+    expect(state.errors[pluginJobKey("demo", "ru")]).toMatchObject({ detail: "README failed" });
+    expect(state.jobs).toEqual({});
+    expect(state.readmes).toEqual({});
   });
 
   it("translates in batches, keeps featured copy and shows the language", async () => {

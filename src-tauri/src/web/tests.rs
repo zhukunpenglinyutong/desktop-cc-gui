@@ -2,6 +2,7 @@ use super::assets::read_scoped_file;
 use super::device_gate::{form_field, needs_unlock};
 use super::interfaces::{format_ip_label, is_tailscale};
 use super::*;
+use tokio::sync::oneshot;
 
 struct SettingsHome {
     dir: std::path::PathBuf,
@@ -174,7 +175,6 @@ fn conditional_bridge_take_never_removes_a_replacement() {
         },
         emit_id: 1,
         shutdown: None,
-        stop_watch: watch::channel(false).0,
     };
 
     *state.inner.lock() = Some(running("new-owner"));
@@ -197,7 +197,6 @@ async fn bridge_candidate_cannot_be_adopted_before_its_owner_rolls_back() {
         },
         emit_id: 1,
         shutdown: None,
-        stop_watch: watch::channel(false).0,
     });
     let owner = state.lock_transition().await;
     let contender_state = Arc::clone(&state);
@@ -587,4 +586,92 @@ fn file_route_refuses_the_app_home_reached_through_a_link() {
     );
 
     let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[tokio::test]
+async fn stop_releases_the_listener_before_a_same_port_restart() {
+    let ip = std::net::Ipv4Addr::LOCALHOST;
+    let (mut listener, port) = bind_web_listener(ip, 0).await.unwrap();
+    for _ in 0..32 {
+        let server = BridgeServer::spawn(listener, Router::new(), watch::channel(false).0);
+        tokio::task::yield_now().await;
+        server.stop().await;
+        (listener, _) = bind_web_listener(ip, port).await.unwrap();
+    }
+}
+
+#[test]
+fn custom_token_round_trips_in_the_native_bridge_url() {
+    let token = "plus+hash#amp&percent%20";
+    let url = bridge_url("127.0.0.1", 14200, token).unwrap();
+    let parsed = tauri::Url::parse(&url).unwrap();
+    assert_eq!(parsed.query_pairs().count(), 1);
+    assert_eq!(parsed.query_pairs().next().unwrap().1, token);
+    assert_eq!(parsed.fragment(), None);
+}
+
+#[tokio::test]
+async fn stop_or_reader_exit_releases_a_blocked_socket_writer() {
+    for stop_bridge in [false, true] {
+        let (shutdown, stop) = watch::channel(false);
+        let (close_reader, closed) = oneshot::channel::<()>();
+        let (entered, started) = oneshot::channel();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(1).await.unwrap();
+        let connection = tokio::spawn(drive_socket(
+            stop,
+            async move {
+                let _ = closed.await;
+            },
+            async move {
+                entered.send(()).unwrap();
+                let _ = tx.send(2).await;
+            },
+        ));
+        started.await.unwrap();
+        if stop_bridge {
+            shutdown.send(true).unwrap();
+        } else {
+            close_reader.send(()).unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(1), connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rx.is_closed());
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(rx.recv().await, None);
+    }
+}
+
+#[tokio::test]
+async fn stopping_bridge_cancels_pending_http_handlers() {
+    use tokio::io::AsyncWriteExt;
+    let (listener, port) = bind_web_listener(std::net::Ipv4Addr::LOCALHOST, 0)
+        .await
+        .unwrap();
+    let (entered, mut started) = mpsc::channel(1);
+    let router = Router::new().route(
+        "/pending",
+        post(move || async move {
+            entered.send(()).await.unwrap();
+            std::future::pending::<String>().await
+        }),
+    );
+    let server = BridgeServer::spawn(listener, router, watch::channel(false).0);
+    let mut client = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    client
+        .write_all(b"POST /pending HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    server.stop().await;
+    tokio::time::timeout(std::time::Duration::from_secs(1), started.recv())
+        .await
+        .expect("a pending handler still owns the sender after stop");
 }

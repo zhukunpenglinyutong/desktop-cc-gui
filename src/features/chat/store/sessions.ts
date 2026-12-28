@@ -12,6 +12,7 @@ import i18n from "@/lib/i18n";
 import { clearScopedContributions } from "./lifecycle";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
+import { deleteSessionHistory, sameSessionTarget } from "./session-deletion";
 import { SessionCatalog } from "./session-catalog";
 import { SessionHistory, omitKey } from "./session-history";
 import { SubagentStatusRefresh } from "./subagent-status-refresh";
@@ -225,18 +226,17 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
 }
 
 function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDeps): ChatStore["deleteSession"] {
-  return async (engine, sessionId) => {
-    // 远程(插件会话源,如 WSL 发行版内 CLI)会话没有本地 db 行,本地
-    // delete_session 只会 "session not found";走远程通道删 remotePath。
+  return async (engine, sessionId, confirmed) => {
     const meta = get().sessions.find(
       (x) => x.engine === engine && x.sessionId === sessionId,
     );
+    if (confirmed && (!meta || !sameSessionTarget(meta, confirmed))) {
+      set({ actionError: i18n.t("chat.sessionDeleteTargetChanged") });
+      return;
+    }
     try {
-      if (meta?.remote && meta.remotePath) {
-        await ipc.deleteRemoteSession(meta.workspacePath, engine, sessionId, meta.remotePath);
-      } else {
-        await ipc.deleteSession(engine, sessionId);
-      }
+      if (meta) await deleteSessionHistory(meta, i18n.t);
+      else await ipc.deleteSession(engine, sessionId); // Locally created, not yet indexed.
     } catch (error) {
       set({ actionError: errorText(error) });
       return;

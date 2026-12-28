@@ -1,5 +1,43 @@
 use super::*;
 
+#[cfg(unix)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn noisy_descendant_does_not_keep_a_finished_cli_turn_open() {
+    let _env_guard = TestEnv::preserve(ENV_LOCK.lock().unwrap());
+    // A CLI wrapper can leave a logger writing to inherited stdout after
+    // the direct child has exited. Keep the fixture finite even on failure.
+    let body = r#"echo '{"type":"system","subtype":"init","session_id":"noisy"}'
+echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"尾声🙂"}}}'
+(i=0; while [ "$i" -lt 100 ]; do echo heartbeat; i=$((i+1)); sleep 0.05; done) &
+exit 0
+"#;
+    let (app, events, run, _) = start_approval_run("noisy-descendant", body, "auto").await;
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        eventually(|| position(&events, "done")),
+    )
+    .await;
+    if settled.is_err() {
+        let _ = engine::interrupt_run(app.state::<AppState>(), run).await;
+        panic!("CLI exited but a descendant retained the turn and its registry slot");
+    }
+    assert!(settled.unwrap().is_some());
+    assert!(app
+        .state::<AppState>()
+        .processes
+        .0
+        .lock()
+        .unwrap()
+        .is_empty());
+    let events = events.lock().unwrap();
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(events
+        .iter()
+        .any(|e| e["kind"] == "delta" && e["data"] == "尾声🙂"));
+    assert!(!events.iter().any(|e| e["kind"] == "error"));
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn send_message_streams_events_end_to_end() {

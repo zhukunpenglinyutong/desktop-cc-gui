@@ -1,6 +1,7 @@
 import { ipc, type DirEntry } from "@/lib/ipc";
 import type { FileActions, FilesStore } from "./file-store-types";
 import { errorText } from "@/lib/errors";
+import { IS_MAC } from "@/lib/platform";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { nextChainDir } from "./tree-chain";
 import { useFileTreePreferencesStore } from "./tree-preferences";
@@ -69,25 +70,35 @@ export function readWorkspaceExpanded(root: string): Record<string, true> {
 /** Newest listing request per directory. list_dir runs off the main thread,
  *  so two listings of one directory (a refresh and a post-rename
  *  invalidate) can resolve out of order; only the newest may write.
- *  Cleared with each tree (root switch), which bounds it. */
-const listingSeq = new Map<string, number>();
+ *  Identity also matters when a path disappears and is recreated. */
+const listings = new Map<string, symbol>();
 // A refresh can finish before the initial read. Its retry then owns the
 // spinner, even if the superseded read finishes while that retry is pending.
 const initialLoads = new Map<string, symbol>();
+
+function retireListings(path: string) {
+  for (const owners of [listings, initialLoads]) {
+    for (const dir of owners.keys()) {
+      if (dir === path || dir.startsWith(path + "/")) owners.delete(dir);
+    }
+  }
+}
 
 /** List `path` for the tree, with Git ignore flags bounded by the tree root.
  *  Resolves null (errors included) once a newer listing of the same
  *  directory has started. */
 async function listTreeDir(path: string, root: string): Promise<DirEntry[] | null> {
-  const seq = (listingSeq.get(path) ?? 0) + 1;
-  listingSeq.set(path, seq);
-  const latest = () => listingSeq.get(path) === seq;
+  const owner = Symbol();
+  listings.set(path, owner);
+  const latest = () => listings.get(path) === owner;
   try {
     const entries = await ipc.listDir(path, { gitIgnoreRoot: root });
     return latest() ? entries : null;
   } catch (error) {
     if (!latest()) return null;
     throw error;
+  } finally {
+    if (latest()) listings.delete(path);
   }
 }
 
@@ -139,7 +150,7 @@ export const treeLoadingActions: FileActions<"setRoot" | "ensureDir"> = (set, ge
     const root = path.trim();
     if (root === get().root) return;
     treeGeneration += 1;
-    listingSeq.clear();
+    listings.clear();
     initialLoads.clear();
     if (root) {
       writeStored(FILES_ROOT_KEY, root);
@@ -261,6 +272,7 @@ export const treeExpansionActions: FileActions<
     set((s) => ({ expanded: { ...s.expanded, ...Object.fromEntries(paths.map((part) => [part, true])) } }));
     while (true) {
       await get().ensureDir(path);
+      if (generation !== treeGeneration || !get().expanded[path]) return;
       // A refresh that started meanwhile superseded this first listing and
       // may land later; list once more so the chain does not stop here.
       if (!get().children[path] && !get().dirErrors[path]) await get().ensureDir(path);
@@ -395,14 +407,39 @@ export const treeRefreshActions: FileActions<"invalidateDir" | "refreshTree"> = 
   },
 });
 
+// A deleted file can still own a dirty tab. A native no-replace rename
+// alone cannot protect that draft or a tab opened during the IPC call.
+const renameTargets = new Map<string, Promise<void>>();
+
+function targetKey(path: string) {
+  if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path)) return path.replace(/\\/g, "/").toLowerCase();
+  return IS_MAC ? path.normalize().toLowerCase() : path;
+}
+
+function atOrUnder(path: string, parent: string) {
+  return path === parent || path.startsWith(parent + "/");
+}
+
+export function renameTargetOpen(paths: string[], from: string, to: string) {
+  const target = targetKey(to);
+  return paths.some((path) => !atOrUnder(path, from) && atOrUnder(targetKey(path), target));
+}
+
+export function pendingRename(path: string) {
+  for (const [target, done] of renameTargets) {
+    if (atOrUnder(targetKey(path), target)) return done;
+  }
+}
+
 export const treeEditActions: FileActions<
-  "selectPath" | "setClipboard" | "removeTreePath" | "remapTreePath" | "openSearch" | "closeSearch"
+  "selectPath" | "setClipboard" | "removeTreePath" | "renameTreeItem" | "remapTreePath" | "openSearch" | "closeSearch"
 > = (set, get) => ({
   selectPath: (path, isDir = false) => set({ selectedPath: path, selectedIsDir: isDir }),
 
   setClipboard: (item) => set({ clipboard: item }),
 
   removeTreePath: (path) => {
+    retireListings(path);
     const prune = <T,>(map: Record<string, T>) => {
       const next: Record<string, T> = {};
       for (const [k, v] of Object.entries(map)) {
@@ -429,7 +466,24 @@ export const treeEditActions: FileActions<
     get().closeFilesUnder(path);
   },
 
+  renameTreeItem: async (from, to) => {
+    if (from === to) return;
+    if (renameTargetOpen(get().openFiles, from, to) || pendingRename(to)) throw new Error("RENAME_TARGET_EXISTS");
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const key = targetKey(to);
+    renameTargets.set(key, promise);
+    try {
+      await ipc.renameItem(from, to);
+      get().remapTreePath(from, to);
+    } finally {
+      renameTargets.delete(key);
+      resolve();
+    }
+  },
+
   remapTreePath: (from, to) => {
+    if (from === to || renameTargetOpen(get().openFiles, from, to)) return;
+    retireListings(from);
     const mapPath = (p: string) =>
       p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p;
     const remap = <T,>(map: Record<string, T>) => {
@@ -437,10 +491,13 @@ export const treeEditActions: FileActions<
       for (const [k, v] of Object.entries(map)) next[mapPath(k)] = v;
       return next;
     };
+    const loadingDirs = { ...get().loadingDirs };
+    const moved = Object.keys(loadingDirs).filter((path) => mapPath(path) !== path);
+    for (const path of moved) delete loadingDirs[path];
     set((s) => ({
       children: remap(s.children),
       expanded: remap(s.expanded),
-      loadingDirs: remap(s.loadingDirs),
+      loadingDirs,
       dirErrors: remap(s.dirErrors),
       selectedPath: s.selectedPath ? mapPath(s.selectedPath) : s.selectedPath,
       // Keep the object unless its own path moved: a Copy whose OS write is
@@ -453,6 +510,7 @@ export const treeEditActions: FileActions<
       fileColors: remap(s.fileColors),
     }));
     get().remapOpenFiles(from, to);
+    for (const path of moved) void get().ensureDir(mapPath(path));
   },
 
   openSearch: (searchRoot) => set({ searchRoot }),

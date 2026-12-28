@@ -48,7 +48,12 @@ import {
   replaceProviderBlock,
   setProviderField,
 } from "./piFamilyModelsBlocks";
-import { launchPiFamilyLogin, launchPiFamilyLogout, waitForPiFamilyLogout } from "./piFamilyLogin";
+import {
+  confirmPiFamilyLogouts,
+  launchPiFamilyLogin,
+  launchPiFamilyLogout,
+  notePiFamilyLogout,
+} from "./piFamilyLogin";
 import { PiFamilyOauthSection } from "./PiFamilyOauthSection";
 import { notifyCliConfigChanged } from "./providers";
 
@@ -84,6 +89,7 @@ function useSnapshots(engine: PiFamilyAuthProps["engine"]) {
         ipc.piFamilyModelsConfigRead(engine),
       ]);
       if (token !== sequence.current) return;
+      if (confirmPiFamilyLogouts(engine, authResult.oauthProviders)) notifyCliConfigChanged();
       setSnapshot(authResult);
       setModelsConfig(modelsResult);
       setLoadError(null);
@@ -144,10 +150,8 @@ function OAuthPanel({ data }: { data: Snapshots }) {
     try {
       const launched = await launchPiFamilyLogout(engine, providerId);
       if (launched) {
+        notePiFamilyLogout(engine, logoutTarget.statusIds);
         if (mounted.current) navigate("/");
-        void waitForPiFamilyLogout(engine, logoutTarget.statusIds).then((changed) => {
-          if (changed) notifyCliConfigChanged();
-        });
       } else setNotice(t("settings.piAuthLogoutNoWorkspace"));
     } catch (error) {
       setNotice(String(error));
@@ -173,6 +177,7 @@ function OAuthPanel({ data }: { data: Snapshots }) {
       {logoutTarget && (
         <ConfirmDialog
           danger
+          confirmLabel={t(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout")}
           message={t(engine === "pi" ? "settings.piAuthGoToLogoutConfirm" : "settings.piAuthLogoutConfirm", { name: logoutTarget.name })}
           onConfirm={() => void handleConfirmLogout()}
           onCancel={() => setLogoutTarget(null)}

@@ -238,10 +238,11 @@ function DeleteSessionConfirm({
   const deleteSession = useChatStore((s) => s.deleteSession);
   const props = {
     danger: true,
+    confirmLabel: t("common.confirm"),
     message: t(dialog.session.engine === "claude" && !dialog.session.remote ? "chat.confirmDeleteClaudeSession" : "chat.confirmDeleteSession"),
     onConfirm: () => {
       onClose();
-      void deleteSession(dialog.session.engine, dialog.session.sessionId);
+      void deleteSession(dialog.session.engine, dialog.session.sessionId, dialog.session);
     },
     onCancel: onClose,
   };

@@ -12,6 +12,7 @@ import { errorText } from "@/lib/errors";
 import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
+import { deleteSessionHistory, sameSessionTarget } from "@/features/chat/store/session-deletion";
 import { useChatStore } from "@/features/chat/store";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 
@@ -24,24 +25,26 @@ function useArchivedSessions() {
   const [sessions, setSessions] = useState<SessionMeta[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const revision = useRef(0);
+  const latestRead = useRef<Promise<SessionMeta[]> | null>(null);
   const mounted = useRef(false);
 
   const refresh = useCallback(async () => {
     if (!mounted.current) return;
     // A change notification or a completed action can request a newer list
     // while the initial IPC is still resolving.
-    const request = ++revision.current;
+    const request = Promise.resolve().then(() => ipc.listArchivedSessions());
+    latestRead.current = request;
     try {
-      const result = await ipc.listArchivedSessions();
-      if (request !== revision.current) return;
+      const result = await request;
+      if (request !== latestRead.current) return;
       setSessions(result);
       setError(null);
     } catch (e) {
-      if (request === revision.current) setError(errorText(e));
-    } finally {
-      if (request === revision.current) setLoading(false);
+      if (request !== latestRead.current) return;
+      latestRead.current = null;
+      setError(errorText(e));
     }
+    setLoading(false);
   }, []);
 
   useEffect(() => {
@@ -50,12 +53,12 @@ function useArchivedSessions() {
     const unsubscribe = subscribeTauriEvent(() => listenSessionsChanged(() => void refresh()));
     return () => {
       mounted.current = false;
-      revision.current++;
+      latestRead.current = null;
       unsubscribe();
     };
   }, [refresh]);
 
-  return { loading, sessions, error, setError, refresh };
+  return { loading, sessions, error, setError, refresh, latestRead };
 }
 
 function useArchiveGroups(sessions: SessionMeta[]) {
@@ -85,25 +88,13 @@ function useArchiveGroups(sessions: SessionMeta[]) {
   return { grouped, workspacePath, setWorkspacePath, workspaceLabels, workspacePaths };
 }
 
-function sameArchiveTarget(row: SessionMeta, target: SessionMeta) {
-  return row.engine === target.engine &&
-    row.sessionId === target.sessionId &&
-    row.workspacePath === target.workspacePath &&
-    row.filePath === target.filePath &&
-    row.remote === target.remote &&
-    row.remotePath === target.remotePath;
-}
-
-function useArchiveActions(
-  sessions: SessionMeta[],
-  refresh: () => Promise<void>,
-  setError: (message: string | null) => void,
-) {
+function useArchiveActions({ sessions, refresh, setError, latestRead }: ReturnType<typeof useArchivedSessions>) {
+  const { t } = useTranslation();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [target, setDeleting] = useState<SessionMeta | null>(null);
   // Another window can restore a session or replace its archive route.
   // Never offer a confirmation for a snapshot that left the current list.
-  const deleting = target ? sessions.find((row) => sameArchiveTarget(row, target)) ?? null : null;
+  const deleting = target ? sessions.find((row) => sameSessionTarget(row, target)) ?? null : null;
   useEffect(() => {
     if (target && !deleting) setDeleting(null);
   }, [target, deleting]);
@@ -127,20 +118,19 @@ function useArchiveActions(
 
   const permanentlyDelete = (session: SessionMeta) =>
     run(session, async () => {
-      if (session.remote && session.remotePath) {
-        await ipc.deleteRemoteSession(
-          session.workspacePath,
-          session.engine,
-          session.sessionId,
-          session.remotePath,
-        );
-        // Remote rows have no local sessions-table record, so their archive
-        // marker is cleared explicitly after the original remote delete path.
-        await ipc.restoreSession(session.engine, session.sessionId);
-      } else {
-        // Local deletion also removes the archive marker in the same DB tx.
-        await ipc.deleteSession(session.engine, session.sessionId);
+      // A change notification may already have invalidated the displayed
+      // list. Wait for that read before authorizing a permanent deletion.
+      if (!latestRead.current) void refresh(); // Retry a previous read failure.
+      const read = latestRead.current;
+      if (!read) return;
+      const rows = await read;
+      if (latestRead.current !== read || !rows.some((row) => sameSessionTarget(row, session))) {
+        throw new Error(t("chat.sessionDeleteTargetChanged"));
       }
+      await deleteSessionHistory(session, t);
+      // Local deletion clears its archive marker transactionally. Only
+      // restore a remote marker once the remote operation succeeded.
+      if (session.remote) await ipc.restoreSession(session.engine, session.sessionId);
     });
 
   return { busyKey, deleting, setDeleting, restore, permanentlyDelete };
@@ -254,10 +244,11 @@ function ArchivedSessionRow({
 export function ArchivedSessionsSection() {
   const { t, i18n } = useTranslation();
   const untitled = t("chat.untitledSession");
-  const { loading, sessions, error, setError, refresh } = useArchivedSessions();
+  const archive = useArchivedSessions();
+  const { loading, sessions, error } = archive;
   const groups = useArchiveGroups(sessions);
   const { grouped, workspaceLabels } = groups;
-  const actions = useArchiveActions(sessions, refresh, setError);
+  const actions = useArchiveActions(archive);
   const { deleting, setDeleting, permanentlyDelete } = actions;
 
   // Building an Intl formatter is slow; do it once per locale, not per row.

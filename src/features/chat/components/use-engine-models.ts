@@ -282,13 +282,27 @@ function useWorkspaceCatalogs(wsKey: string) {
       }),
     [],
   );
-  return { wsKey, contextByWs, catalogs, context, pending, applyCatalog, markPending };
+  const forgetCatalog = useCallback((id: string) => {
+    // A cached entry suppresses discovery on re-enable and can immediately
+    // overwrite a newer selection. Forget it in every workspace bucket.
+    const withoutEngine = (bucket: Record<string, EngineCatalog>) => {
+      if (!(id in bucket)) return bucket;
+      const next = { ...bucket };
+      delete next[id];
+      return next;
+    };
+    setLocalCatalogs(withoutEngine);
+    setRemoteCatalogsByWs(prev => Object.fromEntries(
+      Object.entries(prev).map(([ws, bucket]) => [ws, withoutEngine(bucket)]),
+    ));
+  }, []);
+  return { wsKey, contextByWs, catalogs, context, pending, applyCatalog, markPending, forgetCatalog };
 }
 
 type WorkspaceCatalogs = ReturnType<typeof useWorkspaceCatalogs>;
 
 function useCatalogProbe(
-  { wsKey, contextByWs, applyCatalog, markPending }: WorkspaceCatalogs,
+  { wsKey, contextByWs, applyCatalog, markPending, forgetCatalog }: WorkspaceCatalogs,
   engines: EngineInfo[],
 ) {
   // Probes already dispatched, keyed by workspace — see the probe effect.
@@ -316,11 +330,15 @@ function useCatalogProbe(
     const next = new Set(engines.filter(e => e.enabled).map(e => e.id));
     for (const id of enabled.current) {
       if (next.has(id)) continue;
+      forgetCatalog(id);
       for (const keys of Object.values(probedByWs.current)) {
         keys.delete(id + ":0");
         keys.delete(id + ":1");
       }
       if (id === "dsh") {
+        // DSH publishes to all splits before each hook checks its token.
+        // Disabling the engine must also retire this shared request.
+        invalidateDsh();
         for (const ws of dshRequests.current.keys()) markPending(ws, id, false);
         dshRequests.current.clear();
       }
@@ -331,7 +349,7 @@ function useCatalogProbe(
       }
     }
     enabled.current = next;
-  }, [engines, markPending]);
+  }, [engines, markPending, forgetCatalog]);
   const probeCatalog = useCallback(
     (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<void>) => {
       if (!mounted.current || !enabled.current.has(engineId)) return Promise.resolve();

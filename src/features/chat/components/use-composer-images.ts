@@ -61,8 +61,7 @@ function withImages(
   return { ...current, images: [...images], error: null };
 }
 
-function useAttachmentTarget(sessionKey: string) {
-  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
+export function useAttachmentKey(sessionKey: string) {
   /** Move-log position read in the same render as `sessionKey`: the pair says
    *  "this key, as of this move". Uploads replay only later moves. Reading
    *  the position at call time instead would skip a move made between the
@@ -73,12 +72,16 @@ function useAttachmentTarget(sessionKey: string) {
 
   // A stale dialog can call even the synchronous error path. Resolve every
   // callback against its own render and stop before further IPC on removal.
-  const target = useCallback(() => {
+  return useCallback(() => {
     const state = useChatStore.getState();
     const key = resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, keySeq);
     return key !== null && !state.archivedSessionKeys[key] ? key : null;
   }, [sessionKey, keySeq]);
+}
 
+function useAttachmentTarget(sessionKey: string) {
+  const target = useAttachmentKey(sessionKey);
+  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
   const update = useCallback(
     (fn: (current: ComposerAttachments) => ComposerAttachments) => {
       const key = target();

@@ -224,6 +224,7 @@ impl Control {
             },
             _ = &mut output.exit_rx, if !child_exited => {
                 output.child_exited = true;
+                settle::sweep_after_exit(ctx);
                 return ReadAction::Again;
             }
             _ = poll.tick(), if is_codex && !state.saw_done && !state.saw_error => {
@@ -366,6 +367,7 @@ async fn resume_parked(
             _ = &mut deadline => break None,
             _ = &mut output.exit_rx, if !output.child_exited => {
                 output.child_exited = true;
+                settle::sweep_after_exit(ctx);
                 break None;
             }
             // Drain the previous turn before accepting a prompt. A cancelled
@@ -472,8 +474,8 @@ fn open_output(stdout: ChildStdout, ctx: &RunContext) -> Output {
     // inherited stdout keeps the pipe open after the CLI's death and parked
     // this loop forever — wait()/registry cleanup never ran and the run's
     // slots leaked. Watch the child directly; once it exits, reads are
-    // bounded by POST_EXIT_DRAIN silence and the settle path below runs as
-    // usual (its process-group sweep also kills the pipe-holding grandchild).
+    // bounded by silence. Sweep owned descendants before draining so a
+    // chatty grandchild cannot renew the wait with each new line.
     // The watcher reaps the child early, so the post-loop wait() returns the
     // cached status; kill()/kill_all() signal the process group directly
     // when try_lock finds this waiter holding the child lock.
@@ -594,5 +596,16 @@ pub(crate) async fn run_process_reader(
     }
     // EOF、超时和退出均不能把未提交的帧留在 stdin 上，也不能让调用方等到 wait() 之后。
     drop(control.frame);
-    finish_process(ctx, state, control.usage.usage_tail, idle_exit).await;
+    finish_process(
+        ctx,
+        state,
+        control.usage.usage_tail,
+        idle_exit,
+        output.child_exited,
+    )
+    .await;
 }
+
+#[cfg(all(test, unix))]
+#[path = "process_tests.rs"]
+mod tests;

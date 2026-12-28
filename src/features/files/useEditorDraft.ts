@@ -71,14 +71,19 @@ export function useEditorDraft(path: string, content: FileContent, isActiveTab: 
   }, [dirty, path, setFileDirty]);
 
   const save = useCallback(async () => {
+    // A rename keeps this component mounted. A receipt for the old path
+    // cannot establish that the draft reached the renamed file.
+    const owner = useFilesStore.getState().fileStates[path]?.editorId;
+    const stillHere = () => useFilesStore.getState().fileStates[path]?.editorId === owner;
     setSaving(true);
     setSaveError(null);
     try {
       const committed = await saveFile(path, draft);
+      if (!stillHere()) return;
       setSavedText(committed);
       setDraft((current) => current === draft ? committed : current);
     } catch (e) {
-      setSaveError(saveErrorMessage(e, t));
+      if (stillHere()) setSaveError(saveErrorMessage(e, t));
     } finally {
       setSaving(false);
     }

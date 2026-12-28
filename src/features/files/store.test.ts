@@ -580,6 +580,51 @@ describe("native session editor tabs", () => {
     useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, dirtyPaths: {} });
   });
 
+  it.each([undefined, "", "  "])("refuses a remote summary before opening an editor (%s)", async remotePath => {
+    await useFilesStore.getState().openSessionFile({ ...session, remote: true, remotePath });
+    expect(mocks.readSessionFile).not.toHaveBeenCalled();
+    expect(useFilesStore.getState().openFiles).toEqual([]);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
+  it.each([undefined, "/host/session.jsonl"])("does not reuse a local editor for a remote row (%s)", async remotePath => {
+    mocks.readSessionFile.mockResolvedValue({ path: session.filePath, text: "private", version: "A" });
+    const files = useFilesStore.getState();
+    await files.openSessionFile(session);
+    const key = useFilesStore.getState().activeFilePath!;
+    files.setFileDirty(key, true);
+    files.clearActiveFile();
+    const entry = useFilesStore.getState().fileStates[key];
+    await files.openSessionFile({ ...session, remote: true, remotePath });
+    expect(useFilesStore.getState().activeFilePath).toBeNull();
+    expect(useFilesStore.getState().fileStates[key]).toBe(entry);
+    expect(useFilesStore.getState().dirtyPaths[key]).toBe(true);
+    expect(mocks.readSessionFile).toHaveBeenCalledOnce();
+  });
+
+  it("refuses reload and save for a stale remote summary tab", async () => {
+    const key = "session:omp/edited";
+    useFilesStore.setState({ fileStates: { [key]: {
+      path: key, session: { ...session, remote: true }, version: "old",
+      content: { kind: "text", text: "old", dataUrl: null, truncated: false }, loading: false, error: null, loadNonce: 1,
+    } } });
+    await expect(useFilesStore.getState().saveFile(key, "draft")).rejects.toThrow();
+    await useFilesStore.getState().reloadFile(key);
+    expect(mocks.writeSessionFile).not.toHaveBeenCalled();
+    expect(mocks.readSessionFile).not.toHaveBeenCalled();
+    expect(useFilesStore.getState().fileStates[key].error).toBeTruthy();
+  });
+
+  it("passes the same remote path to both editor commands", async () => {
+    const path = "/host/session.jsonl";
+    mocks.readSessionFile.mockResolvedValue({ path, name: "session.jsonl", text: "source", version: "A" });
+    const files = useFilesStore.getState();
+    await files.openSessionFile({ ...session, remote: true, remotePath: path });
+    expect(mocks.readSessionFile).toHaveBeenCalledWith("omp", "edited", "/repo", path);
+    await files.saveFile(useFilesStore.getState().activeFilePath!, "draft");
+    expect(mocks.writeSessionFile).toHaveBeenCalledWith("omp", "edited", "draft", "A", "/repo", path);
+  });
+
   it("opens a complete large source and keeps an unsaved draft when opened again", async () => {
     const text = "x".repeat(1_100_000);
     mocks.readSessionFile.mockResolvedValue({ path: session.filePath, name: "timestamp_edited.jsonl", text, version: "A" });

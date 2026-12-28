@@ -283,15 +283,19 @@ async fn settle(
     virtual_pid: u32,
     preassigned_session_id: Option<String>,
 ) {
-    // Close remaining question cards before emitting our own terminal
-    // event. If the peer reported a failure earlier, dispatch still permits
-    // these late settlements.
-    // Run and session entries share a question map. A colliding session
-    // alias can belong to another live run and must never be drained here.
-    for request_id in core.registry.take_questions(&core.run_id) {
-        core.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
+    // The run id can be in use again after a cancelled reader was removed.
+    // Do not release a successor's replies, close its stdin or emit stale Done.
+    if let Some(entry) = core.registry.entry_for_run(
+        &core.run_id,
+        virtual_pid,
+        state.native_session_id.as_deref(),
+    ) {
+        super::reader::settle_entry_cards(core, state, &entry);
+    } else if core.registry.get(&core.run_id).is_some() {
+        return;
     }
-    super::reader::expire_parked_plans(core, state, &core.run_id);
+    // Removal without a successor must still release outstanding answers
+    // and confirm the plugin's deferred terminal after process exit.
     core.registry.settle_pending_rpc_replies(&core.run_id);
     // A killed turn is not an error: it was interrupted on purpose, and the
     // marker below only exists to end this pump.

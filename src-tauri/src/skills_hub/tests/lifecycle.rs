@@ -288,3 +288,107 @@ fn local_lifecycle_import_sync_remove_uninstall_restore() {
     assert_eq!(classify_target_skill("demo", "codex"), "off");
     assert!(claude_skills.join("demo").join("SKILL.md").is_file());
 }
+
+fn managed_with_codex(directory: &str) -> PathBuf {
+    let managed = write_skill(&ssot_dir(), directory, "test");
+    save_registry(&Registry {
+        repos: default_repos(),
+        skills: vec![json!({"id":"test","directory":directory,"targets":["codex"]})],
+    })
+    .unwrap();
+    sync_skill_to_target(directory, "codex").unwrap();
+    managed
+}
+
+#[test]
+fn trash_creation_failure_preserves_managed_copy_and_target() {
+    let _sandbox = Sandbox::new("blocked-trash");
+    let managed = managed_with_codex("blocked");
+    fs::write(trash_dir(), "blocker").unwrap();
+    let before = fs::read(registry_path()).unwrap();
+    assert!(uninstall_skill("test").is_err());
+    assert_eq!(classify_target_skill("blocked", "codex"), "synced");
+    assert!(managed.join("SKILL.md").is_file());
+    assert_eq!(fs::read(registry_path()).unwrap(), before);
+    assert_eq!(fs::read_to_string(trash_dir()).unwrap(), "blocker");
+}
+
+#[test]
+fn long_managed_name_can_be_trashed_and_restored_with_targets() {
+    let _sandbox = Sandbox::new("long-trash");
+    let directory = "x".repeat(220);
+    let managed = managed_with_codex(&directory);
+    let contents = fs::read(managed.join("SKILL.md")).unwrap();
+    let result = uninstall_skill("test").unwrap();
+    assert_eq!(result["trashed"], true);
+    assert_eq!(classify_target_skill(&directory, "codex"), "off");
+    let entry = read_registry().skills.remove(0);
+    let trash = trash_dir().join(entry["trashedDirectory"].as_str().unwrap());
+    assert_eq!(fs::read(trash.join("SKILL.md")).unwrap(), contents);
+    restore_skill("test").unwrap();
+    assert_eq!(fs::read(managed.join("SKILL.md")).unwrap(), contents);
+    assert_eq!(classify_target_skill(&directory, "codex"), "synced");
+    assert!(!trash.exists());
+}
+
+#[test]
+fn restore_accepts_a_legacy_trash_name() {
+    let _sandbox = Sandbox::new("legacy-trash");
+    let trash = write_skill(&trash_dir(), "b2xk-1", "old");
+    save_registry(&Registry {
+        repos: default_repos(),
+        skills: vec![
+            json!({"id":"test","directory":"old","trashedAt":now_ms(),"trashedDirectory":"b2xk-1"}),
+        ],
+    })
+    .unwrap();
+    restore_skill("test").unwrap();
+    assert!(!trash.exists());
+    assert!(managed_skill_path("old")
+        .unwrap()
+        .join("SKILL.md")
+        .is_file());
+}
+
+#[test]
+fn registry_failure_rolls_back_trash_before_unlinking_targets() {
+    let _sandbox = Sandbox::new("failed-uninstall");
+    let managed = managed_with_codex("rollback");
+    let before = fs::read(registry_path()).unwrap();
+    let failure = uninstall_with_registry("test", |pending| {
+        assert!(!managed.exists());
+        assert!(pending.skills[0].get("trashedDirectory").is_some());
+        Err(SkillError::other("registry blocked"))
+    });
+    assert!(failure
+        .unwrap_err()
+        .to_string()
+        .contains("registry blocked"));
+    assert_eq!(classify_target_skill("rollback", "codex"), "synced");
+    assert!(managed.join("SKILL.md").is_file());
+    assert_eq!(fs::read(registry_path()).unwrap(), before);
+    assert_eq!(fs::read_dir(trash_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn publishing_a_registry_leaves_the_old_snapshot_intact() {
+    let store = TestDir::new("registry-snapshot");
+    let _env = EnvGuard::new(&[("CCGUI_SKILLS_HUB_HOME", store.path())]);
+    let mut registry = Registry {
+        repos: vec![],
+        skills: vec![json!({"id": "before"})],
+    };
+    save_registry(&registry).unwrap();
+    let previous = store.path().join("previous.json");
+    fs::hard_link(registry_path(), &previous).unwrap();
+    let before = fs::read(&previous).unwrap();
+    registry.skills.clear();
+    save_registry(&registry).unwrap();
+    assert_eq!(fs::read(previous).unwrap(), before);
+    let committed = fs::read_to_string(registry_path()).unwrap();
+    assert!(committed.ends_with('\n'));
+    assert_eq!(
+        serde_json::from_str::<Value>(&committed).unwrap()["skills"],
+        json!([])
+    );
+}

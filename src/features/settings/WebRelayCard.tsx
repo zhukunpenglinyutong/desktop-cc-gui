@@ -13,10 +13,11 @@ import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { Switch } from "@/components/base/switch/switch";
 import { cx } from "@/utils/cx";
 import { useAccessSnapshot } from "./useWebAccessTask";
-import { reserveRelayResult, useRelayTask, type RelayActions } from "./useRelayTask";
+import { reserveRelayResult, useRelayTask, type RelayTasks } from "./useRelayTask";
 import { queueSettingsEdit } from "./settings-write";
 
-type RelayProps = Pick<RelayActions, "relayTasks"> & {
+type RelayProps = {
+  relayTasks: RelayTasks;
   relayUrl: string;
   relayKey: string;
   onRelayUrlChange: (url: string) => void;

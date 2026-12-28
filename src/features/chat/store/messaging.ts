@@ -371,16 +371,16 @@ export function createMessagingActions(
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
-  const sendPrompt: SendPrompt = (...args) => launchPrompt({
-    ...runtime, computerUseRows, events: engineEvents, drainQueue,
-  }, ...args);
+  const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
   const drainQueue = createDrainQueue(deps, sendPrompt);
   const replayDeps: EngineEventDeps = {
     set, get, drainQueue, markUnseenIfBackground,
     upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
-  const runtime = { get, set, pendingSends, replayDeps };
+  const runtime: SendContext = {
+    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+  };
   const stop = (key: string) => interruptByKey(runtime, key);
 
   /** Flag a finished background session as unseen so the sidebar shows the

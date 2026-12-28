@@ -25,7 +25,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::Manager;
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::event_sink::Emit;
@@ -87,10 +87,10 @@ impl WebAccessTransition<'_> {
         ensure_web_access_locked(app).await
     }
 
-    pub(crate) fn stop_if_token(&self, app: &tauri::AppHandle, token: &str) {
+    pub(crate) async fn stop_if_token(&self, app: &tauri::AppHandle, token: &str) {
         let state = app.state::<crate::AppState>();
         if let Some(running) = state.web.take_if_token(token) {
-            stop_running(&state, running);
+            stop_running(&state, running).await;
         }
     }
 }
@@ -98,8 +98,7 @@ impl WebAccessTransition<'_> {
 struct Running {
     info: WebAccessInfo,
     emit_id: u64,
-    shutdown: Option<oneshot::Sender<()>>,
-    stop_watch: watch::Sender<bool>,
+    shutdown: Option<BridgeServer>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -308,6 +307,73 @@ async fn bind_web_listener(
     Ok((listener, port))
 }
 
+fn bridge_url(ip: &str, port: u16, token: &str) -> Result<String, String> {
+    let mut url = tauri::Url::parse(&format!("http://{ip}:{port}/"))
+        .map_err(|e| format!("invalid LAN address: {e}"))?;
+    url.query_pairs_mut().append_pair("token", token);
+    Ok(url.into())
+}
+
+struct BridgeServer {
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl BridgeServer {
+    fn spawn(
+        listener: tokio::net::TcpListener,
+        router: Router,
+        shutdown: watch::Sender<bool>,
+    ) -> Self {
+        let mut requested = shutdown.subscribe();
+        // Axum drives each accepted connection separately. Stopping the
+        // listener alone leaves pending body extractors (e.g. /unlock) live.
+        let stop = requested.clone();
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let mut stop = stop.clone();
+                async move {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        response = next.run(request) => response,
+                    }
+                }
+            },
+        ));
+        let task = tokio::spawn(async move {
+            // Connect info distinguishes a loopback relay hop from a LAN client.
+            let result = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = requested.changed().await;
+            })
+            .await;
+            if let Err(error) = result {
+                eprintln!("[web] bridge server failed: {error}");
+            }
+        });
+        Self { shutdown, task }
+    }
+
+    async fn stop(mut self) {
+        let _ = self.shutdown.send(true);
+        // Sending the signal does not release the listening port. Join before
+        // allowing a restart, but don't let an unfinished HTTP body block the
+        // transition indefinitely. Axum drains connections in separate tasks.
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut self.task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("[web] bridge task failed: {error}"),
+            Err(_) => {
+                self.task.abort();
+                let _ = self.task.await;
+            }
+        }
+    }
+}
+
 /// Ensure the bridge exists and report whether this invocation published it.
 /// The ownership bit lets callers roll back only their own newly-created
 /// bridge when a later operation fails.
@@ -334,34 +400,6 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
     )
     .await?;
 
-    // Lagging receivers drop events rather than back-pressuring the app.
-    let (events_tx, _) = broadcast::channel::<String>(512);
-    let emit_id = state.emitters.add(Arc::new(WsEmit {
-        tx: events_tx.clone(),
-    }));
-    let (stop_watch, _) = watch::channel(false);
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-
-    let ctx = WebCtx {
-        app: app.clone(),
-        token: token.clone().into(),
-        events: events_tx,
-        stop: stop_watch.subscribe(),
-    };
-    let router = build_router(ctx);
-    tokio::spawn(async move {
-        // Connect info is what tells a genuine relay hop (loopback) from a LAN
-        // browser that merely wrote the header — see `relayed`.
-        let _ = axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async {
-            let _ = shutdown_rx.await;
-        })
-        .await;
-    });
-
     let available_ips = available_lan_ips();
     let lan_ip = lan_ip().unwrap_or_else(|| {
         available_ips
@@ -370,17 +408,29 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
             .unwrap_or_else(|| "127.0.0.1".to_string())
     });
     let info = WebAccessInfo {
-        url: format!("http://{lan_ip}:{port}/?token={token}"),
+        url: bridge_url(&lan_ip, port, &token)?,
         port,
         token,
         lan_ip,
         available_ips,
     };
+    // Lagging receivers drop events rather than back-pressuring the app.
+    let (events_tx, _) = broadcast::channel::<String>(512);
+    let emit_id = state.emitters.add(Arc::new(WsEmit {
+        tx: events_tx.clone(),
+    }));
+    let (stop_watch, _) = watch::channel(false);
+    let ctx = WebCtx {
+        app: app.clone(),
+        token: info.token.clone().into(),
+        events: events_tx,
+        stop: stop_watch.subscribe(),
+    };
+    let server = BridgeServer::spawn(listener, build_router(ctx), stop_watch);
     let mut candidate = Some(Running {
         info: info.clone(),
         emit_id,
-        shutdown: Some(shutdown_tx),
-        stop_watch,
+        shutdown: Some(server),
     });
     let existing = {
         let mut guard = state.web.inner.lock();
@@ -392,28 +442,27 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
         }
     };
     if let Some(existing) = existing {
-        stop_running(&state, candidate.expect("unpublished bridge candidate"));
+        stop_running(&state, candidate.expect("unpublished bridge candidate")).await;
         Ok((existing, false))
     } else {
         Ok((info, true))
     }
 }
 
-fn stop_running(state: &crate::AppState, mut running: Running) {
-    // Close live sockets first (watch), then stop accepting (oneshot).
-    let _ = running.stop_watch.send(true);
-    if let Some(shutdown) = running.shutdown.take() {
-        let _ = shutdown.send(());
-    }
+async fn stop_running(state: &crate::AppState, running: Running) {
     state.emitters.remove(running.emit_id);
+    if let Some(server) = running.shutdown {
+        server.stop().await;
+    }
 }
 
 #[tauri::command]
 pub async fn web_access_stop(app: tauri::AppHandle) -> Result<(), String> {
     let state = app.state::<crate::AppState>();
     let _transition = state.web.lock_transition().await;
-    if let Some(running) = state.web.inner.lock().take() {
-        stop_running(&state, running);
+    let running = state.web.inner.lock().take();
+    if let Some(running) = running {
+        stop_running(&state, running).await;
     }
     Ok(())
 }
@@ -543,39 +592,71 @@ async fn handle_socket(
 ) {
     // Counted for as long as this socket lives, however it ends.
     let _remote_session = RemoteSession::enter(&ctx.app, remote);
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    if ws_tx
-        .send(wire.hello(env!("CARGO_PKG_VERSION")))
-        .await
-        .is_err()
-    {
+    let (mut ws_tx, ws_rx) = socket.split();
+    let mut stop = ctx.stop.clone();
+    if *stop.borrow() {
         return;
     }
-
-    // Outbound: invoke responses (mpsc) + broadcast events, merged.
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
-    let mut events_rx = ctx.events.subscribe();
-    let mut stop_writer = ctx.stop.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                msg = out_rx.recv() => match msg {
-                    Some(m) => if ws_tx.send(m).await.is_err() { break },
-                    None => break,
-                },
-                ev = events_rx.recv() => match ev {
-                    Ok(m) => if ws_tx.send(Message::Text(m.into())).await.is_err() { break },
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-                _ = stop_writer.changed() => break,
+    // Preserve handshake ordering and let stop interrupt the first write too.
+    tokio::select! {
+        biased;
+        _ = stop.changed() => return,
+        sent = ws_tx.send(wire.hello(env!("CARGO_PKG_VERSION"))) => {
+            if sent.is_err() {
+                return;
             }
         }
-    });
+    }
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(256);
+    let mut events_rx = ctx.events.subscribe();
+    let writer = async move {
+        loop {
+            let message = tokio::select! {
+                msg = out_rx.recv() => match msg {
+                    Some(m) => m,
+                    None => return,
+                },
+                ev = events_rx.recv() => match ev {
+                    Ok(m) => Message::Text(m.into()),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            };
+            if ws_tx.send(message).await.is_err() {
+                return;
+            }
+        }
+    };
+    let reader = read_socket(ctx, ws_rx, device, wire, out_tx);
+    drive_socket(stop, reader, writer).await;
+}
 
+// Keep both halves scoped to one connection. A detached writer blocked in
+// send() cannot observe stop or revocation until the peer reads again.
+async fn drive_socket(
+    mut stop: watch::Receiver<bool>,
+    reader: impl std::future::Future<Output = ()>,
+    writer: impl std::future::Future<Output = ()>,
+) {
+    if *stop.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = stop.changed() => {},
+        _ = reader => {},
+        _ = writer => {},
+    }
+}
+
+async fn read_socket(
+    ctx: WebCtx,
+    mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
+    device: String,
+    wire: wire::Encoding,
+    out_tx: mpsc::Sender<Message>,
+) {
     // Inbound: each invoke runs in its own task — long-running commands
     // (send_message) must not stall the read loop or other requests.
-    let mut stop_reader = ctx.stop.clone();
     // Re-checked slowly: revoking a device must drop the sockets it already
     // holds, not just its next request.
     let mut approval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -585,6 +666,7 @@ async fn handle_socket(
                 match msg {
                     Some(Ok(Message::Text(text))) => {
                         let Ok(req) = serde_json::from_str::<InvokeReq>(&text) else { continue };
+                        if *ctx.stop.borrow() { break; }
                         if req.kind != "invoke" { continue; }
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
@@ -604,7 +686,6 @@ async fn handle_socket(
                     Some(Err(_)) | None => break,
                 }
             }
-            _ = stop_reader.changed() => break,
             _ = approval.tick() => {
                 // Approval outlives the switch — an approved device keeps its
                 // socket with the switch off — so revocation is checked on the
@@ -621,8 +702,7 @@ async fn handle_socket(
                     .flatten()
                     .is_some_and(|d| d.approved_at.is_some());
                 if !approved {
-                    // Returning drops both halves: the writer task's channel
-                    // closes with out_tx, so the socket goes with us.
+                    // Returning cancels even a blocked outbound write.
                     break;
                 }
             }

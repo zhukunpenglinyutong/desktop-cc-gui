@@ -239,3 +239,68 @@ fn recorded(path: &Path, needle: &str) -> String {
     }
     std::fs::read_to_string(path).unwrap_or_default()
 }
+
+#[tokio::test]
+async fn delayed_codex_settlement_cannot_drain_the_same_id_successors_question() {
+    let (core, registry, emitter) = test_core();
+    let current = registry.get(&core.run_id).unwrap();
+    current
+        .questions
+        .lock()
+        .unwrap()
+        .insert("q".into(), Value::Null);
+    let answer = registry
+        .register_pending_rpc_reply(&core.run_id, "a")
+        .unwrap();
+    let mut state = TurnState::new(Some("thread-1".into()));
+    settle(
+        &core,
+        &mut state,
+        &TurnView::default(),
+        Ok(()),
+        &Arc::new(AtomicBool::new(true)),
+        current.pid - 1,
+        None,
+    )
+    .await;
+    assert!(current.questions.lock().unwrap().contains_key("q"));
+    assert_eq!(registry.active_run_count(), 1);
+    assert!(registry.resolve_pending_rpc_reply(&core.run_id, "a", Ok(json!("ack"))));
+    assert_eq!(answer.await.unwrap().unwrap(), json!("ack"));
+    assert!(flushed(&core, &emitter).is_empty());
+}
+
+#[tokio::test]
+async fn removed_codex_plugin_run_still_flushes_its_confirmed_terminal_without_a_successor() {
+    let (mut core, registry, emitter) = test_core();
+    let entry = registry.get(&core.run_id).unwrap();
+    registry.remove_run_if_pid(&core.run_id, entry.pid);
+    core.run_id = "pa-already-removed".into();
+    let mut state = TurnState::new(None);
+    core.dispatch_event(
+        &mut state,
+        EngineEvent::Done {
+            session_id: None,
+            usage: None,
+        },
+    );
+    assert!(flushed(&core, &emitter).is_empty());
+    settle(
+        &core,
+        &mut state,
+        &TurnView::default(),
+        Ok(()),
+        &entry.killed,
+        entry.pid,
+        None,
+    )
+    .await;
+    assert_eq!(
+        emitter.0.lock().unwrap().len(),
+        1,
+        "exit must flush the pending terminal"
+    );
+    let events = flushed(&core, &emitter);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "done");
+}

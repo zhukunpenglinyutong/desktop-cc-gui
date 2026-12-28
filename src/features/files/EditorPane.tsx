@@ -74,13 +74,17 @@ function useIsDark(): boolean {
 export function EditorPane({ path }: { path: string }) {
   const entry = useFilesStore((s) => s.fileStates[path]);
   const [wordWrap, setWordWrap] = useState(false);
-  const [viewMode, setViewMode] = useState<EditorViewMode | null>(null);
+  const [viewMode, setViewMode] = useState<{ path: string; mode: EditorViewMode } | null>(null);
   const name = entry?.name ?? fileName(path);
   const defaultViewMode = canPreviewFile(name, !isWeb) && opensInPreview(name) ? "preview" : "edit";
 
-  useEffect(() => {
-    if (entry?.content) setViewMode((current) => current ?? defaultViewMode);
-  }, [entry?.content, defaultViewMode]);
+  // A rename can turn Markdown into HTML. Never inherit permission to
+  // render a different path's scripts from an earlier preview.
+  const mode = viewMode?.path === path ? viewMode.mode : defaultViewMode;
+  const changeViewMode = useCallback((mode: EditorViewMode) => setViewMode({ path, mode }), [path]);
+  useLayoutEffect(() => {
+    setViewMode((current) => current?.path === path ? current : null);
+  }, [path]);
 
   if (!entry || entry.loading) {
     return <CenteredSpinner />;
@@ -94,11 +98,11 @@ export function EditorPane({ path }: { path: string }) {
   // Remount the editor draft on reload while keeping the view mode above it.
   return (
     <FileEditor
-      key={`${path}:${entry.loadNonce}`}
+      key={`${entry.editorId ?? path}:${entry.loadNonce}`}
       path={path}
       content={entry.content}
-      viewMode={viewMode ?? defaultViewMode}
-      onViewModeChange={setViewMode}
+      viewMode={mode}
+      onViewModeChange={changeViewMode}
       wordWrap={wordWrap}
       onToggleWordWrap={() => setWordWrap((wrap) => !wrap)}
     />

@@ -1,10 +1,11 @@
 use super::*;
 
 pub(super) async fn finish_process(
-    ctx: RunContext,
+    mut ctx: RunContext,
     mut state: TurnState,
     mut usage_tail: Option<codex_usage::UsageTail>,
     idle_exit: Option<tokio::sync::watch::Sender<()>>,
+    exit_seen: bool,
 ) {
     // Last look at the session log: the final response's record may have
     // landed after the last poll tick.
@@ -19,15 +20,9 @@ pub(super) async fn finish_process(
         let mut guard = ctx.child.lock().await;
         guard.wait().await.ok()
     };
-    // Unix mirror of the Windows kill-on-close job guard: grandchildren the
-    // CLI orphaned (background shells that outlived the turn) are still in
-    // the run's process group — sweep them so a settled turn leaks nothing.
-    // Clean exit → empty group → ESRCH no-op; a pid-reuse hit would need a
-    // fresh process to take the just-reaped pid AND lead a new group within
-    // microseconds. pid 0 is never signalled: kill(0, …) targets OUR group.
-    #[cfg(unix)]
-    if ctx.pid != 0 {
-        kill_process_group(ctx.pid);
+    // EOF may win the select before the child watcher announces exit.
+    if !exit_seen {
+        sweep_after_exit(&mut ctx);
     }
     // The parked turn already emitted Done and released its active registry
     // entries. Drop cleans staged files and the idle entry without emitting events.
@@ -46,6 +41,18 @@ pub(super) async fn finish_process(
     drop(idle_exit);
 }
 
+/// Called once on direct child exit. Stop only descendants of this run,
+/// leaving the pipe open to drain all bytes the CLI has already written.
+/// A dead Windows PID is no longer a safe target for taskkill.
+pub(super) fn sweep_after_exit(ctx: &mut RunContext) {
+    #[cfg(unix)]
+    if ctx.pid != 0 {
+        kill_process_group(ctx.pid);
+    }
+    #[cfg(windows)]
+    drop(ctx._tree_guard.take());
+}
+
 fn retire_run(ctx: &RunContext, state: &mut TurnState) {
     for path in &ctx.cleanup_files {
         let _ = std::fs::remove_file(path);
@@ -58,31 +65,12 @@ fn retire_run(ctx: &RunContext, state: &mut TurnState) {
     let _ = std::fs::remove_file(crate::engine::pi_family::served_models_path(
         &ctx.core.run_id,
     ));
-    // rekey 保留运行编号。会话别名可能已指向新进程，绝不能通过它清理审批。
-    if ctx
-        .core
+    // Snapshot the exact owner before notifying observers. A resumed run
+    // may already hold the original session id while these notices flush.
+    settle_pending_cards(&ctx.core, state, ctx.pid);
+    ctx.core
         .registry
-        .get(&ctx.core.run_id)
-        .is_some_and(|entry| entry.pid == ctx.pid && entry.run_id == ctx.core.run_id)
-    {
-        for request_id in ctx.core.registry.take_questions(&ctx.core.run_id) {
-            ctx.dispatch_event(state, EngineEvent::QuestionSettled { request_id });
-        }
-        expire_parked_plans(&ctx.core, state, &ctx.core.run_id);
-    }
-    // Drain this run's registry entries: under the native session id after
-    // rekey, and under the run id when the session id never arrived.
-    if let Some(key) = state.native_session_id.clone() {
-        ctx.core.registry.remove_if_pid(&key, ctx.pid);
-    }
-    ctx.core.registry.remove_if_pid(&ctx.core.run_id, ctx.pid);
-    // Also clean up the preassigned session id alias if one was registered
-    // at spawn (grok/codex resume): a resumed session was keyed under
-    // ctx.preassigned_session_id, so we must remove that alias even if the
-    // native id differs or never arrived.
-    if let Some(key) = ctx.preassigned_session_id.as_deref() {
-        ctx.core.registry.remove_if_pid(key, ctx.pid);
-    }
+        .remove_run_if_pid(&ctx.core.run_id, ctx.pid);
 }
 
 fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::process::ExitStatus>) {

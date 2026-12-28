@@ -120,9 +120,9 @@ impl RemoteSource {
             repo_name,
             repo_branch: branch,
             source_dir,
-            install_name,
+            ..
         } = self;
-        let temp = tmp_dir().join(format!("{install_name}-{}", now_ms()));
+        let temp = tmp_dir().join(staging_name());
         stage_install(&temp, dest, async {
             for entry in files {
                 let path = entry.get("path").and_then(Value::as_str).unwrap_or("");
@@ -151,26 +151,57 @@ impl RemoteSource {
     }
 }
 
+fn staging_name() -> String {
+    // The install name itself may already use the full filename limit.
+    format!("stage-{}", uuid::Uuid::new_v4())
+}
+
+struct StagingDir<'a>(&'a Path);
+
+impl Drop for StagingDir<'_> {
+    fn drop(&mut self) {
+        // Also runs when cancellation drops the transfer before it returns.
+        remove_path(self.0);
+    }
+}
+
 // Promote only a complete download. An interrupted transfer must leave the current copy intact.
 async fn stage_install(
     temp: &Path,
     dest: &Path,
     download: impl std::future::Future<Output = SkillResult<()>>,
 ) -> SkillResult<()> {
-    remove_path(temp);
-    ensure_dir(temp)?;
-    let result = download.await.and_then(|()| {
-        remove_path(dest);
-        if let Some(parent) = dest.parent() {
-            ensure_dir(parent)?;
-        }
-        fs::rename(temp, dest)?;
-        Ok(())
-    });
-    if result.is_err() {
-        remove_path(temp);
+    if let Some(parent) = temp.parent() {
+        ensure_dir(parent)?;
     }
-    result
+    fs::create_dir(temp)?;
+    let _staging = StagingDir(temp);
+    download.await?;
+    if let Some(parent) = dest.parent() {
+        ensure_dir(parent)?;
+    }
+    // Keep the last working tree on its own volume until promotion succeeds.
+    let backup = dest.with_file_name(format!(".backup-{}", uuid::Uuid::new_v4()));
+    let previous = match fs::rename(dest, &backup) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(error) = fs::rename(temp, dest) {
+        if previous {
+            fs::rename(&backup, dest).map_err(|rollback| {
+                SkillError::other(format!(
+                    "Skill install failed ({error}), restore failed ({rollback}), backup: {}",
+                    backup.display()
+                ))
+            })?;
+        }
+        return Err(error.into());
+    }
+    if previous {
+        remove_path(&backup);
+    }
+    Ok(())
 }
 
 fn check_local_changes(
@@ -245,6 +276,7 @@ pub(in crate::skills_hub) async fn install_skill(
     force: bool,
 ) -> SkillResult<Value> {
     let mut source = RemoteSource::parse(skill_input)?;
+    validate_targets(target_ids)?;
     let mut registry = read_registry();
     source.check_owner(&registry)?;
     let client = http_client()?;
@@ -262,7 +294,6 @@ pub(in crate::skills_hub) async fn install_skill(
         install_name,
     } = source;
     let metadata = installed_metadata(&dest, skill_input, &install_name);
-    validate_targets(target_ids)?;
     let selected_targets: Vec<String> = target_ids.to_vec();
 
     let id = format!("{repo_owner}/{repo_name}:{source_dir}");

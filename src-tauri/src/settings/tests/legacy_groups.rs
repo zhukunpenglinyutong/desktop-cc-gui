@@ -202,3 +202,122 @@ fn failed_group_transaction_preserves_assignments_for_retry() {
     assert_eq!(group_of(&db, "assigned").as_deref(), Some("mine"));
     assert_eq!(group_of(&db, "legacy").as_deref(), Some("old"));
 }
+
+#[test]
+fn unreadable_current_settings_are_not_replaced_by_legacy_groups() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+    let path = scratch.path("settings.json");
+    let old = scratch.path("legacy-settings.json");
+    let bytes = b"{\"language\":\"zh\"}\xff";
+    std::fs::write(&path, bytes).unwrap();
+    std::fs::write(&old, r#"{"workspaceGroups":[{"id":"old","name":"Old"}]}"#).unwrap();
+    let result = import_legacy_groups_from(&db, &path, &old, &scratch.path("missing.json"));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(result.unwrap_err().contains("settings.json"));
+}
+
+#[test]
+fn malformed_legacy_sources_leave_the_import_retryable() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+    insert_workspace(&db, "w", "/repo");
+    let path = scratch.path("settings.json");
+    let old = scratch.path("legacy-settings.json");
+    let workspaces = scratch.path("legacy-workspaces.json");
+    let import = || import_legacy_groups_from(&db, &path, &old, &workspaces);
+    std::fs::write(&old, "{").unwrap();
+    assert!(import().unwrap_err().contains("legacy-settings.json"));
+    std::fs::write(&old, r#"{"workspaceGroups":[{"id":"old","name":"Old"}]}"#).unwrap();
+    for bad in ["[", "{}"] {
+        std::fs::write(&workspaces, bad).unwrap();
+        assert!(import().unwrap_err().contains("legacy-workspaces.json"));
+        assert!(!path.exists());
+        assert_eq!(group_of(&db, "w"), None);
+    }
+    std::fs::write(
+        &workspaces,
+        r#"[{"path":"/repo","settings":{"groupId":"old"}}]"#,
+    )
+    .unwrap();
+    import().unwrap();
+    assert_eq!(group_of(&db, "w").as_deref(), Some("old"));
+}
+
+#[test]
+fn imported_group_aliases_are_remapped_without_changing_valid_assignments() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+    // db::legacy imports workspace parents before settings and carries their
+    // original settings.groupId into SQLite. A path conflict keeps a local id.
+    for (id, group) in [("legacy", "old"), ("mine", "chosen")] {
+        insert_workspace(&db, id, &format!("/{id}"));
+        db.0.lock()
+            .execute(
+                "UPDATE workspaces SET group_id=?2 WHERE id=?1",
+                rusqlite::params![id, group],
+            )
+            .unwrap();
+    }
+    let path = scratch.path("settings.json");
+    let old = scratch.path("legacy-settings.json");
+    let workspaces = scratch.path("legacy-workspaces.json");
+    std::fs::write(
+        &path,
+        r#"{"workspaceGroups":[{"id":"local","name":"Shared"},{"id":"chosen","name":"Chosen"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &old,
+        r#"{"workspaceGroups":[{"id":"old","name":"Shared"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces,
+        r#"[{"path":"/legacy","settings":{"groupId":"old"}},
+            {"path":"/mine","settings":{"groupId":"old"}}]"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        import_legacy_groups_from(&db, &path, &old, &workspaces).unwrap();
+        assert_eq!(group_of(&db, "legacy").as_deref(), Some("local"));
+        assert_eq!(group_of(&db, "mine").as_deref(), Some("chosen"));
+    }
+}
+
+#[test]
+fn workspace_failure_does_not_consume_pending_group_choices_before_retry() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
+    let path = scratch.path("settings.json");
+    let old = scratch.path("legacy-settings.json");
+    let workspaces = scratch.path("legacy-workspaces.json");
+    let original = r#"{"workspaceGroups":[{"id":"local","name":"Shared"},{"id":"preferred","name":"Preferred"}],"workspaceGroupAssignments":{"w":"preferred"}}"#;
+    std::fs::write(&path, original).unwrap();
+    std::fs::write(
+        &old,
+        r#"{"workspaceGroups":[{"id":"old","name":"Shared"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &workspaces,
+        r#"[{"id":"w","path":"/w","settings":{"groupId":"old"}}]"#,
+    )
+    .unwrap();
+    let import = |result| {
+        crate::import_legacy_sidebar(result, || {
+            import_legacy_groups_from(&db, &path, &old, &workspaces)
+        })
+    };
+
+    import(Err("injected workspace failure".to_string()));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    insert_workspace(&db, "w", "/w");
+    db.0.lock()
+        .execute("UPDATE workspaces SET group_id='old' WHERE id='w'", [])
+        .unwrap();
+    import(Ok(()));
+    assert_eq!(group_of(&db, "w").as_deref(), Some("preferred"));
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert!(stored.get("workspaceGroupAssignments").is_none());
+}

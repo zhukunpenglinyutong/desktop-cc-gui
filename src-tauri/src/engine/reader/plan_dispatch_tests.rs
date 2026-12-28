@@ -251,3 +251,78 @@ async fn drained_card_notifications_do_not_clear_a_same_id_successor() {
     );
     assert_eq!(events[2]["data"]["revision"], 1);
 }
+
+#[tokio::test]
+async fn cancelled_dsh_resume_preserves_the_current_runs_question_and_plan() {
+    let (core, collector, db) = ready_core("cancel-dsh", false);
+    let mut state = TurnState::new(Some("sess-plan".into()));
+    core.registry.rekey(&core.run_id, "sess-plan".into());
+    core.dispatch_event(
+        &mut state,
+        EngineEvent::PlanReviewReady {
+            record: Box::new(review("plan-live")),
+            context: serde_json::json!({"route":"http"}),
+        },
+    );
+    let live = core.registry.get("sess-plan").unwrap();
+    live.questions
+        .lock()
+        .unwrap()
+        .insert("q".into(), Value::Null);
+    let next = ChildEntry {
+        pid: 4243,
+        run_id: "cancelled".into(),
+        killed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        questions: Default::default(),
+        plans: Default::default(),
+        ..live.clone()
+    };
+    let registry = Arc::clone(&core.registry);
+    registry.insert(next.run_id.clone(), next.clone());
+    let req = crate::engine::SendRequest {
+        session_id: Some("sess-plan".into()),
+        workspace: std::env::temp_dir(),
+        prompt: "fixture".into(),
+        images: vec![],
+        model: None,
+        prompt_contributions: vec![],
+        native_compact: false,
+        effort: None,
+        service_tier: None,
+        permission: None,
+        additional_dirs: vec![],
+        provider_id: None,
+        computer_use: None,
+        memory_bot: None,
+        allowed_tools: None,
+        no_tools: false,
+        workspace_extensions: false,
+    };
+    // A cancelled resume exits before reading settings or contacting a host.
+    crate::engine::dsh_session::run_host_turn(
+        TurnCore {
+            run_id: next.run_id,
+            ..core
+        },
+        req,
+        Arc::new(crate::dsh_host::DshHostState::default()),
+        next.killed,
+        next.pid,
+    )
+    .await;
+    let stored = plan_review::get_review(&db, "plan-live", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, plan_review::PlanStatus::AwaitingReview);
+    assert!(live.questions.lock().unwrap().contains_key("q"));
+    assert!(live.plans.lock().unwrap().contains_key("plan-live"));
+    assert_eq!(registry.active_run_count(), 1);
+    let events = collector.0.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["plan_review", "done"]
+    );
+}

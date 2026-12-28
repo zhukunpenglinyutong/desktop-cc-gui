@@ -88,7 +88,9 @@ function useOperationFeedback() {
 
   const opFailed = useCallback(
     (e: unknown) => {
-      if (mountedRef.current) setNotice(t("files.opFailed", { message: errorText(e) }));
+      if (!mountedRef.current) return;
+      const message = errorText(e);
+      setNotice(message === "RENAME_TARGET_EXISTS" ? t("files.renameConflict") : t("files.opFailed", { message }));
     },
     [t],
   );
@@ -208,8 +210,7 @@ function useFilePrompt(menu: Menu, revealInTree: RevealInTree, { opFailed, setNo
           const parent = parentPath(p.path);
           const to = joinPath(parent, name);
           if (to !== p.path) {
-            await ipc.renameItem(p.path, to);
-            useFilesStore.getState().remapTreePath(p.path, to);
+            await useFilesStore.getState().renameTreeItem(p.path, to);
             await invalidateDir(parent);
             selectPath(to, p.isDir);
           }

@@ -45,19 +45,17 @@ function loadHistoryPage(
   meta?: SessionMeta,
   forceReload?: boolean,
 ): Promise<SessionPage> {
-  const m =
-    meta ??
-    useChatStore
-      .getState()
-      .sessions.find(
-        (s) =>
-          s.engine === engine &&
-          s.sessionId === sessionId &&
-          s.workspacePath === workspacePath,
-      );
-  if (m?.remote && m.remotePath) {
-    if (forceReload) return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq, true);
-    return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq);
+  // The usage refresh of a closed tab only has the engine/session key.
+  const { sessions, hiddenRemoteSessions } = useChatStore.getState();
+  const matches = (s: SessionMeta) => s.engine === engine && s.sessionId === sessionId &&
+    (!workspacePath || s.workspacePath === workspacePath);
+  const source = meta ?? sessions.find(matches) ?? hiddenRemoteSessions.find(matches);
+  if (source?.remote) {
+    const { remotePath } = source;
+    // Summary-only sources support resume but have no transcript to load.
+    if (!remotePath?.trim()) return Promise.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
+    if (forceReload) return ipc.loadRemoteSessionPage(source.workspacePath, engine, sessionId, remotePath, limit, beforeSeq, true);
+    return ipc.loadRemoteSessionPage(source.workspacePath, engine, sessionId, remotePath, limit, beforeSeq);
   }
   if (forceReload) return ipc.loadSessionPage(engine, sessionId, limit, beforeSeq, true);
   return beforeSeq === undefined
@@ -127,6 +125,7 @@ function initialChatState(set: StoreSet) {
   return {
     workspaces: [],
     sessions: [],
+    hiddenRemoteSessions: [],
     archivedSessionKeys: {},
     engines: [],
     active: null,

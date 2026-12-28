@@ -93,7 +93,7 @@ function useAccessAddress(info: WebAccessInfo | null) {
 
   const displayUrl = useMemo(() => {
     if (!info) return "";
-    return `http://${activeIp}:${info.port}/?token=${info.token}`;
+    return `http://${activeIp}:${info.port}/?token=${encodeURIComponent(info.token)}`;
   }, [info, activeIp]);
 
   const copyUrl = useCallback(() => {
@@ -111,8 +111,11 @@ function useAccessAddress(info: WebAccessInfo | null) {
   return { copied, availableIps, activeIp, handleIpChange, displayUrl, copyUrl };
 }
 
-function useBridge(pane: "lan" | "wan") {
-  const status = useAccessSnapshot<WebAccessInfo | null>(null, ipc.webAccessStatus);
+function useBridge(
+  pane: "lan" | "wan",
+  status: ReturnType<typeof useAccessSnapshot<WebAccessInfo | null>>,
+  waitForEdits: () => Promise<boolean>,
+) {
   const { busy, mounted, error, run } = useAccessTask();
   // Leaving LAN cancels the second half of a restart. Returning to LAN
   // before stop resolves must never reactivate that pending command.
@@ -124,13 +127,23 @@ function useBridge(pane: "lan" | "wan") {
   const change = (command: "start" | "stop" | "restart") => run(async () => {
     if (pane !== "lan" || isWeb) return;
     const id = generation.current;
+    // A click blurs the input before it reaches the button. Keep that click
+    // and wait for its write. Stopping must never depend on a settings save.
+    if (command !== "stop") {
+      if (!await waitForEdits()) return;
+      if (!mounted.current || id !== generation.current) return;
+    }
     if (command !== "start") {
       await ipc.webAccessStop();
       status.publish(null);
     }
-    if (command !== "stop" && mounted.current && id === generation.current) {
-      status.publish(await ipc.webAccessStart());
-    }
+    if (command === "stop") return;
+    // Starting for the first time can mint a token in the same settings file.
+    await queueSettingsEdit(async () => {
+      if (mounted.current && id === generation.current) {
+        status.publish(await ipc.webAccessStart());
+      }
+    });
   });
   return {
     info: status.value,
@@ -156,6 +169,33 @@ function useAccessDrafts() {
   const [portDraft, setPort] = useState("");
   const [configuredToken, setConfiguredToken] = useState<string | null>(null);
   const [tokenDraft, setToken] = useState<string | null>(null);
+
+  const dirty = useRef({ port: false, token: false });
+  const writes = useRef<Partial<Record<"port" | "token", Promise<void>>>>({});
+
+  const [failures, setFailures] = useState<Partial<Record<"port" | "token", string>>>({});
+
+  function submit(field: "port" | "token", write: () => Promise<void>) {
+    if (isWeb || !mounted.current) return;
+    dirty.current[field] = false;
+    setError(null);
+    setFailures(prev => ({ ...prev, [field]: undefined }));
+    const result = write();
+    writes.current[field] = result;
+    // Keep a failed edit retryable on blur and prevent a start with the old
+    // value. An unrelated successful edit cannot clear this field's failure.
+    void result.catch((reason) => {
+      if (mounted.current && writes.current[field] === result) {
+        dirty.current[field] = true;
+        setFailures(prev => ({ ...prev, [field]: errorText(reason) }));
+      }
+    });
+  }
+
+  async function waitForEdits() {
+    const results = await Promise.allSettled(Object.values(writes.current));
+    return results.every(result => result.status === "fulfilled");
+  }
 
   function rememberAutoStart(enabled: boolean) {
     writeStored(WEB_ACCESS_AUTO_START_KEY, enabled ? "1" : "0");
@@ -187,7 +227,8 @@ function useAccessDrafts() {
   }, []);
 
   return {
-    mounted, edited, error, setError, autoStart, rememberAutoStart,
+    mounted, edited, dirty, submit, waitForEdits, setError, autoStart, rememberAutoStart,
+    error: failures.port ?? failures.token ?? error,
     portDraft, setPort, configuredPort, setConfiguredPort,
     tokenDraft, setToken, configuredToken, setConfiguredToken,
   };
@@ -196,30 +237,26 @@ function useAccessDrafts() {
 function useBridgeSettings(info: WebAccessInfo | null) {
   const { t } = useTranslation();
   const state = useAccessDrafts();
-  const { configuredToken, configuredPort, mounted, edited, setError } = state;
-  const [pending, setPending] = useState(0);
+  const { configuredToken, configuredPort, mounted, edited, dirty, submit, waitForEdits, setError } = state;
+  const [saving, setSaving] = useState(false);
   const [rotatingToken, setRotatingToken] = useState(false);
-
-  async function commit(action: () => Promise<void>) {
-    if (isWeb || !mounted.current) return;
-    setPending((count) => count + 1);
+  async function handleAutoStartChange(enabled: boolean) {
+    if (isWeb || !mounted.current || saving) return;
+    setSaving(true);
     setError(null);
+    edited.current.autoStart = true;
     try {
-      await action();
+      const saved = await saveAccessSettings({ webAccessAutoStart: enabled });
+      if (saved) state.rememberAutoStart(enabled);
     } catch (reason) {
       if (mounted.current) setError(errorText(reason));
     } finally {
-      if (mounted.current) setPending((count) => count - 1);
+      if (mounted.current) setSaving(false);
     }
   }
 
-  const handleAutoStartChange = (enabled: boolean) => commit(async () => {
-    edited.current.autoStart = true;
-    const saved = await saveAccessSettings({ webAccessAutoStart: enabled });
-    if (saved) state.rememberAutoStart(enabled);
-  });
-
   function setPortDraft(value: string) {
+    dirty.current.port = true;
     edited.current.port = true;
     state.setPort(value);
   }
@@ -229,68 +266,73 @@ function useBridgeSettings(info: WebAccessInfo | null) {
     const parsed = parseInt(value.trim(), 10);
     const next = parsed ? Math.min(65535, parsed) : null;
     setPortDraft(next ? String(next) : "");
-    return commit(async () => {
+    submit("port", async () => {
       const saved = await saveAccessSettings({ webAccessPort: next });
       if (saved && mounted.current) state.setConfiguredPort(next);
     });
   }
 
   function setTokenDraft(value: string) {
+    dirty.current.token = true;
     edited.current.token = true;
     state.setToken(value);
   }
 
   function commitToken() {
+    if (!dirty.current.token) return;
     const trimmed = state.tokenDraft?.trim();
-    if (!trimmed) return setTokenDraft(configuredToken ?? info?.token ?? "");
-    if (trimmed.length < MIN_CUSTOM_TOKEN_LENGTH) {
-      setError(t("settings.webAccessTokenTooShort", { min: MIN_CUSTOM_TOKEN_LENGTH }));
-      return;
-    }
-    setTokenDraft(trimmed);
-    return commit(async () => {
+    submit("token", async () => {
+      if (!trimmed) {
+        // Follow the last committed token, including an earlier write still
+        // pending when this draft was cleared.
+        state.setToken(null);
+        return;
+      }
+      if (trimmed.length < MIN_CUSTOM_TOKEN_LENGTH) {
+        throw new Error(t("settings.webAccessTokenTooShort", { min: MIN_CUSTOM_TOKEN_LENGTH }));
+      }
+      state.setToken(trimmed);
       const saved = await saveAccessSettings({ webAccessToken: trimmed });
       if (saved && mounted.current) state.setConfiguredToken(trimmed);
     });
   }
 
-  const rotateToken = () => commit(async () => {
+  const rotateToken = () => submit("token", async () => {
     edited.current.token = true;
     setRotatingToken(true);
     try {
       const token = await queueSettingsEdit(() => ipc.webAccessRotateToken());
       if (token && mounted.current) {
         state.setConfiguredToken(token);
-        setTokenDraft(token);
+        state.setToken(token);
       }
     } finally {
       if (mounted.current) setRotatingToken(false);
     }
   });
 
-  const needsRestart = useMemo(() => {
-    if (!info) return false;
-    if (configuredPort !== null && configuredPort !== info.port) return true;
-    if (configuredToken !== null && configuredToken !== info.token) return true;
-    return false;
-  }, [info, configuredPort, configuredToken]);
+  const needsRestart = !!info && (
+    (configuredPort !== null && configuredPort !== info.port) ||
+    (configuredToken !== null && configuredToken !== info.token)
+  );
 
   return {
-    error: state.error, saving: pending > 0, autoStart: state.autoStart, handleAutoStartChange,
-    portDraft: state.portDraft, setPortDraft, commitPort: () => savePort(state.portDraft),
-    resetPort: () => savePort(""), tokenDraft: state.tokenDraft ?? info?.token ?? "",
+    error: state.error, saving, waitForEdits, autoStart: state.autoStart, handleAutoStartChange,
+    portDraft: state.portDraft, setPortDraft, commitPort: () => { if (dirty.current.port) savePort(state.portDraft); },
+    resetPort: () => savePort(""), tokenDraft: state.tokenDraft ?? configuredToken ?? info?.token ?? "",
     setTokenDraft, commitToken, rotateToken, rotatingToken, needsRestart,
   };
 }
 
 export function useWebAccess() {
   const tabs = useAccessTabs();
-  const bridge = useBridge(tabs.pane);
-  const address = useAccessAddress(bridge.info);
-  const settings = useBridgeSettings(bridge.info);
+  const status = useAccessSnapshot<WebAccessInfo | null>(null, ipc.webAccessStatus);
+  const settings = useBridgeSettings(status.value);
+  const bridge = useBridge(tabs.pane, status, settings.waitForEdits);
+  const address = useAccessAddress(status.value);
   return {
     ...tabs, ...bridge, ...address, ...settings,
     error: settings.error ?? bridge.error,
-    busy: bridge.busy || settings.saving,
+    busy: bridge.busy,
   };
 }

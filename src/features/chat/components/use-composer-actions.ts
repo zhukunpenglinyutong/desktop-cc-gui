@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -10,7 +10,7 @@ import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-u
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import type { PrepareFollow } from "./send-follow";
-import { IMAGE_EXTENSIONS } from "./use-composer-images";
+import { IMAGE_EXTENSIONS, useAttachmentKey } from "./use-composer-images";
 
 interface ComposerActionOptions {
   active: ActiveSession | null;
@@ -145,11 +145,18 @@ function usePendingMention(
 }
 
 function useIncomingFiles({
+  sessionKey,
   composerInputRef,
   importImageFiles,
   supportsImages,
 }: ComposerActionOptions) {
   const { t } = useTranslation();
+  const target = useAttachmentKey(sessionKey);
+  const displayed = useRef<string | null>(sessionKey);
+  useLayoutEffect(() => {
+    displayed.current = sessionKey;
+    return () => { displayed.current = null; };
+  }, [sessionKey]);
   // Shared partition for the file picker, OS drops, and clipboard file
   // pastes: images flow through the sandboxed image pipeline (chips); every
   // other file becomes an @mention at the caret — same as the file tree's
@@ -164,15 +171,24 @@ function useIncomingFiles({
         (IMAGE_EXTENSIONS.includes(ext) ? imagePaths : mentionPaths).push(path);
       }
       if (mentionPaths.length > 0) {
+        const key = target();
+        if (key === null) return;
+        const text = `${mentionPaths.map(mentionToken).join(" ")} `;
         const input = composerInputRef.current;
-        if (input) {
+        if (input && displayed.current === key) {
           input.focus();
-          input.insertText(`${mentionPaths.map(mentionToken).join(" ")} `);
+          input.insertText(text);
+        } else {
+          // The native picker or clipboard can finish after a tab switch.
+          // Append to the original draft without focusing the new editor.
+          const { drafts, setDraft } = useChatStore.getState();
+          const draft = drafts[key] ?? "";
+          setDraft(key, draft + (/\S$/.test(draft) ? " " : "") + text);
         }
       }
       if (imagePaths.length > 0) importImageFiles(imagePaths, supportsImages);
     },
-    [composerInputRef, importImageFiles, supportsImages],
+    [composerInputRef, importImageFiles, supportsImages, target],
   );
 
   // "Add → Files and folders": native multi-picker.

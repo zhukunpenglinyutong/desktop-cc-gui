@@ -419,6 +419,10 @@ export class SessionHistory {
     const key = sessionKey(engine, sessionId, workspacePath);
     const isRunning = () => Boolean(get().streamingByKey[key] || get().bySession[key]?.streaming);
     if (get().archivedSessionKeys[key]) return;
+    if (session.remote && !session.remotePath?.trim()) {
+      set({ actionError: i18n.t("chat.remoteSessionReloadPathMissing") });
+      return;
+    }
     cancelRefreshCheck(key);
     // A delayed completion may already have lowered both UI flags. The
     // pending launch and the routed IDs remain authoritative in that case.

@@ -1,3 +1,4 @@
+import { queueSettingsEdit } from "./settings-write";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key } from "react";
@@ -69,13 +70,13 @@ function usePetPreferences() {
   // Read-modify-write: the local `settings` descends from a mount-time
   // snapshot; persisting it whole would clobber concurrent edits (CLI config
   // page, chat-side model pinning). Apply each patch onto a fresh read.
-  const save = async (patch: Partial<AppSettings>) => {
+  const save = (patch: Partial<AppSettings>) => queueSettingsEdit(async () => {
     const latest = await ipc.refreshAppSettings();
     const next = { ...latest, ...patch };
     await ipc.updateAppSettings(next);
     setSettings(next);
     return next;
-  };
+  });
 
   const onPetScaleChange = (key: Key | null) => run(async () => {
     if (!settings || key == null) return;
@@ -84,7 +85,7 @@ function usePetPreferences() {
     if (next === previous) return;
     setSettings({ ...settings, petScale: next });
     try {
-      const applied = await ipc.setPetScale(next);
+      const applied = await queueSettingsEdit(() => ipc.setPetScale(next));
       setSettings((current) => (current ? { ...current, petScale: normalizePetScale(applied) } : current));
       setError(null);
     } catch (e) {

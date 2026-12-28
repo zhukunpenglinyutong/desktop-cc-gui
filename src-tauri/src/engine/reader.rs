@@ -254,17 +254,16 @@ pub(crate) struct TurnCore {
 
 // A native session can still belong to another turn while this resume is
 // cancelled or refused. Fall back to the legacy session key only when the run
-// key is missing, and check both the virtual pid and run id before draining.
+// key is missing, and check both the process identity and run id before draining.
 pub(crate) fn settle_pending_cards(
     core: &TurnCore,
     state: &mut TurnState,
-    virtual_pid: u32,
+    pid: u32,
 ) -> HashSet<String> {
-    let Some(entry) = core.registry.entry_for_run(
-        &core.run_id,
-        virtual_pid,
-        state.native_session_id.as_deref(),
-    ) else {
+    let Some(entry) =
+        core.registry
+            .entry_for_run(&core.run_id, pid, state.native_session_id.as_deref())
+    else {
         return HashSet::new();
     };
     settle_entry_cards(core, state, &entry)
@@ -272,7 +271,7 @@ pub(crate) fn settle_pending_cards(
 
 /// The entry is a snapshot. Do not re-lookup the key during notification:
 /// a successor may already be using it, even with the same question id.
-fn settle_entry_cards(
+pub(super) fn settle_entry_cards(
     core: &TurnCore,
     state: &mut TurnState,
     entry: &super::registry::ChildEntry,
@@ -307,25 +306,6 @@ fn settle_entry_cards(
 
 /// Native requests die with the run. Expire still-open plans in storage
 /// before notifying the UI. Paths without a database never park plans.
-pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &str) {
-    if let Some(db) = &core.db {
-        expire_pending_plans(
-            db,
-            core.registry.take_plans(key),
-            |plan_id, revision, status| {
-                core.dispatch_event(
-                    state,
-                    EngineEvent::PlanReviewSettled {
-                        plan_id,
-                        revision,
-                        status,
-                    },
-                );
-            },
-        );
-    }
-}
-
 fn expire_pending_plans(
     db: &crate::db::Db,
     plans: Vec<(String, i64, Value)>,

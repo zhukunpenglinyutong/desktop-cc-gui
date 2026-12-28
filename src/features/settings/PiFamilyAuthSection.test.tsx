@@ -2,12 +2,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
+import { CLI_CONFIG_CHANGED_EVENT } from "./providers";
 
 const mocks = vi.hoisted(() => ({
   authList: vi.fn(),
   modelsRead: vi.fn(),
   modelsWrite: vi.fn(),
   saveKey: vi.fn(),
+  terminalWrite: vi.fn(),
+  navigate: vi.fn(),
 }));
 
 vi.mock("@/lib/ipc", () => ({
@@ -16,13 +19,25 @@ vi.mock("@/lib/ipc", () => ({
     piFamilyModelsConfigRead: mocks.modelsRead,
     piFamilyModelsConfigWrite: mocks.modelsWrite,
     piFamilyAuthSetApiKey: mocks.saveKey,
+    getAppSettings: async () => ({}),
+    terminalHostInfo: async () => ({ platform: "macos", shellPath: "/bin/zsh" }),
+    terminalWrite: mocks.terminalWrite,
   },
 }));
-vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
-vi.mock("./piFamilyLogin", () => ({
-  launchPiFamilyLogin: vi.fn(),
-  launchPiFamilyLogout: vi.fn(),
-  waitForPiFamilyLogout: vi.fn(),
+vi.mock("react-router-dom", () => ({ useNavigate: () => mocks.navigate }));
+vi.mock("@/features/chat/store", () => ({
+  useChatStore: { getState: () => ({ active: { workspacePath: "/fixture" } }) },
+}));
+vi.mock("@/features/terminal/store", () => ({
+  useTerminalStore: {
+    getState: () => ({ tabsByWorkspace: { "/fixture": [{ id: "fixture" }] } }),
+  },
+}));
+vi.mock("./terminalLogin", () => ({
+  ENTER: "\r",
+  shellQuote: (value: string) => value,
+  openDedicatedTerminalTab: () => "fixture",
+  waitForSession: async () => true,
 }));
 
 import { PiFamilyAuthSection } from "./PiFamilyAuthSection";
@@ -37,6 +52,8 @@ beforeEach(() => {
   container = document.createElement("div");
   document.body.appendChild(container);
   mocks.saveKey.mockReset();
+  mocks.navigate.mockReset();
+  mocks.terminalWrite.mockReset().mockResolvedValue(undefined);
   mocks.authList.mockReset().mockResolvedValue({
     store: { path: "/home/u/.pi/agent/auth.json", kind: "authJson", exists: true },
     providers: [],
@@ -88,6 +105,48 @@ describe("PiFamilyAuthSection credential reads", () => {
   function button(key: string) {
     return [...container.querySelectorAll("button")].find((btn) => btn.textContent === i18n.t(key))!;
   }
+
+  it.each(["pi", "omp"] as const)("checks %s logout only on returning to its enabled settings page", async engine => {
+    vi.useFakeTimers();
+    const changed = vi.fn();
+    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, changed);
+    try {
+      const subscribed = {
+        store: { path: "/fixture/auth" }, providers: [], oauthProviders: ["openai-codex"],
+      };
+      mocks.authList.mockResolvedValueOnce(subscribed);
+      await render(engine);
+      act(() => button(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout").click());
+      const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+        .find(btn => btn.textContent === i18n.t(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout"))!;
+      await act(async () => confirm.click());
+      expect(mocks.navigate).toHaveBeenCalledWith("/");
+      act(() => root!.render(null));
+      await vi.advanceTimersByTimeAsync(61_000);
+      expect(mocks.terminalWrite).toHaveBeenCalledWith("fixture",
+        engine === "pi" ? "/logout\r" : "omp auth-broker logout openai-codex\r");
+      expect(mocks.authList).toHaveBeenCalledTimes(1);
+      expect(changed).not.toHaveBeenCalled();
+      await render(engine === "pi" ? "omp" : "pi");
+      mocks.authList.mockRejectedValueOnce(new Error("read failed"));
+      await render(engine);
+      expect(changed).not.toHaveBeenCalled();
+      act(() => root!.render(null));
+      mocks.authList.mockResolvedValueOnce(subscribed);
+      await render(engine);
+      expect(changed).not.toHaveBeenCalled();
+      act(() => root!.render(null));
+      await render(engine);
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(mocks.authList).toHaveBeenCalledTimes(5);
+      act(() => root!.render(null));
+      await render(engine);
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, changed);
+      vi.useRealTimers();
+    }
+  });
 
   it("will not reopen an outdated provider file if a post-save refresh fails", async () => {
     await render("pi");

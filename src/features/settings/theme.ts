@@ -1,3 +1,4 @@
+import { updateSettings } from "./settings-write";
 import { ipc } from "@/lib/ipc";
 /** localStorage key holding the last painted theme, read pre-paint by bootstrap.tsx. */
 export const THEME_STORAGE_KEY = "boardui:theme";
@@ -55,10 +56,7 @@ export function applyTheme(theme: string, options: { syncNative?: boolean } = {}
 export function bindThemeChangePersistence(): () => void {
   const onChange = (event: Event) => {
     const theme = (event as CustomEvent<string>).detail === "dark" ? "dark" : "light";
-    ipc
-      .getAppSettings()
-      .then((settings) => ipc.updateAppSettings({ ...settings, theme }))
-      .catch(() => {});
+    void updateSettings(() => ({ theme })).catch(() => {});
   };
   window.addEventListener(THEME_CHANGE_EVENT, onChange);
   return () => window.removeEventListener(THEME_CHANGE_EVENT, onChange);

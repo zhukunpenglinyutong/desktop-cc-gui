@@ -1,13 +1,15 @@
 use super::{atomic_write, settings_write_lock};
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 
 /// One-time import of the legacy app's sidebar groups. Group definitions
 /// merge into our settings.json (matched by name; unseen legacy groups keep
 /// their id and relative order, appended after existing entries), and each
 /// already-imported workspace row picks up its legacy `settings.groupId`.
-/// Assignments the user already made in the new app win (the `group_id IS
-/// NULL` guard); any `workspaceGroupAssignments` written by interim builds is
+/// Valid assignments the user already made in the new app win.
+/// Any `workspaceGroupAssignments` written by interim builds is
 /// absorbed into the workspaces table and the obsolete key stripped. Guarded
 /// by a db meta flag; a fresh machine just records the flag.
 pub fn import_legacy_groups_once(db: &crate::db::Db) -> Result<(), String> {
@@ -19,7 +21,8 @@ pub fn import_legacy_groups_once(db: &crate::db::Db) -> Result<(), String> {
                 [],
                 |r| r.get::<_, String>(0),
             )
-            .ok();
+            .optional()
+            .map_err(|e| e.to_string())?;
         if done.is_some() {
             return Ok(());
         }
@@ -44,29 +47,53 @@ pub fn import_legacy_groups_once(db: &crate::db::Db) -> Result<(), String> {
     Ok(())
 }
 
+// Missing files are normal on first launch. A failed read must not replace
+// existing settings with defaults or mark an incomplete import as finished.
+fn read_source(path: &Path, allow_blank: bool) -> Result<Option<Value>, String> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    if allow_blank && content.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str(&content)
+        .map(Some)
+        .map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn read_group_settings(path: &Path, allow_blank: bool) -> Result<Value, String> {
+    let root = read_source(path, allow_blank)?.unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object()
+        || root
+            .get("workspaceGroups")
+            .is_some_and(|v| !v.is_array() && !v.is_null())
+    {
+        return Err(format!("{}: invalid group settings", path.display()));
+    }
+    Ok(root)
+}
+
 pub(super) fn import_legacy_groups_from(
     db: &crate::db::Db,
-    settings_path: &std::path::Path,
-    legacy_settings_path: &std::path::Path,
-    legacy_workspaces_path: &std::path::Path,
+    settings_path: &Path,
+    legacy_settings_path: &Path,
+    legacy_workspaces_path: &Path,
 ) -> Result<(), String> {
-    let conn = db.0.lock();
-    // Raw JSON on our side: unrelated keys survive untouched and the obsolete
-    // assignments key can be stripped precisely.
-    let mut root: Value = match std::fs::read_to_string(settings_path) {
-        Ok(content) if !content.trim().is_empty() => serde_json::from_str(&content)
-            .map_err(|e| format!("parse {}: {e}", settings_path.display()))?,
-        _ => Value::Object(serde_json::Map::new()),
-    };
-    if !root.is_object() {
-        return Err(format!("{}: not a JSON object", settings_path.display()));
-    }
-
-    let legacy_groups: Vec<Value> = std::fs::read_to_string(legacy_settings_path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
-        .and_then(|v| v.get("workspaceGroups").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
+    // Read and validate every source before changing either destination.
+    // read_settings also treats a blank current file as defaults.
+    let mut root = read_group_settings(settings_path, true)?;
+    let legacy = read_group_settings(legacy_settings_path, false)?;
+    let workspaces =
+        read_source(legacy_workspaces_path, false)?.unwrap_or_else(|| Value::Array(vec![]));
+    let rows = workspaces.as_array().ok_or_else(|| {
+        format!(
+            "{}: expected a workspace list",
+            legacy_workspaces_path.display()
+        )
+    })?;
+    let legacy_groups = legacy.get("workspaceGroups").and_then(Value::as_array);
 
     let mut groups: Vec<Value> = root
         .get("workspaceGroups")
@@ -74,7 +101,7 @@ pub(super) fn import_legacy_groups_from(
         .cloned()
         .unwrap_or_default();
     let original_count = groups.len();
-    let id_map = merge_groups(&mut groups, &legacy_groups);
+    let id_map = merge_groups(&mut groups, legacy_groups.map_or(&[], Vec::as_slice));
     let groups_added = groups.len() != original_count;
 
     let valid_ids: std::collections::HashSet<String> = groups
@@ -99,11 +126,7 @@ pub(super) fn import_legacy_groups_from(
 
     // Legacy workspaces.json is a bare array; path is the join key because a
     // path conflict during the workspace import keeps the new-app row id.
-    let legacy_assignments: Vec<(String, String)> = std::fs::read_to_string(legacy_workspaces_path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+    let legacy_assignments: Vec<LegacyAssignment> = rows
         .iter()
         .filter_map(|w| {
             let path = w.get("path").and_then(Value::as_str)?.trim();
@@ -112,7 +135,11 @@ pub(super) fn import_legacy_groups_from(
                 .get(gid)
                 .cloned()
                 .or_else(|| valid_ids.contains(gid).then(|| gid.to_string()))?;
-            (!path.is_empty()).then(|| (path.to_string(), new_gid))
+            (!path.is_empty()).then(|| LegacyAssignment {
+                path,
+                group: new_gid,
+                obsolete: (!valid_ids.contains(gid)).then_some(gid),
+            })
         })
         .collect();
 
@@ -121,11 +148,11 @@ pub(super) fn import_legacy_groups_from(
     }
     // Publish new definitions first, but retain the only copy of the interim
     // assignments until SQLite commits. Retrying either side is idempotent:
-    // names deduplicate groups and the UPDATEs never replace an assigned row.
+    // names deduplicate groups and the UPDATEs retain valid assignments.
     if groups_added {
         save_groups(settings_path, &root)?;
     }
-    apply_assignments(&conn, &stale, &legacy_assignments)?;
+    apply_assignments(&db.0.lock(), &stale, &legacy_assignments)?;
     if root
         .as_object_mut()
         .and_then(|m| m.remove("workspaceGroupAssignments"))
@@ -190,12 +217,29 @@ fn merge_groups(groups: &mut Vec<Value>, legacy_groups: &[Value]) -> HashMap<Str
     id_map
 }
 
+struct LegacyAssignment<'a> {
+    path: &'a str,
+    group: String,
+    obsolete: Option<&'a str>,
+}
+
 fn apply_assignments(
     conn: &rusqlite::Connection,
     stale: &[(String, String)],
-    legacy_assignments: &[(String, String)],
+    legacy_assignments: &[LegacyAssignment<'_>],
 ) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    // Workspace import runs first and may already have stored the old ID.
+    // A same-name merge retires it only if no existing group still owns it.
+    for assignment in legacy_assignments {
+        if let Some(obsolete) = assignment.obsolete {
+            tx.execute(
+                "UPDATE workspaces SET group_id=NULL WHERE path=?1 AND group_id=?2",
+                rusqlite::params![assignment.path, obsolete],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
     // New-app explicit assignments first; legacy only fills what is still
     // ungrouped.
     for (ws_id, gid) in stale {
@@ -205,10 +249,10 @@ fn apply_assignments(
         )
         .map_err(|e| e.to_string())?;
     }
-    for (path, gid) in legacy_assignments {
+    for assignment in legacy_assignments {
         tx.execute(
             "UPDATE workspaces SET group_id=?2 WHERE path=?1 AND group_id IS NULL",
-            rusqlite::params![path, gid],
+            rusqlite::params![assignment.path, assignment.group],
         )
         .map_err(|e| e.to_string())?;
     }

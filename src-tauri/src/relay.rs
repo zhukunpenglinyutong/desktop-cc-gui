@@ -207,7 +207,7 @@ pub async fn web_relay_start(
         Ok(warning) => warning,
         Err(error) => {
             if bridge_created {
-                bridge_transition.stop_if_token(&app, &bridge_token);
+                bridge_transition.stop_if_token(&app, &bridge_token).await;
             }
             return Err(error);
         }

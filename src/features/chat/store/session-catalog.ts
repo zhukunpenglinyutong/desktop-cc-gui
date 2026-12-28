@@ -79,6 +79,38 @@ function ensureUsableEngine(get: StoreGet, engines: EngineInfo[]) {
   get().setActiveEngine(usable.find((e) => e.available)?.id ?? usable[0].id);
 }
 
+/** Keep only references to hidden remote rows alongside the sidebar. A manual
+ * switch or closing the adjacent tab still needs the original history route. */
+function catalogRows(rows: SessionMeta[], engines: EngineInfo[]) {
+  const sessions = visibleSessions(rows, engines);
+  const hiddenRemoteSessions = sessions.length === rows.length ? [] : rows.filter(
+    (row) => row.remote && !engines.some((e) => e.enabled && e.id === row.engine),
+  );
+  return { sessions, hiddenRemoteSessions };
+}
+
+/** Keep hidden tabs, but never start a disabled CLI or let an automatic
+ * history read without a known source default to local. */
+function automaticTab(
+  { openTabs, engines, sessions, bySession }: Pick<ChatStore, "openTabs" | "engines" | "sessions" | "bySession">,
+  preferred?: ActiveSession,
+) {
+  const enabled = new Set(engines.filter((e) => e.enabled).map((e) => e.id));
+  const available = (tab: ActiveSession) => {
+    if (engines.length && !enabled.has(tab.engine)) return false;
+    if (tab.sessionId === null) return true;
+    const state = bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
+    // A live conversation can precede the scan. Selection reuses its history.
+    if (state?.loading || (state && !state.historyEvicted && state.messages.length)) return true;
+    return sessions.some((row) => row.engine === tab.engine && row.sessionId === tab.sessionId &&
+      (!row.remote || row.workspacePath === tab.workspacePath));
+  };
+  const saved = preferred && openTabs.find((tab) =>
+    sameTab(tab, preferred.engine, preferred.sessionId, preferred.workspacePath),
+  );
+  return saved && available(saved) ? saved : openTabs.find(available) ?? null;
+}
+
 function restoreTabs(
   set: StoreSet,
   workspaces: Workspace[],
@@ -181,13 +213,14 @@ function reconcileSessions(
   sessions: SessionMeta[],
   merged: SessionMeta[],
   archivedSessionKeys: Record<string, true>,
-): Partial<ChatStore> {
-  const visible = visibleSessions(
+  engines = s.engines,
+) {
+  const catalog = catalogRows(
     withoutArchived(
       preserveUnscannedSessions(merged, s.sessions, s.bySession),
       archivedSessionKeys,
     ),
-    s.engines,
+    engines,
   );
   const bySession = { ...s.bySession };
   const drafts = { ...s.drafts };
@@ -231,16 +264,14 @@ function reconcileSessions(
   const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
     ? dedupeTabs(syncedTabs)
     : survivingTabs;
-  const active =
-    s.active?.sessionId &&
-    archivedSessionKeys[
-      sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)
-    ]
-      ? (openTabs[0] ?? null)
-      : s.active && syncWindowsAgyTab(s.active, sessions);
-  persistTabs(openTabs, active);
+  const activeArchived = !!s.active?.sessionId &&
+    !!archivedSessionKeys[sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)];
+  const active = activeArchived
+    ? automaticTab({ openTabs, engines, sessions: catalog.sessions, bySession })
+    : s.active && syncWindowsAgyTab(s.active, sessions);
   return {
-    sessions: visible,
+    activeArchived,
+    ...catalog,
     archivedSessionKeys,
     bySession,
     pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(archivedSessionKeys)),
@@ -260,15 +291,30 @@ export class SessionCatalog {
   private listRequest = 0;
   private appliedList = 0;
   private appliedEngines = 0;
+  // Until restoreTabs reads storage, the empty tab strip is a placeholder.
+  // Keep the latest scan only for that window. The sidebar omits disabled CLIs.
+  private restoring: { sessions?: SessionMeta[] } | null = null;
+  private latestExternal?: { request: number; rows: SessionMeta[] };
 
   constructor(
     private readonly deps: SessionDeps,
     private readonly subscribe: (changedPlans: Set<string>) => () => void,
   ) {}
 
+  // Startup probes plugins after the workspace read. Its plugin result may
+  // be newer than a refresh whose local scan is still in flight, or vice versa.
+  private acceptExternal(request: number, rows: SessionMeta[]) {
+    if (this.latestExternal && request < this.latestExternal.request) return this.latestExternal.rows;
+    // After startup the local and external reads start together. The first
+    // later refresh retires the startup snapshot and its outstanding readers.
+    this.latestExternal = this.restoring ? { request, rows } : undefined;
+    return rows;
+  }
+
   readonly init: ChatStore["init"] = async () => {
     const { set, get, activateTab } = this.deps;
     if (get().initialized) return;
+    this.restoring = {};
     const { thinkingAutoRevision, thinkingDefaultRevision } = get();
     set({ initialized: true });
     // Remember revisions changed live until the startup database snapshot is applied.
@@ -287,20 +333,22 @@ export class SessionCatalog {
     // scan so WSL 等远端会话进侧栏,且重启时已开标签不至于因“会话表无
     // 此会话”被清掉。
     setSessionSourcesChangedCallback(() => void get().refreshSessions());
-    const external = await listExternalSessionMetas();
+    const sourceRequest = ++this.listRequest;
+    const external = this.acceptExternal(sourceRequest, await listExternalSessionMetas());
     const stale = request < this.appliedList;
     const engines = request < this.appliedEngines ? get().engines : initialEngines;
-    const sessions = stale ? get().sessions : initialSessions;
+    const sessions = this.restoring.sessions ?? initialSessions;
     const archivedSessionKeys = stale ? get().archivedSessionKeys : archivedKeyMap(archivedSessions);
     if (!stale) this.appliedList = request;
+    const merged = mergeExternalSessions(sessions, external, workspaces.map((w) => w.path));
     const allSessions = withoutArchived(
-      mergeExternalSessions(sessions, external, workspaces.map((w) => w.path)),
+      stale ? preserveUnscannedSessions(merged, get().sessions, get().bySession) : merged,
       archivedSessionKeys,
     );
     set({
       workspaces,
       workspaceDefaultEngines: settings?.workspaceDefaultEngines ?? {},
-      sessions: visibleSessions(allSessions, engines),
+      ...catalogRows(allSessions, engines),
       archivedSessionKeys,
       engines,
     });
@@ -308,17 +356,19 @@ export class SessionCatalog {
     finishTracking();
     ensureUsableEngine(get, engines);
     const activeTab = restoreTabs(set, workspaces, sessions, allSessions);
+    this.restoring = null;
     applySettings(this.deps, settings, thinkingAutoRevision, thinkingDefaultRevision);
     await Promise.resolve(ipc.getCliConfig?.())
       .then((config) => {
         if (config && request >= this.appliedEngines) set({ providers: engineCurrents(config) });
       })
       .catch(() => {});
-    if (activeTab) activateTab(activeTab);
+    // A tab may have been archived or the user may have switched during the read.
+    const current = get();
+    if (activeTab && !current.active) activateTab(automaticTab(current, activeTab));
   };
 
   readonly refreshSessions: ChatStore["refreshSessions"] = async () => {
-    const { set, get, forgetClosedTab } = this.deps;
     const request = ++this.listRequest;
     const [sessions, external, archivedSessions] = await Promise.all([
       ipc.listSessions().catch(() => null),
@@ -326,10 +376,25 @@ export class SessionCatalog {
       ipc.listArchivedSessions().catch(() => null),
     ]);
     if (!sessions || !archivedSessions || request < this.appliedList) return;
+    this.applyList(request, sessions, external, archivedSessions);
+  };
+
+  // A successful engine refresh can supersede an in-flight session refresh.
+  // Whoever accepts the catalog must retire archived tabs and their state too.
+  private applyList(
+    request: number,
+    sessions: SessionMeta[],
+    external: SessionMeta[],
+    archivedSessions: SessionMeta[],
+    engineUpdate?: Pick<ChatStore, "engines"> & Partial<Pick<ChatStore, "providers">>,
+  ) {
+    const { get, set, forgetClosedTab } = this.deps;
     this.appliedList = request;
+    if (this.restoring) this.restoring.sessions = sessions;
+    const sources = this.acceptExternal(request, external);
     const archivedSessionKeys = archivedKeyMap(archivedSessions);
     const merged = withoutArchived(
-      mergeExternalSessions(sessions, external, get().workspaces.map((w) => w.path)),
+      mergeExternalSessions(sessions, sources, get().workspaces.map((w) => w.path)),
       archivedSessionKeys,
     );
     for (const session of archivedSessions) {
@@ -342,8 +407,15 @@ export class SessionCatalog {
       );
       if (tab) dispatchSessionClosed(sessionLifecycleBase(get, tab));
     }
-    set((s) => reconcileSessions(s, sessions, merged, archivedSessionKeys));
-  };
+    const { activeArchived, ...next } = reconcileSessions(
+      get(), sessions, merged, archivedSessionKeys, engineUpdate?.engines,
+    );
+    if (!this.restoring) persistTabs(next.openTabs, next.active);
+    set({ ...engineUpdate, ...next });
+    // A restored tab may never have loaded. Activate it through the same path
+    // as a manual close, unless a synchronous subscriber already switched.
+    if (activeArchived && get().active === next.active) this.deps.activateTab(next.active);
+  }
 
   readonly refreshEngines: ChatStore["refreshEngines"] = async () => {
     const { set, get } = this.deps;
@@ -359,38 +431,9 @@ export class SessionCatalog {
     this.appliedEngines = request;
     const useList = request >= this.appliedList && sessions && archivedSessions;
     const previousEngines = get().engines;
-    if (useList) this.appliedList = request;
-    set((s) => {
-      const keys = useList
-        ? archivedKeyMap(archivedSessions)
-        : s.archivedSessionKeys;
-      return {
-        engines,
-        archivedSessionKeys: keys,
-        ...dropArchivedAttachments(s, keys),
-        pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(keys)),
-        ...(useList
-          ? {
-              sessions: visibleSessions(
-                withoutArchived(
-                  preserveUnscannedSessions(
-                    mergeExternalSessions(
-                      sessions,
-                      external,
-                      s.workspaces.map((w) => w.path),
-                    ),
-                    s.sessions,
-                    s.bySession,
-                  ),
-                  keys,
-                ),
-                engines,
-              ),
-            }
-          : {}),
-        ...(config ? { providers: engineCurrents(config) } : {}),
-      };
-    });
+    const update = { engines, ...(config ? { providers: engineCurrents(config) } : {}) };
+    if (useList) this.applyList(request, sessions, external, archivedSessions, update);
+    else set(update);
     ensureUsableEngine(get, engines);
     // A newer list may have been filtered using the previous engine set.
     if (!useList && (previousEngines.length !== engines.length ||

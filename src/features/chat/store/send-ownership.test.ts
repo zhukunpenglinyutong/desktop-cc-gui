@@ -151,3 +151,30 @@ it("settles the announced tab on launch failure without disturbing a later send"
     }], engineDeps());
   }
 });
+
+it("does not re-adopt a reused draft after Stop on an announced session while the launch is unacknowledged", async () => {
+  const ack = Promise.withResolvers<SendResult>();
+  vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
+  const state = useChatStore.getState();
+  const sending = state.send("先发", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+  const sessionId = "early-session";
+  const event = { runId, engine: "grok", sessionId, seq: 1 };
+  handleEngineEvents([{ ...event, kind: "session", data: sessionId }], engineDeps());
+  expect(useChatStore.getState().active?.sessionId).toBe(sessionId);
+  await state.interrupt();
+  state.startNewChat(WS, "grok");
+  state.setDraft(key, "属于新对话");
+  state.setComposerAttachments(key, { ...EMPTY_ATTACHMENTS, images: ["new.png"] });
+  ack.resolve({ runId, sessionId });
+  const accepted = await sending;
+  const latest = useChatStore.getState();
+  expect(latest.active?.sessionId).toBeNull();
+  expect(latest.openTabs).toHaveLength(2);
+  expect(latest.drafts[key]).toBe("属于新对话");
+  expect(latest.composerAttachments[key]?.images).toEqual(["new.png"]);
+  expect(latest.bySession["grok/early-session"].interrupted).toBe(true);
+  expect(accepted).toBe(false);
+  expect(runRouting.has(runId)).toBe(false);
+});

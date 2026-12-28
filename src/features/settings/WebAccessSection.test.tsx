@@ -491,3 +491,126 @@ it("finishes an explicit LAN token rotation after leaving while queued", async (
   });
   expect(webAccessRotateToken).toHaveBeenCalledOnce();
 });
+
+async function blurPort(value?: string) {
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="服务端口"]')!;
+  await act(async () => {
+    field.focus();
+    if (value !== undefined) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+  });
+  await act(async () => field.blur());
+}
+
+it("keeps an untouched port out of the write queue, including during initial load", async () => {
+  const initial = Promise.withResolvers<object>();
+  getAppSettings.mockReturnValueOnce(initial.promise);
+  await render();
+  await blurPort();
+  await act(async () => initial.resolve({ webAccessPort: 15000 }));
+  expect(updateAppSettings).not.toHaveBeenCalled();
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="服务端口"]')?.value).toBe("15000");
+  await blurPort();
+  expect(updateAppSettings).not.toHaveBeenCalled();
+});
+
+it.each(["success", "failure", "leave"])("accepts one click after port blur and waits for a confirmed save (%s)", async (mode) => {
+  const write = Promise.withResolvers<void>();
+  updateAppSettings.mockReturnValueOnce(write.promise);
+  webAccessStart.mockResolvedValue(running);
+  await render();
+  await blurPort("14200");
+  const button = action("启动 Web 访问");
+  const disabled = button.disabled;
+  await act(async () => button.click());
+  expect(webAccessStart).not.toHaveBeenCalled();
+  if (mode === "leave") await act(async () => root.render(null));
+  await act(async () => {
+    if (mode === "failure") write.reject(new Error("save failed"));
+    else write.resolve();
+  });
+  expect(disabled).toBe(false);
+  expect(webAccessStart).toHaveBeenCalledTimes(mode === "success" ? 1 : 0);
+  if (mode === "failure") expect(container.textContent).toContain("save failed");
+});
+
+it("can stop the active bridge without waiting for a port edit", async () => {
+  const write = Promise.withResolvers<void>();
+  webAccessStatus.mockResolvedValue(running);
+  updateAppSettings.mockReturnValueOnce(write.promise);
+  await render();
+  await blurPort("15300");
+  await act(async () => action("停止").click());
+  const stopped = webAccessStop.mock.calls.length;
+  await act(async () => write.resolve());
+  expect(stopped).toBe(1);
+  expect(container.textContent).toContain("已停止");
+});
+
+it("round-trips custom LAN tokens through the URL read by the browser", async () => {
+  const token = "plus+hash#amp&percent%20";
+  webAccessStatus.mockResolvedValue({ ...running, token });
+  await render();
+  const url = container.querySelector<HTMLElement>('span[title^="http"]')!.title;
+  expect(new URL(url).searchParams.get("token")).toBe(token);
+});
+
+it("keeps a token failure across a port save and accepts a retry before starting", async () => {
+  updateAppSettings.mockRejectedValueOnce(new Error("token write failed"));
+  webAccessStart.mockResolvedValue(running);
+  await render();
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="访问凭证 (Token)"]')!;
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, running.token);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => field.blur());
+  await blurPort("14200");
+  expect(container.textContent).toContain("token write failed");
+  await act(async () => action("启动 Web 访问").click());
+  expect(webAccessStart).not.toHaveBeenCalled();
+  await act(async () => { field.focus(); field.blur(); });
+  await act(async () => action("启动 Web 访问").click());
+  expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ webAccessToken: running.token }));
+  expect(webAccessStart).toHaveBeenCalledOnce();
+  expect(container.textContent).not.toContain("token write failed");
+});
+
+it("prevents another credential edit while start awaits a confirmed port", async () => {
+  const write = Promise.withResolvers<void>();
+  updateAppSettings.mockReturnValueOnce(write.promise);
+  webAccessStart.mockResolvedValue(running);
+  await render();
+  await blurPort("14200");
+  await act(async () => action("启动 Web 访问").click());
+  const inputs = [...container.querySelectorAll<HTMLInputElement>('input[aria-label]:not([role=switch])')];
+  const locked = inputs.map(input => input.readOnly);
+  const rotate = [...container.querySelectorAll("button")].find(b => b.textContent?.includes("重新生成"))!;
+  const disabled = rotate.disabled;
+  await act(async () => write.resolve());
+  expect(locked).toEqual([true, true]);
+  expect(disabled).toBe(true);
+  expect(webAccessStart).toHaveBeenCalledOnce();
+  expect(inputs.every(input => !input.readOnly)).toBe(true);
+});
+
+it("shows the committed token after cancelling a later draft during a slow write", async () => {
+  const write = Promise.withResolvers<void>();
+  updateAppSettings.mockReturnValueOnce(write.promise);
+  await render();
+  const field = container.querySelector<HTMLInputElement>('input[aria-label="访问凭证 (Token)"]')!;
+  for (const value of [running.token, ""]) {
+    await act(async () => {
+      field.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => field.blur());
+  }
+  await act(async () => write.resolve());
+  expect(updateAppSettings).toHaveBeenCalledOnce();
+  expect(field.value).toBe(running.token);
+});

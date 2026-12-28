@@ -105,6 +105,7 @@ function BridgeCredentials({ model }: BridgeProps) {
             inputClassName="text-center"
             inputMode="numeric"
             placeholder={t("settings.webAccessPortAuto")}
+            isReadOnly={model.busy}
             value={model.portDraft}
             onChange={(v) => model.setPortDraft(v.replace(/\D/g, ""))}
             onBlur={model.commitPort}
@@ -114,7 +115,7 @@ function BridgeCredentials({ model }: BridgeProps) {
             }}
           />
           {Boolean(model.portDraft) && (
-            <Button size="small" variant="ghost" onClick={model.resetPort}>
+            <Button size="small" variant="ghost" disabled={model.busy} onClick={model.resetPort}>
               {t("settings.webAccessPortReset")}
             </Button>
           )}
@@ -131,7 +132,7 @@ function BridgeCredentials({ model }: BridgeProps) {
             className="w-56"
             inputClassName="font-mono text-xs"
             value={model.tokenDraft}
-            isReadOnly={model.rotatingToken}
+            isReadOnly={model.busy || model.rotatingToken}
             onChange={model.setTokenDraft}
             onBlur={model.commitToken}
             onKeyDown={(e) => {
@@ -142,7 +143,7 @@ function BridgeCredentials({ model }: BridgeProps) {
           <Button
             size="small"
             variant="secondary"
-            disabled={model.rotatingToken}
+            disabled={model.busy || model.rotatingToken}
             onClick={() => void model.rotateToken()}
             title={t("settings.webAccessRotateToken")}
           >

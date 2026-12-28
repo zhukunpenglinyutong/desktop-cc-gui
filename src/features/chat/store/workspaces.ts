@@ -5,7 +5,7 @@ import { newId } from "@/lib/id";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, queueSettingsEdit } from "@/features/settings/settings-write";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
@@ -301,7 +301,7 @@ function preferenceActions({ get, set }: WorkspaceDeps): Pick<
 > {
   return {
     setWorkspaceDefaultEngine: async (workspaceId, engine) => {
-      const workspaceDefaultEngines = await ipc.setWorkspaceDefaultEngine(workspaceId, engine);
+      const workspaceDefaultEngines = await queueSettingsEdit(() => ipc.setWorkspaceDefaultEngine(workspaceId, engine));
       set({ workspaceDefaultEngines });
     },
     setWorkspaceAlias: async (workspaceId, alias) => {

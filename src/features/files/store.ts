@@ -15,8 +15,10 @@ import type { ExternalEditorLaunch, FileActions, FilesStore, OpenFileState } fro
 import {
   FILES_ROOT_KEY,
   fileName,
+  pendingRename,
   persistTreeExpansion,
   readWorkspaceExpanded,
+  renameTargetOpen,
   treeEditActions,
   treeExpansionActions,
   treeGitActions,
@@ -27,6 +29,19 @@ import {
 export type { OpenFileState, TreeClipboard } from "./file-store-types";
 export { FILES_ROOT_KEY, fileName, fileTreeWorkspaceKey, joinPath, parentPath, treeLineage } from "./file-tree-state";
 
+type SessionSource = NonNullable<OpenFileState["session"]>;
+
+// Local IPC resolves by engine/ID. Remote IPC also requires both paths.
+// A plugin's summary row may have the same ID as a real local document.
+function missingRemoteSource(target: SessionSource) {
+  return target.remote && (!target.remotePath?.trim() || !target.workspacePath.trim());
+}
+
+function sameSource(a: SessionSource, b: SessionSource) {
+  return !!a.remote === !!b.remote &&
+    (!a.remote || (a.workspacePath === b.workspacePath && a.remotePath === b.remotePath));
+}
+
 /** The native source changed on disk: re-read a conversation the chat already
  *  shows, in place, so it matches without a manual "Refresh rendering". A load
  *  still running may have read the old source, so re-read once it settles. */
@@ -36,7 +51,7 @@ function refreshLoadedConversation(target: NonNullable<OpenFileState["session"]>
     const chat = useChatStore.getState();
     if (!chat.bySession[key]) return;
     const meta = chat.sessions.find((s) => s.engine === target.engine && s.sessionId === target.sessionId);
-    if (meta) void chat.reloadSession(meta);
+    if (meta && sameSource(meta, target)) void chat.reloadSession(meta);
   };
   if (!useChatStore.getState().bySession[key]?.loading) {
     reload();
@@ -62,8 +77,15 @@ function dismissNonFileSurfaces() {
   useReleaseNotesTabStore.getState().deactivate();
 }
 
+let nextEditorId = 0;
+
 const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => ({
   openFile: async (path, range) => {
+    const rename = !get().fileStates[path] && pendingRename(path);
+    if (rename) {
+      await rename;
+      return get().openFile(path, range);
+    }
     const lineLocation = range ? { path, ...range } : null;
     dismissNonFileSurfaces();
     const existing = get().fileStates[path];
@@ -76,7 +98,7 @@ const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => (
       openFiles: [...s.openFiles, path],
       fileStates: {
         ...s.fileStates,
-        [path]: { path, content: null, loading: true, error: null, loadNonce: 0 },
+        [path]: { path, editorId: ++nextEditorId, content: null, loading: true, error: null, loadNonce: 0 },
       },
       activeFilePath: path,
       lineLocation,
@@ -89,8 +111,16 @@ const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => (
   openSessionFile: async (session) => {
     if (session.engine === "agy" || isCompressedCodexSession(session)) return;
     const key = `session:${session.engine}/${session.sessionId}`;
-    dismissNonFileSurfaces();
     const existing = get().fileStates[key];
+    if (missingRemoteSource(session)) {
+      useChatStore.setState({ actionError: i18n.t("chat.sessionEditMissingSource") });
+      return;
+    }
+    if (existing && (!existing.session || !sameSource(session, existing.session))) {
+      useChatStore.setState({ actionError: i18n.t("chat.sessionEditOtherSource") });
+      return;
+    }
+    dismissNonFileSurfaces();
     if (existing) {
       set({ activeFilePath: key });
       if (!get().dirtyPaths[key] && !existing.saving) await get().reloadFile(key);
@@ -166,6 +196,7 @@ const documentActions: FileActions<"saveFile" | "reloadFile"> = (set, get) => ({
     const target = entry.session;
     let savedText = content;
     if (target) {
+      if (missingRemoteSource(target)) throw new Error(i18n.t("chat.sessionEditMissingSource"));
       if (target.engine === "agy" || entry.loading || entry.saving || !entry.version) {
         throw new Error("Session file is not editable; reload it before saving");
       }
@@ -214,9 +245,10 @@ const documentActions: FileActions<"saveFile" | "reloadFile"> = (set, get) => ({
     const target = entry.session;
     // Capture ownership before notifying subscribers. A newer read (even
     // of the same path and session) replaces this object and owns the tab.
-    const pending = { ...entry, loading: true, error: null };
+    const pending = { ...entry, loading: true, loadingEncoding: encoding, error: null };
     set((s) => ({ fileStates: { ...s.fileStates, [path]: pending } }));
     try {
+      if (target && missingRemoteSource(target)) throw new Error(i18n.t("chat.sessionEditMissingSource"));
       const document = target
         ? await ipc.readSessionFile(target.engine, target.sessionId, target.remote ? target.workspacePath : undefined, target.remote ? target.remotePath : undefined)
         : null;
@@ -231,7 +263,7 @@ const documentActions: FileActions<"saveFile" | "reloadFile"> = (set, get) => ({
         return {
           fileStates: {
             ...s.fileStates,
-            [path]: { ...st, ...(document ? { sourcePath: document.path, name: document.name, version: document.version } : {}), content, loading: false, loadNonce: st.loadNonce + 1 },
+            [path]: { ...st, ...(document ? { sourcePath: document.path, name: document.name, version: document.version } : {}), content, loading: false, loadingEncoding: undefined, loadNonce: st.loadNonce + 1 },
           },
         };
       });
@@ -241,7 +273,7 @@ const documentActions: FileActions<"saveFile" | "reloadFile"> = (set, get) => ({
         const st = s.fileStates[path];
         if (st !== pending) return s;
         return {
-          fileStates: { ...s.fileStates, [path]: { ...st, loading: false, error: message } },
+          fileStates: { ...s.fileStates, [path]: { ...st, loading: false, loadingEncoding: undefined, error: message } },
         };
       });
     }
@@ -291,7 +323,9 @@ const tabActions: FileActions<
       return { openFiles };
     }),
 
-  remapOpenFiles: (from, to) =>
+  remapOpenFiles: (from, to) => {
+    if (renameTargetOpen(get().openFiles, from, to)) return;
+    const pending: OpenFileState[] = [];
     set((s) => {
       const mapPath = (p: string) =>
         p === from ? to : p.startsWith(from + "/") ? to + p.slice(from.length) : p;
@@ -300,6 +334,7 @@ const tabActions: FileActions<
       for (const [p, st] of Object.entries(s.fileStates)) {
         const np = mapPath(p);
         fileStates[np] = np === p ? st : { ...st, path: np };
+        if (np !== p && st.loading) pending.push(fileStates[np]);
       }
       const dirtyPaths: Record<string, true> = {};
       for (const p of Object.keys(s.dirtyPaths)) dirtyPaths[mapPath(p)] = true;
@@ -308,8 +343,14 @@ const tabActions: FileActions<
         fileStates,
         dirtyPaths,
         activeFilePath: s.activeFilePath ? mapPath(s.activeFilePath) : null,
+        lineLocation: s.lineLocation ? { ...s.lineLocation, path: mapPath(s.lineLocation.path) } : null,
       };
-    }),
+    });
+    // The old request can only settle its original path, never the new tab.
+    for (const entry of pending) {
+      if (get().fileStates[entry.path] === entry) void get().reloadFile(entry.path, entry.loadingEncoding);
+    }
+  },
 
   closeFilesUnder: (path) => {
     for (const p of [...get().openFiles]) {

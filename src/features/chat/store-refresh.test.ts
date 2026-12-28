@@ -4,11 +4,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage, type SessionMeta } from "@/lib/ipc";
 import { COMPACT_SUMMARY_ROLE } from "./internal-rows";
 import { useChatStore } from "./store";
-import { OPEN_TABS_KEY, persistTabs } from "./store/persistence";
+import { OPEN_TABS_KEY, persistTabs, readPersistedActive, readPersistedTabs } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { selectActiveMonitorStatuses } from "./active-monitor";
 import { listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents } from "./store/engine-events";
+import { pluginBus, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
+import * as sessionSources from "@/features/plugins/runtime/session-source";
 
 describe("refreshSessions and the not-yet-scanned session", () => {
   beforeEach(() => {
@@ -66,6 +68,225 @@ describe("refreshSessions and the not-yet-scanned session", () => {
       await older;
       expect(useChatStore.getState().engines).toEqual([codex]);
       expect(useChatStore.getState().sessions.map((s) => s.title)).toEqual(["新标题"]);
+    },
+  );
+
+  it.each(["refreshEngines", "refreshSessions"] as const)(
+    "preserves saved tabs when %s finishes before startup workspaces",
+    async (action) => {
+      const enabled = { id: "omp", available: true, enabled: true, supportsImages: true, permissions: [] };
+      const engines = [enabled, { ...enabled, id: "codex", enabled: false }];
+      const hidden = { engine: "codex", sessionId: "disabled", workspacePath: WS };
+      const active = { engine: "omp", sessionId: "visible", workspacePath: WS };
+      const removed = { ...active, sessionId: "removed" };
+      const saved = [hidden, active, removed];
+      persistTabs(saved, active);
+      useChatStore.setState({ engines });
+      const workspaces = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
+      vi.mocked(ipc.listWorkspaces).mockReturnValueOnce(workspaces.promise);
+      vi.mocked(ipc.listEngines).mockResolvedValueOnce(engines);
+      if (action === "refreshEngines") vi.mocked(ipc.listEngines).mockResolvedValueOnce(engines);
+      const current = [meta(active.sessionId), { ...meta(hidden.sessionId), ...hidden }];
+      vi.mocked(ipc.listSessions)
+        .mockResolvedValueOnce([meta(removed.sessionId)])
+        .mockResolvedValueOnce(current);
+
+      const startup = useChatStore.getState().init();
+      await useChatStore.getState()[action]();
+      expect.soft(readPersistedTabs()).toEqual(saved);
+      expect.soft(readPersistedActive()).toEqual(active);
+      workspaces.resolve([
+        { id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null },
+      ]);
+      await startup;
+
+      expect(useChatStore.getState().sessions.map((s) => s.sessionId)).toEqual([active.sessionId]);
+      expect(useChatStore.getState().openTabs).toEqual([hidden, active]);
+      expect(useChatStore.getState().active).toEqual(active);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([current[0]]);
+      vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([current[1]]);
+      await useChatStore.getState().refreshSessions();
+      expect(readPersistedTabs()).toEqual([active]);
+      expect(readPersistedActive()).toEqual(active);
+    },
+  );
+
+  it.each(["refreshSessions", "refreshEngines"] as const)(
+    "restores plugin tabs using the newer %s even if the startup source returns last",
+    async (action) => {
+      const tab = { engine: "codex", sessionId: "remote", workspacePath: WS };
+      const fresh = { ...meta(tab.sessionId), ...tab, remote: true, remotePath: "/remote/new" };
+      persistTabs([tab], tab);
+      vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([
+        { id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null },
+      ]);
+      const started = Promise.withResolvers<void>();
+      const old = Promise.withResolvers<SessionMeta[]>();
+      const sources = vi.spyOn(sessionSources, "listExternalSessionMetas")
+        .mockImplementationOnce(() => {
+          started.resolve();
+          return old.promise;
+        })
+        .mockResolvedValueOnce([fresh]);
+      vi.mocked(ipc.loadRemoteSessionPage).mockClear();
+      try {
+        const startup = useChatStore.getState().init();
+        await started.promise;
+        await useChatStore.getState()[action]();
+        old.resolve([{ ...fresh, remotePath: "/remote/stale" }]);
+        await startup;
+        expect(useChatStore.getState().sessions).toEqual([fresh]);
+        expect(useChatStore.getState().active).toEqual(tab);
+        expect(ipc.loadRemoteSessionPage).toHaveBeenCalledExactlyOnceWith(
+          WS, tab.engine, tab.sessionId, fresh.remotePath, 100, undefined,
+        );
+      } finally {
+        sources.mockRestore();
+      }
+    },
+  );
+
+  it.each(["refreshSessions", "refreshEngines"] as const)(
+    "keeps a newer startup source when %s waits on its local scan",
+    async (action) => {
+      const local = { engine: "claude", sessionId: "local", workspacePath: WS };
+      const tab = { engine: "codex", sessionId: "remote", workspacePath: WS };
+      const fresh = { ...meta(tab.sessionId), ...tab, remote: true, remotePath: "/remote/fresh" };
+      persistTabs([local, tab], local);
+      const workspaces = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
+      const scan = Promise.withResolvers<SessionMeta[]>();
+      vi.mocked(ipc.listWorkspaces).mockReturnValueOnce(workspaces.promise);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...meta(local.sessionId), ...local }])
+        .mockReturnValueOnce(scan.promise);
+      const sources = vi.spyOn(sessionSources, "listExternalSessionMetas")
+        .mockResolvedValueOnce(action === "refreshSessions" ? [] : [{ ...fresh, remotePath: "/remote/stale" }])
+        .mockResolvedValueOnce([fresh]);
+      try {
+        const startup = useChatStore.getState().init();
+        const refresh = useChatStore.getState()[action]();
+        workspaces.resolve([
+          { id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null },
+        ]);
+        await startup;
+        const updated = { ...meta(local.sessionId, "updated"), ...local };
+        scan.resolve([updated]);
+        await refresh;
+        vi.mocked(ipc.loadRemoteSessionPage).mockClear();
+        vi.mocked(ipc.loadSessionPage).mockClear();
+        await useChatStore.getState().selectSession(tab.engine, tab.sessionId, WS);
+        expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+        expect(ipc.loadRemoteSessionPage).toHaveBeenCalledExactlyOnceWith(
+          WS, tab.engine, tab.sessionId, fresh.remotePath, 100, undefined,
+        );
+        expect(useChatStore.getState().sessions).toEqual([updated, fresh]);
+      } finally {
+        sources.mockRestore();
+      }
+    },
+  );
+
+  it("includes a source registered after an early refresh while workspaces are pending", async () => {
+    const tab = { engine: "codex", sessionId: "late-source", workspacePath: WS };
+    const fresh = { ...meta(tab.sessionId), ...tab, remote: true, remotePath: "/remote/late" };
+    persistTabs([tab], tab);
+    const workspaces = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
+    vi.mocked(ipc.listWorkspaces).mockReturnValueOnce(workspaces.promise);
+    const sources = vi.spyOn(sessionSources, "listExternalSessionMetas")
+      .mockResolvedValueOnce([]).mockResolvedValueOnce([fresh]);
+    try {
+      const startup = useChatStore.getState().init();
+      await useChatStore.getState().refreshSessions();
+      workspaces.resolve([
+        { id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null },
+      ]);
+      await startup;
+      expect(useChatStore.getState().sessions).toEqual([fresh]);
+      expect(useChatStore.getState().active).toEqual(tab);
+    } finally {
+      sources.mockRestore();
+    }
+  });
+
+  it.each(["init", "refreshSessions", "refreshEngines"] as const)(
+    "%s retains disabled remote tabs without opening local history",
+    async (action) => {
+      const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
+      const remote = { engine: "codex", sessionId: "remote", workspacePath: WS };
+      const enabled = { id: first.engine, available: true, enabled: true, supportsImages: true, permissions: [] };
+      const engines = [enabled, { ...enabled, id: remote.engine, enabled: false }];
+      const workspaces = [{ id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null }];
+      const sources = vi.spyOn(sessionSources, "listExternalSessionMetas");
+      try {
+        for (const remotePath of [undefined, "/remote/history"]) {
+          for (const fallback of [null, { ...first, sessionId: "local" }]) {
+            resetStore();
+            const tabs = fallback ? [remote, fallback] : [remote];
+            persistTabs(tabs, remote);
+            useChatStore.setState({ engines, workspaces, sessions: [], activeEngine: first.engine });
+            if (action === "init") vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce(workspaces);
+            else useChatStore.setState({ openTabs: [first, ...tabs], active: first });
+            if (action !== "refreshSessions") vi.mocked(ipc.listEngines).mockResolvedValueOnce(engines);
+            vi.mocked(ipc.listSessions).mockResolvedValueOnce(fallback ? [{ ...meta(fallback.sessionId), ...fallback }] : []);
+            vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([{ ...meta(first.sessionId), ...first }]);
+            sources.mockResolvedValueOnce([{ ...meta(remote.sessionId), ...remote, remote: true, remotePath }]);
+            vi.mocked(ipc.loadSessionPage).mockClear();
+            vi.mocked(ipc.loadRemoteSessionPage).mockClear();
+            await useChatStore.getState()[action]();
+            expect(ipc.loadSessionPage).not.toHaveBeenCalledWith(remote.engine, remote.sessionId, 100);
+            expect(ipc.loadRemoteSessionPage).not.toHaveBeenCalled();
+            expect(useChatStore.getState().openTabs).toEqual(tabs);
+            expect(useChatStore.getState().active).toEqual(fallback);
+            expect(readPersistedActive()).toEqual(fallback);
+            if (fallback) expect(ipc.loadSessionPage).toHaveBeenCalledExactlyOnceWith(first.engine, fallback.sessionId, 100);
+            vi.mocked(ipc.loadSessionPage).mockClear();
+            if (fallback) useChatStore.getState().closeTab(fallback.engine, fallback.sessionId, WS);
+            else useChatStore.getState().focusTab(remote.engine, remote.sessionId, WS);
+            expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+            if (remotePath) expect(ipc.loadRemoteSessionPage).toHaveBeenCalledExactlyOnceWith(
+              WS, remote.engine, remote.sessionId, remotePath, 100, undefined,
+            );
+            else expect(ipc.loadRemoteSessionPage).not.toHaveBeenCalled();
+          }
+        }
+      } finally {
+        sources.mockRestore();
+      }
+    },
+  );
+
+  it.each(["archive", "switch"] as const)(
+    "respects a tab %s while startup waits for provider settings",
+    async (action) => {
+      const first = { engine: "omp", sessionId: "first", workspacePath: WS };
+      const second = { ...first, sessionId: "second" };
+      persistTabs([first, second], first);
+      vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([
+        { id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null },
+      ]);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce([meta(first.sessionId), meta(second.sessionId)]);
+      const requested = Promise.withResolvers<void>();
+      const config = Promise.withResolvers<Awaited<ReturnType<typeof ipc.getCliConfig>>>();
+      vi.mocked(ipc.getCliConfig).mockImplementationOnce(() => {
+        requested.resolve();
+        return config.promise;
+      });
+      const startup = useChatStore.getState().init();
+      await requested.promise;
+      if (action === "archive") {
+        vi.mocked(ipc.listSessions).mockResolvedValueOnce([meta(second.sessionId)]);
+        vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([meta(first.sessionId)]);
+        await useChatStore.getState().refreshSessions();
+      } else {
+        await useChatStore.getState().selectSession(second.engine, second.sessionId, WS);
+      }
+      config.reject(new Error("offline"));
+      await startup;
+
+      const expected = action === "archive" ? [second] : [first, second];
+      expect(useChatStore.getState().openTabs).toEqual(expected);
+      expect(useChatStore.getState().active).toEqual(second);
+      expect(readPersistedTabs()).toEqual(expected);
+      expect(readPersistedActive()).toEqual(second);
     },
   );
 
@@ -461,6 +682,135 @@ describe("refreshSessions and the not-yet-scanned session", () => {
       sessionId: "s-new",
       title: "VPN 一直超时",
       filePath: "s.jsonl",
+    });
+  });
+
+  it("keeps a restored tab and its new draft when an older engine refresh returns an archive", async () => {
+    const restored = meta("restored-elsewhere");
+    const key = "omp/restored-elsewhere";
+    const pending = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listArchivedSessions).mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
+    vi.mocked(ipc.listSessions).mockResolvedValue([restored]);
+    const older = useChatStore.getState().refreshEngines();
+    await useChatStore.getState().refreshSessions();
+    await useChatStore.getState().selectSession(restored.engine, restored.sessionId, WS);
+    useChatStore.getState().setDraft(key, "新草稿");
+    const { openTabs, active } = useChatStore.getState();
+    pending.resolve([restored]);
+    await older;
+    const latest = useChatStore.getState();
+    expect(latest.archivedSessionKeys[key]).toBeUndefined();
+    expect(latest.openTabs).toEqual(openTabs);
+    expect(latest.active).toEqual(active);
+    expect(latest.drafts[key]).toBe("新草稿");
+  });
+
+  it.each(["refreshSessions", "refreshEngines"] as const)(
+    "activates and loads the untouched successor once when %s archives the active tab",
+    async (action) => {
+      const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
+      const second = { engine: "codex", sessionId: "successor", workspacePath: WS };
+      const next = { ...meta(second.sessionId), ...second, provider: "native", model: "next-model" };
+      useChatStore.setState({
+        openTabs: [first, second], active: first, activeEngine: first.engine,
+        unseen: { "codex/successor": true },
+      });
+      vi.mocked(ipc.listSessions).mockResolvedValue([next]);
+      vi.mocked(ipc.listArchivedSessions).mockResolvedValue([{ ...meta(first.sessionId), ...first }]);
+      vi.mocked(ipc.loadSessionPage).mockClear();
+      const activated = vi.fn();
+      const dispose = pluginBus.on(SESSION_ACTIVATED_TOPIC, activated);
+      try {
+        await useChatStore.getState()[action]();
+        await useChatStore.getState()[action]();
+        expect(useChatStore.getState().active).toEqual(second);
+        expect(useChatStore.getState().activeEngine).toBe(second.engine);
+        expect(useChatStore.getState().unseen).toEqual({});
+        expect(readPersistedTabs()).toEqual([second]);
+        expect(readPersistedActive()).toEqual(second);
+        expect(ipc.loadSessionPage).toHaveBeenCalledExactlyOnceWith(second.engine, second.sessionId, 100);
+        expect(activated).toHaveBeenCalledExactlyOnceWith({
+          engine: second.engine, sessionId: second.sessionId, provider: next.provider, model: next.model,
+        });
+      } finally {
+        dispose();
+      }
+    },
+  );
+
+  it.each(["loading", "cached", "draft"])("activates a %s successor without another history read", async (mode) => {
+    const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
+    const second = { engine: "codex", sessionId: mode === "draft" ? null : "successor", workspacePath: WS };
+    useChatStore.setState({
+      openTabs: [first, second], active: first, activeEngine: first.engine,
+      bySession: mode === "draft" ? {} : {
+        "codex/successor": {
+          ...EMPTY_SESSION, loading: mode === "loading",
+          messages: mode === "cached" ? [{ role: "user", text: "saved", ts: null, seq: 1 }] : [],
+        },
+      },
+    });
+    vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([{ ...meta(first.sessionId), ...first }]);
+    vi.mocked(ipc.loadSessionPage).mockClear();
+    await useChatStore.getState().refreshSessions();
+    expect(useChatStore.getState().activeEngine).toBe(second.engine);
+    expect(readPersistedActive()).toEqual(second);
+    expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+    const retained = vi.fn();
+    pluginBus.on(SESSION_ACTIVATED_TOPIC, retained)();
+    expect(retained).toHaveBeenCalledExactlyOnceWith({
+      engine: second.engine, sessionId: second.sessionId, provider: null, model: null,
+    });
+  });
+
+  it("respects a synchronous tab switch when publishing an archive", async () => {
+    const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
+    const second = { engine: "codex", sessionId: "successor", workspacePath: WS };
+    const chosen = { ...second, sessionId: "chosen" };
+    useChatStore.setState({ openTabs: [first, second, chosen], active: first });
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([second, chosen].map(tab => ({ ...meta(tab.sessionId), ...tab })));
+    vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([{ ...meta(first.sessionId), ...first }]);
+    vi.mocked(ipc.loadSessionPage).mockClear();
+    const unsubscribe = useChatStore.subscribe((s, prev) => {
+      if (s.archivedSessionKeys["claude/archived"] && !prev.archivedSessionKeys["claude/archived"]) {
+        s.focusTab(chosen.engine, chosen.sessionId, WS);
+      }
+    });
+    try {
+      await useChatStore.getState().refreshSessions();
+      expect(useChatStore.getState().active).toEqual(chosen);
+      expect(readPersistedActive()).toEqual(chosen);
+      expect(ipc.loadSessionPage).toHaveBeenCalledExactlyOnceWith(chosen.engine, chosen.sessionId, 100);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("closes an archived tab when the latest list comes from an engine refresh", async () => {
+    const archived = meta("removed-elsewhere");
+    const key = "omp/removed-elsewhere";
+    const tab = { engine: "omp", sessionId: archived.sessionId, workspacePath: WS };
+    useChatStore.setState({
+      sessions: [archived], openTabs: [tab], active: tab, drafts: { [key]: "draft" },
+      bySession: { [key]: { ...EMPTY_SESSION } },
+    });
+    const pending = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(pending.promise).mockResolvedValueOnce([]);
+    vi.mocked(ipc.listArchivedSessions).mockResolvedValue([archived]);
+    const older = useChatStore.getState().refreshSessions();
+    await useChatStore.getState().refreshEngines();
+    pending.resolve([archived]);
+    await older;
+    const latest = useChatStore.getState();
+    expect(latest.archivedSessionKeys[key]).toBe(true);
+    expect(latest.openTabs).toEqual([]);
+    expect(latest.active).toBeNull();
+    expect(latest.drafts[key]).toBeUndefined();
+    expect(latest.bySession[key]).toBeUndefined();
+    const activated = vi.fn();
+    pluginBus.on(SESSION_ACTIVATED_TOPIC, activated)();
+    expect(activated).toHaveBeenCalledExactlyOnceWith({
+      engine: null, sessionId: null, provider: null, model: null,
     });
   });
 

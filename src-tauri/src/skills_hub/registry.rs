@@ -63,10 +63,17 @@ pub(super) fn read_registry() -> Registry {
 }
 
 pub(super) fn save_registry(registry: &Registry) -> SkillResult<()> {
-    write_json(
-        &registry_path(),
-        &json!({"repos": &registry.repos, "skills": &registry.skills}),
-    )
+    // Uninstall restores the directory if this commit fails. An in-place
+    // write could already have truncated the registry before reporting Err.
+    let path = registry_path();
+    ensure_dir(&skills_root())?;
+    let mut text = serde_json::to_string_pretty(&json!({
+        "repos": &registry.repos,
+        "skills": &registry.skills
+    }))
+    .map_err(|error| SkillError::other(error.to_string()))?;
+    text.push('\n');
+    crate::settings::atomic_write(&path, &text).map_err(SkillError::other)
 }
 
 /// 条目的 trashedAt（JS truthy 语义：非零数字才算 trashed）。

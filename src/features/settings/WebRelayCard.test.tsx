@@ -26,6 +26,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import "@/lib/i18n";
+import { useAccessTask } from "./useWebAccessTask";
 import { WebRelayCard } from "./WebRelayCard";
 import { queueSettingsEdit } from "./settings-write";
 
@@ -65,17 +66,23 @@ afterEach(() => {
   container.remove();
 });
 
-async function render(onInfoRefresh: () => void = noop) {
+function RelayFixture({ onInfoRefresh, empty }: { onInfoRefresh: () => void; empty: boolean }) {
+  const relayTasks = useAccessTask();
+  return (
+    <WebRelayCard
+      relayTasks={relayTasks}
+      relayUrl={empty ? "" : "https://relay.example"}
+      relayKey={empty ? "" : "KEY"}
+      onRelayUrlChange={noop}
+      onRelayKeyChange={noop}
+      onInfoRefresh={onInfoRefresh}
+    />
+  );
+}
+
+async function render(onInfoRefresh: () => void = noop, empty = false) {
   await act(async () => {
-    root.render(
-      <WebRelayCard
-        relayUrl="https://relay.example"
-        relayKey="KEY"
-        onRelayUrlChange={noop}
-        onRelayKeyChange={noop}
-        onInfoRefresh={onInfoRefresh}
-      />,
-    );
+    root.render(<RelayFixture onInfoRefresh={onInfoRefresh} empty={empty} />);
   });
 }
 
@@ -144,17 +151,7 @@ describe("WebRelayCard 无人值守", () => {
   });
 
   it("cannot be switched on without an address to dial", async () => {
-    await act(async () => {
-      root.render(
-        <WebRelayCard
-          relayUrl=""
-          relayKey=""
-          onRelayUrlChange={noop}
-          onRelayKeyChange={noop}
-          onInfoRefresh={noop}
-        />,
-      );
-    });
+    await render(noop, true);
     expect(
       container.querySelector<HTMLInputElement>('input[type="checkbox"]')
         ?.disabled,

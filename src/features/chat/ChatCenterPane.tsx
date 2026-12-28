@@ -1,4 +1,6 @@
 import { lazy, Suspense, useCallback, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
+import { useFilesStore } from "@/features/files/store";
 import { centerTabRegistry, pluginIdFromRegistryKey, useRegistry } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -189,13 +191,14 @@ function DocumentSurfaces({ pane, surfaces }: SurfaceProps) {
     openFiles, activeFilePath, browserTabs, activeBrowserId, pluginTabs,
     activePluginTabId,
   } = pane;
+  const editorKeys = useFilesStore(useShallow((s) => openFiles.map((path) => s.fileStates[path]?.editorId ?? path)));
   return (
     <>
       {openFiles.length > 0 && (
         <Surface visible={surfaces.editor}>
           <Suspense fallback={<CenteredSpinner />}>
-            {openFiles.map((path) => (
-              <SurfaceItem key={path} active={path === activeFilePath}>
+            {openFiles.map((path, index) => (
+              <SurfaceItem key={editorKeys[index]} active={path === activeFilePath}>
                 <EditorPane path={path} />
               </SurfaceItem>
             ))}

@@ -34,15 +34,18 @@ export function useAccessTask() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const run = useCallback(async (action: () => Promise<void>) => {
+  const run = useCallback(async (
+    action: () => Promise<void>,
+    report: (message: string | null) => void = setError,
+  ) => {
     if (!mounted.current || active.current) return;
     active.current = true;
     setBusy(true);
-    setError(null);
+    report(null);
     try {
       await action();
     } catch (reason) {
-      if (mounted.current) setError(errorText(reason));
+      if (mounted.current) report(errorText(reason));
     } finally {
       active.current = false;
       if (mounted.current) setBusy(false);

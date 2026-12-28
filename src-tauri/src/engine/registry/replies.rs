@@ -160,14 +160,10 @@ impl ProcessRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn take_questions(&self, key: &str) -> Vec<String> {
         self.get(key)
             .map(|entry| entry.take_questions())
-            .unwrap_or_default()
-    }
-    pub(crate) fn take_plans(&self, key: &str) -> Vec<(String, i64, Value)> {
-        self.get(key)
-            .map(|entry| entry.take_plans())
             .unwrap_or_default()
     }
 }

@@ -16,7 +16,7 @@ export const metricsCommands = {
 export const servicesCommands = {
   // usage analytics: the backend sends one page view per launch (desktop-only switch)
   analyticsEnabledGet: () => invoke<boolean>("analytics_enabled_get"),
-  analyticsEnabledSet: (enabled: boolean) => invoke<void>("analytics_enabled_set", { enabled }),
+  analyticsEnabledSet: (enabled: boolean) => afterSettingsWrite(invoke<void>("analytics_enabled_set", { enabled })),
   // web access (start/stop are desktop-only; the bridge answers status too)
   webDevices: () => invoke<WebDevice[]>("web_devices"),
   webDeviceApprove: (id: string) => invoke<boolean>("web_device_approve", { id }),

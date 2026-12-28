@@ -77,10 +77,16 @@ fn preserved_source_for(directory: &str) -> Option<PathBuf> {
         .iter()
         .filter(|entry| trashed_at_of(entry).is_none())
         .find(|entry| eq_ignore_case(&js_string(entry.get("directory")), directory))
-        .and_then(|entry| entry.get("sourcePath"))
+        .and_then(imported_source)
+        .map(Path::to_owned)
+}
+
+pub(super) fn imported_source(entry: &Value) -> Option<&Path> {
+    entry
+        .get("sourcePath")
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+        .map(Path::new)
 }
 
 /// upstream syncSkillToTarget：SSOT → target 的 symlink，任何失败回退整目录递归 copy。
@@ -114,16 +120,15 @@ pub(super) fn sync_skill_to_target(directory: &str, target_id: &str) -> SkillRes
 }
 
 /// upstream removeSkillFromTarget：removePath + 逐级清理空祖先到 baseDir。
-pub(super) fn remove_skill_from_target(directory: &str, target_id: &str) {
+fn remove_skill_from_target(directory: &str, target_id: &str, preserved: Option<&Path>) {
     let Some(target) = target_by_id(target_id) else {
         return;
     };
-    let preserved = preserved_source_for(directory);
     for base_dir in target_dirs(target) {
         let Some(target_path) = target_skill_path(&base_dir, directory) else {
             continue;
         };
-        if preserved.as_deref() == Some(target_path.as_path()) {
+        if preserved == Some(target_path.as_path()) {
             continue;
         }
         remove_path(&target_path);
@@ -160,18 +165,29 @@ pub(super) fn sync_targets_with_results(
 /// 哪个引擎副本没删干净。`kept` 标记该目标是用户自己的来源副本（本来就不
 /// 在删除范围内，保留它就是正确结果）——UI 据此不要说成“已移除”。
 pub(super) fn remove_targets_with_results(directory: &str, target_ids: &[String]) -> Vec<Value> {
-    let preserved = preserved_source_for(directory);
+    remove_targets_preserving(
+        directory,
+        target_ids,
+        preserved_source_for(directory).as_deref(),
+    )
+}
+
+pub(super) fn remove_targets_preserving(
+    directory: &str,
+    target_ids: &[String],
+    preserved: Option<&Path>,
+) -> Vec<Value> {
     let mut results = Vec::new();
     for target_id in target_ids {
         // 用户自己的来源副本不在删除范围内：保留它就是正确结果。
-        let keep_preserved = preserved.as_deref().is_some_and(|path| {
+        let keep_preserved = preserved.is_some_and(|path| {
             target_by_id(target_id).is_some_and(|target| {
                 target_dirs(target)
                     .iter()
                     .any(|base_dir| target_skill_path(base_dir, directory).as_deref() == Some(path))
             })
         });
-        remove_skill_from_target(directory, target_id);
+        remove_skill_from_target(directory, target_id, preserved);
         let gone = !scan_target_skill(directory, target_id);
         results.push(json!({
             "target": target_id,

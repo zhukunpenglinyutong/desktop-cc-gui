@@ -1,10 +1,7 @@
-import { useAccessTask } from "./useWebAccessTask";
+import { useState } from "react";
+import type { useAccessTask } from "./useWebAccessTask";
 
-export type RelayActions = {
-  /** Deployment and connection share editable URL/key fields in the WAN pane. */
-  relayTasks?: ReturnType<typeof useAccessTask>;
-  saveRelayFields: (url: string, key: string, isCurrent?: () => boolean) => Promise<void>;
-};
+export type RelayTasks = ReturnType<typeof useAccessTask>;
 
 // An explicit deployment may outlive the pane. A newer successful deployment
 // or connection owns the fields even if the first result comes back last.
@@ -19,13 +16,14 @@ export function reserveRelayResult() {
   };
 }
 
-export function useRelayTask(shared: RelayActions["relayTasks"]) {
-  const local = useAccessTask();
-
-  function run(action: () => Promise<void>) {
-    if (!shared) return local.run(action);
-    return shared.run(() => local.run(action));
-  }
-
-  return { ...local, run, busy: shared?.busy ?? local.busy };
+// Both cards live in the same pane. One lock covers both actions, while
+// each card reports only the failure of its own last accepted action.
+export function useRelayTask(shared: RelayTasks) {
+  const [error, setError] = useState<string | null>(null);
+  return {
+    busy: shared.busy,
+    mounted: shared.mounted,
+    error,
+    run: (action: () => Promise<void>) => shared.run(action, setError),
+  };
 }

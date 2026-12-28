@@ -8,7 +8,7 @@ import {
 } from "./persistence";
 import { patchSession } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, updateSettings } from "@/features/settings/settings-write";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -138,13 +138,11 @@ export function createPreferenceActions(
       set({ permission });
     },
     setOmpServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, ompOpenaiServiceTier: tier });
+      await updateSettings(() => ({ ompOpenaiServiceTier: tier }));
       set({ ompServiceTier: tier });
     },
     setCodexServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, codexServiceTier: tier });
+      await updateSettings(() => ({ codexServiceTier: tier }));
       set({ codexServiceTier: tier });
     },
 

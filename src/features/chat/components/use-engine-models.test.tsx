@@ -395,6 +395,52 @@ describe("useEngineModels probe dispatch", () => {
 });
 
 describe("useEngineModels refresh scope", () => {
+  it.each(["dsh", "omp"])("停用 %s 时清除已缓存的本地和远程目录", async engine => {
+    const list = vi.mocked(ipc.listEngineModels).mockImplementation(async (_id, ws) => ({
+      models: [{ id: "A/live", provider: "A" }], authoritative: true, remote: ws === WS_REMOTE,
+    }));
+    const pinModels = vi.fn(noopPin);
+    const open = (workspacePath: string) => render({ models: { [engine]: "A/live" }, pinModels, workspacePath });
+    engines = [engineInfo(engine, true)];
+    await open("/local");
+    await open(WS_REMOTE);
+    expect(list).toHaveBeenCalledTimes(2);
+    engines = [engineInfo(engine, true, false)];
+    await open(WS_REMOTE);
+    expect(latest.catalogs[engine]).toBeUndefined();
+    await open("/local");
+    expect(latest.catalogs[engine]).toBeUndefined();
+    expect(list).toHaveBeenCalledTimes(2);
+    engines = [engineInfo(engine, true)];
+    await open("/local");
+    await open(WS_REMOTE);
+    expect(list).toHaveBeenCalledTimes(4);
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it.each(["dsh", "omp"])("停用后旧的 %s 目录不能替换用户选择，重新启用重新探测", async engine => {
+    const stale = Promise.withResolvers<EngineCatalog>();
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce({ models: [{ id: "A/new", provider: "A" }], authoritative: true });
+    const pinModels = vi.fn(noopPin);
+    const props = { models: { [engine]: "A/new" }, pinModels };
+    engines = [engineInfo(engine, true)];
+    await render(props);
+    engines = [engineInfo(engine, true, false)];
+    await render(props);
+    await act(async () => stale.resolve({
+      models: [{ id: "A/stale", provider: "A" }], authoritative: true,
+    }));
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(latest.pendingEngines[engine]).toBeUndefined();
+    engines = [engineInfo(engine, true)];
+    await render(props);
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(latest.catalogs[engine].models[0].id).toBe("A/new");
+  });
+
   it.each([true, false])("旧探针不能清除手动刷新的等待状态或覆盖目录，旧请求先完成=%s", async oldFirst => {
     const old = Promise.withResolvers<EngineCatalog>();
     const fresh = Promise.withResolvers<EngineCatalog>();

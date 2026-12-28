@@ -47,6 +47,7 @@ import {
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
+import { updateSettings } from "@/features/settings/settings-write";
 import { ipc } from "@/lib/ipc";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
@@ -420,10 +421,10 @@ function ProxyQuickToggle() {
     }
     setBusy(true);
     try {
-      const latest = await ipc.getAppSettings();
-      const next = !(latest.systemProxyEnabled ?? false);
-      await ipc.updateAppSettings({ ...latest, systemProxyEnabled: next });
-      setState({ enabled: next, url: latest.systemProxyUrl ?? null });
+      const next = await updateSettings((settings) => ({
+        systemProxyEnabled: !settings.systemProxyEnabled,
+      }));
+      setState({ enabled: !!next.systemProxyEnabled, url: next.systemProxyUrl ?? null });
     } catch {
       // Persist failed: keep the old glyph, the settings page is where the
       // reason is shown.

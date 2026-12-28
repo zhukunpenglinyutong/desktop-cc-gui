@@ -203,16 +203,19 @@ const removeWorktree: WorktreeStore["remove"] = ({
 };
 
 const creationActions: WorktreeActions<"start" | "cancel" | "retry" | "dismiss"> = (set, get) => {
+  // Both success and cancellation resolve the IPC with no value. The event is
+  // the only way to distinguish them, so subscribe before starting Git.
+  const waitingForEvents = new Set<string>();
   const launch = (pending: PendingCreation) => {
-    void ensureWorktreeEvents();
+    const { creationId, args } = pending;
+    waitingForEvents.add(creationId);
     set((s) => ({ pending: [...s.pending, pending] }));
-    void ipc.gitWorktreeCreate(pending.creationId, pending.args).catch(() => {
-      // invoke 本身的失败（非 git 失败）也会以 failed 事件到达；什么都没
-      // 到时兜底成行内失败，不留永远转圈的行。
-      const current = get().pending.find((p) => p.creationId === pending.creationId);
-      if (current && current.stage !== "failed" && current.stage !== "canceled" && current.stage !== "done") {
-        get().applyProgress({ creationId: pending.creationId, stage: "failed", errorKind: "unknown" });
-      }
+    void ensureWorktreeEvents().then((ready) => {
+      if (!waitingForEvents.delete(creationId) || !get().pending.includes(pending)) return;
+      const fail = () => get().applyProgress({ creationId, stage: "failed", errorKind: "unknown" });
+      if (!ready) return fail();
+      // A detailed failure event can arrive before or after the rejection.
+      void ipc.gitWorktreeCreate(creationId, args).catch(fail);
     });
   };
 
@@ -231,6 +234,10 @@ const creationActions: WorktreeActions<"start" | "cancel" | "retry" | "dismiss">
     },
 
     cancel: (creationId) => {
+      if (waitingForEvents.delete(creationId)) {
+        get().applyProgress({ creationId, stage: "canceled" });
+        return;
+      }
       void ipc.gitWorktreeCreateCancel(creationId).catch(() => undefined);
     },
 
@@ -250,6 +257,7 @@ const creationActions: WorktreeActions<"start" | "cancel" | "retry" | "dismiss">
     },
 
     dismiss: (creationId) => {
+      waitingForEvents.delete(creationId);
       set((s) => ({ pending: s.pending.filter((p) => p.creationId !== creationId) }));
     },
   };

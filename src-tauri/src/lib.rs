@@ -184,18 +184,23 @@ fn install_desktop_plugins(builder: tauri::Builder<tauri::Wry>) -> tauri::Builde
         )
 }
 
-fn import_legacy_data(db: &db::Db) {
-    if let Err(error) = db::import_legacy_workspaces_once(db) {
-        // Import failure must never block startup; the sidebar simply
-        // starts empty and the user adds workspaces by hand.
+fn import_legacy_sidebar(
+    workspaces: Result<(), String>,
+    groups: impl FnOnce() -> Result<(), String>,
+) {
+    // Groups consume pending assignments and set their own completion flag.
+    // Leave both for the next launch until the workspace rows have committed.
+    if let Err(error) = workspaces {
         eprintln!("[db] legacy workspace import failed: {error}");
-    }
-
-    if let Err(error) = settings::import_legacy_groups_once(db) {
-        // Same non-fatal rule: groups stay unassigned and the user can
-        // redo them in Settings → 工作区.
+    } else if let Err(error) = groups() {
         eprintln!("[settings] legacy group import failed: {error}");
     }
+}
+
+fn import_legacy_data(db: &db::Db) {
+    import_legacy_sidebar(db::import_legacy_workspaces_once(db), || {
+        settings::import_legacy_groups_once(db)
+    });
 
     if let Err(error) = bots::import_legacy_app_agents_once(db) {
         // Same non-fatal rule: the `#` picker simply starts empty.

@@ -30,65 +30,81 @@ use super::target_sync::*;
 mod remote;
 pub(super) use remote::install_skill;
 
-/// upstream uninstallSkill：全部 target 摘除后 SSOT 移入 .trash（5 分钟可 restore），
-/// rename 失败或 SSOT 缺失则彻底删除。
+/// Move the managed copy into the restore window before detaching any targets.
 pub(super) fn uninstall_skill(id: &str) -> SkillResult<Value> {
+    uninstall_with_registry(id, save_registry)
+}
+
+pub(super) fn uninstall_with_registry(
+    id: &str,
+    persist: impl FnOnce(&Registry) -> SkillResult<()>,
+) -> SkillResult<Value> {
     let mut registry = read_registry();
     let Some(position) = find_skill_position(&registry.skills, id) else {
         return Err(SkillError::coded("not_found", "Managed skill not found"));
     };
     let skill = registry.skills[position].clone();
+    if trashed_at_of(&skill).is_some() {
+        return Err(SkillError::coded("not_found", "Skill already uninstalled"));
+    }
     let directory = js_string(skill.get("directory"));
-    let entry_id = skill.get("id").and_then(Value::as_str).map(str::to_string);
+    let entry_id = skill.get("id").and_then(Value::as_str);
     let ssot_path = managed_skill_path(&directory)?;
-    let all_targets: Vec<String> = TARGETS.iter().map(|target| target.id.to_string()).collect();
-    let target_results = remove_targets_with_results(&directory, &all_targets);
     let skill_name = skill.get("name").cloned().unwrap_or(Value::Null);
-    if ssot_path.exists() {
+    registry
+        .skills
+        .retain(|entry| entry.get("id").and_then(Value::as_str) != entry_id);
+    let trash = if ssot_path.try_exists()? {
         ensure_dir(&trash_dir())?;
-        let stamp = now_ms();
-        let trash_name = format!("{}-{stamp}", base64url_no_pad(&directory));
+        // Restore and purge both use the recorded name. Never expand a
+        // potentially full-length directory component to form the trash name.
+        let trash_name = format!("skill-{}", uuid::Uuid::new_v4());
         let trash_path = trash_dir().join(&trash_name);
-        if fs::rename(&ssot_path, &trash_path).is_ok() {
-            if let Some(parent) = ssot_path.parent() {
-                remove_empty_ancestors(parent, &ssot_dir());
-            }
-            let mut trashed = skill.as_object().cloned().unwrap_or_default();
-            trashed.insert("trashedAt".to_string(), json!(stamp));
-            trashed.insert("trashedDirectory".to_string(), json!(trash_name));
-            trashed.insert(
-                "previousTargets".to_string(),
-                skill.get("targets").cloned().unwrap_or_else(|| json!([])),
-            );
-            trashed.insert("targets".to_string(), json!([]));
-            registry
-                .skills
-                .retain(|entry| entry.get("id").and_then(Value::as_str) != entry_id.as_deref());
-            registry.skills.push(Value::Object(trashed));
-            save_registry(&registry)?;
-            purge_expired_trash();
-            append_activity(
-                json!({"action": "uninstall", "name": skill_name, "directory": directory}),
-            );
-            return Ok(json!({
-                "ok": true,
-                "trashed": true,
-                "restoreId": skill.get("id").cloned().unwrap_or(Value::Null),
-                "ttlMs": TRASH_TTL_MS,
-                "targetResults": target_results,
-            }));
+        fs::rename(&ssot_path, &trash_path)?;
+        let mut trashed = skill.as_object().cloned().unwrap_or_default();
+        trashed.insert("trashedAt".to_string(), json!(now_ms()));
+        trashed.insert("trashedDirectory".to_string(), json!(trash_name));
+        trashed.insert(
+            "previousTargets".to_string(),
+            skill.get("targets").cloned().unwrap_or_else(|| json!([])),
+        );
+        trashed.insert("targets".to_string(), json!([]));
+        registry.skills.push(Value::Object(trashed));
+        Some(trash_path)
+    } else {
+        None
+    };
+
+    if let Err(error) = persist(&registry) {
+        if let Some(path) = &trash {
+            fs::rename(path, &ssot_path).map_err(|rollback| {
+                SkillError::other(format!(
+                    "Cannot save uninstall ({error}) or restore skill ({rollback}), backup: {}",
+                    path.display()
+                ))
+            })?;
         }
-        // rename 失败：回退彻底删除。
-        remove_path(&ssot_path);
+        return Err(error);
+    }
+    // Once the registry is updated it no longer yields sourcePath for this
+    // skill. Keep using the original entry to protect the user's source copy.
+    let all_targets: Vec<String> = TARGETS.iter().map(|target| target.id.to_string()).collect();
+    let target_results =
+        remove_targets_preserving(&directory, &all_targets, imported_source(&skill));
+    append_activity(json!({"action": "uninstall", "name": skill_name, "directory": directory}));
+    if trash.is_some() {
         if let Some(parent) = ssot_path.parent() {
             remove_empty_ancestors(parent, &ssot_dir());
         }
+        purge_expired_trash();
+        return Ok(json!({
+            "ok": true,
+            "trashed": true,
+            "restoreId": skill.get("id").cloned().unwrap_or(Value::Null),
+            "ttlMs": TRASH_TTL_MS,
+            "targetResults": target_results,
+        }));
     }
-    registry
-        .skills
-        .retain(|entry| entry.get("id").and_then(Value::as_str) != entry_id.as_deref());
-    save_registry(&registry)?;
-    append_activity(json!({"action": "uninstall", "name": skill_name, "directory": directory}));
     Ok(json!({"ok": true, "trashed": false, "targetResults": target_results}))
 }
 

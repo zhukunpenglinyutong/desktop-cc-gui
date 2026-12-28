@@ -34,9 +34,13 @@ void listen<boolean>("dsh-host://changed", (event) => {
 // A relay change may emit only a relay event. Even when settings events
 // follow, the caller can start its next read-modify-write before delivery.
 export async function afterSettingsWrite<T>(write: Promise<T>): Promise<T> {
-  const result = await write;
-  settingsPromise = null;
-  return result;
+  try {
+    return await write;
+  } finally {
+    // A warning may reject after a sanitized snapshot has been committed.
+    // Do not rely on the change event arriving before the next queued edit.
+    settingsPromise = null;
+  }
 }
 
 function fetchAppSettings(): Promise<AppSettings> {
@@ -121,14 +125,8 @@ export const configurationCommands = {
     settingsPromise = null;
     return engines;
   },
-  updateAppSettings: async (settings: AppSettings) => {
-    await invoke<void>("update_app_settings", { settings });
-    // Drop the cache instead of caching `settings`: the backend adjusts what
-    // it stores (it mints the pairing key, drops rejected bin paths), and a
-    // write must never seed the shared copy with something the backend did
-    // not answer — one bad value here blanks every settings page.
-    settingsPromise = null;
-  },
+  updateAppSettings: (settings: AppSettings) =>
+    afterSettingsWrite(invoke<void>("update_app_settings", { settings })),
   listPets: () => invoke<PetSummary[]>("pet_list"),
   /** Raw bytes of an uploaded font file, base64-encoded (设置 → 外观): the
    *  webview cannot read the native dialog's file itself. */

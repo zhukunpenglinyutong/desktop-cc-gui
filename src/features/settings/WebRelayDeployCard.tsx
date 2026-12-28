@@ -10,9 +10,11 @@ import {
 } from "@/components/application/settings/settings-rows";
 import { ipc } from "@/lib/ipc";
 import { pickSavePath } from "@/lib/platform";
-import { reserveRelayResult, useRelayTask, type RelayActions } from "./useRelayTask";
+import { reserveRelayResult, useRelayTask, type RelayTasks } from "./useRelayTask";
+import { saveAccessSettings } from "./useWebAccessTask";
 
-type DeployProps = RelayActions & {
+type DeployProps = {
+  relayTasks: RelayTasks;
   /** Current pairing key, so the exported pack and the field never disagree. */
   relayKey: string;
   onRelayKeyChange: (key: string) => void;
@@ -20,7 +22,7 @@ type DeployProps = RelayActions & {
   onDeployed: (url: string, key: string) => void;
 };
 
-function useDeployment({ relayKey, relayTasks, onRelayKeyChange, onDeployed, saveRelayFields }: DeployProps) {
+function useDeployment({ relayKey, relayTasks, onRelayKeyChange, onDeployed }: DeployProps) {
   const task = useRelayTask(relayTasks);
   const { t } = useTranslation();
   /** Cloudflare API Token for the one-click deploy; kept in memory only —
@@ -48,7 +50,10 @@ function useDeployment({ relayKey, relayTasks, onRelayKeyChange, onDeployed, sav
 
     // Cloudflare never shows this one-time key again. Finish the requested
     // save on navigation, unless a newer result has taken its place.
-    await saveRelayFields(result.url, result.key, isCurrent);
+    await saveAccessSettings({
+      webRelayUrl: result.url || null,
+      webRelayKey: result.key || null,
+    }, isCurrent);
     if (task.mounted.current && isCurrent()) {
       setSuccess(t("settings.webRelayDeployed", { account: result.accountName }));
     }

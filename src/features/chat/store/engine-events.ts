@@ -326,7 +326,7 @@ function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatSto
 }
 
 function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string | undefined {
-  // Plans outlive their run's terminal event: expire_parked_plans settles
+  // Plans outlive their run's terminal event: settle_pending_cards expires
   // parked approvals after done/error at teardown (either order for a
   // kill), so plan events must reach the switch even then.
   const isPlanEvent =

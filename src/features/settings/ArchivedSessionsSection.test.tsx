@@ -180,3 +180,53 @@ it("keeps the confirmation on an unrelated archive notification", async () => {
   expect(container.querySelector("[role=dialog]")).not.toBeNull();
   await click("cancel");
 });
+
+it("keeps the archive marker and local files when the remote source supplied no path", async () => {
+  vi.mocked(ipc.listArchivedSessions).mockResolvedValue([{ ...remote, remotePath: undefined }]);
+  await render();
+  await click("common.delete");
+  await click("confirm");
+  expect(ipc.deleteSession).not.toHaveBeenCalled();
+  expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
+  expect(ipc.restoreSession).not.toHaveBeenCalled();
+  expect(container.querySelector("[role=alert]")?.textContent).toContain("chat.remoteSessionDeletePathMissing");
+  expect(container.textContent).toContain(remote.title);
+});
+
+it.each(["restored", "rerouted", "unrelated", "failed"])(
+  "checks the latest pending archive read before deleting (%s)",
+  async outcome => {
+    await render();
+    await click("common.delete");
+    const read = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listArchivedSessions).mockReturnValueOnce(read.promise);
+    await act(async () => events.changed());
+    await click("confirm");
+    expect(ipc.deleteSession).not.toHaveBeenCalled();
+    await act(async () => {
+      if (outcome === "failed") read.reject(new Error("offline"));
+      else if (outcome === "unrelated") read.resolve([local]);
+      else if (outcome === "rerouted") read.resolve([{ ...local, filePath: "/moved" }]);
+      else read.resolve([]);
+    });
+    expect(ipc.deleteSession).toHaveBeenCalledTimes(outcome === "unrelated" ? 1 : 0);
+    expect(ipc.deleteRemoteSession).not.toHaveBeenCalled();
+    expect(ipc.restoreSession).not.toHaveBeenCalled();
+    if (outcome === "failed") expect(container.querySelector("[role=alert]")?.textContent).toContain("offline");
+  },
+);
+
+it("rechecks after a failed pending archive read before accepting the user's retry", async () => {
+  await render();
+  vi.mocked(ipc.listArchivedSessions).mockRejectedValueOnce(new Error("offline"));
+  await act(async () => events.changed());
+  expect(container.querySelector("[role=alert]")?.textContent).toContain("offline");
+  await click("common.delete");
+  const retry = Promise.withResolvers<SessionMeta[]>();
+  vi.mocked(ipc.listArchivedSessions).mockReturnValueOnce(retry.promise);
+  await click("confirm");
+  expect(ipc.deleteSession).not.toHaveBeenCalled();
+  expect(ipc.listArchivedSessions).toHaveBeenCalledTimes(3);
+  await act(async () => retry.resolve([local]));
+  expect(ipc.deleteSession).toHaveBeenCalledWith(local.engine, local.sessionId);
+});

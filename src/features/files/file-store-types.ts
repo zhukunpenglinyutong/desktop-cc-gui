@@ -16,9 +16,13 @@ export interface TreeClipboard {
 
 export interface OpenFileState {
   path: string;
+  /** Stable across renames. Closing the tab retires this editor identity. */
+  editorId?: number;
   /** null while the first read is in flight. */
   content: FileContent | null;
   loading: boolean;
+  /** Preserve an explicit encoding when an in-flight read needs a new path. */
+  loadingEncoding?: "utf-8" | "gbk";
   error: string | null;
   /** Bumped on every successful (re)load so the editor resets its draft. */
   loadNonce: number;
@@ -108,6 +112,8 @@ export interface FilesStore {
   setClipboard: (item: TreeClipboard | null) => void;
   /** Drop cached tree state at/under a removed path and close its tabs. */
   removeTreePath: (path: string) => void;
+  /** Reserve the target until the native rename and tab migration finish. */
+  renameTreeItem: (from: string, to: string) => Promise<void>;
   /** Re-key cached tree state (and open tabs) after a rename/move. */
   remapTreePath: (from: string, to: string) => void;
   /** Close every tab at or under a removed path. */
