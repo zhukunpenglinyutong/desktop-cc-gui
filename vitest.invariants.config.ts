@@ -58,6 +58,8 @@ const include = [
   "src/features/chat/usage-accounting.test.ts",
   "src/features/chat/usage-refresh-after-turn.test.ts",
   "src/features/chat/use-chat-sidebar.test.tsx",
+  "src/features/chat/use-chat-sidebar-navigation.test.tsx",
+  "src/features/chat/use-chat-sidebar-startup.test.tsx",
   "src/features/files/usePreviewScrollMemory.test.tsx",
   "src/features/plugins/manager/usePlugins.test.ts",
   "src/features/plugins/runtime/loader.test.ts",

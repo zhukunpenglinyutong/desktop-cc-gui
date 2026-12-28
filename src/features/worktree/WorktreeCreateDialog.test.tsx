@@ -4,12 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import type { GitStatus, Workspace } from "@/lib/ipc";
 
+const gitResolvePrMock = vi.fn();
 const gitStatusMock = vi.fn();
 const gitBranchesMock = vi.fn();
 const gitWorktreeListMock = vi.fn();
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
   ipc: {
+    gitResolvePr: (...args: unknown[]) => gitResolvePrMock(...args),
     gitStatus: (...args: unknown[]) => gitStatusMock(...args),
     gitBranches: (...args: unknown[]) => gitBranchesMock(...args),
     gitWorktreeList: (...args: unknown[]) => gitWorktreeListMock(...args),
@@ -142,6 +144,70 @@ describe("WorktreeCreateDialog", () => {
     expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("git unavailable");
     expect(document.body.querySelector("button .lucide-git-branch")).toBeNull();
     expect(row(i18n.t("worktree.createSubmit"))?.disabled).toBe(true);
+  });
+
+  it.each(["", "#17"])("PR 请求晚到时，当前输入 %j 决定预览和提交状态", async (next) => {
+    const pending = deferred<unknown>();
+    const result = {
+      repo: "owner/project", number: 17, degraded: false,
+      branchConflict: false, dirConflict: false,
+    };
+    gitResolvePrMock.mockReturnValueOnce(pending.promise).mockResolvedValue(result);
+    render();
+    await act(async () => {});
+    await act(async () => row(i18n.t("worktree.tabFromPr"))!.click());
+    const field = [...document.body.querySelectorAll("input")].find(
+      (input) => input.placeholder === i18n.t("worktree.prInputPlaceholder"),
+    )!;
+    const type = (value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    vi.useFakeTimers();
+    try {
+      type("17");
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+      expect(gitResolvePrMock).toHaveBeenCalledOnce();
+      type(next);
+      await act(async () => { pending.resolve({ ...result, title: "old result" }); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+      expect(document.body.textContent).not.toContain("old result");
+      expect(row(i18n.t("worktree.createSubmit"))?.disabled).toBe(next === "");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("修改目录后不再显示旧目录的 PR 冲突提示", async () => {
+    const result = {
+      repo: "owner/project", number: 17, degraded: false,
+      branchConflict: false, dirConflict: true,
+    };
+    gitResolvePrMock.mockResolvedValueOnce(result).mockResolvedValue({ ...result, dirConflict: false });
+    render();
+    await act(async () => {});
+    await act(async () => row(i18n.t("worktree.tabFromPr"))!.click());
+    const inputs = [...document.body.querySelectorAll("input")];
+    const pr = inputs.find((input) => input.placeholder === i18n.t("worktree.prInputPlaceholder"))!;
+    const edit = (input: HTMLInputElement, value: string) => act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    vi.useFakeTimers();
+    try {
+      edit(pr, "17");
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+      expect(document.body.textContent).toContain(i18n.t("worktree.dirConflict"));
+      const dir = inputs.find((input) => input.value === gitResolvePrMock.mock.calls[0][3])!;
+      edit(dir, "/repo/new-location");
+      expect(document.body.textContent).not.toContain(i18n.t("worktree.dirConflict"));
+      expect(row(i18n.t("worktree.createSubmit"))?.disabled).toBe(true);
+      await act(async () => { await vi.advanceTimersByTimeAsync(450); });
+      expect(gitResolvePrMock.mock.calls[1][3]).toBe("/repo/new-location");
+      expect(row(i18n.t("worktree.createSubmit"))?.disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("默认取当前分支，而不是远程 main", async () => {

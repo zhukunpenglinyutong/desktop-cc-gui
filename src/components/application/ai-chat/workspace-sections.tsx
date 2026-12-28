@@ -5,10 +5,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
-import {
-  WORKSPACE_DROP_TARGET_ATTR,
-  WorkspaceSortableList,
-} from "@/components/application/ai-chat/workspace-sortable-list";
+import { WORKSPACE_DROP_TARGET_ATTR, WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Input } from "@/components/base/input/input";
 import { RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
@@ -155,31 +152,7 @@ export function ArchivedSection({
   );
 }
 
-/** Sortable workspace tree under the sidebar tabs.
- *  With workspace groups configured, repos render under collapsible group
- *  headers (工作区二级分类); otherwise the flat list renders unchanged. */
-export function WorkspaceSection({
-  repos,
-  sections,
-  collapsedGroups,
-  isRepoExpanded,
-  onToggleRepo,
-  activeThreadId,
-  onThreadSelect,
-  onThreadAction,
-  onThreadContextMenu,
-  onRemoveWorkspace,
-  onNewSessionInWorkspace,
-  onNewWorktree,
-  onReorderWorkspaces,
-  onToggleGroup,
-  onRepoContextMenu,
-  onDropWorkspaceToSection,
-  creatingGroup = false,
-  onCreateGroup,
-  onCreateGroupCancel,
-  beforeTree,
-}: {
+interface WorkspaceSectionProps {
   repos: AiChatRepo[];
   /** Grouped repo tree; absent/empty = legacy flat list. */
   sections?: AiChatRepoSection[];
@@ -211,80 +184,112 @@ export function WorkspaceSection({
   onCreateGroup?: (name: string) => string | null;
   onCreateGroupCancel?: () => void;
   beforeTree?: ReactNode;
+}
+
+function sectionOrderAfterDrop(
+  sections: AiChatRepoSection[] | undefined,
+  sectionId: string | null,
+  repos: AiChatRepo[],
+  pinned: AiChatRepo[],
+  regular: AiChatRepo[],
+  isPinned: boolean,
+  orderedIds: string[],
+) {
+  // Rebuild the global order: other sections keep theirs, the
+  // dragged section takes the new one.
+  const sectionOrder = isPinned
+    ? [...orderedIds, ...regular.map((repo) => repo.id)]
+    : [...pinned.map((repo) => repo.id), ...orderedIds];
+  const all = (sections ?? [{ id: null, name: "", repos }]).flatMap(
+    (section) =>
+      section.id === sectionId
+        ? sectionOrder
+        : section.repos.map((repo) => repo.id),
+  );
+  return all.filter((id): id is string => Boolean(id));
+}
+
+function WorkspaceRows({
+  repos,
+  sectionId,
+  groupCollapsed = false,
+  options,
+}: {
+  repos: AiChatRepo[];
+  sectionId: string | null;
+  /** The owning group is collapsed: row headers stay mounted (avatar identity,
+   *  see the keepMounted disclosure) while their thread lists fold shut, so
+   *  pagination is still recycled like any other collapsed region. */
+  groupCollapsed?: boolean;
+  options: WorkspaceSectionProps;
 }) {
+  const {
+    sections, isRepoExpanded, onToggleRepo, activeThreadId, onThreadSelect,
+    onThreadAction, onThreadContextMenu, onRemoveWorkspace, onNewSessionInWorkspace,
+    onNewWorktree, onReorderWorkspaces, onRepoContextMenu, onDropWorkspaceToSection,
+  } = options;
+  const pinned = repos.filter((repo) => repo.pinned);
+  const regular = repos.filter((repo) => !repo.pinned);
+  const renderPart = (items: AiChatRepo[], isPinned: boolean) => items.length > 0 && (
+    <WorkspaceSortableList
+      key={isPinned ? "pinned" : "regular"}
+      items={items}
+      sectionId={sectionId}
+      onDropToSection={onDropWorkspaceToSection}
+      onReorder={
+        onReorderWorkspaces
+          ? (orderedIds) => onReorderWorkspaces(
+              sectionOrderAfterDrop(sections, sectionId, repos, pinned, regular, isPinned, orderedIds),
+            )
+          : undefined
+      }
+      className={`flex w-full flex-col gap-1${!isPinned && pinned.length > 0 ? " mt-1" : ""}`}
+      renderItem={(repo, drag) => (
+        <RepoItem
+          repo={repo}
+          open={!groupCollapsed && isRepoExpanded(repo)}
+          onToggleOpen={() => onToggleRepo(repo)}
+          activeThreadId={activeThreadId}
+          onThreadSelect={onThreadSelect}
+          onThreadAction={onThreadAction}
+          onThreadContextMenu={onThreadContextMenu}
+          onRemove={onRemoveWorkspace}
+          onNewSession={onNewSessionInWorkspace}
+          onNewWorktree={onNewWorktree}
+          onRepoContextMenu={onRepoContextMenu}
+          isRepoExpanded={isRepoExpanded}
+          onToggleRepo={onToggleRepo}
+          onContextMenu={
+            onRepoContextMenu && repo.id
+              ? (event) => onRepoContextMenu(event, repo.id!)
+              : undefined
+          }
+          isDragging={drag?.isDragging ?? false}
+          dragHandleProps={drag?.dragHandleProps ?? null}
+        />
+      )}
+    />
+  );
+  return <>{renderPart(pinned, true)}{renderPart(regular, false)}</>;
+}
+
+/** Sortable workspace tree under the sidebar tabs.
+ *  With workspace groups configured, repos render under collapsible group
+ *  headers (工作区二级分类); otherwise the flat list renders unchanged. */
+export function WorkspaceSection(props: WorkspaceSectionProps) {
+  const {
+    repos, sections, collapsedGroups, onToggleGroup, creatingGroup = false,
+    onCreateGroup, onCreateGroupCancel, beforeTree,
+  } = props;
   const { t } = useTranslation();
   const hasGroups = Boolean(sections?.some((section) => section.id !== null));
-
-  const renderRepoList = (
-    repos: AiChatRepo[],
-    sectionId: string | null,
-    /** The owning group is collapsed: row headers stay mounted (avatar identity,
-     *  see the keepMounted disclosure) while their thread lists fold shut, so
-     *  pagination is still recycled like any other collapsed region. */
-    groupCollapsed = false,
-  ) => {
-    const pinned = repos.filter((repo) => repo.pinned);
-    const regular = repos.filter((repo) => !repo.pinned);
-    const renderPart = (items: AiChatRepo[], isPinned: boolean) => items.length > 0 && (
-      <WorkspaceSortableList
-        key={isPinned ? "pinned" : "regular"}
-        items={items}
-        sectionId={sectionId}
-        onDropToSection={onDropWorkspaceToSection}
-        onReorder={
-          onReorderWorkspaces
-            ? (orderedIds) => {
-                // Rebuild the global order: other sections keep theirs, the
-                // dragged section takes the new one.
-                const sectionOrder = isPinned
-                  ? [...orderedIds, ...regular.map((repo) => repo.id)]
-                  : [...pinned.map((repo) => repo.id), ...orderedIds];
-                const all = (sections ?? [{ id: null, name: "", repos }]).flatMap(
-                  (section) =>
-                    section.id === sectionId
-                      ? sectionOrder
-                      : section.repos.map((repo) => repo.id),
-                );
-                onReorderWorkspaces(all.filter((id): id is string => Boolean(id)));
-              }
-            : undefined
-        }
-        className={`flex w-full flex-col gap-1${!isPinned && pinned.length > 0 ? " mt-1" : ""}`}
-        renderItem={(repo, drag) => (
-          <RepoItem
-            repo={repo}
-            open={!groupCollapsed && isRepoExpanded(repo)}
-            onToggleOpen={() => onToggleRepo(repo)}
-            activeThreadId={activeThreadId}
-            onThreadSelect={onThreadSelect}
-            onThreadAction={onThreadAction}
-            onThreadContextMenu={onThreadContextMenu}
-            onRemove={onRemoveWorkspace}
-            onNewSession={onNewSessionInWorkspace}
-            onNewWorktree={onNewWorktree}
-            onRepoContextMenu={onRepoContextMenu}
-            isRepoExpanded={isRepoExpanded}
-            onToggleRepo={onToggleRepo}
-            onContextMenu={
-              onRepoContextMenu && repo.id
-                ? (event) => onRepoContextMenu(event, repo.id!)
-                : undefined
-            }
-            isDragging={drag?.isDragging ?? false}
-            dragHandleProps={drag?.dragHandleProps ?? null}
-          />
-        )}
-      />
-    );
-    return <>{renderPart(pinned, true)}{renderPart(regular, false)}</>;
-  };
 
   return (
     <div className="flex w-full flex-col gap-2.5">
       {beforeTree}
       {!hasGroups && (
         <div {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
-          {renderRepoList(repos, null)}
+          <WorkspaceRows repos={repos} sectionId={null} options={props} />
         </div>
       )}
       {hasGroups &&
@@ -292,7 +297,7 @@ export function WorkspaceSection({
           section.id === null ? (
             <div key="ungrouped" {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }} className={dropTargetClasses}>
               <SidebarDisclosure expanded keepMounted>
-                {renderRepoList(section.repos, null)}
+                <WorkspaceRows repos={section.repos} sectionId={null} options={props} />
               </SidebarDisclosure>
             </div>
           ) : (
@@ -313,11 +318,12 @@ export function WorkspaceSection({
                 expanded={!collapsedGroups.has(section.id)}
                 keepMounted
               >
-                {renderRepoList(
-                  section.repos,
-                  section.id,
-                  collapsedGroups.has(section.id),
-                )}
+                <WorkspaceRows
+                  repos={section.repos}
+                  sectionId={section.id}
+                  groupCollapsed={collapsedGroups.has(section.id)}
+                  options={props}
+                />
               </SidebarDisclosure>
             </div>
           ),

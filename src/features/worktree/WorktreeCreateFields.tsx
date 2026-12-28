@@ -19,6 +19,67 @@ import type { BranchInfo, PrPreview, WorktreeInfo } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
 import { dirNameOf } from "./pr-input";
 
+function useBranchChoices(branches: BranchInfo[]) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  // Opening the popup should hand focus to its search field (combobox
+  // pattern). Done here instead of `autoFocus` so opening a popover inside an
+  // already-focused dialog does not announce as an on-load autofocus.
+  useEffect(() => {
+    if (open) searchRef.current?.focus();
+  }, [open]);
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return branches.filter((b) => !q || b.name.toLowerCase().includes(q));
+  }, [branches, query]);
+  return { open, setOpen, query, setQuery, searchRef, filtered };
+}
+
+function checkoutReason(checkout: WorktreeInfo) {
+  if (checkout.isMain) return "worktree.mainCheckout";
+  if (checkout.prunable) return "worktree.missingDirectory";
+  return "worktree.existingBranchOccupied";
+}
+
+function BranchOption({ branch, checkout, onSelect, remoteLabel }: {
+  branch: BranchInfo;
+  checkout?: WorktreeInfo;
+  onSelect: (name: string) => void;
+  remoteLabel: string;
+}) {
+  const { t } = useTranslation();
+  if (checkout) {
+    const reason = t(checkoutReason(checkout));
+    return (
+      <div
+        aria-disabled="true"
+        className="flex w-full min-w-0 cursor-not-allowed flex-col rounded-lg p-2 text-body-medium text-text-disabled"
+        title={`${branch.name}\n${reason} · ${checkout.path}`}
+      >
+        <span className="truncate">{branch.name}</span>
+        <span className="truncate text-caption-1-regular text-text-tertiary">
+          {reason} · {dirNameOf(checkout.path)}
+        </span>
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(branch.name)}
+      className="flex w-full items-center gap-2 rounded-lg p-2 text-left text-body-medium text-text-primary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+    >
+      <span className="truncate">{branch.name}</span>
+      {branch.isRemote && (
+        <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
+          {remoteLabel}
+        </span>
+      )}
+    </button>
+  );
+}
+
 /** Searchable branch picker mirroring the changes panel's branch dropdown
  *  (trigger + sticky search + scrollable rows). `blocked` names render as
  *  disabled plain rows with the reason — not as fake buttons. */
@@ -40,20 +101,13 @@ export function BranchCombobox({
   /** Trailing tag on remote-tracking rows (t("git.remoteBranch")). */
   remoteLabel: string;
 }) {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const searchRef = useRef<HTMLInputElement>(null);
-  // Opening the popup should hand focus to its search field (combobox
-  // pattern). Done here instead of `autoFocus` so opening a popover inside an
-  // already-focused dialog does not announce as an on-load autofocus.
-  useEffect(() => {
-    if (open) searchRef.current?.focus();
-  }, [open]);
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return branches.filter((b) => !q || b.name.toLowerCase().includes(q));
-  }, [branches, query]);
+  const { open, setOpen, query, setQuery, searchRef, filtered } = useBranchChoices(branches);
+  const select = (name: string) => {
+    onSelect(name);
+    setOpen(false);
+    setQuery("");
+  };
+
   return (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
       <DropdownTrigger
@@ -86,46 +140,15 @@ export function BranchCombobox({
             />
           </div>
         </div>
-        {filtered.map((b) => {
-          const checkout = blocked?.get(b.name);
-          if (checkout) {
-            const reason = checkout.isMain ? t("worktree.mainCheckout")
-              : checkout.prunable ? t("worktree.missingDirectory")
-              : t("worktree.existingBranchOccupied");
-            return (
-              <div
-                key={`${b.isRemote ? "r" : "l"}:${b.name}`}
-                aria-disabled="true"
-                className="flex w-full min-w-0 cursor-not-allowed flex-col rounded-lg p-2 text-body-medium text-text-disabled"
-                title={`${b.name}\n${reason} · ${checkout.path}`}
-              >
-                <span className="truncate">{b.name}</span>
-                <span className="truncate text-caption-1-regular text-text-tertiary">
-                  {reason} · {dirNameOf(checkout.path)}
-                </span>
-              </div>
-            );
-          }
-          return (
-            <button
-              key={`${b.isRemote ? "r" : "l"}:${b.name}`}
-              type="button"
-              onClick={() => {
-                onSelect(b.name);
-                setOpen(false);
-                setQuery("");
-              }}
-              className="flex w-full items-center gap-2 rounded-lg p-2 text-left text-body-medium text-text-primary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-            >
-              <span className="truncate">{b.name}</span>
-              {b.isRemote && (
-                <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
-                  {remoteLabel}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        {filtered.map((b) => (
+          <BranchOption
+            key={`${b.isRemote ? "r" : "l"}:${b.name}`}
+            branch={b}
+            checkout={blocked?.get(b.name)}
+            onSelect={select}
+            remoteLabel={remoteLabel}
+          />
+        ))}
       </DropdownPopover>
     </Dropdown>
   );

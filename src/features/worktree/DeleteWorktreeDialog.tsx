@@ -263,27 +263,38 @@ export function DeleteWorktreeDialog({
   return <RemovalDialog key={identity} workspace={workspace} repoPath={parent?.path} onClose={onClose} />;
 }
 
-function RemovalDialog({ workspace, repoPath, onClose }: {
+interface RemovalDialogProps {
   workspace: Workspace;
   repoPath?: string;
   onClose: () => void;
-}) {
-  const { t } = useTranslation();
-  const meta = worktreeMetaOf(workspace);
-  const registeredBranch = meta?.branch ?? null;
-  const baseRef = meta?.baseRef ?? "main";
+}
 
+function useWorktreeBusy(workspacePath: string) {
   // 进行中保护：该 worktree 有流式会话或活着的终端页签时额外提示。
   const hasStreaming = useChatStore((s) =>
     s.openTabs.some(
       (tab) =>
-        tab.workspacePath === workspace.path &&
+        tab.workspacePath === workspacePath &&
         s.streamingByKey[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
     ),
   );
   const hasTerminals = useTerminalStore(
-    (s) => (s.tabsByWorkspace[workspace.path] ?? []).length > 0,
+    (s) => (s.tabsByWorkspace[workspacePath] ?? []).length > 0,
   );
+  return hasStreaming || hasTerminals;
+}
+
+async function unregisterOnly(workspaceId: string) {
+  // Unknown checkout state can only remove the sidebar registration.
+  const { useChatStore } = await import("@/features/chat/store");
+  await useChatStore.getState().removeWorkspace(workspaceId);
+}
+
+function useRemoval({ workspace, repoPath, onClose }: RemovalDialogProps) {
+  const { t } = useTranslation();
+  const meta = worktreeMetaOf(workspace);
+  const registeredBranch = meta?.branch ?? null;
+  const baseRef = meta?.baseRef ?? "main";
 
   const preflight = useDeletePreflight(workspace.path, repoPath, registeredBranch, baseRef);
   const branch = preflight?.blocked || preflight?.merged == null ? null : registeredBranch;
@@ -295,21 +306,14 @@ function RemovalDialog({ workspace, repoPath, onClose }: {
   const canSubmit = !submitting && (!repoPath || (!!preflight && !locked && !preflight.blocked));
   const warnings = buildWarnings(t, preflight, preflight?.blocked ? null : registeredBranch, baseRef);
 
-  const submit = (unregisterOnly = false) => {
-    if (submitting || (!unregisterOnly && !canSubmit)) return;
+  const submit = (onlyRegistration = false) => {
+    if (submitting || (!onlyRegistration && !canSubmit)) return;
     setSubmitting(true);
     setSubmitError(null);
-    if (!repoPath || unregisterOnly) {
-      // Unknown checkout state can only remove the sidebar registration.
-      void import("@/features/chat/store").then(({ useChatStore }) => {
-        void useChatStore
-          .getState()
-          .removeWorkspace(workspace.id)
-          .then(onClose)
-          .catch((error: unknown) => {
-            setSubmitting(false);
-            setSubmitError(String(error));
-          });
+    if (!repoPath || onlyRegistration) {
+      void unregisterOnly(workspace.id).then(onClose).catch((error: unknown) => {
+        setSubmitting(false);
+        setSubmitError(String(error));
       });
       return;
     }
@@ -324,6 +328,20 @@ function RemovalDialog({ workspace, repoPath, onClose }: {
     onClose();
   };
 
+  return {
+    preflight, branch, baseRef, locked, warnings,
+    deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
+  };
+}
+
+function RemovalDialog(props: RemovalDialogProps) {
+  const { t } = useTranslation();
+  const { workspace, repoPath, onClose } = props;
+  const busy = useWorktreeBusy(workspace.path);
+  const {
+    preflight, branch, baseRef, locked, warnings,
+    deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
+  } = useRemoval(props);
   return (
     <ModalShell
       label={t("worktree.deleteTitle", { branch: branch ?? workspace.name })}
@@ -352,7 +370,7 @@ function RemovalDialog({ workspace, repoPath, onClose }: {
             preflight={preflight}
             locked={locked}
             warnings={warnings}
-            busy={hasStreaming || hasTerminals}
+            busy={busy}
           />
         )}
         {repoPath && preflight?.blocked && !locked && (

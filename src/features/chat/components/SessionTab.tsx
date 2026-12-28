@@ -105,6 +105,22 @@ function TabStatusDot({
   return null;
 }
 
+interface SessionTabProps {
+  tab: SessionTabItem;
+  isActive: boolean;
+  /** This tab is the one being drag-reordered. */
+  dragged: boolean;
+  /** Drop indicator side, null when this tab is not the drop target. */
+  dropBefore: boolean | null;
+  closeLabel: string;
+  /** Right-click menu anchor; omitted when the strip has no tab menu. */
+  onShowMenu?: (tab: SessionTabItem, position: { x: number; y: number }) => void;
+  onSelect: (key: string) => void;
+  onClose: (key: string) => void;
+  onPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  suppressClickRef: React.MutableRefObject<boolean>;
+}
+
 /** One tab in the strip: icon, status dots, label, drop indicator, close
  * button. Selection lives on the tab; the close button sits beside it so no
  * focusable control nests inside the tab. */
@@ -119,21 +135,7 @@ export function SessionTab({
   onClose,
   onPointerDown,
   suppressClickRef,
-}: {
-  tab: SessionTabItem;
-  isActive: boolean;
-  /** This tab is the one being drag-reordered. */
-  dragged: boolean;
-  /** Drop indicator side, null when this tab is not the drop target. */
-  dropBefore: boolean | null;
-  closeLabel: string;
-  /** Right-click menu anchor; omitted when the strip has no tab menu. */
-  onShowMenu?: (tab: SessionTabItem, position: { x: number; y: number }) => void;
-  onSelect: (key: string) => void;
-  onClose: (key: string) => void;
-  onPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
-  suppressClickRef: React.MutableRefObject<boolean>;
-}) {
+}: SessionTabProps) {
   return (
     <div
       data-tab-key={tab.key}
