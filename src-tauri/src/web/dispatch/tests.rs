@@ -148,6 +148,9 @@ fn omitted_desktop_capabilities_keep_the_unknown_command_error() {
         "cli_credential_consent_get",
         "cli_credential_consent_set",
         "cli_credential_sources",
+        "provider_file_paths",
+        "official_config_read",
+        "official_config_write",
         "plugin_install_from_marketplace",
         "plugin_uninstall",
         "plugin_set_enabled",
@@ -179,6 +182,20 @@ fn web_clipboard_commands_report_only_browser_state() {
         };
         let actual = attachments::invoke(action, json!({"paths":["example"]})).unwrap();
         assert_eq!(actual, expected, "{cmd}");
+    }
+}
+
+#[test]
+fn argument_decoding_reuses_owned_strings_and_rejects_wrong_types() {
+    let raw = serde_json::json!({"paths": ["目录/🚀".repeat(1024)]});
+    let address = raw["paths"][0].as_str().unwrap().as_ptr();
+    let args: PathsArgs = parse_args(raw).unwrap();
+    assert_eq!(args.paths[0].as_ptr(), address);
+    for invalid in [Value::Null, serde_json::json!({"paths":[false]})] {
+        let Err(message) = parse_args::<PathsArgs>(invalid) else {
+            panic!("invalid argument accepted");
+        };
+        assert!(message.starts_with("invalid args: "), "{message}");
     }
 }
 

@@ -92,6 +92,9 @@ export function settleOrphanedRuns(
   orphaned: Array<[string, string]>,
 ) {
   if (orphaned.length === 0) return;
+  // Capture this before finishing the lifecycles. A remote archive may
+  // already have dropped the entire session, including its shortcut flag.
+  let releaseComputerUse = orphaned.some(([id]) => runLifecycles.get(id)?.computerUse);
   const byKey = new Map<string, string[]>();
   for (const [runId, key] of orphaned) {
     runRouting.delete(runId);
@@ -110,7 +113,6 @@ export function settleOrphanedRuns(
     if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
     finishRunLifecycle(runId, "failed");
   }
-  let releaseComputerUse = false;
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
@@ -219,6 +221,11 @@ function flushLastFrame(event: ChatEngineEvent, key: string, deps: EngineEventDe
   }
 }
 
+export function uncertainOpenCodeResult(event: ChatEngineEvent): boolean {
+  return event.engine === "opencode" && event.kind === "error" && typeof event.data === "string" &&
+    (event.data === "CCGUI_OPENCODE_STOP_UNCONFIRMED" || event.data.startsWith("CCGUI_OPENCODE_RECEIPT_LOST: "));
+}
+
 export function onError(
   notices: EventNotifications,
   event: ChatEngineEvent,
@@ -227,6 +234,7 @@ export function onError(
 ) {
   const rawError = typeof event.data === "string" ? event.data : "";
   const errorMessage = localizedEngineError(rawError);
+  const uncertain = uncertainOpenCodeResult(event);
   flushLastFrame(event, key, deps);
   clearRetry(key, deps);
   // A round cannot outlive its turn: the CLI's question died with it.
@@ -256,6 +264,7 @@ export function onError(
           ...cur,
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
+          deliveryUncertain: cur.deliveryUncertain || uncertain,
           resumedRunId: undefined,
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
@@ -289,7 +298,8 @@ export function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+  if (!prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
+      rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
@@ -304,6 +314,12 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_FOLLOWUP_TIMEOUT") return i18n.t("chat.followupTimeout");
   if (message === "CCGUI_FOLLOWUP_REPLY_FAILED") return i18n.t("chat.followupReplyFailed");
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
+  if (message === "CCGUI_OPENCODE_STOP_UNCONFIRMED") return i18n.t("chat.opencodeStopUnconfirmed");
+  if (message === "CCGUI_OPENCODE_SESSION_BUSY") return i18n.t("chat.opencodeSessionBusy");
+  const lostReceipt = "CCGUI_OPENCODE_RECEIPT_LOST: ";
+  if (message.startsWith(lostReceipt)) {
+    return i18n.t("chat.opencodeReceiptLost", { detail: message.slice(lostReceipt.length) });
+  }
   const permissionFailure = "CCGUI_OPENCODE_PERMISSION_REPLY_FAILED: ";
   if (message.startsWith(permissionFailure)) {
     return i18n.t("chat.opencodePermissionReplyFailed", { detail: message.slice(permissionFailure.length) });
@@ -336,7 +352,10 @@ export function onWarn(event: ChatEngineEvent, key: string, deps: EngineEventDep
   // and run routing all stay untouched. Cleared by onDone when the turn
   // recovers, overwritten by onError if it ends up failing.
   if (deps.get().bySession[key]?.deliveryUncertain) return;
-  patchSession(deps.set, key, { error: localizedEngineError(event.data as string) });
+  patchSession(deps.set, key, {
+    error: localizedEngineError(event.data as string),
+    ...(uncertainOpenCodeResult(event) ? { deliveryUncertain: true } : {}),
+  });
 }
 
 /** A tool-only or failed turn has no reply to stamp. Never search past its
@@ -480,7 +499,7 @@ export function onDone(
     // breakdown — so re-read the latest per-message snapshot from the session
     // file once the engine has settled it (preserving `model_context_window`
     // via `mergeUsage`). /compact turns need the same re-read on every engine.
-    const lastUser = [...prev.messages].reverse().find((m) => m.role === "user");
+    const lastUser = prev.messages.findLast((m) => m.role === "user");
     const compactTurn = Boolean(lastUser?.text.trim().startsWith("/compact"));
     if (event.engine === "claude" || event.engine === "omp" || compactTurn) {
       setTimeout(() => {

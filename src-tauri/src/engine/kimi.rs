@@ -2,36 +2,11 @@ use super::{
     command_for_binary, images, push_session_id, safe_prompt_arg, BuiltCommand, Engine,
     EngineEvent, SendRequest, Transport,
 };
+use crate::engine::usage::attach_context_window;
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct KimiEngine;
-
-/// 提取并规范化上下文窗口字段
-fn attach_context_window(mut usage: Value) -> Value {
-    if usage.get("model_context_window").is_some() {
-        return usage;
-    }
-
-    let window = usage
-        .get("context_window")
-        .or_else(|| usage.get("contextWindow"))
-        .or_else(|| usage.get("model_context_window"))
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        })
-        .filter(|&w| w > 0);
-
-    if let Some(w) = window {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), Value::Number(w.into()));
-        }
-    }
-
-    usage
-}
 
 pub(super) fn apply_channel(
     command: &mut tokio::process::Command,
@@ -198,7 +173,10 @@ impl Engine for KimiEngine {
                     }
                 }
                 if let Some(usage) = value.get("usage") {
-                    out.push(EngineEvent::Usage(attach_context_window(usage.clone())));
+                    out.push(EngineEvent::Usage(attach_context_window(
+                        usage.clone(),
+                        None,
+                    )));
                 }
             }
             "tool" => {
@@ -230,23 +208,12 @@ mod channel_tests {
         assert!(KimiEngine.transport_for(false) == super::super::Transport::Own);
         assert!(KimiEngine.transport_for(true) == super::super::Transport::Child);
         let req = SendRequest {
-            session_id: None,
             workspace: std::env::temp_dir(),
             prompt: "ask".into(),
-            prompt_contributions: vec![],
-            native_compact: false,
-            images: vec![],
             model: Some("native-model".into()),
             effort: Some("medium".into()),
-            service_tier: None,
             permission: Some("auto".into()),
-            additional_dirs: vec![],
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
+            ..Default::default()
         };
         let built = KimiEngine.host_command(&req, "kimi").unwrap();
         let args: Vec<_> = built.command.as_std().get_args().collect();
@@ -260,20 +227,10 @@ mod channel_tests {
             session_id: Some("existing-session".into()),
             workspace: std::env::temp_dir(),
             prompt: "routing probe".into(),
-            prompt_contributions: vec![],
-            native_compact: false,
-            images: vec![],
             model: Some("selected-model".into()),
-            effort: None,
-            service_tier: None,
             permission: Some("auto".into()),
-            additional_dirs: vec![],
             provider_id: Some("plugin_model-switcher_probe".into()),
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
+            ..Default::default()
         };
         let mut env = HashMap::from([
             ("KIMI_BASE_URL".into(), "https://selected.invalid/v1".into()),

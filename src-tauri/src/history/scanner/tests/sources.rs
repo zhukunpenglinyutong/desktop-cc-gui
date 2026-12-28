@@ -144,19 +144,8 @@ fn scan_codebuddy_reads_only_new_or_changed_identity_heads() -> Result<(), Strin
     };
     write_transcript(&first, "first", &workspace_a, "first title")?;
 
-    let _home_guard = HomeGuard::set(&home);
-    struct ConfigGuard(Option<std::ffi::OsString>);
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("CODEBUDDY_CONFIG_DIR", value),
-                None => std::env::remove_var("CODEBUDDY_CONFIG_DIR"),
-            }
-        }
-    }
-    let previous_config = std::env::var_os("CODEBUDDY_CONFIG_DIR");
-    std::env::set_var("CODEBUDDY_CONFIG_DIR", &config_dir);
-    let _config_guard = ConfigGuard(previous_config);
+    let mut guard = HomeGuard::set(&home);
+    guard.override_path("CODEBUDDY_CONFIG_DIR", &config_dir);
 
     let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
     {

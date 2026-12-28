@@ -60,9 +60,9 @@ pub(super) fn send_host_stream(
         pending.handoff();
         // Only drivers accepting BuiltCommand take ownership of staged files.
         // For the other transports this task keeps the cleanup guard alive.
-        match engine.as_str() {
-            "dsh" => dsh_session::run_host_turn(core, launch.req, dsh_host, killed, pid).await,
-            "opencode" => {
+        match (engine.as_str(), omp_daemon_spec) {
+            ("dsh", _) => dsh_session::run_host_turn(core, launch.req, dsh_host, killed, pid).await,
+            ("opencode", _) => {
                 opencode_session::run_server_turn(
                     core,
                     launch.req,
@@ -73,11 +73,14 @@ pub(super) fn send_host_stream(
                 )
                 .await
             }
-            "qoder" | "qoder-cn" => {
+            ("qoder" | "qoder-cn", _) => {
                 qoder_session::run_acp_turn(core, launch.req, launch.bin, killed, pid).await
             }
-            "grok" | "kimi" => {
-                grok_acp::run_acp_turn(
+            ("omp", Some(spec)) => {
+                omp_daemon::run_daemon_turn(core, launch.req, spec, daemon, killed, pid).await
+            }
+            ("grok" | "kimi" | "minimax" | "omp", _) => {
+                acp_turn::run_acp_turn(
                     core,
                     launch.req,
                     artifacts.handoff(launch.built),
@@ -86,17 +89,7 @@ pub(super) fn send_host_stream(
                 )
                 .await
             }
-            "minimax" => {
-                minimax_acp::run_acp_turn(
-                    core,
-                    launch.req,
-                    artifacts.handoff(launch.built),
-                    killed,
-                    pid,
-                )
-                .await
-            }
-            "codex" => {
+            ("codex", _) => {
                 codex_app::run_app_server_turn(
                     core,
                     launch.req,
@@ -106,21 +99,6 @@ pub(super) fn send_host_stream(
                 )
                 .await
             }
-            "omp" => match omp_daemon_spec {
-                Some(spec) => {
-                    omp_daemon::run_daemon_turn(core, launch.req, spec, daemon, killed, pid).await
-                }
-                None => {
-                    pi_family::omp_acp::run_acp_turn(
-                        core,
-                        launch.req,
-                        artifacts.handoff(launch.built),
-                        killed,
-                        pid,
-                    )
-                    .await
-                }
-            },
             _ => {
                 unreachable!("send_host_stream only routes drives_own_transport engines: {engine}")
             }

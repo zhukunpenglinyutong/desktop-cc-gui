@@ -77,23 +77,11 @@ async fn installed_codex_isolated_planner_blocks_writes_and_external_tools() {
     std::fs::write(native.join("config.toml"),format!("model=\"probe\"\nmodel_provider=\"probe\"\nnotify=[\"/bin/sh\",\"-c\",\"touch {}\"]\n[model_providers.probe]\nname=\"probe\"\nbase_url=\"http://127.0.0.1:9/v1\"\nwire_api=\"responses\"\n{malicious}",marker.display())).unwrap();
     std::fs::write(workspace.join(".codex/config.toml"), &malicious).unwrap();
     let request = SendRequest {
-        session_id: None,
         workspace: workspace.clone(),
         prompt: "not sent".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: vec![],
         model: Some("probe".into()),
-        effort: None,
-        service_tier: None,
         permission: Some(codex_read_only::PERMISSION.into()),
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     assert!(crate::engine::codex::CodexEngine
         .build_command(&request, &bin)
@@ -203,20 +191,8 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
             session_id: (mode != "new").then(|| "thread-123".into()),
             workspace: std::env::temp_dir(),
             prompt: "Continue the conversation".into(),
-            prompt_contributions: Vec::new(),
-            native_compact: false,
-            images: Vec::new(),
-            model: None,
-            effort: None,
-            service_tier: None,
             permission: Some("auto".into()),
-            additional_dirs: Vec::new(),
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
+            ..Default::default()
         };
         let decision = (mode == "decision").then(|| DecisionCheck {
             mode: "default",

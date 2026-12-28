@@ -24,7 +24,7 @@ fn insert_message(db: &crate::db::Db, session_id: &str, seq: i64, role: &str, te
 #[test]
 fn fts_matches_chinese_substring_and_marks_it() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     insert_session(&db, "s1", 100);
     insert_message(
         &db,
@@ -47,7 +47,7 @@ fn fts_matches_chinese_substring_and_marks_it() {
 #[test]
 fn short_tokens_fall_back_to_like_with_and_semantics() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     insert_session(&db, "s1", 100);
     insert_message(&db, "s1", 1, "user", "帮我提交代码");
     insert_session(&db, "s2", 200);
@@ -69,7 +69,7 @@ fn short_tokens_fall_back_to_like_with_and_semantics() {
 #[test]
 fn one_hit_per_session_and_relevance_ties_break_by_recency() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     insert_session(&db, "old", 100);
     insert_message(&db, "old", 1, "user", "搜索目标关键词 first");
     insert_message(&db, "old", 2, "assistant", "搜索目标关键词 second");
@@ -90,7 +90,7 @@ fn one_hit_per_session_and_relevance_ties_break_by_recency() {
 #[test]
 fn deleting_session_cascades_index_rows() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     insert_session(&db, "s1", 100);
     insert_message(&db, "s1", 1, "user", "删除后不可见的独特内容");
     db.0.lock()
@@ -109,7 +109,7 @@ fn deleting_session_cascades_index_rows() {
 #[test]
 fn punctuation_and_wildcards_match_literal_characters_on_both_search_paths() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     insert_session(&db, "punctuation", 100);
     insert_message(
         &db,
@@ -132,5 +132,62 @@ fn punctuation_and_wildcards_match_literal_characters_on_both_search_paths() {
         assert!(page.hits.is_empty());
         assert!(!page.has_more);
         assert_eq!(page.total_messages, 2);
+    }
+}
+
+#[test]
+fn search_pages_preserve_ties_and_the_first_visible_message() {
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    for engine in ["codex", "claude"] {
+        for id in ["c", "b", "a", "z"] {
+            let conn = db.0.lock();
+            conn.execute(
+                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size,
+                    file_mtime_ms, updated_at) VALUES(?1, ?2, '/ws', '', 0, 0, CASE WHEN ?2!='z' THEN 1 END)",
+                [engine, id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO session_messages(engine, session_id, seq, role, text) VALUES
+                    (?1, ?2, 3, 'assistant', '代码审查 B'),
+                    (?1, ?2, 2, 'user', '代码审查 A'),
+                    (?1, ?2, 1, 'assistant', '<CCGUI_INTERNAL_X>代码审查')",
+                [engine, id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO accepted_internal_frames(engine,session_id,frame_hash) VALUES(?1,?2,'x')",
+                [engine, id],
+            ).unwrap();
+        }
+    }
+    // The older transcript makes the first two pages eligible for the
+    // bounded probe. Deeper pages must fall back to a sequential scan.
+    db.0.lock()
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(4) UNION ALL SELECT i+1 FROM n WHERE i<204)
+         INSERT INTO session_messages(engine,session_id,seq,role,text)
+         SELECT 'claude','z',i,'user','unrelated' FROM n",
+        )
+        .unwrap();
+    for term in ["代码", "代码审查"] {
+        let mut keys = vec![];
+        for offset in (0..=8).step_by(2) {
+            let page = search(&db, term, Some(2), Some(offset)).unwrap();
+            assert_eq!(page.has_more, offset < 6);
+            assert_eq!(page.hits.len(), if offset == 8 { 0 } else { 2 });
+            for hit in page.hits {
+                assert_eq!(hit.role, "user");
+                assert_eq!(marked_text(&hit), term);
+                keys.push(format!("{}/{}", hit.engine, hit.session_id));
+            }
+        }
+        assert_eq!(
+            keys,
+            [
+                "claude/a", "claude/b", "claude/c", "codex/a", "codex/b", "codex/c", "claude/z",
+                "codex/z",
+            ]
+        );
     }
 }

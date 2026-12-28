@@ -3,27 +3,9 @@ use super::*;
 #[test]
 fn delete_unscanned_failed_sessions_on_first_attempt() -> Result<(), String> {
     let home = scratch_dir(&format!("delete-unscanned-{}", uuid::Uuid::new_v4()));
-    let _home_guard = HomeGuard::set(&home);
-    // HomeGuard owns HOME_LOCK; restore engine overrides even on a panic.
-    struct EngineHomes(Vec<(&'static str, Option<std::ffi::OsString>)>);
-    impl Drop for EngineHomes {
-        fn drop(&mut self) {
-            for (key, value) in &self.0 {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-        }
-    }
-    let _engine_homes = EngineHomes(
-        ["CODEX_HOME", "CLAUDE_CONFIG_DIR"]
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect(),
-    );
-    std::env::set_var("CODEX_HOME", home.join(".codex"));
-    std::env::set_var("CLAUDE_CONFIG_DIR", home.join(".claude"));
+    let mut guard = HomeGuard::set(&home);
+    guard.override_path("CODEX_HOME", &home.join(".codex"));
+    guard.override_path("CLAUDE_CONFIG_DIR", &home.join(".claude"));
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).map_err(|e| e.to_string())?;
     let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;

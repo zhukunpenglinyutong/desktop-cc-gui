@@ -43,31 +43,22 @@ pub(crate) fn jsonrpc_id_key(id: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_acp_line(value: &Value) -> AcpLine {
-    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        && value.get("method").is_none()
-        && value.get("id").is_none()
-    {
+/// Consume the frame once. Nested tool payloads and model catalogs can be
+/// large, and neither the daemon nor the single-turn reader needs a copy.
+pub(crate) fn parse_acp_line(value: Value) -> AcpLine {
+    let Value::Object(mut fields) = value else {
         return AcpLine::Other;
-    }
-    let method = value.get("method").and_then(Value::as_str);
-    let id = value.get("id").cloned().filter(|id| !id.is_null());
-    let params = value.get("params").cloned().unwrap_or(Value::Null);
-    if let Some(method) = method {
-        if let Some(id) = id {
-            return AcpLine::AgentRequest {
-                id,
-                method: method.to_string(),
-                params,
-            };
-        }
-        return AcpLine::Notification {
-            method: method.to_string(),
-            params,
+    };
+    let id = fields.remove("id").filter(|id| !id.is_null());
+    if let Some(Value::String(method)) = fields.remove("method") {
+        let params = fields.remove("params").unwrap_or(Value::Null);
+        return match id {
+            Some(id) => AcpLine::AgentRequest { id, method, params },
+            None => AcpLine::Notification { method, params },
         };
     }
     if let Some(id) = id {
-        let error = value.get("error").map(|err| {
+        let error = fields.get("error").map(|err| {
             let code = err
                 .get("code")
                 .and_then(Value::as_i64)
@@ -93,7 +84,7 @@ pub(crate) fn parse_acp_line(value: &Value) -> AcpLine {
         });
         return AcpLine::Response {
             id,
-            result: value.get("result").cloned(),
+            result: fields.remove("result"),
             error,
         };
     }

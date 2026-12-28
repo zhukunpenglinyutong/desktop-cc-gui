@@ -31,7 +31,7 @@ import {
   type UpdateMap,
 } from "./InstalledPane.parts";
 import { useInstalledSkills, type InstalledSkillsStore } from "./useInstalledSkills";
-import { useSkillFeedback } from "./useSkillFeedback";
+import { skillErrorText, useSkillFeedback } from "./useSkillFeedback";
 import { useSkillUsage } from "./useSkillUsage";
 import type { SkillRow, SkillTargetId } from "./types";
 import {
@@ -56,7 +56,7 @@ interface PaneActionDeps {
   setImportOpen: (value: boolean) => void;
 }
 
-function repoActions({ store, setUpdates, flash, t, setConfirm }: PaneActionDeps) {
+function repoActions({ store, setUpdates, flash, t, setConfirm, targetLabel }: PaneActionDeps) {
   const handleRefresh = () => {
     return store.refresh().then(async () => {
       // Update signals ride the same refresh: one round trip for the user.
@@ -68,7 +68,7 @@ function repoActions({ store, setUpdates, flash, t, setConfirm }: PaneActionDeps
   const runUpdate = async (skill: SkillRow, force: boolean) => {
     if (!skill.repoOwner || !skill.repoName) return;
     try {
-      await store.runMutation(skill.id, () =>
+      const result = await store.runMutation(skill.id, () =>
         skillsHubApi.install(
           {
             key: skill.key,
@@ -80,19 +80,25 @@ function repoActions({ store, setUpdates, flash, t, setConfirm }: PaneActionDeps
             repoName: skill.repoName as string,
             repoBranch: skill.repoBranch ?? "main",
           },
-          (skill.targets.length > 0 ? skill.targets : ["claude", "codex"]) as SkillTargetId[],
+          skill.targets,
           force,
         ),
       );
       setUpdates((previous) => ({ ...previous, [skill.id]: false }));
+      const { failed } = summarizeTargetResults(result.targetResults);
+      if (failed.length) {
+        const targets = failed.map(({ target }) => targetLabel(target)).join(", ");
+        flash({ tone: "error", text: t("skills.feedback.syncedPartial", { name: skill.name, failed: targets }) }, 0);
+        return;
+      }
       flash({ tone: "success", text: t("skills.feedback.updated", { name: skill.name }) });
     } catch (error) {
-      const code = (error as { code?: string }).code;
+      const code = (error as { code?: string } | null)?.code;
       if (code === "conflict" && !force) {
         setConfirm({ kind: "overwrite", skill });
         return;
       }
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -112,7 +118,7 @@ function uninstallActions({ store, setRestoreId, flash, t, setConfirm }: PaneAct
         flash({ tone: "success", text: t("skills.feedback.uninstalled", { name: skill.name }) });
       }
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -123,7 +129,7 @@ function uninstallActions({ store, setRestoreId, flash, t, setConfirm }: PaneAct
       setRestoreId(null);
       flash({ tone: "success", text: t("skills.feedback.restored") });
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -173,7 +179,7 @@ function targetToggle({ store, targetLabel, flash, t, setBusyTarget }: PaneActio
           : t("skills.feedback.unsyncedOne", vars),
       });
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     } finally {
       // 只清自己这一次的繁忙态：另一个引擎的切换可能同时在飞。
       setBusyTarget((current) =>
@@ -208,7 +214,7 @@ function localActions(deps: PaneActionDeps) {
       reportTargetResults(result.targetResults, skill.name);
       if (selectedId === skill.id) setSelectedId(null);
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -218,7 +224,7 @@ function localActions(deps: PaneActionDeps) {
       reportTargetResults(result.targetResults, skill.name);
       setSelectedId(null);
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -228,7 +234,7 @@ function localActions(deps: PaneActionDeps) {
       reportTargetResults(result.targetResults, directory);
       setImportOpen(false);
     } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+      flash({ tone: "error", text: skillErrorText(error, t) }, 0);
     }
   };
 
@@ -329,7 +335,7 @@ function useInstalledPane() {
     void refreshAction
       .start(() => actions.handleRefresh())
       .catch((error: unknown) => {
-        flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+        flash({ tone: "error", text: skillErrorText(error, t) }, 0);
       });
   };
 

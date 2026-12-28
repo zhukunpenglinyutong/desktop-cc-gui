@@ -397,7 +397,7 @@ pub(super) fn write_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::edit::opencode::tests::Scratch;
+    use crate::history::fixtures::Scratch;
 
     #[test]
     fn late_conflict_reverts_both_replacement_and_staged_deletion() {

@@ -19,6 +19,7 @@ import { RELEASE_NOTES_TAB_KEY, useReleaseNotesTabStore } from "@/features/updat
 import { fileName, useFilesStore } from "@/features/files/store";
 import { useGitStore, type DiffTarget } from "@/features/git/store";
 import type { SessionMeta } from "@/lib/ipc";
+import { sessionsByKey } from "./store/session-utils";
 import { sessionTitle } from "@/lib/session-title";
 import { sessionKey, useChatStore, type ActiveSession } from "./store";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -50,9 +51,7 @@ export interface UseChatTabsResult {
   handleTabCloseLeft: (targetKey: string) => void;
   handleTabCloseRight: (targetKey: string) => void;
   handleTabReorder: (draggedKey: string, targetKey: string, before: boolean) => void;
-  sessionById: Map<string, SessionMeta>;
-  threadStreaming: boolean[];
-  threadRetrying: boolean[];
+  sessionById: ReadonlyMap<string, SessionMeta>;
   openFiles: string[];
   activeFilePath: string | null;
   browserTabs: BrowserTab[];
@@ -167,68 +166,27 @@ function useSessionItems({ t, sessions, openTabs, unseen }: TabSources) {
   // every per-frame stream flush.
   const streamingByKey = useChatStore((s) => s.streamingByKey);
   const retryingByKey = useChatStore((s) => s.retryingByKey);
-  // Per-tab streaming flags for the tab strip; recomputed only when a flag
-  // actually flips (or the tab list changes).
-  const tabStreaming = useMemo(
-    () =>
-      openTabs.map(
-        (tab) => streamingByKey[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)] === true,
-      ),
-    [openTabs, streamingByKey],
-  );
-  // Same for the retry flag: reference-stable, so the strip only re-renders
-  // when a tab actually enters/leaves provider backoff.
-  const tabRetrying = useMemo(
-    () =>
-      openTabs.map(
-        (tab) => retryingByKey[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)] === true,
-      ),
-    [openTabs, retryingByKey],
-  );
-  // Sidebar status dots: per-thread streaming/retry flags plus the unseen map.
-  const threadStreaming = useMemo(
-    () =>
-      sessions.map(
-        (sess) =>
-          streamingByKey[sessionKey(sess.engine, sess.sessionId, sess.workspacePath)] === true,
-      ),
-    [sessions, streamingByKey],
-  );
-  const threadRetrying = useMemo(
-    () =>
-      sessions.map(
-        (sess) =>
-          retryingByKey[sessionKey(sess.engine, sess.sessionId, sess.workspacePath)] === true,
-      ),
-    [sessions, retryingByKey],
-  );
-
-  const sessionById = useMemo(() => {
-    const map = new Map<string, SessionMeta>();
-    for (const s of sessions) map.set(`${s.engine}/${s.sessionId}`, s);
-    return map;
-  }, [sessions]);
+  const sessionById = sessionsByKey(sessions);
   const sessionTabItems = useMemo(
     () =>
-      openTabs.map((tab, index) => {
-        const meta = tab.sessionId
-          ? sessionById.get(`${tab.engine}/${tab.sessionId}`)
-          : undefined;
+      openTabs.map((tab) => {
+        const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        const meta = tab.sessionId ? sessionById.get(key) : undefined;
         return {
-          key: sessionKey(tab.engine, tab.sessionId, tab.workspacePath),
+          key,
           // 会话身份随页签带下去：向下拖出页签条即分屏（split/drag.tsx）。
           session: tab,
           engine: tab.engine,
-          label: meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat"),
-          streaming: tabStreaming[index] ?? false,
-          retrying: tabRetrying[index] ?? false,
+          label: meta ? sessionTitle(meta, "") || t("chat.untitledSession") : t("chat.newChat"),
+          streaming: streamingByKey[key] === true,
+          retrying: retryingByKey[key] === true,
           unseen: unseen[`${tab.engine}/${tab.sessionId}`] ?? false,
           tab,
         };
       }),
-    [openTabs, sessionById, tabStreaming, tabRetrying, t, unseen],
+    [openTabs, sessionById, streamingByKey, retryingByKey, t, unseen],
   );
-  return { sessionById, sessionTabItems, threadStreaming, threadRetrying };
+  return { sessionById, sessionTabItems };
 }
 
 function useDocumentItems({
@@ -389,7 +347,7 @@ export function useChatTabs({
     active, diffView, closeDiff, activeFilePath, openFiles, visibleActiveBrowserId, visibleBrowserTabs,
     pluginTabs, hubOpen, hubActive, visibleMissionOpen, visibleMissionActive, notesOpen, notesActive,
   } = sources;
-  const { sessionById, sessionTabItems, threadStreaming, threadRetrying } = useSessionItems(sources);
+  const { sessionById, sessionTabItems } = useSessionItems(sources);
   const { fileTabItems, pluginTabItems, activePluginTabId, browserTabItems } = useDocumentItems(sources);
   const { hubTabItems, missionTabItems, notesTabItems } = useSingletonItems(sources);
   const tabItems = useMemo(
@@ -434,8 +392,6 @@ export function useChatTabs({
     activeTabKey,
     ...handlers,
     sessionById,
-    threadStreaming,
-    threadRetrying,
     openFiles,
     activeFilePath,
     // Hidden beta surfaces report empty/inactive so ChatCenterPane unmounts

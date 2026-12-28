@@ -4,6 +4,23 @@ use super::interfaces::{format_ip_label, is_tailscale};
 use super::*;
 use tokio::sync::oneshot;
 
+#[test]
+fn event_subscribers_share_one_serialized_frame() {
+    let (tx, mut first) = broadcast::channel(8);
+    let mut second = tx.subscribe();
+    let emitter = WsEmit { tx };
+    let name = "事件\"\\🚀";
+    let payload = serde_json::json!([{"text":"hello\n世界".repeat(1024)}]);
+    emitter.emit_json(name, &payload.to_string());
+    let a = first.try_recv().unwrap();
+    let b = second.try_recv().unwrap();
+    assert_eq!(a.as_str().as_ptr(), b.as_str().as_ptr());
+    assert_eq!(
+        a.as_str(),
+        serde_json::json!({"type":"event","name":name,"payload":payload}).to_string()
+    );
+}
+
 struct SettingsHome {
     dir: std::path::PathBuf,
     previous: Option<std::ffi::OsString>,

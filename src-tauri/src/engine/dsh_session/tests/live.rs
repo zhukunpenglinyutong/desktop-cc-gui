@@ -18,23 +18,9 @@ async fn streams_a_live_host_turn() {
         followup: None,
     };
     let req = SendRequest {
-        session_id: None,
         workspace: std::env::temp_dir(),
         prompt: "用一句话回答：1+1等于几？".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     run_host_turn(
         core,
@@ -113,20 +99,7 @@ async fn resumes_session_and_streams_tool_rows() {
                 session_id,
                 workspace: std::env::temp_dir(),
                 prompt,
-                prompt_contributions: Vec::new(),
-                native_compact: false,
-                images: Vec::new(),
-                model: None,
-                effort: None,
-                service_tier: None,
-                permission: None,
-                additional_dirs: Vec::new(),
-                provider_id: None,
-                computer_use: None,
-                memory_bot: None,
-                allowed_tools: None,
-                no_tools: false,
-                workspace_extensions: false,
+                ..Default::default()
             };
             run_host_turn(
                 core,

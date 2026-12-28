@@ -19,6 +19,13 @@ import { useLayoutCommands } from "./use-chat-page-effects";
 import { useChatSidebar } from "./use-chat-sidebar";
 import { useChatStore } from "./store";
 
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  isWeb: false,
+  invoke: vi.fn(async () => null),
+  listen: vi.fn(async () => () => {}),
+}));
+
 vi.mock("@/features/open-app/HeaderOpenActions", () => ({
   HeaderOpenActions: () => null,
 }));
@@ -270,8 +277,6 @@ describe("Markdown export entry points", () => {
     function Harness() {
       const sidebar = useChatSidebar({
         sessionById,
-        threadStreaming: [],
-        threadRetrying: [],
         collapseSidebarOnMobile: () => {},
         composerInputRef,
         setDialog,
@@ -401,8 +406,6 @@ describe("Markdown export entry points", () => {
     function SidebarHarness() {
       const sidebar = useChatSidebar({
         sessionById,
-        threadStreaming: [],
-        threadRetrying: [],
         collapseSidebarOnMobile: () => {},
         composerInputRef,
         setDialog,

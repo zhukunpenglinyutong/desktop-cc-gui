@@ -266,7 +266,7 @@ fn visible_session_count(db: &crate::db::Db) -> i64 {
 #[test]
 fn archive_hides_across_scans_and_restore_reveals() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let session = archived_fixture();
     db.0.lock().execute(
         "INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms,title,preview,created_at,updated_at,message_count)
@@ -311,7 +311,7 @@ fn archive_hides_across_scans_and_restore_reveals() {
 #[test]
 fn archive_snapshot_preserves_remote_delete_route() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let mut session = archived_fixture();
     session.engine = "dsh".into();
     session.file_path.clear();

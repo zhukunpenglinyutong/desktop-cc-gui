@@ -129,7 +129,7 @@ fn sync_and_remove_reach_every_engine_root() {
         .filter(|t| t.visible)
         .map(|t| t.id.to_string())
         .collect();
-    let (all_ok, results) = sync_targets_with_results("demo", &ids);
+    let (all_ok, results) = sync_targets_with_results("demo", &ids, TargetOwner::default());
     assert!(all_ok, "every target syncs: {results:?}");
     for target in TARGETS.iter().filter(|t| t.visible) {
         assert_eq!(classify_target_skill("demo", target.id), "synced");
@@ -147,12 +147,13 @@ fn sync_and_remove_reach_every_engine_root() {
         }
     }
     // 隐藏的 agents 目标同样参与（`visible=false` 只影响列表）。
-    let (agents_ok, _) = sync_targets_with_results("demo", &["agents".to_string()]);
+    let (agents_ok, _) =
+        sync_targets_with_results("demo", &["agents".to_string()], TargetOwner::default());
     assert!(agents_ok);
     assert_eq!(classify_target_skill("demo", "agents"), "synced");
     let mut all_ids = ids.clone();
     all_ids.push("agents".to_string());
-    let results = remove_targets_with_results("demo", &all_ids);
+    let results = remove_targets_with_results("demo", &all_ids, Some(TargetOwner::default()));
     assert!(
         results.iter().all(|r| r.get("ok") == Some(&json!(true))),
         "{results:?}"
@@ -202,8 +203,11 @@ fn sync_target_results_report_partial_failure() {
     let store = TestDir::new("syr");
     let _env = EnvGuard::new(&[("CCGUI_SKILLS_HUB_HOME", store.path())]);
     // 源不存在：两个目标都失败，但结果逐目标给出。
-    let (all_ok, results) =
-        sync_targets_with_results("missing-skill", &["claude".into(), "codex".into()]);
+    let (all_ok, results) = sync_targets_with_results(
+        "missing-skill",
+        &["claude".into(), "codex".into()],
+        TargetOwner::default(),
+    );
     assert!(!all_ok);
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|r| r.get("ok") == Some(&json!(false))));
@@ -245,4 +249,71 @@ fn remove_reports_a_kept_user_copy_instead_of_claiming_removal() {
     assert_eq!(entry("claude").get("ok"), Some(&json!(true)));
     assert!(!codex_skills.join("demo").exists());
     assert!(claude_skills.join("demo").join("SKILL.md").is_file());
+}
+
+#[test]
+fn uninstall_and_deselect_leave_unowned_targets_and_edited_copies_intact() {
+    let sandbox = Sandbox::new("protect-engine-group");
+    let root = sandbox.home.path().join(".claude/skills");
+    let source = write_skill(&root, "demo", "local");
+    let codex = sandbox.home.path().join(".codex/skills");
+    let child = write_skill(&codex, "demo/child", "child");
+    import_local_skill("demo", &["claude".into()]).unwrap();
+    assert!(child.join("SKILL.md").exists());
+    assert!(set_skill_targets("local:demo", &["codex".into()]).is_err());
+    uninstall_skill("local:demo").unwrap();
+    assert!(child.join("SKILL.md").exists());
+    assert!(source.join("SKILL.md").exists());
+
+    let copy = write_skill(&codex, "other", "initial");
+    let managed = write_skill(&ssot_dir(), "other", "initial");
+    save_registry(&Registry {
+        repos: vec![],
+        skills: vec![json!({"id":"test","directory":"other","targets":["codex"],"contentHash":hash_directory(&managed)})],
+    }).unwrap();
+    fs::write(copy.join("SKILL.md"), "edited").unwrap();
+    uninstall_skill("test").unwrap();
+    assert_eq!(fs::read_to_string(copy.join("SKILL.md")).unwrap(), "edited");
+}
+
+#[test]
+fn target_copies_must_match_in_full_before_replacement_or_removal() {
+    let sandbox = Sandbox::new("target-copy");
+    let codex = sandbox.home.path().join(".codex/skills");
+    for name in ["clean", "git", "ignored", "symlink"] {
+        let managed = write_skill(&ssot_dir(), name, "initial");
+        let copy = write_skill(&codex, name, "initial");
+        let recorded = hash_directory(&managed);
+        save_registry(&Registry {
+            repos: vec![],
+            skills: vec![
+                json!({"id":"test","directory":name,"targets":["codex"],"contentHash":recorded}),
+            ],
+        })
+        .unwrap();
+        match name {
+            "git" => fs::create_dir(copy.join(".git")).unwrap(),
+            "ignored" => fs::write(copy.join(".gitignore"), "private").unwrap(),
+            "symlink" => symlink_dir(&managed, &copy.join("link")).unwrap(),
+            _ => {}
+        }
+        // The legacy discovery hash intentionally ignores these edits.
+        assert_eq!(recorded, hash_directory(&copy));
+        if name != "clean" {
+            assert!(matches!(
+                set_skill_targets("test", &["codex".into()]),
+                Err(SkillError::Coded("stale_install", _))
+            ));
+        }
+        uninstall_skill("test").unwrap();
+        match name {
+            "git" => assert!(copy.join(".git").exists()),
+            "ignored" => assert_eq!(
+                fs::read_to_string(copy.join(".gitignore")).unwrap(),
+                "private"
+            ),
+            "symlink" => assert!(is_symlink(&copy.join("link"))),
+            _ => assert!(!copy.exists()),
+        }
+    }
 }

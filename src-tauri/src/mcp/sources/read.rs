@@ -4,7 +4,7 @@
 //! 解读（字符串 "false"/"0" 也按停用处理）。
 
 use super::{
-    candidate_paths, first_existing, grok_home, source_spec, Fields, Source, Toggle,
+    candidate_paths, first_existing, grok_home, source_spec, Fields, Source, SourceSpec, Toggle,
     DSH_MCP_PLUGIN, REASON_JSONC_READONLY,
 };
 use crate::mcp::config::{file_hash, object_keys, read_text, redact_url};
@@ -16,6 +16,35 @@ use toml_edit::DocumentMut;
 
 mod jsonc;
 use jsonc::parse_jsonc;
+
+impl SourceSpec {
+    // 各格式共用身份、文件版本和读写限制。条目版本、启停与脱敏由格式适配器决定。
+    pub(in crate::mcp) fn entry(
+        &self,
+        name: impl Into<String>,
+        path: &Path,
+        format: &str,
+        version: &str,
+    ) -> McpConfigEntry {
+        let name = name.into();
+        McpConfigEntry {
+            id: format!("{}:{name}", self.id),
+            engine: self.engine.to_string(),
+            name,
+            source: self.id.to_string(),
+            scope: self.scope.to_string(),
+            workspace_file: crate::mcp::source_in_workspace(self.id),
+            path: path.to_string_lossy().into_owned(),
+            format: format.to_string(),
+            writable: self.writable,
+            readonly_reason: self.readonly_reason.map(str::to_string),
+            readonly_reason_code: self.readonly_reason_code.map(str::to_string),
+            version: version.to_string(),
+            launch_mode: crate::mcp::launch::EAGER.to_string(),
+            ..McpConfigEntry::default()
+        }
+    }
+}
 
 pub(crate) fn read_json_source(
     source: &Source,
@@ -67,14 +96,12 @@ pub(super) fn build_entry(
     spec_object: &Map<String, Value>,
     is_jsonc: bool,
 ) -> McpConfigEntry {
-    let spec = source_spec(source.id).expect("registered source");
+    let mut spec = source.spec();
     // JSONC 写入会丢注释：按文件降级为只读，不按来源降级。
-    let writable = spec.writable && !is_jsonc;
-    let readonly_reason_code = if is_jsonc {
-        Some(REASON_JSONC_READONLY.to_string())
-    } else {
-        spec.readonly_reason_code.map(str::to_string)
-    };
+    if is_jsonc {
+        spec.writable = false;
+        spec.readonly_reason_code = Some(REASON_JSONC_READONLY);
+    }
     let (command, args_count) = command_and_args(source, spec_object);
     let url = string_field(spec_object, source.fields.url)
         .or_else(|| string_field(spec_object, source.fields.url_alt))
@@ -84,14 +111,6 @@ pub(super) fn build_entry(
     let env_keys = object_keys(spec_object.get(source.fields.env));
     let header_keys = object_keys(spec_object.get(source.fields.headers));
     McpConfigEntry {
-        id: format!("{}:{name}", source.id),
-        engine: source.engine.to_string(),
-        name: name.to_string(),
-        source: source.id.to_string(),
-        scope: source.scope.to_string(),
-        workspace_file: crate::mcp::source_in_workspace(source.id),
-        path: path.to_string_lossy().into_owned(),
-        format: source.format.to_string(),
         enabled: entry_enabled(source, spec_object),
         transport,
         command,
@@ -99,14 +118,8 @@ pub(super) fn build_entry(
         url,
         env_keys,
         header_keys,
-        writable,
-        readonly_reason: spec.readonly_reason.map(str::to_string),
-        readonly_reason_code,
-        version: version.to_string(),
         entry_version: crate::mcp::config::json_entry_version(spec_object),
-        launch_mode: crate::mcp::launch::EAGER.to_string(),
-        launch_mode_unsupported: None,
-        ..McpConfigEntry::default()
+        ..spec.entry(name, path, source.format, version)
     }
 }
 
@@ -229,7 +242,7 @@ fn toml_entry(
         return None;
     }
     let table = item.as_table_like()?;
-    let spec = source_spec(source.id).expect("registered source");
+    let spec = source.spec();
     let enabled = table
         .get("enabled")
         .and_then(|item| item.as_bool())
@@ -271,14 +284,6 @@ fn toml_entry(
         .unwrap_or_default();
     header_keys.sort();
     Some(McpConfigEntry {
-        id: format!("{}:{name}", source.id),
-        engine: source.engine.to_string(),
-        name: name.to_string(),
-        source: source.id.to_string(),
-        scope: source.scope.to_string(),
-        workspace_file: crate::mcp::source_in_workspace(source.id),
-        path: path.to_string_lossy().into_owned(),
-        format: "toml".to_string(),
         enabled,
         transport,
         command,
@@ -286,13 +291,7 @@ fn toml_entry(
         url,
         env_keys,
         header_keys,
-        writable: spec.writable,
-        readonly_reason: spec.readonly_reason.map(str::to_string),
-        readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
-        version: version.to_string(),
-        launch_mode: crate::mcp::launch::EAGER.to_string(),
-        launch_mode_unsupported: None,
-        ..McpConfigEntry::default()
+        ..spec.entry(name, path, "toml", version)
     })
 }
 
@@ -323,9 +322,8 @@ pub(super) struct DshPluginEntry {
 
 /// 扫 profile 的 cordis 配置，收集 `dsh-mcp-client` 插件实例（含 `insert`
 /// 这类嵌套插入列表）。
-pub(super) fn dsh_plugin_entries(path: &Path) -> Result<Vec<DshPluginEntry>, McpError> {
-    let raw = read_text(path)?;
-    let root: serde_yaml::Value = serde_yaml::from_str(&raw)
+fn dsh_plugin_entries(path: &Path, raw: &str) -> Result<Vec<DshPluginEntry>, McpError> {
+    let root: serde_yaml::Value = serde_yaml::from_str(raw)
         .map_err(|error| McpError::format(format!("{}: invalid YAML: {error}", path.display())))?;
     let mut entries: Vec<DshPluginEntry> = Vec::new();
     let mut stack: Vec<(&serde_yaml::Value, usize)> = vec![(&root, 0)];
@@ -431,7 +429,7 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
     let version = file_hash(raw.as_bytes());
     let spec = source_spec("dsh_profile").expect("registered source");
     let mut entries = Vec::new();
-    for plugin in dsh_plugin_entries(path)? {
+    for plugin in dsh_plugin_entries(path, &raw)? {
         let config = plugin.config.as_ref();
         let args_count = config
             .and_then(|config| config.get(serde_yaml::Value::String("args".to_string())))
@@ -439,14 +437,6 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             .map(Vec::len)
             .unwrap_or(0);
         entries.push(McpConfigEntry {
-            id: format!("dsh_profile:{}", plugin.name),
-            engine: "dsh".to_string(),
-            name: plugin.name,
-            source: "dsh_profile".to_string(),
-            scope: "user".to_string(),
-            workspace_file: false,
-            path: path.to_string_lossy().into_owned(),
-            format: "yaml".to_string(),
             enabled: !plugin.disabled,
             transport: dsh_text(config, "transport"),
             command: dsh_text(config, "command"),
@@ -454,13 +444,7 @@ pub(super) fn read_dsh_profile(path: &Path) -> Result<Vec<McpConfigEntry>, McpEr
             url: dsh_text(config, "url").map(|url| redact_url(&url)),
             env_keys: yaml_keys(config, "env"),
             header_keys: yaml_keys(config, "headers"),
-            writable: spec.writable,
-            readonly_reason: spec.readonly_reason.map(str::to_string),
-            readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
-            version: version.clone(),
-            launch_mode: crate::mcp::launch::EAGER.to_string(),
-            launch_mode_unsupported: None,
-            ..McpConfigEntry::default()
+            ..spec.entry(plugin.name, path, "yaml", &version)
         });
     }
     Ok(entries)
@@ -620,9 +604,9 @@ pub(crate) fn probe_target_for_source(
     let path = first_existing(candidate_paths(source.id, workspace))
         .ok_or_else(|| McpError::not_found("配置文件不存在，无法连接"))?;
     let missing = || McpError::not_found(format!("配置文件中不存在 MCP 服务「{name}」"));
+    let raw = read_text(&path)?;
     match source.format {
         "toml" => {
-            let raw = read_text(&path)?;
             let document = raw.parse::<DocumentMut>().map_err(|error| {
                 McpError::format(format!("{}: invalid TOML: {error}", path.display()))
             })?;
@@ -635,14 +619,13 @@ pub(crate) fn probe_target_for_source(
             Ok(probe_target_from_toml(table, source.fields))
         }
         "yaml" => {
-            let entry = dsh_plugin_entries(&path)?
+            let entry = dsh_plugin_entries(&path, &raw)?
                 .into_iter()
                 .find(|entry| entry.name == name)
                 .ok_or_else(missing)?;
             Ok(dsh_probe_target(&entry))
         }
         _ => {
-            let raw = read_text(&path)?;
             let root = if is_jsonc(&path) {
                 parse_jsonc(&raw, &path.to_string_lossy())?
             } else {

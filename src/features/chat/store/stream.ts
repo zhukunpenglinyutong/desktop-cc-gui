@@ -1,4 +1,5 @@
 import { joinCodexPatches } from "../codex-patches";
+import { carryPendingInteractions } from "../pending-interactions";
 import type { Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
@@ -67,6 +68,8 @@ export interface SessionState {
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
+  /** Local request order handles reversed ACKs. Commit order guards older scans. */
+  providerChoice?: { requested: number; committed: number };
   /** Requested vs served model/effort for the run in flight: the `launch`
    *  event opens it, `served` events fill the response side. Null outside a
    *  checked turn (reset on send and by the next launch). */
@@ -451,6 +454,11 @@ function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
   return out;
 }
 
+// Only immutable tool snapshots and their streaming extensions inherit
+// these facts. Replacing, merging or paging history starts a fresh scan.
+// Starts alone settle the rows without inspecting their sequence numbers.
+const toolPrefixes = new WeakMap<Message[], { settled: number; ordered: number }>();
+
 /** Fold stream parts into the message list in place. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
@@ -468,9 +476,10 @@ export function applyStreamParts(
   effort: string | null = null,
   observedTurn?: number,
 ): Message[] {
-  let out = observedTurn != null && parts.some(part => part.text)
+  const base = observedTurn != null && parts.some(part => part.text)
     ? resumeAfterCompaction(messages, observedTurn)
     : messages;
+  let out = base;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
@@ -504,6 +513,10 @@ export function applyStreamParts(
       ...(observedTurn != null && { observedTurn }),
       ...(role === "assistant" ? { model, effort } : {}),
     });
+  }
+  if (out !== base) {
+    const prefix = toolPrefixes.get(base);
+    if (prefix) toolPrefixes.set(out, prefix);
   }
   return out;
 }
@@ -590,6 +603,15 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
   });
 }
 
+/** Carry the cached interaction rows only when publishing a finished
+ * snapshot. Compaction recovery can restore saved rows under the live tail. */
+function publishInteractions(prev: SessionState, messages: Message[]) {
+  const tail = prev.messages.at(-1);
+  if (prev.observedTurn == null || !tail || (!tail.planReview && !tentativeReplies.has(tail))) {
+    carryPendingInteractions(prev.messages, messages);
+  }
+}
+
 /** Flush and settle preceding stream chunks first, so even a single tool
  * between two deltas keeps its own chronological position. */
 export function appendToolMessages<T extends BySessionSlice>(
@@ -606,16 +628,21 @@ export function appendToolMessages<T extends BySessionSlice>(
     const joined = joinCodexPatches(messages, batch);
     if (joined) messages = joined.messages;
     const tools = joined?.remaining ?? batch;
+    let interactionsIntact = !joined;
     let receipts: Map<string, ToolMessageInput> | undefined;
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
-    const patches = tools.some((tool) => tool.patch) ? new ToolPatchIndex(tools) : undefined;
+    const prefix = toolPrefixes.get(messages);
+    const settled = prefix?.settled ?? 0;
+    const patches = tools.some((tool) => tool.patch)
+      ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0) : undefined;
     // Settle and index in one pass, reusing the private copy made when a
     // pending stream was drained. Starts alone need no lookup tables.
-    for (let i = 0; i < messages.length; i++) {
+    for (let i = patches?.start ?? settled; i < messages.length; i++) {
       const message = messages[i];
-      if (message.live) {
+      if (i >= settled && message.live) {
+        if (message.role === "question" || message.role === "grant") interactionsIntact = false;
         writable();
         messages[i] = { ...message, live: false };
       }
@@ -659,7 +686,14 @@ export function appendToolMessages<T extends BySessionSlice>(
         messages[index] = updated;
       }
     }
+    // The verified sequence prefix never extends beyond the settled rows.
+    toolPrefixes.set(messages, {
+      settled: messages.length,
+      ordered: patches ? (patches.ordered ? messages.length : 0) : prefix?.ordered ?? 0,
+    });
     if (messages === prev.messages && !receipts) return s;
+    // A legacy tied seq can patch more than the matching tool row.
+    if (interactionsIntact && patches?.ordered !== false) publishInteractions(prev, messages);
     const next = { ...prev, messages, ...(receipts && { historyReceipts: receipts }) };
     return { bySession: { ...s.bySession, [key]: next } } as Partial<T>;
   });
@@ -684,10 +718,9 @@ export function flushPendingStreams<T extends BySessionSlice>(set: SetFn<T>) {
     const bySession = { ...s.bySession };
     for (const [key, pending] of pendingStreams) {
       const prev = bySession[key] ?? EMPTY_SESSION;
-      bySession[key] = {
-        ...prev,
-        messages: applyPendingStream(prev, pending),
-      };
+      const messages = applyPendingStream(prev, pending);
+      publishInteractions(prev, messages);
+      bySession[key] = { ...prev, messages };
     }
     return { bySession } as Partial<T>;
   });

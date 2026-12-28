@@ -130,11 +130,6 @@ export function useMemoryReview(botId: string): MemoryReviewOutcome | null {
   );
 }
 
-/** 面板里这个 Bot 的视图：过期的一次查询结果不展示（store 仍是另一个 Bot 的）。 */
-export function useMemoryView(botId: string): MemoryView | null {
-  return useMemoryStore((state) => (state.botId === botId ? state.view : null));
-}
-
 /** 导出为 markdown：`- 内容` 行，和注入到提示词的形状一致，便于直接对照。 */
 export function memoryMarkdown(title: string, entries: MemoryEntry[]): string {
   return `# ${title}\n\n${renderMemory(entries)}\n`;

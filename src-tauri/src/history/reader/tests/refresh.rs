@@ -1,4 +1,5 @@
 use super::*;
+use crate::history::fixtures::HomeGuard;
 
 /// The sidebar list must not queue behind an in-flight index transaction:
 /// the WAL reader has its own snapshot and mutex.
@@ -71,7 +72,7 @@ fn force_reload_same_stat_preserves_frames_and_unrelated_cache() {
         &format!("before {recorded} tail {unrecorded}"),
     );
     write_session(&other, &scratch.0, "unrelated");
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     register_history_source(&db, "omp", "edited", &file);
     db.record_accepted_internal_frame_hash(
         "omp",
@@ -132,7 +133,7 @@ fn force_reload_remote_same_stat_keeps_recorded_frames_hidden() {
     let cache = scratch.0.join("remote.jsonl");
     let recorded = "<CCGUI_INTERNAL_abcdefgh>{\"pluginId\":\"bridge\"}</CCGUI_INTERNAL_abcdefgh>";
     write_session(&cache, &scratch.0, &format!("before {recorded}"));
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     db.record_accepted_internal_frame_hash(
         "omp",
         "remote",
@@ -181,7 +182,7 @@ fn force_reload_opencode_part_change_replaces_metadata_stat_cache() {
     )
     .unwrap();
     std::fs::write(&part, json!({"type":"text","text":"before"}).to_string()).unwrap();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     register_history_source(&db, "opencode", "ses_edit", &file);
     let original_stat = crate::history::stat_signature(&file);
     assert_eq!(
@@ -229,7 +230,7 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
     .unwrap();
     let edited = crate::history::opencode_db_session_path(&file, "ses_edit");
     let other = crate::history::opencode_db_session_path(&file, "ses_keep");
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     register_history_source(&db, "opencode", "ses_edit", &edited);
     let unrelated = cached_session("opencode", &other, &HashSet::new(), "", false).unwrap();
     assert_eq!(
@@ -270,19 +271,8 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
 fn force_reload_agy_prompt_change_replaces_conversation_stat_cache() {
     let scratch = Scratch::new();
     // 先 HOME 锁再缓存闸门，与持 HOME 锁调用保存的测试同序，避免互锁。
-    let _home_lock = crate::paths::HOME_ENV_LOCK.lock();
+    let _home = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
     let _gate = PARSED_CACHE_TEST_GATE.write();
-    struct RestoreAgyHome(Option<std::ffi::OsString>);
-    impl Drop for RestoreAgyHome {
-        fn drop(&mut self) {
-            match &self.0 {
-                Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
-                None => std::env::remove_var("ANTIGRAVITY_HOME"),
-            }
-        }
-    }
-    let _restore = RestoreAgyHome(std::env::var_os("ANTIGRAVITY_HOME"));
-    std::env::set_var("ANTIGRAVITY_HOME", &scratch.0);
     let file = scratch.0.join("conv_edit.db");
     let conn = rusqlite::Connection::open(&file).unwrap();
     conn.execute_batch(
@@ -304,7 +294,7 @@ fn force_reload_agy_prompt_change_replaces_conversation_stat_cache() {
         .unwrap()
     };
     write_prompt("before");
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     register_history_source(&db, "agy", "conv_edit", &file);
     let original_stat = crate::history::stat_signature(&file);
     let first = load_session_page_blocking(&db, "agy", "conv_edit", None, None, false).unwrap();
@@ -338,18 +328,10 @@ fn parsed_footprint_counts_retained_tool_payloads() {
         seq: 1,
         role: "tool".into(),
         text: "ok".into(),
-        ts: None,
-        path: None,
-        compact_command_seq: None,
-        tool_call_id: None,
         args,
         result,
-        todos: None,
         usage: Some(json!({ "input_tokens": 10 })),
-        model: None,
-        effort: None,
-        duration_ms: None,
-        images: Vec::new(),
+        ..Message::default()
     };
     let full = ParsedSession {
         messages: vec![row(

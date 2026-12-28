@@ -14,6 +14,7 @@ pub(crate) use access::request_path_probes;
 pub(crate) use access::{
     canonicalize_lenient, ensure_allowed, image_response_headers, read_scoped_image,
 };
+pub(crate) use copy::rename_exclusive;
 pub(crate) use encoding::{image_mime, is_image};
 
 use access::grant_dir_for;

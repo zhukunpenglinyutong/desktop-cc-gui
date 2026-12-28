@@ -1,5 +1,5 @@
 import { WS, SESSION, Harness, captured, sidebar } from "./use-chat-sidebar-fixture";
-import { act, useMemo } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
@@ -246,6 +246,26 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured[0]?.labelSuffix).toBe("WSL");
   });
 
+  it("updates only affected threads, leaves old snapshots intact and clears transient flags", async () => {
+    const b = { ...WS, id: "b", path: "/ws/b" };
+    const sessions = [SESSION, { ...SESSION, sessionId: "same" },
+      { ...SESSION, workspacePath: b.path, sessionId: "other" }];
+    await act(async () => useChatStore.setState({ sessions, workspaces: [WS, b] }));
+    const [old, other] = captured;
+    const flags = { "codex/s-1": true } as const;
+    await act(async () => useChatStore.setState({
+      streamingByKey: flags, retryingByKey: flags, unseen: { "codex/s-1": true },
+    }));
+    const live = captured[0].threads[0];
+    expect(live).toMatchObject({ streaming: true, retrying: true, unseen: true });
+    expect(old.threads[0]).toMatchObject({ streaming: false, retrying: false, unseen: false });
+    expect(captured[0].threads[1]).toBe(old.threads[1]);
+    expect(captured[1].threads).toBe(other.threads);
+    await act(async () => useChatStore.setState({ streamingByKey: {}, retryingByKey: {}, unseen: {} }));
+    expect(captured[0].threads[0]).toEqual(old.threads[0]);
+    expect(live.streaming).toBe(true);
+  });
+
   it("maps retrying state to the matching sidebar thread", async () => {
     await act(async () => {
       useChatStore.setState({
@@ -265,14 +285,8 @@ describe("useChatSidebar memo stability on tab switches", () => {
   it("keeps repos reference stable when opening or switching non-draft session tabs", async () => {
     const reposSeen: AiChatRepo[][] = [];
     function StabilityHarness() {
-      const streaming = useChatStore((s) => s.streamingByKey["codex/s-1"] === true);
-      const retrying = useChatStore((s) => s.retryingByKey["codex/s-1"] === true);
-      const threadStreaming = useMemo(() => [streaming], [streaming]);
-      const threadRetrying = useMemo(() => [retrying], [retrying]);
       const { repos } = useChatSidebar({
         sessionById: new Map(),
-        threadStreaming,
-        threadRetrying,
         collapseSidebarOnMobile: () => {},
         composerInputRef: { current: null },
         setDialog: () => {},

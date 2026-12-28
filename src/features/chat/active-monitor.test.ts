@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Message, PlanReview, SessionMeta } from "@/lib/ipc";
 import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "./active-monitor";
 import { updatePendingPlanReviews } from "./store/plan-review";
-import { EMPTY_SESSION } from "./store/stream";
+import { appendToolMessages, bufferStreamPart, EMPTY_SESSION, flushPendingStreams } from "./store/stream";
+import { pendingInteractions } from "./pending-interactions";
 
 function session(sessionId: string, title: string, workspacePath = "/work/app"): SessionMeta {
   return {
@@ -40,6 +41,86 @@ function plan(status: PlanReview["status"]): PlanReview {
 }
 
 describe("active monitor rows", () => {
+  it("keeps pending approvals across tool batches but rereads a replaced interaction", () => {
+    let reads = 0;
+    const historic = { ...grant("pending"), get role() { reads++; return "grant"; } };
+    const ask = { ...question("pending"), seq: 2 };
+    const key = "codex/tools";
+    const session = { ...EMPTY_SESSION, messages: [historic, ask] as Message[] };
+    let state = { bySession: { [key]: session } };
+    const set = (update: (s: typeof state) => Partial<typeof state>) => { state = { ...state, ...update(state) }; };
+    const interaction = () => pendingInteractions(state.bySession[key].messages);
+    const initial = interaction();
+    // The first patch must index seqs and roles once. Subsequent receipts
+    // must not rescan that prefix to refresh the approval state.
+    const first = { text: "Read", toolCallId: "first" };
+    appendToolMessages(set, key, [first, { ...first, patch: true, result: "ok" }], null);
+    expect(interaction()).toBe(initial);
+    reads = 0;
+    const call = { text: "Read", toolCallId: "t" };
+    bufferStreamPart(key, "delta", "字🙂", null);
+    appendToolMessages(set, key, [call], null);
+    expect(interaction()).toBe(initial);
+    appendToolMessages(set, key, [{ ...call, patch: true, result: "ok" }], null);
+    expect(interaction()).toBe(initial);
+    expect(reads).toBe(0);
+
+    // Legacy histories can have tied sequence numbers. An argument patch
+    // also rewrites the question in that case, so the cached row is stale.
+    const tool: Message = { ...call, role: "tool", ts: null, seq: ask.seq };
+    state.bySession[key] = { ...session, messages: [ask, tool] };
+    expect(interaction().question?.message).toBe(ask);
+    appendToolMessages(set, key, [{ ...call, patch: true, args: { file: "a" } }], null);
+    expect(interaction().question?.message).not.toBe(ask);
+    expect(interaction().question?.message).toBe(state.bySession[key].messages[0]);
+  });
+
+  it("keeps approvals across text-only flushes without rereading history, then sees cancellation", () => {
+    let reads = 0;
+    const old = { ...grant("pending"), get role() { reads++; return "grant"; } };
+    const ask = question("pending");
+    const messages = [old, ask];
+    const key = "codex/stream";
+    let state = {
+      bySession: { [key]: { ...EMPTY_SESSION, messages, streaming: true } },
+      streamingByKey: {}, pendingPlanReviewsByKey: {},
+    };
+    const flush = () => {
+      bufferStreamPart(key, "thinking", "想", null);
+      bufferStreamPart(key, "delta", "你好🚀", null);
+      flushPendingStreams<typeof state>(update => { state = { ...state, ...update(state) }; });
+      return state.bySession[key].messages;
+    };
+    const before = pendingInteractions(messages);
+    reads = 0;
+    for (let i = 0; i < 3; i++) {
+      const next = flush();
+      expect(selectActiveMonitorStatuses(state)[key]).toBe("question");
+      expect(pendingInteractions(next)).toEqual(before);
+      expect(pendingInteractions(next).question?.message).toBe(ask);
+    }
+    expect(reads).toBe(0);
+    expect(messages).toHaveLength(2);
+    state.bySession[key] = { ...state.bySession[key], messages: [old, question("cancelled")] };
+    expect(selectActiveMonitorStatuses(state)[key]).toBe("permission");
+    state.bySession[key] = { ...state.bySession[key], messages: [grant("granted")] };
+    expect(pendingInteractions(flush())).toEqual({ question: null, hasDirectoryGrant: false });
+    expect(selectActiveMonitorStatuses(state)[key]).toBe("running");
+  });
+
+  it("looks up active metadata without rereading idle titles and respects a refreshed catalog", () => {
+    let reads = 0;
+    const idle = { ...session("idle", ""), get title() { reads++; return "Hidden"; } };
+    const owner = session("shared", "First");
+    const metadata = { sessions: [idle, owner], openTabs: [], pendingPlanReviewsByKey: {}, retryingByKey: {} };
+    const statuses = { "codex/shared": "running" } as const;
+    expect(deriveActiveMonitorItems(metadata, statuses)[0].title).toBe("First");
+    expect(deriveActiveMonitorItems(metadata, statuses)[0].title).toBe("First");
+    expect(reads).toBe(0);
+    const sessions = [owner, { ...owner, customTitle: "Last" }];
+    expect(deriveActiveMonitorItems({ ...metadata, sessions }, statuses)[0].title).toBe("Last");
+  });
+
   it("omits idle sessions and resolved actions", () => {
     const statuses = selectActiveMonitorStatuses({
       bySession: {
@@ -55,6 +136,15 @@ describe("active monitor rows", () => {
     expect(deriveActiveMonitorItems({
       sessions: [session("idle", "Idle")], openTabs: [], pendingPlanReviewsByKey: {}, retryingByKey: {},
     }, statuses)).toEqual([]);
+  });
+
+  it("keeps catalog order for different keys with identical localized sort weights", () => {
+    const sessions = [session("é", "Same"), session("e\u0301", "Same")];
+    const keys = sessions.map(s => `codex/${s.sessionId}`);
+    const rows = deriveActiveMonitorItems({
+      sessions, openTabs: [], pendingPlanReviewsByKey: {}, retryingByKey: {},
+    }, { [keys[1]]: "running", [keys[0]]: "running" });
+    expect(rows.map(row => row.key)).toEqual(keys);
   });
 
   it("puts awaiting permissions, questions and plans above running sessions across workspaces", () => {

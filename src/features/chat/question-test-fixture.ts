@@ -1,40 +1,23 @@
+import { sendIpc } from "./chat-ipc-test-fixture";
+import { deps as engineDeps } from "./chat-turn-test-fixture";
 import { vi } from "vitest";
 import { useChatStore } from "./store";
-import { type EngineEventDeps } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { ASK_OTHER_OPTION } from "./store/ask-loop";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
+    ...sendIpc(),
     answerQuestion: vi.fn(async () => {}),
     interruptSession: vi.fn(async () => true),
     rescanSessions: vi.fn(async () => {}),
   },
 }));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
 
 export const KEY = sessionKey("claude", "s-1", "/tmp/ws");
 export const QUESTION_TEXT = "选哪个方案？";
 
-export function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
+export const deps = engineDeps;
 
 export function questionEvent(requestId = "req-1") {
   return {

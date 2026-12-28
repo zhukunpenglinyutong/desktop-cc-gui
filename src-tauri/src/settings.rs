@@ -7,6 +7,7 @@ mod paths;
 
 pub(crate) use atomic::{
     atomic_replace, atomic_write, atomic_write_document, atomic_write_document_with,
+    publish_staged,
 };
 pub use legacy_groups::import_legacy_groups_once;
 use model::normalize_pet_settings;
@@ -50,22 +51,77 @@ pub fn get_app_settings() -> Result<AppSettings, String> {
     read_settings()
 }
 
-/// Fields owned by a dedicated command keep their stored value when a
-/// full-object write leaves them unset: `update_app_settings` replaces the
-/// whole file, and a surface that never loaded the field must not silently
-/// reset the user's choice (an "off" analytics switch turning back on).
-pub(crate) fn keep_unset_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+/// The pairing code can rotate between reading preferences and saving them.
+/// A whole-window snapshot has no authority over pairing or the relay.
+fn preserve_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+    incoming.web_auth_enabled = current.web_auth_enabled;
+    incoming.web_auth_key.clone_from(&current.web_auth_key);
+    incoming.web_relay_url.clone_from(&current.web_relay_url);
+    incoming.web_relay_key.clone_from(&current.web_relay_key);
+    incoming.web_relay_unattended = current.web_relay_unattended;
+    incoming
+        .workspace_default_engines
+        .clone_from(&current.workspace_default_engines);
     if incoming.analytics_enabled.is_none() {
         incoming.analytics_enabled = current.analytics_enabled;
     }
 }
 
-#[tauri::command]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AccessEdit {
+    Pairing,
+    RelayTarget,
+}
+
+impl AccessEdit {
+    fn apply(self, current: &mut AppSettings, incoming: AppSettings) {
+        match self {
+            Self::Pairing => {
+                if current.web_auth_enabled != incoming.web_auth_enabled {
+                    current.web_auth_enabled = incoming.web_auth_enabled;
+                    // The writer mints a fresh code on enable. Never import a client code.
+                    current.web_auth_key = None;
+                }
+            }
+            Self::RelayTarget => {
+                current.web_relay_url = incoming.web_relay_url;
+                current.web_relay_key = incoming.web_relay_key;
+            }
+        }
+    }
+}
+
 pub fn update_app_settings<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     settings: AppSettings,
 ) -> Result<(), String> {
     update_app_settings_merged(app, settings, None)
+}
+
+pub(crate) mod ipc {
+    use super::*;
+
+    #[tauri::command]
+    pub(crate) fn update_app_settings<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        settings: AppSettings,
+        access_edit: Option<AccessEdit>,
+    ) -> Result<(), String> {
+        // Only the desktop command accepts a scoped access edit. The web bridge
+        // calls update_app_settings_merged directly and ignores this argument.
+        if let Some(edit) = access_edit {
+            let warning = {
+                let _guard = settings_write_lock();
+                let mut current = read_settings()?;
+                edit.apply(&mut current, settings);
+                persist_settings_committed(&mut current)?
+            };
+            let _ = app.emit("settings://changed", ());
+            return warning.map_or(Ok(()), Err);
+        }
+        super::update_app_settings(app, settings)
+    }
 }
 
 #[tauri::command]
@@ -105,14 +161,10 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let (prev_home, result) = {
         let _guard = settings_write_lock();
-        let current = read_settings();
+        let current = read_settings()?;
         if let Some(merge) = remote_merge {
-            let current = current
-                .as_ref()
-                .map_err(|e| format!("read settings: {e}"))?;
-            settings = merge(settings, current);
+            settings = merge(settings, &current);
         }
-        let current = current.ok();
         // A typo in the executable picker must not commit a warning that
         // silently clears the previous override. Unchanged, stale paths can
         // still be discarded by the usual settings migration below.
@@ -120,15 +172,12 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
             .bin_override("codex")
             .filter(|s| !s.trim().is_empty())
         {
-            if Some(bin) != current.as_ref().and_then(|s| s.bin_override("codex")) {
+            if Some(bin) != current.bin_override("codex") {
                 validate_bin_override(bin)?;
             }
         }
-        let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
-        if let Some(current) = current.as_ref() {
-            keep_unset_dedicated_fields(&mut settings, current);
-            settings.workspace_default_engines = current.workspace_default_engines.clone();
-        }
+        let prev_home = current.codex_home.clone();
+        preserve_dedicated_fields(&mut settings, &current);
         let result = match persist_settings_committed(&mut settings) {
             Ok(Some(warning)) => Err(warning),
             Ok(None) => Ok(()),

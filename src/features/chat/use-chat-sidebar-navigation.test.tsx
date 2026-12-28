@@ -126,8 +126,6 @@ describe("会话右键：终端续接与文件定位", () => {
     const sessions = [SESSION, OPENCODE, REMOTE, CLAUDE, UNSAFE, CODEX_UUID];
     handle = useChatSidebar({
       sessionById: new Map(sessions.map((session) => [`${session.engine}/${session.sessionId}`, session])),
-      threadStreaming: [],
-      threadRetrying: [],
       collapseSidebarOnMobile: () => {},
       composerInputRef: { current: null },
       setDialog: () => {},
@@ -197,8 +195,6 @@ describe("sidebar refresh keeps the current view until the refresh is accepted",
   function RefreshHarness() {
     handle = useChatSidebar({
       sessionById: new Map([A, B].map((session) => [`${session.engine}/${session.sessionId}`, session])),
-      threadStreaming: [],
-      threadRetrying: [],
       collapseSidebarOnMobile: () => {},
       composerInputRef: { current: null },
       setDialog: () => {},

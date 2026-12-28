@@ -8,20 +8,19 @@ use super::*;
 /// `provider/model` ids are rejected with -32602). Everything resolves
 /// against the session's own options; a build that offers none gets one
 /// Warn and keeps its defaults instead of failing every send.
-pub(super) async fn apply_session_config(
-    acp: &mut AcpProcess,
+pub(in crate::engine) async fn apply_session_config(
+    setup: &mut Handshake<'_>,
     session_id: &str,
     session_result: &Value,
     req: &SendRequest,
     core: &TurnCore,
     state: &mut TurnState,
-    killed: &AtomicBool,
 ) -> Result<(), String> {
     let requested =
         crate::engine::minimax::MiniMaxEngine.resolve_permission(req.permission.as_deref());
     if requested == "plan" {
         if let Some(mode) = mode_id(req.permission.as_deref(), session_result) {
-            set_mode(acp, session_id, &mode, killed).await?;
+            set_mode(setup, session_id, &mode).await?;
         } else {
             core.dispatch_event(
                 state,
@@ -32,7 +31,7 @@ pub(super) async fn apply_session_config(
         }
     } else {
         let value = permission_config_value(requested);
-        match set_config_option(acp, session_id, "permissionMode", value, killed).await {
+        match set_config_option(setup, session_id, "permissionMode", value).await {
             Ok(()) => {}
             // A build without the option keeps its own policy; the CLI
             // default (`auto`) already matches the GUI's default mode.
@@ -64,9 +63,7 @@ pub(super) async fn apply_session_config(
     {
         match resolve_model_value(session_result, model, req.effort.as_deref()) {
             Some(value) => {
-                if let Err(error) =
-                    set_config_option(acp, session_id, "model", &value, killed).await
-                {
+                if let Err(error) = set_config_option(setup, session_id, "model", &value).await {
                     return Err(format!(
                         "MiniMax model `{model}` setup failed: {}",
                         error.message
@@ -157,22 +154,8 @@ pub(super) fn resolve_model_value(
         .map(|(value, _)| value.clone())
 }
 
-async fn set_mode(
-    acp: &mut AcpProcess,
-    session_id: &str,
-    mode: &str,
-    killed: &AtomicBool,
-) -> Result<(), String> {
-    let outcome = acp
-        .routed(
-            "session/set_mode",
-            json!({ "sessionId": session_id, "modeId": mode }),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
-        )
-        .await;
+async fn set_mode(setup: &mut Handshake<'_>, session_id: &str, mode: &str) -> Result<(), String> {
+    let outcome = setup.set_mode(session_id, mode).await;
     match outcome {
         Ok(_) => Ok(()),
         Err(error) if rpc_code(&error) == Some(JSONRPC_METHOD_NOT_FOUND) => {
@@ -189,26 +172,16 @@ async fn set_mode(
 /// caller can distinguish "this build has no such option" from a real
 /// failure.
 async fn set_config_option(
-    acp: &mut AcpProcess,
+    setup: &mut Handshake<'_>,
     session_id: &str,
     config_id: &str,
     value: &str,
-    killed: &AtomicBool,
 ) -> Result<(), crate::engine::qoder_session::AcpRpcError> {
-    let outcome = acp
-        .routed(
-            "session/set_config_option",
-            json!({ "sessionId": session_id, "configId": config_id, "value": value }),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
-        )
-        .await;
-    match outcome {
-        Ok(_) => Ok(()),
-        Err(error) => Err(rpc_error(&error, "session/set_config_option")),
-    }
+    setup
+        .set_option(session_id, config_id, value)
+        .await
+        .map(drop)
+        .map_err(|error| rpc_error(&error, "session/set_config_option"))
 }
 
 /// The routed error string embeds `rpc:{method}:{code}:{message}`; recover

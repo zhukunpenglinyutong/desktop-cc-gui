@@ -3,43 +3,6 @@ use super::{
     type_str, ImageMode, LineRow, LineRows, RowImages, Value, COMPACT_SUMMARY_ROLE,
 };
 
-/// One pi/omp assistant content part -> rows appended to `out`, with plain
-/// text accumulating into `text`.
-fn pi_assistant_part(part: &Value, out: &mut LineRows, text: &mut String, ts: &Option<String>) {
-    match part.get("type").and_then(Value::as_str) {
-        Some("text") => {
-            if let Some(t) = part.get("text").and_then(Value::as_str) {
-                text.push_str(t);
-            }
-        }
-        Some("toolCall") => {
-            flush_text(out, text, ts, "assistant");
-            let name = part.get("name").and_then(Value::as_str).unwrap_or("tool");
-            let intent = part.get("intent").and_then(Value::as_str);
-            let arguments = part.get("arguments");
-            out.push(LineRow {
-                path: arguments.and_then(crate::engine::tool_path_arg),
-                args: arguments.and_then(crate::engine::parse_tool_args_value),
-                tool_call_id: part.get("id").and_then(Value::as_str).map(str::to_string),
-                // Session files store `arguments` as an already-parsed object.
-                todos: arguments.and_then(crate::engine::parse_todo_args),
-                ..LineRow::new(
-                    "tool",
-                    crate::engine::pi_family::tool_label(name, intent),
-                    ts.clone(),
-                )
-            });
-        }
-        Some("thinking") => {
-            flush_text(out, text, ts, "assistant");
-            if let Some(t) = part.get("thinking").and_then(Value::as_str) {
-                out.push(LineRow::new("thinking", t.to_string(), ts.clone()));
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Match the same state vocabulary as the frontend's `agentState`, while
 /// accepting the duration/exit annotations and merge prefix in task summaries.
 pub(super) fn pi_async_status(status: &str) -> Option<&'static str> {
@@ -348,42 +311,67 @@ fn user_rows(engine: &str, message: &Value, images: ImageMode, ts: Option<String
 // Assistant content interleaves text and toolCall parts; walk it in
 // order so the timeline shows tool calls where they actually happened.
 fn assistant_rows(value: &Value, message: &Value, ts: Option<String>) -> LineRows {
-    let usage = message.get("usage").cloned();
-    let model = message
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let effort = value
-        .get("effort")
-        .or_else(|| message.get("effort"))
-        .or_else(|| message.get("thinking_effort"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let mut out = Vec::new();
-    let mut text = String::new();
-    match message.get("content") {
-        Some(Value::Array(parts)) => {
-            for part in parts {
-                pi_assistant_part(part, &mut out, &mut text, &ts);
-            }
-        }
-        other => text = content_text(other),
-    }
+    let (mut rows, text) = assistant_parts(message, &ts, crate::engine::pi_family::tool_label);
+    // Pi only attaches metadata to a trailing text segment, unlike MiniMax.
+    let text = if message["content"].is_array() {
+        text
+    } else {
+        content_text(message.get("content"))
+    };
     if !text.trim().is_empty() {
-        out.push(LineRow {
-            usage,
-            model,
-            effort,
+        rows.push(LineRow {
+            usage: message.get("usage").cloned(),
+            model: message["model"].as_str().map(str::to_owned),
+            effort: value
+                .get("effort")
+                .or_else(|| message.get("effort"))
+                .or_else(|| message.get("thinking_effort"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             ..LineRow::new("assistant", text, ts)
         });
     }
-    out
+    rows
+}
+
+/// Pi, OMP and MiniMax use the same interleaved content format. Leave
+/// trailing text unflushed so the adapter can apply its own usage rules.
+pub(super) fn assistant_parts(
+    message: &Value,
+    ts: &Option<String>,
+    label: fn(&str, Option<&str>) -> String,
+) -> (LineRows, String) {
+    let mut rows = Vec::new();
+    let mut text = String::new();
+    if let Some(parts) = message["content"].as_array() {
+        for part in parts {
+            match type_str(part) {
+                "text" => text.push_str(part["text"].as_str().unwrap_or_default()),
+                "thinking" => {
+                    flush_text(&mut rows, &mut text, ts, "assistant");
+                    if let Some(t) = part["thinking"].as_str() {
+                        rows.push(LineRow::new("thinking", t.to_owned(), ts.clone()));
+                    }
+                }
+                "toolCall" => {
+                    flush_text(&mut rows, &mut text, ts, "assistant");
+                    let name = part["name"].as_str().unwrap_or("tool");
+                    rows.push(LineRow::tool(
+                        label(name, part["intent"].as_str()),
+                        part.get("arguments"),
+                        part["id"].as_str(),
+                        ts.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    (rows, text)
 }
 
 fn tool_result_rows(message: &Value, ts: Option<String>) -> LineRows {
-    let content = message.get("content").cloned();
-    let text = match content.as_ref() {
+    let text = match message.get("content") {
         Some(Value::Array(parts)) => text_of_parts(parts, false, "\n"),
         other => content_text(other),
     };

@@ -1,19 +1,6 @@
 use super::config::{mode_id, permission_config_value, resolve_model_value, rpc_code, rpc_error};
 use super::*;
-
-#[test]
-fn session_id_survives_both_handshake_shapes() {
-    assert_eq!(
-        extract_session_id(&json!({ "sessionId": "mvs_a", "modes": {} })),
-        Some("mvs_a".to_string())
-    );
-    assert_eq!(
-        extract_session_id(&json!({ "_meta": { "sessionId": "mvs_b" } })),
-        Some("mvs_b".to_string())
-    );
-    assert_eq!(extract_session_id(&json!({ "session_id": " " })), None);
-}
-
+use crate::engine::acp_turn::tests::{self as acp_tests, test_core};
 fn modes_result(modes: Value) -> Value {
     json!({ "sessionId": "mvs_a", "modes": { "availableModes": modes } })
 }
@@ -177,52 +164,9 @@ fn permission_params() -> Value {
     })
 }
 
-/// Keeps the raw event JSON: parking is only observable through what the
-/// frontend receives and what the registry holds for the answer.
-struct CollectingEmitter(std::sync::Mutex<Vec<String>>);
-
-impl crate::event_sink::Emit for CollectingEmitter {
-    fn emit_json(&self, _name: &str, raw_json: &str) {
-        self.0.lock().unwrap().push(raw_json.to_string());
-    }
-}
-
-fn test_core() -> (
-    TurnCore,
-    Arc<crate::engine::ProcessRegistry>,
-    Arc<CollectingEmitter>,
-) {
-    use crate::engine::registry::ChildEntry;
-    use crate::event_sink::EventSink;
-    let emitter = Arc::new(CollectingEmitter(std::sync::Mutex::new(Vec::new())));
-    let registry = Arc::new(crate::engine::ProcessRegistry::default());
-    registry.insert(
-        "test-run".to_string(),
-        ChildEntry {
-            child: None,
-            pid: 4_000_000_421,
-            run_id: "test-run".to_string(),
-            killed: Arc::new(AtomicBool::new(false)),
-            reader_abort: Arc::new(std::sync::OnceLock::new()),
-            stdin: None,
-            questions: Arc::new(Mutex::new(HashMap::new())),
-            plans: Arc::new(Mutex::new(HashMap::new())),
-        },
-    );
-    let core = TurnCore {
-        sink: EventSink::new(emitter.clone()),
-        registry: Arc::clone(&registry),
-        engine_id: "minimax".to_string(),
-        run_id: "test-run".to_string(),
-        db: None,
-        followup: None,
-    };
-    (core, registry, emitter)
-}
-
 #[tokio::test]
 async fn parked_permission_answers_through_the_registry_context() {
-    let (core, registry, emitter) = test_core();
+    let (core, registry, emitter) = test_core("minimax");
     let mut state = TurnState::new(None);
     assert!(park_permission(&core, &mut state, &json!(7), &permission_params()).is_none());
     let parked = registry
@@ -281,196 +225,12 @@ fn rpc_error_recovery_keeps_code_and_message() {
     assert_eq!(rpc_code("rpc timed out"), None);
 }
 
-#[test]
-fn usage_and_updates_project_onto_frontend_keys() {
-    let usage =
-        prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } })).unwrap();
-    assert_eq!(usage["totalTokens"], json!(15));
-    assert_eq!(
-        usage_update(
-            &json!({"update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}})
-        )
-        .unwrap()["model_context_window"],
-        json!(200000)
-    );
-    assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
-    assert!(prompt_usage(&json!({})).is_none());
-}
-
-fn assert_edit_results(emitter: &CollectingEmitter) {
-    let events: Vec<Value> = emitter
-        .0
-        .lock()
-        .unwrap()
-        .iter()
-        .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
-        .filter(|event| event["kind"] == "message")
-        .map(|event| event["data"].clone())
-        .collect();
-    let ids: Vec<_> = events
-        .iter()
-        .map(|event| event["toolCallId"].as_str())
-        .collect();
-    assert_eq!(
-        ids,
-        ["call-1", "call-ok", "call-2", "call-1", "call-2", "call-ok"].map(Some)
-    );
-    let results: Vec<_> = events
-        .iter()
-        .filter_map(|event| event.get("result"))
-        .collect();
-    assert_eq!(
-        results.len(),
-        3,
-        "expected 3 tool result events: {results:?}"
-    );
-    assert_eq!(results[0]["isError"], json!(true));
-    assert_eq!(results[0]["details"]["isError"], json!(true));
-    assert_eq!(results[1], &json!({ "isError": true }));
-    assert!(results[2].get("isError").is_none());
-    assert_eq!(results[2]["details"]["path"], json!("ok.md"));
-}
-
 #[tokio::test]
 async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
-    let (core, _registry, emitter) = test_core();
-    let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-
-    // Start all three edits before any of the same-name receipts arrives.
-    for id in ["call-1", "call-ok", "call-2"] {
-        handle_session_update(
-            &core,
-            &mut state,
-            &mut view,
-            &json!({
-                "update": { "sessionUpdate": "tool_call", "toolCallId": id,
-                    "name": "edit", "status": "pending", "rawInput": { "path": id } }
-            }),
-        );
-    }
-    // 1. failed 带 rawOutput（含 details.isError）。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-1",
-                "name": "edit",
-                "status": "failed",
-                "content": [{ "type": "content", "content": { "type": "text", "text": "Validation failed" } }],
-                "rawOutput": {
-                    "content": [{ "type": "text", "text": "Validation failed" }],
-                    "details": { "isError": true, "error": "Validation failed" }
-                }
-            }
-        }),
-    );
-    // 2. 仅 status=failed（无文本、无 rawOutput）。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-2",
-                "name": "edit",
-                "status": "failed"
-            }
-        }),
-    );
-    // 3. 成功对照：正常完成不打失败标记。
-    handle_session_update(
-        &core,
-        &mut state,
-        &mut view,
-        &json!({
-            "sessionId": "s-acp",
-            "update": {
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": "call-ok",
-                "name": "edit",
-                "status": "completed",
-                "rawOutput": { "details": { "path": "ok.md" } }
-            }
-        }),
-    );
-    core.sink.flush();
-    assert_edit_results(&emitter);
+    acp_tests::check_failed_tool_completion("minimax").await;
 }
 
 #[tokio::test]
 async fn failed_resume_keeps_a_different_runs_questions() {
-    let (core, registry, emitter) = test_core();
-    let own = registry.get(&core.run_id).unwrap();
-    let mut other = test_core().1.get("test-run").unwrap();
-    other.run_id = "other-run".into();
-    other.pid += 1;
-    other
-        .questions
-        .lock()
-        .unwrap()
-        .insert("other-question".into(), json!({}));
-    other
-        .plans
-        .lock()
-        .unwrap()
-        .insert("other-plan".into(), json!({"revision":1}));
-    registry.insert_alias("resumed".into(), other.clone());
-    own.questions
-        .lock()
-        .unwrap()
-        .insert("own-question".into(), json!({}));
-    let req = SendRequest {
-        session_id: Some("resumed".into()),
-        workspace: std::env::temp_dir(),
-        prompt: "测试提问".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
-    };
-
-    // A path under a non-existent directory forces spawn failure without
-    // executing an installed engine or consulting the user's configuration.
-    let missing = req
-        .workspace
-        .join(uuid::Uuid::new_v4().to_string())
-        .join("missing-cli");
-    let built = BuiltCommand {
-        command: tokio::process::Command::new(missing),
-        keep_stdin_open: true,
-        stdin_payload: None,
-        cleanup_files: Vec::new(),
-        mcp_restore: None,
-        preassigned_session_id: req.session_id.clone(),
-    };
-    run_acp_turn(core, req, built, own.killed, own.pid).await;
-    assert!(own.questions.lock().unwrap().is_empty());
-    assert!(registry.get("test-run").is_none());
-    assert_eq!(registry.get("resumed").unwrap().run_id, "other-run");
-    assert!(other
-        .questions
-        .lock()
-        .unwrap()
-        .contains_key("other-question"));
-    assert!(other.plans.lock().unwrap().contains_key("other-plan"));
-    let emitted = emitter.0.lock().unwrap().join(" ");
-    assert!(emitted.contains("own-question") && emitted.contains("failed to spawn"));
-    assert!(!emitted.contains("other-question"));
+    acp_tests::check_failed_resume("minimax").await;
 }

@@ -21,7 +21,7 @@ fn apply_workspace_extensions(engine: &str, req: &SendRequest, cmd: &mut tokio::
 }
 
 /// omp 的显式 plan 请求由 ACP 计划传输承接：mod.rs 据此把该次发送路由进
-/// send_host_stream 的 "omp" 臂（omp_acp::run_acp_turn），而不是普通
+/// send_host_stream 的 "omp" 臂（acp_turn::run_acp_turn），而不是普通
 /// rpc-ui 子进程。
 pub(crate) fn acp_plan_requested(req: &SendRequest) -> bool {
     req.permission.as_deref() == Some("plan")

@@ -410,8 +410,7 @@ export function createMessagingActions(
     resendLastUser: async (key) => {
       const s = get();
       if (s.streamingByKey[key]) return false; // a turn is already running
-      const messages = s.bySession[key]?.messages ?? [];
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
       if (!lastUser) return false;
       const tab =
         s.openTabs.find(

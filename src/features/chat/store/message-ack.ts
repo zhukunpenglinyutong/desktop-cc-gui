@@ -242,13 +242,14 @@ export function acceptLaunch(
   if (result.sessionId && !tab.sessionId && !alreadyAdopted
       && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
     adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending);
-  } else if (!runRouting.has(result.runId) && !settled && get().bySession[key]) {
+  } else if (!runRouting.has(result.runId) && !settled &&
+      (get().bySession[key] || (tab.sessionId && turn.options?.computerUse && !pendingSend.cancelled))) {
     // The engine can announce its session id while the invoke is in
     // flight; onSession rekeys the run to the native key then, and
     // routing it back to the pre-send key would strand the live turn
-    // there while the tab renders the native key. If the pending state
-    // is already gone the turn migrated (and possibly settled): routing
-    // the id back would resurrect a dead pending key on the next event.
+    // there while the tab renders the native key. Only an existing native
+    // session can lose its tab to an archive and still need the new id for
+    // Esc. Never resurrect a missing pending key after migration.
     void events.reapOrphanedRuns(set, routeRun(result.runId, key));
   }
   events.replayBufferedEngineEvents(result.runId, replayDeps);

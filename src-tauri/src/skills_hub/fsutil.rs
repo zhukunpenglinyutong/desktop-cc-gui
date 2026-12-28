@@ -169,19 +169,16 @@ pub(super) fn copy_dir_recursive(source: &Path, dest: &Path) -> std::io::Result<
     Ok(())
 }
 
-/// upstream copyDir：先防嵌套、清空 dest，再整目录递归 copy。
+/// A failed symlink creation may mean another writer won the destination.
+/// Claim it exclusively before falling back to a recursive copy.
 pub(super) fn copy_dir(source: &Path, dest: &Path) -> SkillResult<()> {
     assert_not_nested(source, dest)?;
-    remove_path(dest);
-    // 删不掉的残留链接不能当空目录写：create_dir_all 会顺着链接把文件灌进
-    // 链接目标（SSOT 或用户自己的目录）。
-    if is_symlink(dest) {
-        return Err(SkillError::other(format!(
-            "Could not clear symbolic link before copy: {}",
-            dest.display()
-        )));
+    fs::create_dir(dest)?;
+    if let Err(error) = copy_dir_recursive(source, dest) {
+        remove_path(dest);
+        return Err(error.into());
     }
-    copy_dir_recursive(source, dest).map_err(SkillError::from)
+    Ok(())
 }
 
 /// 平台 symlink（目录）；任何失败由调用方回退到 copy。
@@ -395,7 +392,10 @@ pub(super) fn target_skill_path(base_dir: &Path, directory: &str) -> Option<Path
     for part in &parts[..parts.len() - 1] {
         current = current.join(part);
         match fs::symlink_metadata(&current) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+            Ok(meta)
+                if !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && super::scan::find_skill_marker(&current).is_none() => {}
             Ok(_) => return None,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return None,

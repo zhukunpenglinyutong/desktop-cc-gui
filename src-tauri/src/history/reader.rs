@@ -68,43 +68,50 @@ fn mutate_sessions(
     Ok(())
 }
 
-fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
-    query_rows(
-        db,
-        "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
+const SESSION_META_SELECT: &str = "
+         SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
                 m.model, e.effort, p.provider_id
          FROM sessions s
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
-         LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
-         WHERE NOT EXISTS (
-             SELECT 1 FROM session_archives a
-             WHERE a.engine = s.engine AND a.session_id = s.session_id
-         )
-         ORDER BY COALESCE(s.updated_at, 0) DESC",
-        |r| {
-            Ok(SessionMeta {
-                engine: r.get(0)?,
-                session_id: r.get(1)?,
-                workspace_path: r.get(2)?,
-                file_path: r.get(3)?,
-                file_size: r.get(4)?,
-                file_mtime_ms: r.get(5)?,
-                title: r.get(6)?,
-                preview: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
-                message_count: r.get(10)?,
-                pinned: r.get::<_, i64>(11)? != 0,
-                custom_title: r.get(12)?,
-                model: r.get(13)?,
-                effort: r.get(14)?,
-                provider: r.get(15)?,
-                remote: None,
-                remote_path: None,
-            })
-        },
+         LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id";
+
+fn session_meta_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
+    Ok(SessionMeta {
+        engine: r.get(0)?,
+        session_id: r.get(1)?,
+        workspace_path: r.get(2)?,
+        file_path: r.get(3)?,
+        file_size: r.get(4)?,
+        file_mtime_ms: r.get(5)?,
+        title: r.get(6)?,
+        preview: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        message_count: r.get(10)?,
+        pinned: r.get::<_, i64>(11)? != 0,
+        custom_title: r.get(12)?,
+        model: r.get(13)?,
+        effort: r.get(14)?,
+        provider: r.get(15)?,
+        remote: None,
+        remote_path: None,
+    })
+}
+
+fn list_sessions_from(db: &crate::db::Db) -> Result<Vec<SessionMeta>, String> {
+    query_rows(
+        db,
+        &format!(
+            "{SESSION_META_SELECT}
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM session_archives a
+                 WHERE a.engine = s.engine AND a.session_id = s.session_id
+             )
+             ORDER BY COALESCE(s.updated_at, 0) DESC"
+        ),
+        session_meta_row,
     )
 }
 
@@ -128,37 +135,9 @@ pub(crate) fn session_meta_by_id(
 ) -> Result<Option<SessionMeta>, String> {
     let conn = db.read();
     conn.query_row(
-        "SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
-                s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
-                m.model, e.effort, p.provider_id
-         FROM sessions s
-         LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
-         LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
-         LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
-         WHERE s.engine = ?1 AND s.session_id = ?2",
+        &format!("{SESSION_META_SELECT} WHERE s.engine = ?1 AND s.session_id = ?2"),
         rusqlite::params![engine, session_id],
-        |r| {
-            Ok(SessionMeta {
-                engine: r.get(0)?,
-                session_id: r.get(1)?,
-                workspace_path: r.get(2)?,
-                file_path: r.get(3)?,
-                file_size: r.get(4)?,
-                file_mtime_ms: r.get(5)?,
-                title: r.get(6)?,
-                preview: r.get(7)?,
-                created_at: r.get(8)?,
-                updated_at: r.get(9)?,
-                message_count: r.get(10)?,
-                pinned: r.get::<_, i64>(11)? != 0,
-                custom_title: r.get(12)?,
-                model: r.get(13)?,
-                effort: r.get(14)?,
-                provider: r.get(15)?,
-                remote: None,
-                remote_path: None,
-            })
-        },
+        session_meta_row,
     )
     .optional()
     .map_err(|e| format!("lookup session {engine}/{session_id}: {e}"))

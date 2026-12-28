@@ -49,8 +49,8 @@ struct RawHit {
     engine: String,
     session_id: String,
     role: String,
-    text: Option<String>,
-    snippet_sql: Option<String>,
+    /// FTS returns a marked snippet. LIKE returns the original message.
+    content: String,
     workspace_path: String,
     workspace_name: Option<String>,
     title: String,
@@ -77,12 +77,39 @@ const VISIBLE_INDEXED_ROW: &str = "(
     OR instr(m.text, '<CCGUI_INTERNAL_')=0
 )";
 
+fn query_hits(
+    db: &crate::db::Db,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<RawHit>, String> {
+    let conn = db.read();
+    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params, |r| {
+            Ok(RawHit {
+                engine: r.get(0)?,
+                session_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                workspace_path: r.get(4)?,
+                workspace_name: r.get(5)?,
+                title: r.get(6)?,
+                custom_title: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+}
+
 fn fts_search(
     db: &crate::db::Db,
     tokens: &[&str],
     limit: u32,
     offset: u32,
 ) -> Result<Vec<RawHit>, String> {
+    // Only the final page needs a second MATCH to build highlighted snippets.
+    // CROSS JOIN keeps SQLite from starting that lookup with the whole FTS table.
     let sql = format!(
         "WITH matched AS (
              SELECT rowid, bm25(messages_fts) AS rank
@@ -96,47 +123,33 @@ fn fts_search(
                     ) AS rn
              FROM matched k JOIN session_messages m ON m.id = k.rowid
              WHERE {VISIBLE_INDEXED_ROW}
+         ),
+         page AS (
+             SELECT b.*, s.workspace_path, s.title, s.custom_title, s.updated_at
+             FROM best b
+             JOIN sessions s ON s.engine = b.engine AND s.session_id = b.session_id
+             WHERE b.rn = 1
+             ORDER BY b.rank, s.updated_at DESC, b.engine, b.session_id
+             LIMIT ?3 OFFSET ?4
          )
-         SELECT b.engine, b.session_id, b.role,
+         SELECT p.engine, p.session_id, p.role,
                 snippet(messages_fts, 0, char(1), char(2), '…', 24),
-                s.workspace_path, w.name, s.title, s.custom_title, s.updated_at
-         FROM best b
-         JOIN messages_fts ON messages_fts.rowid = b.id AND messages_fts MATCH ?2
-         JOIN sessions s ON s.engine = b.engine AND s.session_id = b.session_id
-         LEFT JOIN workspaces w ON w.path = s.workspace_path
-         WHERE b.rn = 1
-         ORDER BY b.rank ASC, s.updated_at DESC, b.engine, b.session_id
-         LIMIT ?3 OFFSET ?4"
+                p.workspace_path, w.name, p.title, p.custom_title, p.updated_at
+         FROM page p
+         CROSS JOIN messages_fts ON messages_fts.rowid = p.id AND messages_fts MATCH ?2
+         LEFT JOIN workspaces w ON w.path = p.workspace_path
+         ORDER BY p.rank, p.updated_at DESC, p.engine, p.session_id"
     );
-    let conn = db.read();
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(
-            rusqlite::params![
-                INDEX_VERSION,
-                fts_query(tokens),
-                limit as i64 + 1,
-                offset as i64
-            ],
-            |r| {
-                Ok(RawHit {
-                    engine: r.get(0)?,
-                    session_id: r.get(1)?,
-                    role: r.get(2)?,
-                    text: None,
-                    snippet_sql: Some(r.get(3)?),
-                    workspace_path: r.get(4)?,
-                    workspace_name: r.get(5)?,
-                    title: r.get(6)?,
-                    custom_title: r.get(7)?,
-                    updated_at: r.get(8)?,
-                })
-            },
-        )
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
+    query_hits(
+        db,
+        &sql,
+        rusqlite::params![
+            INDEX_VERSION,
+            fts_query(tokens),
+            limit as i64 + 1,
+            offset as i64
+        ],
+    )
 }
 
 fn like_search(
@@ -144,28 +157,64 @@ fn like_search(
     tokens: &[&str],
     limit: u32,
     offset: u32,
+    total_messages: i64,
 ) -> Result<Vec<RawHit>, String> {
     let likes = (0..tokens.len())
         .map(|i| format!("m.text LIKE ?{} ESCAPE '\\'", i + 2))
         .collect::<Vec<_>>()
         .join(" AND ");
+    // Probe a bounded prefix in page order. Each seek stops at the first
+    // visible match, using UNIQUE(engine, session_id, seq). Sparse matches
+    // beyond the prefix are cheaper to find in one sequential table scan.
+    // SQLite's single MIN returns the row holding that unique minimum seq.
+    let take = tokens.len() + 2;
+    let skip = take + 1;
+    // Use the covering index to cap the probe at 10% of the reported row
+    // count, even if a recent chat is very long. A stale count only affects
+    // the plan. The fallback includes recent rows, so UNION removes repeats.
+    let probe = 2 * (limit + 1);
+    let row_budget = total_messages / (10 * i64::from(probe));
     let sql = format!(
-        "SELECT m.engine, m.session_id, m.role, m.text,
-                s.workspace_path, w.name, s.title, s.custom_title, s.updated_at
-         FROM (
-             SELECT m.*, ROW_NUMBER() OVER (
-                 PARTITION BY m.engine, m.session_id ORDER BY m.seq
-             ) AS rn
-             FROM session_messages m
+        "WITH candidates AS MATERIALIZED (
+             SELECT engine, session_id FROM sessions
+             ORDER BY updated_at DESC, engine, session_id LIMIT {probe}
+         ),
+         recent AS MATERIALIZED (
+             SELECT (
+                 SELECT m.id FROM session_messages m
+                 WHERE m.engine = s.engine AND m.session_id = s.session_id
+                   AND {likes} AND {VISIBLE_INDEXED_ROW}
+                 ORDER BY m.seq LIMIT 1
+             ) AS id
+             FROM candidates s
+             LIMIT CASE WHEN ?{take} + ?{skip} <= {probe} AND NOT EXISTS (
+                 SELECT 1 FROM candidates c WHERE EXISTS (
+                     SELECT 1 FROM session_messages m
+                     WHERE m.engine = c.engine AND m.session_id = c.session_id
+                     LIMIT 1 OFFSET {row_budget}
+                 )
+             ) THEN -1 ELSE 0 END
+         ),
+         fallback AS (
+             SELECT m.id, MIN(m.seq)
+             FROM session_messages m NOT INDEXED
              WHERE {likes} AND {VISIBLE_INDEXED_ROW}
-         ) m
+             GROUP BY m.engine, m.session_id
+             LIMIT CASE WHEN (SELECT COUNT(id) FROM recent) < ?{take} + ?{skip}
+                        THEN -1 ELSE 0 END
+         ),
+         matches AS (
+             SELECT id FROM recent WHERE id IS NOT NULL
+             UNION SELECT id FROM fallback
+         )
+         SELECT m.engine, m.session_id, m.role, m.text,
+                s.workspace_path, w.name, s.title, s.custom_title, s.updated_at
+         FROM matches h
+         JOIN session_messages m ON m.id = h.id
          JOIN sessions s ON s.engine = m.engine AND s.session_id = m.session_id
          LEFT JOIN workspaces w ON w.path = s.workspace_path
-         WHERE m.rn = 1
          ORDER BY s.updated_at DESC, m.engine, m.session_id
-         LIMIT ?{} OFFSET ?{}",
-        tokens.len() + 2,
-        tokens.len() + 3,
+         LIMIT ?{take} OFFSET ?{skip}"
     );
     let mut params: Vec<rusqlite::types::Value> = std::iter::once(INDEX_VERSION.to_owned())
         .chain(tokens.iter().map(|t| like_pattern(t)))
@@ -173,27 +222,7 @@ fn like_search(
         .collect();
     params.push((limit as i64 + 1).into());
     params.push((offset as i64).into());
-    let conn = db.read();
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(params), |r| {
-            Ok(RawHit {
-                engine: r.get(0)?,
-                session_id: r.get(1)?,
-                role: r.get(2)?,
-                text: Some(r.get(3)?),
-                snippet_sql: None,
-                workspace_path: r.get(4)?,
-                workspace_name: r.get(5)?,
-                title: r.get(6)?,
-                custom_title: r.get(7)?,
-                updated_at: r.get(8)?,
-            })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(rows)
+    query_hits(db, &sql, rusqlite::params_from_iter(params))
 }
 
 /// Blocking search body (spawn_blocking in the command): FTS with bm25 +
@@ -223,22 +252,22 @@ pub fn search(
     }
     let started = std::time::Instant::now();
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let needles: Vec<Vec<char>> = tokens.iter().map(|t| lower_chars(t)).collect();
-    let raw = if fts_safe(&tokens) {
+    let use_fts = fts_safe(&tokens);
+    let raw = if use_fts {
         fts_search(db, &tokens, limit, offset)?
     } else {
         // Short tokens have no ranking signal; recency is the honest order.
-        like_search(db, &tokens, limit, offset)?
+        like_search(db, &tokens, limit, offset, total_messages)?
     };
+    let needles = (!use_fts).then(|| tokens.iter().map(|t| lower_chars(t)).collect::<Vec<_>>());
     let has_more = raw.len() as u32 > limit;
     let hits = raw
         .into_iter()
         .take(limit as usize)
         .map(|hit| {
-            let snippet = match (hit.snippet_sql, hit.text) {
-                (Some(sql), _) => split_marks(&sql),
-                (None, Some(text)) => like_snippet(&text, &needles),
-                (None, None) => vec![],
+            let snippet = match &needles {
+                Some(needles) => like_snippet(&hit.content, needles),
+                None => split_marks(&hit.content),
             };
             MessageSearchHit {
                 engine: hit.engine,

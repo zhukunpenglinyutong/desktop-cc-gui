@@ -10,7 +10,7 @@ fn codex_zst_rollout_scans_and_opens_after_in_place_compression() {
     let _guard = HomeGuard::set(&scratch.0);
     let workspace = scratch.0.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     db.0.lock()
         .execute(
             "INSERT INTO workspaces(id,path,name) VALUES('w',?1,'ws')",
@@ -46,7 +46,7 @@ fn codex_zst_rollout_scans_and_opens_after_in_place_compression() {
 fn codex_zst_remote_cache_round_trips_and_rejects_incomplete_or_oversized_frames() {
     use std::io::Read;
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let body = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"remote"}]}}"#;
     let bytes = zstd_rollout(&[b"\xef\xbb\xbf".as_slice(), &codex_rollout("abc", body)].concat());
     let cache = scratch.0.join("digest.jsonl.zst");
@@ -183,7 +183,7 @@ fn remote_transfer_receive_cap_bounds_encoded_payload() {
 #[test]
 fn remote_zstd_transcript_is_decoded_locally() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let body = concat!(
         r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"中文 🚀"}}"#,
         "\n",
@@ -387,7 +387,7 @@ fn failed_or_cancelled_remote_fetch_does_not_block_an_earlier_success() {
 #[test]
 fn remote_cache_replacement_invalidates_equal_size_same_mtime_page() {
     let scratch = Scratch::new();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let path = scratch.0.join("session.jsonl");
     let save = |text: &str| {
         let body = serde_json::json!({

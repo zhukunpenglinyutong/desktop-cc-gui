@@ -24,10 +24,25 @@ pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), 
 }
 
 pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
-    atomic_replace_with(target, StagedPermissions::Private, |file| {
-        file.write_all(content.as_bytes())
+    publish_staged(target, content, |tmp| {
+        std::fs::rename(tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
     })
+}
+
+/// Stage private bytes before the caller's final conflict check and rename.
+/// The callback consumes the staged file on success.
+pub(crate) fn publish_staged(
+    target: &std::path::Path,
+    content: &str,
+    publish: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::Write;
+    publish_staged_with(
+        target,
+        StagedPermissions::Private,
+        |file| file.write_all(content.as_bytes()),
+        publish,
+    )
 }
 
 /// Atomic write for user-facing documents (e.g. Markdown export): writes through
@@ -39,18 +54,27 @@ pub(crate) fn atomic_write_document(path: &std::path::Path, content: &str) -> Re
     atomic_write_document_with(path, |file| file.write_all(content.as_bytes()))
 }
 
-pub(crate) fn atomic_write_document_with<F>(path: &std::path::Path, write_fn: F) -> Result<(), String>
+pub(crate) fn atomic_write_document_with<F>(
+    path: &std::path::Path,
+    write_fn: F,
+) -> Result<(), String>
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 {
     let target = write_target(path)?;
-    atomic_replace_with(&target, StagedPermissions::PreserveOrDefault, write_fn)
+    publish_staged_with(
+        &target,
+        StagedPermissions::PreserveOrDefault,
+        write_fn,
+        |tmp| std::fs::rename(tmp, &target).map_err(|e| format!("rename {}: {e}", target.display())),
+    )
 }
 
-fn atomic_replace_with<F>(
+fn publish_staged_with<F>(
     target: &std::path::Path,
     permissions: StagedPermissions,
     write_fn: F,
+    publish: impl FnOnce(&std::path::Path) -> Result<(), String>,
 ) -> Result<(), String>
 where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
@@ -64,9 +88,7 @@ where
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged_with(&tmp, target, permissions, write_fn).and_then(|()| {
-        std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
-    });
+    let result = write_staged_with(&tmp, target, permissions, write_fn).and_then(|()| publish(&tmp));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

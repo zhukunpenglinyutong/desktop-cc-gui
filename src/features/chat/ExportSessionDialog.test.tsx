@@ -16,6 +16,18 @@ vi.mock("@/lib/platform", async (importOriginal) => {
   };
 });
 
+vi.mock("@/lib/transport", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/transport")>();
+  return {
+    ...actual,
+    get isWeb() {
+      return platformState.isWeb;
+    },
+    invoke: vi.fn(async () => null),
+    listen: vi.fn(async () => () => {}),
+  };
+});
+
 vi.mock("@/features/browser/occlusion", () => ({
   useBrowserOcclusion: () => {},
 }));

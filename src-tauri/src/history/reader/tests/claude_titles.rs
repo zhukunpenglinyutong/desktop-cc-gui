@@ -25,7 +25,7 @@ fn claude_index_fixture(
         "{\"type\":\"user\",\"message\":{\"content\":\"first\"}}\n",
     )
     .unwrap();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     db.0.lock()
         .execute(
             "INSERT INTO workspaces(id,path,name) VALUES('w',?1,'ws')",
@@ -185,7 +185,7 @@ fn claude_old_database_migration_preserves_local_name_until_native_name_changes(
     db.0.lock().execute_batch("ALTER TABLE sessions DROP COLUMN native_title; ALTER TABLE sessions DROP COLUMN native_title_signature;").unwrap();
     drop(db);
     crate::history::claude_sessions::append_title(&path, "old native title").unwrap();
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     crate::history::scanner::scan_with(&db, || {}).unwrap();
     assert_eq!(
         list_sessions_from(&db).unwrap()[0].custom_title.as_deref(),
@@ -215,7 +215,7 @@ fn claude_first_cli_rename_after_observing_no_native_title_replaces_legacy_gui_n
         .unwrap();
     db.0.lock().execute_batch("ALTER TABLE sessions DROP COLUMN native_title; ALTER TABLE sessions DROP COLUMN native_title_signature;").unwrap();
     drop(db);
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     // 首次迁移观测到没有原生标题，也应记录为已观测状态。
     crate::history::scanner::scan_with(&db, || {}).unwrap();
     assert_eq!(

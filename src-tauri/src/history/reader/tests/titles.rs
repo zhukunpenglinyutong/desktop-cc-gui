@@ -37,7 +37,7 @@ fn rename_session_requires_existing_row_and_persists_title() {
 fn codex_rename_only_retires_a_local_override_after_native_success() {
     let scratch = Scratch::new();
     let _guard = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
-    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let db = scratch.db();
     let home = scratch.0.join(".codex");
     let path = home.join("sessions/rollout-id.jsonl.zst");
     db.0.lock().execute(

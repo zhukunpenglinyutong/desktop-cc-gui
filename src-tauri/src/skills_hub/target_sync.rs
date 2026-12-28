@@ -68,18 +68,8 @@ pub(super) fn scan_target_skill(directory: &str, target_id: &str) -> bool {
     })
 }
 
-/// import 时记录的本地来源目录：这是用户自己的文件，同步与移除都必须避开它，
-/// 否则「纳管」会静默覆盖/删除用户的本地副本（迁移计划 §3.2 的硬性要求）。
-fn preserved_source_for(directory: &str) -> Option<PathBuf> {
-    let registry = read_registry();
-    registry
-        .skills
-        .iter()
-        .filter(|entry| trashed_at_of(entry).is_none())
-        .find(|entry| eq_ignore_case(&js_string(entry.get("directory")), directory))
-        .and_then(imported_source)
-        .map(Path::to_owned)
-}
+mod ownership;
+pub(super) use ownership::TargetOwner;
 
 pub(super) fn imported_source(entry: &Value) -> Option<&Path> {
     entry
@@ -90,7 +80,11 @@ pub(super) fn imported_source(entry: &Value) -> Option<&Path> {
 }
 
 /// upstream syncSkillToTarget：SSOT → target 的 symlink，任何失败回退整目录递归 copy。
-pub(super) fn sync_skill_to_target(directory: &str, target_id: &str) -> SkillResult<()> {
+pub(super) fn sync_skill_to_target(
+    directory: &str,
+    target_id: &str,
+    owner: TargetOwner<'_>,
+) -> SkillResult<()> {
     let target = target_by_id(target_id)
         .ok_or_else(|| SkillError::other(format!("Unsupported target: {target_id}")))?;
     let source = managed_skill_path(directory)?;
@@ -99,12 +93,12 @@ pub(super) fn sync_skill_to_target(directory: &str, target_id: &str) -> SkillRes
             "Managed skill not found: {directory}"
         )));
     }
-    let preserved = preserved_source_for(directory);
     for base_dir in target_dirs(target) {
         let dest = target_skill_path(&base_dir, directory)
             .ok_or_else(|| SkillError::other(format!("Invalid skill directory: {directory}")))?;
         // 用户自己的来源副本保持原样；它本来就被视为该目标的一份副本。
-        if preserved.as_deref() == Some(dest.as_path()) {
+        owner.check(&source, &dest, target_id)?;
+        if owner.preserved == Some(dest.as_path()) || is_symlink(&dest) {
             continue;
         }
         assert_not_nested(&source, &dest)?;
@@ -120,15 +114,30 @@ pub(super) fn sync_skill_to_target(directory: &str, target_id: &str) -> SkillRes
 }
 
 /// upstream removeSkillFromTarget：removePath + 逐级清理空祖先到 baseDir。
-fn remove_skill_from_target(directory: &str, target_id: &str, preserved: Option<&Path>) {
+fn remove_skill_from_target(
+    directory: &str,
+    target_id: &str,
+    owner: Option<TargetOwner<'_>>,
+) -> bool {
     let Some(target) = target_by_id(target_id) else {
-        return;
+        return false;
     };
+    let mut kept = false;
     for base_dir in target_dirs(target) {
         let Some(target_path) = target_skill_path(&base_dir, directory) else {
             continue;
         };
-        if preserved == Some(target_path.as_path()) {
+        if !target_path.exists() && !is_symlink(&target_path) {
+            continue;
+        }
+        let removable = match owner {
+            // Only an explicit delete_local can remove a user's own skill.
+            None => find_skill_marker(&target_path).is_some(),
+            Some(owner) => managed_skill_path(directory)
+                .is_ok_and(|source| owner.owns(&source, &target_path, target_id)),
+        };
+        if !removable {
+            kept = true;
             continue;
         }
         remove_path(&target_path);
@@ -136,6 +145,7 @@ fn remove_skill_from_target(directory: &str, target_id: &str, preserved: Option<
             remove_empty_ancestors(parent, &base_dir);
         }
     }
+    kept
 }
 
 // ===== 多目标同步结果（逐目标上报，不用整体 ok 掩盖部分失败） =====
@@ -145,11 +155,12 @@ fn remove_skill_from_target(directory: &str, target_id: &str, preserved: Option<
 pub(super) fn sync_targets_with_results(
     directory: &str,
     target_ids: &[String],
+    owner: TargetOwner<'_>,
 ) -> (bool, Vec<Value>) {
     let mut all_ok = true;
     let mut results = Vec::new();
     for target_id in target_ids {
-        match sync_skill_to_target(directory, target_id) {
+        match sync_skill_to_target(directory, target_id, owner) {
             Ok(()) => results.push(json!({"target": target_id, "ok": true, "error": Value::Null})),
             Err(error) => {
                 all_ok = false;
@@ -164,30 +175,14 @@ pub(super) fn sync_targets_with_results(
 /// 删除本身是 best-effort（与上游一致），但结果不静默：UI 可以告诉用户
 /// 哪个引擎副本没删干净。`kept` 标记该目标是用户自己的来源副本（本来就不
 /// 在删除范围内，保留它就是正确结果）——UI 据此不要说成“已移除”。
-pub(super) fn remove_targets_with_results(directory: &str, target_ids: &[String]) -> Vec<Value> {
-    remove_targets_preserving(
-        directory,
-        target_ids,
-        preserved_source_for(directory).as_deref(),
-    )
-}
-
-pub(super) fn remove_targets_preserving(
+pub(super) fn remove_targets_with_results(
     directory: &str,
     target_ids: &[String],
-    preserved: Option<&Path>,
+    owner: Option<TargetOwner<'_>>,
 ) -> Vec<Value> {
     let mut results = Vec::new();
     for target_id in target_ids {
-        // 用户自己的来源副本不在删除范围内：保留它就是正确结果。
-        let keep_preserved = preserved.is_some_and(|path| {
-            target_by_id(target_id).is_some_and(|target| {
-                target_dirs(target)
-                    .iter()
-                    .any(|base_dir| target_skill_path(base_dir, directory).as_deref() == Some(path))
-            })
-        });
-        remove_skill_from_target(directory, target_id, preserved);
+        let keep_preserved = remove_skill_from_target(directory, target_id, owner);
         let gone = !scan_target_skill(directory, target_id);
         results.push(json!({
             "target": target_id,

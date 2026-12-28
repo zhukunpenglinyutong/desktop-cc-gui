@@ -3,67 +3,18 @@ mod updates;
 use super::approval::*;
 use super::session_paths::{encode_session_dir_name, session_local_roots};
 use super::*;
-use crate::engine::registry::ChildEntry;
-use crate::engine::ProcessRegistry;
-use crate::event_sink::{Emit, EventSink};
-use std::sync::Mutex as StdMutex;
-
-/// Keeps the raw event JSON: parking is only observable through what the
-/// frontend receives and what the registry holds for the answer.
-struct CollectingEmitter(StdMutex<Vec<String>>);
-
-impl Emit for CollectingEmitter {
-    fn emit_json(&self, _name: &str, raw_json: &str) {
-        self.0.lock().unwrap().push(raw_json.to_string());
-    }
-}
-
-fn test_core() -> (TurnCore, Arc<ProcessRegistry>, Arc<CollectingEmitter>) {
-    let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
-    let registry = Arc::new(ProcessRegistry::default());
-    registry.insert(
-        "test-run".to_string(),
-        ChildEntry {
-            child: None,
-            pid: 4_000_000_077,
-            run_id: "test-run".to_string(),
-            killed: Arc::new(AtomicBool::new(false)),
-            reader_abort: Arc::new(std::sync::OnceLock::new()),
-            stdin: None,
-            questions: Arc::new(StdMutex::new(HashMap::new())),
-            plans: Arc::new(StdMutex::new(HashMap::new())),
-        },
-    );
-    let core = TurnCore {
-        sink: EventSink::new(emitter.clone()),
-        registry: Arc::clone(&registry),
-        engine_id: "omp".to_string(),
-        run_id: "test-run".to_string(),
-        db: None,
-        followup: None,
-    };
-    (core, registry, emitter)
-}
+use crate::engine::{
+    acp_turn::{run_acp_turn, tests::test_core},
+    BuiltCommand,
+};
+use std::sync::Arc;
 
 fn test_request() -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: PathBuf::from("/tmp/ccgui-omp-acp-test"),
         prompt: "规划一下".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: Some("plan".to_string()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 
@@ -343,7 +294,7 @@ fn session_local_roots_scans_the_session_artifacts_dir() {
 
 #[tokio::test]
 async fn resume_is_refused_before_any_spawn() {
-    let (core, _registry, emitter) = test_core();
+    let (core, _registry, emitter) = test_core("omp");
     let mut req = test_request();
     req.session_id = Some("01JOLD".to_string());
     let built = BuiltCommand {

@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn finalize_turn_usage_preserves_occupancy_separate_from_multi_step_billing() {
-    let (core, _registry, emitter) = test_core();
+    let (core, _registry, emitter) = test_core("omp");
     let mut state = TurnState::new(Some("s-omp".to_string()));
     let mut view = TurnView::default();
 
@@ -57,7 +57,7 @@ async fn finalize_turn_usage_preserves_occupancy_separate_from_multi_step_billin
 
 #[tokio::test]
 async fn finalize_turn_usage_falls_back_to_occupancy_when_prompt_usage_absent() {
-    let (core, _registry, _emitter) = test_core();
+    let (core, _registry, _emitter) = test_core("omp");
     let mut state = TurnState::new(Some("s-omp-2".to_string()));
     let mut view = TurnView::default();
 
@@ -207,7 +207,7 @@ fn remaining_tool_updates(core: &TurnCore, state: &mut TurnState, view: &mut Tur
 
 #[tokio::test]
 async fn failed_tool_completion_keeps_the_failure_flag_on_raw_output() {
-    let (core, _registry, emitter) = test_core();
+    let (core, _registry, emitter) = test_core("omp");
     let mut state = TurnState::new(None);
     let mut view = TurnView::default();
 

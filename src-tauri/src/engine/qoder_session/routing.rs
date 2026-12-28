@@ -187,7 +187,7 @@ impl AcpProcess {
         let Some(value) = parse_jsonrpc_line(text.trim()) else {
             return Ok(ReadStep::Retry);
         };
-        Ok(ReadStep::Frame(parse_acp_line(&value)))
+        Ok(ReadStep::Frame(parse_acp_line(value)))
     }
 
     async fn route_event(

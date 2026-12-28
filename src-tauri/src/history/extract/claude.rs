@@ -106,97 +106,17 @@ fn claude_drop_local_command(value: &Value, open: &mut bool) -> bool {
     false
 }
 
-/// Flush buffered claude text as a row carrying the line's usage/model/effort.
-fn claude_flush_text(
-    out: &mut LineRows,
-    text: &mut String,
-    role: &str,
-    ts: &Option<String>,
-    usage: &Option<Value>,
-    model: &Option<String>,
-    effort: &Option<String>,
-) {
-    if !text.trim().is_empty() {
-        out.push(LineRow {
-            usage: usage.clone(),
-            model: model.clone(),
-            effort: effort.clone(),
-            ..LineRow::new(role, std::mem::take(text), ts.clone())
-        });
-    }
-}
-
-/// One claude content block; text accumulates, thinking/tool_use flush it.
-fn claude_block_rows(
-    block: &Value,
-    images: ImageMode,
-    out: &mut LineRows,
-    text: &mut String,
-    collected_images: &mut RowImages,
-    role: &str,
-    ts: &Option<String>,
-    usage: &Option<Value>,
-    model: &Option<String>,
-    effort: &Option<String>,
-) {
-    match block.get("type").and_then(Value::as_str) {
-        Some("thinking") => {
-            claude_flush_text(out, text, role, ts, usage, model, effort);
-            if let Some(t) = block.get("thinking").and_then(Value::as_str) {
-                out.push(LineRow::new("thinking", t.to_string(), ts.clone()));
-            }
-        }
-        Some("tool_use") => {
-            claude_flush_text(out, text, role, ts, usage, model, effort);
-            let name = block
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("tool")
-                .to_string();
-            let input = block.get("input");
-            out.push(LineRow {
-                path: input.and_then(crate::engine::tool_path_arg),
-                args: input.and_then(crate::engine::parse_tool_args_value),
-                todos: input.and_then(crate::engine::parse_todo_args),
-                // The CLI stamps every call with the id its result comes
-                // back on. Without it `fold_rows` can only guess at the
-                // pairing (latest unanswered row), and parallel calls of
-                // one tool — four `TaskCreate` in a row, say — hand their
-                // results to whichever row happened to be last.
-                tool_call_id: block.get("id").and_then(Value::as_str).map(str::to_string),
-                ..LineRow::new("tool", name, ts.clone())
-            });
-        }
-        Some("tool_result") => {
-            let res = block.get("content").cloned();
-            out.push(LineRow {
-                tool_call_id: block
-                    .get("tool_use_id")
-                    .or_else(|| block.get("toolUseId"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                result: res,
-                ..LineRow::new("__tool_result__", String::new(), ts.clone())
-            });
-        }
-        Some("image") => {
-            if let Some(source) = block.get("source") {
-                if let Some(data) = image_field(source, "data") {
-                    collected_images.record(images, || {
-                        let mime = source
-                            .get("media_type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("image/png");
-                        Some(format!("data:{mime};base64,{data}"))
-                    });
-                }
-            }
-        }
-        _ => {
-            if let Some(t) = block.get("text").and_then(Value::as_str) {
-                text.push_str(t);
-            }
-        }
+/// Claude and Qoder return tool output on user records, keyed by the
+/// original call id. Parallel calls sharing one tool name must not collide.
+pub(super) fn tool_result(block: &Value, ts: Option<String>) -> LineRow {
+    LineRow {
+        tool_call_id: block
+            .get("tool_use_id")
+            .or_else(|| block.get("toolUseId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        result: block.get("content").cloned(),
+        ..LineRow::new("__tool_result__", String::new(), ts)
     }
 }
 
@@ -233,66 +153,63 @@ pub(super) fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows 
     let Some(message) = value.get("message") else {
         return Vec::new();
     };
-    let role = message
-        .get("role")
-        .and_then(Value::as_str)
-        .unwrap_or(line_type)
-        .to_string();
+    let role = message["role"].as_str().unwrap_or(line_type);
     let ts = ts_string(value, &["timestamp"]);
-    let usage = message.get("usage").cloned();
-    let model = message
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let effort = value
-        .get("effort")
-        .or_else(|| message.get("effort"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let content = message.get("content");
     let mut out = Vec::new();
-    match content {
-        Some(Value::Array(blocks)) => {
-            // Walk content blocks in order so thinking and tool calls land
-            // where they actually happened relative to the text.
-            let mut text = String::new();
-            let mut collected = RowImages::default();
-            for block in blocks {
-                claude_block_rows(
-                    block,
-                    images,
-                    &mut out,
-                    &mut text,
-                    &mut collected,
-                    &role,
-                    &ts,
-                    &usage,
-                    &model,
-                    &effort,
-                );
+    let mut text = String::new();
+    let mut collected = RowImages::default();
+
+    // Each text row inherits the turn's metadata. Images stay on its last
+    // segment, even when a thinking/tool block interrupts the text.
+    let text_row = |text, images: RowImages| LineRow {
+        usage: message.get("usage").cloned(),
+        model: message["model"].as_str().map(str::to_owned),
+        effort: value
+            .get("effort")
+            .or_else(|| message.get("effort"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ..images.into_row(role, text, ts.clone())
+    };
+    if let Some(Value::Array(blocks)) = content {
+        for block in blocks {
+            let kind = type_str(block);
+            if matches!(kind, "thinking" | "tool_use") && !text.trim().is_empty() {
+                out.push(text_row(std::mem::take(&mut text), RowImages::default()));
             }
-            if !text.trim().is_empty() {
-                out.push(LineRow {
-                    usage,
-                    model,
-                    effort,
-                    ..collected.into_row(&role, text, ts)
-                });
-            } else if !collected.is_empty() {
-                out.push(collected.into_row(&role, String::new(), ts));
+            match kind {
+                "thinking" => {
+                    if let Some(t) = block["thinking"].as_str() {
+                        out.push(LineRow::new("thinking", t.to_owned(), ts.clone()));
+                    }
+                }
+                "tool_use" => out.push(LineRow::tool(
+                    block["name"].as_str().unwrap_or("tool").to_owned(),
+                    block.get("input"),
+                    block["id"].as_str(),
+                    ts.clone(),
+                )),
+                "tool_result" => out.push(tool_result(block, ts.clone())),
+                "image" => {
+                    let source = &block["source"];
+                    if let Some(data) = image_field(source, "data") {
+                        collected.record(images, || {
+                            let mime = source["media_type"].as_str().unwrap_or("image/png");
+                            Some(format!("data:{mime};base64,{data}"))
+                        });
+                    }
+                }
+                _ => text.push_str(block["text"].as_str().unwrap_or_default()),
             }
         }
-        _ => {
-            let text = content_text(content);
-            if !text.trim().is_empty() {
-                out.push(LineRow {
-                    usage,
-                    model,
-                    effort,
-                    ..LineRow::new(&role, text, ts)
-                });
-            }
-        }
+    } else {
+        text = content_text(content);
+    }
+    if !text.trim().is_empty() {
+        out.push(text_row(text, collected));
+    } else if !collected.is_empty() {
+        out.push(collected.into_row(role, String::new(), ts));
     }
     out
 }

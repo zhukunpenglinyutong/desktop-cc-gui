@@ -211,3 +211,40 @@ fn redial_backoff_grows_then_caps() {
     assert_eq!(redial_delay(6).as_millis(), 30_000);
     assert_eq!(redial_delay(99).as_millis(), 30_000);
 }
+
+#[test]
+fn unattended_restart_uses_only_the_confirmed_address_and_key() {
+    let mut settings = crate::settings::AppSettings {
+        web_relay_url: Some("https://old.example".into()),
+        web_relay_key: Some("old".into()),
+        ..Default::default()
+    };
+    for (url, key) in [
+        ("https://new.example", " "),
+        ("https://", "new"),
+        ("bad address", "new"),
+    ] {
+        let invalid = RelayTarget {
+            url: url.into(),
+            key: key.into(),
+        };
+        assert!(set_unattended(&mut settings, true, Some(invalid)).is_err());
+        assert!(autostart_target(&settings).is_none());
+        assert_eq!(
+            settings.web_relay_url.as_deref(),
+            Some("https://old.example")
+        );
+        assert_eq!(settings.web_relay_key.as_deref(), Some("old"));
+    }
+    let target = RelayTarget {
+        url: " https://new.example ".into(),
+        key: " new ".into(),
+    };
+    set_unattended(&mut settings, true, Some(target)).unwrap();
+    let expected = Some(("https://new.example".to_string(), "new".to_string()));
+    assert_eq!(autostart_target(&settings), expected);
+    set_unattended(&mut settings, false, None).unwrap();
+    assert!(autostart_target(&settings).is_none());
+    set_unattended(&mut settings, true, None).unwrap();
+    assert_eq!(autostart_target(&settings), expected);
+}

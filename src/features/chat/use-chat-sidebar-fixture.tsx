@@ -1,7 +1,6 @@
 import { vi } from "vitest";
 import type { AiChatRepo } from "@/components/application/ai-chat/ai-chat-sidebar";
 import type { SessionMeta, Workspace } from "@/lib/ipc";
-import { useChatStore } from "./store";
 import { useChatSidebar } from "./use-chat-sidebar";
 
 // Importing IPC registers settings://changed. Keep this jsdom suite off
@@ -75,12 +74,8 @@ let captured: AiChatRepo[];
 let sidebar: ReturnType<typeof useChatSidebar>;
 
 function Harness() {
-  const streaming = useChatStore((s) => s.streamingByKey["codex/s-1"] === true);
-  const retrying = useChatStore((s) => s.retryingByKey["codex/s-1"] === true);
   sidebar = useChatSidebar({
     sessionById: new Map(),
-    threadStreaming: [streaming],
-    threadRetrying: [retrying],
     collapseSidebarOnMobile: () => {},
     composerInputRef: { current: null },
     setDialog: () => {},

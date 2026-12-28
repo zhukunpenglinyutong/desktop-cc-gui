@@ -67,23 +67,10 @@ fn tool_constraint_support_is_explicit() {
 
 fn req(permission: Option<&str>) -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: PathBuf::from("/tmp"),
         prompt: "hi".to_string(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: permission.map(str::to_string),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 

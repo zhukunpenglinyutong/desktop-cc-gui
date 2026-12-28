@@ -1,17 +1,14 @@
+import { sendIpc } from "./chat-ipc-test-fixture";
+import { deps as engineDeps } from "./chat-turn-test-fixture";
 import { vi } from "vitest";
 import { type Message, type PlanRespondOutcome, type PlanReview } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { type ChatEngineEvent, type EngineEventDeps } from "./store/engine-events";
+import { type ChatEngineEvent } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
+    ...sendIpc(),
     respondPlanReview: vi.fn(async (): Promise<PlanRespondOutcome> => ({
       outcome: "applied",
       review: recordOf({ status: "approved", execution: "starting" }),
@@ -19,11 +16,6 @@ vi.mock("@/lib/ipc", () => ({
     listPlanReviews: vi.fn(async () => []),
     rescanSessions: vi.fn(async () => {}),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 export const KEY = sessionKey("claude", "s-1", "/tmp/ws");
@@ -66,15 +58,7 @@ export function planMessage(record: PlanReview): Message {
   };
 }
 
-export function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
+export const deps = engineDeps;
 
 export function draftEvent(text: string, replace = false, planId = "p-1"): ChatEngineEvent {
   return {

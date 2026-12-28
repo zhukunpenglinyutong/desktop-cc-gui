@@ -413,20 +413,9 @@ async fn rejected_plan_decisions_leave_the_rollout_and_backups_untouched() {
         session_id: Some(thread.to_string()),
         workspace: home.clone(),
         prompt: "approve plan".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
         images: vec![huge.clone(), huge],
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: Some("auto".into()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let entry = |run_id: &str, pid: u32| ChildEntry {
         child: None,

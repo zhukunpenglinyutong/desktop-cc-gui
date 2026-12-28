@@ -1,3 +1,4 @@
+mod acp_turn;
 mod activity;
 pub mod agy;
 pub mod claude;
@@ -51,6 +52,7 @@ mod reader;
 mod registry;
 pub mod resolve;
 mod shell_env;
+mod usage;
 pub mod wsl_transport;
 
 pub(crate) use codex_app::rename_codex_thread;
@@ -174,6 +176,7 @@ fn effective_prompt(prompt: &str, contributions: Vec<PromptContribution>) -> Str
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct SendRequest {
     pub session_id: Option<String>,
     pub workspace: PathBuf,

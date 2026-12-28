@@ -294,23 +294,10 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
     let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
     let req = SendRequest {
-        session_id: None,
         workspace: std::env::temp_dir(),
         prompt: "Delegate to a sub-agent".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
-        model: None,
-        effort: None,
-        service_tier: None,
         permission: Some("auto".into()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);

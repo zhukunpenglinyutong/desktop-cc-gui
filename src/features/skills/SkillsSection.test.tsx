@@ -200,6 +200,19 @@ function buttonExact(text: string, scope: ParentNode = document.body): HTMLButto
 }
 
 describe("InstalledPane", () => {
+  it("does not retry a stale update as a force overwrite or enable unselected engines", async () => {
+    const skill = managedSkill({ targets: [] });
+    api.installed.mockResolvedValue(installedPayload([skill]));
+    api.updates.mockResolvedValue({ updates: { [skill.id]: true } });
+    api.install.mockRejectedValueOnce(Object.assign(new Error("changed"), { code: "stale_install" }));
+    await renderPane();
+    await act(async () => buttonExact("刷新并检查更新").click());
+    await act(async () => buttonExact("更新").click());
+    expect(api.install).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ key: skill.key }), [], false);
+    expect(document.body.textContent).toContain("请刷新并核对后再试");
+    expect(document.body.textContent).not.toContain("覆盖并更新");
+  });
+
   it("lists skills with source badges and filters by engine", async () => {
     await renderPane();
     expect(document.body.textContent).toContain("alpha");

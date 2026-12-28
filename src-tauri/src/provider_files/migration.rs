@@ -14,12 +14,10 @@ pub(crate) fn migrate_legacy(
     engine: &str,
     section: &crate::config::ProviderSection,
 ) -> Result<(), String> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     migrate_targets(engine, section, &targets(engine))
 }
 
-fn read_optional(path: &Path) -> Result<Option<String>, String> {
+pub(super) fn read_optional(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -40,6 +38,8 @@ pub(super) fn migrate_targets(
     section: &crate::config::ProviderSection,
     targets: &[Target],
 ) -> Result<(), String> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     let mut plans = Vec::new();
     for target in targets {
         if let Some(plan) = plan_migration(target, engine, section)? {

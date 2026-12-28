@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { matchSettingsSearch, type SettingsSearchEntry, type SettingsSearchHit } from "@/features/settings/settings-search";
+import { createSettingsSearch, type SettingsSearchEntry, type SettingsSearchHit } from "@/features/settings/settings-search";
 import { cx } from "@/utils/cx";
 import type { SettingsNavGroup, SettingsNavItem } from "./settings-shell";
 
@@ -16,12 +16,20 @@ export interface SearchResultGroup {
   hits: SettingsSearchHit[];
 }
 
+// Builtins switch language in place. Plugin bundles may also change while
+// a search is open, without changing the active language.
+const searchTranslationEvents = { bindI18n: "languageChanged loaded", bindI18nStore: "added removed" };
+
 export function useSettingsSearch(
   groups: SettingsNavGroup[],
   titles: Record<string, string>,
   searchEntries: readonly SettingsSearchEntry[],
 ) {
-  const { t, i18n } = useTranslation();
+  const { t, i18n } = useTranslation(undefined, searchTranslationEvents);
+  const match = useMemo(
+    () => createSettingsSearch(searchEntries, t),
+    [searchEntries, searchEntries.length, t, i18n.language],
+  );
   // Rail search, two lanes: rows inside the pages (`resultGroups`, built
   // below from `searchEntries`) and page titles (the label filter below,
   // groups keep their headings as context and empty buckets drop entirely).
@@ -54,7 +62,7 @@ export function useSettingsSearch(
    *  produce a hit that opens nowhere. */
   const resultGroups = useMemo(() => {
     if (!searching) return [];
-    const hits = matchSettingsSearch(searchEntries, query, t);
+    const hits = match(query);
     if (hits.length === 0) return [];
     const byPage = new Map<string, SettingsSearchHit[]>();
     for (const hit of hits) {
@@ -76,8 +84,7 @@ export function useSettingsSearch(
       }
     }
     return ordered;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searching, query, searchEntries, t, i18n.language, groups, titles, iconByPage]);
+  }, [searching, query, match, groups, titles, iconByPage]);
 
   return { query, setQuery, searching, visibleGroups, resultGroups };
 }

@@ -248,7 +248,7 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
             queue: current.queue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
-            activeProvider: current.activeProvider,
+            activeProvider: current.activeProvider, providerChoice: current.providerChoice,
           };
         } else delete bySession[cached];
       }

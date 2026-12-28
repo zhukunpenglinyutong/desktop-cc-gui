@@ -152,20 +152,7 @@ async fn interrupted_resume_cannot_create_a_replacement_session() {
         session_id: Some("old".into()),
         workspace: std::env::temp_dir(),
         prompt: "fixture".into(),
-        images: vec![],
-        model: None,
-        prompt_contributions: vec![],
-        native_compact: false,
-        effort: None,
-        service_tier: None,
-        permission: None,
-        additional_dirs: vec![],
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     };
     let mut state = TurnState::new(req.session_id.clone());
     let result = connected_turn(

@@ -334,7 +334,7 @@ export class SessionHistory {
         // A late snapshot must not replace a newer live error or usage report.
         usage: current.usage !== (existing?.usage ?? null)
           ? current.usage
-          : [...page.messages].reverse().find((m) => m.usage)?.usage ?? page.latestUsage ?? null,
+          : page.messages.findLast((m) => m.usage)?.usage ?? page.latestUsage ?? null,
       });
       this.status.armStatusRetry(key);
       // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点

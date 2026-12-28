@@ -2,6 +2,7 @@ use super::{
     command_for_binary, images, parse_tool_args_value, safe_prompt_arg, tool_call_message,
     tool_result_patch, BuiltCommand, Engine, EngineEvent, SendRequest,
 };
+use crate::engine::usage::attach_context_window;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -18,32 +19,6 @@ pub struct AgyEngine;
 pub(super) fn creation_workspace(engine: &str, req: &SendRequest, remote: bool) -> Option<String> {
     (engine == "agy" && !remote && req.session_id.is_none())
         .then(|| req.workspace.to_string_lossy().into_owned())
-}
-
-/// 提取并规范化上下文窗口字段
-fn attach_context_window(mut usage: Value) -> Value {
-    if usage.get("model_context_window").is_some() {
-        return usage;
-    }
-
-    let window = usage
-        .get("context_window")
-        .or_else(|| usage.get("contextWindow"))
-        .or_else(|| usage.get("model_context_window"))
-        .and_then(|v| match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.parse().ok(),
-            _ => None,
-        })
-        .filter(|&w| w > 0);
-
-    if let Some(w) = window {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), Value::Number(w.into()));
-        }
-    }
-
-    usage
 }
 
 impl Engine for AgyEngine {
@@ -263,7 +238,7 @@ fn parse_result(result: &Value, out: &mut Vec<EngineEvent>) {
     let usage = result
         .get("usage")
         .and_then(parse_tool_args_value)
-        .map(attach_context_window);
+        .map(|usage| attach_context_window(usage, None));
     if let Some(usage) = usage.clone() {
         out.push(EngineEvent::Usage(usage));
     }
@@ -294,23 +269,10 @@ mod tests {
 
     fn req(permission: Option<&str>) -> SendRequest {
         SendRequest {
-            session_id: None,
             workspace: PathBuf::from("/tmp/ws"),
             prompt: "hi".to_string(),
-            prompt_contributions: Vec::new(),
-            native_compact: false,
-            images: Vec::new(),
-            model: None,
-            effort: None,
-            service_tier: None,
             permission: permission.map(str::to_string),
-            additional_dirs: Vec::new(),
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
+            ..Default::default()
         }
     }
 

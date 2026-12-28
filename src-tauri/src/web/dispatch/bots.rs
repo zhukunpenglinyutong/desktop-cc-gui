@@ -1,4 +1,3 @@
-use super::Route::Bots;
 use super::*;
 
 /// 记忆写入失败保持结构化：错误以 JSON 字符串过桥，前端 memoryErrorMessage
@@ -65,111 +64,46 @@ struct MemoryReviewArgs {
     transcript: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Action {
-    BotList,
-    BotCreate,
-    BotUpdate,
-    BotDelete,
-    BotDuplicate,
-    MemoryList,
-    MemoryAdd,
-    MemoryUpdate,
-    MemoryRemove,
-    MemoryClear,
-    MemoryPendingApprove,
-    MemoryPendingReject,
-    MemoryReview,
-}
+routes! {
+    Bots(app) async;
 
-pub(super) const ROUTES: &[(&str, Route)] = &[
-    ("bot_list", Bots(Action::BotList)),
-    ("bot_create", Bots(Action::BotCreate)),
-    ("bot_update", Bots(Action::BotUpdate)),
-    ("bot_delete", Bots(Action::BotDelete)),
-    ("bot_duplicate", Bots(Action::BotDuplicate)),
-    ("memory_list", Bots(Action::MemoryList)),
-    ("memory_add", Bots(Action::MemoryAdd)),
-    ("memory_update", Bots(Action::MemoryUpdate)),
-    ("memory_remove", Bots(Action::MemoryRemove)),
-    ("memory_clear", Bots(Action::MemoryClear)),
-    ("memory_pending_approve", Bots(Action::MemoryPendingApprove)),
-    ("memory_pending_reject", Bots(Action::MemoryPendingReject)),
-    ("memory_review", Bots(Action::MemoryReview)),
-];
-
-pub(super) async fn invoke(
-    action: Action,
-    app: &tauri::AppHandle,
-    raw: Value,
-) -> Result<Value, String> {
-    match action {
-        // bots & prompts (composer `#`/`!` pickers)
-        Action::BotList => ser(crate::bots::bot_list().await),
-        Action::BotCreate => {
-            let a: BotCreateArgs = parse_args(&raw)?;
-            ser(crate::bots::bot_create(a.input).await)
-        }
-        Action::BotUpdate => {
-            let a: BotUpdateArgs = parse_args(&raw)?;
-            ser(crate::bots::bot_update(a.id, a.patch).await)
-        }
-        Action::BotDelete => {
-            let a: IdArgs = parse_args(&raw)?;
-            ser(crate::bots::bot_delete(app.state(), a.id).await)
-        }
-        Action::BotDuplicate => {
-            let a: IdArgs = parse_args(&raw)?;
-            ser(crate::bots::bot_duplicate(a.id).await)
-        }
-        // 记忆（memory/mcp.rs）：写入错误保持结构化（JSON 字符串过桥），
-        // 远程界面才能和桌面一致地本地化「超限 / 安全扫描」。
-        Action::MemoryList => {
-            let a: MemoryListArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_list(app.state(), a.bot_id).await)
-        }
-        Action::MemoryAdd => {
-            let a: MemoryAddArgs = parse_args(&raw)?;
-            memory_ser(
-                crate::memory::commands::memory_add(app.state(), a.bot_id, a.target, a.content)
-                    .await,
-            )
-        }
-        Action::MemoryUpdate => {
-            let a: MemoryUpdateArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_update(app.state(), a.id, a.content).await)
-        }
-        Action::MemoryRemove => {
-            let a: IdArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_remove(app.state(), a.id).await)
-        }
-        Action::MemoryClear => {
-            let a: MemoryClearArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_clear(app.state(), a.bot_id, a.target).await)
-        }
-        Action::MemoryPendingApprove => {
-            let a: IdArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_pending_approve(app.state(), a.id).await)
-        }
-        Action::MemoryPendingReject => {
-            let a: IdArgs = parse_args(&raw)?;
-            memory_ser(crate::memory::commands::memory_pending_reject(app.state(), a.id).await)
-        }
-        Action::MemoryReview => {
-            let a: MemoryReviewArgs = parse_args(&raw)?;
-            let state = app.state();
-            let outcome = crate::memory::review::review(
-                &state,
-                &a.bot_id,
-                &a.engine,
-                a.provider_id.as_deref(),
-                a.model.as_deref(),
-                &a.transcript,
-            )
-            .await;
-            serde_json::to_value(outcome).map_err(|e| e.to_string())
-        }
-    }
+    // bots & prompts (composer `#`/`!` pickers)
+    bot_list => ser(crate::bots::bot_list().await),
+    bot_create(a: BotCreateArgs) => ser(crate::bots::bot_create(a.input).await),
+    bot_update(a: BotUpdateArgs) => ser(crate::bots::bot_update(a.id, a.patch).await),
+    bot_delete(a: IdArgs) => ser(crate::bots::bot_delete(app.state(), a.id).await),
+    bot_duplicate(a: IdArgs) => ser(crate::bots::bot_duplicate(a.id).await),
+    // 记忆（memory/mcp.rs）：写入错误保持结构化（JSON 字符串过桥），
+    // 远程界面才能和桌面一致地本地化「超限 / 安全扫描」。
+    memory_list(a: MemoryListArgs) =>
+        memory_ser(crate::memory::commands::memory_list(app.state(), a.bot_id).await),
+    memory_add(a: MemoryAddArgs) =>
+        memory_ser(
+            crate::memory::commands::memory_add(app.state(), a.bot_id, a.target, a.content).await,
+        ),
+    memory_update(a: MemoryUpdateArgs) =>
+        memory_ser(crate::memory::commands::memory_update(app.state(), a.id, a.content).await),
+    memory_remove(a: IdArgs) =>
+        memory_ser(crate::memory::commands::memory_remove(app.state(), a.id).await),
+    memory_clear(a: MemoryClearArgs) =>
+        memory_ser(crate::memory::commands::memory_clear(app.state(), a.bot_id, a.target).await),
+    memory_pending_approve(a: IdArgs) =>
+        memory_ser(crate::memory::commands::memory_pending_approve(app.state(), a.id).await),
+    memory_pending_reject(a: IdArgs) =>
+        memory_ser(crate::memory::commands::memory_pending_reject(app.state(), a.id).await),
+    memory_review(a: MemoryReviewArgs) => {
+        let state = app.state();
+        let outcome = crate::memory::review::review(
+            &state,
+            &a.bot_id,
+            &a.engine,
+            a.provider_id.as_deref(),
+            a.model.as_deref(),
+            &a.transcript,
+        )
+        .await;
+        serde_json::to_value(outcome).map_err(|e| e.to_string())
+    },
 }
 
 #[cfg(test)]

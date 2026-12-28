@@ -14,23 +14,11 @@ fn argv(req: &SendRequest) -> Vec<String> {
 
 fn base_req() -> SendRequest {
     SendRequest {
-        session_id: None,
         workspace: std::path::PathBuf::from("/tmp"),
         prompt: "hi".into(),
-        prompt_contributions: Vec::new(),
-        native_compact: false,
-        images: Vec::new(),
         model: Some("gpt-6-astra".into()),
-        effort: None,
-        service_tier: None,
         permission: Some("auto".into()),
-        additional_dirs: Vec::new(),
-        provider_id: None,
-        computer_use: None,
-        memory_bot: None,
-        allowed_tools: None,
-        no_tools: false,
-        workspace_extensions: false,
+        ..Default::default()
     }
 }
 

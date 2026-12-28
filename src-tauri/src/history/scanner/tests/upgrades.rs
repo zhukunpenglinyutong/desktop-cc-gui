@@ -4,7 +4,7 @@ use super::*;
 fn codex_tool_upgrade_retries_unreadable_header_without_a_stat_change() -> Result<(), String> {
     let home = scratch_dir("codex-tool-retry");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     let path = write_codex_rollout(&codex, &workspace, "audit-session")?;
     let bytes = format!(
         "{}{}",
@@ -209,7 +209,7 @@ fn check_codex_tool_upgrade(previous_version: Option<&str>) {
 fn codex_zst_incomplete_replacement_keeps_pin_and_retries_same_stat() -> Result<(), String> {
     let home = scratch_dir("codex-zst-retry");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     let path = write_codex_rollout(&codex, &workspace, "compressed")?;
     let bytes = zstd::encode_all(std::fs::File::open(&path).unwrap(), 0).unwrap();
     assert_eq!(scan_with(&db, || {})?.reparsed, 1);
@@ -249,7 +249,7 @@ fn codex_zst_incomplete_replacement_keeps_pin_and_retries_same_stat() -> Result<
 fn codex_injected_titles_are_rebuilt_once_without_losing_local_metadata() -> Result<(), String> {
     let home = scratch_dir("codex-title-upgrade");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     for (id, text) in [
             ("dirty", "\u{feff}# AGENTS.md instructions for /tmp\n<INSTRUCTIONS>A<INSTRUCTIONS>B</INSTRUCTIONS></INSTRUCTIONS><environment_context>cwd</environment_context>真正问题😀"),
             ("clean", "existing title"),
@@ -293,7 +293,7 @@ fn codex_injected_titles_are_rebuilt_once_without_losing_local_metadata() -> Res
 fn codex_state_rename_beats_old_index_without_touching_rollout() -> Result<(), String> {
     let home = scratch_dir("codex-name-wal");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     let file = write_codex_rollout(&codex, &workspace, "test")?;
     std::fs::write(
         codex.join("session_index.jsonl"),
@@ -355,7 +355,7 @@ fn codex_state_rename_beats_old_index_without_touching_rollout() -> Result<(), S
 fn codex_v130_compaction_upgrade_rebuilds_only_codex_once() -> Result<(), String> {
     let home = scratch_dir("codex-v130-compaction");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     let path = write_codex_rollout(&codex, &workspace, "compact")?;
     let header = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, header + r#"{"type":"event_msg","payload":{"type":"task_started","turn_id":"B"}}
@@ -419,7 +419,7 @@ fn compaction_upgrade_refreshes_sidebar_and_search_only_for_affected_engines() -
 {
     let home = scratch_dir("compaction-upgrade");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     for engine in ["pi", "omp"] {
         let root = home.join(format!(".{engine}/agent/sessions/ws"));
         std::fs::create_dir_all(&root).unwrap();
@@ -497,7 +497,7 @@ fn compaction_upgrade_refreshes_sidebar_and_search_only_for_affected_engines() -
 fn codex_import_upgrade_refreshes_stale_summary_and_search_once() -> Result<(), String> {
     let home = scratch_dir("codex-import-upgrade");
     let codex = home.join(".codex");
-    let (_guard, _env, workspace, db) = codex_gc_fixture(&home, &codex)?;
+    let (_guard, workspace, db) = codex_gc_fixture(&home, &codex)?;
     let file = write_codex_rollout(&codex, &workspace, "imported")?;
     let native = write_codex_rollout(&codex, &workspace, "native")?;
     let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"build"}]}}"#;

@@ -4,6 +4,39 @@ use tauri::Manager;
 
 use super::{web_access_status, web_device_revoke, web_devices};
 
+// One explicit allowlist per domain. An entry's identifier is its exact wire
+// name. The same entry defines a typed action and its handler, so an added
+// desktop command is never reachable here merely because it exists.
+// Only the selected action consumes the owned JSON. Commands without an
+// argument type ignore the input as before (including omitted/null args).
+macro_rules! routes {
+    (
+        $domain:ident($($app:ident)?) $($mode:ident)?;
+        $($cmd:ident $(($arg:ident: $ty:ty))? => $handler:expr),+ $(,)?
+    ) => {
+        #[allow(non_camel_case_types)] // Keep the wire spelling verbatim.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum Action { $($cmd),+ }
+
+        pub(super) const ROUTES: &[(&str, Route)] = &[
+            $((stringify!($cmd), Route::$domain(Action::$cmd))),+
+        ];
+
+        pub(super) $($mode)? fn invoke(
+            action: Action,
+            $($app: &tauri::AppHandle,)?
+            raw: Value,
+        ) -> Result<Value, String> {
+            match action {
+                $(Action::$cmd => {
+                    $(let $arg: $ty = parse_args(raw)?;)?
+                    $handler
+                }),+
+            }
+        }
+    };
+}
+
 mod attachments;
 mod bots;
 mod engine;
@@ -23,8 +56,8 @@ mod terminal;
 mod tests;
 mod workspaces;
 
-fn parse_args<T: serde::de::DeserializeOwned>(raw: &Value) -> Result<T, String> {
-    serde_json::from_value(raw.clone()).map_err(|e| format!("invalid args: {e}"))
+fn parse_args<T: serde::de::DeserializeOwned>(raw: Value) -> Result<T, String> {
+    serde_json::from_value(raw).map_err(|e| format!("invalid args: {e}"))
 }
 
 #[derive(serde::Serialize)]
@@ -204,7 +237,7 @@ async fn load_export_messages(
     app: &tauri::AppHandle,
     raw: &Value,
 ) -> Result<Vec<crate::history::Message>, String> {
-    let a: session_files::SessionFileArgs = parse_args(raw)?;
+    let a: session_files::SessionFileArgs = parse_args(raw.clone())?;
     crate::history::reader::load_all_session_messages(
         app.state(),
         a.engine,

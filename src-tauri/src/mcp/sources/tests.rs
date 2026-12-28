@@ -4,7 +4,8 @@
 use super::read::{read_dsh_profile, read_json_source, read_toml_source};
 use super::write::{set_json_enabled, write_enabled};
 use crate::mcp::config::file_hash;
-use std::path::{Path, PathBuf};
+use crate::mcp::tests::TempDir as Scratch;
+use std::path::Path;
 
 use super::*;
 
@@ -40,27 +41,6 @@ impl Drop for HomeGuard {
             Some(value) => std::env::set_var("USERPROFILE", value),
             None => std::env::remove_var("USERPROFILE"),
         }
-    }
-}
-
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "ccgui-mcp-sources-{}-{tag}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

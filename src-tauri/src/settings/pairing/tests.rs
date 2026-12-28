@@ -45,3 +45,17 @@ fn a_pairing_key_is_spent_by_the_first_device() {
         "with the switch off there is nothing to pair with"
     );
 }
+
+#[test]
+fn whole_settings_save_cannot_reinstate_a_spent_pair_key() {
+    let mut current = AppSettings {
+        web_auth_enabled: true,
+        web_auth_key: Some("BCDF2345".into()),
+        ..AppSettings::default()
+    };
+    let mut stale = current.clone();
+    assert!(spend_pair_key(&mut current, "BCDF2345"));
+    crate::settings::preserve_dedicated_fields(&mut stale, &current);
+    assert!(!spend_pair_key(&mut stale, "BCDF2345"));
+    assert_eq!(stale.web_auth_key, current.web_auth_key);
+}

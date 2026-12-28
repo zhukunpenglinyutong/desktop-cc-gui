@@ -37,21 +37,21 @@
 //! 计划文件的最终选择以「文件前 12 行 == elicitation 预览」绑定本次提案
 //! 与正文版本，对不上就 fail-closed（PRD §5-OMP.3）。
 
+use crate::engine::acp_turn::Handshake;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 use serde_json::{json, Map, Value};
 
 use crate::engine::plan_review::{self, PlanExecution, PlanReview, PlanReviewKind, PlanStatus};
 use crate::engine::qoder_session::{
-    answer_agent_request, initialize_params, jsonrpc_id_key, jsonrpc_result_response,
-    session_update_from_notification, spawn_piped_acp, teardown, AcpLine, AcpProcess,
-    QoderSessionUpdate, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT, SESSION_NEW_TIMEOUT,
+    answer_agent_request, dispatch_update, initialize_params, jsonrpc_id_key,
+    jsonrpc_result_response, prompt_blocks, session_update_from_notification, AcpLine, AcpProcess,
+    PROMPT_TIMEOUT, SESSION_NEW_TIMEOUT,
 };
-use crate::engine::{BuiltCommand, EngineEvent, SendRequest, TurnCore, TurnState, VirtualRunGuard};
+use crate::engine::{EngineEvent, SendRequest, TurnCore, TurnState};
 
 /// elicitation select 的批准选项标签；OMP 严格相等判定
 /// （acp-agent.ts:97 `const APPROVE_OPTION = "Approve and execute";`、
@@ -94,80 +94,7 @@ pub(crate) struct TurnView {
     pub(crate) context_window: Option<i64>,
 }
 
-/// Drive one send as an OMP ACP plan-mode turn. Settle contract mirrors
-/// grok_acp::run_acp_turn：停住的提问卡片与计划审批先落定/过期，再发终态
-/// 事件，最后按 run/session 键清理注册表。interrupt 语义与 grok 一致：
-/// killed 时 partial output 按正常 turn end 提交。
-pub(crate) async fn run_acp_turn(
-    core: TurnCore,
-    req: SendRequest,
-    mut built: BuiltCommand,
-    killed: Arc<AtomicBool>,
-    virtual_pid: u32,
-) {
-    // Restore shared workspace injections even if the driver is aborted
-    // between ACP frames, before normal settlement can run.
-    let _artifacts = crate::engine::send::LaunchArtifacts::take(&mut built);
-    let mut command = built.command;
-    let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-    // Abort-safe backstop（同 grok）：任务被 abort/panic 时不让注册键泄漏。
-    let _registry_guard =
-        VirtualRunGuard::new(Arc::clone(&core.registry), core.run_id.clone(), virtual_pid);
-    let result = if req.session_id.is_some() {
-        // 双保险：build_command 已在 spawn 前拒绝；防御层被绕过同样不许
-        // 在一个没有人工等待点的恢复会话里跑计划。
-        Err(RESUME_REFUSAL.to_string())
-    } else {
-        turn_inner(&core, &mut state, &mut view, &req, &mut command, &killed).await
-    };
-    // Dispatch settlements before terminal events close the turn.
-    crate::engine::reader::settle_pending_cards(&core, &mut state, virtual_pid);
-    if let Err(error) = result {
-        if !killed.load(Ordering::SeqCst) {
-            core.dispatch_event(&mut state, EngineEvent::Error(error));
-        }
-    }
-    if !state.saw_done && !state.saw_error {
-        let usage = if killed.load(Ordering::SeqCst) {
-            None
-        } else {
-            view.last_usage.clone()
-        };
-        let session_id = state.native_session_id.clone();
-        core.dispatch_event(&mut state, EngineEvent::Done { session_id, usage });
-    }
-    core.registry.remove_run_if_pid(&core.run_id, virtual_pid);
-    core.sink.flush();
-}
-
-async fn turn_inner(
-    core: &TurnCore,
-    state: &mut TurnState,
-    view: &mut TurnView,
-    req: &SendRequest,
-    command: &mut tokio::process::Command,
-    killed: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    let mut spawned = spawn_piped_acp(command, &core.engine_id, &req.workspace)?;
-    // 审批帧经注册表里的这根 stdin 回写（respond_plan_review 的
-    // route:"stdin" 路径），必须在握手前挂上。
-    core.registry
-        .set_stdin(&core.run_id, Arc::clone(&spawned.acp.stdin));
-    let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
-    // ACP 是驻留会话协议：prompt 应答后 CLI 仍在，每条退出路径都拆树。
-    teardown(&mut spawned.child).await;
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) => Err(terminal_message(error, &spawned.stderr_buf)),
-    }
-}
-
-async fn open_plan_session(
-    acp: &mut AcpProcess,
-    req: &SendRequest,
-    killed: &AtomicBool,
-) -> Result<String, String> {
+async fn open_plan_session(setup: &mut Handshake<'_>, req: &SendRequest) -> Result<String, String> {
     // P0 关键安全事实：OMP 只在客户端声明 elicitation.form 时才把计划审批
     // 交给客户端，否则静默自动批准（acp-agent.ts:2006-2007）。构造后自检，
     // 缺失即在任何会话动作之前 fail-closed。
@@ -178,24 +105,12 @@ async fn open_plan_session(
                 .to_string(),
         );
     }
-    acp.routed(
-        "initialize",
-        init,
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await?;
-    let cwd = req.workspace.to_string_lossy().to_string();
-    let session_result = acp
-        .routed(
+    setup.initialize(init).await?;
+    let session_result = setup
+        .call(
             "session/new",
-            json!({ "cwd": cwd, "mcpServers": [] }),
+            json!({"cwd":req.workspace.to_string_lossy(),"mcpServers":[]}),
             SESSION_NEW_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
         )
         .await?;
     let session_id = extract_session_id(&session_result)
@@ -210,9 +125,8 @@ async fn open_plan_session(
 }
 
 async fn configure_plan_session(
-    acp: &mut AcpProcess,
+    setup: &mut Handshake<'_>,
     req: &SendRequest,
-    killed: &AtomicBool,
     session_id: &str,
 ) -> Result<(), String> {
     // 模型/effort 走 ACP 配置协议（acp-agent.ts:763-813
@@ -226,51 +140,39 @@ async fn configure_plan_session(
         let Some(value) = selected.map(str::trim).filter(|value| !value.is_empty()) else {
             continue;
         };
-        acp.routed(
-            "session/set_config_option",
-            json!({ "sessionId": session_id, "configId": id, "value": value }),
-            RPC_HANDSHAKE_TIMEOUT,
-            killed,
-            None,
-            &mut |_| None,
-        )
-        .await
-        .map_err(|error| format!("OMP 应用{label} `{value}` 失败: {error}"))?;
+        setup
+            .set_option(session_id, id, value)
+            .await
+            .map_err(|error| format!("OMP 应用{label} `{value}` 失败: {error}"))?;
     }
     // set_mode 成功才 prompt（P0：plan.enabled 默认 true；被关闭时这里返回
     // "Unsupported ACP mode" 错误，直接失败而不是退回普通会话）。
-    acp.routed(
-        "session/set_mode",
-        json!({ "sessionId": session_id, "modeId": PLAN_MODE_ID }),
-        RPC_HANDSHAKE_TIMEOUT,
-        killed,
-        None,
-        &mut |_| None,
-    )
-    .await
-    .map_err(|error| format!("OMP 进入 plan 模式失败: {error}"))?;
+    setup
+        .set_mode(session_id, PLAN_MODE_ID)
+        .await
+        .map_err(|error| format!("OMP 进入 plan 模式失败: {error}"))?;
 
     Ok(())
 }
 
-async fn handshake_and_prompt(
+pub(in crate::engine) async fn handshake_and_prompt(
     acp: &mut AcpProcess,
     core: &TurnCore,
     state: &mut TurnState,
-    view: &mut TurnView,
     req: &SendRequest,
     killed: &AtomicBool,
-) -> Result<(), String> {
-    let session_id = open_plan_session(acp, req, killed).await?;
+) -> Result<Option<Value>, String> {
+    let mut setup = Handshake::new(acp, killed);
+    let session_id = open_plan_session(&mut setup, req).await?;
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
-    configure_plan_session(acp, req, killed, &session_id).await?;
-
+    configure_plan_session(&mut setup, req, &session_id).await?;
+    let mut view = TurnView::default();
     let blocks = prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
     let workspace = req.workspace.clone();
     let result = {
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
-                handle_session_update(core, state, view, params);
+                handle_session_update(core, state, &mut view, params);
                 None
             }
             // 计划提案的 elicitation 是审批主干的事：停住，等
@@ -303,8 +205,8 @@ async fn handshake_and_prompt(
         )
         .await?
     };
-    finalize_turn_usage(core, state, view, &result);
-    Ok(())
+    finalize_turn_usage(core, state, &mut view, &result);
+    Ok(view.last_usage)
 }
 
 // ==================== 握手与能力自检 ====================
@@ -350,44 +252,4 @@ pub(crate) fn extract_session_id(value: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-}
-
-/// ACP prompt content blocks: text plus base64 image blocks（OMP 声明
-/// promptCapabilities.image=true，acp-agent.ts:668-673）。
-pub(crate) fn prompt_blocks(
-    text: &str,
-    images: &[String],
-    workspace: &Path,
-) -> Result<Vec<Value>, String> {
-    let mut blocks = vec![json!({ "type": "text", "text": text })];
-    for raw in images {
-        let (mime, base64) = crate::engine::images::load_image(raw, workspace)?;
-        blocks.push(json!({
-            "type": "image",
-            "data": base64,
-            "mimeType": mime,
-        }));
-    }
-    Ok(blocks)
-}
-
-/// Terminal message precedence（同 grok）：rpc error 的 message 部分 →
-/// CLI 的 stderr 尾巴 → 原始错误。
-pub(crate) fn terminal_message(raw: String, stderr_buf: &Arc<Mutex<String>>) -> String {
-    let bare = raw
-        .strip_prefix("rpc:")
-        .and_then(|rest| rest.split_once(':'))
-        .map(|(_, message)| message.trim())
-        .filter(|message| !message.is_empty());
-    if let Some(message) = bare {
-        return message.to_string();
-    }
-    let stderr_tail = stderr_buf
-        .lock()
-        .map(|tail| tail.trim().to_string())
-        .unwrap_or_default();
-    if !stderr_tail.is_empty() {
-        return stderr_tail;
-    }
-    raw
 }

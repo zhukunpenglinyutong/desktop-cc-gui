@@ -183,3 +183,17 @@ fn tool_completed_result_keeps_the_failure_flag_on_raw_output() {
     );
     assert_eq!(tool_completed_result(None, None, false), Value::Null);
 }
+
+#[test]
+fn text_blocks_keep_empty_explicit_values_and_nested_array_order() {
+    let blocks = json!([
+        "a", {"text":"", "thinking":"ignored"}, {"thinking":"b"},
+        {"content":["中文", {"content":{"text":"🚀"}}]}, [{"text":"ignored"}],
+        {"content":{"content":"ignored"}}, {"text":3,"thinking":"c"}, null
+    ]);
+    assert_eq!(extract_content_text(Some(&blocks)), "ab中文🚀c");
+    assert_eq!(
+        extract_content_text(Some(&json!({"content":"ignored"}))),
+        ""
+    );
+}

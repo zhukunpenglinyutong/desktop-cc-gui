@@ -194,14 +194,6 @@ fn build_entry(
     let env_keys = object_keys(spec_object.get("env"));
     let header_keys = object_keys(spec_object.get("headers"));
     McpConfigEntry {
-        id: format!("{}:{}", spec.id, name),
-        engine: spec.engine.to_string(),
-        name: name.to_string(),
-        source: spec.id.to_string(),
-        scope: spec.scope.to_string(),
-        workspace_file: crate::mcp::source_in_workspace(spec.id),
-        path: path.to_string_lossy().into_owned(),
-        format: "json".to_string(),
         enabled,
         transport,
         command,
@@ -209,14 +201,8 @@ fn build_entry(
         url,
         env_keys,
         header_keys,
-        writable: spec.writable,
-        readonly_reason: spec.readonly_reason.map(str::to_string),
-        readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
-        version: version.to_string(),
         entry_version: json_entry_version(spec_object),
-        launch_mode: crate::mcp::launch::EAGER.to_string(),
-        launch_mode_unsupported: None,
-        ..McpConfigEntry::default()
+        ..spec.entry(name, path, "json", version)
     }
 }
 

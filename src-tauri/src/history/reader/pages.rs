@@ -11,6 +11,17 @@ pub(super) struct CachedSession {
     pub(super) footprint: usize,
 }
 
+impl CachedSession {
+    /// Parses outside the shared cache do not consume its byte budget.
+    pub(super) fn untracked(parsed: ParsedSession) -> Self {
+        Self {
+            fold: subagent_fold(&parsed.messages),
+            parsed,
+            footprint: 0,
+        }
+    }
+}
+
 /// Parsed sessions keyed by (path, size, mtime_ms, accepted-frame signature):
 /// paging re-slices a cached parse instead of re-reading the file. The
 /// signature belongs in the key because recording a newly accepted frame
@@ -134,12 +145,7 @@ pub(super) fn cached_session(
     let Some((size, mtime_ms)) = crate::history::stat_signature(path) else {
         // Unstattable file: let the parse produce the real error.
         let parsed = parse_for_page(engine, path, accepted_frames)?;
-        let fold = subagent_fold(&parsed.messages);
-        return Ok(Arc::new(CachedSession {
-            parsed,
-            fold,
-            footprint: 0,
-        }));
+        return Ok(Arc::new(CachedSession::untracked(parsed)));
     };
     let key = (
         path.to_path_buf(),
@@ -365,47 +371,28 @@ fn is_subagent_history_tool(message: &Message) -> bool {
 }
 
 fn subagent_history_row(message: &Message, delegation: bool) -> Message {
-    Message {
+    let mut row = Message {
         seq: message.seq,
         role: message.role.clone(),
-        text: if delegation {
-            message.text.clone()
-        } else {
-            String::new()
-        },
         ts: message.ts.clone(),
-        path: None,
-        compact_command_seq: None,
         tool_call_id: message.tool_call_id.clone(),
-        args: if delegation {
-            message.args.clone()
-        } else {
-            None
-        },
+        ..Message::default()
+    };
+    if delegation {
+        row.text = message.text.clone();
+        row.args = message.args.clone();
+        row.todos = message.todos.clone();
         // Status snapshots and result presence matter; the full output still
         // lives in the paginated timeline and need not cross IPC twice.
-        result: if delegation {
-            message
-                .result
-                .as_ref()
-                .map(|result| match result.get("details") {
-                    Some(details) => serde_json::json!({ "details": details }),
-                    None => serde_json::Value::Bool(true),
-                })
-        } else {
-            None
-        },
-        todos: if delegation {
-            message.todos.clone()
-        } else {
-            None
-        },
-        usage: None,
-        model: None,
-        effort: None,
-        duration_ms: None,
-        images: Vec::new(),
+        row.result = message
+            .result
+            .as_ref()
+            .map(|result| match result.get("details") {
+                Some(details) => serde_json::json!({ "details": details }),
+                None => serde_json::Value::Bool(true),
+            });
     }
+    row
 }
 
 /// Slice a cached parse into a page (shared by local and remote loaders).

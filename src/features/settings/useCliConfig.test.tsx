@@ -89,7 +89,7 @@ describe("CLI configuration writes", () => {
     act(() => cli.setOfficialEditing(true));
     const pending = Promise.withResolvers<void>();
     ipc.officialConfigWrite.mockReturnValueOnce(pending.promise);
-    act(() => { void cli.saveOfficialConfig([{ path: "fixture.toml", content: "" }]); });
+    act(() => { void cli.saveOfficialConfig([{ path: "fixture.toml", content: "", version: "v1" }], ["fixture.toml"]); });
     act(() => cli.setOfficialEditing(false));
     act(() => cli.setOfficialEditing(true));
     await act(async () => { pending.resolve(); });
@@ -102,7 +102,7 @@ describe("CLI configuration writes", () => {
     act(() => cli.setOfficialEditing(true));
     ipc.officialConfigWrite.mockRejectedValueOnce(new Error("denied"));
     await act(async () => {
-      expect(await cli.saveOfficialConfig([])).toContain("denied");
+      expect(await cli.saveOfficialConfig([], [])).toContain("denied");
     });
     expect(cli.officialEditing).toBe(true);
     expect(notice).not.toHaveBeenCalled();

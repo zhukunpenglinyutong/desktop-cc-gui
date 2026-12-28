@@ -44,7 +44,7 @@ export interface CliConfigState {
   setOfficialEditing: Dispatch<SetStateAction<boolean>>;
   /** Save the edited official files; returns the error message (dialog
    *  stays open) or null on success (dialog closed). Backend re-validates. */
-  saveOfficialConfig: (files: OfficialConfigDraft[]) => Promise<string | null>;
+  saveOfficialConfig: (files: OfficialConfigDraft[], confirmedPaths: string[]) => Promise<string | null>;
   ccStatus: CcSwitchStatus | null;
   currentId: string;
   enabled: boolean;
@@ -276,13 +276,13 @@ function useOfficialEditor({ page, setBusy }: CliData) {
   useLayoutEffect(() => { setOfficialEditing(false); }, [page, setOfficialEditing]);
 
   const saveOfficialConfig = useCallback(
-    async (files: OfficialConfigDraft[]): Promise<string | null> => {
+    async (files: OfficialConfigDraft[], confirmedPaths: string[]): Promise<string | null> => {
       if (!page.active || page.writing) return null;
       page.writing = true;
       const token = edit.current;
       setBusy(true);
       try {
-        await ipc.officialConfigWrite(page.engine, files);
+        await ipc.officialConfigWrite(page.engine, files, confirmedPaths);
         notifyCliConfigChanged();
         if (page.active && token === edit.current) setOfficialEditing(false);
         return null;

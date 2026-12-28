@@ -244,11 +244,14 @@ export interface OfficialConfigFile {
   /** Live file content; "" when absent (`exists` distinguishes). */
   content: string;
   exists: boolean;
+  /** Opaque revision, including the absent-file state. */
+  version: string;
 }
 
 export interface OfficialConfigDraft {
   path: string;
   content: string;
+  version: string;
 }
 
 export interface PetSummary {

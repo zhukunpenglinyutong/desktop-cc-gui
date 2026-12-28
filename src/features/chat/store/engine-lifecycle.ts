@@ -17,6 +17,8 @@ import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 interface RunLifecycle {
   turnId: string;
   engine: string;
+  /** Esc follows the local launch even after the catalog removes its tab and state. */
+  computerUse?: boolean;
   sessionId: string | null;
   workspace: WorkspaceMetadata;
   captures: RegisteredInternalMessageCapture[];

@@ -180,6 +180,18 @@ describe("CliEngineSettingsCard official edit entry", () => {
     expect(setOfficialEditing).toHaveBeenCalledWith(true);
   });
 
+  it("does not expose the native file editor on the web", async () => {
+    platform.isWeb = true;
+    try {
+      await render(makeCli({ engine: "codex" }));
+      const official = container.querySelector('[data-setting-anchor="cliOfficial"]');
+      expect(official).not.toBeNull();
+      expect(official?.textContent).not.toContain(i18n.t("settings.cliEdit"));
+    } finally {
+      platform.isWeb = false;
+    }
+  });
+
   it("pi/omp: 编辑 is never gated (files are not cc-gui-managed)", async () => {
     await render(makeCli({ engine: "pi", officialActive: false, currentId: "chan-a" }));
     expect(editButton().disabled).toBe(false);
@@ -234,10 +246,12 @@ describe("CliEngineSettingsCard official edit entry", () => {
   });
 
   it("codex: the executable and config home are distinct, and clearing the override preserves home", async () => {
+    vi.mocked(ipc.getAppSettings).mockClear();
     const settings = { codexBin: "/old/codex", codexHome: "/my/home", customModels: {} };
     vi.mocked(ipc.getAppSettings).mockResolvedValue(settings as Awaited<ReturnType<typeof ipc.getAppSettings>>);
     try {
       await render(makeCli({ engine: "codex" }));
+      expect(ipc.getAppSettings).toHaveBeenCalledTimes(1);
       const bin = container.querySelector<HTMLElement>('[data-setting-anchor="cliBinPath"]')!;
       const home = container.querySelector('[data-setting-anchor="cliHomePath"]')!;
       expect(home.textContent).toContain(i18n.t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex }));

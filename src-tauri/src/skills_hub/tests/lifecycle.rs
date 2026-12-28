@@ -291,12 +291,20 @@ fn local_lifecycle_import_sync_remove_uninstall_restore() {
 
 fn managed_with_codex(directory: &str) -> PathBuf {
     let managed = write_skill(&ssot_dir(), directory, "test");
+    // Both install paths record the baseline used to identify a fallback
+    // copy when a long Windows path prevents creation of a directory link.
+    let content_hash = complete_directory_hash(&managed).expect("complete managed skill");
     save_registry(&Registry {
         repos: default_repos(),
-        skills: vec![json!({"id":"test","directory":directory,"targets":["codex"]})],
+        skills: vec![json!({
+            "id": "test",
+            "directory": directory,
+            "targets": ["codex"],
+            "contentHash": content_hash
+        })],
     })
     .unwrap();
-    sync_skill_to_target(directory, "codex").unwrap();
+    sync_skill_to_target(directory, "codex", TargetOwner::default()).unwrap();
     managed
 }
 
@@ -329,6 +337,47 @@ fn long_managed_name_can_be_trashed_and_restored_with_targets() {
     assert_eq!(fs::read(managed.join("SKILL.md")).unwrap(), contents);
     assert_eq!(classify_target_skill(&directory, "codex"), "synced");
     assert!(!trash.exists());
+}
+
+#[test]
+fn long_managed_name_roundtrips_with_a_physical_target_copy() {
+    let sandbox = Sandbox::new("long-copy");
+    let directory = "y".repeat(220);
+    let managed = managed_with_codex(&directory);
+    let target = sandbox.home.path().join(".codex/skills").join(&directory);
+    // Exercise the copy fallback even on hosts where directory links work.
+    if is_symlink(&target) {
+        remove_path(&target);
+        copy_dir(&managed, &target).unwrap();
+    }
+    assert!(!is_symlink(&target));
+    let contents = fs::read(target.join("SKILL.md")).unwrap();
+    uninstall_skill("test").unwrap();
+    assert_eq!(classify_target_skill(&directory, "codex"), "off");
+    restore_skill("test").unwrap();
+    assert_eq!(fs::read(target.join("SKILL.md")).unwrap(), contents);
+}
+
+#[test]
+fn unverified_legacy_copy_is_kept_even_when_its_contents_match() {
+    let sandbox = Sandbox::new("legacy-copy");
+    let managed = write_skill(&ssot_dir(), "demo", "test");
+    let target = write_skill(&sandbox.home.path().join(".codex/skills"), "demo", "test");
+    assert_eq!(hash_directory(&managed), hash_directory(&target));
+    save_registry(&Registry {
+        repos: default_repos(),
+        skills: vec![json!({"id":"test","directory":"demo","targets":["codex"]})],
+    })
+    .unwrap();
+    let result = uninstall_skill("test").unwrap();
+    let codex = result["targetResults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["target"] == "codex")
+        .unwrap();
+    assert_eq!(codex["kept"], true);
+    assert!(target.join("SKILL.md").is_file());
 }
 
 #[test]
@@ -390,5 +439,16 @@ fn publishing_a_registry_leaves_the_old_snapshot_intact() {
     assert_eq!(
         serde_json::from_str::<Value>(&committed).unwrap()["skills"],
         json!([])
+    );
+}
+
+#[test]
+fn failed_registry_read_cannot_replace_unreadable_records_with_defaults() {
+    let _sandbox = Sandbox::new("registry-unreadable");
+    fs::write(registry_path(), "not valid json").unwrap();
+    assert!(add_repo(&json!({"owner":"org","name":"repo"})).is_err());
+    assert_eq!(
+        fs::read_to_string(registry_path()).unwrap(),
+        "not valid json"
     );
 }

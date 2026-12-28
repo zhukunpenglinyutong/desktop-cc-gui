@@ -1,20 +1,11 @@
+import { historyIpc } from "./chat-ipc-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { handleEngineEvents } from "./store/engine-events";
+import { EMPTY_SESSION } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
+vi.mock("@/lib/ipc", () => ({ ipc: historyIpc() }));
 const WS = "/tmp/ws";
 const KEY = "claude/sess-1";
 
@@ -29,17 +20,6 @@ const TURN_SUM = {
   model_context_window: 1_000_000,
 };
 
-function deps(refreshSessionUsage?: (key: string) => Promise<void>): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-    refreshSessionUsage,
-  };
-}
-
 function ev(runId: string, seq: number, data: unknown, engine = "claude") {
   return { runId, sessionId: "sess-1", engine, seq, kind: "done" as const, data };
 }
@@ -47,16 +27,11 @@ function ev(runId: string, seq: number, data: unknown, engine = "claude") {
 describe("a settled turn re-reads the live occupancy from session history", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
     const tab = { engine: "claude", sessionId: "sess-1", workspacePath: WS };
-    useChatStore.setState({
+    resetTurn({
       openTabs: [tab],
       active: tab,
       activeEngine: "claude",
-      unseen: {},
-      streamingByKey: {},
       models: {},
       efforts: {},
       bySession: { [KEY]: { ...EMPTY_SESSION } },

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
-use axum::extract::ws::{Message, WebSocket};
+use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use axum::extract::{ConnectInfo, Query, State as AxumState, WebSocketUpgrade};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
@@ -414,8 +414,9 @@ async fn ensure_web_access_locked(app: tauri::AppHandle) -> Result<(WebAccessInf
         lan_ip,
         available_ips,
     };
-    // Lagging receivers drop events rather than back-pressuring the app.
-    let (events_tx, _) = broadcast::channel::<String>(512);
+    // Clone a shared frame per receiver, not the whole event batch. Lagging
+    // receivers still drop events rather than back-pressuring the app.
+    let (events_tx, _) = broadcast::channel::<Utf8Bytes>(512);
     let emit_id = state.emitters.add(Arc::new(WsEmit {
         tx: events_tx.clone(),
     }));
@@ -498,7 +499,7 @@ pub fn web_access_rotate_token(app: tauri::AppHandle) -> Result<String, String> 
 struct WebCtx {
     app: tauri::AppHandle,
     token: Arc<str>,
-    events: broadcast::Sender<String>,
+    events: broadcast::Sender<Utf8Bytes>,
     stop: watch::Receiver<bool>,
 }
 
@@ -524,7 +525,7 @@ async fn unlock_get() -> Response {
 
 /// Pushes the sink event stream into the broadcast channel as WS frames.
 struct WsEmit {
-    tx: broadcast::Sender<String>,
+    tx: broadcast::Sender<Utf8Bytes>,
 }
 
 impl Emit for WsEmit {
@@ -532,9 +533,8 @@ impl Emit for WsEmit {
         let Ok(name) = serde_json::to_string(name) else {
             return;
         };
-        let _ = self.tx.send(format!(
-            "{{\"type\":\"event\",\"name\":{name},\"payload\":{raw_json}}}"
-        ));
+        let frame = format!("{{\"type\":\"event\",\"name\":{name},\"payload\":{raw_json}}}");
+        let _ = self.tx.send(frame.into());
     }
 }
 
@@ -674,7 +674,7 @@ async fn handle_socket(
                     None => return,
                 },
                 ev = events_rx.recv() => match ev {
-                    Ok(m) => Message::Text(m.into()),
+                    Ok(m) => Message::Text(m),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
@@ -728,7 +728,8 @@ async fn read_socket(
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
                         tokio::spawn(async move {
-                            let chunked = req.cmd == "load_all_session_messages" && req.args["chunked"] == true;
+                            let chunked = req.cmd == "load_all_session_messages"
+                                && req.args["chunked"] == true;
                             let frame = if chunked {
                                 match dispatch::dispatch_export_json(&app, req.args).await {
                                     Ok(snapshot) => {
@@ -749,24 +750,11 @@ async fn read_socket(
                                                 .into(),
                                         )
                                     }
-                                    Err(error) => Message::Text(
-                                        json!({"type": "response", "id": req.id, "ok": false, "error": error})
-                                            .to_string()
-                                            .into(),
-                                    ),
+                                    Err(error) => wire.reply(&req.cmd, req.id, Err(error)).await,
                                 }
                             } else {
-                                match dispatch(&app, &req.cmd, req.args).await {
-                                    Ok(payload) => {
-                                        let text = json!({"type": "response", "id": req.id, "ok": true, "payload": payload}).to_string();
-                                        wire.response(&req.cmd, text).await
-                                    }
-                                    Err(error) => Message::Text(
-                                        json!({"type": "response", "id": req.id, "ok": false, "error": error})
-                                            .to_string()
-                                            .into(),
-                                    ),
-                                }
+                                let result = dispatch(&app, &req.cmd, req.args).await;
+                                wire.reply(&req.cmd, req.id, result).await
                             };
                             let _ = out.send(frame).await;
                         });

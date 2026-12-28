@@ -31,11 +31,10 @@ function usePairing() {
   const task = useAccessTask();
   useTauriEvent(() => listenSettingsChanged(auth.refresh));
 
-  // Enabling drops old approvals. Null asks the backend to mint the code.
+  // The backend owns the one-time code, including its initial creation.
   const setAuth = (enabled: boolean) => task.run(async () => {
     const saved = await saveAccessSettings({
       webAuthEnabled: enabled,
-      webAuthKey: null,
     }, () => task.mounted.current);
     if (!saved || !task.mounted.current) return;
     auth.publish({ enabled, key: "" });

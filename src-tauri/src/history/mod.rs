@@ -5,6 +5,8 @@ pub(crate) mod codex_titles;
 pub(crate) mod discovery;
 pub(crate) mod edit;
 mod extract;
+#[cfg(test)]
+mod fixtures;
 pub(crate) mod images;
 pub mod reader;
 pub mod scanner;
@@ -28,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,

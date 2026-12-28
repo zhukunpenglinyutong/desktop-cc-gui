@@ -95,14 +95,6 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
             .map(|table| table.iter().map(|(key, _)| key.to_string()).collect())
             .unwrap_or_default();
         let mut entry = McpConfigEntry {
-            id: format!("{}:{}", spec.id, name),
-            engine: spec.engine.to_string(),
-            name: name.to_string(),
-            source: spec.id.to_string(),
-            scope: spec.scope.to_string(),
-            workspace_file: crate::mcp::source_in_workspace(spec.id),
-            path: path.to_string_lossy().into_owned(),
-            format: "toml".to_string(),
             enabled,
             transport,
             command,
@@ -113,14 +105,8 @@ pub(crate) fn read_codex_toml(path: &Path, source: &str) -> Result<Vec<McpConfig
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect(),
-            writable: spec.writable,
-            readonly_reason: spec.readonly_reason.map(str::to_string),
-            readonly_reason_code: spec.readonly_reason_code.map(str::to_string),
-            version: version.clone(),
             entry_version: toml_entry_version(item),
-            launch_mode: crate::mcp::launch::EAGER.to_string(),
-            launch_mode_unsupported: None,
-            ..McpConfigEntry::default()
+            ..spec.entry(name, path, "toml", &version)
         };
         entry.env_keys.sort();
         entries.push(entry);

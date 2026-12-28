@@ -1,3 +1,5 @@
+import { sendIpc } from "./chat-ipc-test-fixture";
+import { deps } from "./chat-turn-test-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -5,26 +7,16 @@ import i18n from "@/lib/i18n";
 import { GrantCard } from "./components/GrantCard";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
+    ...sendIpc(),
     grantScope: vi.fn(async () => "/data"),
     grantRoot: vi.fn(async () => {}),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 // Desktop branch: jsdom has no __TAURI_INTERNALS__ (isWeb true by default),
 // so pin the desktop value the allow-button assertions below expect. The web
@@ -32,16 +24,6 @@ vi.mock("@/lib/events", () => ({
 vi.mock("@/lib/transport", () => ({ isWeb: false }));
 
 const KEY = sessionKey("claude", "s-1", "/tmp/ws");
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function denialEvent(path: string | null, message = "") {
   return {
