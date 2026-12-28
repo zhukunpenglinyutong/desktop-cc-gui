@@ -399,6 +399,7 @@ describe("editing queued messages", () => {
     }
     expect(ipc.sendMessage).not.toHaveBeenCalled();
     expect(queue()).toMatchObject([{ id: target.id, text: edited ? "A2" : "A", images: ["a.png"], manualOnly: true }]);
+    expect(get().bySession[key].error).toBe(i18n.t("chat.queuePaused"));
     expect(get().bySession[key].streaming).toBe(false);
   });
 

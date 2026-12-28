@@ -85,6 +85,9 @@ describe("MessageQueue", () => {
       node.textContent?.trim() === i18n.t("chat.queueComputerUse"));
     expect(label).toBeDefined();
     expect(label!.closest(".truncate")).toBeNull();
+    const status = container.querySelector('[role="status"]');
+    expect(status?.textContent).toContain(i18n.t("chat.queuePaused"));
+    expect(status!.closest(".truncate")).toBeNull();
     expect(container.textContent).toContain(i18n.t("chat.queuePaused"));
   });
 
@@ -156,7 +159,10 @@ describe("MessageQueue", () => {
     await render({ queue: [paused], onSendNow });
     expect(container.textContent).toContain(i18n.t("chat.queuePaused"));
     expect(onSendNow).not.toHaveBeenCalled();
-    await act(async () => container.querySelector<HTMLButtonElement>("button[aria-label='发送']")!.click());
+    const send = container.querySelector<HTMLButtonElement>("button[aria-label='发送']")!;
+    expect(send.title).toBe(i18n.t("chat.queueSendNow"));
+    expect(i18n.t("chat.queuePaused")).toContain(send.title);
+    await act(async () => send.click());
     expect(onSendNow).toHaveBeenCalledTimes(1);
     expect(onSendNow).toHaveBeenCalledWith(paused.id);
   });

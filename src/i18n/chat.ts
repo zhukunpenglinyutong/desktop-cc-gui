@@ -4,7 +4,7 @@ export function chatMessages(text: Localize) {
   return {
     queueEdit: text("编辑排队消息", "Edit queued message", "대기 중인 메시지 편집"),
     queueWaiting: text("保存后发送，取消则发送原文", "Save to send the edit or cancel to send the original", "저장하면 수정본을, 취소하면 원문을 전송합니다"),
-    queuePaused: text("队列已暂停。请返回原工作区，确认权限后点击立即发送。", "Queue paused. Return to the original workspace, check permissions and select Send now.", "대기열이 일시 중지되었습니다. 원래 작업 공간에서 권한을 확인하고 지금 보내기를 선택하세요."),
+    queuePaused: text("队列已暂停。请返回原工作区，确认权限后点击“发送”。", "Queue paused. Return to the original workspace, check permissions and select Send.", "대기열이 일시 중지되었습니다. 원래 작업 공간에서 권한을 확인하고 보내기를 선택하세요."),
     queueStopFailed: text("无法确认原任务已停止。请检查任务状态后重试。", "Could not confirm the task stopped. Check its status before retrying.", "중지 여부를 확인할 수 없습니다. 작업 상태를 확인하고 다시 시도하세요."),
     queueComputerUse: text("电脑操控", "Computer use", "컴퓨터 제어"),
     queueLaunchFailed: text("启动失败", "Failed to start", "시작 실패"),

@@ -117,12 +117,14 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                     }
                   }}
                 />
-                <div className="flex items-center gap-2 text-caption-1-medium">
+                {(item.manualOnly || item.waitingForEdit) && (
+                  <span role="status" className="text-caption-1-medium text-text-secondary">
+                    {t(item.manualOnly ? "chat.queuePaused" : "chat.queueWaiting")}
+                  </span>
+                )}
+                <div className="flex flex-wrap items-center gap-2 text-caption-1-medium">
                   <span className="mr-auto text-text-secondary">
                     #{position} {item.images.length > 0 && t("chat.queueImages", { count: item.images.length })}
-                    {(item.manualOnly || item.waitingForEdit) && (
-                      <span role="status"> {t(item.manualOnly ? "chat.queuePaused" : "chat.queueWaiting")}</span>
-                    )}
                   </span>
                   <button type="button" className={REORDER_BUTTON} aria-label={t("chat.queueRemove")}
                     title={t("chat.queueRemove")} onClick={() => onRemove(item.id)}>
@@ -148,23 +150,22 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
               </span>
               <div className="flex min-w-0 items-center">
                 {item.computerUse && <strong className="mr-2 shrink-0">{t("chat.queueComputerUse")}</strong>}
-              <span
-                className="min-w-0 truncate text-body-regular text-text-primary"
-                title={item.text}
-                aria-label={item.text}
-              >
-                {item.manualOnly && <span className="mr-2 text-text-secondary">{t("chat.queuePaused")}</span>}
-                {item.images.length > 0 && (
-                  <span
-                    className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
-                    title={t("chat.queueImages", { count: item.images.length })}
-                  >
-                    <ImageIcon className="size-3" aria-hidden />
-                    {item.images.length}
-                  </span>
-                )}
-                {preview(item.text)}
-              </span>
+                <span
+                  className="min-w-0 truncate text-body-regular text-text-primary"
+                  title={item.text}
+                  aria-label={item.text}
+                >
+                  {item.images.length > 0 && (
+                    <span
+                      className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
+                      title={t("chat.queueImages", { count: item.images.length })}
+                    >
+                      <ImageIcon className="size-3" aria-hidden />
+                      {item.images.length}
+                    </span>
+                  )}
+                  {preview(item.text)}
+                </span>
               </div>
               <span className="flex shrink-0 items-center gap-0.5">
                 {onEdit && onFinishEdit && !editing && (
@@ -201,6 +202,7 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                   <button
                     type="button"
                     aria-label={t("chat.queueSendNow")}
+                    title={t("chat.queueSendNow")}
                     onClick={() => onSendNow(item.id)}
                     className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
                   >
@@ -217,6 +219,11 @@ export function MessageQueue({ queue, onRemove, onEdit, onFinishEdit, onMove, on
                   <X className="size-3.5" aria-hidden />
                 </button>
               </span>
+              {item.manualOnly && (
+                <span role="status" className="col-span-full text-caption-1-medium text-text-secondary">
+                  {t("chat.queuePaused")}
+                </span>
+              )}
             </div>
           );
         })}
