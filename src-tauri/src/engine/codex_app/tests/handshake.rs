@@ -132,6 +132,7 @@ fn resumed_threads_skip_full_history_hydration() {
 const HANDSHAKE_PEER: &str = r#"
 const assert = require('node:assert/strict');
 const mode = process.argv[1];
+const tier = process.argv[2] || undefined;
 const resumed = mode !== 'new';
 const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
 if (mode === 'decision') methods.push('thread/turns/list');
@@ -149,6 +150,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     assert.equal(params.sandbox, 'workspace-write');
     assert.equal(params.excludeTurns, resumed ? true : undefined);
     assert.equal(params.threadId, resumed ? 'thread-123' : undefined);
+    assert.equal(params.serviceTier, tier);
     assert.equal(params.history, undefined);
     result = {thread: {id: 'thread-123', turns: []}, model: 'test-model', reasoningEffort: 'high'};
   } else if (method === 'thread/turns/list') {
@@ -177,9 +179,18 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
 "#;
 #[tokio::test]
 async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake() {
-    for mode in ["new", "resume", "decision"] {
+    for (mode, tier) in [
+        ("new", None),
+        ("new", Some("default")),
+        ("new", Some("priority")),
+        ("resume", None),
+        ("resume", Some("default")),
+        ("resume", Some("priority")),
+        ("decision", None),
+        ("decision", Some("default")),
+    ] {
         let mut child = Command::new("node")
-            .args(["-e", HANDSHAKE_PEER, mode])
+            .args(["-e", HANDSHAKE_PEER, mode, tier.unwrap_or_default()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -189,6 +200,7 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
         let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
         let req = SendRequest {
             session_id: (mode != "new").then(|| "thread-123".into()),
+            service_tier: tier.map(str::to_owned),
             workspace: std::env::temp_dir(),
             prompt: "Continue the conversation".into(),
             permission: Some("auto".into()),
@@ -215,7 +227,10 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
             .await
             .expect("protocol peer must exit")
             .unwrap();
-        assert!(status.success(), "{mode}: peer rejected the handshake");
+        assert!(
+            status.success(),
+            "{mode} {tier:?}: peer rejected the handshake"
+        );
         let started = result.expect(mode).expect("turn must be acknowledged");
         assert_eq!(started.thread_id, "thread-123");
         assert_eq!(started.turn_id.as_deref(), Some("next-turn"));

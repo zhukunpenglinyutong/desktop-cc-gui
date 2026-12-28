@@ -414,6 +414,11 @@ fn thread_params(req: &SendRequest, manual: bool) -> (&'static str, Value) {
     if let Some(model) = req.model.as_deref() {
         params["model"] = json!(model);
     }
+    // Codex 0.180 恢复会话时，已保存的档位优先于进程的 -c service_tier。
+    // 显式关闭 Fast 也要传 "default"，仅在跟随 CLI 时省略该字段。
+    if let Some(tier) = req.service_tier.as_deref() {
+        params["serviceTier"] = json!(tier);
+    }
     if !codex_read_only::requested(req) {
         if let Some(effort) = req.effort.as_deref() {
             // Both request constructors return objects with no config. Keep

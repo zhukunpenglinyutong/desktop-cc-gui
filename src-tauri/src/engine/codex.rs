@@ -323,8 +323,7 @@ impl Engine for CodexEngine {
         // (plus a sleep item) instead of a client request.
         cmd.arg("--enable");
         cmd.arg("default_mode_request_user_input");
-        // Fast mode is Codex's service_tier=priority; the driver's thread/start
-        // carries model and sandbox, but not the tier.
+        // 保留进程级默认档位。握手时还会通过 serviceTier 覆盖会话保存的旧值。
         if let Some(tier) = req.service_tier.as_deref() {
             if !matches!(tier, "default" | "priority") {
                 return Err("Invalid Codex service tier".to_string());
@@ -469,6 +468,11 @@ impl Engine for CodexEngine {
             }
             cmd.arg("-c");
             cmd.arg(format!("service_tier=\"{tier}\""));
+            // WSL 走 exec resume，Codex 0.180 不接受 --service-tier，
+            // 且会沿用会话保存的 priority。显式关闭时仅对本次进程禁用 Fast。
+            if req.session_id.is_some() && tier == "default" {
+                cmd.arg("-c").arg("features.fast_mode=false");
+            }
         }
         for raw in &req.images {
             if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {

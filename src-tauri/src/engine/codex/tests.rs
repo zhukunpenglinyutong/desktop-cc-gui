@@ -259,6 +259,36 @@ fn effort_and_fast_tier_pass_through() {
 }
 
 #[test]
+fn exec_resume_disables_saved_fast_only_on_explicit_opt_out() {
+    for (session, tier, disabled) in [
+        (Some("thread"), Some("default"), true),
+        (Some("thread"), Some("priority"), false),
+        (Some("thread"), None, false),
+        (None, Some("default"), false),
+    ] {
+        let req = SendRequest {
+            session_id: session.map(str::to_owned),
+            service_tier: tier.map(str::to_owned),
+            ..base_req()
+        };
+        let built = CodexEngine.build_command(&req, "fake-bin").unwrap();
+        let config = overrides(&built.command);
+        assert_eq!(
+            config.get("service_tier").and_then(toml::Value::as_str),
+            tier
+        );
+        assert_eq!(
+            config
+                .get("features")
+                .and_then(|f| f.get("fast_mode"))
+                .and_then(toml::Value::as_bool),
+            disabled.then_some(false),
+            "{session:?} {tier:?}"
+        );
+    }
+}
+
+#[test]
 fn max_effort_is_not_clamped_to_xhigh() {
     let mut req = base_req();
     req.effort = Some("max".into());
