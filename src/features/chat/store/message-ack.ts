@@ -1,7 +1,9 @@
-import { ipc } from "@/lib/ipc";
+import { migrateAutoCompactSettings } from "../auto-compact-context";
+import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
 import {
   moveSessionFlag,
+  migratePendingStream,
   patchSession,
   routeRun,
   rememberSettledRun,
@@ -144,22 +146,13 @@ function adoptNativeSession(
     sessionId,
     tab.workspacePath,
   );
+  // The session event can arrive after the pending key has been reused.
+  // Transfer these settings when the tab first adopts the native id.
+  migrateAutoCompactSettings(key, newKey);
   adoptNativeContributions(set, engine, tab.workspacePath, sessionId);
-  if (model) {
-    void ipc
-      .rememberSessionModel?.(engine, sessionId, model)
-      ?.catch(() => {});
-  }
-  if (effort) {
-    void ipc
-      .rememberSessionEffort?.(engine, sessionId, effort)
-      ?.catch(() => {});
-  }
-  if (provider) {
-    void ipc
-      .rememberSessionProvider?.(engine, sessionId, provider)
-      ?.catch(() => {});
-  }
+  rememberSelection(engine, sessionId, { model, effort, provider });
+  // The pending key might already belong to another tab after eviction.
+  if (!evictedPending) migratePendingStream(key, newKey);
   if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey));
   // Whether this set is the one that hands the active tab its native
   // id: when the session event beat this response, onSession already

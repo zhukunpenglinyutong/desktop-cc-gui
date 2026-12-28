@@ -375,6 +375,43 @@ export function QuestionCard({ message }: { message: Message }) {
     : <AskQuestionCard key={key} message={message} sessionKey={sessionKey} />;
 }
 
+function QuestionHeading({
+  current, questions, page, setPage,
+}: {
+  current: QuestionSpec;
+  questions: QuestionSpec[];
+  page: number;
+  setPage: ReturnType<typeof useQuestionAnswers>["setPage"];
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+      <span className="rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-secondary">
+        {current.header}
+      </span>
+      <span className="text-caption-1-medium text-text-primary">
+        {current.question}
+      </span>
+      {current.required === false && (
+        <span className="text-caption-1-regular text-text-tertiary">{t("chat.questionOptional")}</span>
+      )}
+      {current.multiSelect && (
+        <span className="text-caption-1-regular text-text-tertiary">
+          {t("chat.questionMultiTag")}
+        </span>
+      )}
+      {questions.length > 1 && (
+        <QuestionPager
+          page={Math.min(page, questions.length - 1)}
+          total={questions.length}
+          onPrev={() => setPage((p) => (p - 1 + questions.length) % questions.length)}
+          onNext={() => setPage((p) => (p + 1) % questions.length)}
+        />
+      )}
+    </div>
+  );
+}
+
 function AskQuestionCard({ message, sessionKey }: ScopedCardProps) {
   const { t } = useTranslation();
   const rootRef = useRef<HTMLDivElement>(null);
@@ -403,30 +440,7 @@ function AskQuestionCard({ message, sessionKey }: ScopedCardProps) {
 
   return (
     <div ref={rootRef} className="flex w-full flex-col gap-2.5 text-left">
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-secondary">
-          {current.header}
-        </span>
-        <span className="text-caption-1-medium text-text-primary">
-          {current.question}
-        </span>
-        {current.required === false && (
-          <span className="text-caption-1-regular text-text-tertiary">{t("chat.questionOptional")}</span>
-        )}
-        {current.multiSelect && (
-          <span className="text-caption-1-regular text-text-tertiary">
-            {t("chat.questionMultiTag")}
-          </span>
-        )}
-        {questions.length > 1 && (
-          <QuestionPager
-            page={Math.min(page, questions.length - 1)}
-            total={questions.length}
-            onPrev={() => setPage((p) => (p - 1 + questions.length) % questions.length)}
-            onNext={() => setPage((p) => (p + 1) % questions.length)}
-          />
-        )}
-      </div>
+      <QuestionHeading current={current} questions={questions} page={page} setPage={setPage} />
       <QuestionOptions
         question={current}
         rootRef={rootRef}

@@ -91,17 +91,7 @@ export function ChannelAvatar({
   );
 }
 
-/** One custom channel: click to activate. */
-export function ChannelRow({
-  engine,
-  entry,
-  current,
-  busy,
-  drag,
-  onToggle,
-  onEdit,
-  onDelete,
-}: {
+interface ChannelRowProps {
   engine: EngineId;
   entry: ProviderEntry;
   current: boolean;
@@ -111,8 +101,9 @@ export function ChannelRow({
   onToggle: (on: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
-}) {
-  const { t } = useTranslation();
+}
+
+function ChannelDescription({ entry }: { entry: ProviderEntry }) {
   const fromCcSwitch = (entry.raw as Record<string, unknown>).source === "cc-switch";
   const subtitle = useMemo(() => {
     const parts = [
@@ -124,46 +115,22 @@ export function ChannelRow({
   }, [entry.remark, entry.baseUrl, entry.model]);
 
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      className={cx(ROW, "cursor-pointer")}
-      onClick={() => {
-        if (!busy && !current) onToggle(true);
-      }}
-      onKeyDown={(e) => {
-        // Ignore keys from nested controls (switch, edit, …): they handle
-        // their own Enter/Space and must not also activate the row.
-        if (e.target !== e.currentTarget) return;
-        if ((e.key === "Enter" || e.key === " ") && !busy && !current) {
-          e.preventDefault();
-          onToggle(true);
-        }
-      }}
-    >
-      <ChannelAvatar
-        entry={entry}
-        fallbackEngine={engine}
-        // The avatar doubles as the drag handle: stopPropagation keeps a
-        // plain click (or the click after a drop) from activating the row.
-        dragHandle={
-          drag
-            ? {
-                label: t("settings.cliDrag"),
-                props: drag.dragHandleProps,
-              }
-            : undefined
-        }
-      />
-      <div className="flex min-w-0 flex-1 flex-col">
-        <p className="flex items-center gap-1.5 text-body-regular text-text-primary">
-          <span className="truncate">{entry.name}</span>
-          {fromCcSwitch && <Badge tone="warning">cc-switch</Badge>}
-        </p>
-        {subtitle && (
-          <p className="truncate text-body-2-regular text-text-secondary">{subtitle}</p>
-        )}
-      </div>
+    <div className="flex min-w-0 flex-1 flex-col">
+      <p className="flex items-center gap-1.5 text-body-regular text-text-primary">
+        <span className="truncate">{entry.name}</span>
+        {fromCcSwitch && <Badge tone="warning">cc-switch</Badge>}
+      </p>
+      {subtitle && (
+        <p className="truncate text-body-2-regular text-text-secondary">{subtitle}</p>
+      )}
+    </div>
+  );
+}
+
+function ChannelActions({ entry, current, busy, onEdit, onDelete, onToggle }: ChannelRowProps) {
+  const { t } = useTranslation();
+  return (
+    <>
       {/* stopPropagation: action clicks must not re-activate the row.
           Order mirrors the reference: switch → divider → edit → delete. */}
       <span onClick={(e) => e.stopPropagation()}>
@@ -206,6 +173,48 @@ export function ChannelRow({
       >
         <Trash2 className="size-4" aria-hidden />
       </button>
+    </>
+  );
+}
+
+/** One custom channel: click to activate. */
+export function ChannelRow(props: ChannelRowProps) {
+  const { engine, entry, current, busy, drag, onToggle } = props;
+  const { t } = useTranslation();
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={cx(ROW, "cursor-pointer")}
+      onClick={() => {
+        if (!busy && !current) onToggle(true);
+      }}
+      onKeyDown={(e) => {
+        // Ignore keys from nested controls (switch, edit, …): they handle
+        // their own Enter/Space and must not also activate the row.
+        if (e.target !== e.currentTarget) return;
+        if ((e.key === "Enter" || e.key === " ") && !busy && !current) {
+          e.preventDefault();
+          onToggle(true);
+        }
+      }}
+    >
+      <ChannelAvatar
+        entry={entry}
+        fallbackEngine={engine}
+        // The avatar doubles as the drag handle: stopPropagation keeps a
+        // plain click (or the click after a drop) from activating the row.
+        dragHandle={
+          drag
+            ? {
+                label: t("settings.cliDrag"),
+                props: drag.dragHandleProps,
+              }
+            : undefined
+        }
+      />
+      <ChannelDescription entry={entry} />
+      <ChannelActions {...props} />
     </div>
   );
 }

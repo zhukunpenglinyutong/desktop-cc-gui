@@ -17,6 +17,7 @@ vi.mock("@/lib/ipc", () => ({
     // The bin-path / custom-models rows read AppSettings on mount.
     getAppSettings: vi.fn(async () => ({ customModels: {} })),
     updateAppSettings: vi.fn(async () => {}),
+    dshHostStatus: vi.fn(async () => ({ running: false, installed: false })),
     getOmpWorkspaceExtensions: vi.fn(),
     setOmpWorkspaceExtensions: vi.fn(),
   },
@@ -122,6 +123,14 @@ describe("CliConfigBody disabled overlay", () => {
     expect(container.textContent).toContain(enableTitle);
   });
 
+  it("avoids a DSH host probe until the engine is enabled", async () => {
+    vi.mocked(ipc.dshHostStatus).mockClear();
+    await render(makeCli({ engine: "dsh", enabled: false }));
+    expect(ipc.dshHostStatus).not.toHaveBeenCalled();
+    await act(async () => root?.render(<CliConfigBody cli={makeCli({ engine: "dsh" })} />));
+    expect(ipc.dshHostStatus).toHaveBeenCalledTimes(1);
+  });
+
   it("enabled: no overlay is rendered", async () => {
     await render(makeCli({ enabled: true }));
     expect(overlay()).toBeNull();
@@ -179,6 +188,49 @@ describe("CliEngineSettingsCard official edit entry", () => {
   it("dsh: no official config row at all (no native config file)", async () => {
     await render(makeCli({ engine: "dsh" }));
     expect(container.textContent).not.toContain(i18n.t("settings.cliOfficial"));
+  });
+
+  it("keeps path, home and model rows unavailable when their initial settings read fails", async () => {
+    const read = vi.mocked(ipc.getAppSettings);
+    read.mockRejectedValue(new Error("settings unavailable"));
+    try {
+      await render(makeCli({ engine: "codex" }));
+      for (const anchor of ["cliBinPath", "cliHomePath", "cliCustomModels"]) {
+        const row = container.querySelector<HTMLElement>('[data-setting-anchor="' + anchor + '"]')!;
+        expect(row.querySelector('[role="alert"]')?.textContent).toContain("settings unavailable");
+        expect(row.getAttribute("role")).toBeNull();
+        await act(async () => row.click());
+        expect(document.querySelector('[role="dialog"]')).toBeNull();
+      }
+    } finally {
+      read.mockReset();
+    }
+  });
+
+  it("never writes a partial model map if the latest settings cannot be read", async () => {
+    const initial = { customModels: { claude: ["existing"], pi: ["kept"] } };
+    const read = vi.mocked(ipc.getAppSettings, { partial: true });
+    read.mockResolvedValue(initial);
+    vi.mocked(ipc.updateAppSettings).mockClear();
+    try {
+      await render(makeCli({ engine: "claude" }));
+      const row = container.querySelector<HTMLElement>('[data-setting-anchor="cliCustomModels"]')!;
+      await act(async () => row.click());
+      const button = [...document.querySelectorAll("button")].find((b) => b.textContent === i18n.t("common.confirm"))!;
+      read.mockRejectedValueOnce(new Error("read failed"));
+      await act(async () => button.click());
+      expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("read failed");
+      expect(document.body.textContent).toContain("existing");
+      const latest = { customModels: { pi: ["newer"] } };
+      read.mockResolvedValue(latest);
+      await act(async () => button.click());
+      expect(ipc.updateAppSettings).toHaveBeenCalledExactlyOnceWith({
+        customModels: { claude: ["existing"], pi: ["newer"] },
+      });
+    } finally {
+      read.mockReset();
+    }
   });
 
   it("codex: the executable and config home are distinct, and clearing the override preserves home", async () => {

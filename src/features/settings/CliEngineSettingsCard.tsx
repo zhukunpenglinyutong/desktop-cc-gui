@@ -17,7 +17,7 @@
  * the local read-modify-write AppSettings funnel below (same discipline as
  * useDshSettings: patch onto a fresh read, never persist a stale snapshot).
  */
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import X from "lucide-react/dist/esm/icons/x";
@@ -35,6 +35,7 @@ import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
 import { refreshCodexPath, useCachedCliStatus } from "./useCliVersionStatus";
 import type { CliConfigState } from "./useCliConfig";
+import { queueSettingsEdit, readEditorSettings } from "./settings-write";
 import { useWorkspaceExtensionSetting } from "./useWorkspaceExtensionSetting";
 
 /** AppSettings bin-override field per engine (dsh's picker stays in
@@ -55,18 +56,29 @@ const BIN_FIELDS = {
 } as const;
 type BinEngine = keyof typeof BIN_FIELDS;
 
+type SettingsChange = Partial<AppSettings> | ((latest: AppSettings) => Partial<AppSettings>);
+
 function useEngineAppSettings() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loadError, setLoadError] = useState("");
   useEffect(() => {
-    void ipc.getAppSettings().then(setSettings).catch((e) => setLoadError(String(e)));
+    let cancelled = false;
+    void readEditorSettings().then(
+      (current) => { if (!cancelled) setSettings(current); },
+      (error) => { if (!cancelled) setLoadError(String(error)); },
+    );
+    return () => { cancelled = true; };
   }, []);
-  /** Patch onto a fresh read; returns the error message or null. */
-  const save = useCallback(async (patch: Partial<AppSettings>): Promise<string | null> => {
+
+  const save = useCallback(async (change: SettingsChange): Promise<string | null> => {
     try {
-      const latest = await ipc.getAppSettings();
-      const next = { ...latest, ...patch };
-      await ipc.updateAppSettings(next);
+      const next = await queueSettingsEdit(async () => {
+        const latest = await ipc.getAppSettings();
+        const patch = typeof change === "function" ? change(latest) : change;
+        const updated = { ...latest, ...patch };
+        await ipc.updateAppSettings(updated);
+        return updated;
+      });
       setSettings(next);
       setLoadError("");
       return null;
@@ -80,12 +92,14 @@ function useEngineAppSettings() {
 function RowShell({
   title,
   desc,
+  loadError,
   onClick,
   anchor,
   children,
 }: {
   title: React.ReactNode;
   desc?: string;
+  loadError?: string;
   onClick?: () => void;
   /** Settings-search anchor for this row (see `settings-search.ts`). */
   anchor?: string;
@@ -114,7 +128,9 @@ function RowShell({
     >
       <div className="flex min-w-0 flex-1 flex-col">
         <p className="flex items-center gap-1.5 text-body-regular text-text-primary">{title}</p>
-        {desc && (
+        {loadError ? (
+          <p role="alert" className="text-body-2-regular text-text-error-primary">{loadError}</p>
+        ) : desc && (
           <p className="truncate text-body-2-regular text-text-secondary" title={desc}>{desc}</p>
         )}
       </div>
@@ -190,7 +206,7 @@ function OfficialRow({
 
 function BinPathRow({ engine }: { engine: BinEngine }) {
   const { t } = useTranslation();
-  const { settings, save } = useEngineAppSettings();
+  const { settings, save, loadError } = useEngineAppSettings();
   const [open, setOpen] = useState(false);
   const field = BIN_FIELDS[engine];
   const current = settings?.[field] ?? null;
@@ -212,7 +228,8 @@ function BinPathRow({ engine }: { engine: BinEngine }) {
           </>
         }
         desc={description}
-        onClick={() => setOpen(true)}
+        loadError={loadError}
+        onClick={settings ? () => setOpen(true) : undefined}
       >
         <RowChevron label={t("settings.cliCustomPath", { name: CLI_DISPLAY_NAMES[engine] })} />
       </RowShell>
@@ -323,7 +340,7 @@ function BinPathDialog({
 
 function CodexHomeRow() {
   const { t } = useTranslation();
-  const { settings, save } = useEngineAppSettings();
+  const { settings, save, loadError } = useEngineAppSettings();
   const [open, setOpen] = useState(false);
   const current = settings?.codexHome ?? null;
   return (
@@ -337,7 +354,8 @@ function CodexHomeRow() {
           </>
         }
         desc={current ?? t("settings.cliCustomHomeUnset")}
-        onClick={() => setOpen(true)}
+        loadError={loadError}
+        onClick={settings ? () => setOpen(true) : undefined}
       >
         <RowChevron label={t("settings.cliCustomHome", { name: CLI_DISPLAY_NAMES.codex })} />
       </RowShell>
@@ -440,7 +458,7 @@ function CodexHomeDialog({
 
 function CustomModelsRow({ engine }: { engine: EngineId }) {
   const { t } = useTranslation();
-  const { settings, save } = useEngineAppSettings();
+  const { settings, save, loadError } = useEngineAppSettings();
   const [open, setOpen] = useState(false);
   const models = settings?.customModels?.[engine] ?? [];
   return (
@@ -449,7 +467,8 @@ function CustomModelsRow({ engine }: { engine: EngineId }) {
         anchor="cliCustomModels"
         title={<span className="truncate">{t("settings.cliCustomModels")}</span>}
         desc={t("settings.cliCustomModelsDesc")}
-        onClick={() => setOpen(true)}
+        loadError={loadError}
+        onClick={settings ? () => setOpen(true) : undefined}
       >
         {models.length > 0 && (
           <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-background-tertiary-default text-[11px] font-medium text-text-secondary">
@@ -470,22 +489,18 @@ function CustomModelsRow({ engine }: { engine: EngineId }) {
   );
 }
 
-function CustomModelsDialog({
-  engine,
-  models,
-  save,
-  onClose,
-}: {
+interface CustomModelsProps {
   engine: EngineId;
   models: string[];
-  save: (patch: Partial<AppSettings>) => Promise<string | null>;
+  save: (patch: SettingsChange) => Promise<string | null>;
   onClose: () => void;
-}) {
+}
+
+function useCustomModelDraft(models: string[]) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState(models);
   const [newModel, setNewModel] = useState("");
   const [error, setError] = useState("");
-  const [saving, setSaving] = useState(false);
 
   const add = () => {
     const id = newModel.trim();
@@ -499,13 +514,83 @@ function CustomModelsDialog({
     setNewModel("");
   };
 
+  const remove = (model: string) => {
+    setDraft((list) => list.filter((item) => item !== model));
+    setError("");
+  };
+  return { draft, newModel, setNewModel, error, setError, add, remove };
+}
+
+function CustomModelList({ editor }: { editor: ReturnType<typeof useCustomModelDraft> }) {
+  const { t } = useTranslation();
+  const { draft, newModel, setNewModel, setError, add, remove } = editor;
+  return (
+    <div className="mt-5 flex flex-col gap-2">
+      {draft.length === 0 && (
+        <p className="text-body-2-regular text-text-tertiary">
+          {t("settings.cliCustomModelsEmpty")}
+        </p>
+      )}
+      {draft.map((model) => (
+        <div
+          key={model}
+          className="flex items-center gap-2 rounded-lg border border-border-button-default px-3 py-1.5"
+        >
+          <span className="min-w-0 flex-1 truncate font-mono text-body-2-regular text-text-primary">
+            {model}
+          </span>
+          <button
+            type="button"
+            aria-label={t("settings.cliDelete")}
+            onClick={() => remove(model)}
+            className="flex size-6 shrink-0 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
+          >
+            <X className="size-3.5" aria-hidden />
+          </button>
+        </div>
+      ))}
+      <div className="flex items-end gap-2">
+        <div className="min-w-0 flex-1">
+          <Input
+            size="small"
+            aria-label={t("settings.cliCustomModelsAdd")}
+            placeholder={t("settings.cliCustomModelsPlaceholder")}
+            value={newModel}
+            onChange={(value) => {
+              setNewModel(value);
+              setError("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                add();
+              }
+            }}
+          />
+        </div>
+        <Button variant="secondary" size="small" onClick={add} disabled={!newModel.trim()}>
+          {t("settings.cliCustomModelsAdd")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function CustomModelsDialog({ engine, models, save, onClose }: CustomModelsProps) {
+  const { t } = useTranslation();
+  const editor = useCustomModelDraft(models);
+  const { draft, error, setError } = editor;
+  const [saving, setSaving] = useState(false);
+  const writing = useRef(false);
+
   const commit = async () => {
+    if (writing.current) return;
+    writing.current = true;
     setSaving(true);
     try {
-      const latest = await ipc.getAppSettings().catch(() => null);
-      const failed = await save({
-        customModels: { ...(latest?.customModels ?? {}), [engine]: draft },
-      });
+      const failed = await save((latest) => ({
+        customModels: { ...latest.customModels, [engine]: draft },
+      }));
       if (failed) {
         setError(failed);
         return;
@@ -514,66 +599,20 @@ function CustomModelsDialog({
       notifyCliConfigChanged();
       onClose();
     } finally {
+      writing.current = false;
       setSaving(false);
     }
   };
 
   return (
-    <ModalShell onClose={onClose} className="w-[480px] max-w-[calc(100vw-32px)] p-6">
+    <ModalShell onClose={onClose} label={t("settings.cliCustomModels")} className="w-[480px] max-w-[calc(100vw-32px)] p-6">
       <p className="text-title-3-medium text-text-primary">
         {t("settings.cliCustomModels")} · {CLI_DISPLAY_NAMES[engine]}
       </p>
       <p className="mt-1.5 text-body-2-regular text-text-secondary">
         {t("settings.cliCustomModelsDialogDesc")}
       </p>
-      <div className="mt-5 flex flex-col gap-2">
-        {draft.length === 0 && (
-          <p className="text-body-2-regular text-text-tertiary">
-            {t("settings.cliCustomModelsEmpty")}
-          </p>
-        )}
-        {draft.map((model) => (
-          <div
-            key={model}
-            className="flex items-center gap-2 rounded-lg border border-border-button-default px-3 py-1.5"
-          >
-            <span className="min-w-0 flex-1 truncate font-mono text-body-2-regular text-text-primary">
-              {model}
-            </span>
-            <button
-              type="button"
-              aria-label={t("settings.cliDelete")}
-              onClick={() => setDraft((list) => list.filter((m) => m !== model))}
-              className="flex size-6 shrink-0 items-center justify-center rounded-lg text-foreground-icon-secondary hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
-            >
-              <X className="size-3.5" aria-hidden />
-            </button>
-          </div>
-        ))}
-        <div className="flex items-end gap-2">
-          <div className="min-w-0 flex-1">
-            <Input
-              size="small"
-              aria-label={t("settings.cliCustomModelsAdd")}
-              placeholder={t("settings.cliCustomModelsPlaceholder")}
-              value={newModel}
-              onChange={(value) => {
-                setNewModel(value);
-                setError("");
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  add();
-                }
-              }}
-            />
-          </div>
-          <Button variant="secondary" size="small" onClick={add} disabled={!newModel.trim()}>
-            {t("settings.cliCustomModelsAdd")}
-          </Button>
-        </div>
-      </div>
+      <CustomModelList editor={editor} />
       {error && <p className="mt-2 text-body-2-regular text-text-error-primary">{error}</p>}
       <div className="mt-5 flex justify-end gap-2">
         <Button variant="secondary" size="small" onClick={onClose}>

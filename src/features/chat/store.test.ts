@@ -156,6 +156,18 @@ describe("per-session composer selection", () => {
     expect(useChatStore.getState().activeEngine).toBe("claude");
   });
 
+  it("keeps a pending model choice on its own tab when focus changes during persistence", async () => {
+    const state = useChatStore.getState();
+    state.startNewChat(WS, "omp");
+    const change = state.setModel("omp", "picked-before-switch");
+    state.startNewChat(WS + "/second", "omp");
+    await change;
+    const after = useChatStore.getState();
+    expect(after.active?.workspacePath).toBe(WS + "/second");
+    expect(after.active?.model).toBeUndefined();
+    expect(after.openTabs.find(tab => tab.workspacePath === WS)?.model).toBe("picked-before-switch");
+  });
+
   it("setModel/setEffort stamp the active tab and persist with it", async () => {
     useChatStore.setState({ activeEngine: "omp" });
     useChatStore.getState().startNewChat(WS); // pending omp tab

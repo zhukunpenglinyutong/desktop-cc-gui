@@ -406,6 +406,11 @@ interface PendingStream {
   parts: StreamPart[];
 }
 /** sessionKey -> ordered stream chunks not yet flushed into rows */
+/** Sessions whose run is inside a provider-retry backoff. Kept out of the
+ *  store read path on purpose: the delta handlers test this set (O(1)) rather
+ *  than reading `bySession` for every streamed token. */
+export const retryingKeys = new Set<string>();
+
 const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
@@ -560,6 +565,7 @@ export function drainPending(key: string): PendingStream | null {
  * adopts its native id), or the next flush resurrects the old key with
  * orphaned content. */
 export function migratePendingStream(fromKey: string, toKey: string) {
+  if (retryingKeys.delete(fromKey)) retryingKeys.add(toKey);
   const pending = pendingStreams.get(fromKey);
   if (!pending) return;
   pendingStreams.delete(fromKey);

@@ -1,3 +1,4 @@
+import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
@@ -57,8 +58,7 @@ export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   drainQueue: (key: string) => void;
 }
 
-function resolveSelection({ get, events }: SendContext, tab: ActiveSession, key: string) {
-  const { rememberModelForRun, rememberEffortForRun, rememberProviderForRun } = events;
+function resolveSelection({ get }: SendContext, tab: ActiveSession, key: string) {
   const { engine } = tab;
   // Resolve BEFORE the optimistic rows land: the patch below writes
   // requestedModel, and a resolver reading it afterwards would see its own
@@ -70,50 +70,16 @@ function resolveSelection({ get, events }: SendContext, tab: ActiveSession, key:
   const model =
     resolveLaunchModel(tab, get().bySession[key], get().models[engine]) ||
     null;
-  // Remember what this session runs, spelled as the picker spells it: the
-  // engine's own transcript keeps only the bare model name, so this record
-  // is what a restart or another client reads back (see
-  // ipc.rememberSessionModel). A brand-new session has no id yet — its
-  // `session` event carries the model instead.
-  if (model) {
-    if (tab.sessionId) {
-      void ipc
-        .rememberSessionModel(engine, tab.sessionId, model)
-        .catch(() => {});
-    } else {
-      rememberModelForRun(key, model);
-    }
-  }
   const effort =
     resolveSessionEffort(tab, get().bySession[key], get().efforts[engine]) ??
     null;
-  // Remember the level the way the model is remembered: the picker follows
-  // the session, so a reopened session — here, in another window, or on the
-  // phone — keeps running the level it ran instead of the engine default.
-  if (effort) {
-    if (tab.sessionId) {
-      void ipc
-        .rememberSessionEffort?.(engine, tab.sessionId, effort)
-        ?.catch(() => {});
-    } else {
-      rememberEffortForRun(key, effort);
-    }
-  }
   const provider =
     resolveSessionProvider(
       tab,
       get().bySession[key],
       get().providers[engine],
     ) ?? null;
-  if (provider) {
-    if (tab.sessionId) {
-      void ipc
-        .rememberSessionProvider?.(engine, tab.sessionId, provider)
-        ?.catch(() => {});
-    } else {
-      rememberProviderForRun(key, provider);
-    }
-  }
+  if (tab.sessionId) rememberSelection(engine, tab.sessionId, { model, effort, provider });
   return { model, effort, provider };
 }
 
@@ -284,6 +250,9 @@ function registerLaunch(
     sessionId: tab.sessionId,
     workspace,
     captures: beforeTurn.internalMessageCaptures.filter(isInternalMessageCaptureActive),
+    initialSelection: tab.sessionId ? undefined : {
+      model: turn.model, effort: turn.effort, provider: turn.provider,
+    },
     priorTurnSettled: false,
   };
   const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
