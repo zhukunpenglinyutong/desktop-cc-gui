@@ -2,18 +2,8 @@ import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
 import { getSelectedBot } from "@/features/bots/selected-bot";
-import {
-  noteSessionEnded,
-  noteTurnCompleted,
-  reviewSchedule,
-  reviewTranscript,
-  type ReviewContext,
-} from "@/features/bots/memory-review";
-import {
-  ENGINE_PREF_KEY,
-  persistTabs,
-  sessionKey,
-} from "./store/persistence";
+import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
+import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
@@ -25,6 +15,7 @@ import { createComposerActions } from "./store/composer";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
 import { watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
+import type { StoreSet, StoreGet } from "./store/context";
 
 // Facade re-exports: callers keep importing everything from "../store".
 export { parseDraftSessionKey, sessionKey } from "./store/persistence";
@@ -74,7 +65,7 @@ function loadHistoryPage(
     : ipc.loadSessionPage(engine, sessionId, limit, beforeSeq);
 }
 
-export const useChatStore = create<ChatStore>((set, get, api) => {
+function createMemoryReviewCallbacks(get: StoreGet) {
   /** 一轮对话 / 一个会话的复盘上下文：选中了开着重盘的 Bot 才返回。
    *  复盘是记忆的子功能：记忆或复盘任一关着、Bot 已删，都不触发。 */
   function memoryReviewContext(key: string): ReviewContext | null {
@@ -129,49 +120,10 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     );
     if (context) noteSessionEnded(context);
   };
+  return { turnSettled, sessionEnded };
+}
 
-  const {
-    activateTab,
-    stampActiveTab,
-    removeTab,
-    forgetClosedTab,
-    forgetClosedTabs,
-    onClosedTabChange,
-    ...tabActions
-  } = createTabActions({ set, get, sessionEnded });
-  eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
-    createMessagingActions({
-      set,
-      get,
-      loadHistoryPage,
-      subscribe: (listener) => useChatStore.subscribe(listener),
-    });
-  const sessionActions = createSessionActions({
-    set,
-    get,
-    loadHistoryPage,
-    eventTeardowns,
-    activateTab,
-    removeTab,
-    forgetClosedTab,
-    drainQueue,
-    markUnseenIfBackground,
-    turnSettled,
-  });
-  const workspaceActions = createWorkspaceActions({
-    set,
-    get,
-    activateTab,
-    forgetClosedTabs,
-  });
-  const preferenceActions = createPreferenceActions({
-    set,
-    get,
-    stampActiveTab,
-  });
-  const composerActions = createComposerActions({ set });
-
+function initialChatState(set: StoreSet) {
   return {
     workspaces: [],
     sessions: [],
@@ -216,7 +168,55 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     createdSessionKeys: {},
     sessionContributions: {},
     pendingRuntimeSwitch: null,
+  } satisfies Partial<ChatStore>;
+}
 
+export const useChatStore = create<ChatStore>((set, get, api) => {
+  const { turnSettled, sessionEnded } = createMemoryReviewCallbacks(get);
+  const {
+    activateTab,
+    stampActiveTab,
+    removeTab,
+    forgetClosedTab,
+    forgetClosedTabs,
+    onClosedTabChange,
+    ...tabActions
+  } = createTabActions({ set, get, sessionEnded });
+  eventTeardowns.push(api.subscribe(onClosedTabChange));
+  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+    createMessagingActions({
+      set,
+      get,
+      loadHistoryPage,
+      subscribe: (listener) => useChatStore.subscribe(listener),
+    });
+  const sessionActions = createSessionActions({
+    set,
+    get,
+    loadHistoryPage,
+    eventTeardowns,
+    activateTab,
+    removeTab,
+    forgetClosedTab,
+    drainQueue,
+    markUnseenIfBackground,
+    turnSettled,
+  });
+  const workspaceActions = createWorkspaceActions({
+    set,
+    get,
+    activateTab,
+    forgetClosedTabs,
+  });
+  const preferenceActions = createPreferenceActions({
+    set,
+    get,
+    stampActiveTab,
+  });
+  const composerActions = createComposerActions({ set });
+
+  return {
+    ...initialChatState(set),
     ...sessionActions,
     ...workspaceActions,
     ...tabActions,
