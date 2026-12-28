@@ -150,6 +150,29 @@ pub(super) fn normalize_extracted_row(
     row.has_content().then_some(row)
 }
 
+// A '<' inside the JSON payload or closing tag still belongs to the open
+// frame. Skip complete frames before looking for a partial opening prefix.
+fn unfinished_frame(text: &str) -> Option<&str> {
+    let mut rest = text;
+    while let Some(start) = rest.find(INTERNAL_FRAME_OPEN) {
+        let candidate = &rest[start..];
+        let Some((nonce, body)) = candidate[INTERNAL_FRAME_OPEN.len()..].split_once('>') else {
+            return Some(candidate);
+        };
+        if !valid_internal_nonce(nonce) {
+            rest = body;
+            continue;
+        }
+        let close = format!("</CCGUI_INTERNAL_{nonce}>");
+        let Some((_, tail)) = body.split_once(close.as_str()) else {
+            return Some(candidate);
+        };
+        rest = tail;
+    }
+    let suffix = &rest[rest.rfind('<')?..];
+    INTERNAL_FRAME_OPEN.starts_with(suffix).then_some(suffix)
+}
+
 /// Buffer only an unfinished marker in contiguous assistant rows of one request.
 /// Preserve row boundaries and source line numbers on both sides of the marker.
 #[derive(Default)]
@@ -234,20 +257,42 @@ impl SplitFrame {
             }
         }
         if !hashes.is_empty() && row.role == "assistant" {
-            if let Some(start) = row.text.rfind('<') {
-                let suffix = &row.text[start..];
-                if (suffix.starts_with(INTERNAL_FRAME_OPEN)
-                    || INTERNAL_FRAME_OPEN.starts_with(suffix))
-                    && suffix.len() <= MAX_RECORDED_FRAME_BYTES
-                {
-                    self.text.push_str(suffix);
-                    self.rows.push((line, row));
-                    return;
-                }
+            if let Some(suffix) =
+                unfinished_frame(&row.text).filter(|s| s.len() <= MAX_RECORDED_FRAME_BYTES)
+            {
+                self.text.push_str(suffix);
+                self.rows.push((line, row));
+                return;
             }
         }
         if let Some(row) = normalize_extracted_row(row, hashes) {
             consume(line, row);
         }
+    }
+}
+
+#[test]
+fn split_marker_preserves_surrounding_rows_at_every_character_boundary() {
+    let frame = r#"<CCGUI_INTERNAL_sample>{"text":"结果 < 3"}</CCGUI_INTERNAL_sample>"#;
+    let hashes = HashSet::from([internal_frame_hash(frame)]);
+    for (cut, _) in frame.char_indices().skip(1) {
+        let (left, right) = frame.split_at(cut);
+        let mut split = SplitFrame::default();
+        let mut output = Vec::new();
+        let mut collect = |line, row: LineRow| output.push((line, row.text));
+        for (line, text) in [(7, format!("前{left}")), (8, format!("{right}后"))] {
+            split.accept(
+                line,
+                LineRow::new("assistant", text, None),
+                &hashes,
+                &mut collect,
+            );
+        }
+        split.flush(&hashes, &mut collect);
+        assert_eq!(
+            output,
+            [(7, "前".to_string()), (8, "后".to_string())],
+            "{cut}"
+        );
     }
 }

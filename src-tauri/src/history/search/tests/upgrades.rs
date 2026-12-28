@@ -383,7 +383,13 @@ fn legacy_codex_summary_replaces_duplicate_search_rows_on_upgrade() {
 #[test]
 fn codex_split_capture_is_hidden_only_inside_the_accepted_request() {
     let frame = r#"<CCGUI_INTERNAL_sample>{"note":"hiddenpayload隐藏"}</CCGUI_INTERNAL_sample>"#;
-    let (left, right) = frame.split_at(frame.find("hiddenpayload").unwrap());
+    for cut in ["hiddenpayload", "TERNAL_sample>"] {
+        check_split_capture(frame, frame.rfind(cut).unwrap());
+    }
+}
+
+fn check_split_capture(frame: &str, cut: usize) {
+    let (left, right) = frame.split_at(cut);
     for (recorded, separate_turns) in [(true, false), (false, false), (true, true)] {
         let scratch = Scratch::new();
         let db = scratch.db();
