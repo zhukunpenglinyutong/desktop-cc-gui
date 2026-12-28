@@ -1,3 +1,4 @@
+import type { Messages } from "@/i18n/zh";
 import type { AppSettings } from "@/lib/ipc";
 import { isMacPlatform } from "./shortcuts";
 
@@ -13,24 +14,7 @@ import { isMacPlatform } from "./shortcuts";
  *   命令面板与快捷键共用一份动作定义。
  */
 
-export type ShortcutSettingKey = keyof Pick<
-  AppSettings,
-  | "newSessionShortcut"
-  | "interruptShortcut"
-  | "commandPaletteShortcut"
-  | "sidebarSearchShortcut"
-  | "chatSearchShortcut"
-  | "closeTabShortcut"
-  | "toggleTerminalShortcut"
-  | "toggleSidebarShortcut"
-  | "toggleSidePanelShortcut"
-  | "saveFileShortcut"
-  | "openSettingsShortcut"
-  | "increaseUiScaleShortcut"
-  | "decreaseUiScaleShortcut"
-  | "resetUiScaleShortcut"
->;
-
+export type ShortcutSettingKey = Exclude<Extract<keyof AppSettings, `${string}Shortcut`>, "composerSendShortcut">;
 export type ShortcutCategory = "sessions" | "app" | "panels" | "editor" | "view";
 
 export interface ShortcutAction {
@@ -51,118 +35,38 @@ export interface ShortcutAction {
   allowRepeat?: boolean;
 }
 
-export const shortcutActions: ShortcutAction[] = [
-  // 会话
-  {
-    id: "newSession",
-    setting: "newSessionShortcut",
-    category: "sessions",
-    labelKey: "shortcuts.actions.newSession",
-    defaultMac: "cmd+n",
-  },
-  {
-    id: "interrupt",
-    setting: "interruptShortcut",
-    category: "sessions",
-    labelKey: "shortcuts.actions.interrupt",
-    defaultMac: "ctrl+c",
-    defaultOther: "ctrl+shift+c",
-    editableGuard: true,
-  },
-  // 应用
-  {
-    id: "commandPalette",
-    setting: "commandPaletteShortcut",
-    category: "app",
-    labelKey: "shortcuts.actions.commandPalette",
-    defaultMac: "cmd+k",
-  },
-  {
-    id: "sidebarSearch",
-    setting: "sidebarSearchShortcut",
-    category: "app",
-    labelKey: "shortcuts.actions.sidebarSearch",
-    defaultMac: "cmd+l",
-  },
-  {
-    id: "chatSearch",
-    setting: "chatSearchShortcut",
-    category: "app",
-    labelKey: "shortcuts.actions.chatSearch",
-    defaultMac: "cmd+f",
-  },
-  {
-    id: "closeTab",
-    setting: "closeTabShortcut",
-    category: "app",
-    labelKey: "shortcuts.actions.closeTab",
-    defaultMac: "cmd+w",
-  },
-  {
-    id: "openSettings",
-    setting: "openSettingsShortcut",
-    category: "app",
-    labelKey: "shortcuts.actions.openSettings",
-    defaultMac: "cmd+,",
-    commandId: "builtin:openSettings",
-  },
-  // 面板
-  {
-    id: "toggleSidebar",
-    setting: "toggleSidebarShortcut",
-    category: "panels",
-    labelKey: "shortcuts.actions.toggleSidebar",
-    defaultMac: "cmd+b",
-    commandId: "builtin:toggleSidebar",
-  },
-  {
-    id: "toggleSidePanel",
-    setting: "toggleSidePanelShortcut",
-    category: "panels",
-    labelKey: "shortcuts.actions.toggleSidePanel",
-    defaultMac: "cmd+shift+e",
-    commandId: "builtin:toggleSidePanel",
-  },
-  {
-    id: "toggleTerminal",
-    setting: "toggleTerminalShortcut",
-    category: "panels",
-    labelKey: "shortcuts.actions.toggleTerminal",
-    defaultMac: "cmd+j",
-  },
-  // 编辑器
-  {
-    id: "saveFile",
-    setting: "saveFileShortcut",
-    category: "editor",
-    labelKey: "shortcuts.actions.saveFile",
-    defaultMac: "cmd+s",
-  },
-  // 视图
-  {
-    id: "zoomIn",
-    setting: "increaseUiScaleShortcut",
-    category: "view",
-    labelKey: "shortcuts.actions.zoomIn",
-    defaultMac: "cmd+=",
-    allowRepeat: true,
-  },
-  {
-    id: "zoomOut",
-    setting: "decreaseUiScaleShortcut",
-    category: "view",
-    labelKey: "shortcuts.actions.zoomOut",
-    defaultMac: "cmd+-",
-    allowRepeat: true,
-  },
-  {
-    id: "zoomReset",
-    setting: "resetUiScaleShortcut",
-    category: "view",
-    labelKey: "shortcuts.actions.zoomReset",
-    defaultMac: "cmd+0",
-  },
+function binding(
+  id: keyof Messages["shortcuts"]["actions"],
+  category: ShortcutCategory,
+  defaultMac: string,
+  options?: Pick<ShortcutAction, "defaultOther" | "commandId" | "editableGuard" | "allowRepeat">,
+): ShortcutAction {
+  // Zoom settings predate their command names. All other keys follow the id.
+  const setting: ShortcutSettingKey = id === "zoomIn" ? "increaseUiScaleShortcut"
+    : id === "zoomOut" ? "decreaseUiScaleShortcut"
+    : id === "zoomReset" ? "resetUiScaleShortcut"
+    : `${id}Shortcut`;
+  return { id, setting, category, labelKey: `shortcuts.actions.${id}`, defaultMac, ...options };
+}
+
+export const shortcutActions = [
+  binding("newSession", "sessions", "cmd+n"),
+  binding("interrupt", "sessions", "ctrl+c", { defaultOther: "ctrl+shift+c", editableGuard: true }),
+  binding("commandPalette", "app", "cmd+k"),
+  binding("sidebarSearch", "app", "cmd+l"),
+  binding("chatSearch", "app", "cmd+f"),
+  binding("closeTab", "app", "cmd+w"),
+  binding("openSettings", "app", "cmd+,", { commandId: "builtin:openSettings" }),
+  binding("toggleSidebar", "panels", "cmd+b", { commandId: "builtin:toggleSidebar" }),
+  binding("toggleSidePanel", "panels", "cmd+shift+e", { commandId: "builtin:toggleSidePanel" }),
+  binding("toggleTerminal", "panels", "cmd+j"),
+  binding("saveFile", "editor", "cmd+s"),
+  binding("zoomIn", "view", "cmd+=", { allowRepeat: true }),
+  binding("zoomOut", "view", "cmd+-", { allowRepeat: true }),
+  binding("zoomReset", "view", "cmd+0"),
 ];
+
+export const shortcutCategories = [...new Set(shortcutActions.map(action => action.category))];
 
 export function defaultShortcutFor(action: ShortcutAction): string | null {
   if (isMacPlatform()) return action.defaultMac;

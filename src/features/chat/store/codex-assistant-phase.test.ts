@@ -96,6 +96,20 @@ it("keeps adjacent deltas from different assistant items separate in one batch",
   ]);
 });
 
+it("preserves the order of Codex reasoning separated by commentary", () => {
+  const h = setup();
+  h.send([
+    event("run-a", "thinking", "思考一", 1),
+    event("run-a", "delta", "说明", 2, { assistantItemId: "step", assistantPhase: "commentary" }),
+    event("run-a", "thinking", "思考二", 3),
+    event("run-a", "delta", "结论", 4, { assistantItemId: "answer", assistantPhase: "final_answer" }),
+    event("run-a", "done", { usage: null }, 5),
+  ]);
+  expect(h.messages().map(({ role, text }) => [role, text])).toEqual([
+    ["thinking", "思考一"], ["assistant", "说明"], ["thinking", "思考二"], ["assistant", "结论"],
+  ]);
+});
+
 it("flushes buffered text before applying a late phase to its assistant item", () => {
   const h = setup();
   h.send([event("run-a", "delta", "阶段性答复", 1, { assistantItemId: "item-1" })]);

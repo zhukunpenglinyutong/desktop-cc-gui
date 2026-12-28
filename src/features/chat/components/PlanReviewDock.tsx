@@ -6,11 +6,7 @@ import { centerColumnClass } from "../chat-column";
 import { useScopedSession, useScopedSessionKey } from "../split/session-scope";
 import { isPlanActionable, isPlanReviewPending } from "../store/plan-review";
 import { memoizeMessageHistory } from "./memoize-message-history";
-import {
-  CopyPlanButton,
-  PlanCardHeader,
-  PlanViewFullButton,
-} from "./PlanReviewCard";
+import { CopyPlanButton, PlanCardHeader, PlanViewFullButton } from "./PlanReviewCard";
 import { execPermissionLabel, planSummary } from "./plan-review-helpers";
 
 /**
@@ -61,17 +57,15 @@ export function usePlanReviewGateActive(): boolean {
 
 type DockNotice = { kind: "conflict" } | { kind: "error"; message: string } | null;
 
-function PlanReviewDockBody({
-  message,
-  onHold,
-}: {
+interface ReviewDockProps {
   message: Message;
   /** Conflict hold: the store record went terminal mid-submit, so the dock
    *  keeps a read-only panel with the backend's current state instead of
    *  vanishing before the user sees why. */
   onHold: (message: Message) => void;
-}) {
-  const { t } = useTranslation();
+}
+
+function useReviewDecision({ message, onHold }: ReviewDockProps) {
   const record = message.planReview!;
   const respondToPlanReview = useChatStore((s) => s.respondToPlanReview);
   // 本栏的会话：分屏后非聚焦格子里的审批面板也不能串到全局 active 上。
@@ -123,6 +117,19 @@ function PlanReviewDockBody({
       setBusy(false);
     }
   };
+
+  return {
+    rootRef, scopedSession, record, open, editing, setEditing, feedback, setFeedback,
+    busy, notice, canDecide, canApprove, submit,
+  };
+}
+
+function PlanReviewDockBody(props: ReviewDockProps) {
+  const { t } = useTranslation();
+  const {
+    rootRef, scopedSession, record, open, editing, setEditing, feedback, setFeedback,
+    busy, notice, canDecide, canApprove, submit,
+  } = useReviewDecision(props);
 
   return (
     <div

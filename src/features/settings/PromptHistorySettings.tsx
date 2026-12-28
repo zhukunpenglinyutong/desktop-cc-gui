@@ -50,18 +50,66 @@ export function PromptHistoryToggleRow() {
   );
 }
 
-/** Standalone section: collapsible list, per-item delete, clear all. */
-export function PromptHistoryManager() {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+function useHistoryEntries() {
   const [entries, setEntries] = useState(getPromptHistoryWithCounts);
-  const [confirmingClear, setConfirmingClear] = useState(false);
 
   // Records land on every submit, so the list must track the store live.
   useEffect(
     () => subscribePromptHistory(() => setEntries(getPromptHistoryWithCounts())),
     [],
   );
+
+  return entries;
+}
+
+function PromptHistoryEntry({ entry }: { entry: ReturnType<typeof getPromptHistoryWithCounts>[number] }) {
+  const { t } = useTranslation();
+  return (
+    <div
+      className="flex items-center gap-2 border-b border-separator-border py-2.5 pr-2.5 last:border-b-0"
+    >
+      <span className="shrink-0 rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-body-2-regular text-text-secondary">
+        [{entry.count}]
+      </span>
+      <span
+        title={entry.text}
+        className="min-w-0 flex-1 truncate text-body-regular text-text-primary"
+      >
+        {entry.text}
+      </span>
+      <button
+        type="button"
+        aria-label={t("settings.promptHistoryDelete")}
+        onClick={() => deletePrompt(entry.text)}
+        className="shrink-0 cursor-pointer rounded-md p-1 text-foreground-icon-secondary transition-colors duration-150 ease hover:bg-background-tertiary-hover"
+      >
+        <X className="size-4" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+function ClearHistoryConfirm({ close }: { close: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <ConfirmDialog
+      danger
+      message={t("settings.promptHistoryClearConfirm")}
+      onConfirm={() => {
+        clearPromptHistory();
+        close();
+      }}
+      onCancel={close}
+    />
+  );
+}
+
+/** Standalone section: collapsible list, per-item delete, clear all. */
+export function PromptHistoryManager() {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const entries = useHistoryEntries();
+  const [confirmingClear, setConfirmingClear] = useState(false);
 
   return (
     <div className="flex w-full flex-col gap-2">
@@ -111,44 +159,10 @@ export function PromptHistoryManager() {
             {t("settings.promptHistoryEmpty")}
           </p>
         )}
-        {open &&
-          entries.map((entry) => (
-            <div
-              key={entry.text}
-              className="flex items-center gap-2 border-b border-separator-border py-2.5 pr-2.5 last:border-b-0"
-            >
-              <span className="shrink-0 rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-body-2-regular text-text-secondary">
-                [{entry.count}]
-              </span>
-              <span
-                title={entry.text}
-                className="min-w-0 flex-1 truncate text-body-regular text-text-primary"
-              >
-                {entry.text}
-              </span>
-              <button
-                type="button"
-                aria-label={t("settings.promptHistoryDelete")}
-                onClick={() => deletePrompt(entry.text)}
-                className="shrink-0 cursor-pointer rounded-md p-1 text-foreground-icon-secondary transition-colors duration-150 ease hover:bg-background-tertiary-hover"
-              >
-                <X className="size-4" aria-hidden />
-              </button>
-            </div>
-          ))}
+        {open && entries.map((entry) => <PromptHistoryEntry key={entry.text} entry={entry} />)}
       </SettingsCard>
 
-      {confirmingClear && (
-        <ConfirmDialog
-          danger
-          message={t("settings.promptHistoryClearConfirm")}
-          onConfirm={() => {
-            clearPromptHistory();
-            setConfirmingClear(false);
-          }}
-          onCancel={() => setConfirmingClear(false)}
-        />
-      )}
+      {confirmingClear && <ClearHistoryConfirm close={() => setConfirmingClear(false)} />}
     </div>
   );
 }

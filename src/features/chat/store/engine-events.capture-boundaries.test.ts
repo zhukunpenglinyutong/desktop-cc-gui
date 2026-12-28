@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
+import { notifyTurnComplete } from "@/lib/notifications";
 import { useChatStore, sessionKey } from "../store";
 import {
   handleEngineEvents,
@@ -11,10 +12,21 @@ import {
 } from "./engine-events";
 import { drainPending, EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
 
+vi.mock("@/lib/notifications", () => ({
+  notifyTurnComplete: vi.fn(),
+  notifyTurnError: vi.fn(),
+  notifyInterrupted: vi.fn(),
+  notifyPermissionRequest: vi.fn(),
+  notifyQuestion: vi.fn(),
+  notifyPlanReview: vi.fn(),
+}));
+
 vi.mock("@/lib/ipc", () => ({
   AGENT_STATUS_ROLE: "__agent_status__",
   ipc: {
     recordAcceptedInternalFrames: vi.fn(async () => {}),
+    interruptSession: vi.fn(async () => true),
+    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     rescanSessions: vi.fn(async () => {}),
   },
 }));
@@ -29,6 +41,7 @@ let dispose: () => void;
 beforeEach(async () => {
   vi.useFakeTimers();
   captured.mockClear();
+  vi.mocked(notifyTurnComplete).mockClear();
   dispose = registerTurnHooks("test.capture-boundaries", {
     beforeTurn: () => ({
       internalMessageCapture: { channel: "facts", nonce: "boundary", maxBytes: 1024 },
@@ -94,6 +107,48 @@ it.each([done, { kind: "error", data: "engine failed" }] as const)(
     expect(captured).not.toHaveBeenCalled();
   },
 );
+
+it.each(["session", "run"])("restores unresolved capture text before stopping by %s", async (target) => {
+  send(
+    { kind: "delta", assistantItemId: "answer", data: "小于号是 <" },
+    { kind: "assistant_phase", data: { itemId: "answer", phase: "final_answer" } },
+  );
+  const state = useChatStore.getState();
+  if (target === "run") await state.interrupt(null, runId);
+  else await state.interrupt(state.openTabs[0]);
+  const session = useChatStore.getState().bySession[key];
+  expect(session.streaming).toBe(false);
+  expect(session.messages).toMatchObject([expectedItem("answer", "final_answer", "小于号是 <")]);
+  expect(captured).not.toHaveBeenCalled();
+});
+
+it("returns an incomplete tag to its commentary before a tool and final answer", () => {
+  const messages = send(
+    { kind: "delta", assistantItemId: "step", assistantPhase: "commentary", data: "比较 <" },
+    { kind: "message", data: { role: "tool", text: "Read", toolCallId: "read" } },
+    { kind: "delta", assistantItemId: "answer", assistantPhase: "final_answer", data: "完成" },
+    done,
+  );
+  expect(messages).toMatchObject([
+    expectedItem("step", "commentary", "比较 <"),
+    { role: "tool", text: "Read" },
+    expectedItem("answer", "final_answer", "完成"),
+  ]);
+  expect(captured).not.toHaveBeenCalled();
+});
+
+it("uses the complete answer for notifications when a tool follows a buffered suffix", () => {
+  const messages = send(
+    { kind: "delta", assistantItemId: "answer", assistantPhase: "final_answer", data: "小于号是 <" },
+    { kind: "message", data: { role: "tool", text: "Read", toolCallId: "read" } },
+    done,
+  );
+  expect(messages).toMatchObject([
+    expectedItem("answer", "final_answer", "小于号是 <"),
+    { role: "tool", text: "Read" },
+  ]);
+  expect(notifyTurnComplete).toHaveBeenCalledWith(key, "小于号是 <", false);
+});
 
 it("retains the pending less-than sign with its item when an orphaned run is settled", () => {
   send(

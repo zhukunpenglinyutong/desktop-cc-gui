@@ -68,32 +68,10 @@ async function readPasteSource(item: TreeClipboard | null): Promise<PasteSource>
   }
 }
 
-/**
- * Context-menu and file-operation state for the tree: menu/prompt/trash
- * dialog targets, the auto-dismissing failure notice, and every action the
- * menu entries trigger.
- */
-export function useFileTreeOperations(): FileTreeOperations {
+function useOperationFeedback() {
   const { t } = useTranslation();
-  const clipboard = useFilesStore((s) => s.clipboard);
-  const revealDir = useFilesStore((s) => s.revealDir);
-  const invalidateDir = useFilesStore((s) => s.invalidateDir);
-  const selectPath = useFilesStore((s) => s.selectPath);
-
-  const copyIdRef = useRef(0);
-  /** Tail of the serialized Copy writes; never rejects. */
-  const clipboardWriteRef = useRef<Promise<void>>(Promise.resolve());
-  const clipboardProbeRef = useRef(0);
   const mountedRef = useRef(true);
-  const [menu, setMenu] = useState<FileTreeMenuState | null>(null);
-  const [prompt, setPrompt] = useState<PromptState | null>(null);
-  const [trashTarget, setTrashTarget] = useState<TrashTarget | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  /** OS clipboard snapshot read when the menu opened; `null` until that
-   *  probe resolves, or when it failed. Only gates Paste's enabled state —
-   *  the paste itself re-reads the clipboard, which can change while the
-   *  menu is up. */
-  const [menuSnapshot, setMenuSnapshot] = useState<ClipboardFileSnapshot | null>(null);
 
   useEffect(() => {
     if (!notice) return;
@@ -105,17 +83,52 @@ export function useFileTreeOperations(): FileTreeOperations {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      copyIdRef.current += 1;
-      clipboardProbeRef.current += 1;
     };
   }, []);
 
   const opFailed = useCallback(
     (e: unknown) => {
-      if (mountedRef.current) setNotice(t("files.opFailed", { message: errorText(e) }));
+      if (!mountedRef.current) return;
+      const message = errorText(e);
+      setNotice(message === "RENAME_TARGET_EXISTS" ? t("files.renameConflict") : t("files.opFailed", { message }));
     },
     [t],
   );
+
+  return {
+    mountedRef,
+    notice,
+    setNotice,
+    opFailed,
+    dismissNotice: useCallback(() => setNotice(null), []),
+  };
+}
+
+function useCopyQueue() {
+  const copyIdRef = useRef(0);
+  /** Tail of the serialized Copy writes; never rejects. */
+  const clipboardWriteRef = useRef<Promise<void>>(Promise.resolve());
+  useEffect(() => () => {
+    copyIdRef.current += 1;
+  }, []);
+
+  return { copyIdRef, clipboardWriteRef };
+}
+
+type CopyQueue = ReturnType<typeof useCopyQueue>;
+type Feedback = ReturnType<typeof useOperationFeedback>;
+type Menu = FileTreeOperations["menu"];
+
+function useTreeMenu({ clipboardWriteRef }: CopyQueue, { mountedRef }: Feedback) {
+  const clipboard = useFilesStore((s) => s.clipboard);
+  const selectPath = useFilesStore((s) => s.selectPath);
+  const clipboardProbeRef = useRef(0);
+  const [menu, setMenu] = useState<FileTreeMenuState | null>(null);
+  /** OS clipboard snapshot read when the menu opened; `null` until that
+   *  probe resolves, or when it failed. Only gates Paste's enabled state —
+   *  the paste itself re-reads the clipboard, which can change while the
+   *  menu is up. */
+  const [menuSnapshot, setMenuSnapshot] = useState<ClipboardFileSnapshot | null>(null);
 
   const openContextMenu = useCallback(
     (event: MouseEvent<HTMLElement>, node: VisibleNode) => {
@@ -138,13 +151,34 @@ export function useFileTreeOperations(): FileTreeOperations {
         // then enables Paste, which re-reads the clipboard when clicked.
         .catch(() => {});
     },
-    [selectPath],
+    [selectPath, clipboardWriteRef, mountedRef],
   );
+
+  const closeMenu = useCallback(() => {
+    clipboardProbeRef.current += 1;
+    setMenu(null);
+  }, []);
+
+  return {
+    clipboard,
+    canPaste: menuSnapshot
+      ? choosePasteSource(menuSnapshot, clipboard) !== "none"
+      : clipboard !== null,
+    menu,
+    openContextMenu,
+    closeMenu,
+  };
+}
+
+function useRevealInTree() {
+  const revealDir = useFilesStore((s) => s.revealDir);
+  const invalidateDir = useFilesStore((s) => s.invalidateDir);
+  const selectPath = useFilesStore((s) => s.selectPath);
 
   /** Refresh the (loaded) parent listing, expand it and every folder above
    *  it (a merged single-chain row may hold closed middle folders), and
    *  select the operation result so the user sees what changed. */
-  const revealInTree = useCallback(
+  return useCallback(
     async (dir: string, target: string | null, isDir: boolean) => {
       if (dir) await revealDir(dir);
       await invalidateDir(dir);
@@ -152,11 +186,15 @@ export function useFileTreeOperations(): FileTreeOperations {
     },
     [revealDir, invalidateDir, selectPath],
   );
+}
 
-  const closeMenu = useCallback(() => {
-    clipboardProbeRef.current += 1;
-    setMenu(null);
-  }, []);
+type RevealInTree = ReturnType<typeof useRevealInTree>;
+
+function useFilePrompt(menu: Menu, revealInTree: RevealInTree, { opFailed, setNotice }: Feedback) {
+  const { t } = useTranslation();
+  const invalidateDir = useFilesStore((s) => s.invalidateDir);
+  const selectPath = useFilesStore((s) => s.selectPath);
+  const [prompt, setPrompt] = useState<PromptState | null>(null);
 
   const submitPrompt = useCallback(
     async (name: string) => {
@@ -172,8 +210,7 @@ export function useFileTreeOperations(): FileTreeOperations {
           const parent = parentPath(p.path);
           const to = joinPath(parent, name);
           if (to !== p.path) {
-            await ipc.renameItem(p.path, to);
-            useFilesStore.getState().remapTreePath(p.path, to);
+            await useFilesStore.getState().renameTreeItem(p.path, to);
             await invalidateDir(parent);
             selectPath(to, p.isDir);
           }
@@ -191,8 +228,30 @@ export function useFileTreeOperations(): FileTreeOperations {
         opFailed(e);
       }
     },
-    [prompt, t, invalidateDir, selectPath, revealInTree, opFailed],
+    [prompt, t, invalidateDir, selectPath, revealInTree, opFailed, setNotice],
   );
+
+  return {
+    prompt,
+    startNewFile: useCallback(
+      (dir: string) => setPrompt({ kind: "newFile", path: dir, isDir: true }),
+      [],
+    ),
+    startNewFolder: useCallback(
+      (dir: string) => setPrompt({ kind: "newFolder", path: dir, isDir: true }),
+      [],
+    ),
+    startRename: useCallback(() => {
+      if (menu) setPrompt({ kind: "rename", path: menu.path, isDir: menu.isDir });
+    }, [menu]),
+    submitPrompt: useCallback((name: string) => void submitPrompt(name), [submitPrompt]),
+    cancelPrompt: useCallback(() => setPrompt(null), []),
+  };
+}
+
+function useTrash(menu: Menu, { opFailed }: Feedback) {
+  const invalidateDir = useFilesStore((s) => s.invalidateDir);
+  const [trashTarget, setTrashTarget] = useState<TrashTarget | null>(null);
 
   const confirmTrash = useCallback(async () => {
     const target = trashTarget;
@@ -207,6 +266,22 @@ export function useFileTreeOperations(): FileTreeOperations {
     }
   }, [trashTarget, invalidateDir, opFailed]);
 
+  return {
+    trashTarget,
+    startTrash: useCallback(() => {
+      if (menu) setTrashTarget({ path: menu.path, isDir: menu.isDir });
+    }, [menu]),
+    confirmTrash: useCallback(() => void confirmTrash(), [confirmTrash]),
+    cancelTrash: useCallback(() => setTrashTarget(null), []),
+  };
+}
+
+function usePaste(
+  { copyIdRef, clipboardWriteRef }: CopyQueue,
+  { mountedRef, opFailed, setNotice }: Feedback,
+  revealInTree: RevealInTree,
+) {
+  const { t } = useTranslation();
   const handlePaste = useCallback(
     async (targetDir: string) => {
       try {
@@ -248,9 +323,18 @@ export function useFileTreeOperations(): FileTreeOperations {
         opFailed(e);
       }
     },
-    [t, revealInTree, opFailed],
+    [t, revealInTree, opFailed, setNotice, mountedRef, copyIdRef, clipboardWriteRef],
   );
 
+  return useCallback((dir: string) => void handlePaste(dir), [handlePaste]);
+}
+
+function useCopyActions(
+  menu: Menu,
+  { copyIdRef, clipboardWriteRef }: CopyQueue,
+  { opFailed }: Feedback,
+  revealInTree: RevealInTree,
+) {
   const handleDuplicate = useCallback(async () => {
     if (!menu) return;
     try {
@@ -282,8 +366,15 @@ export function useFileTreeOperations(): FileTreeOperations {
       // A newer Copy replaced the item meanwhile; it records its own.
       if (store.clipboard === item) store.setClipboard({ ...item, osChangeCount });
     });
-  }, [menu]);
+  }, [menu, copyIdRef, clipboardWriteRef]);
 
+  return {
+    copyItem,
+    duplicate: useCallback(() => void handleDuplicate(), [handleDuplicate]),
+  };
+}
+
+function usePathActions(menu: Menu, { opFailed }: Feedback) {
   const copyPath = useCallback(() => {
     if (!menu) return;
     void copyText(menu.path).then((ok) => {
@@ -306,42 +397,33 @@ export function useFileTreeOperations(): FileTreeOperations {
     void ipc.revealInFileManager(menu.path).catch(opFailed);
   }, [menu, opFailed]);
 
+  return { copyPath, sendPath, openInBrowser, revealInFileManager };
+}
+
+/**
+ * Context-menu and file-operation state for the tree: menu/prompt/trash
+ * dialog targets, the auto-dismissing failure notice, and every action the
+ * menu entries trigger.
+ */
+export function useFileTreeOperations(): FileTreeOperations {
+  const feedback = useOperationFeedback();
+  const queue = useCopyQueue();
+  const context = useTreeMenu(queue, feedback);
+  const revealInTree = useRevealInTree();
+  const prompt = useFilePrompt(context.menu, revealInTree, feedback);
+  const trash = useTrash(context.menu, feedback);
+  const paste = usePaste(queue, feedback, revealInTree);
+  const copy = useCopyActions(context.menu, queue, feedback, revealInTree);
+  const paths = usePathActions(context.menu, feedback);
+
   return {
-    clipboard,
-    canPaste: menuSnapshot
-      ? choosePasteSource(menuSnapshot, clipboard) !== "none"
-      : clipboard !== null,
-    menu,
-    prompt,
-    trashTarget,
-    notice,
-    openContextMenu,
-    closeMenu,
-    startNewFile: useCallback(
-      (dir: string) => setPrompt({ kind: "newFile", path: dir, isDir: true }),
-      [],
-    ),
-    startNewFolder: useCallback(
-      (dir: string) => setPrompt({ kind: "newFolder", path: dir, isDir: true }),
-      [],
-    ),
-    copyItem,
-    paste: useCallback((dir: string) => void handlePaste(dir), [handlePaste]),
-    duplicate: useCallback(() => void handleDuplicate(), [handleDuplicate]),
-    startRename: useCallback(() => {
-      if (menu) setPrompt({ kind: "rename", path: menu.path, isDir: menu.isDir });
-    }, [menu]),
-    copyPath,
-    sendPath,
-    openInBrowser,
-    revealInFileManager,
-    startTrash: useCallback(() => {
-      if (menu) setTrashTarget({ path: menu.path, isDir: menu.isDir });
-    }, [menu]),
-    submitPrompt: useCallback((name: string) => void submitPrompt(name), [submitPrompt]),
-    cancelPrompt: useCallback(() => setPrompt(null), []),
-    confirmTrash: useCallback(() => void confirmTrash(), [confirmTrash]),
-    cancelTrash: useCallback(() => setTrashTarget(null), []),
-    dismissNotice: useCallback(() => setNotice(null), []),
+    ...context,
+    ...prompt,
+    ...trash,
+    ...copy,
+    ...paths,
+    paste,
+    notice: feedback.notice,
+    dismissNotice: feedback.dismissNotice,
   };
 }

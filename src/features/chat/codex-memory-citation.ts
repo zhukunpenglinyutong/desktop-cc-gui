@@ -48,6 +48,13 @@ export type MemoryCitation = { entries: string[]; rolloutIds: string[] };
 type MessageProjection = { visible: string; citation?: MemoryCitation };
 type CitationMessage = Pick<Message, "role" | "text" | "live" | "memoryCitation">;
 
+function validEntry(line: string): boolean {
+  const note = line.indexOf("|note=[");
+  if (note < 0 || line.indexOf("]", note + 7) < 0) return false;
+  const colon = line.lastIndexOf(":", note);
+  return colon > 0 && /^\d+\s*-\s*\d+$/.test(line.slice(colon + 1, note));
+}
+
 function citationStatus(text: string): CitationStatus {
   let rest = text;
   const take = (token: string): CitationStatus => {
@@ -80,7 +87,7 @@ function citationStatus(text: string): CitationStatus {
     rest = rest.slice(end + close.length);
   } else if (ROLLOUT_OPEN.startsWith(rest) || THREAD_OPEN.startsWith(rest)) {
     return "partial";
-  } else if (!entryText || !/\S+:\d+-\d+\|note=\[[^\r\n]*\]/.test(entryText)) {
+  } else if (!entryText || !entryText.split(/\r?\n/).some(validEntry)) {
     return "invalid";
   }
   const close = take(CLOSE);
@@ -99,7 +106,7 @@ function readCitation(text: string): MemoryCitation {
     return text.slice(from, to).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   };
   const entries = lines(ENTRY_OPEN, ENTRY_CLOSE).flatMap((line) =>
-    line.split(/(?<=\])\s+(?=\S[^|\r\n]*:\d+-\d+\|note=\[)/),
+    line.replace(/\]\s+(?=\S[^|\r\n]*:\d+\s*-\s*\d+\|note=\[)/g, "]\n").split("\n"),
   );
   const ids = text.includes(ROLLOUT_OPEN) ? lines(ROLLOUT_OPEN, ROLLOUT_CLOSE) : lines(THREAD_OPEN, THREAD_CLOSE);
   const rolloutIds = ids.flatMap((line) => {
@@ -116,7 +123,19 @@ function projectCodexText(text: string, live: boolean): MessageProjection {
   if (start >= 0 && isPlainBlockStart(text, start)) {
     const suffix = text.slice(start);
     const status = citationStatus(suffix);
-    if (status === "complete") return { visible: text.slice(0, start), citation: readCitation(suffix) };
+    if (status === "complete") {
+      let visible = text.slice(0, start);
+      const citation = readCitation(suffix);
+      while (visible.trimEnd().endsWith(CLOSE)) {
+        const prior = visible.lastIndexOf(OPEN);
+        if (prior < 0 || !isPlainBlockStart(visible, prior) || citationStatus(visible.slice(prior)) !== "complete") break;
+        const earlier = readCitation(visible.slice(prior));
+        citation.entries.unshift(...earlier.entries);
+        citation.rolloutIds.unshift(...earlier.rolloutIds);
+        visible = visible.slice(0, prior);
+      }
+      return { visible, citation };
+    }
     if (live && status === "partial") return { visible: text.slice(0, start) };
   }
   if (live) {

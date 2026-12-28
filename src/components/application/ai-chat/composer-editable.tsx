@@ -2,7 +2,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
   type RefObject,
-  useCallback,
+  type ClipboardEvent as ReactClipboardEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -19,43 +19,7 @@ import { type BotMenuHandle } from "@/components/application/ai-chat/bot-menu";
 import { type PromptMenuHandle } from "@/components/application/ai-chat/prompt-menu";
 import { cx } from "@/utils/cx";
 
-/**
- * ComposerEditable — the composer's contentEditable field and its event
- * wiring: IME composition gating (WKWebView fires `compositionend` BEFORE
- * the Enter keydown that commits the candidate, so Enter is gated on a sync
- * ref plus the IME keyCode 229), mention-picker key
- * delegation, ghost-text Tab accept, ArrowUp/ArrowDown history recall, the
- * configured send gesture, and file/text paste. All state lives in
- * the composer and arrives as props.
- */
-export function ComposerEditable({
-  editableRef,
-  sendShortcut,
-  mentionOpen,
-  slashOpen,
-  botOpen,
-  promptOpen,
-  completionSuffix,
-  acceptCompletion,
-  setEditableText,
-  handleHistoryKeyDown,
-  resetHistoryNavigation,
-  mentionMenuRef,
-  slashMenuRef,
-  botMenuRef,
-  promptMenuRef,
-  isComposingRef,
-  setIsComposing,
-  emitChange,
-  syncTags,
-  updateTriggers,
-  disabled,
-  onSubmit,
-  onPasteImages,
-  onPastePaths,
-  manualHeightPx,
-  placeholder,
-}: {
+interface EditableProps {
   editableRef: RefObject<HTMLDivElement>;
   sendShortcut: "enter" | "cmdEnter";
   /** A mention trigger is active: gates the ghost completion + key delegation. */
@@ -96,33 +60,128 @@ export function ComposerEditable({
   /** 覆盖占位提示。发送被前置条件挡住时用它说明缺什么——默认文案写着
    *  「Enter 发送」，而那种状态下 Enter 会被丢弃（见 onKeyDown 的守卫）。 */
   placeholder?: string;
-}) {
-  const { t } = useTranslation();
-  /** Resolve pasted files to absolute paths and hand them over: the webview
-   *  hides Finder / Explorer paths behind opaque blobs, so the host reads the
-   *  OS clipboard. `text/uri-list` is used only after a successful empty
-   *  native read; a failed read must not resurrect stale event paths. */
-  const routePastedFiles = useCallback(
-    (uriPaths: string[], fallback?: () => void) => {
-      if (!onPastePaths) return;
-      const native = isWeb
-        ? Promise.resolve({ paths: [] as string[], changeCount: null })
-        : ipc.clipboardFileSnapshot();
-      void native.then(
-        ({ paths: nativePaths }) => {
-          const paths = nativePaths.length > 0 ? nativePaths : uriPaths;
-          if (paths.length > 0) onPastePaths(paths);
-          else fallback?.();
-        },
-        () => {
-          // Image bytes belong to this paste event and remain a valid
-          // fallback; uri-list paths do not prove the current OS contents.
-          fallback?.();
-        },
-      );
+}
+
+/** Resolve pasted files to absolute paths and hand them over: the webview
+ *  hides Finder / Explorer paths behind opaque blobs, so the host reads the
+ *  OS clipboard. `text/uri-list` is used only after a successful empty
+ *  native read; a failed read must not resurrect stale event paths. */
+function routePastedFiles(
+  onPastePaths: EditableProps["onPastePaths"],
+  uriPaths: string[],
+  fallback?: () => void,
+) {
+  if (!onPastePaths) return;
+  const native = isWeb
+    ? Promise.resolve({ paths: [] as string[], changeCount: null })
+    : ipc.clipboardFileSnapshot();
+  void native.then(
+    ({ paths: nativePaths }) => {
+      const paths = nativePaths.length > 0 ? nativePaths : uriPaths;
+      if (paths.length > 0) onPastePaths(paths);
+      else fallback?.();
     },
-    [onPastePaths],
+    () => {
+      // Image bytes belong to this paste event and remain a valid
+      // fallback; uri-list paths do not prove the current OS contents.
+      fallback?.();
+    },
   );
+}
+
+function handlePaste(event: ReactClipboardEvent<HTMLDivElement>, props: EditableProps) {
+  const { editableRef, onPasteImages, onPastePaths, emitChange, syncTags } = props;
+  // Never insert clipboard HTML. File routes can finish asynchronously.
+  event.preventDefault();
+  const { imageFiles, otherFiles, uriPaths } = readClipboardFiles(
+    event.clipboardData,
+  );
+  const text = event.clipboardData?.getData("text/plain") ?? "";
+  // Files copied in the OS: image bytes keep the data-URL pipeline (a
+  // screenshot has no path), every other file resolves to a path and is
+  // routed like a drop — attachment for images, `@path` otherwise.
+  if (imageFiles.length > 0 || otherFiles.length > 0 || uriPaths.length > 0) {
+    if (otherFiles.length > 0 || uriPaths.length > 0) {
+      routePastedFiles(onPastePaths, uriPaths, () => {
+        if (imageFiles.length > 0) onPasteImages?.(imageFiles);
+      });
+    } else {
+      onPasteImages?.(imageFiles);
+    }
+    return;
+  }
+  // No text to insert: a Finder copy may hide every file flavor from
+  // the event. The probe is a no-op when the clipboard holds no file.
+  if (text === "") {
+    routePastedFiles(onPastePaths, []);
+    return;
+  }
+  const el = editableRef.current;
+  if (!el) return;
+  insertTextAtCaret(el, text);
+  emitChange();
+  syncTags();
+}
+
+function pickerHandled(key: string, props: EditableProps) {
+  return (
+    (props.mentionOpen && props.mentionMenuRef.current?.handleKey(key)) ||
+    (props.slashOpen && props.slashMenuRef.current?.handleKey(key)) ||
+    (props.botOpen && props.botMenuRef.current?.handleKey(key)) ||
+    (props.promptOpen && props.promptMenuRef.current?.handleKey(key))
+  );
+}
+
+function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>, props: EditableProps) {
+  const { editableRef, isComposingRef, completionSuffix, acceptCompletion, setEditableText } = props;
+  const { handleHistoryKeyDown, sendShortcut, disabled, onSubmit } = props;
+  // Leave active composition to the IME. WebKit can report the final
+  // candidate-confirming Enter after compositionend; keyCode 229 still
+  // identifies it. Preserve IME default behavior and let the next
+  // independent Enter send immediately.
+  if (event.nativeEvent.isComposing || isComposingRef.current) return;
+  if (event.nativeEvent.keyCode === 229) return;
+  if (pickerHandled(event.key, props)) {
+    event.preventDefault();
+    return;
+  }
+  // Tab accepts the ghost-text history completion (never mid-IME).
+  if (event.key === "Tab" && completionSuffix) {
+    event.preventDefault();
+    const full = acceptCompletion();
+    if (full !== null) setEditableText(full);
+    return;
+  }
+  // ArrowUp/ArrowDown recall submitted prompts from history.
+  if (handleHistoryKeyDown(event)) return;
+  if (event.key !== "Enter") return;
+  // "cmdEnter": only ⌘/Ctrl+Enter sends; bare Enter falls through to
+  // the contentEditable default and inserts a newline.
+  const meta = event.metaKey || event.ctrlKey;
+  if (sendShortcut === "cmdEnter" ? !meta : event.shiftKey) return;
+  event.preventDefault();
+  // Fires while streaming too: the host queues the message behind the
+  // active turn instead of dropping it.
+  const el = editableRef.current;
+  if (!disabled && el) onSubmit?.(extractText(el));
+}
+
+/**
+ * ComposerEditable — the composer's contentEditable field and its event
+ * wiring: IME composition gating (WKWebView fires `compositionend` BEFORE
+ * the Enter keydown that commits the candidate, so Enter is gated on a sync
+ * ref plus the IME keyCode 229), mention-picker key
+ * delegation, ghost-text Tab accept, ArrowUp/ArrowDown history recall, the
+ * configured send gesture, and file/text paste. All state lives in
+ * the composer and arrives as props.
+ */
+export function ComposerEditable(props: EditableProps) {
+  const {
+    editableRef, sendShortcut, mentionOpen, slashOpen, botOpen, promptOpen,
+    completionSuffix, isComposingRef, setIsComposing, resetHistoryNavigation,
+    emitChange, syncTags, updateTriggers, manualHeightPx, placeholder,
+  } = props;
+  const { t } = useTranslation();
   // Send gesture labels name the real modifier: ⌘ on macOS, Ctrl elsewhere.
   const isMac = navigator.platform.includes("Mac");
   return (
@@ -160,89 +219,8 @@ export function ComposerEditable({
         syncTags();
         updateTriggers();
       }}
-      onKeyDown={(event) => {
-        // Leave active composition to the IME. WebKit can report the final
-        // candidate-confirming Enter after compositionend; keyCode 229 still
-        // identifies it. Preserve IME default behavior and let the next
-        // independent Enter send immediately.
-        if (event.nativeEvent.isComposing || isComposingRef.current) return;
-        if (event.nativeEvent.keyCode === 229) return;
-        // An open mention picker owns arrows/Enter/Tab/Escape (never
-        // mid-IME: those keys belong to the candidate window).
-        if (mentionOpen && mentionMenuRef.current?.handleKey(event.key)) {
-          event.preventDefault();
-          return;
-        }
-        // An open `/` picker owns the same keys (same IME gating).
-        if (slashOpen && slashMenuRef.current?.handleKey(event.key)) {
-          event.preventDefault();
-          return;
-        }
-        // An open `#` bot picker owns the same keys (same IME gating).
-        if (botOpen && botMenuRef.current?.handleKey(event.key)) {
-          event.preventDefault();
-          return;
-        }
-        // An open `!` prompt picker owns the same keys (same IME gating).
-        if (promptOpen && promptMenuRef.current?.handleKey(event.key)) {
-          event.preventDefault();
-          return;
-        }
-        // Tab accepts the ghost-text history completion (never mid-IME).
-        if (event.key === "Tab" && completionSuffix) {
-          event.preventDefault();
-          const full = acceptCompletion();
-          if (full !== null) setEditableText(full);
-          return;
-        }
-        // ArrowUp/ArrowDown recall submitted prompts from history.
-        if (handleHistoryKeyDown(event)) return;
-        if (event.key !== "Enter") return;
-        // "cmdEnter": only ⌘/Ctrl+Enter sends; bare Enter falls through to
-        // the contentEditable default and inserts a newline.
-        const meta = event.metaKey || event.ctrlKey;
-        if (sendShortcut === "cmdEnter" ? !meta : event.shiftKey) return;
-        event.preventDefault();
-        // Fires while streaming too: the host queues the message behind the
-        // active turn instead of dropping it.
-        const el = editableRef.current;
-        if (!disabled && el) onSubmit?.(extractText(el));
-      }}
-      onPaste={(event) => {
-        const { imageFiles, otherFiles, uriPaths } = readClipboardFiles(
-          event.clipboardData,
-        );
-        const text = event.clipboardData?.getData("text/plain") ?? "";
-        // Files copied in the OS: image bytes keep the data-URL pipeline (a
-        // screenshot has no path), every other file resolves to a path and is
-        // routed like a drop — attachment for images, `@path` otherwise.
-        if (imageFiles.length > 0 || otherFiles.length > 0 || uriPaths.length > 0) {
-          event.preventDefault();
-          if (otherFiles.length > 0 || uriPaths.length > 0) {
-            routePastedFiles(uriPaths, () => {
-              if (imageFiles.length > 0) onPasteImages?.(imageFiles);
-            });
-          } else {
-            onPasteImages?.(imageFiles);
-          }
-          return;
-        }
-        // No text to insert: a Finder copy may hide every file flavor from
-        // the event. The probe is a no-op when the clipboard holds no file.
-        if (text === "") {
-          event.preventDefault();
-          routePastedFiles([]);
-          return;
-        }
-        // Plain text only: clipboard HTML must not leak markup (spans,
-        // styles) into the editable — chips are the only allowed markup.
-        event.preventDefault();
-        const el = editableRef.current;
-        if (!el) return;
-        insertTextAtCaret(el, text);
-        emitChange();
-        syncTags();
-      }}
+      onKeyDown={(event) => handleKeyDown(event, props)}
+      onPaste={(event) => handlePaste(event, props)}
       style={manualHeightPx != null ? { height: manualHeightPx } : undefined}
       className={cx(
         "composer-editable w-full overflow-y-auto bg-transparent px-1.5 py-1 text-body-regular text-text-primary caret-accent-500 outline-none",

@@ -7,6 +7,8 @@ import "../../src/index.css";
 import "../../src/lib/i18n";
 import { AiChatSidebar } from "../../src/components/application/ai-chat/ai-chat-sidebar";
 import type { AiChatRepo } from "../../src/components/application/ai-chat/ai-chat-sidebar";
+import { ipc } from "../../src/lib/ipc";
+import { worktreeBadgeStore } from "../../src/features/plugins/runtime/worktree-badges";
 
 // This fixture verifies normal-motion behavior regardless of the host OS setting.
 const nativeMatchMedia = window.matchMedia.bind(window);
@@ -14,15 +16,31 @@ window.matchMedia = (query: string) => query === "(prefers-reduced-motion: reduc
   ? { ...nativeMatchMedia(query), matches: false }
   : nativeMatchMedia(query);
 
+const statusKey = "plugin:github-tasks:pr-status";
+worktreeBadgeStore.registerSource(statusKey, {});
+worktreeBadgeStore.set(statusKey, "ws-wt-1", { label: "待修复", tone: "yellow" });
+worktreeBadgeStore.set(statusKey, "ws-wt-2", { label: "待复审·7d", tone: "rose" });
+worktreeBadgeStore.registerSource("other", {});
+worktreeBadgeStore.set("other", "ws-wt-2", { label: "TASK", tone: "cyan" });
+ipc.gitWorktreeList = async () => [
+  { path: "/repo", branch: "main", head: "abc", isMain: true, locked: false, prunable: false },
+  { path: "/one", branch: null, head: "abc", isMain: false, locked: false, prunable: false },
+  { path: "/pr-1496", branch: "pr-1496", head: "abc", isMain: false, locked: false, prunable: false },
+  { path: "/test123", branch: "test123", head: "abc", isMain: false, locked: false, prunable: false },
+];
+let newSessionTarget: string | undefined;
+
 const repos: AiChatRepo[] = [
   {
     id: "ws-parent",
     label: "parent-repo",
+    path: "/repo",
     defaultOpen: true,
     threads: [{ id: "t-parent", label: "parent thread", time: "1m" }],
     worktrees: [
       {
         id: "ws-wt-1",
+        path: "/one",
         label: "pr-201-fix",
         worktree: { branch: "pr-201-fix", prNumber: 201 },
         defaultOpen: false,
@@ -33,8 +51,9 @@ const repos: AiChatRepo[] = [
       },
       {
         id: "ws-wt-2",
-        label: "pr-202-fix",
-        worktree: { branch: "pr-202-fix", prNumber: 202 },
+        path: "/two",
+        label: "pr-1234567-sync",
+        worktree: { branch: "pr-1234567-sync", prNumber: 1234567 },
         threads: [{ id: "t-wt-2a", label: "worktree thread C", time: "4m" }],
       },
     ],
@@ -48,7 +67,8 @@ function Harness() {
       const buttons = () => [...document.querySelectorAll<HTMLButtonElement>("button")];
       const group = () => buttons().find((b) => b.textContent?.includes("Worktrees"));
       const child = () => buttons().find((b) => b.getAttribute("aria-label") === "pr-201-fix");
-      const sample = async (region: HTMLElement, click: () => void, marker: string) => {
+      const sample = async (region: HTMLElement, click: () => void, marker: string,
+        mounted = () => region.textContent?.includes(marker) ?? false) => {
         const hs: number[] = [];
         const content: boolean[] = [];
         const start = performance.now();
@@ -56,7 +76,7 @@ function Harness() {
         await new Promise<void>((resolve) => {
           const frame = () => {
             hs.push(region.getBoundingClientRect().height);
-            content.push(region.textContent?.includes(marker) ?? false);
+            content.push(mounted());
             if (performance.now() - start >= 500) resolve(); else requestAnimationFrame(frame);
           };
           requestAnimationFrame(frame);
@@ -72,9 +92,9 @@ function Harness() {
         const header = group(); if (!header) throw new Error("WORKTREES header missing");
         const root = header.parentElement?.parentElement as HTMLElement;
         const openHeight = root.getBoundingClientRect().height;
-        const closing = await sample(root, () => header.click(), "pr-201-fix");
+        const closing = await sample(root, () => header.click(), "pr-201-fix", () => !!child());
         if (!closing.content[Math.floor(closing.content.length / 2)] || closing.content.at(-1)) throw new Error("group content did not remain mounted through close");
-        const reopening = await sample(root, () => group()?.click(), "pr-201-fix");
+        const reopening = await sample(root, () => group()?.click(), "pr-201-fix", () => !!child());
         if (Math.abs(root.getBoundingClientRect().height - openHeight) > 2) throw new Error("group did not reopen to its initial height");
         const row = child(); if (!row) throw new Error("worktree row missing");
         const rowContainer = row.parentElement;
@@ -84,7 +104,7 @@ function Harness() {
         if (row.getAttribute("aria-expanded") === "true") {
           await sample(region, () => row.click(), "worktree thread A");
         }
-        const finalWorktree = buttons().find((b) => b.getAttribute("aria-label") === "pr-202-fix");
+        const finalWorktree = buttons().find((b) => b.getAttribute("aria-label") === "pr-1234567-sync");
         if (!finalWorktree) throw new Error("final worktree row missing");
         // v1.3.0 at the default UI font size, without the optional group + button.
         const headerHeight = header.parentElement?.getBoundingClientRect().height;
@@ -92,6 +112,50 @@ function Harness() {
         const rowStep = finalWorktree.getBoundingClientRect().top - row.getBoundingClientRect().top;
         if (headerHeight !== 26 || rowHeight !== 28 || rowStep !== 30) {
           throw new Error(`Worktrees layout: header ${headerHeight}px, row ${rowHeight}px, row step ${rowStep}px`);
+        }
+        const sidebar = row.closest("aside");
+        const arrow = row.querySelector(".lucide-chevron-right");
+        if (!sidebar || !rowContainer || row.textContent !== "pr-201-fix" || !arrow || row.querySelectorAll("svg").length !== 1) {
+          throw new Error("Expected a disclosure arrow and the original worktree branch name");
+        }
+        const labels = ["pr-1496", "test123", "pr-201-fix"].map((name) => {
+          const label = [...root.querySelectorAll<HTMLElement>("span.truncate")].find((el) => el.textContent === name);
+          if (!label) throw new Error(`Missing worktree name: ${name}`);
+          return label;
+        });
+        const originalWidth = sidebar.style.width;
+        try {
+          const status = rowContainer.querySelector<HTMLElement>(".lucide-wrench + span");
+          const git = rowContainer.querySelector<HTMLElement>(".lucide-git-commit-horizontal + span");
+          const crowded = finalWorktree.parentElement!;
+          finalWorktree.focus(); // Show + alongside Git, both plugin badges and a long PR number.
+          const plus = crowded.querySelector<HTMLButtonElement>("button:has(.lucide-plus)");
+          if (!plus || !plus.offsetWidth) throw new Error("New session action missing on keyboard focus");
+          plus.click();
+          if (newSessionTarget !== "ws-wt-2") throw new Error("Wrong worktree for new session");
+          for (const width of [200, 235, 236, 249, 250, 260, 313, 314, 381, 382, 439, 440, 480]) {
+            sidebar.style.width = `${width}px`;
+            const text = rowContainer.innerText;
+            const arrowRect = arrow.getBoundingClientRect();
+            const indent = arrowRect.left - rowContainer.getBoundingClientRect().left;
+            if (arrowRect.width !== 14 || indent !== (width < 236 ? 8 : 16)) {
+              throw new Error(`Worktree arrow size or indent at ${width}px`);
+            }
+            const starts = labels.map((label) => label.getBoundingClientRect().left);
+            if (new Set(starts).size !== 1) {
+              throw new Error(`Worktree names misaligned at ${width}px: ${starts.join(", ")}`);
+            }
+            if (!text.includes("#201") || text.includes("PR ") !== (width >= 440)
+              || !status || (status.offsetWidth > 1) !== (width >= 314)
+              || !git || (git.offsetWidth > 1) !== (width >= 382)
+              || rowContainer.scrollWidth > rowContainer.clientWidth
+              || crowded.scrollWidth > crowded.clientWidth || finalWorktree.offsetWidth < 30) {
+              throw new Error(`Worktree status or PR layout at ${width}px: ${text}`);
+            }
+          }
+        } finally {
+          sidebar.style.width = originalWidth;
+          finalWorktree.blur();
         }
         const expansion = await sample(region, () => row.click(), "worktree thread A");
         if (!expansion.content.at(-1)) throw new Error("child threads missing after expand");
@@ -134,6 +198,7 @@ function Harness() {
       <div className="flex h-full shrink-0">
         <AiChatSidebar
           repos={repos}
+          onNewSessionInWorkspace={(id) => { newSessionTarget = id; }}
           archivedRepos={[
             { id: "archived-1", label: "legacy-service", threads: [] },
             { id: "archived-2", label: "prototype-lab", threads: [] },
@@ -167,7 +232,7 @@ function installMotionSampler(attempt = 0): void {
   }
 
   sampleButton.addEventListener("click", async () => {
-    const target = document.querySelector<HTMLButtonElement>('button[aria-label="pr-202-fix"]');
+    const target = document.querySelector<HTMLButtonElement>('button[aria-label="pr-1234567-sync"]');
     const toggle = document.querySelector<HTMLButtonElement>('button[aria-label="pr-201-fix"]');
 
     if (!target || !toggle) {
@@ -178,7 +243,7 @@ function installMotionSampler(attempt = 0): void {
     const startY = target.getBoundingClientRect().top;
     const wasExpanded = toggle.getAttribute("aria-expanded") === "true";
     const nextState = wasExpanded ? "收起" : "展开";
-    output.textContent = `采样中…正在${nextState} pr-201-fix，采样其下 pr-202-fix 的位置变化`;
+    output.textContent = `采样中…正在${nextState} pr-201-fix，采样其下 pr-1234567-sync 的位置变化`;
     let stop = false;
     const sample = () => {
       if (stop) return;

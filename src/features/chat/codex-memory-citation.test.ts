@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import citationSource from "./codex-memory-citation.ts?raw";
+import streamSource from "./store/stream.ts?raw";
 import type { Message } from "@/lib/ipc";
 import { displayMessageText, memoryCitationOf } from "./codex-memory-citation";
 
@@ -60,6 +62,35 @@ describe.each([
 });
 
 describe("Codex memory citation display", () => {
+  it("uses syntax and array methods available in older WebKit", () => {
+    expect(citationSource).not.toMatch(/\(\?<[=!]/);
+    expect(streamSource).not.toMatch(/\.findLastIndex\s*\(/);
+  });
+
+  it("keeps both sources but excludes consecutive footers from copied text", () => {
+    const answer = "已完成。\n\n";
+    const second = "<oai-mem-citation><citation_entries>" + legacyEntry + "</citation_entries></oai-mem-citation>";
+    const row = message(answer + citation + "\n\n" + second);
+    expect(displayMessageText(row, "codex")).toBe(answer);
+    expect(memoryCitationOf(row, "codex")?.entries).toEqual([
+      "MEMORY.md:302-302|note=[installer binary verification]",
+      "rollout_summaries/example.md:4-5|note=[prior result]",
+      legacyEntry,
+    ]);
+  });
+
+  it("recognizes an entries-only source with spaces in its line range", () => {
+    const row = message("答复\n<oai-mem-citation><citation_entries>MEMORY.md:2 - 4|note=[来源]</citation_entries></oai-mem-citation>");
+    expect(displayMessageText(row, "codex")).toBe("答复\n");
+    expect(memoryCitationOf(row, "codex")?.entries).toHaveLength(1);
+  });
+
+  it("preserves a long malformed source without a range separator", () => {
+    const row = message("答复\n<oai-mem-citation><citation_entries>" + "a".repeat(16_384) + "</citation_entries></oai-mem-citation>");
+    expect(displayMessageText(row, "codex")).toBe(row.text);
+    expect(memoryCitationOf(row, "codex")).toBeUndefined();
+  });
+
   it("removes only a complete terminal citation and preserves the answer exactly", () => {
     const answer = "完成 **修改** 🐎\n\n- `路径` 已检查\n\n";
     const original = message(answer + citation + "\n");

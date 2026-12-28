@@ -28,6 +28,28 @@ describe("git store init", () => {
     vi.resetAllMocks();
   });
 
+  it("deduplicates concurrent reads of one repository and isolates another repository’s error", async () => {
+    let finish!: (value: typeof freshStatus) => void;
+    ipcMock.gitStatus.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    ipcMock.gitStatus.mockRejectedValueOnce(new Error("other failed"));
+    const { refresh } = useGitStore.getState();
+    const first = refresh("/one", true);
+    const duplicate = refresh("/one", true);
+    expect(duplicate).toBe(first);
+    await refresh("/other", true);
+    expect(ipcMock.gitStatus).toHaveBeenCalledTimes(2);
+    finish(freshStatus);
+    await first;
+
+    const state = useGitStore.getState();
+    expect(state.statusByWorkspace["/one"]).toEqual(freshStatus);
+    expect(state.errorByWorkspace["/one"]).toBeNull();
+    expect(state.errorByWorkspace["/other"]).toContain("other failed");
+    expect(state.statusByWorkspace["/other"]).toBeUndefined();
+    await refresh("/one");
+    expect(ipcMock.gitStatus).toHaveBeenCalledTimes(2);
+  });
+
   it("leaves the non-repo state with fresh status by the time it resolves", async () => {
     let resolveStatus!: (status: typeof freshStatus) => void;
     ipcMock.gitInit.mockResolvedValue(undefined);

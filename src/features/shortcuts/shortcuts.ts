@@ -16,19 +16,6 @@ export type ShortcutDefinition = {
   shift: boolean;
 };
 
-const MODIFIER_ORDER = ["cmd", "ctrl", "alt", "shift"] as const;
-const MODIFIER_LABELS: Record<string, string> = {
-  cmd: "⌘",
-  ctrl: "⌃",
-  alt: "⌥",
-  shift: "⇧",
-};
-const MODIFIER_TEXT_LABELS = {
-  ctrl: "Ctrl",
-  alt: "Alt",
-  shift: "Shift",
-} as const;
-
 const KEY_LABELS: Record<string, string> = {
   " ": "Space",
   space: "Space",
@@ -102,7 +89,7 @@ function formatShortcutKeyLabel(
   );
 }
 
-function normalizeKey(key: string): string | null {
+export function normalizeShortcutKey(key: string): string | null {
   const normalized = key.toLowerCase();
   if (MODIFIER_KEYS[normalized]) {
     return null;
@@ -142,7 +129,7 @@ export function parseShortcut(
   if (parts.length === 0) {
     return null;
   }
-  const key = normalizeKey(parts[parts.length - 1] ?? "");
+  const key = normalizeShortcutKey(parts[parts.length - 1] ?? "");
   if (!key || MODIFIER_KEYS[key]) {
     return null;
   }
@@ -155,75 +142,12 @@ export function parseShortcut(
   };
 }
 
-export function formatShortcut(value: string | null | undefined): string {
-  if (!value) {
-    return "Not set";
-  }
-  const parsed = parseShortcut(value);
-  if (!parsed) {
-    return value;
-  }
-  const modifiers = MODIFIER_ORDER.flatMap((modifier) => {
-    if (modifier === "cmd" && parsed.meta) {
-      return MODIFIER_LABELS.cmd;
-    }
-    if (modifier === "ctrl" && parsed.ctrl) {
-      return MODIFIER_LABELS.ctrl;
-    }
-    if (modifier === "alt" && parsed.alt) {
-      return MODIFIER_LABELS.alt;
-    }
-    if (modifier === "shift" && parsed.shift) {
-      return MODIFIER_LABELS.shift;
-    }
-    return [];
-  });
-  const keyLabel = formatShortcutKeyLabel(parsed.key, KEY_LABELS);
-  return [...modifiers, keyLabel].join("");
-}
-
 export function formatShortcutForPlatform(
   value: string | null | undefined,
   isMac: boolean = isMacPlatform(),
 ): string {
-  if (!value) {
-    return "Not set";
-  }
-  const parsed = parseShortcut(value);
-  if (!parsed) {
-    return value;
-  }
-  if (isMac) {
-    return formatShortcut(value);
-  }
-  const modifiers: string[] = [];
-  if (parsed.meta && parsed.ctrl) {
-    modifiers.push("Meta");
-  } else if (parsed.meta) {
-    modifiers.push(MODIFIER_TEXT_LABELS.ctrl);
-  }
-  if (parsed.ctrl) {
-    modifiers.push(MODIFIER_TEXT_LABELS.ctrl);
-  }
-  if (parsed.alt) {
-    modifiers.push(MODIFIER_TEXT_LABELS.alt);
-  }
-  if (parsed.shift) {
-    modifiers.push(MODIFIER_TEXT_LABELS.shift);
-  }
-  const keyLabel = formatShortcutKeyLabel(parsed.key, TEXT_KEY_LABELS);
-  return [...modifiers, keyLabel].join("+");
-}
-
-/**
- * Tooltip 展示用：未设置时返回 null（调用方据此省略快捷键段），
- * 区别于 formatShortcutForPlatform 的 "Not set" 占位（设置页表单用语义）。
- */
-export function formatShortcutLabelOrNull(
-  value: string | null | undefined,
-  isMac: boolean = isMacPlatform(),
-): string | null {
-  return value ? formatShortcutForPlatform(value, isMac) : null;
+  if (!value) return "Not set";
+  return splitShortcutForPlatform(value, isMac)?.join(isMac ? "" : "+") ?? value;
 }
 
 export function splitShortcutForPlatform(
@@ -231,43 +155,20 @@ export function splitShortcutForPlatform(
   isMac: boolean = isMacPlatform(),
 ): string[] | null {
   const parsed = parseShortcut(value);
-  if (!parsed) {
-    return null;
-  }
+  if (!parsed) return null;
+
+  const keys: string[] = [];
   if (isMac) {
-    const modifiers = MODIFIER_ORDER.flatMap((modifier) => {
-      if (modifier === "cmd" && parsed.meta) {
-        return MODIFIER_LABELS.cmd;
-      }
-      if (modifier === "ctrl" && parsed.ctrl) {
-        return MODIFIER_LABELS.ctrl;
-      }
-      if (modifier === "alt" && parsed.alt) {
-        return MODIFIER_LABELS.alt;
-      }
-      if (modifier === "shift" && parsed.shift) {
-        return MODIFIER_LABELS.shift;
-      }
-      return [];
-    });
-    return [...modifiers, formatShortcutKeyLabel(parsed.key, KEY_LABELS)];
+    if (parsed.meta) keys.push("⌘");
+    if (parsed.ctrl) keys.push("⌃");
+  } else {
+    if (parsed.meta && parsed.ctrl) keys.push("Meta");
+    if (parsed.meta || parsed.ctrl) keys.push("Ctrl");
   }
-  const modifiers: string[] = [];
-  if (parsed.meta && parsed.ctrl) {
-    modifiers.push("Meta");
-  } else if (parsed.meta) {
-    modifiers.push(MODIFIER_TEXT_LABELS.ctrl);
-  }
-  if (parsed.ctrl) {
-    modifiers.push(MODIFIER_TEXT_LABELS.ctrl);
-  }
-  if (parsed.alt) {
-    modifiers.push(MODIFIER_TEXT_LABELS.alt);
-  }
-  if (parsed.shift) {
-    modifiers.push(MODIFIER_TEXT_LABELS.shift);
-  }
-  return [...modifiers, formatShortcutKeyLabel(parsed.key, TEXT_KEY_LABELS)];
+  if (parsed.alt) keys.push(isMac ? "⌥" : "Alt");
+  if (parsed.shift) keys.push(isMac ? "⇧" : "Shift");
+  keys.push(formatShortcutKeyLabel(parsed.key, isMac ? KEY_LABELS : TEXT_KEY_LABELS));
+  return keys;
 }
 
 /**
@@ -275,7 +176,7 @@ export function splitShortcutForPlatform(
  * 唯一例外是 shift+tab（允许录入）。无法构成快捷键时返回 null。
  */
 export function buildShortcutValue(event: KeyboardEvent): string | null {
-  const key = normalizeKey(event.key);
+  const key = normalizeShortcutKey(event.key);
   if (!key) {
     return null;
   }
@@ -306,13 +207,10 @@ export function matchesShortcutForPlatform(
   isMac: boolean = isMacPlatform(),
 ): boolean {
   const parsed = parseShortcut(value);
-  if (!parsed) {
-    return false;
-  }
-  const key = normalizeKey(event.key);
-  if (!key || key !== parsed.key) {
-    return false;
-  }
+  return !!parsed && normalizeShortcutKey(event.key) === parsed.key && matchesModifiers(event, parsed, isMac);
+}
+
+export function matchesModifiers(event: KeyboardEvent, parsed: ShortcutDefinition, isMac: boolean): boolean {
   if (isMac) {
     return (
       parsed.meta === event.metaKey &&

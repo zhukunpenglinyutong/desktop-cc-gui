@@ -395,6 +395,107 @@ describe("useEngineModels probe dispatch", () => {
 });
 
 describe("useEngineModels refresh scope", () => {
+  it.each(["dsh", "omp"])("停用 %s 时清除已缓存的本地和远程目录", async engine => {
+    const list = vi.mocked(ipc.listEngineModels).mockImplementation(async (_id, ws) => ({
+      models: [{ id: "A/live", provider: "A" }], authoritative: true, remote: ws === WS_REMOTE,
+    }));
+    const pinModels = vi.fn(noopPin);
+    const open = (workspacePath: string) => render({ models: { [engine]: "A/live" }, pinModels, workspacePath });
+    engines = [engineInfo(engine, true)];
+    await open("/local");
+    await open(WS_REMOTE);
+    expect(list).toHaveBeenCalledTimes(2);
+    engines = [engineInfo(engine, true, false)];
+    await open(WS_REMOTE);
+    expect(latest.catalogs[engine]).toBeUndefined();
+    await open("/local");
+    expect(latest.catalogs[engine]).toBeUndefined();
+    expect(list).toHaveBeenCalledTimes(2);
+    engines = [engineInfo(engine, true)];
+    await open("/local");
+    await open(WS_REMOTE);
+    expect(list).toHaveBeenCalledTimes(4);
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it.each(["dsh", "omp"])("停用后旧的 %s 目录不能替换用户选择，重新启用重新探测", async engine => {
+    const stale = Promise.withResolvers<EngineCatalog>();
+    const list = vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce({ models: [{ id: "A/new", provider: "A" }], authoritative: true });
+    const pinModels = vi.fn(noopPin);
+    const props = { models: { [engine]: "A/new" }, pinModels };
+    engines = [engineInfo(engine, true)];
+    await render(props);
+    engines = [engineInfo(engine, true, false)];
+    await render(props);
+    await act(async () => stale.resolve({
+      models: [{ id: "A/stale", provider: "A" }], authoritative: true,
+    }));
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(latest.pendingEngines[engine]).toBeUndefined();
+    engines = [engineInfo(engine, true)];
+    await render(props);
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(latest.catalogs[engine].models[0].id).toBe("A/new");
+  });
+
+  it.each([true, false])("旧探针不能清除手动刷新的等待状态或覆盖目录，旧请求先完成=%s", async oldFirst => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    const fresh = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockImplementation((_id, _ws, force) => force ? fresh.promise : old.promise);
+    const catalog = (id: string) => ({ models: [{ id, provider: "omp" }], authoritative: true } as EngineCatalog);
+    const pinModels = vi.fn(noopPin);
+    await render({ models: { omp: "new" }, pinModels, workspacePath: "/local" });
+    await act(async () => { void latest.refresh(); });
+    if (oldFirst) {
+      await act(async () => old.resolve(catalog("old")));
+      expect(latest.pendingEngines.omp).toBe(true);
+    }
+    await act(async () => fresh.resolve(catalog("new")));
+    if (!oldFirst) await act(async () => old.resolve(catalog("old")));
+    expect(latest.catalogs.omp.models[0].id).toBe("new");
+    expect(latest.pendingEngines.omp).toBeUndefined();
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
+  it("关闭面板后，等待配置读取的旧刷新不会启动新探测", async () => {
+    await show([engineInfo("omp", true)], "/local");
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    vi.mocked(ipc.listEngineModels).mockClear();
+    const refresh = latest.refresh;
+    let pending!: Promise<void>;
+    await act(async () => { pending = refresh(); });
+    await act(async () => root.render(null));
+    config.resolve({} as CliConfig);
+    await pending;
+    expect(ipc.listEngineModels).not.toHaveBeenCalled();
+  });
+
+  it("引擎已停用时不再发出排队中的刷新，也不采纳过期结果", async () => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    vi.mocked(ipc.listEngineModels).mockReturnValueOnce(old.promise);
+    const pinModels = vi.fn(noopPin);
+    const props = { models: { omp: "user" }, pinModels };
+    await render(props);
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    let pending!: Promise<void>;
+    await act(async () => { pending = latest.refresh(); });
+    engines = [engineInfo("omp", true, false)];
+    await render(props);
+    await act(async () => {
+      old.resolve({ models: [{ id: "stale" }], authoritative: true } as EngineCatalog);
+      config.resolve({} as CliConfig);
+      await pending;
+    });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(1);
+    expect(latest.pendingEngines.omp).toBeUndefined();
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
   it("刷新模型全局生效:本地工作区共用一份目录,刷新后切到别的工作区也是新目录", async () => {
     vi.mocked(ipc.listEngineModels).mockResolvedValue({
       models: [{ id: "stale-m", provider: "pi" }],

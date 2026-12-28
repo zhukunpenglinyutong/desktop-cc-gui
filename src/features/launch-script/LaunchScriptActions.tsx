@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useSyncExternalStore, useState } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Play from "lucide-react/dist/esm/icons/play";
 import { Button } from "@/components/base/buttons/button";
@@ -26,25 +26,10 @@ const RUN_BUTTON_CLASSES = cx(
   "focus-visible:ring-2 focus-visible:ring-border-focus-ring",
 );
 
-/**
- * Header cluster for per-workspace startup scripts, ported from the legacy
- * app's LaunchScriptButton: the primary script gets a play button (click to
- * run, right-click to edit), labelled scripts render as labelled pills, and the
- * dialog edits the primary script with an expandable "new script" section.
- * `index: null` edits the not-yet-created first script.
- */
-export function LaunchScriptActions({ workspacePath }: { workspacePath: string }) {
-  const { t } = useTranslation();
+function useWorkspaceScripts(workspacePath: string) {
   const [entries, setEntries] = useState<LaunchScriptEntry[]>(() =>
     readLaunchScripts(workspacePath),
   );
-  const [editIndex, setEditIndex] = useState<number | null | false>(false);
-  const [showNew, setShowNew] = useState(false);
-  const [draftLabel, setDraftLabel] = useState("");
-  const [draftScript, setDraftScript] = useState("");
-  const [newLabel, setNewLabel] = useState("");
-  const [newScript, setNewScript] = useState("");
-  const [error, setError] = useState<string | null>(null);
 
   // Workspace switch resets this cluster wholesale: the header mounts it
   // with key={workspacePath}, so the useState initializer above reloads
@@ -57,55 +42,62 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
     [workspacePath],
   );
 
+  const reload = useCallback(() => {
+    const stored = readLaunchScripts(workspacePath);
+    setEntries(stored);
+    return stored;
+  }, [workspacePath]);
+
+  return { entries, persist, reload };
+}
+
+function useLaunchEditor(workspacePath: string) {
+  const { entries, persist, reload } = useWorkspaceScripts(workspacePath);
+  const [editIndex, setEditIndex] = useState<number | null | false>(false);
+  const [showNew, setShowNew] = useState(false);
+  const [draftLabel, setDraftLabel] = useState("");
+  const [draftScript, setDraftScript] = useState("");
+  const [newLabel, setNewLabel] = useState("");
+  const [newScript, setNewScript] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const intent = useRef(0);
   const dialogOpen = editIndex !== false;
 
   const openEditor = useCallback(
-    (index: number | null) => {
-      // Read from storage (not render state) so the 更多 menu's editor request
-      // can call this without depending on a possibly stale closure.
-      const stored = readLaunchScripts(workspacePath);
+    (index: number | null, message: string | null = null) => {
+      intent.current += 1;
+      // Refresh the whole list used for saving, including any other entries
+      // added after the header mounted.
+      const stored = reload();
       const entry = index === null ? null : stored[index];
       setDraftLabel(entry?.label ?? "");
       setDraftScript(entry?.script ?? "");
       setNewLabel("");
       setNewScript("");
       setShowNew(false);
-      setError(null);
-      setEditIndex(index);
+      setError(message);
+      setEditIndex(entry ? index : null);
     },
-    [workspacePath],
+    [reload],
   );
-
-  // Pin state lives in the open-app cluster's storage so the 更多 menu's
-  // checkbox controls this cluster's visibility across components.
-  const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
-  const pinned = pinnedIds.includes(LAUNCH_SCRIPT_ACTION_ID);
 
   // The 更多 menu's 启动脚本 row asks this cluster to open its editor; the
   // dialog stays reachable even while the header buttons are unpinned.
   useEffect(() => {
-    return onLaunchScriptEditorRequest(() => {
-      openEditor(readLaunchScripts(workspacePath).length > 0 ? 0 : null);
-    });
-  }, [workspacePath, openEditor]);
+    const unsubscribe = onLaunchScriptEditorRequest(() => openEditor(0));
+    return () => {
+      intent.current += 1;
+      unsubscribe();
+    };
+  }, [openEditor]);
 
   const closeDialog = useCallback(() => {
+    intent.current += 1;
     setEditIndex(false);
     setShowNew(false);
     setError(null);
   }, []);
-
-  const runEntry = useCallback(
-    (entry: LaunchScriptEntry, index: number) => {
-      setError(null);
-      void runLaunchScript(workspacePath, entry.script).catch((e: unknown) => {
-        // Surface the failure in the editor so a rejected run is never silent.
-        setError(t("launchScript.runFailed", { message: String(e) }));
-        openEditor(index);
-      });
-    },
-    [workspacePath, t, openEditor],
-  );
 
   const saveEdit = useCallback(() => {
     if (editIndex === false) return;
@@ -129,121 +121,169 @@ export function LaunchScriptActions({ workspacePath }: { workspacePath: string }
     closeDialog();
   }, [entries, newLabel, newScript, persist, closeDialog]);
 
+  return {
+    entries, openEditor, closeDialog, dialogOpen, intent, error, setError,
+    showNew, setShowNew, draftLabel, setDraftLabel, draftScript, setDraftScript,
+    newLabel, setNewLabel, newScript, setNewScript, saveEdit, createNew,
+  };
+}
+
+type LaunchEditor = ReturnType<typeof useLaunchEditor>;
+
+function LaunchButtons({ workspacePath, editor }: { workspacePath: string; editor: LaunchEditor }) {
+  const { t } = useTranslation();
+  const { entries, openEditor, intent, setError } = editor;
+  const runEntry = (entry: LaunchScriptEntry, index: number) => {
+    const request = ++intent.current;
+    setError(null);
+    void runLaunchScript(workspacePath, entry.script).catch((error: unknown) => {
+      // A newer run or a user-opened draft owns the editor by now.
+      if (intent.current !== request) return;
+      openEditor(index, t("launchScript.runFailed", { message: String(error) }));
+    });
+  };
+
   const primary = entries[0] ?? null;
   const primaryLabel = primary ? t("launchScript.run") : t("launchScript.set");
 
   return (
-    <div className="flex items-center gap-0.5">
-      {pinned && (
-        <>
-          <button
-            type="button"
-            title={primary ? `${primary.label || primaryLabel}: ${primary.script}` : primaryLabel}
-            aria-label={primaryLabel}
-            onClick={() => (primary ? runEntry(primary, 0) : openEditor(null))}
-            onContextMenu={(event) => {
-              event.preventDefault();
-              openEditor(primary ? 0 : null);
-            }}
-            className={cx(RUN_BUTTON_CLASSES, primary?.label ? "gap-1 px-2" : "w-7")}
-          >
-            <Play className={primary?.label ? "size-3.5" : "size-4"} aria-hidden />
-            {primary?.label && (
-              <span className="max-w-24 truncate text-caption-1-medium">{primary.label}</span>
-            )}
-          </button>
-          {entries.slice(1).map((entry, index) => (
-            <button
-              key={entry.id}
-              type="button"
-              title={entry.script}
-              aria-label={entry.label || entry.script}
-              onClick={() => runEntry(entry, index + 1)}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                openEditor(index + 1);
-              }}
-              className={cx(RUN_BUTTON_CLASSES, "gap-1 px-2")}
-            >
-              <Play className="size-3.5" aria-hidden />
-              <span className="max-w-24 truncate text-caption-1-medium">
-                {entry.label || entry.script}
-              </span>
-            </button>
-          ))}
-        </>
-      )}
-      {dialogOpen && (
-        <ModalShell
-          onClose={closeDialog}
-          label={t("launchScript.title")}
-          className="w-[420px] max-w-[calc(100vw-32px)]"
+    <>
+      <button
+        type="button"
+        title={primary ? `${primary.label || primaryLabel}: ${primary.script}` : primaryLabel}
+        aria-label={primaryLabel}
+        onClick={() => (primary ? runEntry(primary, 0) : openEditor(null))}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          openEditor(primary ? 0 : null);
+        }}
+        className={cx(RUN_BUTTON_CLASSES, primary?.label ? "gap-1 px-2" : "w-7")}
+      >
+        <Play className={primary?.label ? "size-3.5" : "size-4"} aria-hidden />
+        {primary?.label && (
+          <span className="max-w-24 truncate text-caption-1-medium">{primary.label}</span>
+        )}
+      </button>
+      {entries.slice(1).map((entry, index) => (
+        <button
+          key={entry.id}
+          type="button"
+          title={entry.script}
+          aria-label={entry.label || entry.script}
+          onClick={() => runEntry(entry, index + 1)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            openEditor(index + 1);
+          }}
+          className={cx(RUN_BUTTON_CLASSES, "gap-1 px-2")}
         >
-          <div className="flex flex-col gap-3">
-            <p className="text-title-3-medium text-text-primary">{t("launchScript.title")}</p>
+          <Play className="size-3.5" aria-hidden />
+          <span className="max-w-24 truncate text-caption-1-medium">
+            {entry.label || entry.script}
+          </span>
+        </button>
+      ))}
+    </>
+  );
+}
+
+function LaunchEditorDialog({ editor }: { editor: LaunchEditor }) {
+  const { t } = useTranslation();
+  const {
+    closeDialog, error, showNew, setShowNew, draftLabel, setDraftLabel, draftScript, setDraftScript,
+    newLabel, setNewLabel, newScript, setNewScript, saveEdit, createNew,
+  } = editor;
+  return (
+    <ModalShell
+      onClose={closeDialog}
+      label={t("launchScript.title")}
+      className="w-[420px] max-w-[calc(100vw-32px)]"
+    >
+      <div className="flex flex-col gap-3">
+        <p className="text-title-3-medium text-text-primary">{t("launchScript.title")}</p>
+        <Input
+          label={t("launchScript.label")}
+          value={draftLabel}
+          onChange={setDraftLabel}
+          size="small"
+        />
+        <TextArea
+          autoFocus
+          mono
+          rows={5}
+          placeholder={t("launchScript.placeholder")}
+          hint={t("launchScript.hint")}
+          value={draftScript}
+          onChange={setDraftScript}
+        />
+        {error && <p className="text-caption-1-medium text-text-error-primary">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <Button variant="secondary" size="small" onClick={closeDialog}>
+            {t("common.cancel")}
+          </Button>
+          <Button variant="secondary" size="small" onClick={() => setShowNew(true)}>
+            {t("launchScript.new")}
+          </Button>
+          <Button variant="primary" size="small" onClick={saveEdit}>
+            {t("common.save")}
+          </Button>
+        </div>
+        {showNew && (
+          <div className="flex flex-col gap-3 border-t border-separator-border pt-3">
+            <p className="text-body-medium text-text-primary">
+              {t("launchScript.newTitle")}
+            </p>
             <Input
               label={t("launchScript.label")}
-              value={draftLabel}
-              onChange={setDraftLabel}
+              value={newLabel}
+              onChange={setNewLabel}
               size="small"
             />
             <TextArea
-              autoFocus
               mono
-              rows={5}
+              rows={4}
               placeholder={t("launchScript.placeholder")}
-              hint={t("launchScript.hint")}
-              value={draftScript}
-              onChange={setDraftScript}
+              value={newScript}
+              onChange={setNewScript}
             />
-            {error && <p className="text-caption-1-medium text-text-error-primary">{error}</p>}
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" size="small" onClick={closeDialog}>
+              <Button variant="secondary" size="small" onClick={() => setShowNew(false)}>
                 {t("common.cancel")}
               </Button>
-              <Button variant="secondary" size="small" onClick={() => setShowNew(true)}>
-                {t("launchScript.new")}
-              </Button>
-              <Button variant="primary" size="small" onClick={saveEdit}>
-                {t("common.save")}
+              <Button
+                variant="primary"
+                size="small"
+                onClick={createNew}
+                disabled={!newScript.trim()}
+              >
+                {t("common.create")}
               </Button>
             </div>
-            {showNew && (
-              <div className="flex flex-col gap-3 border-t border-separator-border pt-3">
-                <p className="text-body-medium text-text-primary">
-                  {t("launchScript.newTitle")}
-                </p>
-                <Input
-                  label={t("launchScript.label")}
-                  value={newLabel}
-                  onChange={setNewLabel}
-                  size="small"
-                />
-                <TextArea
-                  mono
-                  rows={4}
-                  placeholder={t("launchScript.placeholder")}
-                  value={newScript}
-                  onChange={setNewScript}
-                />
-                <div className="flex justify-end gap-2">
-                  <Button variant="secondary" size="small" onClick={() => setShowNew(false)}>
-                    {t("common.cancel")}
-                  </Button>
-                  <Button
-                    variant="primary"
-                    size="small"
-                    onClick={createNew}
-                    disabled={!newScript.trim()}
-                  >
-                    {t("common.create")}
-                  </Button>
-                </div>
-              </div>
-            )}
           </div>
-        </ModalShell>
-      )}
+        )}
+      </div>
+    </ModalShell>
+  );
+}
+
+/**
+ * Header cluster for per-workspace startup scripts, ported from the legacy
+ * app's LaunchScriptButton: the primary script gets a play button (click to
+ * run, right-click to edit), labelled scripts render as labelled pills, and the
+ * dialog edits the primary script with an expandable "new script" section.
+ * `index: null` edits the not-yet-created first script.
+ */
+export function LaunchScriptActions({ workspacePath }: { workspacePath: string }) {
+  const editor = useLaunchEditor(workspacePath);
+  // Pin state lives in the open-app cluster's storage so the 更多 menu's
+  // checkbox controls this cluster's visibility across components.
+  const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
+  const pinned = pinnedIds.includes(LAUNCH_SCRIPT_ACTION_ID);
+
+  return (
+    <div className="flex items-center gap-0.5">
+      {pinned && <LaunchButtons workspacePath={workspacePath} editor={editor} />}
+      {editor.dialogOpen && <LaunchEditorDialog editor={editor} />}
     </div>
   );
 }

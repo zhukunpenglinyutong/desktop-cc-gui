@@ -1,0 +1,4 @@
+{"type":"response_item","timestamp":"2026-12-01T12:00:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"auditquestion"}]}}
+{"type":"response_item","timestamp":"2026-12-01T12:00:00Z","payload":{"type":"function_call","name":"auditpainttool","call_id":"c1","arguments":"{\"size\":12}"}}
+{"type":"response_item","timestamp":"2026-12-01T12:00:00Z","payload":{"type":"function_call_output","call_id":"c1","output":"success"}}
+{"type":"response_item","timestamp":"2026-12-01T12:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"auditfinalword"}]}}

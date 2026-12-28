@@ -1,3 +1,4 @@
+import { updateSettings } from "./settings-write";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
@@ -183,9 +184,7 @@ function useDshSettings() {
 
   const save = useCallback(async (patch: Partial<AppSettings>) => {
     try {
-      const latest = await ipc.getAppSettings();
-      const next = { ...latest, ...patch };
-      await ipc.updateAppSettings(next);
+      const next = await updateSettings(() => patch);
       setSettings(next);
       setSaveError(null);
     } catch (e) {

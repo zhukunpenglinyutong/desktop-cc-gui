@@ -3,7 +3,7 @@ import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-
 import { ipc, type Message } from "@/lib/ipc";
 import { selectActiveMonitorStatuses } from "../active-monitor";
 import type { ChatStore } from "./types";
-import { EMPTY_SESSION, runRouting } from "./stream";
+import { EMPTY_SESSION, runRouting, stoppingRuns } from "./stream";
 import * as notifications from "@/lib/notifications";
 import i18n from "@/lib/i18n";
 
@@ -251,6 +251,40 @@ describe("engine-events notifications", () => {
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["CCGUI_OPENCODE_RECEIPT_LOST: timeout", "chat.opencodeReceiptLost"],
+    ["CCGUI_OPENCODE_STOP_UNCONFIRMED", "chat.opencodeStopUnconfirmed"],
+  ] as const)("shows the OpenCode delivery outcome for %s", (data, key) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error", data,
+    }], deps);
+    const message = i18n.t(key, { detail: "timeout" });
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message, deliveryUncertain: true });
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("preserves the unconfirmed OpenCode stop during IPC without changing a newer send", () => {
+    const { state, deps } = createDeps(true);
+    const session = state.bySession[KEY];
+    const event = {
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error" as const,
+      data: "CCGUI_OPENCODE_STOP_UNCONFIRMED",
+    };
+    stoppingRuns.add("r-1");
+    try {
+      session.streaming = false;
+      handleEngineEvents([event], deps);
+      expect(state.bySession[KEY].error).toBe(i18n.t("chat.opencodeStopUnconfirmed"));
+      state.bySession[KEY] = { ...session, streaming: true, interrupted: false, error: null };
+      handleEngineEvents([event], deps);
+      expect(state.bySession[KEY]).toMatchObject({ streaming: true, error: null });
+      expect(deps.drainQueue).not.toHaveBeenCalled();
+    } finally {
+      stoppingRuns.delete("r-1");
+    }
+  });
+
   it("settles and localizes a failed OpenCode permission reply, preserving the cause", () => {
     const { state, deps } = createDeps();
     const detail = "HTTP 500";
@@ -274,6 +308,18 @@ describe("engine-events notifications", () => {
     expect(message).toContain("Codex");
     expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+  });
+
+  it.each([
+    ["CCGUI_CODEX_CLI_NOT_FOUND: program not found", "未检测到 Codex CLI"],
+    ["failed to spawn codex app-server: permission denied", "permission denied"],
+  ])("explains Codex launch errors (%s)", (data, expected) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error", data,
+    }], deps);
+    expect(state.bySession[KEY].error).toContain(expected);
+    expect(state.bySession[KEY].error).toContain("CLI 管理");
   });
 
   it("localizes Qoder login and unsafe model errors before displaying them", () => {

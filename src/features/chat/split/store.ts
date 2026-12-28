@@ -97,24 +97,11 @@ function persist(state: SplitState): void {
   );
 }
 
-export const useSplitStore = create<SplitStore>((set, get) => {
-  /** 统一的写入口：只在真的变化时落盘（拖动分隔条会高频调用）。 */
-  const commit = (next: Partial<SplitState>) => {
-    const before = get();
-    const root = next.root !== undefined ? next.root : before.root;
-    const focusedPaneId =
-      next.focusedPaneId !== undefined ? next.focusedPaneId : before.focusedPaneId;
-    if (root === before.root && focusedPaneId === before.focusedPaneId) return;
-    set({ root, focusedPaneId });
-    persist({ root, focusedPaneId });
-  };
-
-  const focusHold = (paneId: string) => commit({ focusedPaneId: paneId });
-
-  /** 分屏开启后新格子要跟全局 active 对齐（见 reconcileLayout）。 */
+function createDropActions(
+  get: () => SplitStore,
+  commit: (next: Partial<SplitState>) => void,
+): Pick<SplitActions, "dropPane" | "dropSession"> {
   return {
-    ...readPersisted(),
-
     dropSession: (targetPaneId, zone, session) => {
       const { root } = get();
       const sessionKeyValue = keyOf(session);
@@ -155,7 +142,7 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       if (sourcePaneId) {
         // 已在某个格子里：整格搬过来（同格自身落边是空操作）。
         if (sourcePaneId === targetPaneId) {
-          focusHold(targetPaneId);
+          commit({ focusedPaneId: targetPaneId });
           return;
         }
         const moved = movePane(root, sourcePaneId, targetPaneId, zone);
@@ -183,6 +170,25 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       commit({ root: moved, focusedPaneId: sourcePaneId });
       activateSession(findPane(moved, sourcePaneId)?.session ?? null);
     },
+  };
+}
+
+export const useSplitStore = create<SplitStore>((set, get) => {
+  /** 统一的写入口：只在真的变化时落盘（拖动分隔条会高频调用）。 */
+  const commit = (next: Partial<SplitState>) => {
+    const before = get();
+    const root = next.root !== undefined ? next.root : before.root;
+    const focusedPaneId =
+      next.focusedPaneId !== undefined ? next.focusedPaneId : before.focusedPaneId;
+    if (root === before.root && focusedPaneId === before.focusedPaneId) return;
+    set({ root, focusedPaneId });
+    persist({ root, focusedPaneId });
+  };
+
+  /** 分屏开启后新格子要跟全局 active 对齐（见 reconcileLayout）。 */
+  return {
+    ...readPersisted(),
+    ...createDropActions(get, commit),
 
     splitPane: (paneId, direction) => {
       const { root } = get();
@@ -224,7 +230,7 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       const { root } = get();
       const pane = findPane(root, paneId);
       if (!pane) return;
-      focusHold(paneId);
+      commit({ focusedPaneId: paneId });
       activateSession(pane.session);
     },
 
