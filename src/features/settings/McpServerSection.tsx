@@ -37,21 +37,53 @@ export function McpServerSection() {
   return <McpServerPane />;
 }
 
-function McpServerPane() {
+function ServerStatus({ server }: { server: ReturnType<typeof useMcpServer> }) {
   const { t } = useTranslation();
-  const server = useMcpServer();
-  const pluginTools = useRegistry(mcpToolRegistry);
-  const [confirmingRotate, setConfirmingRotate] = useState(false);
   const info = server.info;
   const error = server.error ?? (info && !info.running && info.startError ? startErrorText(info.startError, t) : null);
   return (
-    <div className="flex w-full flex-col gap-2">
+    <>
       <p className="px-3 text-body-2-regular text-text-secondary">{t("settings.mcpServerIntro")}</p>
       {error && (
         <p role="alert" className="px-3 text-body-regular text-text-error-primary">
           {t("common.error")}: {error}
         </p>
       )}
+    </>
+  );
+}
+
+function ServerTools() {
+  const { t } = useTranslation();
+  const pluginTools = useRegistry(mcpToolRegistry);
+  return (
+    <>
+      <SettingsSectionLabel className="pt-2">{t("settings.mcpServerTools")}</SettingsSectionLabel>
+      <SettingsCard>
+        {TOOLS.map((tool) => (
+          <ToolRow key={tool} name={tool} description={t(`settings.mcpServerTool.${tool}`)} />
+        ))}
+        {pluginTools.map((tool) => (
+          <ToolRow
+            key={tool.id}
+            name={tool.name}
+            description={tool.description}
+            source={t("settings.mcpServerToolFromPlugin", { name: tool.pluginName })}
+          />
+        ))}
+      </SettingsCard>
+    </>
+  );
+}
+
+function McpServerPane() {
+  const { t } = useTranslation();
+  const server = useMcpServer();
+  const [confirmingRotate, setConfirmingRotate] = useState(false);
+  const info = server.info;
+  return (
+    <div className="flex w-full flex-col gap-2">
+      <ServerStatus server={server} />
       <SettingsCard>
         <SettingsRow label={t("settings.mcpServerEnable")} description={t("settings.mcpServerEnableDesc")}>
           <Switch
@@ -92,20 +124,7 @@ function McpServerPane() {
       </SettingsCard>
       {info?.running && (
         <>
-          <SettingsSectionLabel className="pt-2">{t("settings.mcpServerTools")}</SettingsSectionLabel>
-          <SettingsCard>
-            {TOOLS.map((tool) => (
-              <ToolRow key={tool} name={tool} description={t(`settings.mcpServerTool.${tool}`)} />
-            ))}
-            {pluginTools.map((tool) => (
-              <ToolRow
-                key={tool.id}
-                name={tool.name}
-                description={tool.description}
-                source={t("settings.mcpServerToolFromPlugin", { name: tool.pluginName })}
-              />
-            ))}
-          </SettingsCard>
+          <ServerTools />
           <SettingsSectionLabel className="pt-2">{t("settings.mcpServerClients")}</SettingsSectionLabel>
           <SettingsCard>
             {info.clients.length === 0 ? (

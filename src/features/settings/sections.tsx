@@ -23,7 +23,7 @@ import i18n from "@/lib/i18n";
 import type { SettingsNavItem } from "@/components/application/settings/settings-shell";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
-import { settingsRegistry } from "@ccgui/plugin-sdk";
+import { settingsRegistry, type SettingsSectionDef } from "@ccgui/plugin-sdk";
 import { cx } from "@/utils/cx";
 import { GeneralSection } from "./GeneralSection";
 import { McpServerSection } from "./McpServerSection";
@@ -70,81 +70,35 @@ const engineNavIcon = (engine: EngineId): SettingsNavItem["icon"] => {
   return EngineNavIcon;
 };
 
-settingsRegistry.register({
-  id: "general",
-  key: "general",
-  label: () => i18n.t("settings.general"),
-  icon: Settings,
-  group: "system",
-  order: 0,
-  component: GeneralSection,
-});
-// 页面内部的搜索行索引（settings-search.ts）：跟页面一起注册。覆盖了哪些页
-// 在 builtin-search.ts 里一眼能看全（每页一段）。
+function registerPage(
+  key: string,
+  group: SettingsSectionDef["group"],
+  order: number,
+  icon: SettingsSectionDef["icon"],
+  component: ComponentType,
+  labelKey = `settings.${key}`,
+) {
+  settingsRegistry.register({
+    id: key,
+    key,
+    label: () => i18n.t(labelKey),
+    icon,
+    group,
+    order,
+    component,
+  });
+}
+
+registerPage("general", "system", 0, Settings, GeneralSection);
 registerSettingsSearchEntries(builtinSearchEntries);
-settingsRegistry.register({
-  id: "proxy",
-  key: "proxy",
-  label: () => i18n.t("settings.proxy"),
-  icon: Globe,
-  group: "system",
-  order: 5,
-  component: ProxySection,
-});
-settingsRegistry.register({
-  id: "workspaces",
-  key: "workspaces",
-  label: () => i18n.t("settings.workspaces"),
-  icon: FolderSymlink,
-  group: "workspace",
-  order: 0,
-  component: WorkspacesSection,
-});
-settingsRegistry.register({
-  id: "archivedSessions",
-  key: "archivedSessions",
-  label: () => i18n.t("settings.archivedSessions"),
-  icon: Archive,
-  group: "workspace",
-  order: 1,
-  component: ArchivedSessionsSection,
-});
-settingsRegistry.register({
-  id: "agents",
-  key: "agents",
-  label: () => i18n.t("settings.agents"),
-  icon: Bot,
-  group: "system",
-  order: 3,
-  component: BotsPane,
-});
-settingsRegistry.register({
-  id: "prompts",
-  key: "prompts",
-  label: () => i18n.t("settings.prompts"),
-  icon: FileText,
-  group: "system",
-  order: 4,
-  component: PromptsPane,
-});
-settingsRegistry.register({
-  id: "webAccess",
-  key: "webAccess",
-  label: () => i18n.t("settings.webAccess"),
-  icon: Smartphone,
-  group: "system",
-  order: 1,
-  component: WebAccessSection,
-});
-settingsRegistry.register({
-  id: "shortcuts",
-  key: "shortcuts",
-  label: () => i18n.t("shortcuts.sectionTitle"),
-  icon: Keyboard,
-  group: "system",
-  order: 2,
-  component: ShortcutsSection,
-});
+registerPage("proxy", "system", 5, Globe, ProxySection);
+registerPage("workspaces", "workspace", 0, FolderSymlink, WorkspacesSection);
+registerPage("archivedSessions", "workspace", 1, Archive, ArchivedSessionsSection);
+registerPage("agents", "system", 3, Bot, BotsPane);
+registerPage("prompts", "system", 4, FileText, PromptsPane);
+registerPage("webAccess", "system", 1, Smartphone, WebAccessSection);
+registerPage("shortcuts", "system", 2, Keyboard, ShortcutsSection, "shortcuts.sectionTitle");
+
 /**
  * Capability pages (Skills / MCP) load lazily: opening ordinary settings must
  * not scan skill directories, touch the network or read MCP config files.
@@ -187,99 +141,20 @@ const LazyMcpSection = lazySection(() =>
 //   })),
 // );
 
-settingsRegistry.register({
-  id: "skills",
-  key: "skills",
-  label: () => i18n.t("settings.skills"),
-  icon: Sparkles,
-  group: "capabilities",
-  order: 0,
-  component: LazySkillsSection,
-});
-settingsRegistry.register({
-  id: "mcp",
-  key: "mcp",
-  label: () => i18n.t("settings.mcp"),
-  icon: Plug,
-  group: "capabilities",
-  order: 1,
-  component: LazyMcpSection,
-});
-settingsRegistry.register({
-  id: "mcpServer",
-  key: "mcpServer",
-  label: () => i18n.t("settings.mcpServer"),
-  icon: Cable,
-  group: "capabilities",
-  order: 3,
-  component: McpServerSection,
-});
+registerPage("skills", "capabilities", 0, Sparkles, LazySkillsSection);
+registerPage("mcp", "capabilities", 1, Plug, LazyMcpSection);
+registerPage("mcpServer", "capabilities", 3, Cable, McpServerSection);
 // 电脑操控入口：暂时隐藏，恢复时取消注释。
-// settingsRegistry.register({
-//   id: "computerUse",
-//   key: "computerUse",
-//   label: () => i18n.t("settings.computerUse"),
-//   icon: MousePointer2,
-//   group: "capabilities",
-//   order: 2,
-//   component: LazyComputerUseSection,
-// });
-// 插件中心「翻译」用哪个引擎/模型：宿主自己的页面，放在「插件」分组最前，
-// 插件注册的设置页排在它后面（插件页 order 从 0 起）。
-settingsRegistry.register({
-  id: TRANSLATION_SETTINGS_PAGE,
-  key: TRANSLATION_SETTINGS_PAGE,
-  label: () => i18n.t("settings.pluginTranslation"),
-  icon: Languages,
-  group: "plugins",
-  order: -1,
-  component: PluginTranslationSection,
-});
-settingsRegistry.register({
-  id: "pet",
-  key: "pet",
-  label: () => i18n.t("settings.pet"),
-  icon: PawPrint,
-  group: "misc",
-  order: 4,
-  component: PetSection,
-});
-settingsRegistry.register({
-  id: "update",
-  key: "update",
-  label: () => i18n.t("settings.checkUpdates"),
-  icon: RefreshCw,
-  group: "misc",
-  order: 1,
-  component: UpdateSection,
-});
-settingsRegistry.register({
-  id: "about",
-  key: "about",
-  label: () => i18n.t("settings.about"),
-  icon: Info,
-  group: "misc",
-  order: 2,
-  component: AboutSection,
-});
-settingsRegistry.register({
-  id: "diagnostics",
-  key: "diagnostics",
-  label: () => i18n.t("diagnostics.title"),
-  icon: Activity,
-  group: "misc",
-  order: 3,
-  component: PerformanceDiagnosticsSection,
-});
-settingsRegistry.register({
-  id: "betaFeatures",
-  key: "betaFeatures",
-  label: () => i18n.t("settings.betaFeatures"),
-  icon: FlaskConical,
-  group: "misc",
-  order: 0,
-  component: BetaFeaturesSection,
-});
+// registerPage("computerUse", "capabilities", 2, MousePointer2, LazyComputerUseSection);
+
+// 宿主翻译设置在插件注册的设置页（order 从 0 起）之前。
+registerPage(TRANSLATION_SETTINGS_PAGE, "plugins", -1, Languages, PluginTranslationSection);
+registerPage("pet", "misc", 4, PawPrint, PetSection);
+registerPage("update", "misc", 1, RefreshCw, UpdateSection, "settings.checkUpdates");
+registerPage("about", "misc", 2, Info, AboutSection);
+registerPage("diagnostics", "misc", 3, Activity, PerformanceDiagnosticsSection, "diagnostics.title");
+registerPage("betaFeatures", "misc", 0, FlaskConical, BetaFeaturesSection);
+
 ENGINE_IDS.forEach((engine, index) => {
   settingsRegistry.register({
     id: `cli:${engine}`,

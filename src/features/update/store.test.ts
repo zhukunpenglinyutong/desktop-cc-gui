@@ -12,7 +12,8 @@ vi.mock("@tauri-apps/plugin-updater", () => ({
 
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: vi.fn() }));
 vi.mock("@/lib/transport", () => ({ isWeb: false }));
-vi.mock("@/lib/platform", () => ({ getAppVersion: async () => "1.0.5" }));
+const version = vi.fn(async () => "1.0.5");
+vi.mock("@/lib/platform", () => ({ getAppVersion: () => version() }));
 
 // vi.mock calls above are hoisted, so this static import sees the mocks.
 import { useReleaseNotesTabStore } from "./notes-tab";
@@ -162,5 +163,79 @@ describe("release-notes tab", () => {
       active: false,
       unreadVersion: undefined,
     });
+  });
+});
+
+describe("update handle ownership", () => {
+  beforeEach(() => {
+    useUpdateStore.getState().dismiss();
+    reset();
+  });
+
+  it("a late version read cannot take the new check's handle", async () => {
+    const hold = Promise.withResolvers<string>();
+    const reached = Promise.withResolvers<void>();
+    version.mockImplementationOnce(() => {
+      reached.resolve();
+      return hold.promise;
+    });
+    const stale = { version: "1.0.8", close: vi.fn() };
+    const latest = { version: "1.0.9", close: vi.fn() };
+    checkMock.mockResolvedValueOnce(stale).mockResolvedValueOnce(latest);
+    const first = useUpdateStore.getState().checkForUpdates();
+    await reached.promise;
+    await useUpdateStore.getState().checkForUpdates();
+    hold.resolve("1.0.5");
+    await first;
+    expect(useUpdateStore.getState().version).toBe("1.0.9");
+    expect(stale.close).toHaveBeenCalledTimes(1);
+    expect(latest.close).not.toHaveBeenCalled();
+    useUpdateStore.getState().dismiss();
+    expect(latest.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases a handle that arrives after timeout without opening a tab", async () => {
+    vi.useFakeTimers();
+    try {
+      const late = Promise.withResolvers<unknown>();
+      checkMock.mockReturnValue(late.promise);
+      const request = useUpdateStore.getState().checkForUpdates({ interactive: true });
+      await vi.advanceTimersByTimeAsync(16_000);
+      await request;
+      const close = vi.fn();
+      late.resolve({ version: "1.0.9", close });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(useUpdateStore.getState().stage).toBe("error");
+      expect(useReleaseNotesTabStore.getState().open).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("holds the handle until install completes and drops belated progress", async () => {
+    type Progress = (event: { event: "Progress"; data: { chunkLength: number } }) => void;
+    const hold = Promise.withResolvers<void>();
+    let report!: Progress;
+    const downloadAndInstall = vi.fn((fn: Progress) => {
+      report = fn;
+      return hold.promise;
+    });
+    const close = vi.fn();
+    checkMock.mockResolvedValue({ version: "1.0.9", close, downloadAndInstall });
+    const api = useUpdateStore.getState();
+    await api.checkForUpdates();
+    const first = api.startUpdate();
+    const second = api.startUpdate();
+    await api.checkForUpdates();
+    api.dismiss();
+    report({ event: "Progress", data: { chunkLength: 7 } });
+    hold.resolve();
+    await Promise.all([first, second]);
+    report({ event: "Progress", data: { chunkLength: 50 } });
+    expect(downloadAndInstall).toHaveBeenCalledTimes(1);
+    expect(checkMock).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+    expect(useUpdateStore.getState()).toMatchObject({ stage: "restarting", downloadedBytes: 7 });
   });
 });

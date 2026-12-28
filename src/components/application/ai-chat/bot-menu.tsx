@@ -111,20 +111,7 @@ const Row = memo(function Row({
   );
 });
 
-export function BotMenu({
-  query,
-  /** Horizontal offset (px) of the `#` caret inside the composer wrapper. */
-  left,
-  onSelect,
-  onClose,
-  menuRef,
-}: {
-  query: string;
-  left: number;
-  onSelect: (entry: BotMenuEntry) => void;
-  onClose: () => void;
-  menuRef?: MutableRefObject<BotMenuHandle | null>;
-}) {
+function useBotEntries(query: string) {
   const { t } = useTranslation();
   const bots = useBotStore((s) => s.bots);
   const builtInAgents = useBotStore((s) => s.builtInAgents);
@@ -187,6 +174,25 @@ export function BotMenu({
     push({ kind: "create", key: CREATE_NEW_BOT_ID, name: t("chat.agentCreate") }, null);
     return { items, groups };
   }, [bots, builtInAgents, builtInDivisions, query, t]);
+  return { items, groups, loaded };
+}
+
+export function BotMenu({
+  query,
+  /** Horizontal offset (px) of the `#` caret inside the composer wrapper. */
+  left,
+  onSelect,
+  onClose,
+  menuRef,
+}: {
+  query: string;
+  left: number;
+  onSelect: (entry: BotMenuEntry) => void;
+  onClose: () => void;
+  menuRef?: MutableRefObject<BotMenuHandle | null>;
+}) {
+  const { t } = useTranslation();
+  const { items, groups, loaded } = useBotEntries(query);
 
   const hasMatches = items.length > 1;
 

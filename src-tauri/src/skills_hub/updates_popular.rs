@@ -48,21 +48,27 @@ pub(super) fn cache_hit(
     }
 }
 
-/// upstream checkUpdates：候选 = `!trashedAt && repoOwner && repoName && sourceSignature`；
-/// 按 `"owner/name@branch".toLowerCase()` 分组并发 2 拉 tree；sig 为 null 不写 key。
-pub(super) async fn check_updates(force: bool) -> SkillResult<Value> {
-    let registry = read_registry();
-    let managed: Vec<Value> = registry
+struct UpdateGroup {
+    owner: String,
+    name: String,
+    branch: String,
+    skills: Vec<Value>,
+}
+
+fn update_candidates(registry: Registry) -> Vec<Value> {
+    registry
         .skills
-        .iter()
+        .into_iter()
         .filter(|skill| {
             trashed_at_of(skill).is_none()
                 && !js_string(skill.get("repoOwner")).is_empty()
                 && !js_string(skill.get("repoName")).is_empty()
                 && !js_string(skill.get("sourceSignature")).is_empty()
         })
-        .cloned()
-        .collect();
+        .collect()
+}
+
+fn update_fingerprint(managed: &[Value]) -> String {
     let mut fingerprint_parts: Vec<String> = managed
         .iter()
         .map(|skill| {
@@ -74,7 +80,88 @@ pub(super) async fn check_updates(force: bool) -> SkillResult<Value> {
         })
         .collect();
     fingerprint_parts.sort();
-    let fingerprint = fingerprint_parts.join("|");
+    fingerprint_parts.join("|")
+}
+
+fn group_updates(managed: Vec<Value>) -> Vec<UpdateGroup> {
+    // 按 repo 分组（保持插入序）。
+    let mut groups: Vec<UpdateGroup> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    for skill in managed {
+        let owner = js_string(skill.get("repoOwner"));
+        let name = js_string(skill.get("repoName"));
+        let branch = {
+            let branch = js_string(skill.get("repoBranch"));
+            if branch.is_empty() {
+                "main".to_string()
+            } else {
+                branch
+            }
+        };
+        let key = format!("{owner}/{name}@{branch}").to_lowercase();
+        let index = match group_index.get(&key) {
+            Some(&i) => i,
+            None => {
+                group_index.insert(key, groups.len());
+                groups.push(UpdateGroup {
+                    owner,
+                    name,
+                    branch,
+                    skills: Vec::new(),
+                });
+                groups.len() - 1
+            }
+        };
+        groups[index].skills.push(skill);
+    }
+    groups
+}
+
+async fn check_repo(
+    client: reqwest::Client,
+    group: UpdateGroup,
+) -> SkillResult<Vec<(String, bool)>> {
+    let UpdateGroup {
+        owner,
+        name,
+        branch,
+        skills,
+    } = group;
+    let tree = match get_repo_tree(&client, &owner, &name, &branch).await {
+        Ok((_, tree)) => tree,
+        Err(error) => {
+            if error.is_rate_limited() {
+                return Err(error);
+            }
+            // 非 RateLimit 失败静默跳过（该 repo 的 skills 不写 key）。
+            return Ok(Vec::new());
+        }
+    };
+    let mut updates: Vec<(String, bool)> = Vec::new();
+    for skill in &skills {
+        let source = {
+            let source_directory = js_string(skill.get("sourceDirectory"));
+            if source_directory.is_empty() {
+                js_string(skill.get("directory"))
+            } else {
+                source_directory
+            }
+        };
+        if let Some(signature) = source_signature_from_tree(&tree, &source) {
+            updates.push((
+                js_string(skill.get("id")),
+                signature != js_string(skill.get("sourceSignature")),
+            ));
+        }
+    }
+    Ok(updates)
+}
+
+/// upstream checkUpdates：候选 = `!trashedAt && repoOwner && repoName && sourceSignature`；
+/// 按 `"owner/name@branch".toLowerCase()` 分组并发 2 拉 tree；sig 为 null 不写 key。
+pub(super) async fn check_updates(force: bool) -> SkillResult<Value> {
+    let managed = update_candidates(read_registry());
+    let fingerprint = update_fingerprint(&managed);
 
     if !force {
         if let Some(cached) = read_json(&updates_cache_path()) {
@@ -93,71 +180,11 @@ pub(super) async fn check_updates(force: bool) -> SkillResult<Value> {
         }
     }
 
-    // 按 repo 分组（保持插入序）。
-    let mut groups: Vec<(String, String, String, Vec<Value>)> = Vec::new();
-    let mut group_index: HashMap<String, usize> = HashMap::new();
-    for skill in &managed {
-        let owner = js_string(skill.get("repoOwner"));
-        let name = js_string(skill.get("repoName"));
-        let branch = {
-            let branch = js_string(skill.get("repoBranch"));
-            if branch.is_empty() {
-                "main".to_string()
-            } else {
-                branch
-            }
-        };
-        let key = format!("{owner}/{name}@{branch}").to_lowercase();
-        let index = match group_index.get(&key) {
-            Some(&i) => i,
-            None => {
-                group_index.insert(key, groups.len());
-                groups.push((owner, name, branch, Vec::new()));
-                groups.len() - 1
-            }
-        };
-        groups[index].3.push(skill.clone());
-    }
-
+    let groups = group_updates(managed);
     let client = http_client()?;
-    let worker_client = client.clone();
-    let results = map_with_concurrency(
-        groups,
-        UPDATE_CHECK_CONCURRENCY,
-        move |(owner, name, branch, skills): (String, String, String, Vec<Value>)| {
-            let client = worker_client.clone();
-            async move {
-                let tree = match get_repo_tree(&client, &owner, &name, &branch).await {
-                    Ok((_, tree)) => tree,
-                    Err(error) => {
-                        if error.is_rate_limited() {
-                            return Err(error);
-                        }
-                        // 非 RateLimit 失败静默跳过（该 repo 的 skills 不写 key）。
-                        return Ok(Vec::new());
-                    }
-                };
-                let mut updates: Vec<(String, bool)> = Vec::new();
-                for skill in &skills {
-                    let source = {
-                        let source_directory = js_string(skill.get("sourceDirectory"));
-                        if source_directory.is_empty() {
-                            js_string(skill.get("directory"))
-                        } else {
-                            source_directory
-                        }
-                    };
-                    if let Some(signature) = source_signature_from_tree(&tree, &source) {
-                        updates.push((
-                            js_string(skill.get("id")),
-                            signature != js_string(skill.get("sourceSignature")),
-                        ));
-                    }
-                }
-                Ok(updates)
-            }
-        },
-    )
+    let results = map_with_concurrency(groups, UPDATE_CHECK_CONCURRENCY, move |group| {
+        check_repo(client.clone(), group)
+    })
     .await;
 
     let mut updates = Map::new();
@@ -282,66 +309,23 @@ pub(super) fn parse_search_entry(entry: &Value) -> Option<Value> {
     }))
 }
 
-/// upstream fetchPopularSkillsSh：12 个种子查询并发 4，按 key 小写合并保留 installs 大者，
-/// installs 降序，截 200 写缓存（6h TTL）。
-pub(super) async fn fetch_popular_skills_sh(force: bool, limit: f64) -> SkillResult<Value> {
-    let cap = {
-        let n = if limit == 0.0 || limit.is_nan() {
-            60.0
-        } else {
-            limit
-        };
-        n.min(200.0).max(1.0) as i64 as usize
-    };
-    if !force {
-        if let Some(cached) = read_json(&popular_cache_path()) {
-            let fresh = cached
-                .get("generatedAt")
-                .and_then(Value::as_f64)
-                .map(|generated_at| now_ms() as f64 - generated_at < POPULAR_CACHE_TTL_MS as f64)
-                .unwrap_or(false);
-            if fresh {
-                if let Some(skills) = cached.get("skills").and_then(Value::as_array) {
-                    let sliced: Vec<Value> = skills.iter().take(cap).cloned().collect();
-                    let generated_at = cached.get("generatedAt").cloned().unwrap_or(Value::Null);
-                    return Ok(
-                        json!({"skills": sliced, "cached": true, "generatedAt": generated_at}),
-                    );
-                }
-            }
-        }
+fn cached_popular(cap: usize) -> Option<Value> {
+    let cached = read_json(&popular_cache_path())?;
+    let fresh = cached
+        .get("generatedAt")
+        .and_then(Value::as_f64)
+        .map(|generated_at| now_ms() as f64 - generated_at < POPULAR_CACHE_TTL_MS as f64)
+        .unwrap_or(false);
+    if !fresh {
+        return None;
     }
-    let client = http_client()?;
-    let worker_client = client.clone();
-    let lists = map_with_concurrency(
-        POPULAR_SEED_QUERIES
-            .iter()
-            .map(|q| q.to_string())
-            .collect::<Vec<_>>(),
-        DISCOVER_CONCURRENCY,
-        move |q: String| {
-            let client = worker_client.clone();
-            async move {
-                match search_skills_sh(&client, &q, 30.0, 0.0).await {
-                    Ok(data) => Ok(data
-                        .get("skills")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()),
-                    Err(error) => {
-                        if error.is_rate_limited() {
-                            Err(error)
-                        } else {
-                            // 非 RateLimit 失败当空列表。
-                            Ok(Vec::new())
-                        }
-                    }
-                }
-            }
-        },
-    )
-    .await;
+    let skills = cached.get("skills")?.as_array()?;
+    let sliced: Vec<Value> = skills.iter().take(cap).cloned().collect();
+    let generated_at = cached.get("generatedAt").cloned().unwrap_or(Value::Null);
+    Some(json!({"skills": sliced, "cached": true, "generatedAt": generated_at}))
+}
 
+fn merge_popular(lists: Vec<SkillResult<Vec<Value>>>) -> SkillResult<Vec<Value>> {
     let mut index_of: HashMap<String, usize> = HashMap::new();
     let mut merged: Vec<Value> = Vec::new();
     for list in lists {
@@ -381,6 +365,57 @@ pub(super) async fn fetch_popular_skills_sh(force: bool, limit: f64) -> SkillRes
         bi.partial_cmp(&ai).unwrap_or(std::cmp::Ordering::Equal)
     });
     merged.truncate(200);
+    Ok(merged)
+}
+
+/// upstream fetchPopularSkillsSh：12 个种子查询并发 4，按 key 小写合并保留 installs 大者，
+/// installs 降序，截 200 写缓存（6h TTL）。
+pub(super) async fn fetch_popular_skills_sh(force: bool, limit: f64) -> SkillResult<Value> {
+    let cap = {
+        let n = if limit == 0.0 || limit.is_nan() {
+            60.0
+        } else {
+            limit
+        };
+        n.min(200.0).max(1.0) as i64 as usize
+    };
+    if !force {
+        if let Some(cached) = cached_popular(cap) {
+            return Ok(cached);
+        }
+    }
+    let client = http_client()?;
+    let worker_client = client.clone();
+    let lists = map_with_concurrency(
+        POPULAR_SEED_QUERIES
+            .iter()
+            .map(|q| q.to_string())
+            .collect::<Vec<_>>(),
+        DISCOVER_CONCURRENCY,
+        move |q: String| {
+            let client = worker_client.clone();
+            async move {
+                match search_skills_sh(&client, &q, 30.0, 0.0).await {
+                    Ok(data) => Ok(data
+                        .get("skills")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()),
+                    Err(error) => {
+                        if error.is_rate_limited() {
+                            Err(error)
+                        } else {
+                            // 非 RateLimit 失败当空列表。
+                            Ok(Vec::new())
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await;
+
+    let merged = merge_popular(lists)?;
     write_json(
         &popular_cache_path(),
         &json!({"generatedAt": now_ms(), "skills": &merged}),
@@ -388,3 +423,6 @@ pub(super) async fn fetch_popular_skills_sh(force: bool, limit: f64) -> SkillRes
     let sliced: Vec<Value> = merged.into_iter().take(cap).collect();
     Ok(json!({"skills": sliced, "cached": false, "generatedAt": now_ms()}))
 }
+
+#[cfg(test)]
+mod tests;

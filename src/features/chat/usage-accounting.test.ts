@@ -1,34 +1,15 @@
+import "./chat-observer-test-fixture";
+import { deps } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type ChatEngineEvent, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents, type ChatEngineEvent } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 import { parseUsage } from "./usage";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
 const KEY = sessionKey("codex", "s-1", "/tmp/ws");
 let runCounter = 0;
 let runId: string;
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function event(kind: ChatEngineEvent["kind"], seq: number, data: unknown, engine = "codex"): ChatEngineEvent {
   return { runId, sessionId: "s-1", engine, seq, kind, data };

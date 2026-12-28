@@ -10,6 +10,9 @@ const FULL = "data:image/png;base64,RlVMTA==";
 const IMAGE_REF = `ccgui-image:${"c".repeat(64)}.png`;
 const SVG = "data:image/svg+xml;base64,PHN2Zy8+";
 
+const clipboard = vi.hoisted(() => vi.fn(async (_text: string) => true));
+vi.mock("@/lib/clipboard", () => ({ copyText: clipboard }));
+
 const imageHarness = vi.hoisted(() => ({
   loadSessionImage: vi.fn(async (_reference: string, full?: boolean): Promise<string> =>
     full ? "data:image/png;base64,RlVMTA==" : "data:image/png;base64,VElOVw==",
@@ -55,6 +58,18 @@ describe("ToolPayloadViewer", () => {
       root.render(element);
     });
   };
+
+  it("copies the entire edit even before expanding a truncated diff, then copies only the command", async () => {
+    const replacement = "测试行\n".repeat(440) + "最后一行🌍";
+    await render(<ToolPayloadViewer toolName="Edit" args={{ old_string: "before", new_string: replacement }} />);
+    expect(container.textContent).not.toContain("最后一行");
+    const copy = () => container.querySelector<HTMLButtonElement>("button[aria-label]")!.click();
+    await act(async () => copy());
+    expect(clipboard).toHaveBeenLastCalledWith(replacement);
+    await render(<ToolPayloadViewer toolName="bash" args={{ command: "echo 你好" }} result="receipt" />);
+    await act(async () => copy());
+    expect(clipboard).toHaveBeenLastCalledWith("echo 你好");
+  });
 
   it("renders an inline image from a terminal tool result", async () => {
     await render(

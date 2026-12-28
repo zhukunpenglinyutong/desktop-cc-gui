@@ -1,3 +1,4 @@
+import "./chat-ipc-test-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,11 +14,6 @@ vi.mock("@/lib/ipc", () => ({
     grantScope: vi.fn(async () => "/data"),
     grantRoot: vi.fn(async () => {}),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 // Web/remote branch: jsdom has no __TAURI_INTERNALS__ (isWeb true by default),
 // pinned explicitly so the intent survives future setup changes.

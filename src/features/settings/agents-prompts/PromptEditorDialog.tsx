@@ -16,26 +16,43 @@ export interface PromptEditorValue {
   scope: PromptScope;
 }
 
-/**
- * Create/edit one custom prompt (.md with frontmatter). The parent owns the
- * store mutation; this dialog collects fields and calls onSubmit with trimmed
- * values. Scope is only choosable on create — afterwards the row's 移动 menu
- * moves the file between the workspace and global directories.
- */
-export function PromptEditorDialog({
-  initial,
-  initialScope,
-  onSubmit,
-  onCancel,
-}: {
+function ScopePicker({ scope, setScope, busy }: {
+  busy?: boolean;
+  scope: PromptScope;
+  setScope: (scope: PromptScope) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex w-36 flex-col">
+      <span className="mb-1 text-body-2-medium text-text-secondary">
+        {t("settings.promptScope")}
+      </span>
+      <Select
+        aria-label={t("settings.promptScope")}
+        isDisabled={busy}
+        selectedKey={scope}
+        onSelectionChange={(key) => setScope(key === "global" ? "global" : "workspace")}
+        size="sm"
+      >
+        <SelectItem id="workspace">{t("settings.promptScopeWorkspace")}</SelectItem>
+        <SelectItem id="global">{t("settings.promptScopeGlobal")}</SelectItem>
+      </Select>
+    </div>
+  );
+}
+
+interface PromptEditorProps {
   /** Present in edit mode; absent creates a new prompt. */
   initial?: CustomPromptEntry;
   /** Preselected scope for create mode (follows the pane's scope filter). */
   initialScope: PromptScope;
   onSubmit: (value: PromptEditorValue) => void;
   onCancel: () => void;
-}) {
-  const { t } = useTranslation();
+  busy?: boolean;
+  error?: string | null;
+}
+
+function usePromptDraft({ initial, initialScope, onSubmit, busy }: PromptEditorProps) {
   const [name, setName] = useState(initial?.name ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
   const [argumentHint, setArgumentHint] = useState(initial?.argumentHint ?? "");
@@ -47,7 +64,7 @@ export function PromptEditorDialog({
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    if (!valid) return;
+    if (busy || !valid) return;
     onSubmit({
       name: trimmedName,
       description: description.trim() || undefined,
@@ -57,6 +74,25 @@ export function PromptEditorDialog({
     });
   };
 
+  return {
+    name, setName, content, setContent, description, setDescription, argumentHint, setArgumentHint,
+    scope, setScope, valid, submit,
+  };
+}
+
+/**
+ * Create/edit one custom prompt (.md with frontmatter). The parent owns the
+ * store mutation; this dialog collects fields and calls onSubmit with trimmed
+ * values. Scope is only choosable on create — afterwards the row's 移动 menu
+ * moves the file between the workspace and global directories.
+ */
+export function PromptEditorDialog(props: PromptEditorProps) {
+  const { initial, onCancel, busy, error } = props;
+  const { t } = useTranslation();
+  const {
+    name, setName, content, setContent, description, setDescription, argumentHint, setArgumentHint,
+    scope, setScope, valid, submit,
+  } = usePromptDraft(props);
   return (
     <ModalShell
       onClose={onCancel}
@@ -66,6 +102,7 @@ export function PromptEditorDialog({
       <form onSubmit={submit} className="flex flex-col gap-3">
         <div className="flex gap-2">
           <Input
+            isReadOnly={busy}
             label={t("settings.promptName")}
             placeholder={t("settings.promptNamePlaceholder")}
             value={name}
@@ -74,24 +111,10 @@ export function PromptEditorDialog({
             className="flex-1"
             autoFocus
           />
-          {!initial && (
-            <div className="flex w-36 flex-col">
-              <span className="mb-1 text-body-2-medium text-text-secondary">
-                {t("settings.promptScope")}
-              </span>
-              <Select
-                aria-label={t("settings.promptScope")}
-                selectedKey={scope}
-                onSelectionChange={(key) => setScope(key === "global" ? "global" : "workspace")}
-                size="sm"
-              >
-                <SelectItem id="workspace">{t("settings.promptScopeWorkspace")}</SelectItem>
-                <SelectItem id="global">{t("settings.promptScopeGlobal")}</SelectItem>
-              </Select>
-            </div>
-          )}
+          {!initial && <ScopePicker scope={scope} setScope={setScope} busy={busy} />}
         </div>
         <Input
+          isReadOnly={busy}
           label={t("settings.promptDesc")}
           placeholder={t("settings.promptDescPlaceholder")}
           value={description}
@@ -99,6 +122,7 @@ export function PromptEditorDialog({
           size="small"
         />
         <Input
+          isReadOnly={busy}
           label={t("settings.promptArgHint")}
           placeholder={t("settings.promptArgHintPlaceholder")}
           value={argumentHint}
@@ -106,17 +130,19 @@ export function PromptEditorDialog({
           size="small"
         />
         <TextArea
+          isReadOnly={busy}
           label={t("settings.promptContent")}
           placeholder={t("settings.promptContentPlaceholder")}
           value={content}
           onChange={setContent}
           rows={10}
         />
+        {error && <p role="alert" className="text-body-2-regular text-text-error-primary">{error}</p>}
         <div className="mt-1 flex justify-end gap-2">
           <Button variant="secondary" size="small" onClick={onCancel}>
             {t("common.cancel")}
           </Button>
-          <Button type="submit" variant="primary" size="small" disabled={!valid}>
+          <Button type="submit" variant="primary" size="small" disabled={busy || !valid}>
             {initial ? t("common.confirm") : t("common.create")}
           </Button>
         </div>

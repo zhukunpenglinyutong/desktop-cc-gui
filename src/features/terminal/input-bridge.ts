@@ -16,35 +16,9 @@ interface Delivery {
   at: number;
 }
 
-/**
- * WKWebView (which Tauri uses on macOS) delivers a system input method's
- * passthrough text as `input` (insertText) *before* that character's
- * `keydown`, which carries the IME placeholder keyCode 229. xterm 6.0.0
- * dedupes the input event against `_keyDownSeen`, a flag armed by the previous
- * key's keydown and cleared only on keyup; while typing fast (or with an IME
- * that reports 229 for every key) the insertion is considered "already sent"
- * and the character never reaches onData. xterm's own keyCode-229 fallback is
- * a deferred textarea diff that races the next key, so it re-adds the
- * character only sometimes — and can add it twice.
- *
- * This bridge accounts for every browser text insertion: it is delivered
- * exactly once, by xterm when xterm does emit, otherwise by us at the end of
- * the input event, and xterm's late echo of an already-delivered insertion is
- * dropped. Composition input (`isComposing`, insertCompositionText) is left
- * entirely to xterm.
- *
- * Upstream reports: https://github.com/xtermjs/xterm.js/issues/5887 (gate),
- * https://github.com/xtermjs/xterm.js/issues/6045 (deferred diff).
- */
-export function attachInputBridge(term: Terminal, send: (data: string) => void): IDisposable {
-  const element = term.element;
-
-  /** The insertion whose `input` event is being dispatched. */
-  let insertion: { text: string; sent: boolean } | null = null;
+function createEchoHistory() {
   /** Insertion texts already delivered, in order, for dropping late echoes. */
   const delivered: Delivery[] = [];
-  /** xterm's keypress path sends a character before its `input` event exists. */
-  let keypress: { text: string; at: number; handled: boolean } | null = null;
 
   const remember = (text: string) => {
     const at = performance.now();
@@ -73,6 +47,16 @@ export function attachInputBridge(term: Terminal, send: (data: string) => void):
     delivered.splice(delivered.length - count, count);
     return true;
   };
+
+  return { remember, isEcho };
+}
+
+function createInputHandlers(term: Terminal, send: (data: string) => void) {
+  const { remember, isEcho } = createEchoHistory();
+  /** The insertion whose `input` event is being dispatched. */
+  let insertion: { text: string; sent: boolean } | null = null;
+  /** xterm's keypress path sends a character before its `input` event exists. */
+  let keypress: { text: string; at: number; handled: boolean } | null = null;
 
   const onKeyDown = () => {
     // Each key sequence starts a fresh keypress record.
@@ -112,7 +96,7 @@ export function attachInputBridge(term: Terminal, send: (data: string) => void):
     send(current.text);
   };
 
-  const dataDisposable = term.onData((data) => {
+  const onData = (data: string) => {
     if (insertion && data === insertion.text) {
       // xterm emitted the insertion's own text: that is the delivery the
       // bridge was waiting for. If it was already delivered through the
@@ -124,14 +108,48 @@ export function attachInputBridge(term: Terminal, send: (data: string) => void):
       }
       return;
     }
-    if (keypress && !insertion && data === keypress.text) {
+    // A fresh keypress can have the same text as a recent insertion.
+    // Only a deferred onData without a matching press is an echo candidate.
+    if (keypress && !keypress.handled && !insertion && data === keypress.text) {
       keypress.handled = true;
+      send(data);
+      return;
     }
     // A deferred keyCode-229 textarea diff repeating text the browser already
     // inserted and the bridge already delivered.
     if (!insertion && isEcho(data)) return;
     send(data);
-  });
+  };
+
+  return { onKeyDown, onKeyPress, onInputCapture, onInputBubble, onData };
+}
+
+/**
+ * WKWebView (which Tauri uses on macOS) delivers a system input method's
+ * passthrough text as `input` (insertText) *before* that character's
+ * `keydown`, which carries the IME placeholder keyCode 229. xterm 6.0.0
+ * dedupes the input event against `_keyDownSeen`, a flag armed by the previous
+ * key's keydown and cleared only on keyup; while typing fast (or with an IME
+ * that reports 229 for every key) the insertion is considered "already sent"
+ * and the character never reaches onData. xterm's own keyCode-229 fallback is
+ * a deferred textarea diff that races the next key, so it re-adds the
+ * character only sometimes — and can add it twice.
+ *
+ * This bridge accounts for every browser text insertion: it is delivered
+ * exactly once, by xterm when xterm does emit, otherwise by us at the end of
+ * the input event, and xterm's late echo of an already-delivered insertion is
+ * dropped. Composition input (`isComposing`, insertCompositionText) is left
+ * entirely to xterm.
+ *
+ * Upstream reports: https://github.com/xtermjs/xterm.js/issues/5887 (gate),
+ * https://github.com/xtermjs/xterm.js/issues/6045 (deferred diff).
+ */
+export function attachInputBridge(term: Terminal, send: (data: string) => void): IDisposable {
+  const element = term.element;
+
+  const { onKeyDown, onKeyPress, onInputCapture, onInputBubble, onData } =
+    createInputHandlers(term, send);
+  const dataDisposable = term.onData(onData);
 
   const listeners: Array<[string, EventListener, boolean]> = [
     ["keydown", onKeyDown, true],

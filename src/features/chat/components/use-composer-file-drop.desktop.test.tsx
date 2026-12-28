@@ -14,11 +14,14 @@ type DragDropPayload = {
   paths?: string[];
 };
 const dragDropListeners: Array<(e: { payload: DragDropPayload }) => void> = [];
+let nextListener: Promise<() => void> | undefined;
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({
     onDragDropEvent: (cb: (e: { payload: DragDropPayload }) => void) => {
       dragDropListeners.push(cb);
-      return Promise.resolve(() => {});
+      const subscription = nextListener;
+      nextListener = undefined;
+      return subscription ?? Promise.resolve(() => {});
     },
   }),
 }));
@@ -150,5 +153,29 @@ describe("useComposerFileDrop (desktop/Tauri branch)", () => {
       emit({ type: "drop", position: { x: 10, y: 10 }, paths: ["/a.png"] });
     });
     expect(onDropPaths).not.toHaveBeenCalled();
+  });
+
+  it("ignores disposed listeners even when native unsubscription is still pending", async () => {
+    const pending = Promise.withResolvers<() => void>();
+    nextListener = pending.promise;
+    const unlisten = vi.fn();
+    const onDropPaths = vi.fn();
+    await render({ onDropPaths });
+    await render({ disabled: true, onDropPaths });
+    await render({ onDropPaths });
+    act(() => emit({ type: "drop", position: { x: 4, y: 3 }, paths: ["/one.png"] }));
+    expect(onDropPaths).toHaveBeenCalledExactlyOnceWith(["/one.png"]);
+    await act(async () => { pending.resolve(unlisten); });
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets a pending drag when drops are disabled and re-enabled", async () => {
+    await render({});
+    act(() => emit({ type: "enter", position: { x: 4, y: 3 } }));
+    expect(latest.isDragOver).toBe(true);
+    await render({ disabled: true });
+    expect(latest.isDragOver).toBe(false);
+    await render({});
+    expect(latest.isDragOver).toBe(false);
   });
 });

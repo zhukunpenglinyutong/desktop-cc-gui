@@ -1,31 +1,12 @@
+import "./chat-observer-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "./store";
-import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents, settledRuns } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, runRouting } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
 const KEY = sessionKey("claude", "s-1", "/tmp/ws");
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function ev(kind: "delta" | "done" | "turn_resumed", seq: number, data: unknown) {
   return { runId: "run-bg", sessionId: "s-1", engine: "claude", seq, kind, data };
@@ -33,21 +14,14 @@ function ev(kind: "delta" | "done" | "turn_resumed", seq: number, data: unknown)
 
 describe("a CLI turn that follows a background task", () => {
   beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
     settledRuns.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
+    resetTurn({
       bySession: {
         [KEY]: {
           ...EMPTY_SESSION,
           messages: [{ seq: 1, role: "user", text: "sleep 10 in background", ts: null }],
         },
       },
-      streamingByKey: {},
     });
   });
 

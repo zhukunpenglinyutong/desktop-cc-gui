@@ -142,3 +142,35 @@ it("保存失败保留原列表并显示错误，随后可重试", async () => {
   expect(saved.archivedWorkspaces).toEqual(["old", "child1", "parent"]);
   expect(useChatStore.getState().actionError).toBeNull();
 });
+
+it("refuses a stale delete confirmation if a remote row was replaced by a local transcript", async () => {
+  const session = {
+    engine: "codex", sessionId: "reused", workspacePath: "/external", filePath: "",
+    fileSize: 1, fileMtimeMs: 1, title: "远程", customTitle: null, remote: true,
+    remotePath: "/remote.jsonl", preview: "", createdAt: null, updatedAt: null,
+    messageCount: 1, pinned: false,
+  };
+  const deleteLocal = vi.spyOn(ipc, "deleteSession").mockResolvedValue(undefined);
+  const deleteRemote = vi.spyOn(ipc, "deleteRemoteSession").mockResolvedValue(undefined);
+  const root = createRoot(document.createElement("div"));
+  const original = useChatStore.getState().sessions;
+  try {
+    useChatStore.setState({ sessions: [session] });
+    await act(async () => root.render(
+      <ChatPageDialogs dialog={{ kind: "delete", session }} onClose={vi.fn()} />,
+    ));
+    const replaced = { ...session, remote: false, remotePath: undefined, workspacePath: "/local" };
+    await act(async () => useChatStore.setState({ sessions: [replaced] }));
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((button) => button.textContent === i18n.t("common.confirm"));
+    expect(confirm).toBeDefined();
+    await act(async () => confirm!.click());
+    expect(deleteLocal).not.toHaveBeenCalled();
+    expect(deleteRemote).not.toHaveBeenCalled();
+    expect(useChatStore.getState().sessions).toEqual([replaced]);
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  } finally {
+    await act(async () => root.unmount());
+    useChatStore.setState({ sessions: original });
+  }
+});

@@ -156,12 +156,6 @@ function DefinitionInspector({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const selectFlow = useMissionStore((s) => s.selectFlow);
-  const selectNode = useMissionStore((s) => s.selectNode);
-
-  const capability = findCapability(
-    definition.input?.capabilityId ?? definition.tool?.capabilityId,
-  );
 
   return (
     <Panel
@@ -174,19 +168,7 @@ function DefinitionInspector({
           {definition.description}
         </p>
       )}
-      {capability && (
-        <p className="mt-2 text-caption-1-regular leading-relaxed text-text-secondary">
-          <span className="text-text-tertiary">
-            {capability.provider === "unavailable"
-              ? t("mission.capabilityMissing")
-              : capability.provider === "simulated"
-                ? t("mission.capabilitySimulated")
-                : t("mission.capabilityAvailable")}
-          </span>
-          {" · "}
-          {capability.title} ({capability.id})
-        </p>
-      )}
+      <DefinitionCapability definition={definition} />
       {definition.agent && (
         <p className="mt-2 whitespace-pre-wrap text-caption-1-regular leading-relaxed text-text-secondary">
           {definition.agent.instruction}
@@ -217,41 +199,52 @@ function DefinitionInspector({
       <p className="mt-2 text-caption-1-regular leading-relaxed text-text-tertiary">
         {t("mission.definitionReadonlyNote")}
       </p>
-      {run && run.endedAt === undefined && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => {
-              selectFlow(flow.id, "run", run.id);
-              selectNode(null);
-              useMissionStore.getState().setInboxFilter("attention");
-              setActiveInboxView();
-            }}
-          >
-            {t("mission.toInboxAttention")}
-          </Button>
-          <Button
-            size="xs"
-            variant="secondary"
-            onClick={() => {
-              selectFlow(flow.id, "run", run.id);
-              selectNode(null);
-              useMissionStore.getState().setInboxFilter("failed");
-              setActiveInboxView();
-            }}
-          >
-            {t("mission.toInboxFailed")}
-          </Button>
-        </div>
-      )}
+      {run && run.endedAt === undefined && <RunInboxActions flowId={flow.id} runId={run.id} />}
     </Panel>
   );
 }
 
-/** 切到收件箱视图（两个入口共用）。 */
-function setActiveInboxView(): void {
-  useMissionStore.getState().setActiveView("inbox");
+function DefinitionCapability({ definition }: { definition: MissionFlowNode }) {
+  const { t } = useTranslation();
+  const capability = findCapability(
+    definition.input?.capabilityId ?? definition.tool?.capabilityId,
+  );
+  if (!capability) return null;
+  return (
+    <p className="mt-2 text-caption-1-regular leading-relaxed text-text-secondary">
+      <span className="text-text-tertiary">
+        {capability.provider === "unavailable"
+          ? t("mission.capabilityMissing")
+          : capability.provider === "simulated"
+            ? t("mission.capabilitySimulated")
+            : t("mission.capabilityAvailable")}
+      </span>
+      {" · "}
+      {capability.title} ({capability.id})
+    </p>
+  );
+}
+
+function RunInboxActions({ flowId, runId }: { flowId: string; runId: string }) {
+  const { t } = useTranslation();
+  const openInbox = (filter: "attention" | "failed") => {
+    const state = useMissionStore.getState();
+    state.selectFlow(flowId, "run", runId);
+    state.selectNode(null);
+    state.setInboxFilter(filter);
+    state.setActiveView("inbox");
+  };
+
+  return (
+    <div className="mt-3 flex flex-wrap gap-1.5">
+      <Button size="xs" variant="secondary" onClick={() => openInbox("attention")}>
+        {t("mission.toInboxAttention")}
+      </Button>
+      <Button size="xs" variant="secondary" onClick={() => openInbox("failed")}>
+        {t("mission.toInboxFailed")}
+      </Button>
+    </div>
+  );
 }
 
 function Panel({

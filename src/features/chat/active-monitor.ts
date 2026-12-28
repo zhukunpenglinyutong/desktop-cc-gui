@@ -2,6 +2,7 @@ import { pendingInteractions } from "./pending-interactions";
 import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "./store/persistence";
 import type { ChatStore } from "./store/types";
+import { sessionsByKey } from "./store/session-utils";
 
 type MonitorStatus = "permission" | "question" | "plan" | "running";
 type StatusByKey = Partial<Record<string, MonitorStatus>>;
@@ -40,7 +41,8 @@ export function deriveActiveMonitorItems(
   statuses: StatusByKey,
   untitled = "",
 ): ActiveMonitorItem[] {
-  if (Object.keys(statuses).length === 0) return [];
+  const keys = Object.keys(statuses);
+  if (!keys.length) return [];
   const items = new Map<string, ActiveMonitorItem>();
   const add = (key: string, { engine, workspacePath }: Pick<ActiveSession, "engine" | "workspacePath">, title: string) => {
     const status = statuses[key];
@@ -58,16 +60,12 @@ export function deriveActiveMonitorItems(
   // Tabs bridge the gap before a new native session reaches the index.
   // Indexed metadata wins when present, including user-set titles.
   for (const tab of openTabs) add(sessionKey(tab.engine, tab.sessionId, tab.workspacePath), tab, "");
-  for (const session of sessions) {
-    add(
-      sessionKey(session.engine, session.sessionId, session.workspacePath),
-      session,
-      sessionTitle(session, untitled),
-    );
-  }
-  // A first turn may still be running when its draft tab is closed.
-  for (const key of Object.keys(statuses)) {
+  const index = sessionsByKey(sessions);
+  for (const key of keys) {
+    const session = index.get(key);
+    if (session) add(key, session, sessionTitle(session, untitled));
     if (items.has(key)) continue;
+    // A first turn may still be running when its draft tab is closed.
     const draft = parseDraftSessionKey(key);
     if (draft) add(key, draft, "");
     else {
@@ -76,9 +74,20 @@ export function deriveActiveMonitorItems(
     }
   }
 
+  // Distinct ids can collate equally (e.g. composed and decomposed é).
+  // Only those ties need the original tabs → catalog → fallback order.
+  function originalOrder(key: string) {
+    const matches = (s: Pick<ActiveSession, "engine" | "sessionId" | "workspacePath">) =>
+      sessionKey(s.engine, s.sessionId, s.workspacePath) === key;
+    const tab = openTabs.findIndex(matches);
+    if (tab >= 0) return tab;
+    const row = sessions.findIndex(matches);
+    return openTabs.length + (row < 0 ? sessions.length : row);
+  }
   return [...items.values()].sort((a, b) =>
     Number(a.status === "running") - Number(b.status === "running") ||
     a.title.localeCompare(b.title) ||
-    a.key.localeCompare(b.key),
+    a.key.localeCompare(b.key) ||
+    originalOrder(a.key) - originalOrder(b.key),
   );
 }

@@ -33,12 +33,11 @@ export interface InstalledSkillsStore {
   importLocal: (directory: string, targets: SkillTargetId[]) => Promise<SkillMutationResult>;
 }
 
-export function useInstalledSkills(active: boolean): InstalledSkillsStore {
+function useInstalledList(active: boolean) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [targets, setTargetList] = useState<SkillTargetInfo[]>([]);
   const [skills, setSkills] = useState<SkillRow[]>([]);
-  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(new Set());
 
   const sequence = useRef(0);
   const mounted = useRef(true);
@@ -74,6 +73,14 @@ export function useInstalledSkills(active: boolean): InstalledSkillsStore {
   useEffect(() => {
     if (active) void refresh();
   }, [active, refresh]);
+
+  return { loading, error, targets, skills, refresh };
+}
+
+export function useInstalledSkills(active: boolean): InstalledSkillsStore {
+  const list = useInstalledList(active);
+  const { refresh } = list;
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(new Set());
 
   const runMutation = useCallback(
     async (key: string, operation: () => Promise<SkillMutationResult>) => {
@@ -120,12 +127,8 @@ export function useInstalledSkills(active: boolean): InstalledSkillsStore {
   );
 
   return {
-    loading,
-    error,
-    targets,
-    skills,
+    ...list,
     pendingIds,
-    refresh,
     runMutation,
     setTargets,
     uninstall,

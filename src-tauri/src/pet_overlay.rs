@@ -95,7 +95,8 @@ pub fn init(app: &tauri::AppHandle) {
 }
 
 fn app() -> Result<&'static AppHandle, String> {
-    APP.get().ok_or_else(|| "pet overlay is not initialized".to_string())
+    APP.get()
+        .ok_or_else(|| "pet overlay is not initialized".to_string())
 }
 
 fn create_window() -> Result<tauri::WebviewWindow, String> {
@@ -112,26 +113,23 @@ fn create_window() -> Result<tauri::WebviewWindow, String> {
     }
     let settings = crate::settings::read_settings().unwrap_or_default();
     let scale = render_scale(settings.pet_scale.clamp(MIN_SCALE, MAX_SCALE));
-    let window = tauri::WebviewWindowBuilder::new(
-        app,
-        LABEL,
-        tauri::WebviewUrl::App("index.html".into()),
-    )
-    // Set the hash before the document scripts run.  Using eval after build
-    // lets the overlay briefly boot MainApp, which installs unrelated
-    // listeners and can leave the transparent window in a blank state.
-    .initialization_script("window.location.hash = '#/pet-overlay';")
-    .title("CC GUI Pet")
-    .transparent(true)
-    .decorations(false)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .resizable(false)
-    .shadow(false)
-    .inner_size(BUBBLE_WIDTH * scale, HEIGHT * scale + BUBBLE_HEIGHT)
-    .visible(false)
-    .build()
-    .map_err(|e| format!("create pet overlay: {e}"))?;
+    let window =
+        tauri::WebviewWindowBuilder::new(app, LABEL, tauri::WebviewUrl::App("index.html".into()))
+            // Set the hash before the document scripts run.  Using eval after build
+            // lets the overlay briefly boot MainApp, which installs unrelated
+            // listeners and can leave the transparent window in a blank state.
+            .initialization_script("window.location.hash = '#/pet-overlay';")
+            .title("CC GUI Pet")
+            .transparent(true)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .inner_size(BUBBLE_WIDTH * scale, HEIGHT * scale + BUBBLE_HEIGHT)
+            .visible(false)
+            .build()
+            .map_err(|e| format!("create pet overlay: {e}"))?;
     // The webview is wider than the visible pet to make room for its status
     // bubble.  Keep that transparent area click-through; the tracker enables
     // interaction only while the cursor is over the pet sprite bounds.
@@ -153,18 +151,14 @@ fn create_window() -> Result<tauri::WebviewWindow, String> {
                     let origin = monitor.position();
                     let size = monitor.size();
                     let (mx, my) = (origin.x as f64 / factor, origin.y as f64 / factor);
-                    let (mw, mh) = (
-                        size.width as f64 / factor,
-                        size.height as f64 / factor,
-                    );
+                    let (mw, mh) = (size.width as f64 / factor, size.height as f64 / factor);
                     x >= mx && x < mx + mw && y >= my && y < my + mh
                 })
             })
             .unwrap_or(false);
         if on_screen {
-            let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-                x, y,
-            )));
+            let _ =
+                window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
         }
     }
     Ok(window)
@@ -172,13 +166,19 @@ fn create_window() -> Result<tauri::WebviewWindow, String> {
 
 fn normalize_scale(scale: f64) -> Result<f64, String> {
     if !scale.is_finite() || !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
-        return Err(format!("pet scale must be between {MIN_SCALE} and {MAX_SCALE}"));
+        return Err(format!(
+            "pet scale must be between {MIN_SCALE} and {MAX_SCALE}"
+        ));
     }
     Ok(scale)
 }
 
 fn emit_state<R: Runtime>(app: &AppHandle<R>) {
-    let snapshot = state().lock().ok().map(|guard| guard.clone()).unwrap_or_default();
+    let snapshot = state()
+        .lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
     let _ = app.emit("pet://state", snapshot);
 }
 
@@ -205,7 +205,9 @@ fn set_visible(visible: bool) -> Result<(), String> {
     let window = create_window()?;
     start_look_tracking();
     emit_state(&window.app_handle());
-    window.show().map_err(|e| format!("show pet overlay: {e}"))?;
+    window
+        .show()
+        .map_err(|e| format!("show pet overlay: {e}"))?;
     // Wake PetRuntime's petEnabled gate after a toggle-on.
     let _ = app().map(|app| app.emit("settings://changed", ()));
     Ok(())
@@ -267,14 +269,108 @@ fn cursor_position<R: Runtime>(window: &tauri::WebviewWindow<R>, dpi: f64) -> Op
     Some((point.x / dpi, point.y / dpi))
 }
 
+struct CursorHit {
+    direction: u8,
+    cursor_nearby: bool,
+    cursor_over: bool,
+}
+
+fn hit_test(
+    position: tauri::LogicalPosition<f64>,
+    size: tauri::LogicalSize<f64>,
+    (mouse_x, mouse_y): (f64, f64),
+) -> CursorHit {
+    // The native window includes transparent space above the pet for
+    // the activity bubble.  Proximity and hover must use the pet's
+    // rectangle, not the full transparent window.  Everything is
+    // computed in logical coordinates (see cursor_position).
+    let pet_height = size.height - BUBBLE_HEIGHT;
+    let pet_top = position.y + BUBBLE_HEIGHT;
+    let pet_left = position.x + size.width * PET_OFFSET_X / BUBBLE_WIDTH;
+    let pet_width = size.width * WIDTH / BUBBLE_WIDTH;
+    let center_x = pet_left + pet_width / 2.0;
+    let center_y = pet_top + pet_height / 2.0;
+    let dx = mouse_x - center_x;
+    let dy = mouse_y - center_y;
+    let direction =
+        (((dx.atan2(-dy) / std::f64::consts::TAU) * 16.0).round() as i32 + 16).rem_euclid(16) as u8;
+    let distance = dx.hypot(dy);
+    let radius = PROXIMITY_PADDING + (pet_width.max(pet_height) / 2.0);
+    let cursor_nearby = distance <= radius;
+    let cursor_over = mouse_x >= pet_left
+        && mouse_x < pet_left + pet_width
+        && mouse_y >= pet_top
+        && mouse_y < pet_top + pet_height;
+    CursorHit {
+        direction,
+        cursor_nearby,
+        cursor_over,
+    }
+}
+
+fn apply_cursor_hit<R: Runtime>(
+    window: &tauri::WebviewWindow<R>,
+    hit: CursorHit,
+    update_look_direction: bool,
+) {
+    let CursorHit {
+        direction,
+        cursor_nearby,
+        cursor_over,
+    } = hit;
+    let cursor_capture_changed = state()
+        .lock()
+        .map(|current| current.cursor_over != cursor_over)
+        .unwrap_or(false);
+    let cursor_capture_applied = if cursor_capture_changed {
+        match window.set_ignore_cursor_events(!cursor_over) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("[pet-overlay] update click-through failed: {error}");
+                false
+            }
+        }
+    } else {
+        true
+    };
+    let changed = if let Ok(mut current) = state().lock() {
+        let mut changed = false;
+        if current.cursor_nearby != cursor_nearby {
+            current.cursor_nearby = cursor_nearby;
+            changed = true;
+        }
+        if cursor_capture_applied && current.cursor_over != cursor_over {
+            current.cursor_over = cursor_over;
+            changed = true;
+        }
+        if update_look_direction && cursor_nearby && current.look_direction != direction {
+            current.look_direction = direction;
+            changed = true;
+        }
+        changed
+    } else {
+        false
+    };
+    if changed {
+        let snapshot = state().lock().ok().map(|guard| guard.clone());
+        if let Some(snapshot) = snapshot {
+            let _ = window.emit("pet://state", snapshot);
+        }
+    }
+}
+
 fn start_look_tracking() {
     if TRACKER.set(()).is_err() {
         return;
     }
-    let Ok(app) = app().map(Clone::clone) else { return };
+    let Ok(app) = app().map(Clone::clone) else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_millis(HIT_TEST_INTERVAL_MS));
+        // Do not replay hundreds of missed ticks when the overlay becomes visible.
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut next_look_update = tokio::time::Instant::now();
         let mut cursor_unavailable_warned = false;
         loop {
@@ -282,16 +378,19 @@ fn start_look_tracking() {
             let Some(window) = app.get_webview_window(LABEL) else {
                 // Window destroyed (pet disabled or app teardown): idle
                 // cheaply instead of spinning at the hit-test rate.
-                tokio::time::sleep(std::time::Duration::from_millis(WINDOW_GONE_SLEEP_MS))
-                    .await;
+                tokio::time::sleep(std::time::Duration::from_millis(WINDOW_GONE_SLEEP_MS)).await;
                 continue;
             };
             if !window.is_visible().unwrap_or(true) {
                 tokio::time::sleep(std::time::Duration::from_millis(HIDDEN_SLEEP_MS)).await;
                 continue;
             }
-            let Ok(position) = window.outer_position() else { continue };
-            let Ok(size) = window.outer_size() else { continue };
+            let Ok(position) = window.outer_position() else {
+                continue;
+            };
+            let Ok(size) = window.outer_size() else {
+                continue;
+            };
             let dpi = window.scale_factor().unwrap_or(1.0);
             let Some((mouse_x, mouse_y)) = cursor_position(&window, dpi) else {
                 // e.g. Linux/Wayland without a cursor source: the overlay
@@ -306,78 +405,18 @@ fn start_look_tracking() {
                 }
                 continue;
             };
-            // The native window includes transparent space above the pet for
-            // the activity bubble.  Proximity and hover must use the pet's
-            // rectangle, not the full transparent window.  Everything is
-            // computed in logical coordinates (see cursor_position).
-            let position: tauri::LogicalPosition<f64> = position.to_logical(dpi);
-            let size: tauri::LogicalSize<f64> = size.to_logical(dpi);
-            let pet_height = size.height - BUBBLE_HEIGHT;
-            let pet_top = position.y + BUBBLE_HEIGHT;
-            let pet_left = position.x
-                + size.width * PET_OFFSET_X / BUBBLE_WIDTH;
-            let pet_width = size.width * WIDTH / BUBBLE_WIDTH;
-            let center_x = pet_left + pet_width / 2.0;
-            let center_y = pet_top + pet_height / 2.0;
-            let dx = mouse_x - center_x;
-            let dy = mouse_y - center_y;
-            let direction = (((dx.atan2(-dy) / std::f64::consts::TAU) * 16.0).round() as i32 + 16)
-                .rem_euclid(16) as u8;
-            let distance = dx.hypot(dy);
-            let radius = PROXIMITY_PADDING + (pet_width.max(pet_height) / 2.0);
-            let cursor_nearby = distance <= radius;
-            let cursor_over = mouse_x >= pet_left
-                && mouse_x < pet_left + pet_width
-                && mouse_y >= pet_top
-                && mouse_y < pet_top + pet_height;
+            let hit = hit_test(
+                position.to_logical(dpi),
+                size.to_logical(dpi),
+                (mouse_x, mouse_y),
+            );
             let now = tokio::time::Instant::now();
             let update_look_direction = now >= next_look_update;
             if update_look_direction {
                 next_look_update =
                     now + std::time::Duration::from_millis(LOOK_DIRECTION_INTERVAL_MS);
             }
-            let cursor_capture_changed = state()
-                .lock()
-                .map(|current| current.cursor_over != cursor_over)
-                .unwrap_or(false);
-            let cursor_capture_applied = if cursor_capture_changed {
-                match window.set_ignore_cursor_events(!cursor_over) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        eprintln!("[pet-overlay] update click-through failed: {error}");
-                        false
-                    }
-                }
-            } else {
-                true
-            };
-            let changed = if let Ok(mut current) = state().lock() {
-                let mut changed = false;
-                if current.cursor_nearby != cursor_nearby {
-                    current.cursor_nearby = cursor_nearby;
-                    changed = true;
-                }
-                if cursor_capture_applied && current.cursor_over != cursor_over {
-                    current.cursor_over = cursor_over;
-                    changed = true;
-                }
-                if update_look_direction
-                    && cursor_nearby
-                    && current.look_direction != direction
-                {
-                    current.look_direction = direction;
-                    changed = true;
-                }
-                changed
-            } else {
-                false
-            };
-            if changed {
-                let snapshot = state().lock().ok().map(|guard| guard.clone());
-                if let Some(snapshot) = snapshot {
-                    let _ = window.emit("pet://state", snapshot);
-                }
-            }
+            apply_cursor_hit(&window, hit, update_look_direction);
         }
     });
 }
@@ -482,4 +521,32 @@ pub fn pet_save_position<R: Runtime>(
     // Same bypass as pet_set_scale: invalidate cached settings app-wide.
     let _ = app.emit("settings://changed", ());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bubble_and_right_bottom_edges_remain_click_through_at_every_scale() {
+        let origin = tauri::LogicalPosition::new(-120.0, 30.0);
+        for scale in [MIN_SCALE, 1.0, MAX_SCALE] {
+            let left = origin.x + PET_OFFSET_X * scale;
+            let top = origin.y + BUBBLE_HEIGHT;
+            let size =
+                tauri::LogicalSize::new(BUBBLE_WIDTH * scale, BUBBLE_HEIGHT + HEIGHT * scale);
+            let hit = |x, y| hit_test(origin, size, (x, y));
+            assert!(hit(left, top).cursor_over);
+            assert!(!hit(left, top - 1.0).cursor_over);
+            assert!(!hit(left + WIDTH * scale, top).cursor_over);
+            assert!(!hit(left, top + HEIGHT * scale).cursor_over);
+            let mid_x = left + WIDTH * scale / 2.0;
+            let mid_y = top + HEIGHT * scale / 2.0;
+            assert_eq!(hit(mid_x, top).direction, 0);
+            assert_eq!(hit(mid_x + 10.0, mid_y).direction, 4);
+            assert_eq!(hit(mid_x, mid_y + 10.0).direction, 8);
+            assert_eq!(hit(mid_x - 10.0, mid_y).direction, 12);
+            assert!(!hit(mid_x + 1000.0, mid_y).cursor_nearby);
+        }
+    }
 }

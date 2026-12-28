@@ -91,7 +91,7 @@ pub(super) fn add_repo(repo_input: &Value) -> SkillResult<Value> {
             "Repository branch contains unsupported characters",
         ));
     }
-    let mut registry = read_registry();
+    let (_guard, mut registry) = registry_for_update()?;
     retain_repos_not(
         &mut registry.repos,
         &format!("{owner}/{name}").to_lowercase(),
@@ -104,7 +104,7 @@ pub(super) fn add_repo(repo_input: &Value) -> SkillResult<Value> {
 
 /// upstream removeRepo。
 pub(super) fn remove_repo(owner: &str, name: &str) -> SkillResult<Value> {
-    let mut registry = read_registry();
+    let (_guard, mut registry) = registry_for_update()?;
     retain_repos_not(
         &mut registry.repos,
         &format!("{owner}/{name}").to_lowercase(),

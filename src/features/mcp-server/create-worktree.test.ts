@@ -17,12 +17,16 @@ const listWorkspaces = vi.fn();
 const gitRepositorySummaries = vi.fn();
 const gitWorktreeCreate = vi.fn();
 const sendMessage = vi.fn();
+const rememberSessionModel = vi.fn();
+const rememberSessionEffort = vi.fn();
 
 // 保留真实工作区刷新、会话启动和侧栏数据，只替换原生 IPC 边界。
 vi.mock("@/lib/ipc", async (original) => ({
   ...(await original<typeof import("@/lib/ipc")>()),
   ipc: {
     sendMessage: (...args: unknown[]) => sendMessage(...args),
+    rememberSessionModel: (...args: unknown[]) => rememberSessionModel(...args),
+    rememberSessionEffort: (...args: unknown[]) => rememberSessionEffort(...args),
     listWorkspaces: () => listWorkspaces(),
     gitRepositorySummaries: (paths: string[]) => gitRepositorySummaries(paths),
     gitWorktreeCreate: (...args: unknown[]) => gitWorktreeCreate(...args),
@@ -58,6 +62,8 @@ beforeEach(() => {
   gitRepositorySummaries.mockReset().mockResolvedValue([{ changed: 0, untracked: 0, branch: "main" }]);
   gitWorktreeCreate.mockReset().mockResolvedValue(undefined);
   sendMessage.mockReset().mockResolvedValue({ runId: "run", sessionId: "session" });
+  rememberSessionModel.mockReset().mockResolvedValue(undefined);
+  rememberSessionEffort.mockReset().mockResolvedValue(undefined);
 });
 
 describe("create_worktree", () => {
@@ -90,6 +96,8 @@ describe("create_worktree", () => {
       runId: "run", sessionId: "session",
     });
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ ...args, sessionId: null }));
+    expect(rememberSessionModel).toHaveBeenCalledWith(args.engine, "session", args.model);
+    expect(rememberSessionEffort).toHaveBeenCalledWith(args.engine, "session", args.effort);
     expect(useChatStore.getState().sessions).toContainEqual(
       expect.objectContaining({ engine: "codex", workspacePath: path, sessionId: "session" }),
     );
