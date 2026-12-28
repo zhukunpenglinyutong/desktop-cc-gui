@@ -1,6 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
-import type { Message } from "@/lib/ipc";
+import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
@@ -86,6 +86,12 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** Only valid for the matching error from this failed turn. */
+  codexProviderConflict?: {
+    message: string;
+    channel: CodexForkChannel;
+    restored?: { text: string; images: string[] };
+  };
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
