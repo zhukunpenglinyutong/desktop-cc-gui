@@ -106,4 +106,59 @@ describe("ImageLightbox", () => {
     });
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps wheel zoom anchored to the cursor, clamps bounds and recenters at fit", () => {
+    vi.spyOn(dialog(), "getBoundingClientRect").mockReturnValue(new DOMRect(12, 32, 200, 100));
+    const wheel = (deltaY: number) => {
+      const event = new WheelEvent("wheel", {
+        deltaY, clientX: 142, clientY: 72, bubbles: true, cancelable: true,
+      });
+      act(() => { dialog().dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(true);
+    };
+    wheel(-5000);
+    expect(img().style.transform).toBe("translate(-270px, 90px) scale(10)");
+    wheel(5000);
+    expect(img().style.transform).toBe("translate(0px, 0px) scale(0.25)");
+  });
+
+  it("pans only the captured pointer and stops moving after cancellation", () => {
+    const image = img();
+    image.setPointerCapture = vi.fn();
+    image.releasePointerCapture = vi.fn();
+    const pointer = (type: string, pointerId: number, clientX: number) => {
+      const e = new MouseEvent(type, { bubbles: true, clientX, clientY: 20 });
+      Object.defineProperty(e, "pointerId", { value: pointerId });
+      act(() => { image.dispatchEvent(e); });
+    };
+    act(() => container.querySelector<HTMLButtonElement>('button[aria-label="Zoom in"]')!.click());
+    pointer("pointerdown", 7, 40);
+    expect(image.setPointerCapture).toHaveBeenCalledWith(7);
+    pointer("pointermove", 9, 90);
+    expect(image.style.transform).toBe("translate(0px, 0px) scale(1.25)");
+    pointer("pointermove", 7, 55);
+    expect(image.style.cursor).toBe("grabbing");
+    pointer("pointercancel", 7, 55);
+    expect(image.releasePointerCapture).toHaveBeenCalledWith(7);
+    pointer("pointermove", 7, 99);
+    expect(image.style.transform).toBe("translate(15px, 0px) scale(1.25)");
+    expect(image.style.cursor).toBe("grab");
+  });
+
+  it("uses the latest close handler after switching images and releases native listeners", () => {
+    const previous = dialog();
+    const next = vi.fn();
+    act(() => root.render(<ImageLightbox src="data:image/png;base64,AAAA" name="new" onClose={next} />));
+    expect(img().alt).toBe("new");
+    previous.dispatchEvent(new Event("close"));
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    act(() => root.render(null));
+    previous.dispatchEvent(new Event("close"));
+    previous.dispatchEvent(new MouseEvent("mousedown"));
+    const wheel = new WheelEvent("wheel", { deltaY: -100, cancelable: true });
+    previous.dispatchEvent(wheel);
+    expect(wheel.defaultPrevented).toBe(false);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
 });

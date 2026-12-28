@@ -2,18 +2,8 @@ import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
 import { getSelectedBot } from "@/features/bots/selected-bot";
-import {
-  noteSessionEnded,
-  noteTurnCompleted,
-  reviewSchedule,
-  reviewTranscript,
-  type ReviewContext,
-} from "@/features/bots/memory-review";
-import {
-  ENGINE_PREF_KEY,
-  persistTabs,
-  sessionKey,
-} from "./store/persistence";
+import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
+import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref, watchCodexPermissions } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
@@ -25,6 +15,7 @@ import { createComposerActions } from "./store/composer";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
 import { watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
+import type { StoreSet, StoreGet } from "./store/context";
 
 // Facade re-exports: callers keep importing everything from "../store".
 export { parseDraftSessionKey, sessionKey } from "./store/persistence";
@@ -54,19 +45,17 @@ function loadHistoryPage(
   meta?: SessionMeta,
   forceReload?: boolean,
 ): Promise<SessionPage> {
-  const m =
-    meta ??
-    useChatStore
-      .getState()
-      .sessions.find(
-        (s) =>
-          s.engine === engine &&
-          s.sessionId === sessionId &&
-          s.workspacePath === workspacePath,
-      );
-  if (m?.remote && m.remotePath) {
-    if (forceReload) return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq, true);
-    return ipc.loadRemoteSessionPage(workspacePath, engine, sessionId, m.remotePath, limit, beforeSeq);
+  // The usage refresh of a closed tab only has the engine/session key.
+  const { sessions, hiddenRemoteSessions } = useChatStore.getState();
+  const matches = (s: SessionMeta) => s.engine === engine && s.sessionId === sessionId &&
+    (!workspacePath || s.workspacePath === workspacePath);
+  const source = meta ?? sessions.find(matches) ?? hiddenRemoteSessions.find(matches);
+  if (source?.remote) {
+    const { remotePath } = source;
+    // Summary-only sources support resume but have no transcript to load.
+    if (!remotePath?.trim()) return Promise.resolve({ messages: [], nextBefore: null, subagentHistory: [] });
+    if (forceReload) return ipc.loadRemoteSessionPage(source.workspacePath, engine, sessionId, remotePath, limit, beforeSeq, true);
+    return ipc.loadRemoteSessionPage(source.workspacePath, engine, sessionId, remotePath, limit, beforeSeq);
   }
   if (forceReload) return ipc.loadSessionPage(engine, sessionId, limit, beforeSeq, true);
   return beforeSeq === undefined
@@ -74,7 +63,7 @@ function loadHistoryPage(
     : ipc.loadSessionPage(engine, sessionId, limit, beforeSeq);
 }
 
-export const useChatStore = create<ChatStore>((set, get, api) => {
+function createMemoryReviewCallbacks(get: StoreGet) {
   /** 一轮对话 / 一个会话的复盘上下文：选中了开着重盘的 Bot 才返回。
    *  复盘是记忆的子功能：记忆或复盘任一关着、Bot 已删，都不触发。 */
   function memoryReviewContext(key: string): ReviewContext | null {
@@ -129,7 +118,60 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     );
     if (context) noteSessionEnded(context);
   };
+  return { turnSettled, sessionEnded };
+}
 
+function initialChatState(set: StoreSet) {
+  return {
+    workspaces: [],
+    sessions: [],
+    hiddenRemoteSessions: [],
+    archivedSessionKeys: {},
+    engines: [],
+    active: null,
+    openTabs: [],
+    activeEngine: localStorage.getItem(ENGINE_PREF_KEY) ?? "claude",
+    permission: readPermissionPref(),
+    efforts: {},
+    ompServiceTier: null,
+    codexServiceTier: null,
+    models: {},
+    providers: {},
+    threadLimit: 10,
+    workspaceGroups: [],
+    workspaceAliases: {},
+    workspaceDefaultEngines: {},
+    unavailableNewChat: null,
+    dismissUnavailableNewChat: () => set({ unavailableNewChat: null }),
+    archivedWorkspaces: [],
+    sendShortcut: "enter",
+    thinkingAutoCollapse: true,
+    thinkingDefaultCollapsed: false,
+    thinkingAutoRevision: 0,
+    thinkingDefaultRevision: 0,
+    alwaysShowReplyDetails: false,
+    wideLayout: false,
+    bySession: {},
+    pendingPlanReviewsByKey: {},
+    streamingByKey: {},
+    retryingByKey: {},
+    forkingByKey: {},
+    unseen: {},
+    drafts: {},
+    composerAttachments: NO_COMPOSER_ATTACHMENTS,
+    composerAttachmentMoves: NO_ATTACHMENT_MOVES,
+    pendingMention: null,
+    actionError: null,
+    initialized: false,
+    restoredSessionKeys: {},
+    createdSessionKeys: {},
+    sessionContributions: {},
+    pendingRuntimeSwitch: null,
+  } satisfies Partial<ChatStore>;
+}
+
+export const useChatStore = create<ChatStore>((set, get, api) => {
+  const { turnSettled, sessionEnded } = createMemoryReviewCallbacks(get);
   const {
     activateTab,
     stampActiveTab,
@@ -177,47 +219,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
   const composerActions = createComposerActions({ set });
 
   return {
-    workspaces: [],
-    sessions: [],
-    archivedSessionKeys: {},
-    engines: [],
-    active: null,
-    openTabs: [],
-    activeEngine: localStorage.getItem(ENGINE_PREF_KEY) ?? "claude",
-    permission: readPermissionPref(),
-    efforts: {},
-    ompServiceTier: null,
-    codexServiceTier: null,
-    models: {},
-    providers: {},
-    threadLimit: 10,
-    workspaceGroups: [],
-    workspaceAliases: {},
-    workspaceDefaultEngines: {},
-    unavailableNewChat: null,
-    dismissUnavailableNewChat: () => set({ unavailableNewChat: null }),
-    archivedWorkspaces: [],
-    sendShortcut: "enter",
-    thinkingAutoCollapse: true,
-    alwaysShowReplyDetails: false,
-    wideLayout: false,
-    bySession: {},
-    pendingPlanReviewsByKey: {},
-    streamingByKey: {},
-    retryingByKey: {},
-    forkingByKey: {},
-    unseen: {},
-    drafts: {},
-    composerAttachments: NO_COMPOSER_ATTACHMENTS,
-    composerAttachmentMoves: NO_ATTACHMENT_MOVES,
-    pendingMention: null,
-    actionError: null,
-    initialized: false,
-    restoredSessionKeys: {},
-    createdSessionKeys: {},
-    sessionContributions: {},
-    pendingRuntimeSwitch: null,
-
+    ...initialChatState(set),
     ...sessionActions,
     ...workspaceActions,
     ...tabActions,

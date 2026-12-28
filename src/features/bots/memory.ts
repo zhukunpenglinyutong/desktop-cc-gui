@@ -93,6 +93,9 @@ interface MemoryStore {
   setReview: (botId: string, outcome: MemoryReviewOutcome) => void;
 }
 
+// Two refreshes for one bot can overlap (editor, preview, review).
+let refreshSequence = 0;
+
 export const useMemoryStore = create<MemoryStore>()((set, get) => ({
   botId: null,
   view: null,
@@ -100,13 +103,20 @@ export const useMemoryStore = create<MemoryStore>()((set, get) => ({
   error: null,
   lastReview: null,
   refresh: async (botId) => {
-    set({ botId, loading: true });
+    const sequence = ++refreshSequence;
+    // A cached view can only be served under the same bot identity.
+    set((state) => ({
+      botId,
+      view: state.botId === botId ? state.view : null,
+      error: null,
+      loading: true,
+    }));
     try {
       const view = await ipc.memoryList(botId);
-      if (get().botId !== botId) return;
+      if (sequence !== refreshSequence || get().botId !== botId) return;
       set({ view, error: null, loading: false });
     } catch (error) {
-      if (get().botId !== botId) return;
+      if (sequence !== refreshSequence || get().botId !== botId) return;
       set({ error: memoryErrorMessage(error), loading: false });
     }
   },
@@ -118,11 +128,6 @@ export function useMemoryReview(botId: string): MemoryReviewOutcome | null {
   return useMemoryStore((state) =>
     state.lastReview?.botId === botId ? state.lastReview.outcome : null,
   );
-}
-
-/** 面板里这个 Bot 的视图：过期的一次查询结果不展示（store 仍是另一个 Bot 的）。 */
-export function useMemoryView(botId: string): MemoryView | null {
-  return useMemoryStore((state) => (state.botId === botId ? state.view : null));
 }
 
 /** 导出为 markdown：`- 内容` 行，和注入到提示词的形状一致，便于直接对照。 */

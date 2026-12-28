@@ -93,6 +93,19 @@ describe("CliHeaderActions", () => {
     expect(text).not.toContain("更新至");
   });
 
+  it.each([
+    ["notFound", "未检测到", true],
+    ["launchFailed", "启动失败", false],
+    ["versionFailed", "检查失败", false],
+  ] as const)("Codex %s offers installation only when missing", async (probeError, label, install) => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus("codex", {
+      installed: false, localVersion: null, probeError, updateAvailable: false,
+    }));
+    await render("codex");
+    expect(container.textContent).toContain(label);
+    expect([...container.querySelectorAll("button")].some(b => b.textContent === "安装")).toBe(install);
+  });
+
   it("not installed: badge plus install CTA", async () => {
     mocks.cliVersionStatus.mockResolvedValue(
       versionStatus("pi", {

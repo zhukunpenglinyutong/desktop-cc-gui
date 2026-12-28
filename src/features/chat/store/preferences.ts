@@ -7,8 +7,9 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { patchSession, resolveLaunchModel } from "./stream";
+import { nextCatalogRevision } from "./selection-persistence";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, updateSettings } from "@/features/settings/settings-write";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 
@@ -24,45 +25,10 @@ export interface PreferenceDeps {
   stampActiveTab: (patch: Partial<ActiveSession>, target?: ActiveSession) => void;
 }
 
-export function createPreferenceActions(
-  deps: PreferenceDeps,
-): Pick<
-  ChatStore,
-  | "setPermission"
-  | "setOmpServiceTier"
-  | "setCodexServiceTier"
-  | "setEffort"
-  | "setModel"
-  | "setProvider"
-  | "pinModels"
-  | "setThreadLimit"
-  | "setSendShortcut"
-  | "setThinkingAutoCollapse"
-  | "setAlwaysShowReplyDetails"
-  | "setWideLayout"
-> {
-  const { set, get, stampActiveTab } = deps;
+type SelectionActions = Pick<ChatStore, "setEffort" | "setModel" | "setProvider" | "pinModels">;
 
+function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): SelectionActions {
   return {
-    setPermission: (permission, target = get().active ?? undefined) => {
-      if (!target && get().activeEngine === "codex") return;
-      if (target?.engine === "codex") {
-        stampActiveTab({ permission }, target);
-        return;
-      }
-      writeStored(PERMISSION_PREF_KEY, permission);
-      set({ permission });
-    },
-    setOmpServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, ompOpenaiServiceTier: tier });
-      set({ ompServiceTier: tier });
-    },
-    setCodexServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, codexServiceTier: tier });
-      set({ codexServiceTier: tier });
-    },
     setEffort: async (engine, effort, active = get().active ?? undefined) => {
       if (effort === "persistent" && (engine !== "codex" || active?.engine !== engine)) return;
       if (active?.engine === engine && (engine === "codex" || active.sessionId)) {
@@ -122,9 +88,16 @@ export function createPreferenceActions(
       const active = get().active;
       try {
         if (active?.engine === engine && active.sessionId) {
+          const requested = nextCatalogRevision();
           await ipc.rememberSessionProvider(engine, active.sessionId, providerId);
           const key = sessionKey(engine, active.sessionId, active.workspacePath);
-          patchSession(set, key, { activeProvider: providerId });
+          const current = get();
+          if (current.archivedSessionKeys[key] ||
+              (current.bySession[key]?.providerChoice?.requested ?? 0) > requested) return;
+          patchSession(set, key, {
+            activeProvider: providerId,
+            providerChoice: { requested, committed: nextCatalogRevision() },
+          });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
           await ipc.setCurrentProvider(engine, providerId);
@@ -157,6 +130,48 @@ export function createPreferenceActions(
         },
       }));
     },
+  };
+}
+
+export function createPreferenceActions(
+  deps: PreferenceDeps,
+): Pick<
+  ChatStore,
+  | "setPermission"
+  | "setOmpServiceTier"
+  | "setCodexServiceTier"
+  | "setEffort"
+  | "setModel"
+  | "setProvider"
+  | "pinModels"
+  | "setThreadLimit"
+  | "setSendShortcut"
+  | "setThinkingAutoCollapse"
+  | "setThinkingDefaultCollapsed"
+  | "setAlwaysShowReplyDetails"
+  | "setWideLayout"
+> {
+  const { set, get, stampActiveTab } = deps;
+
+  return {
+    ...createSelectionActions(deps),
+    setPermission: (permission, target = get().active ?? undefined) => {
+      if (!target && get().activeEngine === "codex") return;
+      if (target?.engine === "codex") {
+        stampActiveTab({ permission }, target);
+        return;
+      }
+      writeStored(PERMISSION_PREF_KEY, permission);
+      set({ permission });
+    },
+    setOmpServiceTier: async (tier) => {
+      await updateSettings(() => ({ ompOpenaiServiceTier: tier }));
+      set({ ompServiceTier: tier });
+    },
+    setCodexServiceTier: async (tier) => {
+      await updateSettings(() => ({ codexServiceTier: tier }));
+      set({ codexServiceTier: tier });
+    },
 
     setThreadLimit: (limit) => {
       set({ threadLimit: Math.max(1, Math.floor(limit)) });
@@ -166,7 +181,10 @@ export function createPreferenceActions(
       set({ sendShortcut: shortcut });
     },
     setThinkingAutoCollapse: (autoCollapse) => {
-      set({ thinkingAutoCollapse: autoCollapse });
+      set((s) => ({ thinkingAutoCollapse: autoCollapse, thinkingAutoRevision: s.thinkingAutoRevision + 1 }));
+    },
+    setThinkingDefaultCollapsed: (collapsed) => {
+      set((s) => ({ thinkingDefaultCollapsed: collapsed, thinkingDefaultRevision: s.thinkingDefaultRevision + 1 }));
     },
     setAlwaysShowReplyDetails: (alwaysShow) => {
       set({ alwaysShowReplyDetails: alwaysShow });

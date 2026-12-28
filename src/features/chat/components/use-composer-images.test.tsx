@@ -312,4 +312,38 @@ describe("useComposerImages.pasteImages", () => {
       "/sandbox/pasted.png",
     ]);
   });
+
+  it("keeps a late file reader failure on the tab that initiated the paste", async () => {
+    let fail!: () => void;
+    const reader = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementationOnce(function (
+      this: FileReader,
+    ) {
+      fail = () => {
+        Object.defineProperty(this, "error", { value: new DOMException("read failed", "NotReadableError") });
+        this.dispatchEvent(new ProgressEvent("error"));
+      };
+    });
+    try {
+      await show(NATIVE);
+      act(() => latest.pasteImages([new File(["a"], "img.png", { type: "image/png" })]));
+      await show("claude/another");
+      act(() => fail());
+      expect(latest.imageError).toBeNull();
+      expect(useChatStore.getState().composerAttachments[NATIVE]?.error).toContain("read failed");
+      expect(ipc.savePastedImage).not.toHaveBeenCalled();
+    } finally {
+      reader.mockRestore();
+    }
+  });
+
+  it("keeps late import errors on the original tab", async () => {
+    const pending = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.importAttachments).mockReturnValueOnce(pending.promise);
+    await show(NATIVE);
+    act(() => latest.importImageFiles(["/tmp/img.png"], true));
+    await show("claude/another");
+    await act(async () => { pending.reject(new Error("image missing")); });
+    expect(latest.imageError).toBeNull();
+    expect(useChatStore.getState().composerAttachments[NATIVE]?.error).toContain("image missing");
+  });
 });

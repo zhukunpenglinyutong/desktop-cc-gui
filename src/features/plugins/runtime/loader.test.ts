@@ -7,6 +7,7 @@ import {
   loadPlugin,
   reloadPlugin,
   reportPluginCrash,
+  subscribePluginStates,
   unloadPlugin,
   type LoadablePlugin,
   type LoaderBackend,
@@ -209,6 +210,65 @@ describe("loader", () => {
       pluginBus.emit(topic, null);
       expect(seen).toEqual([]);
     }), { seed: 104, numRuns: 64 });
+  });
+
+  it.each(["manifest.json", "styles.css", "main.js"])(
+    "ignores a successful %s read after unloading and replacing the plugin",
+    async (pending) => {
+      const id = "lp-stale-read";
+      const files: Record<string, string> = {
+        "manifest.json": JSON.stringify(builtinManifest(id)),
+        "styles.css": ".stale { color: red; }",
+        "main.js": "",
+      };
+      const backend = fakeBackend();
+      const entered = Promise.withResolvers<void>();
+      const response = Promise.withResolvers<string>();
+      const reads: string[] = [];
+      backend.readFile = async (_, name) => {
+        reads.push(name);
+        if (name !== pending) return files[name];
+        entered.resolve();
+        return response.promise;
+      };
+      const old = loadPlugin({ info: info(id) }, backend);
+      await entered.promise;
+      const expected = [...reads];
+      const activate = vi.fn();
+      await reloadPlugin(builtin(id, activate), backend);
+      const blob = vi.spyOn(globalThis, "Blob");
+      try {
+        response.resolve(files[pending]);
+        await old;
+        expect(reads).toEqual(expected);
+        expect(blob).not.toHaveBeenCalled();
+        expect(activate).toHaveBeenCalledTimes(1);
+        expect(getPluginState(id)).toBe("active");
+        expect(backend.quarantined).toEqual([]);
+        expect(document.head.querySelector('style[data-plugin="lp-stale-read"]')).toBeNull();
+      } finally {
+        blob.mockRestore();
+        unloadPlugin(id);
+      }
+    },
+  );
+
+  it("stops before reading the manifest when a loading listener disables the plugin", async () => {
+    const id = "lp-disabled-during-notification";
+    const backend = fakeBackend();
+    const read = vi.spyOn(backend, "readFile");
+    const stop = subscribePluginStates(() => {
+      if (getPluginState(id) === "loading") unloadPlugin(id);
+    });
+    try {
+      await loadPlugin({ info: info(id) }, backend);
+      expect(read).not.toHaveBeenCalled();
+      expect(getPluginState(id)).toBe("installed");
+      expect(backend.quarantined).toEqual([]);
+    } finally {
+      stop();
+      unloadPlugin(id);
+    }
   });
 
   it("withdraws pending CSS immediately and ignores a stale failure after re-enable", async () => {

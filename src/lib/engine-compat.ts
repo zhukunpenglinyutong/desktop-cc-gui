@@ -51,6 +51,18 @@ function atPolyfill(this: ArrayLike<unknown>, index: number): unknown {
   return position === null ? undefined : this[position];
 }
 
+function findLastPolyfill<T>(
+  this: T[],
+  predicate: (value: T, index: number, items: T[]) => unknown,
+  thisArg?: unknown,
+) {
+  if (typeof predicate !== "function") throw new TypeError("Expected a predicate");
+  for (let i = this.length - 1; i >= 0; i--) {
+    const value = this[i];
+    if (predicate.call(thisArg, value, i, this)) return value;
+  }
+}
+
 function stringAtPolyfill(this: string, index: number): string | undefined {
   const value = String(this);
   const position = normalizeIndex(index, value.length);
@@ -135,6 +147,7 @@ export function installEngineCompatPolyfills(): void {
   defineMethod(Object, "hasOwn", hasOwnPolyfill);
   defineMethod(Promise, "withResolvers", withResolversPolyfill);
   defineMethod(Array.prototype, "at", atPolyfill);
+  defineMethod(Array.prototype, "findLast", findLastPolyfill);
   defineMethod(String.prototype, "at", stringAtPolyfill);
   defineMethod(URL, "canParse", canParsePolyfill);
   defineMethod(globalThis as unknown as object, "structuredClone", structuredClonePolyfill);

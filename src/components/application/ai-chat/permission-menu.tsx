@@ -70,6 +70,97 @@ export interface PermissionMenuProps {
   className?: string;
 }
 
+function PermissionHeader({
+  learnMoreHref, onLearnMore,
+}: Pick<PermissionMenuProps, "learnMoreHref" | "onLearnMore">) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex items-center gap-2.5 px-2 text-body-medium text-text-tertiary">
+      <span className="min-w-0 flex-1">{t("chat.permissions")}</span>
+      {(learnMoreHref || onLearnMore) &&
+        (learnMoreHref ? (
+          <a
+            href={learnMoreHref}
+            target="_blank"
+            rel="noreferrer"
+            className="shrink-0 text-body-medium text-text-tertiary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          >
+            {t("chat.permissionLearnMore")}
+          </a>
+        ) : (
+          <button
+            type="button"
+            onClick={onLearnMore}
+            className="shrink-0 cursor-pointer text-body-medium text-text-tertiary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          >
+            {t("chat.permissionLearnMore")}
+          </button>
+        ))}
+    </div>
+  );
+}
+
+function PermissionOptions({
+  supported, manualDescription, selected, select,
+}: Pick<PermissionMenuProps, "supported" | "manualDescription"> & {
+  selected: ComposerPermission;
+  select: (value: ComposerPermission) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="radiogroup"
+      aria-label={t("chat.permissions")}
+      className="flex flex-col gap-1"
+    >
+      {COMPOSER_PERMISSIONS.map((option) => {
+        const Icon = option.icon;
+        const checked = option.id === selected;
+        const disabled = supported !== undefined && !supported.includes(option.id);
+        const description = option.id === "manual" ? manualDescription : undefined;
+        return (
+          <button
+            key={option.id}
+            type="button"
+            role="radio"
+            aria-checked={checked}
+            aria-disabled={disabled || undefined}
+            title={disabled ? t("chat.permissionUnsupported") : undefined}
+            onClick={() => !disabled && select(option.id)}
+            className={cx(
+              "flex w-full items-center gap-2 rounded-[14px] p-2 text-left outline-none transition-colors",
+              disabled
+                ? "cursor-not-allowed opacity-50"
+                : cx(
+                    "cursor-pointer",
+                    checked
+                      ? "bg-background-primary-hover"
+                      : "hover:bg-background-primary-hover focus-visible:bg-background-primary-hover",
+                  ),
+            )}
+          >
+            <Icon
+              className={cx(
+                "size-5 shrink-0 text-foreground-icon-secondary",
+                option.flip && "-scale-y-100",
+              )}
+              aria-hidden
+            />
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-body-medium text-text-secondary">
+                {t(`chat.${option.labelKey}`)}
+              </span>
+              <span className={cx("text-body-2-medium text-text-tertiary", !description && "truncate")}>
+                {description ?? t(`chat.${option.descriptionKey}`)}
+              </span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 export function PermissionMenu({
   value,
   defaultValue = "auto",
@@ -143,78 +234,13 @@ export function PermissionMenu({
           aria-label={t("chat.permissions")}
           className="flex flex-col gap-1.5 pt-1 outline-none"
         >
-          <div className="flex items-center gap-2.5 px-2 text-body-medium text-text-tertiary">
-            <span className="min-w-0 flex-1">{t("chat.permissions")}</span>
-            {(learnMoreHref || onLearnMore) &&
-              (learnMoreHref ? (
-                <a
-                  href={learnMoreHref}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="shrink-0 text-body-medium text-text-tertiary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                >
-                  {t("chat.permissionLearnMore")}
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onLearnMore}
-                  className="shrink-0 cursor-pointer text-body-medium text-text-tertiary outline-none hover:underline focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-                >
-                  {t("chat.permissionLearnMore")}
-                </button>
-              ))}
-          </div>
-          <div
-            role="radiogroup"
-            aria-label={t("chat.permissions")}
-            className="flex flex-col gap-1"
-          >
-            {COMPOSER_PERMISSIONS.map((option) => {
-              const Icon = option.icon;
-              const checked = option.id === selected;
-              const disabled = supported !== undefined && !supported.includes(option.id);
-              const description = option.id === "manual" ? manualDescription : undefined;
-              return (
-                <button
-                  key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={checked}
-                  aria-disabled={disabled || undefined}
-                  title={disabled ? t("chat.permissionUnsupported") : undefined}
-                  onClick={() => !disabled && select(option.id)}
-                  className={cx(
-                    "flex w-full items-center gap-2 rounded-[14px] p-2 text-left outline-none transition-colors",
-                    disabled
-                      ? "cursor-not-allowed opacity-50"
-                      : cx(
-                          "cursor-pointer",
-                          checked
-                            ? "bg-background-primary-hover"
-                            : "hover:bg-background-primary-hover focus-visible:bg-background-primary-hover",
-                        ),
-                  )}
-                >
-                  <Icon
-                    className={cx(
-                      "size-5 shrink-0 text-foreground-icon-secondary",
-                      option.flip && "-scale-y-100",
-                    )}
-                    aria-hidden
-                  />
-                  <span className="flex min-w-0 flex-1 flex-col">
-                    <span className="truncate text-body-medium text-text-secondary">
-                      {t(`chat.${option.labelKey}`)}
-                    </span>
-                    <span className={cx("text-body-2-medium text-text-tertiary", !description && "truncate")}>
-                      {description ?? t(`chat.${option.descriptionKey}`)}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          <PermissionHeader learnMoreHref={learnMoreHref} onLearnMore={onLearnMore} />
+          <PermissionOptions
+            supported={supported}
+            manualDescription={manualDescription}
+            selected={selected}
+            select={select}
+          />
         </AriaDialog>
       </AriaPopover>
     </AriaDialogTrigger>

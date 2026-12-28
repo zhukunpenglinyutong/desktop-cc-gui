@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ModalShell } from "@/components/dialogs";
 import { Button } from "@/components/base/buttons/button";
@@ -10,9 +10,11 @@ import {
   type PrPreview,
   type Workspace,
   type WorktreeCreateArgs,
+  type WorktreeInfo,
 } from "@/lib/ipc";
 import { useGitStore } from "@/features/git/store";
 import { useWorktreeStore } from "./store";
+import { useWorktreeList } from "./use-worktree-list";
 import {
   defaultBaseRef,
   defaultWorktreePath,
@@ -47,11 +49,15 @@ function usePrPreview({
   locationTouched: boolean;
   parentPath: string;
 }) {
-  const [preview, setPreview] = useState<PrPreview | null>(null);
-  const [resolving, setResolving] = useState(false);
-  const [resolveError, setResolveError] = useState<"notGitHub" | "invalidPrInput" | null>(null);
-  const resolveSeq = useRef(0);
-  const lastResolveKey = useRef("");
+  const [resolved, setPreview] = useState<{
+    input: string;
+    key: string;
+    value: PrPreview;
+  } | null>(null);
+  const [failure, setFailure] = useState<{
+    key: string;
+    reason: "notGitHub" | "invalidPrInput";
+  } | null>(null);
   // 建议分支带三位随机后缀（本地同名分支残留会让创建反复失败）。后缀按 PR
   // 号换一次：同一 PR 内保持稳定，否则 resolve key 每次渲染都变、解析打转。
   // 随机值不可派生，所以在渲染期重置（React 文档的 sanctioned 模式）：本次
@@ -60,52 +66,45 @@ function usePrPreview({
   if (suffix.pr !== prNumber) {
     setSuffix({ pr: prNumber, value: randomBranchSuffix() });
   }
-  const branchSuffix = suffix.value;
+  const input = JSON.stringify([parentPath, prInput.trim(), prNumber]);
+  // Keep a known title to derive the final slug, but never let a response
+  // for an earlier branch or directory certify this destination.
+  const title = resolved?.input === input ? resolved.value.title : undefined;
+  const suggestedBranch = prNumber ? suggestPrBranch(prNumber, title, suffix.value) : "";
+  const dir = locationTouched ? location.trim() : defaultWorktreePath(parentPath, suggestedBranch);
+  const key = JSON.stringify([input, suggestedBranch, dir]);
+  const preview = resolved?.key === key ? resolved.value : null;
+  const resolveError = failure?.key === key ? failure.reason : null;
+  const resolving = tab === "pr" && !!prNumber && !preview && !resolveError;
+
   useEffect(() => {
-    if (tab !== "pr") return;
-    if (!prNumber) {
+    if (tab !== "pr" || !prNumber) {
       setPreview(null);
-      setResolveError(null);
-      setResolving(false);
-      lastResolveKey.current = "";
+      setFailure(null);
       return;
     }
-    const seq = ++resolveSeq.current;
-    setResolving(true);
-    setResolveError(null);
+    if (preview) return;
+    let current = true;
+    setFailure(null);
     const timer = setTimeout(() => {
-      // preview?.title 参与派生分支名，必须跟踪；title 晚到时再跑一轮。
-      const suggested = suggestPrBranch(prNumber, preview?.title, branchSuffix);
-      const dir = locationTouched
-        ? location.trim()
-        : defaultWorktreePath(parentPath, suggested);
-      const key = `${prNumber}|${suggested}|${dir}`;
-      if (lastResolveKey.current === key) {
-        setResolving(false);
-        return;
-      }
-      lastResolveKey.current = key;
-      void ipc
-        .gitResolvePr(parentPath, prInput, suggested, dir)
-        .then((p) => {
-          if (resolveSeq.current !== seq) return;
-          setPreview(p);
-          setResolving(false);
+      void ipc.gitResolvePr(parentPath, prInput, suggestedBranch, dir)
+        .then((value) => {
+          if (current) setPreview({ input, key, value });
         })
         .catch((err) => {
-          if (resolveSeq.current !== seq) return;
-          setPreview(null);
-          setResolving(false);
-          setResolveError(String(err).includes("not_github") ? "notGitHub" : "invalidPrInput");
+          if (!current) return;
+          setFailure({
+            key,
+            reason: String(err).includes("not_github") ? "notGitHub" : "invalidPrInput",
+          });
         });
     }, 400);
-    return () => clearTimeout(timer);
-    // 依赖 preview?.title：标题晚到时重跑并复查冲突；key guard 防死循环。
-  }, [prInput, prNumber, preview?.title, location, locationTouched, parentPath, tab, branchSuffix]);
+    return () => {
+      clearTimeout(timer);
+      current = false;
+    };
+  }, [tab, prNumber, preview, parentPath, prInput, suggestedBranch, dir, input, key]);
 
-  const suggestedBranch = prNumber
-    ? suggestPrBranch(prNumber, preview?.title, branchSuffix)
-    : "";
   return { preview, resolving, resolveError, suggestedBranch };
 }
 
@@ -121,7 +120,7 @@ interface CreateSubmitState {
   newBranchClash: boolean;
   base: string | null;
   existing: string | null;
-  occupied: Set<string>;
+  occupied: Map<string, WorktreeInfo>;
 }
 
 /** Whether the current tab's pick is complete enough to submit. */
@@ -181,19 +180,19 @@ function buildCreateArgs({
   };
 }
 
-/** Worktree-create form state, derived values, and submit. Kept JSX-free so
- *  the dialog below only composes its tabs and field groups. */
-function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
-  const prefs = useWorktreeStore((s) => s.prefs);
+function useBranchSelection(parent: Workspace, tab: SourceTab) {
   const branches = useGitStore((s) => s.branchesByWorkspace[parent.path]);
   /** 当前检出分支，跟实时 status（同 useBranchSwitcher）；detached HEAD 是 "HEAD"。 */
   const currentBranch = useGitStore((s) => s.statusByWorkspace[parent.path]?.branch);
 
-  const [tab, setTab] = useState<SourceTab>("new");
-  const [occupied, setOccupied] = useState<Set<string>>(new Set());
-
-  // PR tab
-  const [prInput, setPrInput] = useState("");
+  const checkouts = useWorktreeList(parent.id, parent.path);
+  const occupied = useMemo(() => {
+    const byBranch = new Map<string, WorktreeInfo>();
+    for (const entry of checkouts?.entries ?? []) {
+      if (entry.branch && !byBranch.has(entry.branch)) byBranch.set(entry.branch, entry);
+    }
+    return byBranch;
+  }, [checkouts]);
 
   // New-branch tab
   const [branchName, setBranchName] = useState("");
@@ -203,11 +202,59 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
   // Existing-branch tab
   const [existing, setExisting] = useState<string | null>(null);
 
+  // Branch list and the default base for new branches.
+  useEffect(() => {
+    const git = useGitStore.getState();
+    void git.loadBranches(parent.path);
+    // 默认 base 取自当前分支，status 也要拉（30s TTL / 在途去重在 git store）。
+    void git.refresh(parent.path).catch(() => undefined);
+  }, [parent.path]);
+
+  // Default base: 当前分支（main/master 除外，规则与理由见 defaultBaseRef）。
+  // 派生而非写进 state：status 比分支列表晚到时默认值能自己跟上，用户手选过则不再改。
+  const defaultBase = useMemo(
+    () => defaultBaseRef(branches ?? [], currentBranch),
+    [branches, currentBranch],
+  );
+  const base = pickedBase ?? defaultBase;
+
+  const localBranchNames = useMemo(
+    () => new Set((branches ?? []).filter((b) => !b.isRemote).map((b) => b.name)),
+    [branches],
+  );
+
+  const newBranchInvalid =
+    tab === "new" && branchName.trim() !== "" && !isPlausibleBranchName(branchName.trim());
+  const newBranchClash = tab === "new" && localBranchNames.has(branchName.trim());
+
+  return {
+    branchName,
+    setBranchName,
+    newBranchInvalid,
+    newBranchClash,
+    base,
+    setPickedBase,
+    branches: branches ?? [],
+    occupied,
+    checkouts,
+    existing,
+    setExisting,
+  };
+}
+
+function useCreationTarget(
+  parent: Workspace,
+  tab: SourceTab,
+  { branchName, existing }: ReturnType<typeof useBranchSelection>,
+) {
+  const prefs = useWorktreeStore((s) => s.prefs);
+  // PR tab
+  const [prInput, setPrInput] = useState("");
+
   // Shared
   const [location, setLocation] = useState(prefs.location ?? "");
   const [locationTouched, setLocationTouched] = useState(prefs.location != null);
   const [openSessionAfter, setOpenSessionAfter] = useState(prefs.openSessionAfter);
-  const [submitting, setSubmitting] = useState(false);
 
   const prNumber = tab === "pr" ? parsePrInput(prInput) : null;
   const { preview, resolving, resolveError, suggestedBranch } = usePrPreview({
@@ -219,29 +266,6 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     parentPath: parent.path,
   });
 
-  // Branch list + occupancy (existing-branch flow blocks checked-out names).
-  useEffect(() => {
-    const git = useGitStore.getState();
-    void git.loadBranches(parent.path);
-    // 默认 base 取自当前分支，status 也要拉（30s TTL / 在途去重在 git store）。
-    void git.refresh(parent.path).catch(() => undefined);
-    void ipc
-      .gitWorktreeList(parent.path)
-      .then((list) => {
-        setOccupied(
-          new Set(list.map((w) => w.branch).filter((b): b is string => b != null)),
-        );
-      })
-      .catch(() => undefined);
-  }, [parent.path]);
-
-  // Default base: 当前分支（main/master 除外，规则与理由见 defaultBaseRef）。
-  // 派生而非写进 state：status 比分支列表晚到时默认值能自己跟上，用户手选过则不再改。
-  const defaultBase = useMemo(
-    () => defaultBaseRef(branches ?? [], currentBranch),
-    [branches, currentBranch],
-  );
-  const base = pickedBase ?? defaultBase;
   const effectiveBranch =
     tab === "pr"
       ? suggestedBranch
@@ -255,16 +279,39 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     setLocation(effectiveBranch ? defaultWorktreePath(parent.path, effectiveBranch) : "");
   }, [effectiveBranch, locationTouched, parent.path]);
 
-  const localBranchNames = useMemo(
-    () => new Set((branches ?? []).filter((b) => !b.isRemote).map((b) => b.name)),
-    [branches],
-  );
+  const onLocationChange = (value: string) => {
+    setLocation(value);
+    setLocationTouched(true);
+  };
 
-  const newBranchInvalid =
-    tab === "new" && branchName.trim() !== "" && !isPlausibleBranchName(branchName.trim());
-  const newBranchClash = tab === "new" && localBranchNames.has(branchName.trim());
+  return {
+    prInput,
+    setPrInput,
+    prNumber,
+    preview,
+    resolving,
+    resolveError,
+    location,
+    onLocationChange,
+    openSessionAfter,
+    setOpenSessionAfter,
+    effectiveBranch,
+    locationTouched,
+  };
+}
 
-  const canSubmit = canSubmitCreate({
+function useCreationSubmit(
+  parent: Workspace,
+  tab: SourceTab,
+  branches: ReturnType<typeof useBranchSelection>,
+  target: ReturnType<typeof useCreationTarget>,
+  onClose: () => void,
+) {
+  const { checkouts, newBranchInvalid, newBranchClash, base, existing, occupied } = branches;
+  const { effectiveBranch, location, locationTouched, openSessionAfter, prNumber, prInput, preview, resolving } = target;
+  const [submitting, setSubmitting] = useState(false);
+
+  const canSubmit = (tab !== "existing" || (!!checkouts && !checkouts.error)) && canSubmitCreate({
     submitting,
     effectiveBranch,
     location,
@@ -303,38 +350,76 @@ function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
     onClose();
   };
 
-  const onLocationChange = (value: string) => {
-    setLocation(value);
-    setLocationTouched(true);
-  };
+  return { canSubmit, submit };
+}
 
-  return {
-    tab,
-    setTab,
-    prInput,
-    setPrInput,
-    prNumber,
-    preview,
-    resolving,
-    resolveError,
-    branchName,
-    setBranchName,
-    newBranchInvalid,
-    newBranchClash,
-    base,
-    setPickedBase,
-    branches: branches ?? [],
-    occupied,
-    existing,
-    setExisting,
-    location,
-    onLocationChange,
-    openSessionAfter,
-    setOpenSessionAfter,
-    canSubmit,
-    submit,
-    effectiveBranch,
-  };
+/** Worktree-create form state, derived values, and submit. Kept JSX-free so
+ *  the dialog below only composes its tabs and field groups. */
+function useWorktreeCreateForm(parent: Workspace, onClose: () => void) {
+  const [tab, setTab] = useState<SourceTab>("new");
+  const branches = useBranchSelection(parent, tab);
+  const target = useCreationTarget(parent, tab, branches);
+  const submission = useCreationSubmit(parent, tab, branches, target, onClose);
+  return { tab, setTab, ...branches, ...target, ...submission };
+}
+
+function CreationSource({ form }: { form: ReturnType<typeof useWorktreeCreateForm> }) {
+  const { t } = useTranslation();
+  return (
+    <>
+      <div className="flex gap-1.5">
+        <Chip selected={form.tab === "new"} onClick={() => form.setTab("new")}>
+          {t("worktree.tabNewBranch")}
+        </Chip>
+        <Chip selected={form.tab === "existing"} onClick={() => form.setTab("existing")}>
+          {t("worktree.tabExistingBranch")}
+        </Chip>
+        <Chip selected={form.tab === "pr"} onClick={() => form.setTab("pr")}>
+          {t("worktree.tabFromPr")}
+        </Chip>
+      </div>
+
+      {form.tab === "pr" && (
+        <PrSourceFields
+          prInput={form.prInput}
+          prNumber={form.prNumber}
+          preview={form.preview}
+          resolving={form.resolving}
+          resolveError={form.resolveError}
+          effectiveBranch={form.effectiveBranch}
+          base={form.base}
+          onPrInputChange={form.setPrInput}
+        />
+      )}
+
+      {form.tab === "new" && (
+        <NewBranchFields
+          branchName={form.branchName}
+          invalid={form.newBranchInvalid}
+          clash={form.newBranchClash}
+          base={form.base}
+          branches={form.branches}
+          onBranchNameChange={form.setBranchName}
+          onBaseSelect={form.setPickedBase}
+        />
+      )}
+
+      {form.tab === "existing" && (!form.checkouts ? (
+        <span role="status" className="text-body-medium text-text-tertiary">{t("common.loading")}</span>
+      ) : form.checkouts.error ? (
+        <div role="alert" className="break-words text-body-medium text-text-error-primary">
+          {t("worktree.checkoutsUnavailable", { message: form.checkouts.error })}
+        </div>
+      ) : (
+        <ExistingBranchFields
+          existing={form.existing}
+          branches={form.branches}
+          occupied={form.occupied}
+          onExistingSelect={form.setExisting}
+        />
+      ))}
+    </>
+  );
 }
 
 /** Three-source worktree creation (new branch / existing branch / PR). The
@@ -368,51 +453,7 @@ export function WorktreeCreateDialog({
           </div>
         </div>
 
-        <div className="flex gap-1.5">
-          <Chip selected={form.tab === "new"} onClick={() => form.setTab("new")}>
-            {t("worktree.tabNewBranch")}
-          </Chip>
-          <Chip selected={form.tab === "existing"} onClick={() => form.setTab("existing")}>
-            {t("worktree.tabExistingBranch")}
-          </Chip>
-          <Chip selected={form.tab === "pr"} onClick={() => form.setTab("pr")}>
-            {t("worktree.tabFromPr")}
-          </Chip>
-        </div>
-
-        {form.tab === "pr" && (
-          <PrSourceFields
-            prInput={form.prInput}
-            prNumber={form.prNumber}
-            preview={form.preview}
-            resolving={form.resolving}
-            resolveError={form.resolveError}
-            effectiveBranch={form.effectiveBranch}
-            base={form.base}
-            onPrInputChange={form.setPrInput}
-          />
-        )}
-
-        {form.tab === "new" && (
-          <NewBranchFields
-            branchName={form.branchName}
-            invalid={form.newBranchInvalid}
-            clash={form.newBranchClash}
-            base={form.base}
-            branches={form.branches}
-            onBranchNameChange={form.setBranchName}
-            onBaseSelect={form.setPickedBase}
-          />
-        )}
-
-        {form.tab === "existing" && (
-          <ExistingBranchFields
-            existing={form.existing}
-            branches={form.branches}
-            occupied={form.occupied}
-            onExistingSelect={form.setExisting}
-          />
-        )}
+        <CreationSource form={form} />
 
         <Input
           size="small"

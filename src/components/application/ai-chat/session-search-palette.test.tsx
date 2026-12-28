@@ -127,6 +127,31 @@ async function type(value: string) {
   });
 }
 
+it("leaves the closed catalog untouched and formats fresh timestamps on reopening", async () => {
+  let reads = 0;
+  const updatedAt = Date.now() - 120_000;
+  const rows = [{ ...repos[0], get threads() {
+    reads++;
+    return [{ id: "recent", label: "Recent", time: updatedAt }];
+  } }];
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  await render(true, vi.fn(), rows);
+  expect(options()[0].textContent).toContain("Recenttime.minutes");
+  await type("missing");
+  await render(false);
+  reads = 0;
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(updatedAt + 3_600_000);
+  try {
+    await render(true, vi.fn(), rows);
+    expect(options()[0].textContent).toContain("Recenttime.hours");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
 it("lists sessions newest-first on open and jumps on click", async () => {
   const { onThreadSelect, onClose } = await render(true);
   expect(options().map((el) => el.textContent)).toEqual([
@@ -410,6 +435,27 @@ it("drops a stale content response that lands after a newer one", async () => {
     expect(options()).toHaveLength(1);
     expect(options()[0].textContent).toContain("新查询结果");
     expect(options()[0].textContent).not.toContain("旧查询结果");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the first result selectable after ArrowDown during a pending content search", async () => {
+  vi.useFakeTimers();
+  try {
+    const pending = Promise.withResolvers<MessageSearchPage>();
+    vi.mocked(ipc.searchMessages).mockReturnValueOnce(pending.promise);
+    const { onThreadSelect, onClose } = await render(true);
+    await type("正文命中");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(options()).toHaveLength(0);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })); });
+    await act(async () => { pending.resolve(page({ hits: [contentHit({})] })); });
+    expect(options()[0]?.getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" })); });
+    expect(onThreadSelect).toHaveBeenCalledWith("claude/s-1");
+    expect(onClose).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
   }

@@ -54,13 +54,25 @@ export function rememberCodexPermission(tab: ActiveSession, onlyIfMissing = fals
 /** Read the current record, since several changes can precede a storage event. */
 export function watchCodexPermissions(
   set: StoreSet,
-  onTransition: (tab: ActiveSession, permission: ComposerPermission) => void,
+  onTransition: (tab: ActiveSession | null, permission: ComposerPermission) => void,
 ) {
   if (typeof window === "undefined") return () => {};
   const onStorage = (event: StorageEvent) => {
     if (event.key !== null && !event.key.startsWith(PERMISSION_PREFIX)) return;
     const observed = PERMISSION_MODES.find(mode => mode === event.newValue) ?? "auto";
     const transitions: ActiveSession[] = [];
+    if (event.key && observed !== "bypass") {
+      try {
+        const parts: unknown = JSON.parse(event.key.slice(PERMISSION_PREFIX.length));
+        if (Array.isArray(parts) && parts.length === 2 && parts.every(item => typeof item === "string")) {
+          transitions.push({ engine: "codex", workspacePath: parts[0], sessionId: parts[1] });
+        }
+      } catch {
+        return;
+      }
+    } else if (event.key === null) {
+      onTransition(null, "auto");
+    }
     set(state => {
       let active = state.active;
       let changed = false;

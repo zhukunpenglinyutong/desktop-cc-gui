@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Focusable } from "react-aria-components";
 import { Button } from "@/components/base/buttons/button";
@@ -13,181 +12,142 @@ import { listenRelay, listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { Switch } from "@/components/base/switch/switch";
 import { cx } from "@/utils/cx";
+import { useAccessSnapshot } from "./useWebAccessTask";
+import { reserveRelayResult, useRelayTask, type RelayTasks } from "./useRelayTask";
+import { queueSettingsEdit } from "./settings-write";
+
+type RelayProps = {
+  relayTasks: RelayTasks;
+  relayUrl: string;
+  relayKey: string;
+  onRelayUrlChange: (url: string) => void;
+  onRelayKeyChange: (key: string) => void;
+  /** Connecting the relay starts the local bridge (it forwards through it),
+   *  so the LAN pane re-reads its status instead of sitting on a stale
+   *  已停止. */
+  onInfoRefresh: () => void;
+};
+
+async function readUnattended() {
+  return (await ipc.refreshAppSettings()).webRelayUnattended === true;
+}
+
+function useRelay(props: RelayProps) {
+  const status = useAccessSnapshot<RelayInfo | null>(null, ipc.webRelayStatus);
+  const unattended = useAccessSnapshot(false, readUnattended);
+  const task = useRelayTask(props.relayTasks);
+  const url = props.relayUrl.trim();
+  const key = props.relayKey.trim();
+
+  useTauriEvent(() => listenSettingsChanged(unattended.refresh));
+  useTauriEvent(() => listenRelay(status.refresh));
+
+  async function dial() {
+    if (!task.mounted.current || !url || !key) return;
+    const acceptResult = reserveRelayResult();
+    // Native start persists the target itself. Serialize it with every
+    // whole-settings editor and claim the result before releasing the queue.
+    const isCurrent = await queueSettingsEdit(async () => {
+      if (!task.mounted.current) return;
+      await ipc.webRelayStart(url, key);
+      return acceptResult();
+    });
+    if (!isCurrent) return;
+
+    // Start can create the LAN bridge. Refresh its owner even if the user
+    // switched back to LAN while the native command was in flight.
+    props.onInfoRefresh();
+    // A connection event can precede the native reply.
+    if (task.mounted.current && isCurrent()) await status.refresh();
+  }
+
+  const stopRelay = () => task.run(async () => {
+    // A queued disconnect remains intentional across navigation.
+    await queueSettingsEdit(() => ipc.webRelayStop());
+    status.publish(null);
+    unattended.publish(false);
+  });
+
+  const toggleUnattended = (enabled: boolean) => task.run(async () => {
+    try {
+      // Finish the explicit setting edit. Only initiate a new connection
+      // when the user is still on the WAN pane.
+      const target = enabled ? { url, key } : undefined;
+      const acceptResult = target && reserveRelayResult();
+      await queueSettingsEdit(async () => {
+        await ipc.webRelayUnattended(enabled, target);
+        acceptResult?.();
+      });
+      if (!task.mounted.current) return;
+      unattended.publish(enabled);
+      if (enabled && !status.value) await dial();
+    } catch (error) {
+      // The marker may have committed even when the dial failed.
+      await unattended.refresh();
+      throw error;
+    }
+  });
+
+  return {
+    relay: status.value,
+    unattended: unattended.value,
+    relayBusy: task.busy,
+    error: task.error ?? status.error ?? unattended.error ?? status.value?.error,
+    disabled: task.busy || (!status.value && (!url || !key)),
+    unattendedDisabled: task.busy || (!unattended.value && (!url || !key)),
+    startRelay: () => task.run(dial),
+    stopRelay,
+    toggleUnattended,
+  };
+}
+
+function RelayIndicator({ error, live }: { error?: string | null; live?: boolean }) {
+  const { t } = useTranslation();
+  // A failed stop must remain visible even with a connected snapshot.
+  const relayState = error
+    ? {
+        dot: "bg-text-error-primary",
+        text: t("settings.webRelayFailed") + ": " + error,
+      }
+    : live
+      ? { dot: "bg-[var(--color-status-unseen)]", text: t("settings.webRelayStateLive") }
+      : { dot: "bg-foreground-icon-tertiary", text: t("settings.webRelayStateIdle") };
+
+  return (
+    <Tooltip delay={150}>
+      <Focusable>
+        <button
+          type="button"
+          aria-label={relayState.text}
+          className="flex size-3.5 shrink-0 cursor-help items-center justify-center"
+        >
+          <span className={cx("size-2 rounded-full", relayState.dot)} aria-hidden />
+        </button>
+      </Focusable>
+      <TooltipContent className="max-w-[320px] whitespace-pre-line">
+        {relayState.text}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 /**
  * 中转服务: connects this desktop to the relay Worker. The address and key
  * fields stay editable by hand — a custom domain is pointed at the relay here.
  */
-export function WebRelayCard({
-  relayUrl,
-  relayKey,
-  onRelayUrlChange,
-  onRelayKeyChange,
-  saveRelayFields,
-  onInfoRefresh,
-}: {
-  relayUrl: string;
-  relayKey: string;
-  onRelayUrlChange: (url: string) => void;
-  onRelayKeyChange: (key: string) => void;
-  saveRelayFields: (url: string, key: string) => Promise<void>;
-  /** Connecting the relay starts the local bridge (it forwards through it),
-   *  so the LAN pane re-reads its status instead of sitting on a stale
-   *  已停止. */
-  onInfoRefresh: () => void;
-}) {
+export function WebRelayCard(props: RelayProps) {
   const { t } = useTranslation();
-  const [relay, setRelay] = useState<RelayInfo | null>(null);
-  const [relayBusy, setRelayBusy] = useState(false);
-  const [relayError, setRelayError] = useState<string | null>(null);
-  /** 无人值守: the one piece of the relay that is remembered across launches.
-   *  Re-read from settings, not derived from `relay` — 断开中转 clears it
-   *  backend-side, and the web build shares the same command. */
-  const [unattended, setUnattended] = useState(false);
-
-  const refreshUnattended = useCallback(
-    () =>
-      // De-cached read: 断开中转 clears the marker backend-side, and that write
-      // never passes through the frontend's cached copy.
-      ipc
-        .refreshAppSettings()
-        .then((s) => setUnattended(s.webRelayUnattended === true))
-        .catch(() => {}),
-    [],
-  );
-
-  useEffect(() => {
-    void refreshUnattended();
-  }, [refreshUnattended]);
-
-  useTauriEvent(() => listenSettingsChanged(refreshUnattended));
-
-  const refreshRelay = useCallback(() => {
-    void ipc
-      .webRelayStatus()
-      .then((status) => {
-        setRelay(status);
-        // A healthy backend clears any local error text: the connected event
-        // and the failure text describe the same thing.
-        if (status && !status.error) setRelayError(null);
-      })
-      .catch(() => {});
-  }, []);
-
-  useTauriEvent(() =>
-    listenRelay(() => {
-      // The backend never gives up while the switch is on, so the event only
-      // says "the status moved" — the read below is what the dot paints.
-      refreshRelay();
-    }),
-  );
-
-  // The status is event-driven while the card is mounted; this fetch runs once
-  // so opening the tab shows the real state, not idle grey.
-  useEffect(() => {
-    refreshRelay();
-  }, [refreshRelay]);
-
-  const startRelay = useCallback(async () => {
-    setRelayBusy(true);
-    setRelayError(null);
-    try {
-      await ipc.webRelayStart(relayUrl.trim(), relayKey.trim());
-      await saveRelayFields(relayUrl.trim(), relayKey.trim());
-      // Not the snapshot the command returned: the agent dials in milliseconds
-      // and pushes its `connected` event before that response lands, so
-      // writing the snapshot would paint 未连接 over a relay that is already
-      // up. The status read happens after both and is authoritative.
-      refreshRelay();
-      onInfoRefresh();
-    } catch (e) {
-      setRelayError(String(e));
-    } finally {
-      setRelayBusy(false);
-    }
-  }, [relayUrl, relayKey, saveRelayFields, refreshRelay, onInfoRefresh]);
-
-  const stopRelay = useCallback(async () => {
-    setRelayBusy(true);
-    try {
-      await ipc.webRelayStop();
-      setRelay(null);
-      // 断开 also clears 无人值守 backend-side: one action says "stop it and
-      // do not come back by yourself".
-      setUnattended(false);
-    } catch (e) {
-      setRelayError(String(e));
-    } finally {
-      setRelayBusy(false);
-    }
-  }, []);
-
-  /** 无人值守: write the marker and, when switching it on, dial right away —
-   *  the point of the switch is a tunnel that is up, not one that waits for
-   *  the next launch. Switching it off only drops the marker; the running
-   *  tunnel is the button's business. */
-  const toggleUnattended = useCallback(
-    async (enabled: boolean) => {
-      setRelayError(null);
-      try {
-        await ipc.webRelayUnattended(enabled);
-        setUnattended(enabled);
-        if (enabled && !relay) await startRelay();
-      } catch (e) {
-        setRelayError(String(e));
-        // The marker may have committed before the dial failed: re-read
-        // instead of guessing which half landed.
-        void refreshUnattended();
-      }
-    },
-    [relay, startRelay, refreshUnattended],
-  );
-
-  // Relay state dot: driven by the backend's own state, so a reconnect clears
-  // it by itself. The failure reason rides on RelayInfo.error from the status
-  // read — listenRelay carries no payload, it only says the status moved.
-  // relayError covers the failures that never reach backend state: local
-  // start/stop command errors.
-  //
-  // The dot doubles as the error surface: relay failures run long ("IO error:
-  // 由于目标计算机积极拒绝，无法连接。 (os error 10061)") and an inline line
-  // would shove the whole card row up and down on every reconnect. Same
-  // pattern as the deploy status icon.
-  const relayState = relay?.error
-    ? {
-        dot: "bg-text-error-primary",
-        text: `${t("settings.webRelayFailed")}: ${relay.error}`,
-      }
-    : relay?.connected
-      ? { dot: "bg-[var(--color-status-unseen)]", text: t("settings.webRelayStateLive") }
-      : relayError
-        ? {
-            dot: "bg-text-error-primary",
-            text: `${t("settings.webRelayFailed")}: ${relayError}`,
-          }
-        : { dot: "bg-foreground-icon-tertiary", text: t("settings.webRelayStateIdle") };
+  const { relayUrl, relayKey, onRelayUrlChange, onRelayKeyChange } = props;
+  const {
+    relay, relayBusy, unattended, error, disabled, unattendedDisabled, toggleUnattended, stopRelay, startRelay,
+  } = useRelay(props);
 
   return (
     <SettingsCard>
       <SettingsRow
         anchor="webRelay"
         label={t("settings.webRelay")}
-        labelAdornment={
-          <Tooltip delay={150}>
-            <Focusable>
-              <button
-                type="button"
-                aria-label={relayState.text}
-                className="flex size-3.5 shrink-0 cursor-help items-center justify-center"
-              >
-                <span className={cx("size-2 rounded-full", relayState.dot)} aria-hidden />
-              </button>
-            </Focusable>
-            <TooltipContent className="max-w-[320px] whitespace-pre-line">
-              {relayState.text}
-            </TooltipContent>
-          </Tooltip>
-        }
+        labelAdornment={<RelayIndicator error={error} live={relay?.connected} />}
       >
         <div className="flex items-center gap-2">
           {/* 无人值守 sits next to the button, not in the label: it is a
@@ -206,7 +166,7 @@ export function WebRelayCard({
                 size="sm"
                 shape="pill"
                 isSelected={unattended}
-                isDisabled={relayBusy || (!relay && (!relayUrl.trim() || !relayKey.trim()))}
+                isDisabled={unattendedDisabled}
                 onChange={(enabled) => void toggleUnattended(enabled)}
               />
             </Focusable>
@@ -217,7 +177,7 @@ export function WebRelayCard({
           <Button
             size="small"
             variant={relay ? "secondary" : "primary"}
-            disabled={relayBusy || (!relay && (!relayUrl.trim() || !relayKey.trim()))}
+            disabled={disabled}
             onClick={() => void (relay ? stopRelay() : startRelay())}
           >
             {relay ? t("settings.webRelayStop") : t("settings.webRelayStart")}
@@ -230,6 +190,7 @@ export function WebRelayCard({
           size="small"
           placeholder="https://ccgui-relay.<account>.workers.dev"
           value={relayUrl}
+          isReadOnly={relayBusy}
           onChange={onRelayUrlChange}
         />
         <Input
@@ -238,6 +199,7 @@ export function WebRelayCard({
           size="small"
           placeholder={t("settings.webRelayKeyHint")}
           value={relayKey}
+          isReadOnly={relayBusy}
           onChange={onRelayKeyChange}
         />
         {/* No inline error line: the state dot's tooltip carries the full

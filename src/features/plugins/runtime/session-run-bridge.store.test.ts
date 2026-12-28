@@ -12,6 +12,7 @@ vi.mock("@/lib/ipc", () => ({
   ipc: {
     getCliConfig: vi.fn(async () => ({ codex: { providers: { A: {}, B: {}, "plugin-provider": {} } } })),
     sendMessage: vi.fn(),
+    rememberSessionModel: vi.fn().mockResolvedValue(undefined),
     listEngineModels: vi.fn(),
     getAppSettings: vi.fn(async () => ({})),
     rescanSessions: vi.fn(async () => {}),

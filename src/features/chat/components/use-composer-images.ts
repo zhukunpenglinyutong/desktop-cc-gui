@@ -61,12 +61,7 @@ function withImages(
   return { ...current, images: [...images], error: null };
 }
 
-export function useComposerImages(sessionKey: string): ComposerImages {
-  const { t } = useTranslation();
-  const attachments = useChatStore(
-    (s) => s.composerAttachments[sessionKey] ?? EMPTY_ATTACHMENTS,
-  );
-  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
+export function useAttachmentKey(sessionKey: string) {
   /** Move-log position read in the same render as `sessionKey`: the pair says
    *  "this key, as of this move". Uploads replay only later moves. Reading
    *  the position at call time instead would skip a move made between the
@@ -77,12 +72,16 @@ export function useComposerImages(sessionKey: string): ComposerImages {
 
   // A stale dialog can call even the synchronous error path. Resolve every
   // callback against its own render and stop before further IPC on removal.
-  const target = useCallback(() => {
+  return useCallback(() => {
     const state = useChatStore.getState();
     const key = resolveAttachmentKey(state.composerAttachmentMoves, sessionKey, keySeq);
     return key !== null && !state.archivedSessionKeys[key] ? key : null;
   }, [sessionKey, keySeq]);
+}
 
+function useAttachmentTarget(sessionKey: string) {
+  const target = useAttachmentKey(sessionKey);
+  const setComposerAttachments = useChatStore((s) => s.setComposerAttachments);
   const update = useCallback(
     (fn: (current: ComposerAttachments) => ComposerAttachments) => {
       const key = target();
@@ -95,6 +94,12 @@ export function useComposerImages(sessionKey: string): ComposerImages {
     [target, setComposerAttachments],
   );
 
+  return { target, update };
+}
+
+type AttachmentTarget = ReturnType<typeof useAttachmentTarget>;
+
+function useAttachmentControls(update: AttachmentTarget["update"]) {
   /** Drop one attachment and its preview. */
   const removeImage = useCallback((path: string) => {
     update((current) => {
@@ -121,79 +126,89 @@ export function useComposerImages(sessionKey: string): ComposerImages {
     update((current) => (current.error === null ? current : { ...current, error: null }));
   }, [update]);
 
-  /** Resolve one attachment's chip thumbnail through readFile (data URL),
-   * then fill in size (from the data URL payload) and pixel dimensions (from
-   * decoding the image). Unreadable/oversized files simply get no thumbnail —
-   * the chip falls back to a plain filename. */
-  const loadPreview = useCallback((path: string, name: string) => {
-    ipc
-      .readFile(path)
-      .then(async (content) => {
-        if (content.kind !== "image" || !content.dataUrl) return;
-        const url = content.dataUrl;
-        const dims = (await imageDimensions(url)) ?? undefined;
-        update(
-          (current) =>
-            // The attachment may have been removed (or the session cleared)
-            // while the read was in flight: a preview for a gone path would
-            // resurrect it in the map and keep the chip alive in the lightbox.
-            current.images.includes(path)
-              ? {
-                  ...current,
-                  previews: {
-                    ...current.previews,
-                    [path]: {
-                      url,
-                      name,
-                      width: dims?.width,
-                      height: dims?.height,
-                      size: dataUrlBytes(url) ?? undefined,
-                    },
-                  },
-                }
-              : current,
-        );
-      })
-      .catch(() => {});
-  }, [update]);
+  return { removeImage, clearImages, dismissImageError };
+}
 
-  const pasteImages = useCallback(
+async function readPreview(path: string, name: string): Promise<AttachmentPreview | null> {
+  const content = await ipc.readFile(path);
+  if (content.kind !== "image" || !content.dataUrl) return null;
+  const url = content.dataUrl;
+  const dims = await imageDimensions(url);
+  return {
+    url,
+    name,
+    width: dims?.width,
+    height: dims?.height,
+    size: dataUrlBytes(url) ?? undefined,
+  };
+}
+
+function useAttachmentPreview(update: AttachmentTarget["update"]) {
+  return useCallback((path: string, name: string) => {
+    void readPreview(path, name).then((preview) => {
+      if (!preview) return;
+      // A delayed thumbnail cannot resurrect a removed chip or a deleted tab.
+      update((current) => current.images.includes(path)
+        ? { ...current, previews: { ...current.previews, [path]: preview } }
+        : current,
+      );
+    }).catch(() => {
+      // Unreadable and oversized files still have a usable filename chip.
+    });
+  }, [update]);
+}
+
+type ImageSource = AttachmentTarget & { loadPreview: ReturnType<typeof useAttachmentPreview> };
+
+function readClipboardImage(file: File, onLoad: (base64: string) => void, onError: (error: unknown) => void) {
+  const reader = new FileReader();
+  reader.onload = () => {
+    const dataUrl = typeof reader.result === "string" ? reader.result : "";
+    const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+    if (base64) onLoad(base64);
+  };
+  reader.onerror = () => onError(reader.error ?? new DOMException("NotReadableError"));
+  try {
+    reader.readAsDataURL(file);
+  } catch (error) {
+    onError(error);
+  }
+}
+
+function useImagePaste({ target, update, loadPreview }: ImageSource) {
+  const { t } = useTranslation();
+  return useCallback(
     (files: File[]) => {
       if (!update((current) => (current.error === null ? current : { ...current, error: null }))) return;
+      const fail = (error: unknown) => {
+        update((current) => ({
+          ...current,
+          error: t("chat.imagePasteFailed", { message: String(error) }),
+        }));
+      };
       for (const file of files) {
         const ext = file.type.split("/")[1]?.toLowerCase() ?? "png";
         if (!IMAGE_EXTENSIONS.includes(ext)) continue;
         const name = file.name || `pasted-image.${ext}`;
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = typeof reader.result === "string" ? reader.result : "";
-          const base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
-          if (!base64 || target() === null) return;
-          ipc
-            .savePastedImage(base64, ext)
-            .then((path) => {
-              if (update((current) => withImages(current, [path]))) loadPreview(path, name);
-            })
-            .catch((err) =>
-              update(
-                (current) => ({
-                  ...current,
-                  error: t("chat.imagePasteFailed", { message: String(err) }),
-                }),
-              ),
-            );
-        };
-        reader.readAsDataURL(file);
+        readClipboardImage(file, (base64) => {
+          if (target() === null) return;
+          void ipc.savePastedImage(base64, ext).then((path) => {
+            if (update((current) => withImages(current, [path]))) loadPreview(path, name);
+          }).catch(fail);
+        }, fail);
       }
     },
     [target, t, update, loadPreview],
   );
+}
 
-  /** Import user-picked image files: copy them into the app sandbox (picked
-   * paths live outside it, so the engines' path-based pipeline cannot read
-   * them in place), then attach with chip previews. `supported` gates engines
-   * without image input. */
-  const importImageFiles = useCallback(
+/** Import user-picked image files: copy them into the app sandbox (picked
+ * paths live outside it, so the engines' path-based pipeline cannot read
+ * them in place), then attach with chip previews. `supported` gates engines
+ * without image input. */
+function useImageImport({ target, update, loadPreview }: ImageSource) {
+  const { t } = useTranslation();
+  return useCallback(
     (paths: string[], supported: boolean) => {
       if (!supported) {
         update((current) => ({
@@ -222,6 +237,17 @@ export function useComposerImages(sessionKey: string): ComposerImages {
     },
     [target, t, update, loadPreview],
   );
+}
+
+export function useComposerImages(sessionKey: string): ComposerImages {
+  const attachments = useChatStore(
+    (s) => s.composerAttachments[sessionKey] ?? EMPTY_ATTACHMENTS,
+  );
+  const destination = useAttachmentTarget(sessionKey);
+  const { removeImage, clearImages, dismissImageError } = useAttachmentControls(destination.update);
+  const loadPreview = useAttachmentPreview(destination.update);
+  const pasteImages = useImagePaste({ ...destination, loadPreview });
+  const importImageFiles = useImageImport({ ...destination, loadPreview });
 
   return useMemo(
     () => ({

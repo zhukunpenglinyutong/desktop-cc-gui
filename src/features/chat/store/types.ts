@@ -36,6 +36,8 @@ export interface SendOptions {
    *  compact RPC 命令。用户自定义的同名目录命令不带这个标记，仍按普通
    *  提示词发给 CLI。 */
   nativeCompact?: boolean;
+  /** Automatic continuation remains valid only while its original pane and permissions survive. */
+  canResume?: () => boolean;
   /** 内部：宿主能力（插件 session-run bridge）用它在 spawn 成功后拿到
    *  runId / 原生 sessionId，好把轮次回执给发起方。聊天发送不传。 */
   onStarted?: (info: { runId: string; sessionId: string | null }) => void;
@@ -44,6 +46,8 @@ export interface SendOptions {
 export interface ChatStore {
   workspaces: Workspace[];
   sessions: SessionMeta[];
+  /** Sources for tabs that outlive their engine's visibility in the sidebar. */
+  hiddenRemoteSessions: SessionMeta[];
   /** Persisted archive identities mirrored from the backend. Engine events
    * consult this map so a late event cannot reinsert an archived row. */
   archivedSessionKeys: Record<string, true>;
@@ -83,6 +87,11 @@ export interface ChatStore {
    *  (default), false = stay expanded until the user folds it. Persisted in
    *  app settings. */
   thinkingAutoCollapse: boolean;
+  thinkingDefaultCollapsed: boolean;
+  /** Per-switch edit counters. A late settings read must not undo a newer click,
+   *  even when the user has toggled back to the initial value. */
+  thinkingAutoRevision: number;
+  thinkingDefaultRevision: number;
   /** 始终显示回复明细 (设置 → 通用 → 行为): false = reveal on hover
    *  (default), true = keep completed replies' metadata visible. Persisted in
    *  app settings. */
@@ -238,6 +247,7 @@ export interface ChatStore {
   ) => Promise<void>;
   setSendShortcut: (shortcut: string) => void;
   setThinkingAutoCollapse: (autoCollapse: boolean) => void;
+  setThinkingDefaultCollapsed: (collapsed: boolean) => void;
   /** 始终显示回复明细 (设置 → 通用 → 行为), persisted in app settings. */
   setAlwaysShowReplyDetails: (alwaysShow: boolean) => void;
   /** 宽幕布 (设置 → 通用 → 外观), persisted in app settings. */
@@ -262,13 +272,13 @@ export interface ChatStore {
   refreshSubagentStatus: (key: string) => Promise<void>;
   /** Cancel retries and discard an in-flight subagent-status result. */
   cancelSubagentStatusRefresh: (key: string) => void;
-  /** 发送。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
+  /** 仅当前发送得到成功回执且未取消时返回 true。`target` 不传时发给当前激活会话；分屏里每格带上自己的会话。 */
   send: (
     prompt: string,
     images: string[],
     options?: SendOptions,
     target?: ActiveSession | null,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Answer a permission-denial grant card: persist the directory grant
    * (accept) or mark the card declined. */
   respondToGrant: (key: string, seq: number, accept: boolean) => Promise<void>;
@@ -298,7 +308,7 @@ export interface ChatStore {
   resumePlanReview: (key: string, resume: string | null) => void;
   /** Re-send the session's last user message (grant card's one-click retry
    * after a directory grant takes effect on the next launch). */
-  resendLastUser: (key: string) => Promise<void>;
+  resendLastUser: (key: string) => Promise<boolean>;
   /** Enqueue a message while a turn streams (default: the active session). */
   queueMessage: (
     text: string,
@@ -313,13 +323,13 @@ export interface ChatStore {
   moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;
   /** Send one queued message now: it takes the head of the queue, and a
    *  running turn is stopped so the send is not left behind it. */
-  sendQueuedNow: (id: string, key?: string) => Promise<void>;
+  sendQueuedNow: (id: string, key?: string) => Promise<boolean>;
   /** Drop every queued message from a session (default: the active one). */
   clearQueue: (key?: string) => void;
   /** Stop the running turn (default: the active session). */
   interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
-  deleteSession: (engine: string, sessionId: string) => Promise<void>;
+  deleteSession: (engine: string, sessionId: string, confirmed?: SessionMeta) => Promise<void>;
   pinSession: (
     engine: string,
     sessionId: string,
@@ -335,7 +345,7 @@ export interface ChatStore {
    *  auto-compaction threshold ("threshold"). */
   compactContext: (
     key?: string,
-    options?: { trigger?: "manual" | "threshold" },
+    options?: { trigger?: "manual" | "threshold"; source?: ActiveSession },
   ) => Promise<void>;
   /** Re-fetch the latest token usage from session history for the current session. */
   refreshSessionUsage: (key?: string) => Promise<void>;

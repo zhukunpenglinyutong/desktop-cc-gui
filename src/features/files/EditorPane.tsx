@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import CodeMirror from "@uiw/react-codemirror";
-import { EditorSelection, type Extension } from "@codemirror/state";
-import { closeSearchPanel, openSearchPanel } from "@codemirror/search";
+import type { Extension } from "@codemirror/state";
 import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import { useTranslation } from "react-i18next";
 import type { FileContent } from "@/lib/ipc";
-import { errorText } from "@/lib/errors";
 import { Button } from "@/components/base/buttons/button";
 import { cx } from "@/utils/cx";
 import { useActionFeedback } from "@/components/base/action-feedback";
@@ -16,16 +14,9 @@ import { IS_MAC, isWeb } from "@/lib/platform";
 import { fileName, useFilesStore } from "./store";
 import type { OpenFileState } from "./store";
 import { BinaryFileView, ImageFileView } from "./EditorFallbackViews";
-import {
-  EditorSearchPanel,
-  type EditorSearchDirection,
-  type EditorSearchFocusRequest,
-} from "./EditorSearchPanel";
-import {
-  clearEditorSearchQuery,
-  createEditorSearchExtensions,
-  type EditorSearchKeymapActions,
-} from "./editor-search";
+import { EditorSearchPanel } from "./EditorSearchPanel";
+import { useEditorSearch } from "./useEditorSearch";
+import { useEditorDraft } from "./useEditorDraft";
 import { sessionKey, useChatStore } from "@/features/chat/store";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
@@ -42,7 +33,6 @@ import {
   opensInPreview,
   type EditorViewMode,
 } from "./editor-view-mode";
-import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { forgetPreviewScroll } from "./preview-scroll-memory";
 import { usePreviewScrollMemory } from "./usePreviewScrollMemory";
 import { EditorView, lineNumbers, type ViewUpdate } from "@codemirror/view";
@@ -84,13 +74,17 @@ function useIsDark(): boolean {
 export function EditorPane({ path }: { path: string }) {
   const entry = useFilesStore((s) => s.fileStates[path]);
   const [wordWrap, setWordWrap] = useState(false);
-  const [viewMode, setViewMode] = useState<EditorViewMode | null>(null);
+  const [viewMode, setViewMode] = useState<{ path: string; mode: EditorViewMode } | null>(null);
   const name = entry?.name ?? fileName(path);
   const defaultViewMode = canPreviewFile(name, !isWeb) && opensInPreview(name) ? "preview" : "edit";
 
-  useEffect(() => {
-    if (entry?.content) setViewMode((current) => current ?? defaultViewMode);
-  }, [entry?.content, defaultViewMode]);
+  // A rename can turn Markdown into HTML. Never inherit permission to
+  // render a different path's scripts from an earlier preview.
+  const mode = viewMode?.path === path ? viewMode.mode : defaultViewMode;
+  const changeViewMode = useCallback((mode: EditorViewMode) => setViewMode({ path, mode }), [path]);
+  useLayoutEffect(() => {
+    setViewMode((current) => current?.path === path ? current : null);
+  }, [path]);
 
   if (!entry || entry.loading) {
     return <CenteredSpinner />;
@@ -104,11 +98,11 @@ export function EditorPane({ path }: { path: string }) {
   // Remount the editor draft on reload while keeping the view mode above it.
   return (
     <FileEditor
-      key={`${path}:${entry.loadNonce}`}
+      key={`${entry.editorId ?? path}:${entry.loadNonce}`}
       path={path}
       content={entry.content}
-      viewMode={viewMode ?? defaultViewMode}
-      onViewModeChange={setViewMode}
+      viewMode={mode}
+      onViewModeChange={changeViewMode}
       wordWrap={wordWrap}
       onToggleWordWrap={() => setWordWrap((wrap) => !wrap)}
     />
@@ -190,23 +184,16 @@ function FileLoadError({ path, entry }: { path: string; entry: OpenFileState }) 
   );
 }
 
-function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onToggleWordWrap }: {
+interface FileEditorProps {
   path: string;
   content: FileContent;
   viewMode: EditorViewMode;
   onViewModeChange: (mode: EditorViewMode) => void;
   wordWrap: boolean;
   onToggleWordWrap: () => void;
-}) {
-  const { t } = useTranslation();
-  const setFileDirty = useFilesStore((s) => s.setFileDirty);
-  const reloadFile = useFilesStore((s) => s.reloadFile);
-  const entry = useFilesStore((s) => s.fileStates[path]);
-  const saveFile = useFilesStore((s) => s.saveFile);
-  // Inactive (invisible) editors stay mounted; only the visible tab may
-  // answer Cmd/Ctrl+S, or every open file would save at once.
-  const isActiveTab = useFilesStore((s) => s.activeFilePath === path);
-  const dark = useIsDark();
+}
+
+function useEditorRef() {
   const editorRef = useRef<EditorView | null>(null);
   useEffect(() => {
     const measure = () => {
@@ -221,56 +208,41 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
       editorRef.current = null;
     };
   }, []);
+  return editorRef;
+}
 
-  const name = entry?.name ?? fileName(path);
-  const isMarkdown = isMarkdownFile(name);
-  const isHtml = isHtmlFile(name);
-  // HTML gets the preview toggle only where the preview protocol exists
-  // (desktop), and opens as code: rendering runs the page's scripts, so it
-  // waits for an explicit click (see editor-view-mode.ts).
-  const canPreview = canPreviewFile(name, !isWeb);
-
-  const [draft, setDraft] = useState(content.text ?? "");
-  const [savedText, setSavedText] = useState(content.text ?? "");
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
-  // HTML preview reload: bumped to remount the iframe (the frame reads the
-  // saved file itself, so there is nothing else to refresh).
-  const [previewReloadKey, setPreviewReloadKey] = useState(0);
-  // Find bar for the markdown preview (⌘F / header button); closing the
-  // preview drops it so switching back to read mode starts clean.
-  const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
-  // Keep the offset across preview remounts, but not edits or file reloads.
-  const setPreviewScrollNode = usePreviewScrollMemory(path, isActiveTab, previewSearchOpen);
-  useEffect(() => {
-    forgetPreviewScroll(path);
-  }, [path, draft]);
+function useEditorExtensions(name: string, wordWrap: boolean, searchExtensions: Extension[]) {
   const [langExt, setLangExt] = useState<Extension[]>([]);
-  // Truncated files are partial; remote files are unwritable; decode failures
-  // show replacement characters and must never be saved over the source bytes.
-  const readOnly = content.truncated || content.readOnly === true || content.decodeError === true;
+  // Resolve a CodeMirror grammar from the file extension (lazy-loaded).
+  useEffect(() => {
+    let cancelled = false;
+    setLangExt([]);
+    const desc = LanguageDescription.matchFilename(languages, name);
+    if (!desc) return;
+    void desc.load().then((ext) => {
+      if (!cancelled) setLangExt([ext]);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [name]);
 
-  // Editor find/replace: React owns the visible card, CodeMirror owns the
-  // search state, match highlighting and navigation commands. The native
-  // panel is replaced by a hidden element (see editor-search.ts).
-  const [editorView, setEditorView] = useState<EditorView | null>(null);
-  const [hasSelection, setHasSelection] = useState(false);
-  const updateSelection = useCallback((update: ViewUpdate) => {
-    if (update.startState.selection.main.empty !== update.state.selection.main.empty) {
-      setHasSelection(!update.state.selection.main.empty);
-    }
-  }, []);
-  const activeWorkspace = useChatStore((s) => s.active?.workspacePath);
-  const referencePath = activeWorkspace ? workspaceRelativePrefix(activeWorkspace, path) : null;
-  // Transcripts and names the reference syntax cannot carry get no entry;
-  // other unmet preconditions stay visible with the reason (ui-ux-spec §3).
-  const showQuote = viewMode === "edit" && !entry?.session &&
-    (referencePath === null || isTextReferencePath(referencePath));
-  const quoteBlockedReason = !activeWorkspace
-    ? t("files.quoteSelectionNoSession")
-    : referencePath === null
-      ? t("files.quoteSelectionOutsideWorkspace")
-      : hasSelection ? undefined : t("files.quoteSelectionEmpty");
+  return useMemo(
+    () => [
+      CM_LINE_SELECTION,
+      ...langExt,
+      ...searchExtensions,
+      ...(wordWrap ? [EditorView.lineWrapping] : []),
+    ],
+    [langExt, wordWrap, searchExtensions],
+  );
+}
+
+function useLineLocation(
+  { path, viewMode, onViewModeChange }: FileEditorProps,
+  editorView: EditorView | null,
+  isActiveTab: boolean,
+) {
   const lineLocation = useFilesStore((s) => s.lineLocation?.path === path ? s.lineLocation : null);
 
   useEffect(() => {
@@ -289,11 +261,36 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
     });
     useFilesStore.setState((s) => s.lineLocation === lineLocation ? { lineLocation: null } : s);
   }, [editorView, isActiveTab, lineLocation, onViewModeChange, viewMode]);
+}
+
+function useQuoteSelection(
+  { path, viewMode }: FileEditorProps,
+  editorRef: RefObject<EditorView | null>,
+  isSession: boolean,
+) {
+  const { t } = useTranslation();
+  const [hasSelection, setHasSelection] = useState(false);
+  const updateSelection = useCallback((update: ViewUpdate) => {
+    if (update.startState.selection.main.empty !== update.state.selection.main.empty) {
+      setHasSelection(!update.state.selection.main.empty);
+    }
+  }, []);
+  const activeWorkspace = useChatStore((s) => s.active?.workspacePath);
+  const referencePath = activeWorkspace ? workspaceRelativePrefix(activeWorkspace, path) : null;
+  // Transcripts and names the reference syntax cannot carry get no entry;
+  // other unmet preconditions stay visible with the reason (ui-ux-spec §3).
+  const showQuote = viewMode === "edit" && !isSession &&
+    (referencePath === null || isTextReferencePath(referencePath));
+  const quoteBlockedReason = !activeWorkspace
+    ? t("files.quoteSelectionNoSession")
+    : referencePath === null
+      ? t("files.quoteSelectionOutsideWorkspace")
+      : hasSelection ? undefined : t("files.quoteSelectionEmpty");
 
   const quoteSelection = () => {
     const { active, drafts, setDraft } = useChatStore.getState();
     const view = editorRef.current;
-    if (!active || !view || entry?.session) return;
+    if (!active || !view || isSession) return;
     const relativePath = workspaceRelativePrefix(active.workspacePath, path);
     if (!relativePath) return;
     const reference = formatTextReference(relativePath, view.state);
@@ -305,64 +302,31 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
     dismissCenterSurfaces();
     focusComposerWhenVisible(composerBridgeRef);
   };
-  const [editorSearchOpen, setEditorSearchOpen] = useState(false);
-  const [editorSearchReplace, setEditorSearchReplace] = useState(false);
-  const [editorSearchFocus, setEditorSearchFocus] = useState<EditorSearchFocusRequest>({
-    target: "find",
-    token: 0,
-  });
-  const editorSearchOpenRef = useRef(false);
-  const editorSearchNavigateRef = useRef<((direction: EditorSearchDirection) => void) | null>(null);
-  const readOnlyRef = useRef(readOnly);
+  return {
+    setHasSelection,
+    updateSelection,
+    onQuoteSelection: showQuote ? quoteSelection : undefined,
+    quoteBlockedReason,
+  };
+}
+
+function useFilePreview(
+  { path, onViewModeChange }: FileEditorProps,
+  draft: string,
+  isActiveTab: boolean,
+  { closeEditorSearch, dismissEditorSearch }: ReturnType<typeof useEditorSearch>,
+) {
+  // HTML preview reload: bumped to remount the iframe (the frame reads the
+  // saved file itself, so there is nothing else to refresh).
+  const [previewReloadKey, setPreviewReloadKey] = useState(0);
+  // Find bar for the markdown preview (⌘F / header button); closing the
+  // preview drops it so switching back to read mode starts clean.
+  const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
+  // Keep the offset across preview remounts, but not edits or file reloads.
+  const setPreviewScrollNode = usePreviewScrollMemory(path, isActiveTab, previewSearchOpen);
   useEffect(() => {
-    readOnlyRef.current = readOnly;
-  });
-
-  const openEditorSearch = useCallback((view: EditorView, replace: boolean) => {
-    if (replace && readOnlyRef.current) return;
-    // Opening the CodeMirror panel state also enables cm-searchMatch
-    // highlighting; the panel element itself is the hidden span.
-    openSearchPanel(view);
-    editorSearchOpenRef.current = true;
-    setEditorSearchOpen(true);
-    setEditorSearchReplace(replace);
-    setEditorSearchFocus((current) => ({
-      target: replace ? "replace" : "find",
-      token: current.token + 1,
-    }));
-  }, []);
-
-  const closeEditorSearchInternal = useCallback((focusEditor: boolean) => {
-    if (!editorSearchOpenRef.current) return false;
-    editorSearchOpenRef.current = false;
-    setEditorSearchOpen(false);
-    setEditorSearchReplace(false);
-    const view = editorRef.current;
-    if (view?.dom.isConnected) {
-      closeSearchPanel(view);
-      // Clear the query and collapse a single selection to its head like dbx
-      // does, so the match highlight does not outlive the dismissed search.
-      // Cursors from "select all matches" are kept: closing the card first
-      // and then typing is how they get edited.
-      clearEditorSearchQuery(view);
-      const { selection } = view.state;
-      if (selection.ranges.length === 1) {
-        view.dispatch({ selection: EditorSelection.single(selection.main.head) });
-      }
-      // Switching tabs must not pull focus into the now-hidden editor.
-      if (focusEditor) view.focus();
-    }
-    return true;
-  }, []);
-  const closeEditorSearch = useCallback(
-    () => closeEditorSearchInternal(true),
-    [closeEditorSearchInternal],
-  );
-  const dismissEditorSearch = useCallback(
-    () => closeEditorSearchInternal(false),
-    [closeEditorSearchInternal],
-  );
-
+    forgetPreviewScroll(path);
+  }, [path, draft]);
   // The find card belongs to the active editor. Close it when another tab
   // becomes active, before the old SurfaceItem turns invisible: its expanded
   // replace row is a Collapsible, and content kept mounted there used to stay
@@ -374,58 +338,6 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
     // when the tab is activated again.
     setPreviewSearchOpen(false);
   }, [isActiveTab, dismissEditorSearch]);
-
-  // F3 / Mod-G: step through the card (keeps its counter current), or open it
-  // when it is closed.
-  const stepEditorSearch = useCallback(
-    (view: EditorView, direction: EditorSearchDirection) => {
-      if (!editorSearchOpenRef.current) {
-        openEditorSearch(view, false);
-        return true;
-      }
-      editorSearchNavigateRef.current?.(direction);
-      return true;
-    },
-    [openEditorSearch],
-  );
-
-  // Stable source for the CodeMirror keymap, which is built once but must
-  // always call the latest callbacks.
-  const searchActionsRef = useRef<EditorSearchKeymapActions>({
-    openFind: (view) => {
-      openEditorSearch(view, false);
-      return true;
-    },
-    openReplace: (view) => {
-      // Consume the shortcut in read-only files without offering mutation.
-      if (readOnlyRef.current) return true;
-      openEditorSearch(view, true);
-      return true;
-    },
-    findNext: (view) => stepEditorSearch(view, "next"),
-    findPrevious: (view) => stepEditorSearch(view, "prev"),
-    close: () => closeEditorSearch(),
-  });
-  const searchExtensions = useMemo(
-    () => createEditorSearchExtensions(searchActionsRef, IS_MAC),
-    [],
-  );
-  const extensions = useMemo(
-    () => [
-      CM_LINE_SELECTION,
-      ...langExt,
-      ...searchExtensions,
-      ...(wordWrap ? [EditorView.lineWrapping] : []),
-    ],
-    [langExt, wordWrap, searchExtensions],
-  );
-  const dirty = !readOnly && draft !== savedText;
-
-  // Publish dirty state so the tab strip can dot the tab and confirm closes.
-  useEffect(() => {
-    setFileDirty(path, dirty);
-    return () => setFileDirty(path, false);
-  }, [dirty, path, setFileDirty]);
 
   const handleViewModeChange = useCallback((mode: EditorViewMode) => {
     setPreviewSearchOpen(false);
@@ -445,70 +357,119 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
     });
   };
 
-  // Resolve a CodeMirror grammar from the file extension (lazy-loaded).
-  useEffect(() => {
-    let cancelled = false;
-    setLangExt([]);
-    const desc = LanguageDescription.matchFilename(languages, name);
-    if (!desc) return;
-    void desc.load().then((ext) => {
-      if (!cancelled) setLangExt([ext]);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [name]);
+  return {
+    previewReloadKey,
+    previewSearchOpen,
+    setPreviewSearchOpen,
+    setPreviewScrollNode,
+    headerProps: {
+      onViewModeChange: handleViewModeChange,
+      reloadFeedback: reloadPreview.feedback,
+      onReloadPreview: handleReloadPreview,
+      searchOpen: previewSearchOpen,
+      onToggleSearch: () => setPreviewSearchOpen((open) => !open),
+    },
+  };
+}
 
-  const save = useCallback(async () => {
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const committed = await saveFile(path, draft);
-      setSavedText(committed);
-      setDraft((current) => current === draft ? committed : current);
-    } catch (e) {
-      const message = errorText(e);
-      setSaveError(
-        (() => {
-          const match = /^file_encoding_unrepresentable:(\d+):(.*)$/.exec(message);
-          if (match) {
-            const codePoint = match[2].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "?";
-            return t("files.encodingCannotRepresent", { line: match[1], character: match[2], codePoint });
-          }
-          return message.includes("file_encoding_unrepresentable")
-            ? t("files.encodingCannotRepresentGeneric")
-            : message;
-        })(),
-      );
-    } finally {
-      setSaving(false);
-    }
-  }, [path, draft, saveFile]);
+function FilePreview({ path, content, name, draft, isActiveTab, preview }: {
+  path: string;
+  content: FileContent;
+  name: string;
+  draft: string;
+  isActiveTab: boolean;
+  preview: ReturnType<typeof useFilePreview>;
+}) {
+  const { previewReloadKey, previewSearchOpen, setPreviewSearchOpen, setPreviewScrollNode } = preview;
+  return isMarkdownFile(name) ? (
+    <MarkdownPreview
+      path={path}
+      draft={draft}
+      // The source belongs to the body on screen, not to the path: the
+      // remote reader that served it may already be gone.
+      remote={content.readOnly === true}
+      active={isActiveTab}
+      searchOpen={previewSearchOpen}
+      onSearchOpenChange={setPreviewSearchOpen}
+      bindSearchShortcut={isActiveTab}
+      onScrollNode={setPreviewScrollNode}
+    />
+  ) : (
+    <HtmlPreview
+      path={path}
+      name={name}
+      reloadKey={previewReloadKey}
+      active={isActiveTab}
+    />
+  );
+}
 
-  // Cmd/Ctrl+S saves from anywhere while this editor is mounted. The listener
-  // subscribes once; refs keep it reading the latest save/dirty/saving so it
-  // isn't re-attached on every keystroke. The refs sync after commit; the
-  // only reader is the keydown handler, which always fires post-commit.
-  const saveRef = useRef(save);
-  const dirtyRef = useRef(dirty);
-  const savingRef = useRef(saving);
-  const activeRef = useRef(isActiveTab);
-  useEffect(() => {
-    saveRef.current = save;
-    dirtyRef.current = dirty;
-    savingRef.current = saving;
-    activeRef.current = isActiveTab;
-  });
-  // Save key lives in the shortcut runtime (default ⌘S, configurable in
-  // Settings → Shortcuts). Refs keep the handler reading the latest
-  // save/dirty/saving so it isn't re-registered on every keystroke.
-  useEffect(() => {
-    if (readOnly) return;
-    return registerShortcutHandler("saveFile", () => {
-      if (!activeRef.current) return;
-      if (dirtyRef.current && !savingRef.current) void saveRef.current();
-    });
-  }, [readOnly]);
+function useEditorSurface(
+  props: FileEditorProps,
+  name: string,
+  isActiveTab: boolean,
+  isSession: boolean,
+  { draft, setDraft, readOnly, saving }: ReturnType<typeof useEditorDraft>,
+) {
+  const dark = useIsDark();
+  const editorRef = useEditorRef();
+  // Editor find/replace: React owns the visible card, CodeMirror owns the
+  // search state, match highlighting and navigation commands. The native
+  // panel is replaced by a hidden element (see editor-search.ts).
+  const [editorView, setEditorView] = useState<EditorView | null>(null);
+  const quote = useQuoteSelection(props, editorRef, isSession);
+  useLineLocation(props, editorView, isActiveTab);
+  const search = useEditorSearch(editorRef, readOnly);
+  const extensions = useEditorExtensions(name, props.wordWrap, search.searchExtensions);
+  const preview = useFilePreview(props, draft, isActiveTab, search);
+
+  return {
+    preview,
+    onQuoteSelection: quote.onQuoteSelection,
+    quoteBlockedReason: quote.quoteBlockedReason,
+    editorProps: {
+      value: draft,
+      onCreateEditor(view: EditorView) {
+        editorRef.current = view;
+        setEditorView(view);
+        quote.setHasSelection(!view.state.selection.main.empty);
+      },
+      onUpdate: quote.updateSelection,
+      onChange: setDraft,
+      extensions,
+      theme: dark ? "dark" as const : "light" as const,
+      readOnly: readOnly || (isSession && saving),
+      basicSetup: CM_BASIC_SETUP,
+    },
+    panelProps: {
+      view: editorView,
+      ...search.panelProps,
+      readOnly,
+      isMac: IS_MAC,
+      documentText: draft,
+    },
+  };
+}
+
+function FileEditor(props: FileEditorProps) {
+  const { path, content, viewMode, wordWrap, onToggleWordWrap } = props;
+  const reloadFile = useFilesStore((s) => s.reloadFile);
+  const entry = useFilesStore((s) => s.fileStates[path]);
+  // Inactive (invisible) editors stay mounted; only the visible tab may
+  // answer Cmd/Ctrl+S, or every open file would save at once.
+  const isActiveTab = useFilesStore((s) => s.activeFilePath === path);
+  const name = entry?.name ?? fileName(path);
+  const isMarkdown = isMarkdownFile(name);
+  const isHtml = isHtmlFile(name);
+  // HTML gets the preview toggle only where the preview protocol exists
+  // (desktop), and opens as code: rendering runs the page's scripts, so it
+  // waits for an explicit click (see editor-view-mode.ts).
+  const canPreview = canPreviewFile(name, !isWeb);
+
+  const state = useEditorDraft(path, content, isActiveTab);
+  const { draft, dirty, readOnly, save, saving, saveError } = state;
+  const surface = useEditorSurface(props, name, isActiveTab, Boolean(entry?.session), state);
+  const { preview } = surface;
 
   if (content.kind === "image") {
     return <ImageFileView name={name} dataUrl={content.dataUrl} />;
@@ -536,17 +497,13 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
         isMarkdown={isMarkdown}
         isHtml={isHtml}
         viewMode={viewMode}
-        onViewModeChange={handleViewModeChange}
-        reloadFeedback={reloadPreview.feedback}
-        onReloadPreview={handleReloadPreview}
+        {...preview.headerProps}
         saving={saving}
         onSave={save}
-        searchOpen={previewSearchOpen}
-        onToggleSearch={() => setPreviewSearchOpen((open) => !open)}
         wordWrap={wordWrap}
         onToggleWordWrap={onToggleWordWrap}
-        onQuoteSelection={showQuote ? quoteSelection : undefined}
-        quoteBlockedReason={quoteBlockedReason}
+        onQuoteSelection={surface.onQuoteSelection}
+        quoteBlockedReason={surface.quoteBlockedReason}
       />
       {saveError && (
         <p className="shrink-0 break-all border-b border-border-button-default px-3 py-1.5 text-caption-1-regular text-text-error-primary">
@@ -554,57 +511,22 @@ function FileEditor({ path, content, viewMode, onViewModeChange, wordWrap, onTog
         </p>
       )}
       {canPreview && viewMode === "preview" ? (
-        isMarkdown ? (
-          <MarkdownPreview
-            path={path}
-            draft={draft}
-            // The source belongs to the body on screen, not to the path: the
-            // remote reader that served it may already be gone.
-            remote={content.readOnly === true}
-            active={isActiveTab}
-            searchOpen={previewSearchOpen}
-            onSearchOpenChange={setPreviewSearchOpen}
-            bindSearchShortcut={isActiveTab}
-            onScrollNode={setPreviewScrollNode}
-          />
-        ) : (
-          <HtmlPreview
-            path={path}
-            name={name}
-            reloadKey={previewReloadKey}
-            active={isActiveTab}
-          />
-        )
+        <FilePreview
+          path={path}
+          content={content}
+          name={name}
+          draft={draft}
+          isActiveTab={isActiveTab}
+          preview={preview}
+        />
       ) : (
         <div className="relative flex min-h-0 min-w-0 flex-1">
           <CodeMirror
             className="min-h-0 flex-1 overflow-hidden [&_.cm-editor]:h-full"
             height="100%"
-            value={draft}
-            onCreateEditor={(view) => {
-              editorRef.current = view;
-              setEditorView(view);
-              setHasSelection(!view.state.selection.main.empty);
-            }}
-            onUpdate={updateSelection}
-            onChange={setDraft}
-            extensions={extensions}
-            theme={dark ? "dark" : "light"}
-            readOnly={readOnly || (entry?.session !== undefined && saving)}
-            basicSetup={CM_BASIC_SETUP}
+            {...surface.editorProps}
           />
-          <EditorSearchPanel
-            view={editorView}
-            open={editorSearchOpen}
-            showReplace={editorSearchReplace}
-            readOnly={readOnly}
-            isMac={IS_MAC}
-            focusRequest={editorSearchFocus}
-            documentText={draft}
-            onShowReplaceChange={setEditorSearchReplace}
-            onClose={closeEditorSearch}
-            navigateRef={editorSearchNavigateRef}
-          />
+          <EditorSearchPanel {...surface.panelProps} />
         </div>
       )}
     </div>

@@ -302,4 +302,53 @@ describe("useCliUpdateFlow", () => {
     // The plan stays so the user can retry after opening a project.
     expect(latest.state.plan?.terminalCommand).toBe(line);
   });
+
+  it.each(["success", "failure"])("closing during planning discards a late %s", async (outcome) => {
+    const pending = Promise.withResolvers<CliUpdatePlan>();
+    mocks.cliUpdatePlan.mockReturnValue(pending.promise);
+    await render("grok");
+    await act(async () => { void latest.begin(); });
+    act(() => latest.close());
+    await act(async () => {
+      if (outcome === "success") pending.resolve(plan("grok"));
+      else pending.reject(new Error("stale"));
+    });
+    expect(latest.state.status).toBe("idle");
+    expect(latest.state.plan).toBeNull();
+  });
+
+  it("launches one in-app run on double confirm and keeps at most 200 lines", async () => {
+    mocks.cliUpdatePlan.mockResolvedValue(plan("dsh"));
+    const run = Promise.withResolvers<void>();
+    mocks.cliUpdate.mockReturnValue(run.promise);
+    await render("dsh");
+    await act(async () => { await latest.begin(); });
+    await act(async () => {
+      void latest.confirm();
+      void latest.confirm();
+    });
+    const runId = latest.state.runId!;
+    const batch: CliUpdateProgress[] = Array.from({ length: 203 }, (_, index) => ({
+      runId, engine: "dsh", phase: "stdout", line: String(index), exitOk: null,
+    }));
+    act(() => progressListener?.(batch));
+    expect(latest.state.logs).toHaveLength(200);
+    expect(latest.state.logs[0]?.text).toBe("3");
+    await act(async () => { run.resolve(); });
+    expect(mocks.cliUpdate).toHaveBeenCalledTimes(1);
+    expect(latest.state.status).toBe("done");
+  });
+
+  it("cannot submit a stale plan while a new plan is loading", async () => {
+    const pending = Promise.withResolvers<CliUpdatePlan>();
+    mocks.cliUpdatePlan.mockResolvedValueOnce(plan("agy")).mockReturnValueOnce(pending.promise);
+    await render("agy");
+    await act(async () => { await latest.begin(); });
+    const oldConfirm = latest.confirm;
+    await act(async () => { void latest.begin(); });
+    await act(async () => { await oldConfirm(); });
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+    await act(async () => { pending.resolve(plan("agy")); });
+    expect(latest.state.status).toBe("ready");
+  });
 });

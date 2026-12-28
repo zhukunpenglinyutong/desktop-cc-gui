@@ -110,6 +110,16 @@ function ChannelFilterField({
   );
 }
 
+function matchingChannels(channels: ChannelOption[], needle: string) {
+  // Match the id too: the visible label is the channel's name, but people
+  // search by the slug they pasted into the provider dialog.
+  return needle
+    ? channels.filter((channel) =>
+        `${channel.label} ${channel.id}`.toLowerCase().includes(needle),
+      )
+    : channels;
+}
+
 /** Provider dropdown: collapsed to the current channel until opened, then a
  *  height-bounded scroll list. The old inline list rendered every channel at
  *  once, so a machine with a dozen relays pushed the model list — the part
@@ -136,13 +146,7 @@ function ChannelPicker({
   const triggerRef = useRef<HTMLButtonElement>(null);
   if (channels.length === 0) return null;
   const needle = query.trim().toLowerCase();
-  // Match the id too: the visible label is the channel's name, but people
-  // search by the slug they pasted into the provider dialog.
-  const visible = needle
-    ? channels.filter((channel) =>
-        `${channel.label} ${channel.id}`.toLowerCase().includes(needle),
-      )
-    : channels;
+  const visible = matchingChannels(channels, needle);
   const expanded = open || needle.length > 0;
   const selected = channels.find((channel) => channel.id === selectedChannelId);
   return (
@@ -583,6 +587,30 @@ function EffortFooter({
   );
 }
 
+interface EngineModelPanelProps {
+  isCurrentEngine?: boolean;
+  option: MenuOption;
+  models: ModelOption[];
+  selectedModelId: string;
+  query: string;
+  onQueryChange: (value: string) => void;
+  effort: EffortLevel;
+  onPickModel: (engine: string, id: string) => void;
+  onEffortChange: (engine: string, level: EffortLevel) => void;
+  channels?: ChannelOption[];
+  selectedChannelId?: string;
+  onPickChannel?: (engine: string, id: string) => void;
+  ompServiceTier: OmpServiceTier;
+  onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
+  codexServiceTier: OmpServiceTier;
+  onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
+  /** Re-probe provider configs and model catalogs without an app restart. */
+  onRefresh?: () => void | Promise<void>;
+  onClose?: () => void;
+  /** This engine's catalog probe is still running. */
+  loading?: boolean;
+}
+
 /**
  * Engine model panel content: "{name} 引擎" header over a search field over
  * checkmark model rows over the effort slider. Shared by the desktop flyout
@@ -610,29 +638,7 @@ export function EngineModelPanel({
   onRefresh,
   onClose,
   loading,
-}: {
-  option: MenuOption;
-  isCurrentEngine?: boolean;
-  models: ModelOption[];
-  selectedModelId: string;
-  query: string;
-  onQueryChange: (value: string) => void;
-  effort: EffortLevel;
-  onPickModel: (engine: string, id: string) => void;
-  onEffortChange: (engine: string, level: EffortLevel) => void;
-  channels?: ChannelOption[];
-  selectedChannelId?: string;
-  onPickChannel?: (engine: string, id: string) => void;
-  ompServiceTier: OmpServiceTier;
-  onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  codexServiceTier: OmpServiceTier;
-  onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  /** Re-probe provider configs and model catalogs without an app restart. */
-  onRefresh?: () => void | Promise<void>;
-  onClose?: () => void;
-  /** This engine's catalog probe is still running. */
-  loading?: boolean;
-}) {
+}: EngineModelPanelProps) {
   const { t } = useTranslation();
   const selectedModel = models.find((model) => model.id === selectedModelId);
   const { groups, empty } = useOrderedModelGroups(

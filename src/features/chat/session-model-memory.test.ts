@@ -1,3 +1,5 @@
+import { conversationIpc } from "./chat-ipc-test-fixture";
+import { deps as turnDeps, resetTurn } from "./chat-turn-test-fixture";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,31 +32,15 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    ...conversationIpc(),
     getCliConfig: vi.fn(async () => ({ codex: { providers: { A: {}, B: {}, "plugin-provider": {} } } })),
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    listPlanReviews: vi.fn(async () => []),
-    rememberSessionModel: vi.fn(async () => {}),
     isSessionEffortPending: vi.fn(() => false),
-    rememberSessionEffort: vi.fn(async () => {}),
     rememberSessionProvider: vi.fn(async () => {}),
     listEngineModels: vi.fn(),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    interruptSession: vi.fn(async () => true),
-    listSessions: vi.fn(async () => []),
-    deleteSession: vi.fn(async () => {}),
     listWorkspaces: vi.fn(),
     addWorkspace: vi.fn(),
     removeWorkspace: vi.fn(async () => {}),
-    listArchivedSessions: vi.fn(async () => []),
-    rescanSessions: vi.fn(async () => {}),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 const WS = "S:\\AIWorker\\demo";
@@ -84,27 +70,15 @@ function meta(model?: string, effort?: string): SessionMeta {
 }
 
 function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: queueHandler.drainQueue,
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
+  return { ...turnDeps(), drainQueue: queueHandler.drainQueue };
 }
 
 describe("a session's provider and model memory", () => {
   beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
     settledRuns.clear();
     vi.mocked(ipc.sendMessage).mockReset();
-    useChatStore.setState({
-      openTabs: [],
+    resetTurn({
       workspaces: [],
-      active: null,
-      unseen: {},
       sessions: [],
       engines: [],
       providers: {},
@@ -112,8 +86,6 @@ describe("a session's provider and model memory", () => {
       composerAttachments: {},
       nextChatModel: undefined,
       models: { omp: "千刀哥-cc/claude-opus-5" },
-      bySession: {},
-      streamingByKey: {},
     });
   });
 
@@ -447,7 +419,7 @@ describe("a session's provider and model memory", () => {
       await expectPermissionAndSend("auto");
     });
 
-    it("remembers the last permission when a draft closes during Persistent validation", async () => {
+    it("requires an explicit retry with the reduced permission after a pending draft closes", async () => {
       useChatStore.setState({ sessions: [] });
       store().startNewChat(WS, "codex");
       store().setPermission("bypass");
@@ -463,8 +435,13 @@ describe("a session's provider and model memory", () => {
         models: [{ id: "gpt-6.3-astra", provider: "codex" }], authoritative: true,
         supportedReasoningEfforts: { "gpt-6.3-astra": ["persistent"] },
       });
-      await sending;
-      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(await sending).toBe(false);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      store().startNewChat(WS, "codex");
+      expect(displayedPermission()).toBe("manual");
+      vi.mocked(ipc.listEngineModels).mockReturnValueOnce(pending.promise);
+      await store().send("first", []);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ permission: "manual" }));
       useChatStore.setState({ sessions: [history] });
       await store().selectSession("codex", SID, WS);
       expect(displayedPermission()).toBe("manual");

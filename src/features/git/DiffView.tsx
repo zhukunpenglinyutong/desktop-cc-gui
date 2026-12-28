@@ -23,21 +23,16 @@ const DIFF_VIRTUALIZE_LINES = 500;
 /** Mirrors `files::is_image` in the backend, which also serves the bytes. */
 const IMAGE_FILE_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico)$/i;
 
-export function DiffView({
-  workspacePath,
-  target,
-  status,
-  onBack,
-}: {
+interface DiffSource {
   workspacePath: string;
   target: DiffTarget;
   status: GitStatus | undefined;
-  onBack: () => void;
-}) {
+}
+
+function useDiffSource({ workspacePath, target, status }: DiffSource) {
   const [diffText, setDiffText] = useState<string | null>(null);
   const [imageDiff, setImageDiff] = useState<GitImageDiff | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
   const checkedTarget = useRef<DiffTarget | null>(null);
   const isImage = IMAGE_FILE_RE.test(target.file);
 
@@ -88,6 +83,11 @@ export function DiffView({
     };
   }, [workspacePath, target, staged, entrySig, isImage]);
 
+  return { diffText, imageDiff, error, statusError, isImage, entry, staged };
+}
+
+function useDiffRows(diffText: string | null) {
+  const scrollRef = useRef<HTMLDivElement>(null);
   const { lines, truncated } = useMemo<{ lines: AnnotatedLine[] | null; truncated: boolean }>(() => {
     if (diffText === null) return { lines: null, truncated: false };
     if (!diffText) return { lines: [], truncated: false };
@@ -104,6 +104,19 @@ export function DiffView({
     estimateSize: () => 20,
     overscan: 30,
   });
+
+  return { lines, truncated, virtualize, rowVirtualizer, scrollRef };
+}
+
+export function DiffView({
+  workspacePath,
+  target,
+  status,
+  onBack,
+}: DiffSource & { onBack: () => void }) {
+  const { diffText, imageDiff, error, statusError, isImage, entry, staged } =
+    useDiffSource({ workspacePath, target, status });
+  const { lines, truncated, virtualize, rowVirtualizer, scrollRef } = useDiffRows(diffText);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">

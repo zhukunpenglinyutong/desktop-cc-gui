@@ -140,14 +140,6 @@ export function botById(id: string | null | undefined): BotConfig | null {
   return useBotStore.getState().bots.find((bot) => bot.id === id) ?? null;
 }
 
-/** Non-hook lookup by `@` handle (delegation, group chat). */
-export function botBySlug(slug: string): BotConfig | null {
-  const wanted = slug.replace(/^@/, "").toLowerCase();
-  return (
-    useBotStore.getState().bots.find((bot) => bot.slug.toLowerCase() === wanted) ?? null
-  );
-}
-
 /** Bots the `#` picker offers: hidden ones stay in settings only. */
 export function visibleBots(bots: BotConfig[]): BotConfig[] {
   return bots.filter((bot) => !bot.hidden);

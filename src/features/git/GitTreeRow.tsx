@@ -127,7 +127,7 @@ function FileStats({ entry, isNew }: { entry: GitFileEntry; isNew: boolean }) {
 }
 
 /** Hover/focus overlay with the discard and stage/unstage row actions. */
-function FileRowActions({
+function RowActions<T extends string | string[]>({
   path,
   actionLabel,
   actionKind,
@@ -136,13 +136,13 @@ function FileRowActions({
   onDiscard,
   onAction,
 }: {
-  path: string;
-  actionLabel: string;
-  actionKind: "stage" | "unstage";
+  path: T;
+  actionLabel?: string;
+  actionKind?: "stage" | "unstage";
   actionBusy: boolean;
   discardLabel?: string;
-  onDiscard?: (path: string) => void;
-  onAction: (path: string) => void;
+  onDiscard?: (path: T) => void;
+  onAction?: (path: T) => void;
 }) {
   return (
     <div
@@ -178,27 +178,29 @@ function FileRowActions({
           <TooltipContent>{discardLabel}</TooltipContent>
         </Tooltip>
       )}
-      <Tooltip>
-        <Focusable>
-          <button
-            type="button"
-            disabled={actionBusy}
-            onClick={() => onAction(path)}
-            aria-label={actionLabel}
-            className={cx(
-              "rounded p-0.5 text-foreground-icon-secondary",
-              "hover:bg-background-tertiary-hover disabled:text-foreground-icon-disabled",
-            )}
-          >
-            {actionKind === "stage" ? (
-              <Plus aria-hidden className="size-4" />
-            ) : (
-              <Minus aria-hidden className="size-4" />
-            )}
-          </button>
-        </Focusable>
-        <TooltipContent>{actionLabel}</TooltipContent>
-      </Tooltip>
+      {actionLabel !== undefined && onAction !== undefined && (
+        <Tooltip>
+          <Focusable>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => onAction(path)}
+              aria-label={actionLabel}
+              className={cx(
+                "rounded p-0.5 text-foreground-icon-secondary",
+                "hover:bg-background-tertiary-hover disabled:text-foreground-icon-disabled",
+              )}
+            >
+              {actionKind === "stage" ? (
+                <Plus aria-hidden className="size-4" />
+              ) : (
+                <Minus aria-hidden className="size-4" />
+              )}
+            </button>
+          </Focusable>
+          <TooltipContent>{actionLabel}</TooltipContent>
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -262,7 +264,7 @@ export const FileRow = memo(function FileRow({
         onOpen={onOpen}
       />
       <FileStats entry={entry} isNew={isNew} />
-      <FileRowActions
+      <RowActions
         path={entry.path}
         actionLabel={actionLabel}
         actionKind={actionKind}
@@ -274,7 +276,6 @@ export const FileRow = memo(function FileRow({
     </li>
   );
 });
-
 
 export interface DirectoryRowProps {
   node: GitTreeDirNode;
@@ -362,63 +363,15 @@ export const DirectoryRow = memo(function DirectoryRow({
         <span className="shrink-0 text-text-tertiary">({node.allPaths.length})</span>
       </button>
 
-      <div
-        // Row actions overlay the trailing edge instead of reserving
-        // permanent columns, so path + stats use the full row width. The
-        // solid background (matching the row's own bg in each state) hides
-        // the text underneath; reveal happens on row hover or keyboard
-        // focus within the row.
-        className={cx(
-          "absolute inset-y-0 right-1.5 flex items-center gap-0.5 pl-3",
-          "bg-background-primary-default group-hover:bg-background-secondary-hover",
-          "pointer-events-none opacity-0",
-          "group-hover:pointer-events-auto group-hover:opacity-100",
-          "focus-within:pointer-events-auto focus-within:opacity-100",
-        )}
-      >
-        {discardLabel !== undefined && onDiscard !== undefined && (
-          <Tooltip>
-            <Focusable>
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => onDiscard(node.allPaths)}
-                aria-label={discardLabel}
-                className={cx(
-                  "rounded p-0.5 text-foreground-icon-secondary",
-                  "hover:bg-background-tertiary-hover disabled:text-foreground-icon-disabled",
-                )}
-              >
-                <Undo2 aria-hidden className="size-4" />
-              </button>
-            </Focusable>
-            <TooltipContent>{discardLabel}</TooltipContent>
-          </Tooltip>
-        )}
-        {actionLabel !== undefined && onAction !== undefined && (
-          <Tooltip>
-            <Focusable>
-              <button
-                type="button"
-                disabled={actionBusy}
-                onClick={() => onAction(node.allPaths)}
-                aria-label={actionLabel}
-                className={cx(
-                  "rounded p-0.5 text-foreground-icon-secondary",
-                  "hover:bg-background-tertiary-hover disabled:text-foreground-icon-disabled",
-                )}
-              >
-                {actionKind === "stage" ? (
-                  <Plus aria-hidden className="size-4" />
-                ) : (
-                  <Minus aria-hidden className="size-4" />
-                )}
-              </button>
-            </Focusable>
-            <TooltipContent>{actionLabel}</TooltipContent>
-          </Tooltip>
-        )}
-      </div>
+      <RowActions
+        path={node.allPaths}
+        actionLabel={actionLabel}
+        actionKind={actionKind}
+        actionBusy={actionBusy}
+        discardLabel={discardLabel}
+        onDiscard={onDiscard}
+        onAction={onAction}
+      />
     </li>
   );
 });

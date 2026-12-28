@@ -118,6 +118,59 @@ describe("LaunchScriptActions", () => {
     expect(buttonByLabel("运行启动脚本")).toBeTruthy();
   });
 
+  it("shows a rejected terminal write in the editor without changing the script", async () => {
+    const entries = [{ id: "e1", label: "Start", script: "npm run dev" }];
+    writeLaunchScripts(WORKSPACE, entries);
+    mocks.terminalWrite.mockRejectedValueOnce(new Error("write denied"));
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(theTextarea().value).toBe(entries[0].script);
+    expect(document.body.textContent).toContain("write denied");
+    await act(async () => buttonByText("取消")!.click());
+    expect(readLaunchScripts(WORKSPACE)).toEqual(entries);
+  });
+
+  it("does not reset a newer draft when an older run reports a late failure", async () => {
+    const pending = Promise.withResolvers<void>();
+    mocks.terminalWrite.mockReturnValueOnce(pending.promise);
+    writeLaunchScripts(WORKSPACE, [{ id: "e1", label: "Start", script: "npm run dev" }]);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    await act(async () => rightClick(buttonByLabel("运行启动脚本")!));
+    await act(async () => typeInto(theTextarea(), "npm run check"));
+    await act(async () => pending.reject(new Error("previous request")));
+    expect(theTextarea().value).toBe("npm run check");
+    expect(document.body.textContent).not.toContain("previous request");
+  });
+
+  it("uses the latest stored list when the menu opens an editor and preserves other scripts", async () => {
+    await render();
+    const entries = [
+      { id: "e1", label: "Start", script: "npm run dev" },
+      { id: "e2", label: "Check", script: "npm run test" },
+    ];
+    writeLaunchScripts(WORKSPACE, entries);
+    await act(async () => requestLaunchScriptEditor());
+    expect(theTextarea().value).toBe(entries[0].script);
+    await act(async () => typeInto(theTextarea(), "npm start"));
+    await act(async () => buttonByText("保存")!.click());
+    expect(readLaunchScripts(WORKSPACE)).toEqual([{ ...entries[0], script: "npm start" }, entries[1]]);
+    expect(mocks.terminalOpen).not.toHaveBeenCalled();
+  });
+
+  it("does not send a startup command when its tab closed during terminal open", async () => {
+    const pending = Promise.withResolvers<void>();
+    mocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    writeLaunchScripts(WORKSPACE, [{ id: "fixture", label: "", script: "fixture" }]);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
+    act(() => useTerminalStore.getState().closeTab(WORKSPACE, id));
+    await act(async () => pending.resolve());
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+    expect(mocks.terminalClose).toHaveBeenLastCalledWith(id);
+  });
+
   it("runs the saved script in a restarted dedicated terminal tab", async () => {
     writeLaunchScripts(WORKSPACE, [{ id: "e1", label: "", script: "npm run dev" }]);
     await render();

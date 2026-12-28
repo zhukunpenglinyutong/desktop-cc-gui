@@ -1,0 +1,160 @@
+use super::super::git_status_blocking;
+use super::super::tests::{commit_file, Scratch};
+use super::*;
+
+#[test]
+fn workspace_owners_resolve_github_origin_from_repo_subdirs() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+    repo.remote("origin", "git@github.com:owner/repo.git")
+        .unwrap();
+    let subdir = scratch.0.join("src");
+    std::fs::create_dir_all(&subdir).unwrap();
+    let path = subdir.to_string_lossy().into_owned();
+
+    let owners = workspace_owners_blocking(vec![path.clone()]);
+
+    assert_eq!(
+        owners,
+        vec![WorkspaceOwner {
+            path,
+            login: "owner".to_string()
+        }]
+    );
+}
+
+#[test]
+fn workspace_owners_skip_non_github_and_non_repo_paths() {
+    let scratch = Scratch::new();
+    let gitlab = scratch.0.join("gitlab");
+    let plain = scratch.0.join("plain");
+    std::fs::create_dir_all(&gitlab).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    let repo = Repository::init(&gitlab).unwrap();
+    repo.remote("origin", "https://gitlab.com/owner/repo.git")
+        .unwrap();
+    let no_origin = scratch.0.join("no-origin");
+    Repository::init(&no_origin).unwrap();
+
+    // No origin, non-GitHub origin, and a plain directory all stay
+    // unlabeled — the sidebar keeps its folder icon for each.
+    let owners = workspace_owners_blocking(vec![
+        no_origin.to_string_lossy().into_owned(),
+        gitlab.to_string_lossy().into_owned(),
+        plain.to_string_lossy().into_owned(),
+    ]);
+
+    assert!(owners.is_empty());
+}
+
+#[test]
+fn init_turns_a_plain_directory_into_a_repository() {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.0.join("a.txt"), "a\n").unwrap();
+    let path = scratch.0.to_string_lossy().into_owned();
+    assert_eq!(git_status_blocking(&path).unwrap_err(), "NOT_A_REPO");
+
+    init_repository(&path).unwrap();
+
+    let status = git_status_blocking(&path).unwrap();
+    let untracked: Vec<_> = status.untracked.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(untracked, vec!["a.txt"]);
+}
+
+#[test]
+fn status_names_the_unborn_branch_of_a_fresh_repository() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+    // Whatever init.defaultBranch the machine has, the label must be
+    // that branch rather than the bare "HEAD" an unborn head reads as.
+    let expected = repo
+        .find_reference("HEAD")
+        .unwrap()
+        .symbolic_target()
+        .and_then(|target| target.strip_prefix("refs/heads/"))
+        .unwrap()
+        .to_string();
+
+    let status = git_status_blocking(scratch.0.to_str().unwrap()).unwrap();
+
+    assert_eq!(status.branch, expected);
+    assert_ne!(status.branch, "HEAD");
+}
+
+#[test]
+fn init_inside_an_existing_repository_leaves_it_alone() {
+    let scratch = Scratch::new();
+    Repository::init(&scratch.0).unwrap();
+    let nested = scratch.0.join("sub");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    init_repository(nested.to_str().unwrap()).unwrap();
+
+    // A stale NOT_A_REPO must not nest a second repository that would
+    // hide the outer one's changes under `sub/`.
+    assert!(!nested.join(".git").exists());
+}
+
+#[test]
+fn init_never_creates_a_missing_directory() {
+    let scratch = Scratch::new();
+    let missing = scratch.0.join("gone");
+
+    assert!(init_repository(missing.to_str().unwrap()).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn open_repo_error_mapping_keeps_real_causes() {
+    assert_eq!(
+        map_open_repo_error(git2::Error::new(
+            git2::ErrorCode::NotFound,
+            git2::ErrorClass::Repository,
+            "could not find repository"
+        )),
+        "NOT_A_REPO"
+    );
+    // libgit2 的属主校验失败：GIT_EOWNER + GIT_ERROR_CONFIG（repository.c
+    // validate_ownership）。按错误码判定，不依赖提示语措辞。
+    assert_eq!(
+        map_open_repo_error(git2::Error::new(
+            git2::ErrorCode::Owner,
+            git2::ErrorClass::Config,
+            "repository path 'C:/x' is owned by someone else"
+        )),
+        "GIT_UNSAFE_REPO:repository path 'C:/x' is owned by someone else"
+    );
+    // 错误码丢失时（例如经过别的包装）仍按 libgit2 的提示语兜底。
+    assert!(map_open_repo_error(git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        "repository path 'C:/x' is not owned by current user"
+    ))
+    .starts_with("GIT_UNSAFE_REPO:"));
+    assert!(map_open_repo_error(git2::Error::new(
+        git2::ErrorCode::GenericError,
+        git2::ErrorClass::Os,
+        "path too long"
+    ))
+    .starts_with("GIT_OPEN_FAILED:"));
+}
+
+#[test]
+fn open_repo_non_repo_is_not_a_repo() {
+    let scratch = Scratch::new();
+    match open_repo(scratch.0.to_str().unwrap()) {
+        Err(error) => assert_eq!(error, "NOT_A_REPO"),
+        Ok(_) => panic!("plain directory should not open as a repository"),
+    }
+}
+
+/// 中文/空格路径不应被误判为「不是仓库」。
+#[test]
+fn open_repo_supports_unicode_paths() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("中文 目录");
+    let repo = Repository::init(&path).unwrap();
+    commit_file(&repo, "a.txt", "a\n");
+    let opened = open_repo(path.to_str().unwrap()).expect("unicode path opens");
+    assert!(opened.workdir().is_some());
+}

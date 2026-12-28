@@ -73,25 +73,131 @@ function clampMeasured(rect: DOMRect, width: number, height: number) {
   return { x, y, placement };
 }
 
-/**
- * Converts native HTML title attributes into the app TooltipContent surface.
- * This keeps legacy and third-party UI on the same themed tooltip treatment
- * without requiring every title-bearing control to be manually rewritten.
- *
- * The intercepted text is also copied to `aria-description` so clearing the
- * title attribute does not strip the accessible description from controls
- * that relied on it. The watcher sits on document.body so overlays portalled
- * outside the React root (context menu, dialogs) get the same treatment.
- */
-export function NativeTitleTooltip() {
-  const [visible, setVisible] = useState<VisibleTooltip | null>(null);
+type SetVisible = React.Dispatch<React.SetStateAction<VisibleTooltip | null>>;
+
+function syncTitle(element: HTMLElement) {
+  const title = element.getAttribute("title");
+  if (title) {
+    element.dataset.nativeTooltip = title;
+    // When the flag is already set the copy is ours, so a changed title
+    // must refresh it; otherwise fill only an absent attribute.
+    if (element.dataset.nativeTooltipAria !== undefined || !element.hasAttribute("aria-description")) {
+      element.setAttribute("aria-description", title);
+      element.dataset.nativeTooltipAria = "1";
+    }
+    // Keep an empty attribute so a later React removal still emits an
+    // observable mutation after the native value has been intercepted.
+    element.setAttribute("title", "");
+    return;
+  }
+  // "" is our own placeholder — keep the copy. Only a fully removed
+  // attribute means the owner retracted the title. (A moved DOM node,
+  // e.g. a keyed list reorder, re-arrives via childList with the empty
+  // placeholder still on it and must not lose its tooltip.)
+  if (title !== null) return;
+  delete element.dataset.nativeTooltip;
+  if (element.dataset.nativeTooltipAria !== undefined) {
+    element.removeAttribute("aria-description");
+    delete element.dataset.nativeTooltipAria;
+  }
+}
+
+function scan(node: Node) {
+  if (node instanceof HTMLElement && node.hasAttribute("title")) syncTitle(node);
+  if (!(node instanceof Element)) return;
+  for (const element of node.querySelectorAll<HTMLElement>("[title]")) {
+    syncTitle(element);
+  }
+}
+
+function observeTitles(root: HTMLElement, onSync: (target: HTMLElement) => void, checkTarget: () => void) {
+  scan(root);
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      if (record.type === "attributes" && record.target instanceof HTMLElement) {
+        syncTitle(record.target);
+        onSync(record.target);
+        continue;
+      }
+      for (const node of record.addedNodes) scan(node);
+    }
+    checkTarget();
+  });
+  observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["title"] });
+  return observer;
+}
+
+function listenForTooltips(
+  root: HTMLElement,
+  activeTarget: React.RefObject<HTMLElement | null>,
+  scheduleShow: (target: HTMLElement) => void,
+  hide: () => void,
+  setVisible: SetVisible,
+) {
+  // Compare the closest tooltip target of both endpoints, not raw
+  // containment: moving between nested titled elements (child with its own
+  // title inside a titled parent) must swap the tooltip, and moving within
+  // one target must not retrigger it.
+  const onPointerOver = (event: PointerEvent) => {
+    const target = targetFromEvent(event.target, root);
+    if (!target) return;
+    if (targetFromEvent(event.relatedTarget, root) === target) return;
+    scheduleShow(target);
+  };
+  const onPointerOut = (event: PointerEvent) => {
+    const target = targetFromEvent(event.target, root);
+    if (!target) return;
+    if (targetFromEvent(event.relatedTarget, root) === target) return;
+    if (activeTarget.current === target) hide();
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    const target = targetFromEvent(event.target, root);
+    if (target) scheduleShow(target);
+  };
+  const onFocusOut = (event: FocusEvent) => {
+    const target = targetFromEvent(event.target, root);
+    if (!target) return;
+    const related = event.relatedTarget;
+    if (related instanceof Node && target.contains(related)) return;
+    if (activeTarget.current === target) hide();
+  };
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") hide();
+  };
+  // Pressing a control usually navigates or opens a surface; a lingering
+  // tooltip on top of it reads as a stuck overlay.
+  const onPointerDown = () => hide();
+  const onScroll = () => hide();
+  const onResize = () => {
+    setVisible((current) => {
+      if (!current || !current.target.isConnected) return null;
+      return { ...current, ...getPosition(current.target) };
+    });
+  };
+
+  root.addEventListener("pointerover", onPointerOver);
+  root.addEventListener("pointerout", onPointerOut);
+  root.addEventListener("pointerdown", onPointerDown, true);
+  root.addEventListener("focusin", onFocusIn);
+  root.addEventListener("focusout", onFocusOut);
+  document.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("scroll", onScroll, true);
+  window.addEventListener("resize", onResize);
+  return () => {
+    root.removeEventListener("pointerover", onPointerOver);
+    root.removeEventListener("pointerout", onPointerOut);
+    root.removeEventListener("pointerdown", onPointerDown, true);
+    root.removeEventListener("focusin", onFocusIn);
+    root.removeEventListener("focusout", onFocusOut);
+    document.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("scroll", onScroll, true);
+    window.removeEventListener("resize", onResize);
+  };
+}
+
+function useTitleWatcher(setVisible: SetVisible) {
   const activeTarget = useRef<HTMLElement | null>(null);
   const showTimer = useRef<number | null>(null);
-  const tooltipRef = useRef<HTMLDivElement | null>(null);
-  // Position we already published. The effect depends on `visible`, so writing
-  // x/y back would measure again; long titles reflow and that never settles.
-  const clamped = useRef<{ text: string; x: number; y: number; placement: TooltipPlacement } | null>(null);
-
   useEffect(() => {
     // document.body, not #root: portaled overlays (context menu, dialogs)
     // live outside the React root and must be intercepted too.
@@ -110,66 +216,6 @@ export function NativeTitleTooltip() {
       setVisible(null);
     };
 
-    const syncTitle = (element: HTMLElement) => {
-      const title = element.getAttribute("title");
-      if (title) {
-        element.dataset.nativeTooltip = title;
-        // When the flag is already set the copy is ours, so a changed title
-        // must refresh it; otherwise fill only an absent attribute.
-        if (element.dataset.nativeTooltipAria !== undefined || !element.hasAttribute("aria-description")) {
-          element.setAttribute("aria-description", title);
-          element.dataset.nativeTooltipAria = "1";
-        }
-        // Keep an empty attribute so a later React removal still emits an
-        // observable mutation after the native value has been intercepted.
-        element.setAttribute("title", "");
-        return;
-      }
-      // "" is our own placeholder — keep the copy. Only a fully removed
-      // attribute means the owner retracted the title. (A moved DOM node,
-      // e.g. a keyed list reorder, re-arrives via childList with the empty
-      // placeholder still on it and must not lose its tooltip.)
-      if (title !== null) return;
-      delete element.dataset.nativeTooltip;
-      if (element.dataset.nativeTooltipAria !== undefined) {
-        element.removeAttribute("aria-description");
-        delete element.dataset.nativeTooltipAria;
-      }
-    };
-
-    const scan = (node: Node) => {
-      if (node instanceof HTMLElement && node.hasAttribute("title")) syncTitle(node);
-      if (!(node instanceof Element)) return;
-      for (const element of node.querySelectorAll<HTMLElement>("[title]")) {
-        syncTitle(element);
-      }
-    };
-
-    scan(root);
-    const observer = new MutationObserver((records) => {
-      for (const record of records) {
-        if (record.type === "attributes" && record.target instanceof HTMLElement) {
-          syncTitle(record.target);
-          if (activeTarget.current === record.target) {
-            const text = record.target.dataset.nativeTooltip;
-            if (text) {
-              setVisible((current) => current ? { ...current, text } : current);
-            } else {
-              hide();
-            }
-          }
-          continue;
-        }
-        for (const node of record.addedNodes) scan(node);
-      }
-      // A removedNodes record carries no useful per-node action, but if the
-      // active target was unmounted (row deleted while hovered, list refresh)
-      // the visible tooltip would otherwise stick at a stale position.
-      const active = activeTarget.current;
-      if (active && !active.isConnected) hide();
-    });
-    observer.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ["title"] });
-
     const scheduleShow = (target: HTMLElement) => {
       const text = target.dataset.nativeTooltip;
       if (!text) return;
@@ -184,68 +230,34 @@ export function NativeTitleTooltip() {
       }, SHOW_DELAY);
     };
 
-    // Compare the closest tooltip target of both endpoints, not raw
-    // containment: moving between nested titled elements (child with its own
-    // title inside a titled parent) must swap the tooltip, and moving within
-    // one target must not retrigger it.
-    const onPointerOver = (event: PointerEvent) => {
-      const target = targetFromEvent(event.target, root);
-      if (!target) return;
-      if (targetFromEvent(event.relatedTarget, root) === target) return;
-      scheduleShow(target);
+    const refreshTitle = (target: HTMLElement) => {
+      if (activeTarget.current !== target) return;
+      const text = target.dataset.nativeTooltip;
+      if (text) setVisible((current) => current ? { ...current, text } : current);
+      else hide();
     };
-    const onPointerOut = (event: PointerEvent) => {
-      const target = targetFromEvent(event.target, root);
-      if (!target) return;
-      if (targetFromEvent(event.relatedTarget, root) === target) return;
-      if (activeTarget.current === target) hide();
-    };
-    const onFocusIn = (event: FocusEvent) => {
-      const target = targetFromEvent(event.target, root);
-      if (target) scheduleShow(target);
-    };
-    const onFocusOut = (event: FocusEvent) => {
-      const target = targetFromEvent(event.target, root);
-      if (!target) return;
-      const related = event.relatedTarget;
-      if (related instanceof Node && target.contains(related)) return;
-      if (activeTarget.current === target) hide();
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") hide();
-    };
-    // Pressing a control usually navigates or opens a surface; a lingering
-    // tooltip on top of it reads as a stuck overlay.
-    const onPointerDown = () => hide();
-    const onScroll = () => hide();
-    const onResize = () => {
-      setVisible((current) => {
-        if (!current || !current.target.isConnected) return null;
-        return { ...current, ...getPosition(current.target) };
-      });
-    };
-
-    root.addEventListener("pointerover", onPointerOver);
-    root.addEventListener("pointerout", onPointerOut);
-    root.addEventListener("pointerdown", onPointerDown, true);
-    root.addEventListener("focusin", onFocusIn);
-    root.addEventListener("focusout", onFocusOut);
-    document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
+    const observer = observeTitles(root, refreshTitle, () => {
+      // A deleted or refreshed row can leave its tooltip in a stale position.
+      const active = activeTarget.current;
+      if (active && !active.isConnected) hide();
+    });
+    const unsubscribe = listenForTooltips(root, activeTarget, scheduleShow, hide, setVisible);
     return () => {
       hide();
       observer.disconnect();
-      root.removeEventListener("pointerover", onPointerOver);
-      root.removeEventListener("pointerout", onPointerOut);
-      root.removeEventListener("pointerdown", onPointerDown, true);
-      root.removeEventListener("focusin", onFocusIn);
-      root.removeEventListener("focusout", onFocusOut);
-      document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
+      unsubscribe();
     };
-  }, []);
+  }, [setVisible]);
+}
+
+function useMeasuredTooltip() {
+  const [visible, setVisible] = useState<VisibleTooltip | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  // Position we already published. The effect depends on `visible`, so writing
+  // x/y back would measure again; long titles reflow and that never settles.
+  const clamped = useRef<{ text: string; x: number; y: number; placement: TooltipPlacement } | null>(null);
+
+  useTitleWatcher(setVisible);
 
   // The estimate clamps only the anchor point, so wide or tall tips could hang
   // off an edge. Measure once per text/position and publish a single correction.
@@ -284,6 +296,21 @@ export function NativeTitleTooltip() {
     );
   }, [visible]);
 
+  return { tooltipRef, visible };
+}
+
+/**
+ * Converts native HTML title attributes into the app TooltipContent surface.
+ * This keeps legacy and third-party UI on the same themed tooltip treatment
+ * without requiring every title-bearing control to be manually rewritten.
+ *
+ * The intercepted text is also copied to `aria-description` so clearing the
+ * title attribute does not strip the accessible description from controls
+ * that relied on it. The watcher sits on document.body so overlays portalled
+ * outside the React root (context menu, dialogs) get the same treatment.
+ */
+export function NativeTitleTooltip() {
+  const { tooltipRef, visible } = useMeasuredTooltip();
   if (!visible) return null;
   const transform = visible.placement === "top"
     ? "translate(-50%, -100%)"

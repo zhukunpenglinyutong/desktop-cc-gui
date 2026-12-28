@@ -9,6 +9,11 @@ import type { ComputerUsePermissionStatus } from "@/lib/ipc";
  * it must show which engines can actually receive the driver.
  */
 
+vi.mock("@/lib/platform", async (original) => ({
+  ...(await original<typeof import("@/lib/platform")>()),
+  IS_MAC: true,
+}));
+
 const computerUsePermissionStatus = vi.fn();
 const computerUseOpenPermissionSettings = vi.fn();
 vi.mock("@/lib/ipc", () => ({
@@ -121,5 +126,19 @@ describe("ComputerUseSection", () => {
     const text = container.textContent ?? "";
     expect(text).toContain("/ccgui-cua");
     expect(text).toContain(i18n.t("settings.computerUseCursor"));
+  });
+
+  it("does not refresh permissions after leaving the page while opening a system pane", async () => {
+    const pending = Promise.withResolvers<void>();
+    computerUseOpenPermissionSettings.mockReturnValueOnce(pending.promise);
+    await render(MAC_GRANTED);
+    const open = [...container.querySelectorAll("button")].find(
+      (item) => item.textContent === i18n.t("settings.computerUseOpenPane"),
+    )!;
+    act(() => open.click());
+    expect(computerUseOpenPermissionSettings).toHaveBeenCalledExactlyOnceWith("accessibility");
+    act(() => root.render(null));
+    await act(async () => pending.resolve());
+    expect(computerUsePermissionStatus).toHaveBeenCalledTimes(1);
   });
 });

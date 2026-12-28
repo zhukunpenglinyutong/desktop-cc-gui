@@ -12,9 +12,12 @@
  */
 
 export function safeRandomUUID(): string {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
+  const crypto = globalThis.crypto;
+  const native = crypto?.randomUUID;
+  // The fallback itself can be installed on crypto in an HTTP context.
+  if (typeof native === "function" && native !== safeRandomUUID) {
     try {
-      return globalThis.crypto.randomUUID();
+      return native.call(crypto);
     } catch {
       // Fall through to getRandomValues / Math.random
     }
@@ -41,6 +44,19 @@ export function safeRandomUUID(): string {
   });
 }
 
+function defineRandomUUID(target: object): boolean {
+  try {
+    Object.defineProperty(target, "randomUUID", {
+      value: safeRandomUUID,
+      configurable: true,
+      writable: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function installCryptoRandomUUIDPolyfill(): void {
   try {
     const cryptoObj = globalThis.crypto as Crypto | undefined;
@@ -64,31 +80,13 @@ export function installCryptoRandomUUIDPolyfill(): void {
       return;
     }
 
-    if (typeof cryptoObj.randomUUID !== "function") {
-      try {
-        Object.defineProperty(cryptoObj, "randomUUID", {
-          value: safeRandomUUID,
-          configurable: true,
-          writable: true,
-        });
-      } catch {
-        try {
-          (cryptoObj as unknown as Record<string, unknown>).randomUUID = safeRandomUUID;
-        } catch {
-          if (typeof globalThis.Crypto !== "undefined" && globalThis.Crypto.prototype) {
-            try {
-              Object.defineProperty(globalThis.Crypto.prototype, "randomUUID", {
-                value: safeRandomUUID,
-                configurable: true,
-                writable: true,
-              });
-            } catch {
-              // ignore
-            }
-          }
-        }
-      }
+    if (typeof cryptoObj.randomUUID === "function" || defineRandomUUID(cryptoObj)) return;
+    try {
+      if (Reflect.set(cryptoObj, "randomUUID", safeRandomUUID)) return;
+    } catch {
+      // Some hosts reject own properties but allow extending Crypto.prototype.
     }
+    if (globalThis.Crypto?.prototype) defineRandomUUID(globalThis.Crypto.prototype);
   } catch {
     // Ignore environments where globals cannot be modified
   }
