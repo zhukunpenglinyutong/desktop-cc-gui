@@ -9,6 +9,39 @@ import { cx } from "@/utils/cx";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
 
+function PanelTabs({ panelTab, onPanelTabChange }: {
+  panelTab: string;
+  onPanelTabChange: (tab: string) => void;
+}) {
+  // Builtin tabs (files/changes) register at module scope in ./panel-tabs;
+  // plugin tabs arrive via ctx.ui.registerPanelTab (plan §4.2 #4).
+  const panelTabs = useSortedPanelTabs();
+  // Persisted tab may point at an unloaded plugin tab; fall back to the
+  // first tab (read-side only, see resolveActivePanelTab).
+  const activeTab = resolveActivePanelTab(panelTabs, panelTab);
+  return (
+    <PillTabList>
+      {panelTabs.map((tab) => {
+        // Plugin pills are icon-only: their labels are plugin-supplied
+        // and the strip is tight. `title` carries the label for hover
+        // and assistive tech; builtin files/changes keep icon+label.
+        const isPluginTab = tab.id.startsWith("plugin:");
+        return (
+          <PillTab
+            key={tab.id}
+            icon={isPluginTab ? pluginPanelTabIcon(tab) : tab.icon}
+            isSelected={activeTab === tab.id}
+            onSelect={() => onPanelTabChange(tab.id)}
+            title={isPluginTab ? tab.label() : undefined}
+          >
+            {isPluginTab ? undefined : tab.label()}
+          </PillTab>
+        );
+      })}
+    </PillTabList>
+  );
+}
+
 /** Tab-strip actions slot: the open-in-app cluster plus the side panel's
  * titlebar header (files/changes pills and collapse toggles). */
 export function ChatPanelHeader({
@@ -31,12 +64,6 @@ export function ChatPanelHeader({
   dragging: "sidebar" | "panel" | null;
 }) {
   const { t } = useTranslation();
-  // Builtin tabs (files/changes) register at module scope in ./panel-tabs;
-  // plugin tabs arrive via ctx.ui.registerPanelTab (plan §4.2 #4).
-  const panelTabs = useSortedPanelTabs();
-  // Persisted tab may point at an unloaded plugin tab; fall back to the
-  // first tab (read-side only, see resolveActivePanelTab).
-  const activeTab = resolveActivePanelTab(panelTabs, panelTab);
   // One toggle for both directions; labels/icons follow the collapsed state.
   const toggleLabel = t(
     panelCollapsed ? "openApp.expandPanel" : "openApp.collapsePanel",
@@ -87,25 +114,7 @@ export function ChatPanelHeader({
             className="flex h-full shrink-0 items-center gap-2 px-3"
             style={{ width: panelWidth }}
           >
-            <PillTabList>
-              {panelTabs.map((tab) => {
-                // Plugin pills are icon-only: their labels are plugin-supplied
-                // and the strip is tight. `title` carries the label for hover
-                // and assistive tech; builtin files/changes keep icon+label.
-                const isPluginTab = tab.id.startsWith("plugin:");
-                return (
-                  <PillTab
-                    key={tab.id}
-                    icon={isPluginTab ? pluginPanelTabIcon(tab) : tab.icon}
-                    isSelected={activeTab === tab.id}
-                    onSelect={() => onPanelTabChange(tab.id)}
-                    title={isPluginTab ? tab.label() : undefined}
-                  >
-                    {isPluginTab ? undefined : tab.label()}
-                  </PillTab>
-                );
-              })}
-            </PillTabList>
+            <PanelTabs panelTab={panelTab} onPanelTabChange={onPanelTabChange} />
           </div>
         </div>
       </div>

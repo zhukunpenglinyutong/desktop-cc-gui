@@ -536,6 +536,34 @@ describe("文件编码重读", () => {
     expect(mocks.readFile).toHaveBeenCalledWith("/repo/legacy.txt", "gbk");
     expect(useFilesStore.getState().fileStates["/repo/legacy.txt"].content?.encoding).toBe("gbk");
   });
+
+  it.each(["success", "error"])("ignores a stale encoding read on %s", async (result) => {
+    const path = "/repo/legacy.txt";
+    const old = Promise.withResolvers<FileContent>();
+    mocks.readFile.mockReturnValueOnce(old.promise);
+    const first = useFilesStore.getState().reloadFile(path, "utf-8");
+    await useFilesStore.getState().reloadFile(path, "gbk");
+    const current = useFilesStore.getState().fileStates[path];
+    if (result === "success") old.resolve({ kind: "text", text: "old", dataUrl: null, truncated: false });
+    else old.reject(new Error("stale error"));
+    await first;
+    expect(useFilesStore.getState().fileStates[path]).toBe(current);
+    expect(current.content?.text).toBe("中文");
+  });
+
+  it("does not overwrite the reopened file with a previous tab's save receipt", async () => {
+    const path = "/repo/legacy.txt";
+    const old = Promise.withResolvers<void>();
+    mocks.writeFile.mockReturnValueOnce(old.promise);
+    const saving = useFilesStore.getState().saveFile(path, "old");
+    useFilesStore.getState().closeFile(path);
+    await useFilesStore.getState().openFile(path);
+    const reopened = useFilesStore.getState().fileStates[path];
+    old.resolve();
+    await saving;
+    expect(useFilesStore.getState().fileStates[path]).toBe(reopened);
+    expect(reopened.content?.text).toBe("中文");
+  });
 });
 
 describe("native session editor tabs", () => {
