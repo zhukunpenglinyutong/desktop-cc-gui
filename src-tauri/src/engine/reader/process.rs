@@ -433,7 +433,7 @@ async fn accept_parked(
     if !ctx
         .core
         .registry
-        .activate_codebuddy(&next.run_id, &next.session_id, entry)
+        .activate_codebuddy(&next.run_id, &next.session_id, &next.killed, entry)
     {
         return false;
     }

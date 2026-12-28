@@ -251,30 +251,96 @@ pub(crate) struct TurnCore {
     /// stdin closes at `done` and the process exits instead of idling.
     pub(crate) followup: Option<FollowupPrefs>,
 }
-/// 停住的计划审批随运行消亡:原生请求不再有效,记录过期并推送
-/// PlanReviewSettled,历史 UI 不得假装还能批准(PRD §8 防线 3)。
-/// host-transport 驱动(dsh/grok/qoder/codex/omp-acp)在自己的 settle 段
-/// 对每个注册键调用一次,语义与 run_reader 的收尾一致。无 db 句柄的
-/// 路径不产生计划事件,plans 必然为空。
-pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &str) {
-    let Some(db) = &core.db else {
-        return;
+
+// A native session can still belong to another turn while this resume is
+// cancelled or refused. Fall back to the legacy session key only when the run
+// key is missing, and check both the virtual pid and run id before draining.
+pub(crate) fn settle_pending_cards(
+    core: &TurnCore,
+    state: &mut TurnState,
+    virtual_pid: u32,
+) -> HashSet<String> {
+    let Some(entry) = core.registry.entry_for_run(
+        &core.run_id,
+        virtual_pid,
+        state.native_session_id.as_deref(),
+    ) else {
+        return HashSet::new();
     };
-    let parked: Vec<(String, i64)> = core
-        .registry
-        .take_plans(key)
+    settle_entry_cards(core, state, &entry)
+}
+
+/// The entry is a snapshot. Do not re-lookup the key during notification:
+/// a successor may already be using it, even with the same question id.
+fn settle_entry_cards(
+    core: &TurnCore,
+    state: &mut TurnState,
+    entry: &super::registry::ChildEntry,
+) -> HashSet<String> {
+    let pending = entry.take_questions();
+    for request_id in &pending {
+        super::activity::observe(
+            &core.run_id,
+            &core.engine_id,
+            &EngineEvent::QuestionSettled {
+                request_id: request_id.clone(),
+            },
+        );
+        core.push_question_settled(state, request_id);
+    }
+    if let Some(db) = &core.db {
+        expire_pending_plans(db, entry.take_plans(), |plan_id, revision, status| {
+            super::activity::observe(
+                &core.run_id,
+                &core.engine_id,
+                &EngineEvent::PlanReviewSettled {
+                    plan_id: plan_id.clone(),
+                    revision,
+                    status: status.clone(),
+                },
+            );
+            core.push_plan_settled(state, plan_id, revision, status);
+        });
+    }
+    pending.into_iter().collect()
+}
+
+/// Native requests die with the run. Expire still-open plans in storage
+/// before notifying the UI. Paths without a database never park plans.
+pub(crate) fn expire_parked_plans(core: &TurnCore, state: &mut TurnState, key: &str) {
+    if let Some(db) = &core.db {
+        expire_pending_plans(
+            db,
+            core.registry.take_plans(key),
+            |plan_id, revision, status| {
+                core.dispatch_event(
+                    state,
+                    EngineEvent::PlanReviewSettled {
+                        plan_id,
+                        revision,
+                        status,
+                    },
+                );
+            },
+        );
+    }
+}
+
+fn expire_pending_plans(
+    db: &crate::db::Db,
+    plans: Vec<(String, i64, Value)>,
+    mut emit: impl FnMut(String, i64, String),
+) {
+    let parked: Vec<(String, i64)> = plans
         .into_iter()
         .map(|(plan_id, revision, _)| (plan_id, revision))
         .collect();
     if let Ok(expired) = plan_review::expire_reviews(db, &parked) {
         for (plan_id, revision, _previous) in expired {
-            core.dispatch_event(
-                state,
-                EngineEvent::PlanReviewSettled {
-                    plan_id,
-                    revision,
-                    status: plan_review::PlanStatus::Expired.as_str().to_string(),
-                },
+            emit(
+                plan_id,
+                revision,
+                plan_review::PlanStatus::Expired.as_str().to_string(),
             );
         }
     }

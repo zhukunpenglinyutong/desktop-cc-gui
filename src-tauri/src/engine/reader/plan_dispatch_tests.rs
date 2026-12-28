@@ -184,3 +184,70 @@ async fn stage_claude_frame_closes_stdin_on_write_timeout() {
     );
     let _ = child.kill().await;
 }
+
+#[tokio::test]
+async fn drained_card_notifications_do_not_clear_a_same_id_successor() {
+    let (core, collector, db) = ready_core("reused", false);
+    let mut state = TurnState::new(Some("sess-plan".into()));
+    core.dispatch_event(
+        &mut state,
+        EngineEvent::PlanReviewReady {
+            record: Box::new(review("plan-reused")),
+            context: serde_json::json!({"route":"stdin"}),
+        },
+    );
+    let first = core
+        .registry
+        .entry_for_run(&core.run_id, 4242, Some("sess-plan"))
+        .unwrap();
+    first
+        .questions
+        .lock()
+        .unwrap()
+        .insert("same".into(), Value::Null);
+
+    // Deterministic interleaving: replacement after lookup, before the old
+    // task dispatches notifications for its own cards.
+    let successor = ChildEntry {
+        pid: 4243,
+        questions: Default::default(),
+        plans: Default::default(),
+        ..first.clone()
+    };
+    successor
+        .questions
+        .lock()
+        .unwrap()
+        .insert("same".into(), Value::Null);
+    successor
+        .plans
+        .lock()
+        .unwrap()
+        .insert("plan-reused".into(), serde_json::json!({"revision":2}));
+    core.registry.insert(core.run_id.clone(), successor.clone());
+    let settled = settle_entry_cards(&core, &mut state, &first);
+    core.sink.flush();
+
+    assert!(settled.contains("same"));
+    assert!(first.questions.lock().unwrap().is_empty());
+    assert!(first.plans.lock().unwrap().is_empty());
+    assert!(successor.questions.lock().unwrap().contains_key("same"));
+    assert_eq!(
+        successor.plans.lock().unwrap()["plan-reused"]["revision"],
+        2
+    );
+    let stored = plan_review::get_review(&db, "plan-reused", 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, plan_review::PlanStatus::Expired);
+    let events = collector.0.lock().unwrap();
+    let kinds = events
+        .iter()
+        .map(|event| event["kind"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        ["plan_review", "question_settled", "plan_review_settled"]
+    );
+    assert_eq!(events[2]["data"]["revision"], 1);
+}

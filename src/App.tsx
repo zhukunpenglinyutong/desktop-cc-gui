@@ -45,7 +45,7 @@ export default function App() {
   );
 }
 
-function MainApp() {
+function useMainWindowServices() {
   // Startup theme/language init lives in bootstrap.tsx; only the
   // theme-change listeners (with their own cleanup) are registered here.
   useEffect(() => bindThemeChangePersistence(), []);
@@ -69,6 +69,9 @@ function MainApp() {
   // 设置 → MCP 服务: the backend hands worktree and session requests to this
   // window only; the LAN web client never receives them.
   useEffect(() => (isWeb ? undefined : startMcpServerRequests()), []);
+}
+
+function useStartupUpdates() {
   // 升级后首启：版本真的前进了就把这次更新的说明开成中心页签（「新版本」标记
   // 直到用户关掉页签；每个版本只宣布一次，见 upgrade-announcement.ts）。
   useEffect(() => {
@@ -81,35 +84,35 @@ function MainApp() {
     const id = setTimeout(() => void useUpdateStore.getState().checkForUpdates(), 3000);
     return () => clearTimeout(id);
   }, []);
+}
+
+function useWebAccessAutoStart() {
   // LAN web access autostart: starts the LAN bridge on launch when enabled in
   // settings. The persisted app setting is the source of truth (the backend
   // setup hook reads the same flag); the localStorage key is only a fallback
   // cache for when the settings read fails.
   useEffect(() => {
     if (isWeb) return;
-    void ipc
-      .getAppSettings()
-      .then((s) => {
-        const enabled =
-          typeof s.webAccessAutoStart === "boolean"
-            ? s.webAccessAutoStart
-            : readStoredBool(WEB_ACCESS_AUTO_START_KEY, false);
-        if (!enabled) return;
-        void ipc.webAccessStatus().then((status) => {
-          if (!status) {
-            void ipc.webAccessStart().catch(() => {});
-          }
-        });
-      })
-      .catch(() => {
-        if (!readStoredBool(WEB_ACCESS_AUTO_START_KEY, false)) return;
-        void ipc.webAccessStatus().then((status) => {
-          if (!status) {
-            void ipc.webAccessStart().catch(() => {});
-          }
-        });
-      });
+    let cancelled = false;
+    async function startIfEnabled() {
+      const settings = await ipc.getAppSettings().catch(() => null);
+      if (cancelled) return;
+      const enabled = typeof settings?.webAccessAutoStart === "boolean"
+        ? settings.webAccessAutoStart
+        : readStoredBool(WEB_ACCESS_AUTO_START_KEY, false);
+      if (!enabled) return;
+      const running = await ipc.webAccessStatus();
+      if (!cancelled && !running) await ipc.webAccessStart();
+    }
+    void startIfEnabled().catch((error) => console.warn("[web] auto-start failed", error));
+    return () => { cancelled = true; };
   }, []);
+}
+
+function MainApp() {
+  useMainWindowServices();
+  useStartupUpdates();
+  useWebAccessAutoStart();
 
   return (
     <LazyMotion features={domAnimation}>

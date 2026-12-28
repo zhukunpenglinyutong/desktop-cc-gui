@@ -164,6 +164,16 @@ impl TurnCore {
                 plans.remove(&plan_id);
             }
         }
+        self.push_plan_settled(state, plan_id, revision, status);
+    }
+
+    pub(super) fn push_plan_settled(
+        &self,
+        state: &mut TurnState,
+        plan_id: String,
+        revision: i64,
+        status: String,
+    ) {
         state.push(
             &self.sink,
             &self.run_id,
@@ -192,12 +202,16 @@ impl TurnCore {
     }
 
     pub(super) fn question_settled(&self, state: &mut TurnState, request_id: String) {
-        state.permission_deadlines.remove(&request_id);
         if let Some(entry) = self.registry.get(&self.run_id) {
             if let Ok(mut questions) = entry.questions.lock() {
                 questions.remove(&request_id);
             }
         }
+        self.push_question_settled(state, &request_id);
+    }
+
+    pub(super) fn push_question_settled(&self, state: &mut TurnState, request_id: &str) {
+        state.permission_deadlines.remove(request_id);
         state.push(
             &self.sink,
             &self.run_id,
