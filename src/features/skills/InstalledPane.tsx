@@ -31,6 +31,7 @@ import {
   type UpdateMap,
 } from "./InstalledPane.parts";
 import { useInstalledSkills, type InstalledSkillsStore } from "./useInstalledSkills";
+import { useSkillFeedback } from "./useSkillFeedback";
 import { useSkillUsage } from "./useSkillUsage";
 import type { SkillRow, SkillTargetId } from "./types";
 import {
@@ -55,37 +56,7 @@ interface PaneActionDeps {
   setImportOpen: (value: boolean) => void;
 }
 
-/** Every async action the pane can run, gathered in one factory so the
- *  component stays a composition of header / list / dialogs instead of one
- *  long function mixing state transitions with markup. */
-function createInstalledPaneActions(deps: PaneActionDeps) {
-  const {
-    store,
-    flash,
-    targetLabel,
-    t,
-    selectedId,
-    setSelectedId,
-    setUpdates,
-    setConfirm,
-    setBusyTarget,
-    setRestoreId,
-    setImportOpen,
-  } = deps;
-
-  const reportTargetResults = (
-    results: { target: string; ok: boolean; error: string | null }[] | undefined,
-    name: string,
-  ) => {
-    const summary = summarizeTargetResults(results);
-    if (summary.allOk) {
-      flash({ tone: "success", text: t("skills.feedback.syncedAll", { name }) });
-      return;
-    }
-    const failed = summary.failed.map((entry) => targetLabel(entry.target)).join(", ");
-    flash({ tone: "error", text: t("skills.feedback.syncedPartial", { name, failed }) }, 0);
-  };
-
+function repoActions({ store, setUpdates, flash, t, setConfirm }: PaneActionDeps) {
   const handleRefresh = () => {
     return store.refresh().then(async () => {
       // Update signals ride the same refresh: one round trip for the user.
@@ -125,6 +96,10 @@ function createInstalledPaneActions(deps: PaneActionDeps) {
     }
   };
 
+  return { handleRefresh, runUpdate };
+}
+
+function uninstallActions({ store, setRestoreId, flash, t, setConfirm }: PaneActionDeps) {
   const runUninstall = async (skill: SkillRow) => {
     setConfirm(null);
     try {
@@ -152,21 +127,14 @@ function createInstalledPaneActions(deps: PaneActionDeps) {
     }
   };
 
-  const runDeleteLocal = async (skill: SkillRow) => {
-    setConfirm(null);
-    try {
-      const result = await store.deleteLocal(skill.directory, skill.targets);
-      reportTargetResults(result.targetResults, skill.name);
-      if (selectedId === skill.id) setSelectedId(null);
-    } catch (error) {
-      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
-    }
-  };
+  return { runUninstall, runRestore };
+}
 
+function targetToggle({ store, targetLabel, flash, t, setBusyTarget }: PaneActionDeps) {
   /** Sync one engine on/off from the row icon or the detail checkbox: the
    *  message names the engine, because a single-target action must not read
    *  like a bulk result. */
-  const onToggleTarget = async (
+  return async (
     skill: SkillRow,
     targetId: SkillTargetId,
     enabled: boolean,
@@ -216,6 +184,34 @@ function createInstalledPaneActions(deps: PaneActionDeps) {
     }
   };
 
+}
+
+function localActions(deps: PaneActionDeps) {
+  const { store, flash, t, targetLabel, selectedId, setSelectedId, setImportOpen, setConfirm } = deps;
+  const reportTargetResults = (
+    results: { target: string; ok: boolean; error: string | null }[] | undefined,
+    name: string,
+  ) => {
+    const summary = summarizeTargetResults(results);
+    if (summary.allOk) {
+      flash({ tone: "success", text: t("skills.feedback.syncedAll", { name }) });
+      return;
+    }
+    const failed = summary.failed.map((entry) => targetLabel(entry.target)).join(", ");
+    flash({ tone: "error", text: t("skills.feedback.syncedPartial", { name, failed }) }, 0);
+  };
+
+  const runDeleteLocal = async (skill: SkillRow) => {
+    setConfirm(null);
+    try {
+      const result = await store.deleteLocal(skill.directory, skill.targets);
+      reportTargetResults(result.targetResults, skill.name);
+      if (selectedId === skill.id) setSelectedId(null);
+    } catch (error) {
+      flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
+    }
+  };
+
   const onImport = async (skill: SkillRow) => {
     try {
       const result = await store.importLocal(skill.directory, skill.targets);
@@ -235,6 +231,16 @@ function createInstalledPaneActions(deps: PaneActionDeps) {
       flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
     }
   };
+
+  return { runDeleteLocal, onImport, onImportFromDialog };
+}
+
+function createInstalledPaneActions(deps: PaneActionDeps) {
+  const { setConfirm } = deps;
+  const { handleRefresh, runUpdate } = repoActions(deps);
+  const { runUninstall, runRestore } = uninstallActions(deps);
+  const { runDeleteLocal, onImport, onImportFromDialog } = localActions(deps);
+  const onToggleTarget = targetToggle(deps);
 
   const handleConfirm = (pendingConfirm: ConfirmState) => {
     if (pendingConfirm.kind === "uninstall") {
@@ -261,7 +267,7 @@ function createInstalledPaneActions(deps: PaneActionDeps) {
   };
 }
 
-export function InstalledPane({ onBrowse }: { onBrowse: () => void }) {
+function useInstalledPane() {
   const { t } = useTranslation();
   const store = useInstalledSkills(true);
   const [query, setQuery] = useState("");
@@ -271,7 +277,7 @@ export function InstalledPane({ onBrowse }: { onBrowse: () => void }) {
   const [importOpen, setImportOpen] = useState(false);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [updates, setUpdates] = useState<UpdateMap>({});
-  const [feedback, setFeedback] = useState<Feedback>(null);
+  const { feedback, flash } = useSkillFeedback();
   const [restoreId, setRestoreId] = useState<string | null>(null);
   const refreshAction = useActionFeedback({ spin: true });
 
@@ -304,15 +310,6 @@ export function InstalledPane({ onBrowse }: { onBrowse: () => void }) {
     [updates],
   );
 
-  const flash = (next: Feedback, ttlMs = 4000) => {
-    setFeedback(next);
-    if (ttlMs > 0) {
-      window.setTimeout(() => {
-        setFeedback((current) => (current === next ? null : current));
-      }, ttlMs);
-    }
-  };
-
   const actions = createInstalledPaneActions({
     store,
     flash,
@@ -335,6 +332,21 @@ export function InstalledPane({ onBrowse }: { onBrowse: () => void }) {
         flash({ tone: "error", text: error instanceof Error ? error.message : String(error) }, 0);
       });
   };
+
+  return {
+    store, query, setQuery, engine, setEngine, busyTarget, importOpen, setImportOpen,
+    confirm, setConfirm, updates, feedback, restoreId, refreshAction, selected, setSelectedId,
+    usageStore, engineChips, filtered, updateCount, actions, handleRefresh,
+  };
+}
+
+export function InstalledPane({ onBrowse }: { onBrowse: () => void }) {
+  const { t } = useTranslation();
+  const {
+    store, query, setQuery, engine, setEngine, busyTarget, importOpen, setImportOpen,
+    confirm, setConfirm, updates, feedback, restoreId, refreshAction, selected, setSelectedId,
+    usageStore, engineChips, filtered, updateCount, actions, handleRefresh,
+  } = useInstalledPane();
 
   return (
     <div className="flex w-full flex-col gap-3">
