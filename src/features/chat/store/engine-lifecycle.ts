@@ -1,5 +1,5 @@
 import type { LaunchSelection } from "./selection-persistence";
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { sessionKey } from "./persistence";
 import { runRouting } from "./stream";
@@ -16,6 +16,8 @@ import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 
 interface RunLifecycle {
   turnId: string;
+  /** Exact local input before bot blocks, scoped to this resume attempt. */
+  codexInput?: { row: Message; text: string; images: string[] };
   engine: string;
   /** Esc follows the local launch even after the catalog removes its tab and state. */
   computerUse?: boolean;

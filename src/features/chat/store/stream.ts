@@ -1,6 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
-import type { Message } from "@/lib/ipc";
+import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
@@ -89,6 +89,12 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** Only valid for the matching error from this failed turn. */
+  codexProviderConflict?: {
+    message: string;
+    channel: CodexForkChannel;
+    restored?: { text: string; images: string[] };
+  };
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
@@ -243,7 +249,22 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, {
+  kind: "done" | "error";
+  recovered?: boolean;
+  evictedKey?: string;
+  error?: string;
+  sessionId?: string;
+  observed?: { key: string; request: string; seq: number };
+}>();
+
+export const observedRuns = new Map<string, {
+  request: string;
+  localRow?: Message;
+  turn?: number;
+  startedAt: number;
+  overlapping: boolean;
+}>();
 
 // An older backend may allocate a different id after the user has already
 // stopped the pending launch. There may no longer be a session to mark.
@@ -289,6 +310,7 @@ export function touchRun(runId: string) {
 /** Forget a settled run (its routing entry is dropped by the settling path). */
 export function untrackRun(runId: string) {
   runActivity.delete(runId);
+  observedRuns.delete(runId);
 }
 
 /** Runs silent past the TTL. One whose routing is already gone has nothing
@@ -299,7 +321,7 @@ function staleRuns(): Array<[string, string]> {
   for (const [runId, seenAt] of runActivity) {
     if (now - seenAt < RUN_ORPHAN_TTL_MS) continue;
     const key = runRouting.get(runId);
-    if (key === undefined) runActivity.delete(runId);
+    if (key === undefined) untrackRun(runId);
     else stale.push([runId, key]);
   }
   return stale;

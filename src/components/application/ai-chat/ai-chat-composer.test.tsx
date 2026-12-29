@@ -9,6 +9,11 @@ import { ipc, type AppSettings } from "@/lib/ipc";
 import { extractText, getCaretOffset } from "./file-tags";
 import { clearPromptHistory, recordPrompt } from "@/features/chat/prompt-history";
 
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/transport")>()),
+  listen: vi.fn(async () => () => {}),
+}));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
 

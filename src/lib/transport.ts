@@ -187,7 +187,12 @@ class WebBridge {
     // Keep retrying: the desktop may have restarted the bridge.
     const delay = this.retryMs;
     this.retryMs = Math.min(this.retryMs * 2, RETRY_MAX_MS);
-    setTimeout(() => void this.ensure(), delay);
+    const page = globalThis.window;
+    setTimeout(() => {
+      if (page && page === globalThis.window && !page.closed && typeof location !== "undefined") {
+        void this.ensure();
+      }
+    }, delay);
   }
 
   async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {

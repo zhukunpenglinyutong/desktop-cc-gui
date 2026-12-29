@@ -10,7 +10,8 @@
 //! module owns the pump, item projection, and both answer routes.
 //!
 //! Wire (verified against the installed CLI, whose shipped JSON schema is the
-//! source of truth here): `initialize {clientInfo}` → `thread/start
+//! source of truth here): `initialize {clientInfo}` → [`config/read` for a
+//! channel-bound resume] → `thread/start
 //! {cwd, sandbox, approvalPolicy}` (or `thread/resume {threadId, excludeTurns}`
 //! for a session the app already holds) → `turn/start {threadId, input}`, which
 //! acknowledges immediately with `{turn:{id}}`; the work then streams as `item/*` and
@@ -84,6 +85,9 @@ use super::{
 /// killed flag already said why) and lets the turn settle as an interruption,
 /// the same contract as the sibling drivers.
 const CANCELLED: &str = "codex turn cancelled";
+const PROVIDER_MISSING: &str = "CCGUI_CODEX_PROVIDER_MISSING:";
+const PROVIDER_CONFLICT: &str = "CCGUI_CODEX_PROVIDER_CONFLICT:";
+const PROVIDER_CHECK_FAILED: &str = "CCGUI_CODEX_PROVIDER_CHECK_FAILED";
 
 /// `thread/start` builds the thread's context before it can answer — on a large
 /// workspace that is the expensive call of the whole turn, so it gets far more
@@ -477,6 +481,14 @@ struct DecisionCheck {
 /// else its stderr tail (a crash or a rejected launch speaks there), else the
 /// driver's own words.
 fn terminal_message(raw: String, stderr_buf: &Mutex<String>) -> String {
+    // Keep the recovery payload parseable. Config diagnostics and stderr
+    // can contain literal credentials and must not travel with these errors.
+    if raw.starts_with(PROVIDER_CONFLICT)
+        || raw.starts_with(PROVIDER_MISSING)
+        || raw == PROVIDER_CHECK_FAILED
+    {
+        return raw;
+    }
     if let Some(rest) = raw.strip_prefix("rpc:") {
         if let Some((_, message)) = rest.split_once(':') {
             if !message.trim().is_empty() {

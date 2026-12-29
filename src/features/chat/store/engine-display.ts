@@ -1,9 +1,6 @@
-import type { CodexMemoryCitation } from "@/lib/ipc";
-import { consumeNativeContent, insertReplayRow } from "./remote-history";
-import { runLifecycles } from "./engine-lifecycle";
-import type { ToolMessageInput } from "./stream";
 import { sessionKey } from "./persistence";
 import {
+  type ToolMessageInput,
   EMPTY_SESSION,
   applyPendingStream,
   bufferStreamPart,
@@ -17,6 +14,8 @@ import {
   settleLiveRows,
   updatePendingStreamModel,
 } from "./stream";
+import { consumeNativeContent, insertReplayRow } from "./remote-history";
+import { runLifecycles } from "./engine-lifecycle";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
 
@@ -196,6 +195,79 @@ export function onServed(
   });
 }
 
+// A remote Codex host may supply the item identity before the citation.
+// Keep it on the historical row so later metadata can find that answer.
+function replayAssistant(event: ChatEngineEvent) {
+  const citation = event.kind === "message"
+    ? (event.data as { memoryCitation?: import("@/lib/ipc").CodexMemoryCitation }).memoryCitation : undefined;
+  return {
+    ...(event.assistantItemId && { assistantItemKey: JSON.stringify([event.runId, event.assistantItemId]) }),
+    ...(event.assistantPhase && { assistantPhase: event.assistantPhase }),
+    ...(citation && { memoryCitation: citation }),
+  };
+}
+
+export function applyNativeReplay(
+  event: ChatEngineEvent, key: string, deps: EngineEventDeps,
+  role: string, text: string, delta: boolean, tool?: ToolMessageInput,
+): boolean {
+  const request = event.remoteRequestId ?? runLifecycles.get(event.runId)?.turnId;
+  const match = consumeNativeContent(request, role, text, delta, event.ts, tool);
+  if (!match) return false;
+  const rows = deps.get().bySession[key]?.messages;
+  const index = rows?.findIndex((row) => row.seq === match.seq) ?? -1;
+  if (!rows || index < 0) return false;
+  const native = rows[index];
+  const observedTurn = deps.get().bySession[key]?.observedTurn;
+  const fields = role === "assistant" && event.engine === "codex" ? replayAssistant(event) : undefined;
+  if (match.insertBefore && request) {
+    const updated = rows.slice();
+    const previous = rows[index - 1];
+    if (delta && previous?.role === role && previous.live && previous.observedTurn === observedTurn &&
+        previous.assistantItemKey === fields?.assistantItemKey) {
+      updated[index - 1] = { ...previous, ...fields, text: previous.text + text };
+    } else {
+      insertReplayRow(updated, index, {
+        role, text, seq: native.seq, ts: new Date(event.ts ?? Date.now()).toISOString(), observedTurn,
+        live: delta, ...fields,
+        ...(tool && {
+          path: tool.path, args: tool.args, result: tool.result,
+          toolCallId: tool.toolCallId ?? undefined, todos: tool.todos ?? undefined,
+        }),
+      }, request);
+    }
+    patchSession(deps.set, key, { messages: updated });
+    return true;
+  }
+  // A delta may end exactly at the last character present on disk. Mark
+  // that row live so the next delta extends the same paragraph.
+  const live = delta && index === rows.length - 1;
+  // A reply already present in history still belongs to this observed turn:
+  // adopting the turn number is what lets done stamp usage/duration on it.
+  if (match.remainder || live !== Boolean(native.live) || tool || fields ||
+      (observedTurn != null && native.observedTurn !== observedTurn)) {
+    const updated = rows.slice();
+    updated[index] = {
+      ...native, ...fields, text: native.text + match.remainder, live,
+      ...(observedTurn != null && { observedTurn }),
+      ...(tool?.toolCallId ? { toolCallId: tool.toolCallId } : {}),
+      ...(tool?.args != null && native.args == null ? { args: tool.args } : {}),
+      ...(tool?.result != null && native.result == null ? { result: tool.result } : {}),
+      ...(tool?.todos && !native.todos ? { todos: tool.todos } : {}),
+      ...(tool?.path && !native.path ? { path: tool.path } : {}),
+    };
+    patchSession(deps.set, key, { messages: updated });
+  }
+  return true;
+}
+
+export function elapsedTurnMs(event: ChatEngineEvent, localStart: number | null): number | null {
+  if (event.remoteTurnStartedAt != null && event.ts != null) {
+    return Math.max(0, event.ts - event.remoteTurnStartedAt);
+  }
+  return localStart == null ? null : Math.max(0, Date.now() - localStart);
+}
+
 /** Values needed by every streamed chunk. Resolve them once per run instead
  * of reading the store and scanning open tabs for every delta. The cache is
  * updated when display metadata changes and dropped when the run settles. */
@@ -250,8 +322,9 @@ export function onDelta(
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const text = filterInternalFrameDelta(event.runId, event.data as string);
-  if (!text || applyNativeReplay(event, key, deps, "assistant", text, true)) return;
+  if (!text) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
+  if (applyNativeReplay(event, key, deps, "assistant", text, true)) return;
   bufferStreamPart(
     key,
     "delta",
@@ -299,10 +372,10 @@ export function onMessage(
   const text =
     filterInternalFrameDelta(event.runId, data.text) +
     flushInternalFrameDelta(event.runId);
-  if (text && applyNativeReplay(event, key, deps, "assistant", text, false)) return;
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
+  if (text && applyNativeReplay(event, key, deps, "assistant", text, false)) return;
   const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
@@ -398,77 +471,4 @@ export function onCompaction(event: ChatEngineEvent, key: string, deps: EngineEv
   } else if (deps.get().bySession[key]?.compaction?.automatic) {
     patchSession(deps.set, key, { compaction: null });
   }
-}
-
-// A remote Codex host may supply the item identity before the citation.
-// Keep it on the historical row so later metadata can find that answer.
-function replayAssistant(event: ChatEngineEvent) {
-  const citation = event.kind === "message"
-    ? (event.data as { memoryCitation?: CodexMemoryCitation }).memoryCitation : undefined;
-  return {
-    ...(event.assistantItemId && { assistantItemKey: JSON.stringify([event.runId, event.assistantItemId]) }),
-    ...(event.assistantPhase && { assistantPhase: event.assistantPhase }),
-    ...(citation && { memoryCitation: citation }),
-  };
-}
-
-export function applyNativeReplay(
-  event: ChatEngineEvent, key: string, deps: EngineEventDeps,
-  role: string, text: string, delta: boolean, tool?: ToolMessageInput,
-): boolean {
-  const request = event.remoteRequestId ?? runLifecycles.get(event.runId)?.turnId;
-  const match = consumeNativeContent(request, role, text, delta, event.ts, tool);
-  if (!match) return false;
-  const rows = deps.get().bySession[key]?.messages;
-  const index = rows?.findIndex((row) => row.seq === match.seq) ?? -1;
-  if (!rows || index < 0) return false;
-  const native = rows[index];
-  const observedTurn = deps.get().bySession[key]?.observedTurn;
-  const fields = role === "assistant" && event.engine === "codex" ? replayAssistant(event) : undefined;
-  if (match.insertBefore && request) {
-    const updated = rows.slice();
-    const previous = rows[index - 1];
-    if (delta && previous?.role === role && previous.live && previous.observedTurn === observedTurn &&
-        previous.assistantItemKey === fields?.assistantItemKey) {
-      updated[index - 1] = { ...previous, ...fields, text: previous.text + text };
-    } else {
-      insertReplayRow(updated, index, {
-        role, text, seq: native.seq, ts: new Date(event.ts ?? Date.now()).toISOString(), observedTurn,
-        live: delta, ...fields,
-        ...(tool && {
-          path: tool.path, args: tool.args, result: tool.result,
-          toolCallId: tool.toolCallId ?? undefined, todos: tool.todos ?? undefined,
-        }),
-      }, request);
-    }
-    patchSession(deps.set, key, { messages: updated });
-    return true;
-  }
-  // A delta may end exactly at the last character present on disk. Mark
-  // that row live so the next delta extends the same paragraph.
-  const live = delta && index === rows.length - 1;
-  // A reply already present in history still belongs to this observed turn:
-  // adopting the turn number is what lets done stamp usage/duration on it.
-  if (match.remainder || live !== Boolean(native.live) || tool || fields ||
-      (observedTurn != null && native.observedTurn !== observedTurn)) {
-    const updated = rows.slice();
-    updated[index] = {
-      ...native, ...fields, text: native.text + match.remainder, live,
-      ...(observedTurn != null && { observedTurn }),
-      ...(tool?.toolCallId ? { toolCallId: tool.toolCallId } : {}),
-      ...(tool?.args != null && native.args == null ? { args: tool.args } : {}),
-      ...(tool?.result != null && native.result == null ? { result: tool.result } : {}),
-      ...(tool?.todos && !native.todos ? { todos: tool.todos } : {}),
-      ...(tool?.path && !native.path ? { path: tool.path } : {}),
-    };
-    patchSession(deps.set, key, { messages: updated });
-  }
-  return true;
-}
-
-export function elapsedTurnMs(event: ChatEngineEvent, localStart: number | null): number | null {
-  if (event.remoteTurnStartedAt != null && event.ts != null) {
-    return Math.max(0, event.ts - event.remoteTurnStartedAt);
-  }
-  return localStart == null ? null : Math.max(0, Date.now() - localStart);
 }

@@ -414,6 +414,30 @@ pub async fn list_engines() -> Result<Vec<EngineInfo>, String> {
         .map_err(|error| format!("engine detection task failed: {error}"))
 }
 
+impl ChatInput {
+    fn observed_turn(
+        self,
+        run_id: &str,
+        workspace: &str,
+        session_id: Option<&str>,
+        prompt: &str,
+        images: Option<&[String]>,
+    ) -> Option<registry::RemoteTurnInput> {
+        let shared_images = match self {
+            Self::Private => return None,
+            Self::Desktop => None,
+            Self::Remote => Some(images.unwrap_or_default()),
+        };
+        Some(registry::RemoteTurnInput::new(
+            run_id,
+            workspace,
+            session_id,
+            prompt,
+            shared_images,
+        ))
+    }
+}
+
 /// Concurrent engine runs; past this the machine thrashes and the registry
 /// fan-out makes interrupts unreliable anyway.
 /// Counted as distinct runs (run ids), not map entries: one run is keyed
@@ -545,34 +569,11 @@ pub(crate) async fn send_remote_message(
     .await
 }
 
+#[derive(Clone, Copy)]
 enum ChatInput {
     Private,
     Desktop,
     Remote,
-}
-
-impl ChatInput {
-    fn observed_turn(
-        self,
-        run_id: &str,
-        workspace: &str,
-        session_id: Option<&str>,
-        prompt: &str,
-        images: Option<&[String]>,
-    ) -> Option<registry::RemoteTurnInput> {
-        let shared_images = match self {
-            Self::Private => return None,
-            Self::Desktop => None,
-            Self::Remote => Some(images.unwrap_or_default()),
-        };
-        Some(registry::RemoteTurnInput::new(
-            run_id,
-            workspace,
-            session_id,
-            prompt,
-            shared_images,
-        ))
-    }
 }
 
 /// Pre-warm the single-instance `omp --mode acp` daemon (and optionally load

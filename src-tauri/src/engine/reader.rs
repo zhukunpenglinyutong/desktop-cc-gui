@@ -133,16 +133,12 @@ impl TurnState {
             .map(|(id, deadline)| (id.clone(), *deadline))
     }
 
-    fn push(&mut self, core: &TurnCore, kind: &str, data: Value) {
-        self.push_meta(core, kind, data, None)
+    pub(super) fn push(&mut self, core: &TurnCore, kind: &str, data: Value) {
+        self.push_with_gen_ms(core, kind, data, None)
     }
 
     /// Push a usage/done report carrying the measured generation window.
     fn push_with_gen_ms(&mut self, core: &TurnCore, kind: &str, data: Value, gen_ms: Option<u64>) {
-        self.push_meta(core, kind, data, gen_ms)
-    }
-
-    fn push_meta(&mut self, core: &TurnCore, kind: &str, data: Value, gen_ms: Option<u64>) {
         if !self.exit_confirmed
             && core.run_id.starts_with("pa-")
             && matches!(core.engine_id.as_str(), "pi" | "codex")
@@ -151,6 +147,16 @@ impl TurnState {
             self.pending_terminal = Some((kind.to_string(), data));
             return;
         }
+        core.sink.push(self.event_payload(core, kind, data, gen_ms));
+    }
+
+    fn event_payload(
+        &mut self,
+        core: &TurnCore,
+        kind: &str,
+        data: Value,
+        gen_ms: Option<u64>,
+    ) -> Value {
         self.seq += 1;
         let mut payload = serde_json::json!({
             "runId": core.run_id,
@@ -166,6 +172,8 @@ impl TurnState {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
         });
+        core.registry
+            .project_remote_turn(&core.run_id, kind, &mut payload);
         if let Some(gen_ms) = gen_ms {
             // Measured generation window (stream open → close, tool execution
             // excluded) for the report that just landed. Absent on every
@@ -173,9 +181,7 @@ impl TurnState {
             // consecutive-report timing in that case.
             payload["genMs"] = Value::from(gen_ms);
         }
-        core.registry
-            .project_remote_turn(&core.run_id, kind, &mut payload);
-        core.sink.push(payload);
+        payload
     }
 
     /// Mark the model as generating: opens the window when none is open.

@@ -1,6 +1,6 @@
-import { isWeb } from "@/lib/platform";
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
+import { isWeb } from "@/lib/platform";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
@@ -43,6 +43,7 @@ import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
 import { acceptLaunch } from "./message-ack";
+import { isResumeNudgeRow } from "../internal-rows";
 
 export type SendPrompt = (
   tab: ActiveSession,
@@ -125,8 +126,6 @@ function beginTurn(
   set((s) => ({
     streamingByKey: setSessionFlag(s.streamingByKey, key, true),
   }));
-  const timeline = get().bySession[key];
-  const sentAt = Date.now();
   appendCommittedRows(
     set,
     key,
@@ -135,21 +134,18 @@ function beginTurn(
         role: "user",
         text: prompt,
         ...(options?.computerUse === true && { computerUse: true }),
-        ts: new Date(sentAt).toISOString(),
-        ...(timeline?.loading || timeline?.historyLoaded === false ? {
-          remoteRequestId: hookRunId,
-          remoteAcceptedAt: isWeb ? undefined : sentAt,
-        } : {}),
+        ...promptTimestamp(get().bySession[key], hookRunId),
         images: images.length ? [...images] : undefined,
       },
     ],
     {
       streaming: true,
       observedTurn: undefined,
-      resumedTurn: undefined,
       error: null,
+      codexProviderConflict: undefined,
       deliveryUncertain: false,
       interrupted: false,
+      resumedTurn: undefined,
       turnStartedAt: Date.now(),
       activeModel: model,
       // The launch record: this is what the next send starts from.
@@ -255,6 +251,10 @@ function registerLaunch(
   // events would lose their runtime and afterTurn delivery.
   const lifecycle = {
     turnId: hookRunId,
+    codexInput: engine === "codex" && tab.sessionId && turn.optimisticRow &&
+      !options?.nativeCompact && !options?.onStarted && !options?.computerUse &&
+      !hasAgentBlock(turn.composerText) && !isResumeNudgeRow(turn.optimisticRow)
+      ? { row: turn.optimisticRow, text: turn.composerText, images: turn.images } : undefined,
     engine,
     computerUse: options?.computerUse === true,
     sessionId: tab.sessionId,
@@ -493,4 +493,12 @@ export async function sendPrompt(
     if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     events.replayUnclaimedEvents(replayDeps);
   }
+}
+
+function promptTimestamp(history: ChatStore["bySession"][string] | undefined, requestId: string) {
+  const now = Date.now();
+  const ts = new Date(now).toISOString();
+  if (!history?.loading && history?.historyLoaded !== false) return { ts };
+  // The host's clock is authoritative when reconciling a remote echo.
+  return { ts, remoteRequestId: requestId, remoteAcceptedAt: isWeb ? undefined : now };
 }

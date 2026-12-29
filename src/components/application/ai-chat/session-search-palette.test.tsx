@@ -152,6 +152,32 @@ it("leaves the closed catalog untouched and formats fresh timestamps on reopenin
   }
 });
 
+it("updates both open search lanes on one clock without rerunning the search", async () => {
+  const now = new Date(2026, 11, 27, 16, 57).getTime();
+  vi.useFakeTimers({ now });
+  try {
+    const rows = [{ ...repos[0], threads: [{ id: "recent", label: "Recent title", time: now }] }];
+    vi.mocked(ipc.searchMessages).mockResolvedValue(
+      page({ hits: [contentHit({ title: "Another hit", updatedAt: now + 60_000 })] }),
+    );
+    await render(true, vi.fn(), rows);
+    await type("Recent");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(options()[0].textContent).toContain("time.now");
+    expect(options()[1].textContent).toContain("16:58");
+    expect(vi.getTimerCount()).toBe(1);
+    await act(async () => { vi.advanceTimersByTime(59_650); });
+    expect(options()[0].textContent).toContain("time.minutes");
+    expect(options()[1].textContent).toContain("time.now");
+    expect(ipc.searchMessages).toHaveBeenCalledTimes(1);
+    await render(false, vi.fn(), rows);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await act(async () => root.render(null));
+    vi.useRealTimers();
+  }
+});
+
 it("lists sessions newest-first on open and jumps on click", async () => {
   const { onThreadSelect, onClose } = await render(true);
   expect(options().map((el) => el.textContent)).toEqual([

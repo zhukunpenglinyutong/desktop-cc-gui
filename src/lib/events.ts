@@ -3,16 +3,16 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { performanceRecorder } from "./performance-diagnostics";
 
 export interface EngineEventPayload {
+  workspacePath?: string;
   runId: string;
   sessionId: string | null;
+  remoteRequestId?: string;
+  remoteTurnStartedAt?: number;
+  remotePrompt?: { text: string; ts: number; images?: string[] | null };
   engine: string;
   seq: number;
   assistantItemId?: string;
   assistantPhase?: string;
-  workspacePath?: string;
-  remoteRequestId?: string;
-  remoteTurnStartedAt?: number;
-  remotePrompt?: { text: string; ts: number; images?: string[] | null };
   kind:
     | "delta"
     | "thinking"

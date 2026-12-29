@@ -66,6 +66,7 @@ const include = [
   "src/features/chat/store/engine-events.notifications.test.ts",
   "src/features/chat/store/remote-session-history.test.ts",
   "src/features/chat/store/remote-turn-events.test.ts",
+  "src/features/chat/store/remote-turn-isolation.test.ts",
   "src/features/chat/store/stream.test.ts",
   "src/features/chat/store/subagent-status.test.ts",
   "src/features/chat/store/subagent-status-budget.test.ts",

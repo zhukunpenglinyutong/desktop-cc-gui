@@ -1,7 +1,8 @@
 import { knownRunIds, rememberRunId, runLifecycles } from "./engine-lifecycle";
 import { applyNativeReplay } from "./engine-display";
+import { exchangeRange, linkOverlappingRuns, moveCompletedExchange, withObservedExchange } from "./remote-exchanges";
 import { claimNativePrompt, finishHistoryReplay, mergeInitialHistory, transcriptRows } from "./remote-history";
-import { applyPendingStream, drainPending, EMPTY_SESSION, migratePendingStream, moveSessionFlag, settleLiveRows } from "./stream";
+import { applyPendingStream, drainPending, EMPTY_SESSION, moveSessionFlag, settleLiveRows } from "./stream";
 import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
@@ -10,6 +11,7 @@ import {
   appendToolMessages,
   stoppingRuns,
   noteSessionActivity,
+  observedRuns,
   patchSession,
   routeRun,
   runRouting,
@@ -237,7 +239,7 @@ function adoptObservedRun(
     patchSession(deps.set, key, {
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
-      observedTurn: ++nextObservedTurn,
+      observedTurn: observedRuns.get(event.runId)?.turn ?? ++nextObservedTurn,
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
@@ -285,12 +287,12 @@ function deferEvent(
   }
   if (event.kind === "turn_resumed") {
     reopenSettledRun(event, deps);
-      const routed = runRouting.get(event.runId);
-      if (routed && deps.get().bySession[routed]?.streaming) {
-        patchSession(deps.set, routed, {
-          resumedTurn: { runId: event.runId, seq: event.seq, request: event.remoteRequestId },
-        });
-      }
+    const routed = runRouting.get(event.runId);
+    if (routed && deps.get().bySession[routed]?.streaming) {
+      patchSession(deps.set, routed, {
+        resumedTurn: { runId: event.runId, seq: event.seq, request: event.remoteRequestId },
+      });
+    }
     return true;
   }
   return false;
@@ -338,6 +340,8 @@ function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatSto
   if (event.kind !== "done" && event.kind !== "error") return;
   recordTerminal(event.runId, event.kind);
   const recorded = settledRuns.get(event.runId)!;
+  const owner = observedRuns.get(event.runId);
+  if (owner && !owner.localRow) recorded.observed = { key, request: owner.request, seq: event.seq };
   if (event.sessionId) recorded.sessionId = event.sessionId;
   if (event.kind === "error" && typeof event.data === "string") recorded.error = event.data;
   if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
@@ -383,6 +387,12 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps, remoteKe
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
+  if (!settled && remoteKey && (event.kind === "error" || event.kind === "done") &&
+      !state.bySession[key]?.streaming && !state.bySession[key]?.settledRunIds?.includes(event.runId)) {
+    // An unopened turn can start and end in the same frame. Include it in
+    // the same bounded history cache as a turn that produced live output.
+    adoptObservedRun(event, key, deps);
+  }
   if (!settled) recordFirstTerminal(event, key, state);
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
@@ -491,11 +501,16 @@ export function handleEngineEvents(
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    withObservedExchange(event, key, deps, view => {
+      appendToolMessages(view.set, key, tools, stampedModel(view, event.engine, key));
+    });
   };
   for (const frame of events) {
-    const event = frame.kind === "session" && typeof frame.data === "string" && frame.data && frame.remoteRequestId
-      ? { ...frame, sessionId: frame.data } : frame;
+    const observer = frame.kind === "session" ? observedRuns.get(frame.runId) : undefined;
+    const request = frame.remoteRequestId ?? (frame.kind === "session" && !observer?.localRow
+      ? observer?.request ?? settledRuns.get(frame.runId)?.observed?.request : undefined);
+    const event = frame.kind === "session" && typeof frame.data === "string" && frame.data && request
+      ? { ...frame, sessionId: frame.data, remoteRequestId: request } : frame;
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -527,6 +542,11 @@ export function handleEngineEvents(
     }
     if (remoteKey) {
       if (event.kind === "turn_resumed" && event.remotePrompt && knownRunIds.has(event.remoteRequestId!)) continue;
+      if (event.kind === "session" && settledRuns.get(event.runId)?.observed?.request === event.remoteRequestId) {
+        const prompt = moveCompletedExchange(event, remoteKey, deps);
+        if (prompt !== undefined) ensureRemoteMeta(event, remoteKey, prompt, deps);
+        continue;
+      }
       if (event.kind === "session" || event.kind === "done") moveObservedTurn(event, remoteKey, deps);
       onRemotePrompt(event, remoteKey, deps);
       const id = event.remoteRequestId!;
@@ -554,7 +574,7 @@ export function handleEngineEvents(
       toolBatch ??= { event, key, tools: [] };
       toolBatch.tools.push({ ...data, patch: data.patch === true });
     } else {
-      dispatchEvent(event, key, deps);
+      withObservedExchange(event, key, deps, view => dispatchEvent(event, key, view));
     }
   }
   flushTools();
@@ -572,7 +592,11 @@ function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDe
   const previous = state.bySession[key];
   const pending = drainPending(key);
   const existing = previous?.messages ?? [];
-  const rows = settleLiveRows(applyPendingStream(previous ?? EMPTY_SESSION, pending)).slice();
+  const live = applyPendingStream(previous ?? EMPTY_SESSION, pending);
+  const overlapping = linkOverlappingRuns(event.runId, key, previous, live);
+  const owner = { request: remoteRequestId, turn: ++nextObservedTurn, startedAt: Date.now(), overlapping };
+  observedRuns.set(event.runId, owner);
+  const rows = (overlapping ? live : settleLiveRows(live)).slice();
   if (!claimNativePrompt(rows, remoteRequestId, remotePrompt)) {
     rows.push({
       seq: (rows.at(-1)?.seq ?? 0) + 1,
@@ -590,11 +614,19 @@ function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDe
     historyLoaded: previous?.historyLoaded ?? (existing.length > 0 && !previous?.loading),
     error: null,
     interrupted: false,
-    turnStartedAt: Date.now(),
+    turnStartedAt: owner.startedAt,
+    observedTurn: owner.turn,
   });
+  ensureRemoteMeta(event, key, remotePrompt.text, deps);
+}
+
+function ensureRemoteMeta(event: ChatEngineEvent, key: string, text: string, deps: EngineEventDeps) {
+  const { workspacePath, sessionId } = event;
+  if (!workspacePath || !sessionId) return;
+  const state = deps.get();
   if (!state.sessions.some((session) => session.sessionId === sessionId && session.engine === event.engine) &&
       !state.archivedSessionKeys[key]) {
-    deps.upsertSessionMeta(optimisticMeta(event.engine, sessionId, workspacePath, firstLineTitle(remotePrompt.text)));
+    deps.upsertSessionMeta(optimisticMeta(event.engine, sessionId, workspacePath, firstLineTitle(text)));
   }
 }
 
@@ -604,37 +636,51 @@ function moveObservedTurn(event: ChatEngineEvent, key: string, deps: EngineEvent
   const state = deps.get();
   const source = state.bySession[from];
   const destination = state.bySession[key];
-  if (!source?.streaming || destination?.streaming) return;
-  let index = source.messages.length - 1;
-  while (index >= 0 && source.messages[index].role !== "user") index--;
-  if (index < 0 || source.messages[index].remoteRequestId !== event.remoteRequestId) return;
-  const turn = source.messages.slice(index);
-  const messages = mergeInitialHistory(destination?.messages ?? [], turn, true);
-  migratePendingStream(from, key);
-  if (retryingKeys.delete(from)) retryingKeys.add(key);
+  const owner = observedRuns.get(event.runId);
+  if (!source?.streaming || owner?.request !== event.remoteRequestId) return;
+  const range = exchangeRange(source.messages, owner.request);
+  if (!range) return;
+  const rows = applyPendingStream(source, drainPending(from));
+  const start = range.start;
+  const end = range.end === source.messages.length ? rows.length : range.end;
+  const turn = rows.slice(start, end);
+  const remaining = [...rows.slice(0, start), ...rows.slice(end)];
+  const sibling = [...runRouting].find(([id, route]) =>
+    id !== event.runId && route === from && !stoppingRuns.has(id));
+  const other = sibling && observedRuns.get(sibling[0]);
+  const live = applyPendingStream(destination ?? EMPTY_SESSION, drainPending(key));
+  if (linkOverlappingRuns(event.runId, key, destination, live)) owner.overlapping = true;
+  const messages = mergeInitialHistory(live, turn, true);
+  const resumedTurn = source.resumedTurn?.runId === event.runId ? source.resumedTurn : undefined;
+  if (!sibling && retryingKeys.delete(from)) retryingKeys.add(key);
   void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   deps.set(previous => ({
     bySession: {
       ...previous.bySession,
-      [from]: {
-        ...source, messages: source.messages.slice(0, index), streaming: false, observedTurn: undefined, resumedTurn: undefined,
+      [from]: sibling ? {
+        ...source, messages: remaining, observedTurn: other?.turn,
+        turnStartedAt: other?.startedAt ?? source.turnStartedAt,
+        resumedTurn: resumedTurn ? undefined : source.resumedTurn,
+      } : {
+        ...source, messages: remaining, streaming: false, observedTurn: undefined, resumedTurn: undefined,
         turnStartedAt: null, turnUsage: null, retry: null, responseCheck: null, compaction: null,
       },
       [key]: {
-        ...(destination ?? EMPTY_SESSION), messages, streaming: true, observedTurn: source.observedTurn, resumedTurn: source.resumedTurn,
+        ...(destination ?? EMPTY_SESSION), messages, streaming: true, observedTurn: owner.turn,
+        resumedTurn: resumedTurn ?? destination?.resumedTurn,
         historyLoaded: destination?.historyLoaded ?? Boolean(destination?.messages.length),
-        turnStartedAt: source.turnStartedAt, turnUsage: source.turnUsage, retry: source.retry,
-        responseCheck: source.responseCheck, compaction: source.compaction, error: null, interrupted: false,
-        activeModel: source.activeModel, activeEffort: source.activeEffort,
+        turnStartedAt: owner.startedAt, error: null, interrupted: false,
+        ...(!sibling && !destination?.streaming && {
+          turnUsage: source.turnUsage, retry: source.retry, responseCheck: source.responseCheck,
+          compaction: source.compaction, activeModel: source.activeModel, activeEffort: source.activeEffort,
+        }),
       },
     },
-    streamingByKey: moveSessionFlag(previous.streamingByKey, from, key),
-    retryingByKey: moveSessionFlag(previous.retryingByKey, from, key),
+    streamingByKey: sibling ? setSessionFlag(previous.streamingByKey, key, true)
+      : moveSessionFlag(previous.streamingByKey, from, key),
+    retryingByKey: sibling ? previous.retryingByKey : moveSessionFlag(previous.retryingByKey, from, key),
   }));
-  if (event.workspacePath && !state.archivedSessionKeys[key] &&
-      !state.sessions.some(item => item.sessionId === event.sessionId && item.engine === event.engine)) {
-    deps.upsertSessionMeta(optimisticMeta(event.engine, event.sessionId, event.workspacePath, firstLineTitle(turn[0].text)));
-  }
+  ensureRemoteMeta(event, key, turn[0].text, deps);
 }
 
 function acceptLocalPrompt(event: ChatEngineEvent, deps: EngineEventDeps): void {
