@@ -163,7 +163,7 @@ pub fn ensure_engine_enabled(engine: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_official_provider(id: &str) -> bool {
+pub(crate) fn is_official_provider(id: &str) -> bool {
     id.is_empty() || id == LOCAL_PROVIDER_ID || id == LEGACY_LOCAL_CONFIG_TOML_ID
 }
 

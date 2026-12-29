@@ -514,7 +514,9 @@ export function createMessagingActions(
       if (!session) return false;
       const key = keyOfTarget(session, null);
       const current = get().bySession[key];
-      if (current?.queue.length && !current.queue[0].manualOnly && !current.streaming && !current.interrupted &&
+      // A provider conflict parks the old queue. A manual retry owns its own draft.
+      if (current?.queue.length && !current.codexProviderConflict &&
+          !current.queue[0].manualOnly && !current.streaming && !current.interrupted &&
           !options?.onStarted && !options?.nativeCompact) {
         get().queueMessage(prompt, images, options, session);
         drainQueue(key);

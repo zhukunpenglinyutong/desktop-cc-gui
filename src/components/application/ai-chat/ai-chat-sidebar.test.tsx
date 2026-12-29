@@ -1,9 +1,64 @@
-import { KEY, repo, node, root, remount, rowFor, render } from "./ai-chat-sidebar-fixture";
+import { KEY, repo, node, root, remount, rowFor, render, threadRow } from "./ai-chat-sidebar-fixture";
 import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
 import i18n from "@/lib/i18n";
+
+it("updates idle thread times across minute boundaries and a clock rollback without a catalog refresh", async () => {
+  const now = new Date(2026, 11, 27, 16, 57, 39).getTime();
+  vi.useFakeTimers({ now });
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  try {
+    const threads = [
+      { id: "codex/a", label: "Recent", time: now - 59_000 },
+      { id: "codex/b", label: "Older", time: now - 3_598_000 },
+      { id: "codex/c", label: "Fixed", time: "1h" },
+    ];
+    await render([{ ...repo("ws", true), threads }]);
+    expect(threadRow("Recent").textContent).toBe("Recent刚刚");
+    expect(threadRow("Older").textContent).toBe("Older59分钟");
+    await act(async () => { vi.advanceTimersByTime(1_000); });
+    expect(threadRow("Recent").textContent).toBe("Recent1分钟");
+    await act(async () => { vi.advanceTimersByTime(1_000); });
+    expect(threadRow("Older").textContent).toBe("Older1小时");
+
+    hidden.mockReturnValue(true);
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(vi.getTimerCount()).toBe(0);
+    vi.setSystemTime(now - 4 * 3_600_000);
+    hidden.mockReturnValue(false);
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(threadRow("Recent").textContent).toBe("Recent16:56");
+    vi.setSystemTime(now + 2 * 3_600_000);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(threadRow("Recent").textContent).toBe("Recent2小时");
+    expect(threadRow("Fixed").textContent).toBe("Fixed1h");
+  } finally {
+    await act(async () => root.render(null));
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("switches a future date to local time at midnight and resumes relative time when due", async () => {
+  vi.useFakeTimers({ now: new Date(2026, 11, 27, 23, 59, 59) });
+  const later = new Date(2026, 11, 28, 0, 5);
+  const row = { id: "codex/future", label: "Future", time: later.getTime() };
+  try {
+    await render([{ ...repo("ws", true), threads: [row] }]);
+    expect(threadRow("Future").textContent).toBe("Future" + later.toLocaleDateString());
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(threadRow("Future").textContent).toBe("Future00:05");
+    act(() => { vi.advanceTimersByTime(5 * 60_000); });
+    expect(threadRow("Future").textContent).toBe("Future刚刚");
+    act(() => { vi.advanceTimersByTime(60_000); });
+    expect(threadRow("Future").textContent).toBe("Future1分钟");
+  } finally {
+    await act(async () => root.render(null));
+    vi.useRealTimers();
+  }
+});
 
 it("workspace / archived tabs filter only the middle list and expose count and keyboard selection", async () => {
   const workspaces = [repo("workspace-a", true), repo("workspace-b")];

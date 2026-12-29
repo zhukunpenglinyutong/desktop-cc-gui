@@ -5,10 +5,12 @@ import { errorText } from "@/lib/errors";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 import { CLI_CONFIG_CHANGED_EVENT } from "@/features/settings/providers";
 import { persistTabs, sameTab, sessionKey, type ActiveSession } from "./persistence";
-import { cancelRefreshCheck, stoppingRuns } from "./stream";
+import { cancelRefreshCheck, EMPTY_SESSION, stoppingRuns } from "./stream";
+import { codexForkTarget } from "../fork";
+import { nextCatalogRevision } from "./selection-persistence";
 import { computerUseRuns } from "./computer-use";
 import { withoutPendingPlanReviews } from "./plan-review";
-import { dropComposerState } from "./attachments";
+import { dropComposerState, isEmptyAttachments } from "./attachments";
 import i18n from "@/lib/i18n";
 import { clearScopedContributions } from "./lifecycle";
 import type { ChatStore } from "./types";
@@ -100,8 +102,10 @@ function subscribeSessionEvents(
 }
 
 function createForkSession({ set, get }: SessionDeps): ChatStore["forkSession"] {
-  return async (engine, sessionId, workspacePath, anchor) => {
+  return async (engine, sessionId, workspacePath, anchor, codexChannel) => {
     const key = sessionKey(engine, sessionId, workspacePath);
+    const source = { engine, sessionId, workspacePath };
+    if (codexChannel && (anchor || codexForkTarget(get(), source) !== codexChannel)) return;
     // 防重入：分叉是一次"点击即落盘"的 IPC，连点两次会让后端各建一个分支——
     // 各自分配标题编号，用户拿到两条看起来一样的会话。同一来源会话在飞期间，
     // 后续点击直接丢弃；入口据此置灰成"进行中"。
@@ -124,7 +128,9 @@ function createForkSession({ set, get }: SessionDeps): ChatStore["forkSession"] 
       // 读历史失败时分支其实已经建好了，再套那句话会让用户以为白点了一次。
       let plan;
       try {
-        plan = await ipc.forkSession(engine, sessionId, anchor ?? null);
+        plan = codexChannel
+          ? await ipc.forkSession(engine, sessionId, null, codexChannel)
+          : await ipc.forkSession(engine, sessionId, anchor ?? null);
       } catch (error) {
         // 说明**是哪件事**失败了：只丢一句原始错误，用户不知道这是分叉出错
         // （可能是定位不到该轮、来源文件被外部改过等）。
@@ -136,6 +142,9 @@ function createForkSession({ set, get }: SessionDeps): ChatStore["forkSession"] 
       // 会以别的 cwd 启动——而引擎按 cwd 解析转录本，`--resume` 可能找不到
       // 刚写好的分支文件。旧后端不返回该字段时回退到调用方工作区。
       const branchWorkspace = plan.workspacePath ?? workspacePath;
+      // The branch is already in the catalog. Don't steal focus after the
+      // user has moved on while the IPC was pending.
+      if (codexChannel && codexForkTarget(get(), source) !== codexChannel) return;
       // 降级要**说出来**：分支已经建好，但链路最后一步（继承原会话的模型 / 思考
       // 档位 / 供应商）有失败项时，分支首轮会用引擎默认值。后端只打日志，打包后
       // 的 GUI 没有控制台，不说用户就永远不知道——他只会觉得"分支怎么换了模型"。
@@ -159,7 +168,35 @@ function createForkSession({ set, get }: SessionDeps): ChatStore["forkSession"] 
           ? s.openTabs
           : [...s.openTabs, tab];
         persistTabs(openTabs, tab);
-        return { openTabs, active: tab, activeEngine: tab.engine };
+        const opened = { openTabs, active: tab, activeEngine: tab.engine };
+        if (!codexChannel) return opened;
+        // The catalog refresh triggered by the fork can arrive after the
+        // first send. Pin the confirmed channel before exposing the new tab.
+        const branchKey = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        const revision = nextCatalogRevision();
+        // A new edit in the original chat belongs there. Carry only the
+        // untouched failed input to the branch, without draining its queue.
+        const input = s.bySession[key].codexProviderConflict?.restored;
+        const attachments = s.composerAttachments[key];
+        const copyDraft = input && s.drafts[key] === input.text &&
+          (input.images.length ? attachments?.images === input.images : isEmptyAttachments(attachments)) &&
+          !s.drafts[branchKey] && isEmptyAttachments(s.composerAttachments[branchKey]);
+        return {
+          ...opened,
+          ...(copyDraft && { drafts: { ...s.drafts, [branchKey]: input.text } }),
+          ...(copyDraft && attachments && {
+            composerAttachments: { ...s.composerAttachments, [branchKey]: { ...attachments, error: null } },
+          }),
+          bySession: {
+            ...s.bySession,
+            [key]: { ...s.bySession[key], error: null, codexProviderConflict: undefined },
+            [branchKey]: {
+              ...(s.bySession[branchKey] ?? EMPTY_SESSION),
+              activeProvider: codexChannel.providerId,
+              providerChoice: { requested: revision, committed: revision },
+            },
+          },
+        };
       });
       // 立刻把继承过来的历史读进时间线：分支页签要**马上**显示分叉点之前的
       // 对话，而不是等用户切走再切回来。会话激活广播由 selectSession 发出

@@ -3,7 +3,8 @@ use super::plan::{
     check_plan_item, collaboration_mode, decision_collaboration, plan_collaboration,
 };
 use super::{
-    approvals, AppServer, DecisionCheck, Expect, TurnStarted, TurnView, RESUME_TIMEOUT,
+    approvals, non_blank, AppServer, DecisionCheck, Expect, TurnStarted, TurnView,
+    PROVIDER_CHECK_FAILED, PROVIDER_CONFLICT, PROVIDER_MISSING, RESUME_TIMEOUT,
     RPC_HANDSHAKE_TIMEOUT, THREAD_TIMEOUT,
 };
 use crate::engine::{codex_read_only, images, EngineEvent, SendRequest, TurnCore, TurnState};
@@ -168,6 +169,36 @@ impl Handshake<'_> {
         Ok(())
     }
 
+    // The GUI channel id is not a Codex provider id. Read the effective
+    // selection in this process (including -c overrides and native config)
+    // and discard all other fields before opening the thread.
+    async fn resume_provider(
+        &mut self,
+        req: &SendRequest,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        let params = json!({
+            "cwd": req.workspace.to_string_lossy(),
+            "includeLayers": false,
+            "excludeOrigins": true,
+        });
+        let reply = match self.required_reply("config/read", params, deadline).await {
+            Ok(reply) => reply,
+            // Older servers may not expose config/read.
+            Err(error) if error.starts_with("rpc:-32601:") => return Ok(None),
+            Err(_) => return Err(PROVIDER_CHECK_FAILED.into()),
+        };
+        match reply.pointer("/config/model_provider") {
+            // Codex 0.180 explicitly reports null for its built-in default.
+            Some(Value::Null) => Ok(Some("openai".into())),
+            // A malformed successful reply is not an older server rejecting
+            // the method. Don't submit the next turn on an unknown route.
+            other => non_blank(other)
+                .map(|id| Some(id.to_owned()))
+                .ok_or_else(|| PROVIDER_CHECK_FAILED.into()),
+        }
+    }
+
     async fn open_thread(&mut self, req: &SendRequest, manual: bool) -> Result<OpenThread, String> {
         // Resuming re-attaches the conversation the app already holds; starting
         // opens a new one. Restate the policy on both paths: changing mode on
@@ -180,7 +211,44 @@ impl Handshake<'_> {
             };
 
         let (method, params) = thread_params(req, manual);
-        let result = self.required_reply(method, params, deadline).await?;
+        let channel = req.provider_id.as_deref().filter(|id| {
+            req.session_id.is_some() && !id.trim().is_empty() && !codex_read_only::requested(req)
+        });
+        let target = match channel {
+            Some(id) => self
+                .resume_provider(req, deadline)
+                .await?
+                .map(|provider| (id, provider)),
+            None => None,
+        };
+        let reply = self.required_reply(method, params, deadline).await;
+        if let Some((channel, selected)) = target {
+            // Codex pins the provider on resume. It may reject a missing
+            // provider or succeed on the old one if both remain configured.
+            // Stop before submitting any input, compact or plan decision.
+            let required = match &reply {
+                Ok(result) => {
+                    let live = non_blank(result.get("modelProvider"));
+                    let saved = non_blank(result.pointer("/thread/modelProvider"));
+                    // Some versions report only one field. Conflicting or
+                    // missing IDs cannot establish a safe destination.
+                    if live.zip(saved).is_some_and(|(a, b)| a != b) {
+                        return Err(PROVIDER_CHECK_FAILED.into());
+                    }
+                    Some(live.or(saved).ok_or(PROVIDER_CHECK_FAILED)?)
+                }
+                Err(error) => error.strip_prefix(PROVIDER_MISSING),
+            };
+            if let Some(required) = required.filter(|provider| *provider != selected) {
+                let payload = json!({
+                    "requiredProvider": required,
+                    "modelProvider": selected,
+                    "providerId": channel,
+                });
+                return Err(format!("{PROVIDER_CONFLICT}{payload}"));
+            }
+        }
+        let result = reply?;
         if codex_read_only::requested(req) {
             codex_read_only::validate_thread(&result)?;
         }

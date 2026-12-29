@@ -14,6 +14,7 @@ pub(super) fn register_fork_or_rollback(
     target_session_id: &str,
     written: &Path,
     title: &str,
+    pinned_provider: Option<&str>,
     degraded: &mut Vec<String>,
 ) -> Result<(), String> {
     let registered = register_fork_landing_with_path(
@@ -23,6 +24,7 @@ pub(super) fn register_fork_or_rollback(
         target_session_id,
         Some(&written.to_string_lossy()),
         Some(title),
+        pinned_provider,
         degraded,
     );
     match registered {
@@ -159,7 +161,7 @@ pub(super) fn copy_plain_jsonl_prefix(
     source_path: &Path,
     dest: &Path,
     keep_records: usize,
-    rewrite_identity: impl Fn(&mut serde_json::Value) -> bool,
+    mut rewrite_identity: impl FnMut(&mut serde_json::Value) -> bool,
 ) -> Result<PathBuf, String> {
     if dest.exists() {
         // 绝不"复用"同名文件：这个名字带的是**本次调用刚生成**的 UUIDv4，重试
@@ -306,6 +308,15 @@ pub(super) fn codex_copy_prefix(
     target_session_id: &str,
     keep_records: usize,
 ) -> Result<PathBuf, String> {
+    copy_codex_rollout(source_path, target_session_id, keep_records, None)
+}
+
+pub(super) fn copy_codex_rollout(
+    source_path: &Path,
+    target_session_id: &str,
+    keep_records: usize,
+    channel: Option<(&str, &str)>,
+) -> Result<PathBuf, String> {
     let _guard = crate::history::codex_image_budget::read_guard(source_path)?;
     let dest = codex_branch_path(source_path, target_session_id, chrono::Local::now())?;
     // 日期目录按需新建；回滚只删文件、**故意**留下可能空着的日期目录：Codex 自己也会
@@ -313,14 +324,40 @@ pub(super) fn codex_copy_prefix(
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建分支会话目录失败: {e}"))?;
     }
-    let rewritten = std::cell::Cell::new(false);
-    copy_plain_jsonl_prefix("codex", source_path, &dest, keep_records, |value| {
-        if rewritten.get() || !codex_rewrite_identity(value, target_session_id) {
-            return false;
+    let mut rewritten = false;
+    let mut wrong_source = false;
+    let written = copy_plain_jsonl_prefix("codex", source_path, &dest, keep_records, |value| {
+        if !rewritten && value["type"] == "session_meta" {
+            if let Some((source, _)) = channel {
+                wrong_source |= value["payload"]["id"] != source;
+            }
+            rewritten = codex_rewrite_identity(value, target_session_id);
+            if let Some((_, provider)) = channel.filter(|_| rewritten) {
+                value["payload"]["model_provider"] = provider.into();
+            }
+            return rewritten;
         }
-        rewritten.set(true);
-        true
-    })
+        // Codex 0.180 replays thread_settings_applied on resume, even when
+        // the first session_meta already names the new provider. Rebind only
+        // typed settings records in the new file, never message content.
+        if let Some((_, provider)) = channel {
+            if value["type"] == "event_msg"
+                && value["payload"]["type"] == "thread_settings_applied"
+                && value["payload"]["thread_settings"].is_object()
+            {
+                let payload = &mut value["payload"];
+                payload["thread_id"] = target_session_id.into();
+                payload["thread_settings"]["model_provider_id"] = provider.into();
+                return true;
+            }
+        }
+        false
+    })?;
+    if channel.is_some() && (!rewritten || wrong_source) {
+        cleanup_fork_artifact("codex", &written);
+        return Err("CCGUI_CODEX_FORK_SOURCE_CHANGED".into());
+    }
+    Ok(written)
 }
 
 /// Codex 的身份改写：线程身份在 `session_meta.payload`，按 Codex 原生分叉的形状改
@@ -465,9 +502,10 @@ pub(crate) fn register_fork_landing_with_path(
     target_session_id: &str,
     explicit_path: Option<&str>,
     title: Option<&str>,
+    pinned_provider: Option<&str>,
     degraded: &mut Vec<String>,
 ) -> Result<bool, String> {
-    let source = crate::history::reader::session_meta_by_id(db, engine, source_session_id)?
+    let mut source = crate::history::reader::session_meta_by_id(db, engine, source_session_id)?
         .ok_or_else(|| format!("fork source vanished: {source_session_id}"))?;
     let target = landing_target(engine, &source, target_session_id, explicit_path)?;
     if target.as_ref().is_some_and(|target| !target.is_file()) {
@@ -497,7 +535,12 @@ pub(crate) fn register_fork_landing_with_path(
         &source.workspace_path,
         frames.len(),
         &row,
+        pinned_provider,
     )?;
+    // The confirmed target was already pinned in the registration transaction.
+    if pinned_provider.is_some() {
+        source.provider = None;
+    }
     inherit_session_memory(db, engine, target_session_id, &source, degraded);
     Ok(true)
 }
@@ -637,6 +680,7 @@ fn insert_branch_rows(
     workspace_path: &str,
     source_frame_count: usize,
     row: &BranchRow,
+    pinned_provider: Option<&str>,
 ) -> Result<(), String> {
     let mut conn = db.0.lock();
     let tx = conn
@@ -693,6 +737,29 @@ fn insert_branch_rows(
         rusqlite::params![engine, target_session_id, row.custom_title],
     )
     .map_err(|e| format!("设置分支标题失败: {e}"))?;
+    if let Some(provider) = pinned_provider {
+        // A cross-channel fork cannot silently fall back to the default if
+        // another window switched channels during the copy or this write fails.
+        let inserted = tx
+            .execute(
+                "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
+                 SELECT ?1, ?3, ?4, ?5 WHERE NOT EXISTS (
+                    SELECT 1 FROM session_providers
+                    WHERE engine=?1 AND session_id=?2 AND provider_id<>?4
+                 )",
+                rusqlite::params![
+                    engine,
+                    source_session_id,
+                    target_session_id,
+                    provider,
+                    crate::db::next_write_stamp()
+                ],
+            )
+            .map_err(|e| format!("登记分支渠道失败: {e}"))?;
+        if inserted != 1 {
+            return Err(codex_channel::CHANNEL_CHANGED.into());
+        }
+    }
     tx.commit().map_err(|e| format!("登记分支会话失败: {e}"))
 }
 

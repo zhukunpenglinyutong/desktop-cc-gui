@@ -717,6 +717,26 @@ describe("a session's provider and model memory", () => {
         expect(store().bySession[key].queue).toEqual([]);
       });
 
+      it("retains startup input in the original session if a provider conflict prevents the turn", async () => {
+        const channel = { providerId: "A", modelProvider: "relay" };
+        useChatStore.setState({ providers: { codex: channel.providerId } });
+        const live = await start();
+        store().queueMessage("queued", [], undefined, tab);
+        await submitDuringTurn("addition", ["extra.png"]);
+        handleEngineEvents([{
+          ...live, kind: "error",
+          data: "CCGUI_CODEX_PROVIDER_CONFLICT:" + JSON.stringify({ ...channel, requiredProvider: "custom" }),
+        }], deps());
+        handleEngineEvents([{ ...live, seq: 2 }], deps());
+        expect(store().bySession[key]).toMatchObject({
+          streaming: false, codexProviderConflict: { channel },
+          queue: [{ text: "queued" }, { text: "addition", images: ["extra.png"] }],
+        });
+        expect(store().drafts[key]).toBe("first");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      });
+
       it("does not transfer a held message after the original permission was revoked", async () => {
         const live = await start();
         await submitDuringTurn("hold");

@@ -100,7 +100,7 @@ fn apply_memory(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<
     Ok(())
 }
 
-fn channel_config(
+pub(super) fn channel_config(
     provider: &Value,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<toml::Table, String> {

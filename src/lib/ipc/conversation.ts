@@ -352,6 +352,13 @@ export interface SendResult {
   sessionId: string | null;
 }
 
+/** Confirmed destination for a Codex branch. The channel id is local to
+ *  CC GUI, while modelProvider is the id Codex binds to its thread. */
+export interface CodexForkChannel {
+  providerId: string;
+  modelProvider: string;
+}
+
 /** 会话分叉：`fork_session` 的返回。命令返回时分叉会话**已经落盘**（前缀转录本
  *  写好 + `sessions` 行登记完成），前端直接按 `targetSessionId` 打开即可。 */
 export interface ForkPlan {
