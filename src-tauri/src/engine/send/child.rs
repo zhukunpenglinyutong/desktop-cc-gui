@@ -10,6 +10,13 @@ pub(super) async fn send_child(
     let (next, signature) = configure_command(&run, prepared, computer_use).await?;
     let mut prepared = next;
     run.check_active()?;
+    if run.engine == "codex" && codex::wsl_app_server(&prepared.launch.req) {
+        // configure_command already wrapped the server and staged its cleanup
+        // marker. The remote script has cd'd into the workspace, so "." works
+        // for both the local ssh process and the remote JSON-RPC cwd.
+        prepared.launch.req.workspace = wsl_transport::fallback_cwd().to_path_buf();
+        return send_host_stream(run, prepared.launch, prepared.artifacts, None);
+    }
     if run.engine == "codebuddy" && resume_codebuddy(&run, &prepared.launch, signature).await? {
         return Ok(SendResult {
             run_id: run.run_id,

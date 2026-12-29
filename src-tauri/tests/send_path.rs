@@ -270,6 +270,9 @@ mod claude_control;
 mod claude_reuse;
 #[path = "send_path/codebuddy.rs"]
 mod codebuddy;
+#[cfg(unix)]
+#[path = "send_path/codex.rs"]
+mod codex;
 #[path = "send_path/launch.rs"]
 mod launch;
 #[path = "send_path/omp.rs"]
