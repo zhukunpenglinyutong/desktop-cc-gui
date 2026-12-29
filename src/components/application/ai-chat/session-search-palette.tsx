@@ -4,12 +4,12 @@ import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import Search from "lucide-react/dist/esm/icons/search";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
-import type { AiChatRepo } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatThread } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
 import { ipc, type MessageSearchHit } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
-import { relativeTime } from "@/features/chat/time";
+import { useRelativeTime } from "@/features/chat/use-relative-time";
 import { formatSearchDuration } from "./session-search-format";
 import { isModalDialogOpen, hideModalDialog, showModalDialog } from "@/lib/engine-compat";
 
@@ -38,8 +38,7 @@ interface SessionMatch {
   id: string;
   label: string;
   engine?: string;
-  /** Relative-time chip (e.g. "34m"), same string the sidebar shows. */
-  time: string;
+  time: AiChatThread["time"];
   workspace: string;
 }
 
@@ -229,7 +228,7 @@ function useTitleMatches(open: boolean, repos: AiChatRepo[], query: string) {
           id: thread.id,
           label: thread.label,
           engine: thread.engine,
-          time: relativeTime(thread.time),
+          time: thread.time,
           workspace: repo.label,
         });
         if (out.length >= MAX_RESULTS) return out;
@@ -487,6 +486,7 @@ function TitleOption({
   match: SessionMatch;
   index: number;
 }) {
+  const time = useRelativeTime(match.time);
   return (
     <button
       type="button"
@@ -509,9 +509,9 @@ function TitleOption({
       <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">
         {match.label}
       </span>
-      {match.time && (
+      {time && (
         <span className="shrink-0 text-caption-1-medium text-text-tertiary">
-          {match.time}
+          {time}
         </span>
       )}
       <span className="shrink-0 text-caption-1-medium text-text-tertiary">
@@ -528,6 +528,7 @@ function ContentOption({
   index: number;
 }) {
   const { t } = useTranslation();
+  const time = useRelativeTime(hit.updatedAt);
   return (
     <button
       type="button"
@@ -549,9 +550,9 @@ function ContentOption({
         <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">
           {sessionTitle(hit, t("chat.untitledSession"))}
         </span>
-        {hit.updatedAt ? (
+        {time ? (
           <span className="shrink-0 text-caption-1-medium text-text-tertiary">
-            {relativeTime(hit.updatedAt)}
+            {time}
           </span>
         ) : null}
         <span className="shrink-0 text-caption-1-medium text-text-tertiary">

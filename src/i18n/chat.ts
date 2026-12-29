@@ -504,6 +504,43 @@ export function chatMessages(text: Localize) {
       "Sending stopped because Codex did not confirm that the read-only sandbox and user approvals are enabled. Check your Codex CLI version and permission policies.",
       "Codex에서 읽기 전용 샌드박스와 사용자 승인 사용 여부를 확인하지 못해 전송을 중단했습니다. Codex CLI 버전과 권한 정책을 확인하세요.",
     ),
+    codexProviderMissing: text(
+      "此会话需要供应商「{{requiredProvider}}」。请在「设置 → CLI 管理 → Codex」恢复原渠道配置，再回到此会话选择该渠道。",
+      "This chat needs the “{{requiredProvider}}” provider. Restore its channel in Settings → CLI Management → Codex, then select it in this chat.",
+      "이 대화에는 ‘{{requiredProvider}}’ 공급자가 필요합니다. 설정 → CLI 관리 → Codex에서 기존 채널 설정을 복원한 뒤 이 대화에서 해당 채널을 선택하세요.",
+    ),
+    codexProviderConflict: text(
+      "此会话绑定了供应商「{{requiredProvider}}」，当前渠道使用「{{modelProvider}}」。本次未发送。要在原会话继续，请切回原渠道。",
+      "This chat is tied to “{{requiredProvider}}”. The selected channel uses “{{modelProvider}}”. Nothing was sent. Switch back to the original channel to continue in this chat.",
+      "이 대화의 공급자는 ‘{{requiredProvider}}’이며 선택한 채널은 ‘{{modelProvider}}’을 사용합니다. 메시지를 보내지 않았습니다. 이 대화에서 계속하려면 기존 채널로 전환하세요.",
+    ),
+    codexProviderCheckFailed: text(
+      "无法确认当前 Codex 渠道的供应商，本次未发送。请检查渠道配置后重试。",
+      "Codex could not verify the provider for this channel. Nothing was sent. Check the channel settings and retry.",
+      "현재 Codex 채널의 공급자를 확인할 수 없어 메시지를 보내지 않았습니다. 채널 설정을 확인한 후 다시 시도하세요.",
+    ),
+    codexChannelChanged: text(
+      "渠道配置已更改。请在原会话中重新选择渠道后重试。",
+      "The channel configuration changed. Select the channel again in the original chat and retry.",
+      "채널 설정이 변경되었습니다. 원래 대화에서 채널을 다시 선택하고 재시도하세요.",
+    ),
+    codexForkSourceChanged: text(
+      "无法确认原会话文件的身份。请重新打开原会话并核对历史记录后重试。",
+      "Could not verify the original chat file. Reopen the chat and check its history before trying again.",
+      "원래 대화 파일을 확인할 수 없습니다. 대화를 다시 열고 기록을 확인한 후 재시도하세요.",
+    ),
+    codexForkChannel: text("用当前渠道续聊", "Continue on this channel", "현재 채널에서 이어가기"),
+    codexForkConfirm: text(
+      "将已保存的历史复制到使用「{{channel}}」（{{modelProvider}}）的新会话？",
+      "Copy the saved history to a new chat using “{{channel}}” ({{modelProvider}})?",
+      "‘{{channel}}’({{modelProvider}}) 채널을 사용하는 새 대화에 저장된 기록을 복사할까요?",
+    ),
+    codexForkPrivacy: text(
+      "原会话会保留。本次消息未发送，仅自动恢复且未改动的草稿会随分支复制。请先复制其他需要保留的内容。在新会话中手动发送时，历史内容会一并发送给该渠道。",
+      "The original chat stays intact. Nothing was sent. Only an untouched, recovered draft carries over. Copy anything else you need first. When you send a message in the new chat, the channel will receive the conversation history too.",
+      "원래 대화는 유지됩니다. 이번 메시지는 전송되지 않았습니다. 자동 복원 후 수정하지 않은 초안만 복사되므로 필요한 다른 내용은 먼저 복사하세요. 새 대화에서 직접 메시지를 보내면 해당 채널에 대화 기록도 함께 전송됩니다.",
+    ),
+    codexForkCreate: text("创建分支", "Create branch", "분기 만들기"),
     followupChanged: text(
       "后台任务状态已变化，消息未发送。请在当前回复结束后重试。",
       "The background task changed before the message was sent. Retry after the current reply finishes.",

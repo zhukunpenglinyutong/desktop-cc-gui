@@ -58,6 +58,7 @@ fn registration_writes_the_numbered_branch_title() {
             target,
             None,
             Some(&title),
+            None,
             &mut Vec::new()
         )
         .unwrap(),
@@ -317,6 +318,7 @@ fn registration_is_one_transaction_and_rolls_the_file_back() {
         target,
         &written,
         "标题 (fork #1)",
+        None,
         &mut Vec::new(),
     )
     .expect_err("标题写不进去就是登记失败");
@@ -350,6 +352,7 @@ fn registration_is_one_transaction_and_rolls_the_file_back() {
         target,
         &written,
         "标题 (fork #1)",
+        None,
         &mut Vec::new(),
     )
     .unwrap();
@@ -392,6 +395,7 @@ fn a_missing_transcript_is_a_failure_not_a_silent_success() {
         target,
         Some(&missing.to_string_lossy()),
         Some("标题"),
+        None,
         &mut Vec::new(),
     )
     .unwrap());
@@ -403,6 +407,7 @@ fn a_missing_transcript_is_a_failure_not_a_silent_success() {
         target,
         &missing,
         "标题",
+        None,
         &mut Vec::new(),
     )
     .expect_err("Ok(false) 不是成功");

@@ -42,6 +42,7 @@ import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
 import { acceptLaunch } from "./message-ack";
+import { isResumeNudgeRow } from "../internal-rows";
 
 export type SendPrompt = (
   tab: ActiveSession,
@@ -159,6 +160,7 @@ function beginTurn(
       historySource,
       observedTurn: undefined,
       error: null,
+      codexProviderConflict: undefined,
       deliveryUncertain: false,
       interrupted: false,
       turnStartedAt: Date.now(),
@@ -266,6 +268,10 @@ function registerLaunch(
   // events would lose their runtime and afterTurn delivery.
   const lifecycle = {
     turnId: hookRunId,
+    codexInput: engine === "codex" && tab.sessionId && turn.optimisticRow &&
+      !options?.nativeCompact && !options?.onStarted && !options?.computerUse &&
+      !hasAgentBlock(turn.composerText) && !isResumeNudgeRow(turn.optimisticRow)
+      ? { row: turn.optimisticRow, text: turn.composerText, images: turn.images } : undefined,
     engine,
     computerUse: options?.computerUse === true,
     sessionId: tab.sessionId,

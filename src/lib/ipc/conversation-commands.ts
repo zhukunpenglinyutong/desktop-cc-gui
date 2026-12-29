@@ -3,7 +3,7 @@ import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
 import type {
   Message, SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
-  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan,
+  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
 } from "./conversation";
 import type {
   ClipboardFileSnapshot, MessageSearchPage,
@@ -259,11 +259,13 @@ export const conversationCommands = {
     engine: string,
     sessionId: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    codexChannel?: CodexForkChannel,
   ) =>
     invoke<ForkPlan>("fork_session", {
       engine,
       sessionId,
       at: anchor ?? null,
+      ...(codexChannel && { codexChannel }),
     }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
