@@ -3,6 +3,8 @@ use crate::git::mutation::git_discard_blocking;
 use crate::git::tests::{commit_file, Scratch};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+mod freshness;
+
 /// Panic-safe blocking gate with a hard timeout so an assertion failure in a
 /// test can never leave background blocking workers parked forever.
 #[derive(Clone, Default)]
@@ -390,12 +392,8 @@ async fn slow_head_probe_stays_within_wait_budget_adopts_completed_scan_and_coal
             Arc::new(move |path, on_discovered| {
                 let repo = Repository::discover(path).unwrap();
                 let fingerprint = VcsFingerprint::for_repo(path, &repo);
-                let git_dir = match &fingerprint {
-                    VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                    _ => None,
-                };
                 let head = read_vcs_head(&repo);
-                on_discovered(head.clone(), git_dir);
+                on_discovered(head.clone(), fingerprint.location().cloned());
                 release_full_ref.wait_blocking();
                 ProbeOutcome {
                     value: Some(WorkspaceVcsMetadata {
@@ -526,12 +524,8 @@ async fn progress_update_survives_zero_receivers_after_discovering_timeout() {
             release_discover_ref.wait_blocking();
             let repo = Repository::discover(path).unwrap();
             let fingerprint = VcsFingerprint::for_repo(path, &repo);
-            let git_dir = match &fingerprint {
-                VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                _ => None,
-            };
             let head = read_vcs_head(&repo);
-            on_discovered(head.clone(), git_dir);
+            on_discovered(head.clone(), fingerprint.location().cloned());
             entered_dirty_ref.notify_one();
             release_dirty_ref.wait_blocking();
             ProbeOutcome {
@@ -601,12 +595,8 @@ async fn staging_file_during_slow_refresh_never_falls_back_to_clean() {
             let attempt = calls_ref.fetch_add(1, Ordering::SeqCst);
             let repo = Repository::discover(path).unwrap();
             let fingerprint = VcsFingerprint::for_repo(path, &repo);
-            let git_dir = match &fingerprint {
-                VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                _ => None,
-            };
             let head = read_vcs_head(&repo);
-            on_discovered(head.clone(), git_dir);
+            on_discovered(head.clone(), fingerprint.location().cloned());
             if attempt == 1 {
                 entered_ref.notify_one();
                 release_ref.wait_blocking();
@@ -680,12 +670,8 @@ async fn branch_switch_within_wait_budget_returns_live_branch_on_initial_timeout
         Arc::new(move |path, on_discovered| {
             let repo = Repository::discover(path).unwrap();
             let fingerprint = VcsFingerprint::for_repo(path, &repo);
-            let git_dir = match &fingerprint {
-                VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                _ => None,
-            };
             let head = read_vcs_head(&repo);
-            on_discovered(head.clone(), git_dir);
+            on_discovered(head.clone(), fingerprint.location().cloned());
 
             entered_ref.notify_one();
             release_ref.wait_blocking();
@@ -751,12 +737,8 @@ async fn branch_switch_during_slow_in_flight_scan_returns_live_branch_immediatel
             let attempt = calls_ref.fetch_add(1, Ordering::SeqCst);
             let repo = Repository::discover(path).unwrap();
             let fingerprint = VcsFingerprint::for_repo(path, &repo);
-            let git_dir = match &fingerprint {
-                VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                _ => None,
-            };
             let head = read_vcs_head(&repo);
-            on_discovered(head.clone(), git_dir);
+            on_discovered(head.clone(), fingerprint.location().cloned());
 
             if attempt == 0 {
                 entered_ref.notify_one();
@@ -827,12 +809,8 @@ async fn invalidate_during_in_flight_scan_prevents_stale_dirty_writeback() {
             let attempt = calls_ref.fetch_add(1, Ordering::SeqCst);
             let repo = Repository::discover(path).unwrap();
             let fingerprint = VcsFingerprint::for_repo(path, &repo);
-            let git_dir = match &fingerprint {
-                VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                _ => None,
-            };
             let head = read_vcs_head(&repo);
-            on_discovered(head.clone(), git_dir);
+            on_discovered(head.clone(), fingerprint.location().cloned());
 
             let dirty = if attempt == 0 {
                 let dirty_before = repo_is_dirty(&repo);
@@ -1369,10 +1347,10 @@ async fn nested_symref_chain_and_long_or_oversized_refs_are_handled_safely() {
         "multi-hop symbolic ref HEAD -> alias -> trunk must invalidate on trunk commit"
     );
 
-    // Two valid long branch names exceeding 256 bytes must not collide or
-    // falsely hit cache on switch.
-    let seg_a = "a".repeat(130);
-    let seg_b = "b".repeat(130);
+    // Keep the old 256-byte boundary without exceeding the Windows limit
+    // on the character count of the entire loose ref path plus ".lock".
+    let seg_a = "甲".repeat(44);
+    let seg_b = "乙".repeat(44);
     let long_branch_1 = format!("{seg_a}/{seg_b}/one");
     let long_branch_2 = format!("{seg_a}/{seg_b}/two");
     assert!(long_branch_1.len() > 256);
@@ -1748,12 +1726,8 @@ async fn invalidate_within_wait_budget_retries_for_fresh_state_instead_of_short_
                 let attempt = calls_ref.fetch_add(1, Ordering::SeqCst);
                 let repo = Repository::discover(path).unwrap();
                 let fingerprint = VcsFingerprint::for_repo(path, &repo);
-                let git_dir = match &fingerprint {
-                    VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                    _ => None,
-                };
                 let head = read_vcs_head(&repo);
-                on_discovered(head.clone(), git_dir);
+                on_discovered(head.clone(), fingerprint.location().cloned());
                 let dirty = if attempt == 0 {
                     let before = repo_is_dirty(&repo);
                     entered_ref.notify_one();
@@ -1801,7 +1775,7 @@ async fn invalidate_within_wait_budget_retries_for_fresh_state_instead_of_short_
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn invalidation_retry_late_in_budget_uses_remaining_deadline_instead_of_immediate_timeout() {
     let scratch = Scratch::new();
     let repo = Repository::init(&scratch.0).unwrap();
@@ -1809,6 +1783,8 @@ async fn invalidation_retry_late_in_budget_uses_remaining_deadline_instead_of_im
     let head_commit = repo.head().unwrap().peel_to_commit().unwrap();
     repo.branch("next", &head_commit, false).unwrap();
 
+    let scan_ready = Arc::new(tokio::sync::Notify::new());
+    let ready = Arc::clone(&scan_ready);
     let head_probe_started = Arc::new(tokio::sync::Notify::new());
     let release_first_scan = TestGate::new();
     let _first_guard = release_first_scan.auto_open();
@@ -1835,6 +1811,7 @@ async fn invalidation_retry_late_in_budget_uses_remaining_deadline_instead_of_im
             let attempt = calls_ref.fetch_add(1, Ordering::SeqCst);
             let outcome = real_full_probe(path, on_discovered);
             if attempt == 0 {
+                ready.notify_one();
                 release_first_ref.wait_blocking();
             }
             outcome
@@ -1845,8 +1822,10 @@ async fn invalidation_retry_late_in_budget_uses_remaining_deadline_instead_of_im
     let p1 = scratch.0.clone();
     let get_task = tokio::spawn(async move { c1.get(p1).await });
 
-    // Wait until phase_budget (220 ms) elapses and fallback starts, leaving
-    // <= reserve (~80 ms) before `deadline`.
+    // The Git operations below can take longer than the entire 80 ms reserve
+    // under load. Drive the deadline clock separately from real disk I/O.
+    wait_notified(&scan_ready, "first scan ready to publish").await;
+    tokio::time::advance(Duration::from_millis(230)).await;
     wait_notified(&head_probe_started, "fallback head_probe started").await;
 
     // Switch branches and release the first scan so it publishes `Invalidated`
@@ -1873,7 +1852,7 @@ async fn invalidation_retry_late_in_budget_uses_remaining_deadline_instead_of_im
 #[tokio::test]
 async fn invalidate_isolates_unrelated_discovering_repo_and_nested_subrepo() {
     // Part A: Invalidating `repo_b` must NOT taint an unrelated `repo_a` that
-    // is currently in `Discovering` (`git_dir == None`).
+    // is currently in `Discovering` (`location == None`).
     {
         let scratch = Scratch::new();
         let repo_a_dir = scratch.0.join("repo-a");
@@ -1967,12 +1946,8 @@ async fn invalidate_isolates_unrelated_discovering_repo_and_nested_subrepo() {
             Arc::new(move |path, on_discovered| {
                 let repo = Repository::discover(path).unwrap();
                 let fingerprint = VcsFingerprint::for_repo(path, &repo);
-                let git_dir = match &fingerprint {
-                    VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-                    _ => None,
-                };
                 let head = read_vcs_head(&repo);
-                on_discovered(head.clone(), git_dir);
+                on_discovered(head.clone(), fingerprint.location().cloned());
                 if path == child_match {
                     let n = child_calls_ref.fetch_add(1, Ordering::SeqCst);
                     if n == 1 {

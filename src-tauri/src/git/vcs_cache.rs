@@ -11,7 +11,8 @@
 //!    `spawn_blocking`.
 //! 2. **Singleflight per canonical workspace path**: concurrent callers share
 //!    one in-flight background full probe and, during slow-repo fallback, share
-//!    one in-flight `head_probe` so polling never stacks blocking workers.
+//!    one in-flight `head_probe`. Per-input permits also serialize path and
+//!    fingerprint I/O, including workers whose callers have already exited.
 //! 3. **Immediate invalidation on ref/index/repo-boundary/in-app writes**:
 //!    lightweight checks on `HEAD`, the full symbolic ref chain, `index`,
 //!    `packed-refs`, and intermediate/ancestor `.git` markers invalidate cached
@@ -25,7 +26,7 @@
 //!    file commands) can remain cached for up to one adaptive TTL
 //!    (`clamp(scan_duration * 2, 15s, 60s)`). When a cached clean entry's TTL
 //!    expires and the background refresh takes longer than the wait budget, SWR
-//!    may keep `dirty = false` for at most the duration of that single refresh
+//!    may keep `dirty = false` for that refresh up to a total age of 60 s
 //!    and ONLY after live re-verification confirms `HEAD`, symref chain,
 //!    `index`, `packed-refs`, `.git` boundaries, and explicit invalidation
 //!    state are all still unchanged; otherwise it falls back conservatively to
@@ -41,7 +42,7 @@ use git2::Repository;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
@@ -241,12 +242,54 @@ fn snapshot_symref_chain(repo: &Repository) -> Option<Vec<(PathBuf, SmallFileSta
     Some(chain)
 }
 
+/// A write in a nested repository may also change its parent’s status.
+/// The query can originate in a sibling of the file being written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoLocation {
+    git_dir: PathBuf,
+    workdir: Option<PathBuf>,
+}
+
+impl RepoLocation {
+    fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.git_dir)
+            || self
+                .workdir
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+    }
+}
+
+/// Linked worktrees and submodules use a file at the root in place of a
+/// .git directory. The old administrative directory may outlive the checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RootMarker {
+    Directory,
+    GitFile(Vec<u8>),
+}
+
+fn root_marker(root: &Path) -> Option<RootMarker> {
+    let path = root.join(".git");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.is_dir() {
+        return Some(RootMarker::Directory);
+    }
+    if meta.is_file() {
+        if let SmallFileState::Content(bytes) = read_small_file(&path) {
+            return Some(RootMarker::GitFile(bytes));
+        }
+    }
+    None
+}
+
 /// Cheap snapshot of the Git state files and `.git` markers that change on
 /// `checkout`, `commit`, `add`, `reset`, `merge`, `pack-refs`, or `git init`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum VcsFingerprint {
     Repo {
-        git_dir: PathBuf,
+        location: RepoLocation,
+        marker: Option<RootMarker>,
+        commondir: SmallFileState,
         head: (PathBuf, SmallFileState),
         index: (PathBuf, StampState),
         ref_chain: Vec<(PathBuf, SmallFileState)>,
@@ -288,12 +331,34 @@ impl VcsFingerprint {
             return Self::Uncacheable;
         };
 
-        let nested_dot_gits = if let Some(workdir) = repo.workdir() {
-            let repo_root = canonical_key(workdir);
-            if !queried_key.starts_with(&repo_root) {
+        let workdir = repo.workdir().map(canonical_key);
+        let commondir = read_small_file(&git_dir.join("commondir"));
+        if matches!(commondir, SmallFileState::Unreadable) {
+            return Self::Uncacheable;
+        }
+        let mut marker = None;
+        let nested_dot_gits = if let Some(repo_root) = &workdir {
+            if !queried_key.starts_with(repo_root) {
                 return Self::Uncacheable;
             }
-            let markers = ancestor_dot_git_markers(&queried_key, Some(&repo_root));
+            marker = root_marker(repo_root);
+            // A replacement checkout may have arrived between discovery and
+            // reading the pointer. Confirm that the pointer belongs to this repo.
+            match &marker {
+                Some(RootMarker::Directory) if repo_root.join(".git") == git_dir => {}
+                Some(RootMarker::GitFile(_)) => {
+                    let Ok(current) = Repository::open(repo_root) else {
+                        return Self::Uncacheable;
+                    };
+                    if canonical_key(current.path()) != git_dir
+                        || canonical_key(current.commondir()) != common_dir
+                    {
+                        return Self::Uncacheable;
+                    }
+                }
+                _ => return Self::Uncacheable,
+            }
+            let markers = ancestor_dot_git_markers(&queried_key, Some(repo_root));
             if markers
                 .iter()
                 .any(|marker| path_exists_or_unknown(marker) != Some(false))
@@ -306,7 +371,9 @@ impl VcsFingerprint {
         };
 
         Self::Repo {
-            git_dir,
+            location: RepoLocation { git_dir, workdir },
+            marker,
+            commondir,
             head: (head_path, head_state),
             index: (index_path, index_state),
             ref_chain,
@@ -345,9 +412,15 @@ impl VcsFingerprint {
         !matches!(self, Self::Uncacheable)
     }
 
-    fn is_unchanged(&self) -> bool {
+    fn is_unchanged(&self, key: &Path) -> bool {
+        if !key.is_dir() {
+            return false;
+        }
         match self {
             Self::Repo {
+                location,
+                marker,
+                commondir,
                 head,
                 index,
                 ref_chain,
@@ -355,7 +428,9 @@ impl VcsFingerprint {
                 nested_dot_gits,
                 ..
             } => {
-                small_file_matches(&head.0, &head.1)
+                location.workdir.as_deref().and_then(root_marker) == *marker
+                    && small_file_matches(&location.git_dir.join("commondir"), commondir)
+                    && small_file_matches(&head.0, &head.1)
                     && stamp_matches(&index.0, &index.1)
                     && ref_chain
                         .iter()
@@ -372,10 +447,10 @@ impl VcsFingerprint {
         }
     }
 
-    fn matches_git_dir(&self, target_git_dir: &Path) -> bool {
+    fn location(&self) -> Option<&RepoLocation> {
         match self {
-            Self::Repo { git_dir, .. } => git_dir == target_git_dir,
-            Self::NotRepo { .. } | Self::Uncacheable => false,
+            Self::Repo { location, .. } => Some(location),
+            _ => None,
         }
     }
 }
@@ -402,9 +477,11 @@ enum InFlightPhase {
 
 struct InFlightRefresh {
     id: u64,
-    started_at: Instant,
+    started_at: tokio::time::Instant,
     invalidated: bool,
-    git_dir: Option<PathBuf>,
+    joined: bool,
+    validating: bool,
+    location: Option<RepoLocation>,
     tx: watch::Sender<InFlightPhase>,
 }
 
@@ -420,6 +497,7 @@ struct LiveHeadResult {
 #[derive(Debug, Clone)]
 enum HeadProbePhase {
     Running,
+    Invalidated,
     Done(Option<LiveHeadResult>),
 }
 
@@ -435,6 +513,7 @@ struct CacheInner {
     entries: HashMap<PathBuf, Arc<CachedEntry>>,
     in_flight: HashMap<PathBuf, InFlightRefresh>,
     head_probes: HashMap<PathBuf, InFlightHeadProbe>,
+    preflights: HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>,
 }
 
 /// Output of one background probe run, returning both the metadata and the
@@ -450,10 +529,11 @@ struct ProbeOutcome {
 type HeadProbeFn = Arc<dyn Fn(&Path) -> Option<WorkspaceVcsHead> + Send + Sync>;
 
 /// Full VCS probe (invoked on the blocking pool). Calls `on_discovered` with
-/// the fast HEAD identity and canonical `git_dir` before starting the dirty
+/// the fast HEAD identity and repository location before starting the dirty
 /// walk.
-type FullProbeFn =
-    Arc<dyn Fn(&Path, &dyn Fn(WorkspaceVcsHead, Option<PathBuf>)) -> ProbeOutcome + Send + Sync>;
+type FullProbeFn = Arc<
+    dyn Fn(&Path, &dyn Fn(WorkspaceVcsHead, Option<RepoLocation>)) -> ProbeOutcome + Send + Sync,
+>;
 
 #[derive(Clone, Copy)]
 struct CacheConfig {
@@ -495,49 +575,57 @@ struct InFlightGuard {
 
 impl InFlightGuard {
     fn complete(mut self, outcome: ProbeOutcome, scan_duration: Duration, config: CacheConfig) {
-        let now = Instant::now();
+        // Readers that join once verification is underway must recheck the
+        // published entry. Some of the files may have been read before they
+        // arrived, e.g. HEAD before a slow stat of the index.
+        {
+            let mut state = self.inner.lock();
+            if let Some(flight) = state.in_flight.get_mut(&self.key) {
+                if flight.id == self.id {
+                    flight.validating = true;
+                }
+            }
+        }
         let cacheable = outcome.fingerprint.is_cacheable();
-        let fingerprint_still_valid = !cacheable || outcome.fingerprint.is_unchanged();
-        let result = outcome.value.clone();
+        let fingerprint_still_valid = outcome.fingerprint.is_unchanged(&self.key);
 
         {
             let mut state = self.inner.lock();
-            let was_invalidated = match state.in_flight.get(&self.key) {
-                Some(flight) if flight.id == self.id => {
-                    let tainted = flight.invalidated;
-                    state.in_flight.remove(&self.key);
-                    tainted
-                }
-                _ => true,
+            let Some(flight) = state.in_flight.get(&self.key).filter(|f| f.id == self.id) else {
+                self.tx.send_replace(InFlightPhase::Aborted);
+                self.finished = true;
+                return;
             };
-
-            if was_invalidated || !fingerprint_still_valid {
-                // Either an explicit invalidation (e.g. `git_discard` / in-app
-                // write) or a ref/index/boundary change landed while this scan
-                // ran: drop any stale entry and tell waiters to retry rather
-                // than returning obsolete branch/HEAD/dirty data.
+            let (invalidated, joined) = (flight.invalidated, flight.joined);
+            state.in_flight.remove(&self.key);
+            if invalidated || !fingerprint_still_valid {
                 state.entries.remove(&self.key);
-                self.tx.send_replace(InFlightPhase::Invalidated);
-            } else {
-                if cacheable {
-                    let ttl = if outcome.value.is_some() {
-                        (scan_duration.saturating_mul(2)).clamp(config.base_ttl, config.max_ttl)
-                    } else {
-                        config.non_repo_ttl
-                    };
-                    if ensure_capacity_for(&mut state, &self.key, config.max_entries) {
-                        state.entries.insert(
-                            self.key.clone(),
-                            Arc::new(CachedEntry {
-                                value: outcome.value,
-                                fingerprint: outcome.fingerprint,
-                                computed_at: now,
-                                ttl,
-                            }),
-                        );
-                    }
+                // Unverifiable results are unsafe even for broadcast. If a
+                // caller joined after discovery started, retry to pick up a
+                // recovery. A lone caller need not repeat a permanent failure.
+                let terminal = if !cacheable && !invalidated && !joined {
+                    InFlightPhase::Finished(None)
                 } else {
-                    state.entries.remove(&self.key);
+                    InFlightPhase::Invalidated
+                };
+                self.tx.send_replace(terminal);
+            } else {
+                let result = outcome.value.clone();
+                let ttl = if result.is_some() {
+                    (scan_duration.saturating_mul(2)).clamp(config.base_ttl, config.max_ttl)
+                } else {
+                    config.non_repo_ttl
+                };
+                if ensure_capacity_for(&mut state, &self.key, config.max_entries) {
+                    state.entries.insert(
+                        self.key.clone(),
+                        Arc::new(CachedEntry {
+                            value: outcome.value,
+                            fingerprint: outcome.fingerprint,
+                            computed_at: Instant::now(),
+                            ttl,
+                        }),
+                    );
                 }
                 // Publish terminal phase while still holding the cache lock so
                 // any waiter that sees the `in_flight` slot gone is guaranteed
@@ -580,14 +668,19 @@ impl HeadProbeGuard {
     fn complete(mut self, result: Option<LiveHeadResult>) {
         {
             let mut state = self.inner.lock();
-            if state
-                .head_probes
-                .get(&self.key)
-                .is_some_and(|probe| probe.id == self.id)
-            {
-                state.head_probes.remove(&self.key);
-            }
-            self.tx.send_replace(HeadProbePhase::Done(result));
+            let phase = match state.head_probes.get(&self.key) {
+                Some(probe) if probe.id == self.id => {
+                    let invalidated = probe.invalidated;
+                    state.head_probes.remove(&self.key);
+                    if invalidated {
+                        HeadProbePhase::Invalidated
+                    } else {
+                        HeadProbePhase::Done(result)
+                    }
+                }
+                _ => HeadProbePhase::Invalidated,
+            };
+            self.tx.send_replace(phase);
         }
         self.finished = true;
     }
@@ -634,12 +727,14 @@ fn ensure_capacity_for(state: &mut CacheInner, incoming_key: &Path, max_entries:
 
 fn real_head_probe(path: &Path) -> Option<WorkspaceVcsHead> {
     let repo = Repository::discover(path).ok()?;
-    Some(read_vcs_head(&repo))
+    let fingerprint = VcsFingerprint::for_repo(path, &repo);
+    let head = read_vcs_head(&repo);
+    fingerprint.is_unchanged(path).then_some(head)
 }
 
 fn real_full_probe(
     path: &Path,
-    on_discovered: &dyn Fn(WorkspaceVcsHead, Option<PathBuf>),
+    on_discovered: &dyn Fn(WorkspaceVcsHead, Option<RepoLocation>),
 ) -> ProbeOutcome {
     let repo = match Repository::discover(path) {
         Ok(repo) => repo,
@@ -651,12 +746,16 @@ fn real_full_probe(
         }
     };
     let fingerprint = VcsFingerprint::for_repo(path, &repo);
-    let git_dir = match &fingerprint {
-        VcsFingerprint::Repo { git_dir, .. } => Some(git_dir.clone()),
-        VcsFingerprint::NotRepo { .. } | VcsFingerprint::Uncacheable => None,
+    let Some(location) = fingerprint.location().cloned() else {
+        // An ambiguous parent/child boundary must not expose the parent
+        // through a fallback or launch a costly walk of the wrong tree.
+        return ProbeOutcome {
+            value: None,
+            fingerprint,
+        };
     };
     let head = read_vcs_head(&repo);
-    on_discovered(head.clone(), git_dir);
+    on_discovered(head.clone(), Some(location));
     let dirty = repo_is_dirty(&repo);
     ProbeOutcome {
         value: Some(WorkspaceVcsMetadata {
@@ -669,6 +768,7 @@ fn real_full_probe(
 }
 
 enum StartOutcome {
+    Recheck(watch::Receiver<InFlightPhase>),
     Ready(Option<WorkspaceVcsMetadata>),
     Retry,
     Wait {
@@ -705,168 +805,149 @@ impl WorkspaceVcsCache {
         )
     }
 
-    fn begin_lookup(
+    // Own the permit in the blocking closure: cancellation of an async
+    // waiter does not cancel a running filesystem call. No worker is needed
+    // to queue for the same input path, even before canonicalization works.
+    fn preflight_gate(&self, path: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let mut state = self.inner.lock();
+        if let Some(gate) = state.preflights.get(path).and_then(Weak::upgrade) {
+            return gate;
+        }
+        state.preflights.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::Mutex::new(()));
+        state
+            .preflights
+            .insert(path.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
+    async fn begin_lookup(
         &self,
         path: PathBuf,
         phase_budget: Duration,
-    ) -> tokio::task::JoinHandle<StartOutcome> {
+        deadline: tokio::time::Instant,
+    ) -> Result<StartOutcome, tokio::task::JoinError> {
+        let permit = self.preflight_gate(&path).lock_owned().await;
         let inner = Arc::clone(&self.inner);
         let full_probe = Arc::clone(&self.full_probe);
         let config = self.config;
         let handle = tokio::runtime::Handle::current();
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if tokio::time::Instant::now() >= deadline {
+                return StartOutcome::Ready(None);
+            }
             let key = canonical_key(&path);
-            let existing = inner.lock().entries.get(&key).map(Arc::clone);
-            let prev_computed_at = existing.as_ref().map(|entry| entry.computed_at);
-
-            if let Some(entry) = existing {
-                if entry.computed_at.elapsed() < entry.ttl && entry.fingerprint.is_unchanged() {
-                    return StartOutcome::Ready(entry.value.clone());
-                }
+            if !key.is_dir() {
+                return StartOutcome::Ready(None);
             }
-
-            enum LockDecision {
-                VerifyFresh(Arc<CachedEntry>),
-                AdoptResult(Option<WorkspaceVcsMetadata>),
-                Retry,
-                LiveHeadFallback {
-                    scan_rx: watch::Receiver<InFlightPhase>,
-                },
-                FastReturnNone,
-                Wait {
-                    scan_rx: watch::Receiver<InFlightPhase>,
-                    wait_budget: Duration,
-                },
-                Spawn {
-                    id: u64,
-                    tx: watch::Sender<InFlightPhase>,
-                    scan_rx: watch::Receiver<InFlightPhase>,
-                },
-            }
-
-            let decision = {
+            let existing = inner.lock().entries.get(&key).cloned();
+            // All disk I/O happens outside the lock. Validate the entry's
+            // identity again afterwards in case an in-app write evicted it.
+            let hit = existing.as_ref().is_some_and(|entry| {
+                entry.computed_at.elapsed() < entry.ttl && entry.fingerprint.is_unchanged(&key)
+            });
+            let guard = {
                 let mut state = inner.lock();
-
-                // Adopt a fresher entry completed while we ran the unlocked stat check.
-                if let Some(entry) = state.entries.get(&key).filter(|entry| {
-                    prev_computed_at.is_none_or(|prev| entry.computed_at > prev)
-                        && entry.computed_at.elapsed() < entry.ttl
-                }) {
-                    LockDecision::VerifyFresh(Arc::clone(entry))
-                } else if let Some(flight) = state.in_flight.get(&key) {
-                    let phase = flight.tx.borrow().clone();
-                    let remaining = phase_budget.saturating_sub(flight.started_at.elapsed());
-                    match phase {
-                        InFlightPhase::Finished(result) => LockDecision::AdoptResult(result),
-                        InFlightPhase::Invalidated => LockDecision::Retry,
-                        InFlightPhase::Aborted => LockDecision::FastReturnNone,
-                        InFlightPhase::ScanningDirty(_) if remaining.is_zero() => {
-                            LockDecision::LiveHeadFallback {
-                                scan_rx: flight.tx.subscribe(),
-                            }
-                        }
-                        // Never bypass singleflight with extra `Repository::discover`
-                        // calls when the in-flight probe is still stuck discovering.
-                        InFlightPhase::Discovering if remaining.is_zero() => {
-                            LockDecision::FastReturnNone
-                        }
-                        // Keep waiting within the remaining budget even if
-                        // `flight.invalidated` is set: if the in-flight scan
-                        // finishes quickly it publishes `Invalidated` and we
-                        // retry for fresh metadata; if it is slow we fall back
-                        // once `remaining` expires.
-                        InFlightPhase::Discovering | InFlightPhase::ScanningDirty(_) => {
-                            LockDecision::Wait {
-                                scan_rx: flight.tx.subscribe(),
-                                wait_budget: remaining,
-                            }
-                        }
+                if tokio::time::Instant::now() >= deadline {
+                    return StartOutcome::Ready(None);
+                }
+                if let Some(entry) = state.entries.get(&key) {
+                    if existing
+                        .as_ref()
+                        .is_none_or(|prev| !Arc::ptr_eq(prev, entry))
+                    {
+                        return StartOutcome::Retry;
                     }
-                } else {
-                    state.next_id = state.next_id.wrapping_add(1);
-                    let id = state.next_id;
-                    let (tx, scan_rx) = watch::channel(InFlightPhase::Discovering);
-                    state.in_flight.insert(
-                        key.clone(),
-                        InFlightRefresh {
-                            id,
-                            started_at: Instant::now(),
-                            invalidated: false,
-                            git_dir: None,
-                            tx: tx.clone(),
+                    if hit && entry.computed_at.elapsed() < entry.ttl {
+                        return StartOutcome::Ready(entry.value.clone());
+                    }
+                }
+                if let Some(flight) = state.in_flight.get_mut(&key) {
+                    flight.joined = true;
+                    let scan_rx = flight.tx.subscribe();
+                    if flight.validating {
+                        return StartOutcome::Recheck(scan_rx);
+                    }
+                    let elapsed = flight.started_at.elapsed();
+                    let remaining = phase_budget.saturating_sub(elapsed);
+                    return match &*flight.tx.borrow() {
+                        InFlightPhase::ScanningDirty(_) if remaining.is_zero() => {
+                            StartOutcome::LiveHeadFallback { key, scan_rx }
+                        }
+                        InFlightPhase::Discovering if elapsed >= config.wait_budget => {
+                            StartOutcome::Ready(None)
+                        }
+                        _ => StartOutcome::Wait {
+                            key,
+                            scan_rx,
+                            wait_budget: remaining,
                         },
-                    );
-                    LockDecision::Spawn { id, tx, scan_rx }
+                    };
+                }
+                state.next_id = state.next_id.wrapping_add(1);
+                let id = state.next_id;
+                let (tx, _) = watch::channel(InFlightPhase::Discovering);
+                state.in_flight.insert(
+                    key.clone(),
+                    InFlightRefresh {
+                        id,
+                        started_at: tokio::time::Instant::now(),
+                        invalidated: false,
+                        joined: false,
+                        validating: false,
+                        location: None,
+                        tx: tx.clone(),
+                    },
+                );
+                InFlightGuard {
+                    inner: Arc::clone(&inner),
+                    key: key.clone(),
+                    id,
+                    tx,
+                    finished: false,
                 }
             };
-
-            match decision {
-                LockDecision::VerifyFresh(entry) => {
-                    if entry.fingerprint.is_unchanged() {
-                        StartOutcome::Ready(entry.value.clone())
-                    } else {
-                        StartOutcome::Retry
+            let scan_rx = guard.tx.subscribe();
+            handle.spawn_blocking(move || {
+                let started_at = Instant::now();
+                let outcome = full_probe(&guard.key, &|head, location| {
+                    if let Some(flight) = inner.lock().in_flight.get_mut(&guard.key) {
+                        if flight.id == guard.id {
+                            flight.location = location;
+                        }
                     }
-                }
-                LockDecision::AdoptResult(value) => StartOutcome::Ready(value),
-                LockDecision::Retry => StartOutcome::Retry,
-                LockDecision::LiveHeadFallback { scan_rx } => {
-                    StartOutcome::LiveHeadFallback { key, scan_rx }
-                }
-                LockDecision::FastReturnNone => StartOutcome::Ready(None),
-                LockDecision::Wait {
-                    scan_rx,
-                    wait_budget,
-                } => StartOutcome::Wait {
-                    key,
-                    scan_rx,
-                    wait_budget,
-                },
-                LockDecision::Spawn { id, tx, scan_rx } => {
-                    let inner_bg = Arc::clone(&inner);
-                    let full_probe_bg = Arc::clone(&full_probe);
-                    let key_bg = key.clone();
-                    handle.spawn_blocking(move || {
-                        let guard = InFlightGuard {
-                            inner: Arc::clone(&inner_bg),
-                            key: key_bg.clone(),
-                            id,
-                            tx: tx.clone(),
-                            finished: false,
-                        };
-                        let started_at = Instant::now();
-                        let outcome = full_probe_bg(&key_bg, &|head, git_dir| {
-                            if let Some(git_dir) = git_dir {
-                                let mut state = inner_bg.lock();
-                                if let Some(flight) = state.in_flight.get_mut(&key_bg) {
-                                    if flight.id == id {
-                                        flight.git_dir = Some(git_dir);
-                                    }
-                                }
-                            }
-                            // Use `send_replace` so progress is still stored
-                            // even if every initial waiter already timed out
-                            // and dropped its receiver.
-                            tx.send_replace(InFlightPhase::ScanningDirty(head));
-                        });
-                        guard.complete(outcome, started_at.elapsed(), config);
-                    });
-                    StartOutcome::Wait {
-                        key,
-                        scan_rx,
-                        wait_budget: phase_budget,
-                    }
-                }
+                    // Retain progress even if all initial callers timed out.
+                    guard.tx.send_replace(InFlightPhase::ScanningDirty(head));
+                });
+                guard.complete(outcome, started_at.elapsed(), config);
+            });
+            StartOutcome::Wait {
+                key,
+                scan_rx,
+                wait_budget: phase_budget,
             }
         })
+        .await
     }
 
-    fn subscribe_or_spawn_head_probe(&self, key: PathBuf) -> watch::Receiver<HeadProbePhase> {
+    fn subscribe_or_spawn_head_probe(
+        &self,
+        key: PathBuf,
+        last_seen_id: u64,
+    ) -> (watch::Receiver<HeadProbePhase>, bool) {
         let mut state = self.inner.lock();
         if let Some(probe) = state.head_probes.get(&key) {
             if matches!(&*probe.tx.borrow(), HeadProbePhase::Running) {
-                return probe.tx.subscribe();
+                // A probe can be stuck *after* reading HEAD. A later caller
+                // waits for its slot, but cannot consume its earlier snapshot.
+                let current = probe.id > last_seen_id
+                    && state
+                        .in_flight
+                        .get(&key)
+                        .is_some_and(|flight| probe.id > flight.id);
+                return (probe.tx.subscribe(), current);
             }
         }
         state.next_id = state.next_id.wrapping_add(1);
@@ -884,15 +965,14 @@ impl WorkspaceVcsCache {
 
         let inner = Arc::clone(&self.inner);
         let head_probe = Arc::clone(&self.head_probe);
+        let guard = HeadProbeGuard {
+            inner: Arc::clone(&inner),
+            key: key.clone(),
+            id,
+            tx,
+            finished: false,
+        };
         tokio::task::spawn_blocking(move || {
-            let guard = HeadProbeGuard {
-                inner: Arc::clone(&inner),
-                key: key.clone(),
-                id,
-                tx,
-                finished: false,
-            };
-
             let Some(live_head) = (head_probe)(&key) else {
                 guard.complete(None);
                 return;
@@ -923,6 +1003,7 @@ impl WorkspaceVcsCache {
                         .filter(|entry| {
                             entry.value.as_ref().is_some_and(|meta| {
                                 !meta.dirty
+                                    && entry.computed_at.elapsed() < VCS_CACHE_MAX_TTL
                                     && meta.git_branch == live_head.git_branch
                                     && meta.git_head == live_head.git_head
                             })
@@ -934,21 +1015,21 @@ impl WorkspaceVcsCache {
             let verified_clean = if let Some(entry) = candidate {
                 // Re-verify HEAD, symref chain, index, packed-refs, and nested
                 // `.git` markers on disk right now before reusing a clean state.
-                if entry.fingerprint.is_unchanged() {
+                if entry.fingerprint.is_unchanged(&key) {
                     let state = inner.lock();
                     let probe_ok = state
                         .head_probes
                         .get(&key)
                         .is_some_and(|p| p.id == id && !p.invalidated);
-                    let flight_ok = state
-                        .in_flight
-                        .get(&key)
-                        .is_some_and(|f| !f.invalidated);
+                    let flight_ok = state.in_flight.get(&key).is_some_and(|f| !f.invalidated);
                     let entry_still_present = state
                         .entries
                         .get(&key)
                         .is_some_and(|cur| Arc::ptr_eq(cur, &entry));
-                    probe_ok && flight_ok && entry_still_present
+                    probe_ok
+                        && flight_ok
+                        && entry_still_present
+                        && entry.computed_at.elapsed() < VCS_CACHE_MAX_TTL
                 } else {
                     false
                 }
@@ -962,7 +1043,7 @@ impl WorkspaceVcsCache {
             }));
         });
 
-        rx
+        (rx, true)
     }
 
     async fn resolve_live_head_fallback(
@@ -970,8 +1051,9 @@ impl WorkspaceVcsCache {
         key: PathBuf,
         scan_rx: &mut watch::Receiver<InFlightPhase>,
         deadline: tokio::time::Instant,
+        last_seen_id: u64,
     ) -> TimeoutResolution {
-        let retry_if_time_left = || {
+        let retry = || {
             if tokio::time::Instant::now() < deadline {
                 TimeoutResolution::Retry
             } else {
@@ -979,82 +1061,65 @@ impl WorkspaceVcsCache {
             }
         };
 
+        // No HEAD-only fallback is safe during discovery. Use the reserve
+        // for the pending scan instead of giving up with time still left.
+        let phase = scan_rx.borrow().clone();
+        let phase = if matches!(phase, InFlightPhase::Discovering) {
+            match tokio::time::timeout_at(deadline, wait_for_terminal(scan_rx)).await {
+                Ok(terminal) => terminal,
+                Err(_) => return TimeoutResolution::Return(None),
+            }
+        } else {
+            phase
+        };
+        match phase {
+            InFlightPhase::Finished(val) => return TimeoutResolution::Return(val),
+            InFlightPhase::Invalidated => return retry(),
+            InFlightPhase::ScanningDirty(_) if tokio::time::Instant::now() < deadline => {}
+            _ => return TimeoutResolution::Return(None),
+        }
+
+        let (mut head_rx, current) = self.subscribe_or_spawn_head_probe(key, last_seen_id);
+        let result = tokio::select! {
+            biased;
+            _ = wait_for_terminal(scan_rx) => None,
+            phase = wait_for_head_probe(&mut head_rx) => Some(phase),
+            _ = tokio::time::sleep_until(deadline) => None,
+        };
+
+        // The scan can finish between waking for a fallback and consuming
+        // its result. Prefer its terminal status, including invalidation.
         match scan_rx.borrow().clone() {
             InFlightPhase::Finished(val) => return TimeoutResolution::Return(val),
-            InFlightPhase::Invalidated => return retry_if_time_left(),
-            InFlightPhase::Discovering | InFlightPhase::Aborted => {
-                return TimeoutResolution::Return(None);
-            }
+            InFlightPhase::Invalidated => return retry(),
             InFlightPhase::ScanningDirty(_) => {}
+            _ => return TimeoutResolution::Return(None),
         }
-
-        if tokio::time::Instant::now() >= deadline {
-            return TimeoutResolution::Return(None);
-        }
-
-        let mut head_rx = self.subscribe_or_spawn_head_probe(key);
-
-        tokio::select! {
-            biased;
-            terminal = wait_for_terminal(scan_rx) => match terminal {
-                InFlightPhase::Finished(val) => TimeoutResolution::Return(val),
-                InFlightPhase::Invalidated => retry_if_time_left(),
-                InFlightPhase::Aborted => {
-                    match tokio::time::timeout_at(deadline, wait_for_head_probe(&mut head_rx)).await {
-                        Ok(HeadProbePhase::Done(Some(res))) => {
-                            TimeoutResolution::Return(Some(WorkspaceVcsMetadata {
-                                git_branch: res.head.git_branch,
-                                git_head: res.head.git_head,
-                                dirty: true,
-                            }))
-                        }
-                        _ => TimeoutResolution::Return(None),
-                    }
-                }
-                InFlightPhase::Discovering | InFlightPhase::ScanningDirty(_) => {
-                    unreachable!("wait_for_terminal only returns terminal phases")
-                }
-            },
-            head_phase = wait_for_head_probe(&mut head_rx) => {
-                // Prefer the exact full-scan result if it landed concurrently,
-                // and never adopt a fallback from an invalidated scan.
-                match scan_rx.borrow().clone() {
-                    InFlightPhase::Finished(val) => return TimeoutResolution::Return(val),
-                    InFlightPhase::Invalidated => return retry_if_time_left(),
-                    InFlightPhase::Discovering
-                    | InFlightPhase::ScanningDirty(_)
-                    | InFlightPhase::Aborted => {}
-                }
-                let value = match head_phase {
-                    HeadProbePhase::Done(Some(res)) => Some(WorkspaceVcsMetadata {
-                        git_branch: res.head.git_branch,
-                        git_head: res.head.git_head,
-                        dirty: !res.verified_clean,
-                    }),
-                    HeadProbePhase::Running | HeadProbePhase::Done(None) => None,
-                };
-                TimeoutResolution::Return(value)
-            },
-            _ = tokio::time::sleep_until(deadline) => {
-                if let InFlightPhase::Finished(val) = scan_rx.borrow().clone() {
-                    TimeoutResolution::Return(val)
-                } else {
-                    TimeoutResolution::Return(None)
-                }
+        match result {
+            Some(HeadProbePhase::Invalidated) => retry(),
+            Some(_) if !current => retry(),
+            Some(HeadProbePhase::Done(Some(res))) => {
+                TimeoutResolution::Return(Some(WorkspaceVcsMetadata {
+                    git_branch: res.head.git_branch,
+                    git_head: res.head.git_head,
+                    dirty: !res.verified_clean,
+                }))
             }
+            _ => TimeoutResolution::Return(None),
         }
     }
 
     pub(super) async fn get(&self, path: PathBuf) -> Option<WorkspaceVcsMetadata> {
+        let last_seen_id = self.inner.lock().next_id;
         let total_budget = self.config.wait_budget;
         let deadline = tokio::time::Instant::now() + total_budget;
         let phase_budget = phase_wait_budget(total_budget);
         let reserve = total_budget.saturating_sub(phase_budget);
 
-        for _attempt in 0..MAX_INVALIDATION_RETRIES {
+        for attempt in 0..MAX_INVALIDATION_RETRIES {
             let started = match tokio::time::timeout_at(
                 deadline,
-                self.begin_lookup(path.clone(), phase_budget),
+                self.begin_lookup(path.clone(), phase_budget, deadline),
             )
             .await
             {
@@ -1064,6 +1129,12 @@ impl WorkspaceVcsCache {
 
             match started {
                 StartOutcome::Ready(value) => return value,
+                StartOutcome::Recheck(mut scan_rx) => {
+                    tokio::time::timeout_at(deadline, wait_for_terminal(&mut scan_rx))
+                        .await
+                        .ok()?;
+                    continue;
+                }
                 StartOutcome::Retry => {
                     if tokio::time::Instant::now() >= deadline {
                         return None;
@@ -1072,7 +1143,7 @@ impl WorkspaceVcsCache {
                 }
                 StartOutcome::LiveHeadFallback { key, mut scan_rx } => {
                     match self
-                        .resolve_live_head_fallback(key, &mut scan_rx, deadline)
+                        .resolve_live_head_fallback(key, &mut scan_rx, deadline, last_seen_id)
                         .await
                     {
                         TimeoutResolution::Return(value) => return value,
@@ -1089,7 +1160,7 @@ impl WorkspaceVcsCache {
                     // On an invalidation retry late in the budget (`<= reserve`
                     // left), spend the remaining time waiting for the fresh
                     // scan rather than expiring immediately before discovery.
-                    let wait_cap = if remaining_total > reserve {
+                    let wait_cap = if attempt == 0 || remaining_total > reserve {
                         deadline - reserve
                     } else {
                         deadline
@@ -1112,7 +1183,12 @@ impl WorkspaceVcsCache {
                         }
                         Err(_elapsed) => {
                             match self
-                                .resolve_live_head_fallback(key, &mut scan_rx, deadline)
+                                .resolve_live_head_fallback(
+                                    key,
+                                    &mut scan_rx,
+                                    deadline,
+                                    last_seen_id,
+                                )
                                 .await
                             {
                                 TimeoutResolution::Return(value) => return value,
@@ -1138,63 +1214,31 @@ impl WorkspaceVcsCache {
             }
         }
 
-        let probe_path = existing_ancestor(path);
-        let canonical = canonical_key(&probe_path);
-        let target_repo = Repository::discover(&probe_path).ok().map(|repo| {
-            let git_dir = canonical_key(repo.path());
-            let workdir = repo.workdir().map(canonical_key);
-            (git_dir, workdir)
-        });
-        let target_git_dir = target_repo.as_ref().map(|(git_dir, _)| git_dir.as_path());
-        let target_workdir = target_repo
-            .as_ref()
-            .and_then(|(_, workdir)| workdir.as_deref());
-
-        let overlaps_discovering_key = |key: &Path| {
-            key == canonical
-                || canonical.starts_with(key)
-                || target_workdir.is_some_and(|workdir| key.starts_with(workdir))
-        };
-
-        let mut guard = self.inner.lock();
-        let state = &mut *guard;
-        state.entries.retain(|key, entry| match &entry.fingerprint {
-            VcsFingerprint::Repo { .. } => {
-                if let Some(git_dir) = target_git_dir {
-                    !entry.fingerprint.matches_git_dir(git_dir)
-                } else {
-                    key != &canonical
-                }
-            }
-            VcsFingerprint::NotRepo { .. } => !(key == &canonical || key.starts_with(&canonical)),
-            VcsFingerprint::Uncacheable => false,
-        });
-
-        for (key, flight) in state.in_flight.iter_mut() {
-            let matches = match flight.git_dir.as_deref() {
-                Some(flight_dir) => target_git_dir.is_some_and(|git_dir| flight_dir == git_dir),
-                None => overlaps_discovering_key(key),
-            };
-            if matches {
-                flight.invalidated = true;
-            }
+        let canonical = canonical_key(&existing_ancestor(path));
+        let mut state = self.inner.lock();
+        // No discovery here: it could find a nested repo (or fail during
+        // a HEAD replacement) even though a parent tracks the written file.
+        state
+            .entries
+            .retain(|key, entry| match entry.fingerprint.location() {
+                Some(location) => !location.contains(&canonical),
+                None => !key.starts_with(&canonical),
+            });
+        let overlaps = |key: &Path| key.starts_with(&canonical) || canonical.starts_with(key);
+        for (key, flight) in &mut state.in_flight {
+            let affected = flight
+                .location
+                .as_ref()
+                .map_or_else(|| overlaps(key), |location| location.contains(&canonical));
+            flight.invalidated |= affected;
         }
-
-        let in_flight = &state.in_flight;
-        for (key, probe) in state.head_probes.iter_mut() {
-            let matches = match in_flight.get(key) {
-                Some(flight) => match flight.git_dir.as_deref() {
-                    Some(flight_dir) => {
-                        flight.invalidated
-                            || target_git_dir.is_some_and(|git_dir| flight_dir == git_dir)
-                    }
-                    None => flight.invalidated || overlaps_discovering_key(key),
-                },
-                None => overlaps_discovering_key(key),
-            };
-            if matches {
-                probe.invalidated = true;
-            }
+        let CacheInner {
+            in_flight,
+            head_probes,
+            ..
+        } = &mut *state;
+        for (key, probe) in head_probes {
+            probe.invalidated |= in_flight.get(key).is_none_or(|flight| flight.invalidated);
         }
     }
 }
@@ -1220,7 +1264,7 @@ async fn wait_for_head_probe(rx: &mut watch::Receiver<HeadProbePhase>) -> HeadPr
     loop {
         {
             let current = rx.borrow();
-            if matches!(&*current, HeadProbePhase::Done(_)) {
+            if !matches!(&*current, HeadProbePhase::Running) {
                 return current.clone();
             }
         }
@@ -1230,8 +1274,7 @@ async fn wait_for_head_probe(rx: &mut watch::Receiver<HeadProbePhase>) -> HeadPr
     }
 }
 
-static GLOBAL_VCS_CACHE: LazyLock<WorkspaceVcsCache> =
-    LazyLock::new(WorkspaceVcsCache::production);
+static GLOBAL_VCS_CACHE: LazyLock<WorkspaceVcsCache> = LazyLock::new(WorkspaceVcsCache::production);
 
 pub(crate) async fn workspace_vcs_metadata_cached(path: PathBuf) -> Option<WorkspaceVcsMetadata> {
     GLOBAL_VCS_CACHE.get(path).await

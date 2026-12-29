@@ -66,5 +66,5 @@ routes! {
     git_checkout(a: GitCheckoutArgs) => ser(crate::git::git_checkout(a.path, a.branch).await),
     git_create_branch(a: GitCreateBranchArgs) =>
         ser(crate::git::git_create_branch(a.path, a.name).await),
-    git_init(a: PathArgs) => ser(crate::git::git_init(app.state(), a.path)),
+    git_init(a: PathArgs) => ser(crate::git::git_init(app.state(), a.path).await),
 }

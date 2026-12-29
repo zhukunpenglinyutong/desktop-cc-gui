@@ -530,8 +530,8 @@ fn workspace_metadata_includes_repository_facts_only_for_repositories() {
     assert!(plain.get("dirty").is_none());
 }
 
-#[test]
-fn workspace_metadata_skips_local_git_probe_for_remote_workspaces() {
+#[tokio::test]
+async fn workspace_metadata_skips_local_git_probe_for_remote_workspaces() {
     let scratch = Scratch::new();
     let db = Db::open_at(&scratch.path("app.db")).unwrap();
     let repo_path = scratch.path("repo");
@@ -568,6 +568,88 @@ fn workspace_metadata_skips_local_git_probe_for_remote_workspaces() {
     assert_eq!(remote.git_branch, None);
     assert_eq!(remote.git_head, None);
     assert_eq!(remote.dirty, None);
+
+    let metadata = workspace_metadata_async(
+        std::sync::Arc::new(db),
+        "test-plugin".into(),
+        repo_path.to_string_lossy().into_owned(),
+        |_| Ok((true, false, vec!["workspace.metadata.read".into()])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata, remote);
+}
+
+#[tokio::test]
+async fn workspace_metadata_reader_timeout_fails_closed_and_recovers() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let db = Arc::new(Db::open_at(&scratch.path("app.db")).unwrap());
+    db.0.lock()
+        .execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('test-id', '/ws/project', 'project')",
+            [],
+        )
+        .unwrap();
+
+    let (ready, locked) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let other = Arc::clone(&db);
+    let holder = tokio::task::spawn_blocking(move || {
+        let _reader = other.read();
+        ready.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    locked.await.unwrap();
+    let lookup = |budget| {
+        workspace_registration(
+            Arc::clone(&db),
+            "test-plugin".into(),
+            "/ws/project".into(),
+            |_| Ok((true, false, vec!["workspace.metadata.read".into()])),
+            budget,
+        )
+    };
+    let result = lookup(Duration::from_millis(30)).await;
+    release.send(()).unwrap();
+    holder.await.unwrap();
+    assert_eq!(result.unwrap_err(), WORKSPACE_REGISTRATION_TIMEOUT);
+
+    let (metadata, remote) = lookup(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(metadata.id, "test-id");
+    assert!(!remote);
+}
+
+#[tokio::test]
+async fn workspace_metadata_does_not_wait_for_a_stalled_permission_read() {
+    use std::time::Duration;
+
+    // The permission worker may finish after this test returns.
+    let db = std::sync::Arc::new(Db(
+        Mutex::new(Connection::open_in_memory().unwrap()),
+        Mutex::new(Connection::open_in_memory().unwrap()),
+    ));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let lookup = workspace_registration(
+        db,
+        "test-plugin".into(),
+        "/ws/project".into(),
+        move |_| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok((true, false, vec!["workspace.metadata.read".into()]))
+        },
+        Duration::from_millis(30),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(2), lookup).await;
+    drop(release);
+    assert_eq!(
+        result
+            .expect("permission read outlived beforeTurn")
+            .unwrap_err(),
+        WORKSPACE_REGISTRATION_TIMEOUT
+    );
 }
 
 #[tokio::test]
