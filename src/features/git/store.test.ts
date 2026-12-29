@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ipcMock = vi.hoisted(() => ({
   gitInit: vi.fn(),
+  gitStage: vi.fn(),
   gitStatus: vi.fn(),
 }));
 
@@ -103,5 +104,41 @@ describe("git store init", () => {
 
     await vi.waitFor(() => expect(ipcMock.gitStatus).toHaveBeenCalled());
     expect(useGitStore.getState().notRepoByWorkspace["/plain"]).toBe(true);
+  });
+});
+
+describe("git store mutations", () => {
+  beforeEach(() => {
+    useGitStore.setState({
+      statusByWorkspace: {},
+      notRepoByWorkspace: {},
+      errorByWorkspace: {},
+      fetchedAtByWorkspace: {},
+    });
+  });
+
+  afterEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it("reads status again when a refresh from before the mutation was still in flight", async () => {
+    const before = { ...freshStatus, unstaged: [{ path: "a.ts", status: "modified" }] };
+    const after = { ...freshStatus, staged: [{ path: "a.ts", status: "modified" }] };
+    let answerStale!: (status: typeof before) => void;
+    ipcMock.gitStatus
+      .mockReturnValueOnce(new Promise((done) => { answerStale = done; }))
+      .mockResolvedValue(after);
+    ipcMock.gitStage.mockResolvedValue(undefined);
+
+    // e.g. a window-focus refresh of a large repository, still running when
+    // the user stages a file.
+    const stale = useGitStore.getState().refresh("/repo", true);
+    await useGitStore.getState().stage("/repo", ["a.ts"]);
+    answerStale(before);
+    await stale;
+    await vi.waitFor(() => expect(ipcMock.gitStatus).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() =>
+      expect(useGitStore.getState().statusByWorkspace["/repo"]).toEqual(after),
+    );
   });
 });

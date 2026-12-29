@@ -145,9 +145,12 @@ function createWriters(
       set((s) => ({
         fetchedAtByWorkspace: { ...s.fetchedAtByWorkspace, [workspacePath]: 0 },
       }));
-      get()
-        .refresh(workspacePath, true)
-        .catch(() => undefined);
+      // A read still in flight was sent before this mutation landed, so its
+      // answer is the old status. Ask again once it settles instead of
+      // joining it, or the panel keeps the old status until the TTL lapses.
+      const stale = inflight.get(workspacePath);
+      const reread = () => get().refresh(workspacePath, true);
+      (stale ? stale.then(reread) : reread()).catch(() => undefined);
       // The file tree's git badges/colors are stale after any mutation
       // (commit/stage/checkout); refreshTree re-walks every loaded level.
       // 动态引入避免与 files/store 的模块环：文件抢到中心时也要关差异页签。
