@@ -1,8 +1,7 @@
 import { supportsPersistent } from "../persistent";
 import { isPseudoProvider } from "@/features/settings/providers";
-import type { QueueState, Launch } from "./message-queue-actions";
+import type { Launch } from "./message-queue-actions";
 import { forgetSessionContributions } from "./session-contributions";
-export type PendingSend = { cancelled: boolean; runId: string; restoreUnsent?: () => void; release?: () => void };
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -10,7 +9,6 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
-  type QueuedMessage,
   EMPTY_SESSION,
   patchSession,
   resolveLaunchModel,
@@ -28,13 +26,13 @@ import { EMPTY_ATTACHMENTS, mergeAttachments } from "./attachments";
 import { releaseComputerUseIfIdle, setComputerUseShortcut } from "./computer-use";
 import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
-
 import { buildBotBlock, hasAgentBlock } from "../components/agent-block";
 import { clearSelectedBot, freezeSelectedBotBlock, getSelectedBot } from "@/features/bots/selected-bot";
 import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
+import type { QueueLaunch, QueueState } from "./message-queue-actions";
 import { appendCommittedRows } from "./session-utils";
 import { prepareSessionContributions, sessionContributionScope } from "./session-contributions";
 import { workspaceMetadata } from "./lifecycle";
@@ -51,12 +49,19 @@ import type { EngineEventDeps } from "./engine-events";
 import { acceptLaunch } from "./message-ack";
 import { isResumeNudgeRow } from "../internal-rows";
 
+type PromptOptions = SendOptions & { queueLaunch?: QueueLaunch };
+type PendingSend = {
+  cancelled: boolean;
+  runId: string;
+  restoreUnsent?: () => void;
+  release?: () => void;
+};
+
 export type SendPrompt = (
   tab: ActiveSession,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: { item: QueuedMessage; valid: boolean },
+  options?: PromptOptions,
 ) => Promise<boolean>;
 
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
@@ -92,13 +97,12 @@ async function preparePrompt(
   launch: Launch,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: { item: QueuedMessage; valid: boolean },
+  options?: PromptOptions,
 ) {
   const { get, set, computerUseRows, pendingSends, queues, drainQueue } = context;
-  const { origin, sourceTab, preparing, origins } = queues;
+  const { origin, sourceTab, preparing } = queues;
   const { target } = launch;
-  const queued = queueLaunch?.item;
+  const queued = options?.queueLaunch?.item;
   if (!prompt.trim() && images.length === 0) return;
   const composerText = prompt;
   const state = get();
@@ -197,26 +201,9 @@ async function preparePrompt(
     if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
     return;
   }
-  if (queued) {
-    const current = get().bySession[key];
-    if (preparing.get(key) !== queued) return;
-    preparing.delete(key);
-    if (!current || current.streaming || current.interrupted || current.queue[0] !== queued) {
-      if (current && !current.streaming && !current.interrupted && current.queue[0] !== queued) drainQueue(key);
-      return;
-    }
-    if (!queueLaunch.valid || !sourceTab(key, queued.source)) {
-      patchSession(set, key, {
-        queue: [{ ...queued, manualOnly: true }, ...current.queue.slice(1)], error: i18n.t("chat.queuePaused"),
-      });
-      return;
-    }
-  }
   if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
     throw new Error("session_busy: the session is already running or loading");
   }
-  if (resolvedBlock) freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, resolvedBlock);
-  if (agentResolveError) clearSelectedBot(tab.workspacePath, tab.sessionId);
   // Computer use asks for the driver; a web-access client or an engine
   // without an MCP-mount path would run the prompt text-only while the user
   // believes the machine is under agent control. Refuse loudly instead of
@@ -224,14 +211,20 @@ async function preparePrompt(
   const cuaRefusal = options?.computerUse
     ? computerUseRefusalKey(get().engines, engine)
     : null;
-  if (cuaRefusal) {
+  const queuedLaunch = options?.queueLaunch;
+  if (queuedLaunch) {
+    if (!queuedLaunch.ready()) return null;
+    const rest = get().bySession[key].queue.slice(1);
     patchSession(set, key, {
-      error: i18n.t(cuaRefusal),
-      ...(queued ? { queue: [{ ...queued, blocked: true }, ...get().bySession[key].queue.slice(1)] } : {}),
+      queue: cuaRefusal ? [{ ...queuedLaunch.item, blocked: true }, ...rest] : rest,
     });
-    return;
   }
-  if (queued) patchSession(set, key, { queue: get().bySession[key].queue.slice(1) });
+  if (cuaRefusal) {
+    patchSession(set, key, { error: i18n.t(cuaRefusal) });
+    return null;
+  }
+  if (resolvedBlock) freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, resolvedBlock);
+  if (agentResolveError) clearSelectedBot(tab.workspacePath, tab.sessionId);
   const hookRunId = newId();
   let codexSteer = engine === "codex" && effort === "persistent" &&
     !options?.onStarted && !options?.nativeCompact && !options?.computerUse
@@ -249,34 +242,6 @@ async function preparePrompt(
       patchSession(set, key, { streaming: false, compaction: null, activeComputerUse: false, computerUseRunId: undefined });
     }
   };
-  // A removed tab may already have reopened with the same id and permission.
-  // Once the original selection is lost, only a manual send can resume it.
-  function pauseInvalidQueue(optimisticRow?: object) {
-    if (!queueLaunch || pendingSend.cancelled || pendingSends.get(key) !== pendingSend ||
-        (queueLaunch.valid && sourceTab(key, submitted))) return false;
-    pendingSends.delete(key);
-    releaseUnacked();
-    set(s => {
-      const current = s.bySession[key];
-      if (!current) return {};
-      const head = { ...queueLaunch.item, source: submitted, manualOnly: true };
-      return {
-        streamingByKey: setSessionFlag(s.streamingByKey, key, false),
-        bySession: {
-          ...s.bySession,
-          [key]: {
-            ...current, streaming: false, turnStartedAt: null, error: i18n.t("chat.queuePaused"),
-            queue: [head, ...current.queue],
-            ...(optimisticRow && {
-              messages: current.messages.filter(row => row !== optimisticRow),
-              activeComputerUse: false, computerUseRunId: undefined,
-            }),
-          },
-        },
-      };
-    });
-    return true;
-  }
   if (engine === "codex" && effort === "persistent") {
     // Until validation succeeds the prompt has neither a transcript row nor a run.
     pendingSend.release = releaseUnacked;
@@ -321,7 +286,7 @@ async function preparePrompt(
       failure = i18n.t("chat.effortCatalogFailed", { reason: errorText(error) });
     }
     if (launch.discarded && options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
-    if (pauseInvalidQueue()) return;
+    if (pauseInvalidQueue(context, key, pendingSend, releaseUnacked, options?.queueLaunch)) return;
     if (fullAccessRevoked()) failure = i18n.t("chat.fullAccessRevoked");
     if (pendingSend.cancelled || failure) {
       releaseUnacked();
@@ -384,6 +349,7 @@ async function preparePrompt(
       error: null,
       codexProviderConflict: undefined,
       deliveryUncertain: false,
+      retryComposer: false,
       interrupted: false,
       turnStartedAt: Date.now(),
       activeModel: model,
@@ -402,13 +368,15 @@ async function preparePrompt(
     },
   );
   const optimisticRow = get().bySession[key]?.messages.at(-1);
-  if (optimisticRow) origins.set(optimisticRow, submitted);
+  if (optimisticRow) {
+    context.queues.origins.set(optimisticRow, options?.queueLaunch?.source ?? context.queues.origin(tab));
+  }
   if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
 
   return {
     context, key, tab, engine, hookRunId, workspace, prompt, images, options, model, effort, provider,
     pendingSend, releaseUnacked, priorRoutes, optimisticRow, composerText, pluginNew, permission,
-    agentResolveError, memoryBot: memoryToolAvailable ? pinnedBot.id : null, pauseInvalidQueue, fullAccessRevoked,
+    agentResolveError, memoryBot: memoryToolAvailable ? pinnedBot.id : null, fullAccessRevoked,
   };
 }
 
@@ -437,9 +405,42 @@ function withdrawUnsent(turn: PreparedTurn, target: string) {
   }
 }
 
+// A removed tab may already have reopened with the same id and permission.
+// Once the original selection is lost, only a manual send can resume it.
+function pauseInvalidQueue(
+  { set, pendingSends }: SendContext, key: string, pendingSend: PendingSend,
+  releaseUnacked: () => void, queueLaunch?: QueueLaunch, optimisticRow?: object,
+) {
+  if (!queueLaunch || pendingSend.cancelled || pendingSends.get(key) !== pendingSend ||
+      queueLaunch.check()) return false;
+  pendingSends.delete(key);
+  releaseUnacked();
+  set(s => {
+    const current = s.bySession[key];
+    if (!current) return {};
+    const head = { ...queueLaunch.item, source: queueLaunch.source, manualOnly: true };
+    return {
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      bySession: {
+        ...s.bySession,
+        [key]: {
+          ...current, streaming: false, turnStartedAt: null, error: i18n.t("chat.queuePaused"),
+          queue: [head, ...current.queue],
+          ...(optimisticRow && {
+            messages: current.messages.filter(row => row !== optimisticRow),
+            activeComputerUse: false, computerUseRunId: undefined,
+          }),
+        },
+      },
+    };
+  });
+  return true;
+}
+
 function abandonedDuringPreparation(turn: PreparedTurn) {
+  if (pauseInvalidQueue(turn.context, turn.key, turn.pendingSend, turn.releaseUnacked,
+      turn.options?.queueLaunch, turn.optimisticRow)) return true;
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
-  if (turn.pauseInvalidQueue(turn.optimisticRow)) return true;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) {
     if (!turn.fullAccessRevoked() && (!options?.canResume || options.canResume())) return false;
     pendingSends.delete(key);
@@ -609,6 +610,7 @@ function rejectTurn(
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
       patchSession(set, failedKey, {
         error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
+        retryComposer: recoveryFailed || conflict,
       });
       // A failed launch has no terminal event to drain its queue.
       void get().refreshSessionUsage(failedKey);
@@ -628,14 +630,13 @@ export async function sendPrompt(
   target: ActiveSession,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: { item: QueuedMessage; valid: boolean },
+  options?: PromptOptions,
 ): Promise<boolean> {
   const attempt: Launch = { target, discarded: false };
   const { launches } = context.queues;
   launches.add(attempt);
   try {
-    const turn = await preparePrompt(context, attempt, prompt, images, options, queueLaunch);
+    const turn = await preparePrompt(context, attempt, prompt, images, options);
     if (!turn) return false;
     return await dispatchPrompt(turn, attempt);
   } finally {

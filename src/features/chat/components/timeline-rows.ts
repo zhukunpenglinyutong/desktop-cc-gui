@@ -263,9 +263,9 @@ export function createTimelineRowsBuilder() {
 }
 
 /** The last real assistant message before a user row or a new observed turn.
- *  A compaction summary is a record inside a turn and never
- *  splits it. A hidden resume nudge opens a request, supplemental input
- *  stays with the request it updates. */
+ *  Compaction summaries and supplemental input stay in the same turn.
+ *  A new request starts at the original prompt (including the
+ *  hidden resume nudge), because that is the row the fork anchors key on. */
 function turnFinalSeqs(messages: readonly Message[]): Set<number> {
   const finalSeqs = new Set<number>();
   let lastReply: Message | undefined;

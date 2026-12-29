@@ -69,9 +69,9 @@ export interface QuestionSpec {
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
+  seq: number;
   /** Supplemental user input within the current Codex turn. */
   steerId?: string;
-  seq: number;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags

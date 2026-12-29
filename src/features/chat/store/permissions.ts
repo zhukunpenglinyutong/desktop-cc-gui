@@ -29,6 +29,15 @@ export function tabPermission(
   return selected && PERMISSION_MODES.includes(selected) ? selected : "auto";
 }
 
+export function queuePermissions(tab: ActiveSession, permission: ComposerPermission) {
+  const visible = tabPermission(tab.engine, tab, permission);
+  // A deleted permission record cannot authorize full access from an old tab.
+  const fallback = tab.engine === "codex" && tab.sessionId && visible === "bypass"
+    ? { ...tab, permission: "auto" as const } : tab;
+  const saved = tabPermission(tab.engine, restoreCodexPermission(fallback), permission);
+  return { visible, saved };
+}
+
 // A native session can be opened from two different workspaces. sessionKey
 // deliberately shares its transcript, but its permissions must stay separate.
 const PERMISSION_PREFIX = "ccgui-next.codexPermission:v1:";

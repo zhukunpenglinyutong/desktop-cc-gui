@@ -49,24 +49,25 @@ export interface MessageQueueProps {
 function QueuedMessagePreview({ item }: { item: QueuedMessage }) {
   const { t } = useTranslation();
   return (
-    <span
-      className="min-w-0 truncate text-body-regular text-text-primary"
-      title={item.text}
-      aria-label={item.text}
-    >
-                {item.manualOnly && <span className="mr-2 text-text-secondary">{t("chat.queuePaused")}</span>}
-                {item.computerUse && <strong className="mr-2">{t("chat.queueComputerUse")}</strong>}
-      {item.images.length > 0 && (
-        <span
-          className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
-          title={t("chat.queueImages", { count: item.images.length })}
-        >
-          <ImageIcon className="size-3" aria-hidden />
-          {item.images.length}
-        </span>
-      )}
-      {preview(item.text)}
-    </span>
+    <div className="flex min-w-0 flex-wrap items-center gap-x-2">
+      {item.computerUse && <strong className="shrink-0">{t("chat.queueComputerUse")}</strong>}
+      <span
+        className="min-w-0 max-w-full flex-[1_1_6rem] truncate text-body-regular text-text-primary"
+        title={item.text}
+        aria-label={item.text}
+      >
+        {item.images.length > 0 && (
+          <span
+            className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
+            title={t("chat.queueImages", { count: item.images.length })}
+          >
+            <ImageIcon className="size-3" aria-hidden />
+            {item.images.length}
+          </span>
+        )}
+        {preview(item.text)}
+      </span>
+    </div>
   );
 }
 
@@ -135,6 +136,11 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: 
           <X className="size-3.5" aria-hidden />
         </button>
       </span>
+      {item.manualOnly && (
+        <span role="status" className="col-span-full text-caption-1-medium text-text-secondary">
+          {t("chat.queuePaused")}
+        </span>
+      )}
     </div>
   );
 }

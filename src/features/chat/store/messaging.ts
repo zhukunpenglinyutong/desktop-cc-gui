@@ -1,8 +1,8 @@
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
+import { getSelectedBot } from "@/features/bots/selected-bot";
 import i18n from "@/lib/i18n";
 import { resolveAttachmentKey } from "./attachments";
-import { appendSteer, steerTarget } from "./codex-steering";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
   EMPTY_SESSION,
@@ -19,6 +19,7 @@ import {
   settleLiveRows,
   untrackRun,
 } from "./stream";
+import { appendSteer, steerTarget } from "./codex-steering";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
@@ -52,6 +53,10 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  queuePermissions?: (tab: ActiveSession, permission: ChatStore["permission"]) => {
+    visible: ChatStore["permission"];
+    saved: ChatStore["permission"];
+  };
 }
 
 /** The one answer value a question card sends. A multi-select pick arrives as
@@ -321,10 +326,10 @@ export function createMessagingActions(
   | "compactContext"
   | "refreshSessionUsage"
 > & {
+  onQueueSelection: (state: ChatStore, previous: ChatStore) => void;
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
   cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
-  onQueueSelection: (state: ChatStore, previous: ChatStore) => void;
   onPermissionTransition: (tab: ActiveSession | null, permission: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
@@ -333,6 +338,7 @@ export function createMessagingActions(
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
+  const resolvingBots = new Set<string>();
   const queues = createQueueState(deps);
   const { launches, checkingQueue, preparing, origins, stops, sourceTab, pauseQueue, pendingStop } = queues;
   const pendingSends: SendContext["pendingSends"] = new Map();
@@ -383,10 +389,10 @@ export function createMessagingActions(
     const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
     if (replacing) patchSession(set, key, { interrupted: true });
     else settleInterruptedSession(set, key);
-    // Registry is keyed by native session id once known; before that the
-    // run id routes. Try both.
+    // Codex run IDs target a single request, even in a shared session.
     const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-    const bySession = sessionId && !key.startsWith("new:") && (!deadRunIds.length || !key.startsWith("codex/"))
+    const bySession = sessionId && !key.startsWith("new:") && (!deadRunIds.length || !key.startsWith("codex/")) &&
+      !(pendingSend && !deadRunIds.length)
       ? await ipc.interruptSession(sessionId).catch(() => false) : false;
     const results = await Promise.all(
       deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
@@ -420,7 +426,7 @@ export function createMessagingActions(
       }
       if (current && !get().bySession[owner]?.streaming) void get().refreshSessionUsage(owner);
     }
-    if (computerUse) releaseComputerUseIfIdle(get());
+    if (confirmed && computerUse) releaseComputerUseIfIdle(get());
     return confirmed;
   }
 
@@ -445,7 +451,6 @@ export function createMessagingActions(
     }
   }
 
-
   /** Flag a finished background session as unseen so the sidebar shows the
    * green dot until the user opens it; the watched active tab never flags. */
   function markUnseenIfBackground(key: string) {
@@ -458,9 +463,22 @@ export function createMessagingActions(
   }
 
   return {
-    drainQueue,
-    markUnseenIfBackground,
+    trySteer: (text, images, tab) => {
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const target = steerTarget(get(), key, tab, text);
+      if (!target || (!text.trim() && !images.length)) return false;
+      const source = { engine: tab.engine, workspacePath: tab.workspacePath, permission: target.permission };
+      const current = sourceTab(key, source);
+      if (!current || (current !== tab && !steerTarget(get(), key, current, text))) return false;
+      const row = appendSteer({
+        set, get, key, target, drainQueue,
+        canRestoreDraft: () => !!sourceTab(key) && !!sourceTab(key, source),
+      }, text, images);
+      origins.set(row, source);
+      return true;
+    },
 
+    drainQueue,
     cancelPreparing(matches) {
       for (const launch of launches) {
         if (!matches(launch.target)) continue;
@@ -487,15 +505,17 @@ export function createMessagingActions(
       }
       pauseQueue(key, source => source.workspacePath === tab.workspacePath && source.permission !== permission);
     },
+    markUnseenIfBackground,
+
     onQueueSelection(state, previous) {
       if (state.permission === previous.permission && state.openTabs === previous.openTabs &&
-          state.engines === previous.engines) return;
+          state.engines === previous.engines && state.providers === previous.providers) return;
       // Changing back must not re-authorize a waiting or edited message.
       for (const launch of launches) {
         const { engine, sessionId, workspacePath } = launch.target;
         if (engine !== "codex") continue;
         const current = state.openTabs.find(t => sameTab(t, engine, sessionId, workspacePath));
-        if (current && current.permission !== "bypass") launch.revoked = true;
+        if (current && queues.origin(current).permission !== "bypass") launch.revoked = true;
       }
       const keys = new Set(checkingQueue.keys());
       for (const stop of stops) {
@@ -510,34 +530,36 @@ export function createMessagingActions(
     },
 
     send: async (prompt, images, options, target) => {
+      // Automatic continuation belongs to the pane that requested compaction.
+      if (options?.canResume) return target ? sendPrompt(target, prompt, images, options) : false;
       const session = target === undefined ? get().active : target;
       if (!session) return false;
       const key = keyOfTarget(session, null);
       const current = get().bySession[key];
-      // A provider conflict parks the old queue. A manual retry owns its own draft.
-      if (current?.queue.length && !current.codexProviderConflict &&
-          !current.queue[0].manualOnly && !current.streaming && !current.interrupted &&
-          !options?.onStarted && !options?.nativeCompact) {
+      const fromComposer = !options?.onStarted && !options?.nativeCompact;
+      // The first turn is not streaming yet while its agent prompt loads.
+      // Later submissions wait for that turn without starting another lookup.
+      if (fromComposer && resolvingBots.has(key) && !current?.streaming) {
         get().queueMessage(prompt, images, options, session);
-        drainQueue(key);
         return true;
       }
-      return sendPrompt(session, prompt, images, options);
-    },
-
-    trySteer: (text, images, tab) => {
-      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-      const target = steerTarget(get(), key, tab, text);
-      if (!target || (!text.trim() && !images.length)) return false;
-      const source = { engine: tab.engine, workspacePath: tab.workspacePath, permission: target.permission };
-      const current = sourceTab(key, source);
-      if (!current || (current !== tab && !steerTarget(get(), key, current, text))) return false;
-      const row = appendSteer({
-        set, get, key, target, drainQueue,
-        canRestoreDraft: () => !!sourceTab(key) && !!sourceTab(key, source),
-      }, text, images);
-      origins.set(row, source);
-      return true;
+      if (current?.queue.length && fromComposer) {
+        // A failed delivery stays paused until the user chooses how to retry.
+        if (current.deliveryUncertain || (!current.interrupted && !current.queue[0].manualOnly &&
+            !current.retryComposer && !current.codexProviderConflict)) {
+          get().queueMessage(prompt, images, options, session);
+          if (!current.deliveryUncertain) void drainQueue(key);
+          return true;
+        }
+      }
+      const bot = fromComposer && !prompt.startsWith("/") && getSelectedBot(session.workspacePath, session.sessionId);
+      if (!bot || bot.block || current?.streaming) return sendPrompt(session, prompt, images, options);
+      resolvingBots.add(key);
+      try {
+        return await sendPrompt(session, prompt, images, options);
+      } finally {
+        resolvingBots.delete(key);
+      }
     },
 
     ...createReplyActions(deps),
@@ -558,12 +580,25 @@ export function createMessagingActions(
         return false;
       }
       return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-          computerUse: computerUseRows.has(lastUser),
-        });
+        computerUse: computerUseRows.has(lastUser),
+      });
     },
 
     interrupt: async (target, runId) => {
-      if (runId !== undefined) return interruptOwnedRun(runtime, runId);
+      if (runId !== undefined) {
+        const owner = runRouting.get(runId);
+        const request = owner && pendingStop(owner);
+        if (owner && request) {
+          request.valid = false;
+          if (await ipc.interruptSession(runId) && runRouting.get(runId) === owner) {
+            settleInterruptedSession(set, owner);
+            settleInterruptedRun(runtime, owner, runId);
+            releaseComputerUseIfIdle(get());
+          }
+          return;
+        }
+        return interruptOwnedRun(runtime, runId);
+      }
       const key = keyOfTarget(target === undefined ? get().active : target, null);
       if (!key) return;
       const pending = pendingStop(key);

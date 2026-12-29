@@ -583,9 +583,9 @@ function QueuedMessagesAndErrors({
   active, queue, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
   imageError, branchError, onDismissImageError, onDismissBranchError,
 }: FooterProps) {
-  // 宽幕布: the queue follows the same track as the composer below it.
   const { t } = useTranslation();
   const queueKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  // 宽幕布: the queue follows the same track as the composer below it.
   const waiting = useChatStore(state => waitingSteers(state.bySession[queueKey]));
   const starting = waiting?.length ? queue.filter(item => waiting.includes(item)) : [];
   const wideLayout = useChatStore((s) => s.wideLayout);

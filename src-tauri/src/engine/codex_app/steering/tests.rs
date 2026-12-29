@@ -122,10 +122,11 @@ async fn handshake_steering_respects_requested_and_reported_effort() {
         }
     }
 
-    for (requested, reported, enabled) in [
-        ("persistent", "persistent", true),
-        ("high", "high", false),
-        ("persistent", "high", false),
+    for (requested, reported, desktop, enabled) in [
+        ("persistent", "persistent", true, true),
+        ("persistent", "persistent", false, false),
+        ("high", "high", true, false),
+        ("persistent", "high", true, false),
     ] {
         let (mut core, mut req, _, mut server, _child) = chat_for(None, reported);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -133,7 +134,10 @@ async fn handshake_steering_respects_requested_and_reported_effort() {
         req.effort = Some(requested.into());
         let killed = core.registry.get("run").unwrap().killed;
         let mut state = TurnState::new(None);
-        let mut view = TurnView::default();
+        let mut view = TurnView {
+            desktop,
+            ..TurnView::default()
+        };
         let driver = handshake_and_turn(
             &mut server,
             &core,

@@ -208,32 +208,6 @@ describe("queued messages after a turn settles", () => {
     expect(useChatStore.getState().drafts[KEY]).toContain("继续");
   });
 
-  /** A send that never becomes a turn reports no engine event, so the queue
-   *  has to keep moving on its own or the rest waits forever. */
-  it("keeps draining when the send itself fails", async () => {
-    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("spawn failed"));
-    useChatStore.setState((s) => ({
-      bySession: {
-        ...s.bySession,
-        [KEY]: {
-          ...s.bySession[KEY],
-          queue: [
-            { id: "q-1", text: "继续", images: [], queuedAt: 0 },
-            { id: "q-2", text: "再看一遍", images: [], queuedAt: 1 },
-          ],
-        },
-      },
-    }));
-
-    await settle("error");
-
-    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
-    expect(ipc.sendMessage).toHaveBeenLastCalledWith(
-      expect.objectContaining({ prompt: "再看一遍" }),
-    );
-    expect(queueOf()).toHaveLength(0);
-  });
-
   it("settles a rejected launch after Stop was not confirmed and keeps its queue paused", async () => {
     const store = useChatStore.getState;
     const draft = { engine: "codex", sessionId: null, workspacePath: WS };
@@ -292,7 +266,10 @@ describe("queued messages after a turn settles", () => {
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     const store = useChatStore.getState;
     const session = () => store().bySession[key];
-    const permission = () => store().active?.permission;
+    const permission = () => {
+      const { active, permission } = store();
+      return active && "permission" in active ? active.permission : permission;
+    };
     const send = vi.mocked(ipc.sendMessage);
     const nextTask = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 
@@ -410,6 +387,32 @@ describe("queued messages after a turn settles", () => {
       }
       await expectSent(next.text, null);
     });
+  });
+
+  /** A send that never becomes a turn reports no engine event, so the queue
+   *  has to keep moving on its own or the rest waits forever. */
+  it("keeps draining when the send itself fails", async () => {
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce(new Error("spawn failed"));
+    useChatStore.setState((s) => ({
+      bySession: {
+        ...s.bySession,
+        [KEY]: {
+          ...s.bySession[KEY],
+          queue: [
+            { id: "q-1", text: "继续", images: [], queuedAt: 0 },
+            { id: "q-2", text: "再看一遍", images: [], queuedAt: 1 },
+          ],
+        },
+      },
+    }));
+
+    await settle("error");
+
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(ipc.sendMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({ prompt: "再看一遍" }),
+    );
+    expect(queueOf()).toHaveLength(0);
   });
 });
 

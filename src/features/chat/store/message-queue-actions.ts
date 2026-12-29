@@ -1,11 +1,11 @@
-import { newId } from "@/lib/id";
 import { startingSteer, waitingSteers } from "./codex-steering";
+import { newId } from "@/lib/id";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
-import { EMPTY_SESSION, patchSession, type QueuedMessage } from "./stream";
+import { EMPTY_SESSION, patchSession, resolveSessionProvider, type QueuedMessage } from "./stream";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import i18n from "@/lib/i18n";
-import { effectivePermission, restoreCodexPermission, tabPermission } from "./permissions";
+import { effectivePermission } from "./permissions";
 import type { SendPrompt } from "./message-send";
 
 /** 会话 key：调用方给了目标就用它，否则回退到当前激活会话。
@@ -25,11 +25,24 @@ export function resolveKey(key: string | undefined, active: ActiveSession | null
   return key ?? keyOfTarget(null, active);
 }
 
-
 export type QueueSource = NonNullable<QueuedMessage["source"]>;
-export type Launch = { pluginKey?: string; target: ActiveSession; discarded: boolean; revoked?: boolean; cancel?: () => void };
+export interface QueueLaunch {
+  item: QueuedMessage;
+  source: QueueSource;
+  valid: boolean;
+  ready: () => boolean;
+  check: () => boolean;
+}
 
-export function createQueueState({ get, set }: MessagingDeps) {
+export type Launch = {
+  pluginKey?: string;
+  target: ActiveSession;
+  discarded: boolean;
+  revoked?: boolean;
+  cancel?: () => void;
+};
+
+export function createQueueState({ get, set, queuePermissions }: MessagingDeps) {
   const launches = new Set<Launch>();
   const origins = new WeakMap<object, NonNullable<QueuedMessage["source"]>>();
   const preparing = new Map<string, QueuedMessage>();
@@ -54,17 +67,18 @@ export function createQueueState({ get, set }: MessagingDeps) {
       paused = true;
       return { ...item, manualOnly: true };
     });
-    if (paused) patchSession(set, key, { queue });
+    if (paused) patchSession(set, key, { queue, error: i18n.t("chat.queuePaused") });
   }
 
   function sourcePermissions(tab: ActiveSession) {
     const { permission } = get();
-    const visible = tabPermission(tab.engine, tab, permission);
-    // A deleted permission record cannot authorize full access from an old tab.
-    const fallback = tab.engine === "codex" && tab.sessionId && visible === "bypass"
-      ? { ...tab, permission: "auto" as const } : tab;
-    const saved = tabPermission(tab.engine, restoreCodexPermission(fallback), permission);
-    return { visible, saved };
+    return queuePermissions?.(tab, permission) ?? { visible: permission, saved: permission };
+  }
+
+  function providerOf(tab: ActiveSession) {
+    const state = get();
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    return resolveSessionProvider(tab, state.bySession[key], state.providers[tab.engine]) ?? null;
   }
 
   function origin(tab: ActiveSession) {
@@ -74,7 +88,10 @@ export function createQueueState({ get, set }: MessagingDeps) {
     // window and require both selections to agree on full access.
     const { visible, saved } = sourcePermissions(tab);
     const selected = visible === "manual" || saved === "bypass" ? visible : saved;
-    return { engine, workspacePath, permission: effectivePermission(state.engines, engine, selected) };
+    return {
+      engine, workspacePath, provider: providerOf(tab),
+      permission: effectivePermission(state.engines, engine, selected),
+    };
   }
 
   function sourceTab(key: string, source?: QueuedMessage["source"]) {
@@ -84,6 +101,7 @@ export function createQueueState({ get, set }: MessagingDeps) {
       ? candidates.find(t => t.engine === source.engine && t.workspacePath === source.workspacePath)
       : candidates.length === 1 ? candidates[0] : undefined;
     if (!tab || !source) return tab;
+    if (source.provider !== undefined && providerOf(tab) !== source.provider) return;
     const { visible, saved } = sourcePermissions(tab);
     return saved === visible && effectivePermission(state.engines, tab.engine, saved) === source.permission
       ? tab : undefined;
@@ -99,9 +117,10 @@ export function createDrainQueue({ get, set }: MessagingDeps, sendPrompt: SendPr
   /** After a turn ends, send the oldest queued message for that session. */
   return function drainQueue(key: string, confirmedItem?: QueuedMessage) {
     const s = get();
+    if (s.bySession[key]?.pendingSteers?.length && !confirmedItem) return false;
     const session = s.bySession[key];
     if (!session || session.streaming || session.interrupted || !session.queue.length || preparing.has(key)) return false;
-    if ((session.pendingSteers?.length || session.deliveryUncertain) && !confirmedItem) return false;
+    if (session.deliveryUncertain && !confirmedItem) return false;
     const [head, ...rest] = session.queue;
     if ((head.manualOnly && head !== confirmedItem) || head.blocked) return false;
     const tab = sourceTab(key, head.source);
@@ -109,56 +128,51 @@ export function createDrainQueue({ get, set }: MessagingDeps, sendPrompt: SendPr
       patchSession(set, key, { queue: [{ ...head, manualOnly: true }, ...rest], error: i18n.t("chat.queuePaused") });
       return false;
     }
+    if (head.editText !== undefined) {
+      patchSession(set, key, { queue: [{ ...head, waitingForEdit: true }, ...rest] });
+      return false;
+    }
     preparing.set(key, head);
-    const launch = { item: head, valid: true, source: head.source ?? origin(tab) };
+    const launch: QueueLaunch = {
+      item: head, valid: true, source: head.source ?? origin(tab),
+      check: () => launch.valid && !!sourceTab(key, launch.source),
+      ready: () => {
+        const current = get().bySession[key];
+        if (preparing.get(key) !== head) return false;
+        preparing.delete(key);
+        if (!current || current.streaming || current.interrupted || current.queue[0] !== head) {
+          if (current && current.queue[0] !== head) void drainQueue(key);
+          return false;
+        }
+        if (launch.check()) return true;
+        patchSession(set, key, { queue: [{ ...head, manualOnly: true }, ...current.queue.slice(1)], error: i18n.t("chat.queuePaused") });
+        return false;
+      },
+    };
     checkingQueue.set(key, launch);
     return sendPrompt(tab, head.text, head.images, {
       computerUse: head.computerUse,
-    }, launch).finally(() => {
+      queueLaunch: launch,
+    }).catch(error => {
+      const session = get().bySession[key];
+      if (session?.queue[0] === head) patchSession(set, key, {
+        error: String(error), queue: [{ ...head, manualOnly: true }, ...session.queue.slice(1)],
+      });
+      return false;
+    }).finally(() => {
+      if (preparing.get(key) === head) preparing.delete(key);
       if (checkingQueue.get(key) === launch) checkingQueue.delete(key);
     });
-  }
+  };
 }
 
-export function createQueueActions(
-  { get, set }: MessagingDeps,
-  state: QueueState,
+function createQueueEdits(
+  { get, set }: Pick<MessagingDeps, "get" | "set">,
   drainQueue: ReturnType<typeof createDrainQueue>,
-  stopTurn: (key: string, confirm: boolean, source?: QueueSource) => Promise<string | null>,
-): Pick<ChatStore, "queueMessage" | "removeQueued" | "moveQueued" | "clearQueue" | "sendQueuedNow"> {
-  const { origin, sourceTab, pendingStop, preparing } = state;
+): Pick<
+  ChatStore, "removeQueued" | "moveQueued" | "clearQueue"
+> {
   return {
-    queueMessage: (text, images, options, target) => {
-      const session = target === undefined ? get().active : target;
-      if (!session || (!text.trim() && images.length === 0)) return;
-      const key = sessionKey(
-        session.engine,
-        session.sessionId,
-        session.workspacePath,
-      );
-      set((s) => {
-        const prev = s.bySession[key] ?? EMPTY_SESSION;
-        const tab = s.openTabs.find(candidate =>
-          sameTab(candidate, session.engine, session.sessionId, session.workspacePath)) ?? session;
-        const item: QueuedMessage = {
-          id: newId(), text, images, source: origin(tab), queuedAt: Date.now(),
-          computerUse: options?.computerUse === true,
-        };
-        const owner = options?.steerOnReady && !item.computerUse && sourceTab(key, item.source)
-          ? startingSteer(s, key, tab, text) : null;
-        return {
-          bySession: {
-            ...s.bySession,
-            [key]: {
-              ...prev,
-              queue: [...prev.queue, item],
-              ...(owner && { codexSteer: { ...owner, waiting: [...(owner.waiting ?? []), item] } }),
-            },
-          },
-        };
-      });
-    },
-
     removeQueued: (id, key) => {
       const target = resolveKey(key, get().active);
       const session = get().bySession[target];
@@ -168,7 +182,7 @@ export function createQueueActions(
         queue: session.queue.filter(item => item.id !== id),
         ...(head?.id === id && head.blocked ? { error: null } : {}),
       });
-      if (head?.id === id && (head.blocked || head.manualOnly) && !session.interrupted) drainQueue(target);
+      if (head?.id === id && (head.blocked || head.manualOnly || head.waitingForEdit) && !session.interrupted) drainQueue(target);
     },
     /** Reorder one queued message a single step. The card paints newest
      *  first, so "up" walks the row toward the end of the send order (sent
@@ -215,6 +229,52 @@ export function createQueueActions(
         };
       });
     },
+  };
+}
+
+export function createQueueActions(
+  { get, set }: MessagingDeps,
+  state: QueueState,
+  drainQueue: ReturnType<typeof createDrainQueue>,
+  stopTurn: (key: string, confirm: boolean, source?: QueueSource) => Promise<string | null>,
+): Pick<ChatStore, "queueMessage" | "sendQueuedNow"> & ReturnType<typeof createQueueEdits> {
+  const { origin, sourceTab, pendingStop, preparing } = state;
+  return {
+    queueMessage: (text, images, options, target) => {
+      const session = target === undefined ? get().active : target;
+      if (!session || (!text.trim() && images.length === 0)) return;
+      const key = sessionKey(
+        session.engine,
+        session.sessionId,
+        session.workspacePath,
+      );
+      set((s) => {
+        const tab = s.openTabs.find(candidate =>
+          sameTab(candidate, session.engine, session.sessionId, session.workspacePath)) ?? session;
+        const item: QueuedMessage = {
+          id: newId(), text, images, source: origin(tab), queuedAt: Date.now(),
+          computerUse: options?.computerUse === true,
+        };
+        const prev = s.bySession[key] ?? EMPTY_SESSION;
+        const owner = options?.steerOnReady && !item.computerUse && sourceTab(key, item.source)
+          ? startingSteer(s, key, tab, text) : null;
+        return {
+          bySession: {
+            ...s.bySession,
+            [key]: {
+              ...prev,
+              queue: [
+                ...prev.queue,
+                item,
+              ],
+              ...(owner && { codexSteer: { ...owner, waiting: [...(owner.waiting ?? []), item] } }),
+            },
+          },
+        };
+      });
+    },
+
+    ...createQueueEdits({ get, set }, drainQueue),
 
     /** Jump the queue with one message. An engine takes one prompt at a time,
      *  so "now" means stopping the turn in flight; the row moves to the head
@@ -226,7 +286,7 @@ export function createQueueActions(
       if (!targetKey || pendingStop(targetKey)) return false;
       const session = get().bySession[targetKey];
       const selected = session?.queue.find(entry => entry.id === id);
-      if (!selected || !session) return false;
+      if (!selected || !session || selected.editText !== undefined) return false;
       const tab = sourceTab(targetKey, selected.source);
       if (!tab) {
         patchSession(set, targetKey, { error: i18n.t("chat.queuePaused") });
@@ -254,7 +314,7 @@ export function createQueueActions(
             [targetKey]: {
               ...prev,
               queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
-              interrupted: false,
+              interrupted: false, deliveryUncertain: false,
             },
           },
         };

@@ -14,11 +14,14 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
  */
 
 export interface QueuedMessage {
-  source?: { engine: string; workspacePath: string; permission: string };
+  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null };
   manualOnly?: boolean;
   blocked?: boolean;
   id: string;
   text: string;
+  /** An unsaved edit holds its place when the previous reply ends. */
+  editText?: string;
+  waitingForEdit?: boolean;
   images: string[];
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
@@ -79,11 +82,11 @@ export interface SessionState {
    *  start a turn with it even when it is the only name a session has left
    *  (see resolveLaunchModel, #1554). */
   reportedModel?: string | null;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Omit<ActiveSession, "engine" | "sessionId" | "workspacePath">;
   activeEffort?: string | null;
   /** A choice made while the current turn was running, consumed by the next send. */
   nextEffort?: string;
-  /** Keep the selections with a pending first turn or its restored composer. */
-  closedDraft?: Pick<ActiveSession, "permission" | "model" | "effort" | "provider">;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Local request order handles reversed ACKs. Commit order guards older scans. */
@@ -130,6 +133,8 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  failedQueue?: QueuedMessage[];
+  retryComposer?: boolean;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;

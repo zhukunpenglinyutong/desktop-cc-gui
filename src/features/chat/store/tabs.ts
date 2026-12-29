@@ -17,7 +17,7 @@ import {
   resolveSessionProvider,
   settledRuns,
 } from "./stream";
-import { effectivePermission, rememberCodexPermission, tabPermission } from "./permissions";
+import { effectivePermission, rememberCodexPermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
@@ -241,14 +241,14 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
-        const closedDraft = current.queue.length ||
+        const closedDraft = current.queue.length || current.failedQueue?.length ||
           s.drafts[cached] || !isEmptyAttachments(s.composerAttachments[cached])
           ? current.closedDraft : undefined;
-        if (cards.length || current.queue.length || closedDraft) {
+        if (cards.length || current.queue.length || current.failedQueue?.length || closedDraft) {
           bySession[cached] = {
             ...EMPTY_SESSION, messages: cards, historyEvicted: true, closedDraft,
             settledRunIds: current.settledRunIds,
-            queue: current.queue, interrupted: current.interrupted,
+            queue: current.queue, failedQueue: current.failedQueue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
             activeProvider: current.activeProvider, providerChoice: current.providerChoice,
@@ -355,7 +355,7 @@ function pendingSelection(state: ChatStore, engine: string, workspacePath: strin
   if (engine !== "codex") return;
   const key = sessionKey(engine, null, workspacePath);
   const pending = state.bySession[key];
-  if (pending?.streaming || pending?.queue.length ||
+  if (pending?.streaming || pending?.queue.length || pending?.failedQueue?.length ||
       state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key])) {
     return pending?.closedDraft;
   }
@@ -393,8 +393,8 @@ function openPendingTab(
     : existing) : {
     engine,
     sessionId: null,
-    workspacePath,
     ...pendingSelection(s, engine, workspacePath),
+    workspacePath,
     ...(empty && selectedModel ? { model: selectedModel } : {}),
   };
   const openTabs = existing ? s.openTabs.map(item => item === existing ? tab : item) : [...s.openTabs, tab];
@@ -637,7 +637,8 @@ function createSetEngineAction(
       const source = sessionKey(beforeActive.engine, null, workspace);
       const target = sessionKey(engine, null, workspace);
       const original = before.bySession[source];
-      if (original?.queue.length || before.bySession[target]?.queue.length ||
+      if (original?.failedQueue?.length || before.bySession[target]?.failedQueue?.length ||
+          original?.queue.length || before.bySession[target]?.queue.length ||
           before.bySession[target]?.streaming || before.drafts[target] ||
           !isEmptyAttachments(before.composerAttachments[target])) {
         if (original?.queue.length) {
@@ -696,13 +697,11 @@ export function createTabActions(
     const queue = current.queue.map(item =>
       !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
     );
-    const closed = s.openTabs[idx];
+    const { engine: _engine, sessionId: _session, workspacePath: _workspace, ...selection } = s.openTabs[idx];
     const closedDraft = engine === "codex" && !sessionId &&
-      (current.streaming || current.queue.length ||
+      (current.streaming || current.queue.length || current.failedQueue?.length ||
         s.drafts[key] || !isEmptyAttachments(s.composerAttachments[key]))
-      ? { permission: tabPermission(engine, closed, s.permission), model: closed.model,
-          effort: closed.effort, provider: closed.provider }
-      : undefined;
+      ? selection : undefined;
     set({ openTabs, ...((queue.length || closedDraft || current.closedDraft) && {
       bySession: { ...s.bySession, [key]: { ...current, queue, closedDraft } },
     }) });

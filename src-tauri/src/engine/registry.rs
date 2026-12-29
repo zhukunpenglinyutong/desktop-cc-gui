@@ -95,7 +95,7 @@ pub(crate) struct FollowupRequest {
 #[derive(Default)]
 pub struct ProcessRegistry(
     pub Mutex<HashMap<String, ChildEntry>>,
-    Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
+    replies::RpcState,
     /// native session id -> settled-but-parked run waiting for a background
     /// task's self-started follow-up turn.
     Mutex<HashMap<String, ParkedTurn>>,
@@ -104,7 +104,6 @@ pub struct ProcessRegistry(
     /// CodeBuddy children between turns, excluded from active-run accounting.
     pub(crate) Mutex<HashMap<String, super::codebuddy::IdleProcess>>,
     pub(crate) Mutex<HashMap<String, tokio::sync::mpsc::Sender<ToolPermissionDecision>>>,
-    super::codex_app::steering::ActiveTurns,
 );
 
 pub(crate) struct ToolPermissionDecision {
@@ -127,10 +126,6 @@ pub(crate) fn active_run_count(map: &HashMap<String, ChildEntry>) -> usize {
 /// Two concurrent runs of one session must never evict each other's entries:
 /// an evicted child leaks (no key routes an interrupt to it).
 impl ProcessRegistry {
-    pub(super) fn codex_turns(&self) -> &super::codex_app::steering::ActiveTurns {
-        &self.6
-    }
-
     /// Clone the entry registered under `key` (run id or session id).
     pub(crate) fn get(&self, key: &str) -> Option<ChildEntry> {
         self.0.lock().ok().and_then(|map| map.get(key).cloned())

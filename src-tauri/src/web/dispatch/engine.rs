@@ -71,8 +71,8 @@ routes! {
 
     // engine
     send_message(a: SendMessageArgs) =>
-        ser(crate::engine::send_message(
-            app.state(),
+        ser(crate::engine::send_remote_message(
+            &app.state(),
             a.engine,
             a.workspace_path,
             a.session_id,

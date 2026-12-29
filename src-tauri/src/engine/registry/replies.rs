@@ -1,7 +1,20 @@
 use super::*;
 
 use tokio::io::AsyncWriteExt;
+
+#[derive(Default)]
+pub(super) struct RpcState {
+    pending: Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
+    turns: crate::engine::codex_app::steering::ActiveTurns,
+}
+
 impl ProcessRegistry {
+    pub(in crate::engine) fn codex_turns(
+        &self,
+    ) -> &crate::engine::codex_app::steering::ActiveTurns {
+        &self.1.turns
+    }
+
     /// 注册答题命令需要等待的 JSON-RPC 回复，并按运行 id 隔离 app-server 连接。
     pub(crate) fn register_pending_rpc_reply(
         &self,
@@ -11,6 +24,7 @@ impl ProcessRegistry {
         let (sender, receiver) = oneshot::channel();
         let mut pending = self
             .1
+            .pending
             .lock()
             .map_err(|_| "pending RPC reply state is poisoned".to_string())?;
         let key = (run_id.to_string(), request_id.to_string());
@@ -29,7 +43,7 @@ impl ProcessRegistry {
         result: Result<Value, String>,
     ) -> bool {
         let sender =
-            self.1.lock().ok().and_then(|mut pending| {
+            self.1.pending.lock().ok().and_then(|mut pending| {
                 pending.remove(&(run_id.to_string(), request_id.to_string()))
             });
         match sender {
@@ -40,14 +54,14 @@ impl ProcessRegistry {
 
     /// 移除写入失败或等待超时的答题请求。
     pub(crate) fn remove_pending_rpc_reply(&self, run_id: &str, request_id: &str) {
-        if let Ok(mut pending) = self.1.lock() {
+        if let Ok(mut pending) = self.1.pending.lock() {
             pending.remove(&(run_id.to_string(), request_id.to_string()));
         }
     }
 
     /// app-server 回合在回复前结束时，唤醒仍在等待的答题命令。
     pub(crate) fn settle_pending_rpc_replies(&self, run_id: &str) {
-        let pending = match self.1.lock() {
+        let pending = match self.1.pending.lock() {
             Ok(mut pending) => {
                 let keys: Vec<_> = pending
                     .keys()

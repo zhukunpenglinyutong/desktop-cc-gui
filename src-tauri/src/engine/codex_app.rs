@@ -131,7 +131,6 @@ enum Handled {
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
-    persistent: bool,
     /// Item id whose text already streamed as deltas. A completed
     /// `agentMessage` repeats that text in full, and a `message` row appends as
     /// a settled snapshot (the UI collapses the live row first), so replaying
@@ -144,6 +143,8 @@ struct TurnView {
     /// answers. Sub-agents the turn spawns are threads of their own on the
     /// same app-server; see [`notifications::is_foreign_thread`].
     thread_id: Option<String>,
+    desktop: bool,
+    persistent: bool,
     /// Present only after the server confirms the manual chat policy.
     approvals: Option<approvals::Approvals>,
     /// Agent thread ids that already have a sub-agent row this turn, so a
@@ -247,6 +248,7 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
 /// reports either the engine's error or its own Done.
 pub(super) async fn run_app_server_turn(
     core: TurnCore,
+    input: super::ChatInput,
     req: SendRequest,
     built: BuiltCommand,
     killed: Arc<AtomicBool>,
@@ -254,6 +256,7 @@ pub(super) async fn run_app_server_turn(
 ) {
     let mut state = TurnState::new(req.session_id.clone());
     let mut view = TurnView::default();
+    view.desktop = matches!(input, super::ChatInput::Desktop);
     view.plan_mode = req.permission.as_deref() == Some("plan");
     view.workspace = req.workspace.to_string_lossy().into_owned();
     let preassigned_session_id = req.session_id.clone();
@@ -425,7 +428,7 @@ async fn handshake_and_turn(
     else {
         return Ok(());
     };
-    let _steering = if view.persistent && decision.is_none() {
+    let _steering = if view.desktop && view.persistent && decision.is_none() {
         steering::open(core, state, req, &started, server, killed)
     } else {
         None

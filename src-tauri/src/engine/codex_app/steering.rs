@@ -118,13 +118,7 @@ pub(super) fn open<'a>(
         run_id: &core.run_id,
         target,
     };
-    state.push(
-        &core.sink,
-        &core.run_id,
-        &core.engine_id,
-        "codex_steer_ready",
-        json!(turn_id),
-    );
+    state.push(core, "codex_steer_ready", json!(turn_id));
     Some(lease)
 }
 

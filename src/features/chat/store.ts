@@ -5,7 +5,7 @@ import { getSelectedBot } from "@/features/bots/selected-bot";
 import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
 import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
-import { readPermissionPref, watchCodexPermissions } from "./store/permissions";
+import { readPermissionPref, queuePermissions, watchCodexPermissions } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
@@ -182,14 +182,15 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, onQueueSelection, onPermissionTransition, cancelPreparing, ...messagingActions } =
+  const { drainQueue, markUnseenIfBackground, onQueueSelection, ...messagingActions } =
     createMessagingActions({
       set,
+      queuePermissions,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
-  eventTeardowns.push(api.subscribe(onQueueSelection));
+  const { onPermissionTransition, cancelPreparing, ...messages } = messagingActions;
   eventTeardowns.push(watchCodexPermissions(set, onPermissionTransition));
   const sessionActions = createSessionActions({
     set,
@@ -217,6 +218,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     stampActiveTab,
   });
   const composerActions = createComposerActions({ set });
+  eventTeardowns.push(api.subscribe(onQueueSelection));
 
   return {
     ...initialChatState(set),
@@ -225,7 +227,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions,
     ...preferenceActions,
     ...composerActions,
-    ...messagingActions,
+    ...messages,
   };
 });
 
