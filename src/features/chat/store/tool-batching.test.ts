@@ -357,7 +357,7 @@ describe("ordered tool batches", () => {
     flushPendingStreams(deps.set);
     const session = store.getState().bySession[KEY];
     expect(session.messages.map(({ role, text }) => [role, text])).toEqual([
-      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "between"], ["assistant", "after"],
+      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "betweenafter"],
     ]);
     expect(session.messages.every((message) => !message.live)).toBe(true);
     expect(session.messages[2]).toMatchObject({ args: { path: "file" }, result: "ok" });
@@ -491,10 +491,29 @@ describe("ordered tool batches", () => {
     expect(runRouting.get("new-run")).toBe(KEY);
   });
 
-  it("still drains pending text and settles live rows for an unmatched patch", () => {
+  it("keeps a fenced tree and the following heading together across late tool results", () => {
+    const { store, deps } = setup();
+    const start = "## Design tree\n\n```text\n├── Retrieval\n│   ├── Embedding runtime\n";
+    const end = "│   └── Supported modalities\n└── UI\n```\n\n# Round 1";
+    const result = tool("Agent", { patch: true, toolCallId: "agent", result: "done" });
+    handleEngineEvents([tool("Agent", { toolCallId: "agent" }), event("delta", start), result], deps);
+    handleEngineEvents([result, event("delta", end), result], deps);
+    handleEngineEvents([result, tool("Read")], deps);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([
+      { role: "tool", result: "done" },
+      { role: "assistant", text: start + end, live: false },
+      { role: "tool", text: "Read" },
+    ]);
+  });
+
+  it("drains pending text without ending the live segment for an unmatched patch", () => {
     const { store, deps } = setup();
     handleEngineEvents([event("delta", "visible"), tool("Missing", { patch: true, args: {} })], deps);
-    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: false }]);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: true }]);
     expect(drainPending(KEY)).toBeNull();
+    handleEngineEvents([event("delta", " continuation"), event("done", { usage: null })], deps);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([
+      { role: "assistant", text: "visible continuation", live: false },
+    ]);
   });
 });

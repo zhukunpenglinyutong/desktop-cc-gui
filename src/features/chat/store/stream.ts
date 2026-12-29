@@ -616,8 +616,8 @@ function publishInteractions(prev: SessionState, messages: Message[]) {
   }
 }
 
-/** Flush and settle preceding stream chunks first, so even a single tool
- * between two deltas keeps its own chronological position. */
+/** Flush preceding chunks in event order. Only a new tool row ends the
+ * segment. Late updates to earlier calls must not split live Markdown. */
 export function appendToolMessages<T extends BySessionSlice>(
   set: SetFn<T>,
   key: string,
@@ -639,13 +639,24 @@ export function appendToolMessages<T extends BySessionSlice>(
     };
     const prefix = toolPrefixes.get(messages);
     const settled = prefix?.settled ?? 0;
+    // A patch can continue only the live tail. Replaced history may also
+    // contain stale live flags before a tool row, which still need clearing.
+    const hasStarts = tools.some((tool) => !tool.patch);
+    let settleEnd = messages.length;
+    if (!hasStarts) {
+      while (settleEnd > settled) {
+        const row = messages[settleEnd - 1];
+        if (!row.live || (row.role !== "assistant" && row.role !== "thinking")) break;
+        settleEnd--;
+      }
+    }
     const patches = tools.some((tool) => tool.patch)
       ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0) : undefined;
     // Settle and index in one pass, reusing the private copy made when a
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = patches?.start ?? settled; i < messages.length; i++) {
       const message = messages[i];
-      if (i >= settled && message.live) {
+      if (i >= settled && i < settleEnd && message.live) {
         if (message.role === "question" || message.role === "grant") interactionsIntact = false;
         writable();
         messages[i] = { ...message, live: false };
@@ -691,9 +702,11 @@ export function appendToolMessages<T extends BySessionSlice>(
       }
     }
     // The verified sequence prefix never extends beyond the settled rows.
+    // The next mixed batch must scan the live tail even for id-only patches.
+    const settledCount = hasStarts ? messages.length : settleEnd;
     toolPrefixes.set(messages, {
-      settled: messages.length,
-      ordered: patches ? (patches.ordered ? messages.length : 0) : prefix?.ordered ?? 0,
+      settled: settledCount,
+      ordered: patches ? (patches.ordered ? settledCount : 0) : prefix?.ordered ?? 0,
     });
     if (messages === prev.messages && !receipts) return s;
     // A legacy tied seq can patch more than the matching tool row.
