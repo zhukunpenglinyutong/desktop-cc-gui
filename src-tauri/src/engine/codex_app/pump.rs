@@ -98,9 +98,19 @@ impl AppServer {
 
     /// Send a request and return the id key its reply will carry.
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<String, String> {
+        self.request_checked(method, params, None).await
+    }
+
+    pub(super) async fn request_checked(
+        &mut self,
+        method: &str,
+        params: Value,
+        killed: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
-        self.write(&jsonrpc_request(id, method, params)).await?;
+        self.write_checked(&jsonrpc_request(id, method, params), killed)
+            .await?;
         Ok(id.to_string())
     }
 

@@ -259,23 +259,56 @@ fn effort_and_fast_tier_pass_through() {
 }
 
 #[test]
-fn exec_resume_disables_saved_fast_only_on_explicit_opt_out() {
-    for (session, tier, disabled) in [
-        (Some("thread"), Some("default"), true),
-        (Some("thread"), Some("priority"), false),
-        (Some("thread"), None, false),
-        (None, Some("default"), false),
+fn app_server_resumes_never_set_a_process_tier_before_validation() {
+    for tier in ["priority", "default", "invalid"] {
+        let req = SendRequest {
+            session_id: Some("thread".into()),
+            service_tier: Some(tier.into()),
+            ..base_req()
+        };
+        let built = CodexEngine.host_command(&req, "fake-bin");
+        if tier == "invalid" {
+            assert!(built.is_err());
+        } else {
+            assert!(!overrides(&built.unwrap().command).contains_key("service_tier"));
+        }
+    }
+}
+
+#[test]
+fn wsl_uses_app_server_only_to_enable_fast_on_resume() {
+    for (session, tier, server, disabled) in [
+        (Some("thread"), Some("default"), false, true),
+        (Some("thread"), Some("priority"), true, false),
+        (Some("thread"), None, false, false),
+        (None, Some("default"), false, false),
+        (None, Some("priority"), false, false),
+        (None, None, false, false),
     ] {
         let req = SendRequest {
+            wsl: true,
             session_id: session.map(str::to_owned),
             service_tier: tier.map(str::to_owned),
             ..base_req()
         };
         let built = CodexEngine.build_command(&req, "fake-bin").unwrap();
+        let args: Vec<_> = built.command.as_std().get_args().collect();
+        assert_eq!(args.iter().any(|a| *a == "app-server"), server);
+        assert_eq!(args.iter().any(|a| *a == "exec"), !server);
+        assert_eq!(built.keep_stdin_open, server);
+        assert_eq!(built.stdin_payload.is_none(), server);
+        if server {
+            assert!(args
+                .iter()
+                .any(|a| *a == "features.skill_mcp_dependency_install=false"));
+            assert!(args
+                .windows(2)
+                .any(|a| a[0] == "--disable" && a[1] == "default_mode_request_user_input"));
+        }
         let config = overrides(&built.command);
         assert_eq!(
             config.get("service_tier").and_then(toml::Value::as_str),
-            tier
+            if server { None } else { tier }
         );
         assert_eq!(
             config
@@ -285,6 +318,36 @@ fn exec_resume_disables_saved_fast_only_on_explicit_opt_out() {
             disabled.then_some(false),
             "{session:?} {tier:?}"
         );
+    }
+}
+
+#[test]
+fn wsl_priority_resumes_still_reject_host_only_capabilities() {
+    let req = SendRequest {
+        wsl: true,
+        session_id: Some("thread".into()),
+        service_tier: Some("priority".into()),
+        ..base_req()
+    };
+    for invalid in [
+        SendRequest {
+            permission: Some("plan".into()),
+            ..req.clone()
+        },
+        SendRequest {
+            permission: Some(super::super::codex_read_only::PERMISSION.into()),
+            ..req.clone()
+        },
+        SendRequest {
+            computer_use: Some(true),
+            ..req.clone()
+        },
+        SendRequest {
+            memory_bot: Some("bot".into()),
+            ..req
+        },
+    ] {
+        assert!(CodexEngine.build_command(&invalid, "fake-bin").is_err());
     }
 }
 

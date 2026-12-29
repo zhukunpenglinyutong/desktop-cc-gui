@@ -59,6 +59,7 @@ pub(super) async fn handshake_and_start(
         killed,
     };
     let manual = handshake.core.sink.is_chat()
+        && !req.wsl
         && req.permission.as_deref() == Some("manual")
         && !req.native_compact
         && decision.is_none();
@@ -68,7 +69,8 @@ pub(super) async fn handshake_and_start(
         .await?;
     let thread = handshake.open_thread(req, manual).await?;
     if req.native_compact && req.images.is_empty() {
-        return handshake.compact(thread.id, ack_timeout).await;
+        let tier = req.session_id.as_ref().and(req.service_tier.as_deref());
+        return handshake.compact(thread, tier, ack_timeout).await;
     }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
@@ -94,6 +96,8 @@ struct OpenThread {
     id: String,
     model: Option<String>,
     effort: Option<String>,
+    // An explicit null clears the tier. An absent field is unknown.
+    service_tier: Option<Value>,
 }
 
 impl Handshake<'_> {
@@ -190,6 +194,14 @@ impl Handshake<'_> {
             .map(str::to_string)
             .or_else(|| req.session_id.clone())
             .ok_or_else(|| format!("{method} returned no thread id"))?;
+        // WSL manual runs have no interactive permission grants. Do not
+        // submit input if the remote CLI did not honor the read-only sandbox.
+        if req.wsl
+            && req.permission.as_deref() == Some("manual")
+            && (result["sandbox"]["type"] != "readOnly" || result["approvalPolicy"] != "never")
+        {
+            return Err("CCGUI_CODEX_MANUAL_UNAVAILABLE: expected read-only and never".into());
+        }
         if manual {
             if result["approvalPolicy"] != "on-request"
                 || result["approvalsReviewer"] != "user"
@@ -261,7 +273,42 @@ impl Handshake<'_> {
             id: thread_id,
             model: thread_model,
             effort: reported_effort,
+            service_tier: result
+                .get("serviceTier")
+                .filter(|v| v.is_null() || v.is_string())
+                .cloned(),
         }
+    }
+
+    // Compaction has no turn/start. Once a settings write has gone out, wait
+    // briefly for its ack even on Stop so we can undo a confirmed write.
+    async fn set_compact_tier(
+        &mut self,
+        id: &str,
+        tier: &Value,
+        restore: bool,
+    ) -> Result<(), String> {
+        let method = "thread/settings/update";
+        let key = self
+            .server
+            .request_checked(
+                method,
+                json!({"threadId": id, "serviceTier": tier}),
+                (!restore).then_some(self.killed),
+            )
+            .await?;
+        self.server
+            .pump(
+                method,
+                Expect::Reply(&key),
+                Instant::now() + super::INTERRUPT_SETTLE_TIMEOUT,
+                &AtomicBool::new(false),
+                None,
+                (self.core, self.state, self.view),
+            )
+            .await?
+            .ok_or("Codex closed before confirming the compaction tier")?;
+        Ok(())
     }
 
     // Host-initiated compaction is a thread command, not a turn: the CLI
@@ -273,29 +320,56 @@ impl Handshake<'_> {
     // can learn the turn id from `turn/started`, including during Stop.
     async fn compact(
         &mut self,
-        thread_id: String,
+        thread: OpenThread,
+        tier: Option<&str>,
         ack_timeout: Option<Duration>,
     ) -> Result<Option<TurnStarted>, String> {
-        let key = self
-            .server
-            .request("thread/compact/start", json!({ "threadId": thread_id }))
-            .await?;
+        let change =
+            tier.filter(|t| thread.service_tier.as_ref().and_then(Value::as_str) != Some(*t));
+        if let Some(tier) = change {
+            self.set_compact_tier(&thread.id, &json!(tier), false)
+                .await?;
+        }
         let mut started = TurnStarted {
-            thread_id,
+            thread_id: thread.id,
             turn_id: None,
         };
-        let acknowledged = self
+        let method = "thread/compact/start";
+        let request = self
             .server
-            .pump(
-                "thread/compact/start",
-                Expect::Reply(&key),
-                ack_timeout.map(|limit| Instant::now() + limit),
-                self.killed,
-                Some(&mut started),
-                (self.core, self.state, self.view),
+            .request_checked(
+                method,
+                json!({"threadId": started.thread_id}),
+                Some(self.killed),
             )
-            .await?;
-        Ok(acknowledged.map(|_| started))
+            .await;
+        let sent = request.is_ok();
+        let reply = match request {
+            Err(error) => Err(error),
+            Ok(key) => {
+                self.server
+                    .pump(
+                        method,
+                        Expect::Reply(&key),
+                        ack_timeout.map(|limit| Instant::now() + limit),
+                        self.killed,
+                        Some(&mut started),
+                        (self.core, self.state, self.view),
+                    )
+                    .await
+            }
+        };
+        // Never roll back a possible live turn on disconnect or a lost ack.
+        if let (Err(error), Some(_), Some(previous)) = (&reply, change, &thread.service_tier) {
+            if started.turn_id.is_none()
+                && ((!sent && error == super::CANCELLED) || error.starts_with("rpc:"))
+            {
+                self.set_compact_tier(&started.thread_id, previous, true)
+                    .await
+                    .map_err(|undo| format!("{error} (failed to restore Codex tier: {undo})"))?;
+            }
+        }
+        Ok(reply?.map(|_| started))
     }
 
     async fn start_turn(
@@ -304,7 +378,10 @@ impl Handshake<'_> {
         turn_params: Value,
         ack_timeout: Option<Duration>,
     ) -> Result<Option<TurnStarted>, String> {
-        let key = self.server.request("turn/start", turn_params).await?;
+        let key = self
+            .server
+            .request_checked("turn/start", turn_params, Some(self.killed))
+            .await?;
         // A fast turn can be over before its own acknowledgement is read, so an
         // ended pump here is a settled turn and not a missing reply.
         let Some(result) = self
@@ -379,7 +456,10 @@ impl Handshake<'_> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, String> {
-        let key = self.server.request(method, params).await?;
+        let key = self
+            .server
+            .request_checked(method, params, Some(self.killed))
+            .await?;
         self.server
             .pump(
                 method,
@@ -414,9 +494,9 @@ fn thread_params(req: &SendRequest, manual: bool) -> (&'static str, Value) {
     if let Some(model) = req.model.as_deref() {
         params["model"] = json!(model);
     }
-    // Codex 0.180 恢复会话时，已保存的档位优先于进程的 -c service_tier。
-    // 显式关闭 Fast 也要传 "default"，仅在跟随 CLI 时省略该字段。
-    if let Some(tier) = req.service_tier.as_deref() {
+    // thread/resume persists this override even when plan verification or
+    // the provider check subsequently rejects the proposed turn.
+    if let (None, Some(tier)) = (&req.session_id, &req.service_tier) {
         params["serviceTier"] = json!(tier);
     }
     if !codex_read_only::requested(req) {
@@ -443,6 +523,9 @@ fn turn_params(
     let thread_model = &thread.model;
     let reported_effort = &thread.effort;
     let mut turn_params = json!({ "threadId": thread_id, "input": turn_input(req) });
+    if let (Some(_), Some(tier)) = (&req.session_id, &req.service_tier) {
+        turn_params["serviceTier"] = json!(tier);
+    }
     if codex_read_only::requested(req) {
         turn_params["approvalPolicy"] = json!("never");
         turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
@@ -526,8 +609,15 @@ pub(super) fn sandbox_for(permission: Option<&str>) -> &'static str {
 /// the exec transport's `-i` argument is.
 fn turn_input(req: &SendRequest) -> Vec<Value> {
     let mut input = vec![json!({ "type": "text", "text": req.prompt })];
+    // The distro CLI resolves relative paths in its own cwd. Joining them
+    // on a Windows host would introduce Windows separators into Linux paths.
+    let workspace = if req.wsl {
+        std::path::Path::new("")
+    } else {
+        &req.workspace
+    };
     for raw in &req.images {
-        if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {
+        if let Some(path) = images::absolutize_image_path(raw, workspace) {
             input.push(json!({ "type": "localImage", "path": path.to_string_lossy() }));
         }
     }
