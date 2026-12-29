@@ -18,12 +18,14 @@ window.matchMedia = (query: string) => query === "(prefers-reduced-motion: reduc
 
 const statusKey = "plugin:github-tasks:pr-status";
 worktreeBadgeStore.registerSource(statusKey, {});
+worktreeBadgeStore.set(statusKey, "ws-review", { label: "待审查", tone: "blue" });
 worktreeBadgeStore.set(statusKey, "ws-wt-1", { label: "待修复", tone: "yellow" });
 worktreeBadgeStore.set(statusKey, "ws-wt-2", { label: "待复审·7d", tone: "rose" });
 worktreeBadgeStore.registerSource("other", {});
 worktreeBadgeStore.set("other", "ws-wt-2", { label: "TASK", tone: "cyan" });
 ipc.gitWorktreeList = async () => [
   { path: "/repo", branch: "main", head: "abc", isMain: true, locked: false, prunable: false },
+  { path: "/review", branch: "pr-2242-209", head: "abc", isMain: false, locked: false, prunable: false },
   { path: "/one", branch: null, head: "abc", isMain: false, locked: false, prunable: false },
   { path: "/pr-1496", branch: "pr-1496", head: "abc", isMain: false, locked: false, prunable: false },
   { path: "/test123", branch: "test123", head: "abc", isMain: false, locked: false, prunable: false },
@@ -38,6 +40,13 @@ const repos: AiChatRepo[] = [
     defaultOpen: true,
     threads: [{ id: "t-parent", label: "parent thread", time: "1m" }],
     worktrees: [
+      {
+        id: "ws-review",
+        path: "/review",
+        label: "pr-2242-209",
+        worktree: { branch: "pr-2242-209", prNumber: 2242 },
+        threads: [],
+      },
       {
         id: "ws-wt-1",
         path: "/one",
@@ -59,6 +68,21 @@ const repos: AiChatRepo[] = [
     ],
   },
 ];
+
+function assertBadge(row: HTMLElement, width: number, label: string, icon: string, short?: string, full = label) {
+  const badge = row.querySelector<HTMLElement>(`[title="${label}"]`);
+  const svg = badge?.querySelector(`.lucide-${icon}`);
+  const compact = short !== undefined && width >= 250 && width < 314;
+  const expected = width >= 314 ? label : compact ? (width < 280 ? short : full) : "";
+  if (!badge || !svg || badge.innerText.trim() !== expected || (svg.getBoundingClientRect().width > 0) === compact) {
+    throw new Error(`Badge ${label} at ${width}px: expected "${expected}"${compact ? "" : " with icon"}, got "${badge?.innerText}"`);
+  }
+  // innerText alone also passes when the chip actually paints an ellipsis.
+  const caption = badge.querySelector<HTMLElement>(".truncate");
+  if (compact && (!caption || caption.clientWidth <= 1 || caption.scrollWidth > caption.clientWidth)) {
+    throw new Error(`Clipped ${label} at ${width}px: ${caption?.clientWidth}/${caption?.scrollWidth}px`);
+  }
+}
 
 function Harness() {
   const [assertion, setAssertion] = useState("逐帧断言运行中…");
@@ -125,7 +149,8 @@ function Harness() {
         });
         const originalWidth = sidebar.style.width;
         try {
-          const status = rowContainer.querySelector<HTMLElement>(".lucide-wrench + span");
+          const review = buttons().find((b) => b.getAttribute("aria-label") === "pr-2242-209")?.parentElement;
+          if (!review) throw new Error("Review worktree row missing");
           const git = rowContainer.querySelector<HTMLElement>(".lucide-git-commit-horizontal + span");
           const crowded = finalWorktree.parentElement!;
           finalWorktree.focus(); // Show + alongside Git, both plugin badges and a long PR number.
@@ -133,8 +158,13 @@ function Harness() {
           if (!plus || !plus.offsetWidth) throw new Error("New session action missing on keyboard focus");
           plus.click();
           if (newSessionTarget !== "ws-wt-2") throw new Error("Wrong worktree for new session");
-          for (const width of [200, 235, 236, 249, 250, 260, 313, 314, 381, 382, 439, 440, 480]) {
+          const widths = [200, 235, 236, 249, 250, 260, 270, 279, 280, 313, 314, 381, 382, 439, 440, 480];
+          for (const width of [...widths, ...widths.slice(0, -1).reverse()]) {
             sidebar.style.width = `${width}px`;
+            assertBadge(review, width, "待审查", "eye", "审查");
+            assertBadge(rowContainer, width, "待修复", "wrench", "修复");
+            assertBadge(crowded, width, "待复审·7d", "eye", "复审", "待复审");
+            assertBadge(crowded, width, "TASK", "tag");
             const text = rowContainer.innerText;
             const arrowRect = arrow.getBoundingClientRect();
             const indent = arrowRect.left - rowContainer.getBoundingClientRect().left;
@@ -146,14 +176,30 @@ function Harness() {
               throw new Error(`Worktree names misaligned at ${width}px: ${starts.join(", ")}`);
             }
             if (!text.includes("#201") || text.includes("PR ") !== (width >= 440)
-              || !status || (status.offsetWidth > 1) !== (width >= 314)
+              || !review.innerText.includes("#2242") || review.scrollWidth > review.clientWidth
               || !git || (git.offsetWidth > 1) !== (width >= 382)
               || rowContainer.scrollWidth > rowContainer.clientWidth
               || crowded.scrollWidth > crowded.clientWidth || finalWorktree.offsetWidth < 30) {
               throw new Error(`Worktree status or PR layout at ${width}px: ${text}`);
             }
           }
+          // Stress both text badges with the Git warning, focused + and a seven-digit PR.
+          worktreeBadgeStore.set("other", "ws-wt-2", { label: "已通过", tone: "green" });
+          await new Promise(requestAnimationFrame);
+          for (const scale of ["1", "1.125"]) {
+            sidebar.style.setProperty("--ui-font-scale", scale);
+            for (const width of [250, 270, 280]) {
+              sidebar.style.width = `${width}px`;
+              assertBadge(crowded, width, "待复审·7d", "eye", "复审", "待复审");
+              assertBadge(crowded, width, "已通过", "check", "通过");
+              if (!plus.offsetWidth || crowded.scrollWidth > crowded.clientWidth || finalWorktree.offsetWidth < 30) {
+                throw new Error(`Crowded Worktree at ${width}px and ${scale}x`);
+              }
+            }
+          }
         } finally {
+          worktreeBadgeStore.set("other", "ws-wt-2", { label: "TASK", tone: "cyan" });
+          sidebar.style.removeProperty("--ui-font-scale");
           sidebar.style.width = originalWidth;
           finalWorktree.blur();
         }

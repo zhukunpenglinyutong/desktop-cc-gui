@@ -3,9 +3,12 @@ import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
+import * as remoteControl from "@/hooks/use-remote-control";
 import i18n from "@/lib/i18n";
 
 it("updates idle thread times across minute boundaries and a clock rollback without a catalog refresh", async () => {
+  // The sidebar's WebSocket connection timeout is independent of the relative-time clock.
+  vi.spyOn(remoteControl, "useRemoteControl").mockReturnValue(false);
   const now = new Date(2026, 11, 27, 16, 57, 39).getTime();
   vi.useFakeTimers({ now });
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);

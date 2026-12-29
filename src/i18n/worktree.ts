@@ -13,6 +13,7 @@ export function worktreeMessages(text: Localize) {
       "현재 HEAD는 브랜치에 연결되지 않고 특정 커밋을 직접 가리킵니다.",
     ),
     badgeDetails: text("查看详情（{{status}}）", "Show details for {{status}}", "{{status}} 세부 정보 보기"),
+    reviewingShort: text("在审", "Rev", "검토"),
     unlisted: text("Git 未列出", "Not in Git", "Git 목록에 없음"),
     unlistedHint: text(
       "Git 已不再列出这个目录，已登记的会话仍保留。",
