@@ -531,6 +531,152 @@ fn workspace_metadata_includes_repository_facts_only_for_repositories() {
 }
 
 #[test]
+fn workspace_metadata_skips_local_git_probe_for_remote_workspaces() {
+    let scratch = Scratch::new();
+    let db = Db::open_at(&scratch.path("app.db")).unwrap();
+    let repo_path = scratch.path("repo");
+    let repo = git2::Repository::init(&repo_path).unwrap();
+    std::fs::write(repo_path.join("tracked.txt"), "clean\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let signature = git2::Signature::now("test", "test@example.com").unwrap();
+    repo.commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+        .unwrap();
+
+    {
+        let conn = db.0.lock();
+        conn.execute(
+            "INSERT INTO workspaces(id, path, name, meta) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "remote-id",
+                repo_path.to_string_lossy(),
+                "remote",
+                r#"{"wsl":{"distro":"Ubuntu"}}"#
+            ],
+        )
+        .unwrap();
+    }
+
+    let remote = db
+        .workspace_metadata(&repo_path.to_string_lossy())
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote.id, "remote-id");
+    assert_eq!(remote.git_branch, None);
+    assert_eq!(remote.git_head, None);
+    assert_eq!(remote.dirty, None);
+}
+
+#[tokio::test]
+async fn workspace_metadata_async_runs_off_caller_thread_and_enforces_permissions() {
+    let scratch = Scratch::new();
+    let db = std::sync::Arc::new(Db::open_at(&scratch.path("app.db")).unwrap());
+    let repo_path = scratch.path("repo");
+    let repo = git2::Repository::init(&repo_path).unwrap();
+    std::fs::write(repo_path.join("tracked.txt"), "clean\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let signature = git2::Signature::now("test", "test@example.com").unwrap();
+    let head = repo
+        .commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
+        .unwrap();
+
+    {
+        let conn = db.0.lock();
+        conn.execute(
+            "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
+            rusqlite::params!["repo-id", repo_path.to_string_lossy(), "repo"],
+        )
+        .unwrap();
+    }
+
+    let caller_thread = std::thread::current().id();
+    let checked_on_worker = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_flag = std::sync::Arc::clone(&checked_on_worker);
+
+    let meta = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "test-plugin".into(),
+        format!("  {}  ", repo_path.to_string_lossy()),
+        move |_| {
+            worker_flag.store(
+                std::thread::current().id() != caller_thread,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            Ok((true, false, vec!["workspace.metadata.read".into()]))
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        checked_on_worker.load(std::sync::atomic::Ordering::SeqCst),
+        "workspace_metadata must run on a blocking worker, not the caller/UI thread"
+    );
+    assert_eq!(meta.id, "repo-id");
+    assert_eq!(meta.git_head.as_deref(), Some(head.to_string().as_str()));
+    assert_eq!(meta.dirty, Some(false));
+
+    // Second call exercises the cached hot path and returns the same metadata.
+    let cached = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "test-plugin".into(),
+        repo_path.to_string_lossy().into_owned(),
+        |_| Ok((true, false, vec!["workspace.metadata.read".into()])),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cached, meta);
+
+    // Permission / quarantine / disabled / unregistered rejections still fail cleanly.
+    let missing_perm = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "no-perm".into(),
+        repo_path.to_string_lossy().into_owned(),
+        |_| Ok((true, false, vec![])),
+    )
+    .await
+    .unwrap_err();
+    assert!(missing_perm.contains("missing workspace.metadata.read permission"));
+
+    let disabled = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "off".into(),
+        repo_path.to_string_lossy().into_owned(),
+        |_| Ok((false, false, vec!["workspace.metadata.read".into()])),
+    )
+    .await
+    .unwrap_err();
+    assert!(disabled.contains("plugin is disabled"));
+
+    let quarantined = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "bad".into(),
+        repo_path.to_string_lossy().into_owned(),
+        |_| Ok((true, true, vec!["workspace.metadata.read".into()])),
+    )
+    .await
+    .unwrap_err();
+    assert!(quarantined.contains("plugin is quarantined"));
+
+    let unregistered = workspace_metadata_async(
+        std::sync::Arc::clone(&db),
+        "test-plugin".into(),
+        scratch.path("missing").to_string_lossy().into_owned(),
+        |_| Ok((true, false, vec!["workspace.metadata.read".into()])),
+    )
+    .await
+    .unwrap_err();
+    assert!(unregistered.contains("workspace is not registered"));
+}
+
+#[test]
 fn next_write_stamp_is_strictly_monotonic_and_wal_checkpoint_succeeds() {
     let s1 = next_write_stamp();
     let s2 = next_write_stamp();

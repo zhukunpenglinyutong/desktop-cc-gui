@@ -113,6 +113,7 @@ pub(crate) fn git_discard_blocking(path: &str, files: &[String]) -> Result<(), S
             }
         }
     }
+    super::vcs_cache::invalidate_workspace_vcs_metadata(Path::new(path));
     Ok(())
 }
 

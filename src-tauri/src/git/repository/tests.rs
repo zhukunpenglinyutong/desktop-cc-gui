@@ -158,3 +158,93 @@ fn open_repo_supports_unicode_paths() {
     let opened = open_repo(path.to_str().unwrap()).expect("unicode path opens");
     assert!(opened.workdir().is_some());
 }
+
+#[test]
+fn workspace_vcs_metadata_detects_clean_staged_unstaged_untracked_and_ignored() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+
+    // Unborn empty repository is clean.
+    let unborn = workspace_vcs_metadata(&scratch.0).unwrap();
+    assert_eq!(unborn.git_branch, None);
+    assert_eq!(unborn.git_head, None);
+    assert!(!unborn.dirty);
+
+    // Unborn repository with an untracked file is dirty.
+    std::fs::write(scratch.0.join("a.txt"), "hello\n").unwrap();
+    assert!(workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Commit baseline + .gitignore -> clean.
+    commit_file(&repo, ".gitignore", "ignored/\n*.log\n");
+    commit_file(&repo, "a.txt", "hello\n");
+    let clean = workspace_vcs_metadata(&scratch.0).unwrap();
+    assert!(clean.git_branch.is_some());
+    assert!(clean.git_head.is_some());
+    assert!(!clean.dirty);
+
+    // Ignored files, ignored directories, unignored directories containing only
+    // ignored files (e.g. `logs/a.log` matching `*.log`), and empty directories
+    // must all stay clean even without `recurse_untracked_dirs`.
+    std::fs::write(scratch.0.join("debug.log"), "noise\n").unwrap();
+    std::fs::create_dir_all(scratch.0.join("ignored/nested")).unwrap();
+    std::fs::write(scratch.0.join("ignored/nested/big.bin"), "x").unwrap();
+    std::fs::create_dir_all(scratch.0.join("logs/sub")).unwrap();
+    std::fs::write(scratch.0.join("logs/sub/app.log"), "ignored-by-glob\n").unwrap();
+    std::fs::create_dir_all(scratch.0.join("empty_dir")).unwrap();
+    assert!(!workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Nested untracked file inside an untracked directory marks dirty without
+    // requiring `recurse_untracked_dirs`.
+    std::fs::create_dir_all(scratch.0.join("new_dir/deep")).unwrap();
+    std::fs::write(scratch.0.join("new_dir/deep/file.txt"), "new\n").unwrap();
+    assert!(workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+    std::fs::remove_dir_all(scratch.0.join("new_dir")).unwrap();
+    assert!(!workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Unstaged modification -> dirty.
+    std::fs::write(scratch.0.join("a.txt"), "modified\n").unwrap();
+    assert!(workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Staged modification (Stage 1 shortcut) -> dirty.
+    let mut index = repo.index().unwrap();
+    index.add_path(Path::new("a.txt")).unwrap();
+    index.write().unwrap();
+    assert!(workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Commit the staged change -> clean again.
+    commit_file(&repo, "a.txt", "modified\n");
+    assert!(!workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+
+    // Unstaged deletion -> dirty.
+    std::fs::remove_file(scratch.0.join("a.txt")).unwrap();
+    assert!(workspace_vcs_metadata(&scratch.0).unwrap().dirty);
+}
+
+#[test]
+fn workspace_vcs_metadata_ignores_sparse_skip_worktree_and_omits_detached_branch() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+    commit_file(&repo, "kept.txt", "kept\n");
+    commit_file(&repo, "sparse.txt", "sparse\n");
+
+    // Simulate sparse checkout: delete file on disk and set SKIP_WORKTREE bit.
+    std::fs::remove_file(scratch.0.join("sparse.txt")).unwrap();
+    let mut index = repo.index().unwrap();
+    let mut entry = index.get_path(Path::new("sparse.txt"), 0).unwrap();
+    entry.flags_extended |= crate::git::INDEX_ENTRY_SKIP_WORKTREE;
+    index.add(&entry).unwrap();
+    index.write().unwrap();
+
+    let meta = workspace_vcs_metadata(&scratch.0).unwrap();
+    assert!(
+        !meta.dirty,
+        "sparse-checkout SKIP_WORKTREE entries must not report dirty"
+    );
+
+    // Detached HEAD must keep git_head but omit git_branch.
+    let head_oid = repo.head().unwrap().target().unwrap();
+    repo.set_head_detached(head_oid).unwrap();
+    let detached = workspace_vcs_metadata(&scratch.0).unwrap();
+    assert_eq!(detached.git_branch, None);
+    assert_eq!(detached.git_head.as_deref(), Some(head_oid.to_string().as_str()));
+}

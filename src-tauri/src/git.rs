@@ -7,6 +7,7 @@ mod remote;
 mod repository;
 mod status;
 mod tree;
+mod vcs_cache;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use remote::{git_pull_blocking, git_push_blocking};
 pub(crate) use repository::open_repo;
 use repository::{init_repository, workspace_owners_blocking};
 pub use repository::{workspace_vcs_metadata, WorkspaceVcsMetadata};
+pub(crate) use vcs_cache::workspace_vcs_metadata_cached;
 use status::git_status_blocking;
 pub(crate) use status::{repository_status, INDEX_ENTRY_SKIP_WORKTREE};
 pub use tree::file_tree_colors;

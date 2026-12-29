@@ -1,17 +1,23 @@
 use super::WorkspaceOwner;
-use git2::{Repository, StatusOptions};
+use git2::{Delta, DiffOptions, ErrorCode, Repository};
 use std::path::Path;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceVcsMetadata {
     pub git_branch: Option<String>,
     pub git_head: Option<String>,
     pub dirty: bool,
 }
 
-/// Small read-only VCS summary used by the generic workspace metadata API.
-pub fn workspace_vcs_metadata(path: &Path) -> Option<WorkspaceVcsMetadata> {
-    let repo = Repository::discover(path).ok()?;
+/// Fast HEAD-only VCS identity (`git_branch` + `git_head`). Reads only
+/// `.git/HEAD` and its target ref without walking the working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WorkspaceVcsHead {
+    pub git_branch: Option<String>,
+    pub git_head: Option<String>,
+}
+
+pub(super) fn read_vcs_head(repo: &Repository) -> WorkspaceVcsHead {
     let head = repo.head().ok();
     // A detached HEAD's shorthand is the literal "HEAD" — that is not a
     // branch name, and plugins key per-branch state off this field.
@@ -23,17 +29,89 @@ pub fn workspace_vcs_metadata(path: &Path) -> Option<WorkspaceVcsMetadata> {
         .as_ref()
         .and_then(|head| head.target())
         .map(|oid| oid.to_string());
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(true);
-    // Unknown is not clean: a failed status read must not report a spotless
-    // worktree. Conservative dirty=true only makes a plugin refresh more.
-    let dirty = repo
-        .statuses(Some(&mut opts))
-        .map(|statuses| !statuses.is_empty())
-        .unwrap_or(true);
-    Some(WorkspaceVcsMetadata {
+    WorkspaceVcsHead {
         git_branch,
         git_head,
+    }
+}
+
+/// Check whether a repository has staged, unstaged, conflicted, or untracked
+/// changes without building a full status list or recursing into large
+/// untracked directories.
+///
+/// Unknown is not clean: a failed read must not report a spotless worktree.
+/// Conservative `dirty = true` only makes a plugin refresh more.
+pub(super) fn repo_is_dirty(repo: &Repository) -> bool {
+    if repo.is_bare() {
+        return false;
+    }
+    let Ok(index) = repo.index() else {
+        return true;
+    };
+    if index.has_conflicts() {
+        return true;
+    }
+
+    // Stage 1: HEAD -> index (in-memory/index only, never stats the worktree).
+    let head_tree = match repo.head() {
+        Ok(head) => match head.peel_to_tree() {
+            Ok(tree) => Some(tree),
+            Err(_) => return true,
+        },
+        Err(error)
+            if matches!(
+                error.code(),
+                ErrorCode::UnbornBranch | ErrorCode::NotFound
+            ) =>
+        {
+            None
+        }
+        Err(_) => return true,
+    };
+
+    let mut staged_opts = DiffOptions::new();
+    staged_opts.include_typechange(true).skip_binary_check(true);
+    match repo.diff_tree_to_index(head_tree.as_ref(), Some(&index), Some(&mut staged_opts)) {
+        Ok(diff) if diff.deltas().len() > 0 => return true,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+
+    // Stage 2: index -> workdir. Deliberately omits `recurse_untracked_dirs`:
+    // detecting a single untracked directory is enough for a boolean `dirty`
+    // and avoids enumerating thousands of untracked files beneath it.
+    let mut workdir_opts = DiffOptions::new();
+    workdir_opts
+        .include_untracked(true)
+        .include_typechange(true)
+        .skip_binary_check(true);
+    let Ok(diff) = repo.diff_index_to_workdir(Some(&index), Some(&mut workdir_opts)) else {
+        return true;
+    };
+
+    diff.deltas().any(|delta| {
+        if delta.status() == Delta::Untracked {
+            return true;
+        }
+        let path = delta
+            .old_file()
+            .path()
+            .or_else(|| delta.new_file().path())
+            .and_then(|p| p.to_str());
+        // Match `git_status`: sparse-checkout `SKIP_WORKTREE` entries are
+        // intentionally absent from disk, not user deletions.
+        !path.is_some_and(|p| super::status::is_skip_worktree(Some(&index), p))
+    })
+}
+
+/// Small read-only VCS summary used by the generic workspace metadata API.
+pub fn workspace_vcs_metadata(path: &Path) -> Option<WorkspaceVcsMetadata> {
+    let repo = Repository::discover(path).ok()?;
+    let head = read_vcs_head(&repo);
+    let dirty = repo_is_dirty(&repo);
+    Some(WorkspaceVcsMetadata {
+        git_branch: head.git_branch,
+        git_head: head.git_head,
         dirty,
     })
 }
