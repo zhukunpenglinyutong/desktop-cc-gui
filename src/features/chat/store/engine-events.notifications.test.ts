@@ -264,6 +264,26 @@ describe("engine-events notifications", () => {
     expect(deps.drainQueue).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["CCGUI_CODEX_PROVIDER_CHECK_FAILED", false, "Codex"],
+    ["CCGUI_CODEX_PROVIDER_MISSING:custom", false, "custom"],
+    ['CCGUI_CODEX_PROVIDER_CONFLICT:{"requiredProvider":"custom","providerId":"channel-12","modelProvider":"relay"}', true, "custom"],
+  ] as const)("localizes the Codex provider error and parks further messages for %s", (data, canFork, detail) => {
+    const { state, deps } = createDeps();
+    state.bySession[KEY].queue = [{ id: "next", text: "later", images: [], queuedAt: 1 }];
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error", data,
+    }], deps);
+    const session = state.bySession[KEY];
+    expect(session.error).toContain(detail);
+    expect(session.error).not.toContain("CCGUI_CODEX");
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, session.error);
+    expect(session.codexProviderConflict?.channel).toEqual(canFork
+      ? { providerId: "channel-12", modelProvider: "relay" } : undefined);
+    expect(session.queue.map(item => item.id)).toEqual(["next"]);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
   it("preserves the unconfirmed OpenCode stop during IPC without changing a newer send", () => {
     const { state, deps } = createDeps(true);
     const session = state.bySession[KEY];

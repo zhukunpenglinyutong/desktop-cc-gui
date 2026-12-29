@@ -432,9 +432,9 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
     case "message":
       onMessage(event, key, deps);
       break;
-      case "assistant_phase":
-        onAssistantMetadata(event, key, deps);
-        break;
+    case "assistant_phase":
+      onAssistantMetadata(event, key, deps);
+      break;
     case "session":
       onSession(event, key, deps);
       break;
@@ -504,8 +504,8 @@ export function handleEngineEvents(
     const key = resolveEventKey(event, deps);
     if (!key) continue;
     if (isTool && data) {
-      if (retryingKeys.has(key)) clearRetry(key, deps);
       if (!toolBatch) flushCapturedText(event.runId, key, stampedModel(deps, event.engine, key));
+      if (retryingKeys.has(key)) clearRetry(key, deps);
       toolBatch ??= { event, key, tools: [] };
       toolBatch.tools.push({ ...data, patch: data.patch === true });
     } else {

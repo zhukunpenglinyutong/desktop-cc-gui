@@ -1,4 +1,3 @@
-import type { CodexMemoryCitation } from "@/lib/ipc";
 import type { AssistantItem } from "./stream";
 import { displayMessageText } from "../codex-memory-citation";
 import { captureBuffers, filterAssistantChunks } from "./engine-lifecycle";
@@ -18,6 +17,7 @@ import {
   updatePendingStreamModel,
 } from "./stream";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
+import type { CodexMemoryCitation } from "@/lib/ipc";
 
 
 /** Rows and the ledger describe this turn, not the next picker selection.
@@ -257,10 +257,28 @@ export function onDelta(
   // Before the frame filter: a delta that is nothing but an internal frame
   // still proves the retried request is streaming again.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const chunks = filterAssistantChunks(event.runId, event.data as string, assistantMetadata(event));
-  if (!chunks.length) return;
+  for (const chunk of filterAssistantChunks(event.runId, event.data as string, assistantMetadata(event))) {
+    appendAssistantDelta(event, key, deps, chunk.text, chunk.assistant);
+  }
+}
+
+function appendAssistantDelta(
+  event: ChatEngineEvent,
+  key: string,
+  deps: EngineEventDeps,
+  text: string,
+  assistant?: AssistantItem,
+) {
+  if (!text) return;
   const display = streamDisplayContext(event.runId, key, event.engine, deps);
-  for (const chunk of chunks) bufferStreamPart(key, "delta", chunk.text, display.model, display.effort, chunk.assistant);
+  bufferStreamPart(
+    key,
+    "delta",
+    text,
+    display.model,
+    display.effort,
+    assistant,
+  );
   scheduleDeltaFlush(deps.set);
 }
 

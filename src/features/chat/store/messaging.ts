@@ -1,4 +1,5 @@
 import { ipc } from "@/lib/ipc";
+import { flushCapturedText } from "./engine-lifecycle";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { sessionKey } from "./persistence";
@@ -209,8 +210,6 @@ function createPlanReviewActions({ get, set }: MessagingDeps): Pick<
   };
 }
 
-import { flushCapturedText } from "./engine-lifecycle";
-
 type InterruptContext = Pick<SendContext, "get" | "set" | "pendingSends" | "replayDeps">;
 
 function settleInterruptedSession(set: StoreSet, key: string) {
@@ -218,10 +217,12 @@ function settleInterruptedSession(set: StoreSet, key: string) {
   // the kill IPCs below are still in flight, and onDone drains the queue
   // whenever interrupted is still false — that would fire the next
   // queued message right after the user pressed stop.
-  const pending = drainPending(key);
   set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const messages = settleLiveRows(applyPendingStream(cur, pending));
+    for (const [runId, routed] of runRouting) {
+      if (routed === key) flushCapturedText(runId, key, cur.activeModel ?? null);
+    }
+    const messages = settleLiveRows(applyPendingStream(cur, drainPending(key)));
     return {
       bySession: {
         ...s.bySession,
@@ -241,8 +242,10 @@ function settleInterruptedSession(set: StoreSet, key: string) {
 }
 
 function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId: string) {
-  finishRunLifecycle(runId, "cancelled");
   const session = get().bySession[key];
+  // A confirmed replacement may retire the run before settling the session.
+  flushCapturedText(runId, key, session?.activeModel ?? null);
+  finishRunLifecycle(runId, "cancelled");
   if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
   runRouting.delete(runId);
   untrackRun(runId);
@@ -284,7 +287,6 @@ async function interruptOwnedRun(context: InterruptContext, runId: string) {
     if (pending?.runId === runId) pending.cancelled = true;
     const shared = (pending && pending.runId !== runId)
       || [...runRouting].some(([other, route]) => other !== runId && route === key);
-    flushCapturedText(runId, key, get().bySession[key]?.activeModel ?? null);
     if (!shared) settleInterruptedSession(set, key);
     else {
       const messages = get().bySession[key]?.messages;
@@ -315,7 +317,6 @@ async function interruptByKey(context: InterruptContext, key: string) {
   const deadRunIds: string[] = [];
   for (const [runId, routed] of runRouting) {
     if (routed !== key || stoppingRuns.has(runId)) continue;
-    flushCapturedText(runId, key, get().bySession[key]?.activeModel ?? null);
     deadRunIds.push(runId);
     stoppingRuns.add(runId);
   }

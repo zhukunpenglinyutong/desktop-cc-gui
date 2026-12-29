@@ -1,5 +1,5 @@
-import { displayMessageText } from "../codex-memory-citation";
 import { joinCodexPatches } from "../codex-patches";
+import { displayMessageText } from "../codex-memory-citation";
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";

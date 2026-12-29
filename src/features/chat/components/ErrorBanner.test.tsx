@@ -60,6 +60,18 @@ describe("ErrorBanner", () => {
     expect(onDismiss).toHaveBeenCalledOnce();
   });
 
+  it("keeps a pending recovery dialog alive beyond the banner timeout", async () => {
+    const action = { label: "Recover", onClick: vi.fn(), pending: true };
+    await act(async () => {
+      root.render(<ErrorBanner message="Conflict" action={action} onDismiss={onDismiss} />);
+    });
+    await act(async () => vi.advanceTimersByTime(30_000));
+    expect(onDismiss).not.toHaveBeenCalled();
+    await render("Conflict");
+    await act(async () => vi.advanceTimersByTime(10_000));
+    expect(onDismiss).toHaveBeenCalledOnce();
+  });
+
   it("restarts the timeout when the error message changes", async () => {
     await render("First error");
     await act(async () => vi.advanceTimersByTime(8_000));

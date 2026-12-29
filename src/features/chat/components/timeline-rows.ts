@@ -1,9 +1,7 @@
+import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
 import { codexCommentaryIndices, isPlaceholderMessage, isProcessRole } from "../codex-turn";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
-import { displayMessageText, memoryCitationOf, type MemoryCitation } from "../codex-memory-citation";
-
-type TimelineOptions = { engine?: string; streaming?: boolean };
+import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow, startsUserTurn } from "../internal-rows";
 
 export type ProcessItem = {
   type: "tool" | "thinking" | "commentary" | "context_summary";
@@ -18,6 +16,8 @@ export type ProcessItem = {
   /** Tool-call execution result/output. */
   result?: unknown;
 };
+
+type TimelineOptions = { engine?: string; streaming?: boolean };
 
 export type TimelineRow =
   | { kind: "msg"; message: Message; turnFinal: boolean; displayText?: string; citation?: MemoryCitation; citationStats?: Message }
@@ -273,21 +273,21 @@ export function createTimelineRowsBuilder() {
 }
 
 /** The last real assistant message before a user row or a new observed turn.
- *  A compaction summary is a record inside a turn and never
- *  splits it; a `user` row opens a request even when it never renders (the
+ *  Compaction summaries and supplemental input stay in the same turn.
+ *  A new request starts at the original prompt (including the
  *  hidden resume nudge), because that is the row the fork anchors key on. */
 function turnEndings(messages: readonly Message[], commentary: Set<number>, options?: TimelineOptions) {
   const endings = new Map<number, Message | undefined>();
   let lastReply: Message | undefined;
   let stats: Message | undefined;
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index];
-    if (message.role === "user") {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (startsUserTurn(message)) {
       lastReply = undefined;
       stats = undefined;
       continue;
     }
-    if (message.role !== "assistant" || commentary.has(index)) continue;
+    if (message.role !== "assistant" || commentary.has(i)) continue;
     if (lastReply && lastReply.observedTurn === message.observedTurn) continue;
     if (stats && stats.observedTurn !== message.observedTurn) stats = undefined;
     const text = displayMessageText(message, options?.engine, options?.streaming);
@@ -311,7 +311,7 @@ export function answeredRunSeqs(messages: readonly Message[], engine?: string): 
   let reply: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message.role === "user") {
+    if (startsUserTurn(message)) {
       reply = undefined;
     } else if (message.role === "assistant") {
       if (!isPlaceholderMessage(message, displayMessageText(message, engine))) reply = message;

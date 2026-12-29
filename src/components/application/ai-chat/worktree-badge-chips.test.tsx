@@ -126,12 +126,36 @@ it("任务图标区分处理状态，保留时长与点击，其他同色插件�
     worktreeBadgeStore.set(key, WORKTREE_ID, { label: "待复审·7d", tone: "rose", tooltip: "查看详情" });
   });
   expect(button.textContent).toBe("待复审·7d");
+  expect(button.getAttribute("aria-label")).toBe("待复审·7d");
+  expect(button.title).toContain("待复审·7d");
   expect(button.title).toContain("查看详情");
   expect(button.querySelector(".lucide-eye")).not.toBeNull();
+  const detail = "#1865 · 待复审\n停留 7 天";
+  await act(async () => {
+    worktreeBadgeStore.set(key, WORKTREE_ID, { label: "待复审·7d", tone: "rose", tooltip: detail });
+  });
+  expect(button.title).toBe(detail);
   await act(async () => {
     worktreeBadgeStore.set(key, WORKTREE_ID, { label: "Chg12h", tone: "yellow" });
   });
   expect(button.querySelector(".lucide-wrench")).not.toBeNull();
+});
+
+it("紧凑状态保留完整名称和时长，更新时不改插件数据或重复提示", async () => {
+  const toggle = await render();
+  const key = "plugin:github-tasks:pr-status";
+  worktreeBadgeStore.registerSource(key, {});
+  for (const label of ["待审查", "待复审12h", "已通过", "已合并·5m", "审查中"]) {
+    const tooltip = `#1865 · ${label}`;
+    await act(async () => {
+      worktreeBadgeStore.set(key, WORKTREE_ID, { label, tone: "blue", tooltip });
+    });
+    const chip = toggle.nextElementSibling as HTMLElement;
+    expect(chip.getAttribute("aria-label")).toBe(label);
+    expect(chip.title).toBe(tooltip);
+    expect(toggle.title).toContain(label);
+    expect(worktreeBadgeStore.getSnapshot()[WORKTREE_ID]?.[0]?.label).toBe(label);
+  }
 });
 
 it("可点徽标是真按钮：点击调用插件回调但不展开行，且可键盘聚焦", async () => {

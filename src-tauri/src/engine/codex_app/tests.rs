@@ -5,6 +5,7 @@ mod items;
 mod notifications;
 mod ordering;
 mod plan;
+mod provider;
 mod questions;
 mod shutdown;
 

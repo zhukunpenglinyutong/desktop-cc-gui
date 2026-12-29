@@ -1,4 +1,5 @@
 import type { Message } from "@/lib/ipc";
+import { startsUserTurn } from "./internal-rows";
 import { displayMessageText } from "./codex-memory-citation";
 
 const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
@@ -43,7 +44,7 @@ export function codexCommentaryIndices(messages: readonly Message[], streaming: 
   let previous: Message | undefined;
   for (let index = 0; index < messages.length; index++) {
     const row = messages[index];
-    if (row.role === "user") {
+    if (startsUserTurn(row)) {
       classifyCodexTurn(messages, start, index, folded);
       start = index + 1;
       previous = undefined;

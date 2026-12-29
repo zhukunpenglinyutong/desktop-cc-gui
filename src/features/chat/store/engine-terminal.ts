@@ -1,7 +1,7 @@
 import { ipc, type Message } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import { computerUseRuns, ownsComputerUse, setComputerUseShortcut } from "./computer-use";
-import { errorText } from "@/lib/errors";
+import { codexProviderError, errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { turnAwaitsUser, turnReplyText, turnStatsIndex } from "./turn-notice";
 import { turnStartIndex } from "../internal-rows";
@@ -25,6 +25,8 @@ import {
 } from "./stream";
 import type { ChatStore } from "../store";
 import { askLoops } from "./ask-loop";
+import { EMPTY_ATTACHMENTS, isEmptyAttachments } from "./attachments";
+import { sessionKey } from "./persistence";
 import { mergeUsage, occupancyUsageOf, parseUsage, reportedContextWindow, type ParsedUsage } from "../usage";
 import type { ChatEngineEvent, EngineEventDeps, EventNotifications } from "./engine-events";
 import {
@@ -222,7 +224,8 @@ export function onError(
   deps: EngineEventDeps,
 ) {
   const rawError = typeof event.data === "string" ? event.data : "";
-  const errorMessage = localizedEngineError(rawError);
+  const providerError = event.engine === "codex" ? codexProviderError(rawError) : null;
+  const errorMessage = providerError?.message ?? localizedEngineError(rawError);
   const uncertain = uncertainOpenCodeResult(event);
   flushLastFrame(event, key, deps);
   clearRetry(key, deps);
@@ -233,6 +236,10 @@ export function onError(
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
+  const owner = providerError && !continuing && !prev.interrupted
+    ? runLifecycles.get(event.runId) : undefined;
+  const input = owner?.sessionId && sessionKey(owner.engine, owner.sessionId, owner.workspace.path) === key
+    ? owner.codexInput : undefined;
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -246,13 +253,25 @@ export function onError(
     if (durationMs != null && cur.streaming) {
       messages = stampReply(messages, turnStartIndex(messages, cur.observedTurn), event.engine, { durationMs });
     }
+    // A late history page can renumber the row. The local run still owns
+    // its input, but only remove a bubble if its identity is unambiguous.
+    const restored = input && s.bySession[key] && !s.archivedSessionKeys[key] &&
+      !s.drafts[key] && isEmptyAttachments(s.composerAttachments[key])
+      ? { text: input.text, images: input.images } : undefined;
+    if (restored && input) messages = messages.filter(row => row !== input.row);
     return {
+      ...(restored && { drafts: { ...s.drafts, [key]: restored.text } }),
+      ...(restored?.images.length && {
+        composerAttachments: { ...s.composerAttachments, [key]: { ...EMPTY_ATTACHMENTS, images: restored.images } },
+      }),
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
+          codexProviderConflict: providerError?.channel && !continuing && !cur.interrupted
+            ? { message: errorMessage, channel: providerError.channel, restored } : undefined,
           deliveryUncertain: cur.deliveryUncertain || uncertain,
           resumedRunId: undefined,
           streaming: continuing,
@@ -287,7 +306,9 @@ export function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  if (!prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
+  // A provider mismatch blocks the entire thread. Keep queued input here
+  // until the user restores the old channel or chooses what to send next.
+  if (!providerError && !prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
       rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);

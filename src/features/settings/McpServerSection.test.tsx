@@ -176,6 +176,24 @@ describe("McpServerSection", () => {
 
     expect(container.textContent).toContain("nengyongbot 1.0.0");
   });
+
+  it("ages the last connection label without polling server status", async () => {
+    vi.useFakeTimers();
+    try {
+      mcpServerStatus.mockResolvedValue({
+        ...ON,
+        clients: [{ name: "client", version: "", lastSeenAt: Date.now() }],
+      });
+      await render();
+      expect(container.textContent).toContain("上次连上：刚刚");
+      act(() => { vi.advanceTimersByTime(60_000); });
+      expect(container.textContent).toContain("上次连上：1分钟");
+      expect(mcpServerStatus).toHaveBeenCalledTimes(1);
+    } finally {
+      act(() => root.render(null));
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("mcpServerConfig", () => {
