@@ -1,6 +1,7 @@
+import type { ActiveSession } from "./persistence";
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
-import type { Message } from "@/lib/ipc";
+import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
@@ -13,16 +14,16 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
  */
 
 export interface QueuedMessage {
-  source?: { engine: string; workspacePath: string; permission: string };
+  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null };
   manualOnly?: boolean;
   blocked?: boolean;
   id: string;
   text: string;
-  /** Kept on the row so an edit follows the session when its native ID arrives. */
+  /** An unsaved edit holds its place when the previous reply ends. */
   editText?: string;
-  convertToText?: boolean;
   waitingForEdit?: boolean;
   images: string[];
+  convertToText?: boolean;
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
    *  mounts the driver instead of silently running text-only. */
@@ -70,6 +71,8 @@ export interface SessionState {
    *  start a turn with it even when it is the only name a session has left
    *  (see resolveLaunchModel, #1554). */
   reportedModel?: string | null;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Omit<ActiveSession, "engine" | "sessionId" | "workspacePath">;
   activeEffort?: string | null;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
@@ -93,6 +96,12 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** Only valid for the matching error from this failed turn. */
+  codexProviderConflict?: {
+    message: string;
+    channel: CodexForkChannel;
+    restored?: { text: string; images: string[] };
+  };
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The

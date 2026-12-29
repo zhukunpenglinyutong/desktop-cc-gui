@@ -1,17 +1,20 @@
+import { createQueuedEditActions } from "./message-queue-actions";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
+import { getSelectedBot } from "@/features/bots/selected-bot";
 import i18n from "@/lib/i18n";
-import { sessionKey } from "./persistence";
+import { resolveAttachmentKey } from "./attachments";
+import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
   EMPTY_SESSION,
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
   cancelRefreshCheck,
+  routedRunsFor,
   stoppingRuns,
   patchSession,
   rememberSettledRun,
-  routedRunsFor,
   runRouting,
   setSessionFlag,
   settleLiveRows,
@@ -24,7 +27,7 @@ import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
 import type { EngineEventDeps } from "./engine-events";
 import { sendPrompt as launchPrompt, type SendContext, type SendPrompt } from "./message-send";
-import { createQueueActions, keyOfTarget } from "./message-queue-actions";
+import { createDrainQueue, createQueueActions, createQueueState, type QueueSource, keyOfTarget } from "./message-queue-actions";
 import { createCompactContext, createRefreshSessionUsage } from "./message-compaction";
 import * as engineEvents from "./engine-events";
 import {
@@ -50,6 +53,10 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  queuePermissions?: (tab: ActiveSession, permission: ChatStore["permission"]) => {
+    visible: ChatStore["permission"];
+    saved: ChatStore["permission"];
+  };
 }
 
 /** The one answer value a question card sends. A multi-select pick arrives as
@@ -229,9 +236,9 @@ function settleInterruptedSession(set: StoreSet, key: string) {
           messages: cancelPendingQuestions(messages),
           streaming: false,
           interrupted: true,
-          compaction: null,
           turnStartedAt: null,
           retry: null,
+          compaction: null,
         },
       },
       streamingByKey: setSessionFlag(s.streamingByKey, key, false),
@@ -298,81 +305,6 @@ async function interruptOwnedRun(context: InterruptContext, runId: string) {
   }
 }
 
-/** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
- *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
-async function interruptByKey(context: InterruptContext, key: string, replacing: boolean) {
-  const { set, get, pendingSends } = context;
-  cancelRefreshCheck(key);
-  // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
-  // so its late launch does not start a run the user already stopped.
-  const pendingSend = pendingSends.get(key);
-  if (pendingSend && !runRouting.has(pendingSend.runId)) {
-    pendingSend.cancelled = true;
-    pendingSends.delete(key);
-  }
-  // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
-  const deadRunIds: string[] = [];
-  const terminals = new Map<string, ChatEngineEvent[]>();
-  for (const [runId, routed] of runRouting) {
-    if (routed !== key || stoppingRuns.has(runId)) continue;
-    deadRunIds.push(runId);
-    if (!replacing) stoppingRuns.add(runId);
-    else if (!interruptingRunTerminals.has(runId)) {
-      // An old done may arrive before the stop reply. It confirms that run
-      // ended, but must not settle a newer turn sharing the same session.
-      const events: ChatEngineEvent[] = [];
-      terminals.set(runId, events);
-      interruptingRunTerminals.set(runId, events);
-    }
-  }
-  const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-  if (replacing) patchSession(set, key, { interrupted: true });
-  else settleInterruptedSession(set, key);
-  // Registry is keyed by native session id once known; before that the
-  // run id routes. Try both.
-  const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-  const bySession = sessionId && !key.startsWith("new:") && (!deadRunIds.length || !key.startsWith("codex/"))
-    ? await ipc.interruptSession(sessionId).catch(() => false) : false;
-  const results = await Promise.all(
-    deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
-  );
-  for (const id of terminals.keys()) interruptingRunTerminals.delete(id);
-  const ended = (index: number) => results[index] || terminals.get(deadRunIds[index])?.length ||
-    (bySession && deadRunIds.length === 1);
-  const confirmed = deadRunIds.length ? deadRunIds.every((_, index) => ended(index)) : Boolean(bySession || pendingSend);
-  // A first turn can acquire a native session id while the stop is in flight.
-  // Only settle the runs captured above, even if a newer turn shares their key.
-  if (confirmed && pendingSend && pendingSends.get(key) === pendingSend) {
-    pendingSend.cancelled = true;
-    pendingSends.delete(key);
-  }
-  const completed = new Set<string>();
-  deadRunIds.forEach((id, index) => {
-    if (!replacing) stoppingRuns.delete(id);
-    if (replacing && !ended(index)) return;
-    for (const [pendingKey, launch] of pendingSends) {
-      if (launch.runId !== id) continue;
-      launch.cancelled = true;
-      pendingSends.delete(pendingKey);
-    }
-    const owner = runRouting.get(id);
-    if (owner) {
-      completed.add(owner);
-      settleInterruptedRun(context, owner, id);
-    }
-  });
-  if (confirmed && !completed.size) completed.add(key);
-  for (const owner of completed) {
-    const current = get().bySession[owner];
-    if (replacing && current?.interrupted && current.streaming && !routedRunsFor(owner).length) {
-      settleInterruptedSession(set, owner);
-    }
-    if (current && !get().bySession[owner]?.streaming) void get().refreshSessionUsage(owner);
-  }
-  if (confirmed && computerUse) releaseComputerUseIfIdle(get());
-  return confirmed;
-}
-
 export function createMessagingActions(
   deps: MessagingDeps,
 ): Pick<
@@ -384,18 +316,18 @@ export function createMessagingActions(
   | "resumePlanReview"
   | "respondToQuestion"
   | "resendLastUser"
-  | "editQueued" | "finishQueuedEdit" | "resolveFailedQueueItem"
   | "queueMessage"
   | "removeQueued"
   | "moveQueued"
   | "clearQueue"
+  | "editQueued" | "finishQueuedEdit" | "resolveFailedQueueItem"
   | "sendQueuedNow"
   | "interrupt"
   | "compactContext"
   | "refreshSessionUsage"
 > & {
-  /** After a turn ends, send the oldest queued message for that session. */
   onQueueSelection: (state: ChatStore, previous: ChatStore) => void;
+  /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
@@ -404,19 +336,118 @@ export function createMessagingActions(
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const resolvingBots = new Set<string>();
+  const queues = createQueueState(deps);
+  const { launches, checkingQueue, preparing, origins, stops, sourceTab, pauseQueue, pendingStop } = queues;
+  const pendingSends: SendContext["pendingSends"] = new Map();
   const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
-  const queue = createQueueActions(deps, sendPrompt, (key, confirm) => interruptByKey(runtime, key, confirm));
-  const { drainQueue, pendingStop, stopTurn, onQueueSelection } = queue;
+  const drainQueue = createDrainQueue(deps, sendPrompt, queues);
   const replayDeps: EngineEventDeps = {
     set, get, drainQueue, markUnseenIfBackground,
     upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   const runtime: SendContext = {
-    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    get, set, queues, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
   };
+  /** Stop only the runs that owned this conversation when the user requested it. */
+  async function interruptByKey(key: string, replacing = false) {
+    cancelRefreshCheck(key);
+    preparing.delete(key);
+    checkingQueue.delete(key);
+    // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
+    // so its late launch does not start a run the user already stopped.
+    const pendingSend = pendingSends.get(key);
+    if (pendingSend && !runRouting.has(pendingSend.runId)) {
+      pendingSend.cancelled = true;
+      pendingSends.delete(key);
+      if (pendingSend.restoreUnsent) {
+        pendingSend.release?.();
+        pendingSend.restoreUnsent();
+        set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, key, false) }));
+        patchSession(set, key, { streaming: false, interrupted: true, compaction: null });
+        return true;
+      }
+    }
+    // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
+    const deadRunIds: string[] = [];
+    const terminals = new Map<string, ChatEngineEvent[]>();
+    for (const [runId, routed] of runRouting) {
+      if (routed !== key || stoppingRuns.has(runId)) continue;
+      deadRunIds.push(runId);
+      if (!replacing) stoppingRuns.add(runId);
+      else if (!interruptingRunTerminals.has(runId)) {
+        // An old done may arrive before the stop reply. It confirms that run
+        // ended, but must not settle a newer turn sharing the same session.
+        const events: ChatEngineEvent[] = [];
+        terminals.set(runId, events);
+        interruptingRunTerminals.set(runId, events);
+      }
+    }
+    const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
+    if (replacing) patchSession(set, key, { interrupted: true });
+    else settleInterruptedSession(set, key);
+    // Codex run IDs target a single request, even in a shared session.
+    const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
+    const bySession = sessionId && !key.startsWith("new:") && (!deadRunIds.length || !key.startsWith("codex/")) &&
+      !(pendingSend && !deadRunIds.length)
+      ? await ipc.interruptSession(sessionId).catch(() => false) : false;
+    const results = await Promise.all(
+      deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
+    );
+    for (const id of terminals.keys()) interruptingRunTerminals.delete(id);
+    const ended = (index: number) => results[index] || terminals.get(deadRunIds[index])?.length ||
+      !runRouting.has(deadRunIds[index]) || (bySession && deadRunIds.length === 1);
+    const confirmed = deadRunIds.length ? deadRunIds.every((_, index) => ended(index)) : Boolean(bySession || pendingSend);
+    // A first turn can acquire a native session id while the stop is in flight.
+    // Only settle the runs captured above, even if a newer turn shares their key.
+    const completed = new Set<string>();
+    deadRunIds.forEach((id, index) => {
+      if (!replacing) stoppingRuns.delete(id);
+      if (replacing && !ended(index)) return;
+      for (const [pendingKey, send] of pendingSends) {
+        if (send.runId !== id) continue;
+        send.cancelled = true;
+        pendingSends.delete(pendingKey);
+      }
+      const owner = runRouting.get(id);
+      if (owner) {
+        completed.add(owner);
+        settleInterruptedRun(runtime, owner, id);
+      }
+    });
+    if (confirmed && !completed.size) completed.add(key);
+    for (const owner of completed) {
+      const current = get().bySession[owner];
+      if (replacing && current?.interrupted && current.streaming && !routedRunsFor(owner).length) {
+        settleInterruptedSession(set, owner);
+      }
+      if (current && !get().bySession[owner]?.streaming) void get().refreshSessionUsage(owner);
+    }
+    if (confirmed && computerUse) releaseComputerUseIfIdle(get());
+    return confirmed;
+  }
 
+  async function stopTurn(key: string, confirm: boolean, source?: QueueSource) {
+    const since = get().composerAttachmentMoves?.seq ?? 0;
+    const request = {
+      currentKey: () => resolveAttachmentKey(get().composerAttachmentMoves, key, since),
+      source, valid: true,
+    };
+    stops.add(request);
+    try {
+      const stopped = await interruptByKey(key, confirm);
+      const owner = request.currentKey();
+      if (!owner) return null;
+      const current = get().bySession[owner];
+      if (confirm && !stopped && current?.interrupted && current.streaming) {
+        patchSession(set, owner, { error: i18n.t("chat.queueStopFailed") });
+      }
+      return stopped && request.valid ? owner : null;
+    } finally {
+      stops.delete(request);
+    }
+  }
 
   /** Flag a finished background session as unseen so the sidebar shows the
    * green dot until the user opens it; the watched active tab never flags. */
@@ -433,36 +464,77 @@ export function createMessagingActions(
     drainQueue,
     markUnseenIfBackground,
 
+    onQueueSelection(state, previous) {
+      if (state.permission === previous.permission && state.openTabs === previous.openTabs &&
+          state.engines === previous.engines && state.providers === previous.providers) return;
+      // Changing back must not re-authorize a waiting or edited message.
+      for (const launch of launches) {
+        const { engine, sessionId, workspacePath } = launch.target;
+        if (engine !== "codex") continue;
+        const current = state.openTabs.find(t => sameTab(t, engine, sessionId, workspacePath));
+        if (current && queues.origin(current).permission !== "bypass") launch.revoked = true;
+      }
+      const keys = new Set(checkingQueue.keys());
+      for (const stop of stops) {
+        const key = stop.currentKey();
+        if (key && stop.source) keys.add(key);
+      }
+      for (const tab of state.openTabs) {
+        const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        if (state.bySession[key]?.queue.length) keys.add(key);
+      }
+      for (const key of keys) pauseQueue(key, source => !sourceTab(key, source));
+    },
+
     send: async (prompt, images, options, target) => {
       const session = target === undefined ? get().active : target;
       if (!session) return false;
       const key = keyOfTarget(session, null);
       const current = get().bySession[key];
-      if (current?.queue.length && !options?.onStarted && !options?.nativeCompact) {
-        if (current.deliveryUncertain || (!current.interrupted && !current.queue[0].manualOnly && !current.retryComposer)) {
+      const fromComposer = !options?.onStarted && !options?.nativeCompact;
+      // The first turn is not streaming yet while its agent prompt loads.
+      // Later submissions wait for that turn without starting another lookup.
+      if (fromComposer && resolvingBots.has(key) && !current?.streaming) {
+        get().queueMessage(prompt, images, options, session);
+        return true;
+      }
+      if (current?.queue.length && fromComposer) {
+        // A failed delivery stays paused until the user chooses how to retry.
+        if (current.deliveryUncertain || (!current.interrupted && !current.queue[0].manualOnly &&
+            !current.retryComposer && !current.codexProviderConflict)) {
           get().queueMessage(prompt, images, options, session);
           if (!current.deliveryUncertain) void drainQueue(key);
           return true;
         }
       }
-      return sendPrompt(session, prompt, images, options);
+      const bot = fromComposer && !prompt.startsWith("/") && getSelectedBot(session.workspacePath, session.sessionId);
+      if (!bot || bot.block || current?.streaming) return sendPrompt(session, prompt, images, options);
+      resolvingBots.add(key);
+      try {
+        return await sendPrompt(session, prompt, images, options);
+      } finally {
+        resolvingBots.delete(key);
+      }
     },
 
     ...createReplyActions(deps),
+    ...createQueuedEditActions(deps, drainQueue),
     ...createPlanReviewActions(deps),
-    ...queue.actions,
-    onQueueSelection,
+    ...createQueueActions(deps, queues, drainQueue, stopTurn),
 
     resendLastUser: async (key) => {
       const s = get();
       if (s.streamingByKey[key]) return false; // a turn is already running
-      const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
+      const messages = s.bySession[key]?.messages ?? [];
+      const lastUser = [...messages].reverse().find((m) => m.role === "user");
       if (!lastUser) return false;
-      const tab =
-        s.openTabs.find(
-          (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-        ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
-      if (!tab) return false;
+      const source = origins.get(lastUser);
+      const tab = sourceTab(key, source) ?? (!source && s.active && keyOfTarget(null, s.active) === key &&
+        !s.openTabs.length ? s.active : undefined);
+      if (!tab) {
+        patchSession(set, key, { error: i18n.t("chat.queuePaused") });
+        return false;
+      }
       return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
         computerUse: computerUseRows.has(lastUser),
       });
@@ -472,11 +544,11 @@ export function createMessagingActions(
       if (runId !== undefined) {
         const owner = runRouting.get(runId);
         const request = owner && pendingStop(owner);
-        if (request) {
+        if (owner && request) {
           request.valid = false;
           if (await ipc.interruptSession(runId) && runRouting.get(runId) === owner) {
-            settleInterruptedSession(set, owner!);
-            settleInterruptedRun(runtime, owner!, runId);
+            settleInterruptedSession(set, owner);
+            settleInterruptedRun(runtime, owner, runId);
             releaseComputerUseIfIdle(get());
           }
           return;

@@ -2,7 +2,7 @@
 //! interrupt request, its reply and the terminal notification.
 use super::{
     approvals, non_blank, notifications::route, AppServer, Expect, Handled, TurnStarted, TurnView,
-    CANCELLED, INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT,
+    CANCELLED, INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, PROVIDER_MISSING,
 };
 use crate::engine::qoder_session::{encode_ndjson, jsonrpc_id_key, jsonrpc_request, KILL_POLL};
 use crate::engine::{read_line_capped, LineRead, TurnCore, TurnState, MAX_LINE_BYTES};
@@ -167,7 +167,7 @@ impl AppServer {
                     continue;
                 }
 
-                return rpc_result(&value).map(Some);
+                return rpc_result(label, &value).map(Some);
             }
             if id.is_none() && value["method"] == "turn/started" {
                 if let Some(target) = interrupt.as_deref_mut() {
@@ -276,8 +276,13 @@ fn observe_start(thread: Option<&str>, turn: &mut Option<String>, params: &Value
     }
 }
 
-fn rpc_result(value: &Value) -> Result<Value, String> {
+fn rpc_result(method: &str, value: &Value) -> Result<Value, String> {
     if let Some(error) = value.get("error") {
+        if method == "thread/resume" && error["data"]["type"] == "modelProviderNotConfigured" {
+            if let Some(provider) = non_blank(error.pointer("/data/modelProvider")) {
+                return Err(format!("{PROVIDER_MISSING}{provider}"));
+            }
+        }
         // Label-free so `terminal_message` surfaces the CLI's own
         // words instead of this driver's.
         return Err(format!(

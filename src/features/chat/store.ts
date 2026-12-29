@@ -189,7 +189,6 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
-  eventTeardowns.push(api.subscribe(onQueueSelection));
   const sessionActions = createSessionActions({
     set,
     get,
@@ -214,6 +213,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     stampActiveTab,
   });
   const composerActions = createComposerActions({ set });
+  eventTeardowns.push(api.subscribe(onQueueSelection));
 
   return {
     ...initialChatState(set),

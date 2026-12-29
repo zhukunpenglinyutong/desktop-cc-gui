@@ -240,9 +240,12 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
         const cards = current.messages.filter((m) =>
           m.question?.status === "pending" || (m.grant?.status === "pending" && m.path),
         );
-        if (cards.length || current.queue.length || current.failedQueue?.length) {
+        const closedDraft = current.queue.length || current.failedQueue?.length ||
+          s.drafts[cached] || !isEmptyAttachments(s.composerAttachments[cached])
+          ? current.closedDraft : undefined;
+        if (cards.length || current.queue.length || current.failedQueue?.length || closedDraft) {
           bySession[cached] = {
-            ...EMPTY_SESSION, messages: cards, historyEvicted: true,
+            ...EMPTY_SESSION, messages: cards, historyEvicted: true, closedDraft,
             settledRunIds: current.settledRunIds,
             queue: current.queue, failedQueue: current.failedQueue, interrupted: current.interrupted,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
@@ -339,6 +342,16 @@ function createClosedTabCache(deps: TabDeps) {
   return { rememberClosedTab, onClosedTabChange, forgetClosedTab, forgetClosedTabs };
 }
 
+function pendingSelection(state: ChatStore, engine: string, workspacePath: string) {
+  if (engine !== "codex") return;
+  const key = sessionKey(engine, null, workspacePath);
+  const pending = state.bySession[key];
+  if (pending?.streaming || pending?.queue.length || pending?.failedQueue?.length ||
+      state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key])) {
+    return pending?.closedDraft;
+  }
+}
+
 function openPendingTab(
   s: ChatStore,
   workspacePath: string,
@@ -354,6 +367,7 @@ function openPendingTab(
   const tab: ActiveSession = existing ?? {
     engine,
     sessionId: null,
+    ...pendingSelection(s, engine, workspacePath),
     workspacePath,
   };
   const openTabs = existing ? s.openTabs : [...s.openTabs, tab];
@@ -642,12 +656,17 @@ export function createTabActions(
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
     const key = sessionKey(engine, sessionId, workspacePath);
-    const current = s.bySession[key];
-    const queue = current?.queue.map(item =>
+    const current = s.bySession[key] ?? EMPTY_SESSION;
+    const queue = current.queue.map(item =>
       !item.source || item.source.workspacePath === workspacePath ? { ...item, manualOnly: true } : item,
     );
-    set({ openTabs, ...(queue?.length && {
-      bySession: { ...s.bySession, [key]: { ...current, queue } },
+    const { engine: _engine, sessionId: _session, workspacePath: _workspace, ...selection } = s.openTabs[idx];
+    const closedDraft = engine === "codex" && !sessionId &&
+      (current.streaming || current.queue.length || current.failedQueue?.length ||
+        s.drafts[key] || !isEmptyAttachments(s.composerAttachments[key]))
+      ? selection : undefined;
+    set({ openTabs, ...((queue.length || closedDraft || current.closedDraft) && {
+      bySession: { ...s.bySession, [key]: { ...current, queue, closedDraft } },
     }) });
     rememberClosedTab(sessionKey(engine, sessionId, workspacePath));
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {

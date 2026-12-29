@@ -1,4 +1,3 @@
-import type { QueueLaunch } from "./message-queue-actions";
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -29,6 +28,7 @@ import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
+import type { QueueLaunch, QueueState } from "./message-queue-actions";
 import { appendCommittedRows } from "./session-utils";
 import { prepareSessionContributions, sessionContributionScope } from "./session-contributions";
 import { workspaceMetadata } from "./lifecycle";
@@ -43,20 +43,29 @@ import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
 import { acceptLaunch } from "./message-ack";
+import { isResumeNudgeRow } from "../internal-rows";
+
+type PromptOptions = SendOptions & { queueLaunch?: QueueLaunch };
+type PendingSend = {
+  cancelled: boolean;
+  runId: string;
+  restoreUnsent?: () => void;
+  release?: () => void;
+};
 
 export type SendPrompt = (
   tab: ActiveSession,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: QueueLaunch,
+  options?: PromptOptions,
 ) => Promise<boolean>;
 
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   events: typeof import("./engine-events");
   replayDeps: EngineEventDeps;
   computerUseRows: WeakSet<object>;
-  pendingSends: Map<string, { cancelled: boolean; runId: string }>;
+  queues: QueueState;
+  pendingSends: Map<string, PendingSend>;
   drainQueue: (key: string) => void;
 }
 
@@ -91,8 +100,7 @@ function beginTurn(
   composerText: string,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: QueueLaunch,
+  options?: PromptOptions,
 ) {
   const { set, get, pendingSends, computerUseRows } = context;
   const engine = tab.engine;
@@ -107,11 +115,16 @@ function beginTurn(
   const cuaRefusal = options?.computerUse
     ? computerUseRefusalKey(get().engines, engine)
     : null;
-  if (cuaRefusal) {
+  const queuedLaunch = options?.queueLaunch;
+  if (queuedLaunch) {
+    if (!queuedLaunch.ready()) return null;
+    const rest = get().bySession[key].queue.slice(1);
     patchSession(set, key, {
-      error: i18n.t(cuaRefusal),
-      ...(queueLaunch && { queue: [{ ...queueLaunch.item, blocked: true }, ...get().bySession[key].queue.slice(1)] }),
+      queue: cuaRefusal ? [{ ...queuedLaunch.item, blocked: true }, ...rest] : rest,
     });
+  }
+  if (cuaRefusal) {
+    patchSession(set, key, { error: i18n.t(cuaRefusal) });
     return null;
   }
   const { model, effort, provider } = resolveSelection(context, tab, key);
@@ -144,10 +157,10 @@ function beginTurn(
     {
       streaming: true,
       observedTurn: undefined,
-      retryComposer: false,
-      ...(queueLaunch && { queue: get().bySession[key].queue.slice(1) }),
       error: null,
+      codexProviderConflict: undefined,
       deliveryUncertain: false,
+      retryComposer: false,
       interrupted: false,
       turnStartedAt: Date.now(),
       activeModel: model,
@@ -165,9 +178,12 @@ function beginTurn(
     },
   );
   const optimisticRow = get().bySession[key]?.messages.at(-1);
+  if (optimisticRow) {
+    context.queues.origins.set(optimisticRow, options?.queueLaunch?.source ?? context.queues.origin(tab));
+  }
   if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
   return {
-    context, tab, composerText, prompt, images, options, queueLaunch,
+    context, tab, composerText, prompt, images, options,
     engine, key, workspace, hookRunId, priorRoutes, pendingSend,
     releaseUnacked, optimisticRow, model, effort, provider,
   };
@@ -198,7 +214,41 @@ function withdrawUnsent(turn: PreparedTurn, target: string) {
   }
 }
 
+// A removed tab may already have reopened with the same id and permission.
+// Once the original selection is lost, only a manual send can resume it.
+function pauseInvalidQueue(
+  { set, pendingSends }: SendContext, key: string, pendingSend: PendingSend,
+  releaseUnacked: () => void, queueLaunch?: QueueLaunch, optimisticRow?: object,
+) {
+  if (!queueLaunch || pendingSend.cancelled || pendingSends.get(key) !== pendingSend ||
+      queueLaunch.check()) return false;
+  pendingSends.delete(key);
+  releaseUnacked();
+  set(s => {
+    const current = s.bySession[key];
+    if (!current) return {};
+    const head = { ...queueLaunch.item, source: queueLaunch.source, manualOnly: true };
+    return {
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      bySession: {
+        ...s.bySession,
+        [key]: {
+          ...current, streaming: false, turnStartedAt: null, error: i18n.t("chat.queuePaused"),
+          queue: [head, ...current.queue],
+          ...(optimisticRow && {
+            messages: current.messages.filter(row => row !== optimisticRow),
+            activeComputerUse: false, computerUseRunId: undefined,
+          }),
+        },
+      },
+    };
+  });
+  return true;
+}
+
 function abandonedDuringPreparation(turn: PreparedTurn) {
+  if (pauseInvalidQueue(turn.context, turn.key, turn.pendingSend, turn.releaseUnacked,
+      turn.options?.queueLaunch, turn.optimisticRow)) return true;
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
   releaseUnacked();
@@ -254,6 +304,10 @@ function registerLaunch(
   // events would lose their runtime and afterTurn delivery.
   const lifecycle = {
     turnId: hookRunId,
+    codexInput: engine === "codex" && tab.sessionId && turn.optimisticRow &&
+      !options?.nativeCompact && !options?.onStarted && !options?.computerUse &&
+      !hasAgentBlock(turn.composerText) && !isResumeNudgeRow(turn.optimisticRow)
+      ? { row: turn.optimisticRow, text: turn.composerText, images: turn.images } : undefined,
     engine,
     computerUse: options?.computerUse === true,
     sessionId: tab.sessionId,
@@ -362,11 +416,11 @@ function rejectTurn(
     if (!resumed) {
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
       patchSession(set, failedKey, {
+        ...(options?.queueLaunch && !uncertain && !conflict && !recoveryFailed && !lifecycle.priorTurnSettled ? {
+          failedQueue: [...(get().bySession[failedKey]?.failedQueue ?? []), options.queueLaunch.item],
+        } : {}),
         error: sendError, deliveryUncertain: uncertain, streaming: false, turnStartedAt: null,
         retryComposer: recoveryFailed || conflict,
-        ...(turn.queueLaunch && !uncertain && !conflict && !recoveryFailed && !lifecycle.priorTurnSettled ? {
-          failedQueue: [...(get().bySession[failedKey]?.failedQueue ?? []), turn.queueLaunch.item],
-        } : {}),
       });
       // A failed launch has no terminal event to drain its queue.
       void get().refreshSessionUsage(failedKey);
@@ -413,8 +467,7 @@ export async function sendPrompt(
   tab: ActiveSession,
   prompt: string,
   images: string[],
-  options?: SendOptions,
-  queueLaunch?: QueueLaunch,
+  options?: PromptOptions,
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
@@ -462,8 +515,7 @@ export async function sendPrompt(
       }
     }
   }
-  if (queueLaunch && !queueLaunch.ready()) return false;
-  const turn = beginTurn(context, tab, composerText, prompt, images, options, queueLaunch);
+  const turn = beginTurn(context, tab, composerText, prompt, images, options);
   if (!turn) return false;
   const { key, engine, hookRunId, workspace, pendingSend, releaseUnacked } = turn;
   const pendingSwitch = get().pendingRuntimeSwitch;
@@ -482,24 +534,6 @@ export async function sendPrompt(
     occurredAt: new Date().toISOString(),
   });
   if (abandonedDuringPreparation(turn)) return false;
-  if (queueLaunch && !queueLaunch.check()) {
-    pendingSends.delete(key);
-    releaseUnacked();
-    context.set(state => {
-      const session = state.bySession[key];
-      if (!session) return {};
-      return {
-        streamingByKey: setSessionFlag(state.streamingByKey, key, false),
-        bySession: { ...state.bySession, [key]: {
-          ...session, streaming: false, turnStartedAt: null, error: i18n.t("chat.queuePaused"),
-          messages: session.messages.filter(row => row !== turn.optimisticRow),
-          queue: [{ ...queueLaunch.item, manualOnly: true }, ...session.queue],
-          activeComputerUse: false, computerUseRunId: undefined,
-        } },
-      };
-    });
-    return false;
-  }
   const launch = registerLaunch(turn, scope, beforeTurn, agentResolveError);
   try {
     const result = await startTurn(turn, launch, memoryBot);

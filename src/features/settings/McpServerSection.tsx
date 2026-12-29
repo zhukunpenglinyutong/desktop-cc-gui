@@ -13,10 +13,10 @@ import {
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
 import { LocalOnlyNotice } from "@/components/application/settings/local-only-notice";
-import { relativeTime } from "@/features/chat/time";
+import { useRelativeTime } from "@/features/chat/use-relative-time";
 import { useCopied } from "@/hooks/use-copied";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
-import { ipc, type McpServerInfo } from "@/lib/ipc";
+import { ipc, type McpServerClient, type McpServerInfo } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { listen } from "@/lib/transport";
 
@@ -130,13 +130,7 @@ function McpServerPane() {
             {info.clients.length === 0 ? (
               <p className="py-3 pr-3 text-body-2-regular text-text-secondary">{t("settings.mcpServerNoClients")}</p>
             ) : (
-              info.clients.map((client) => (
-                <SettingsRow
-                  key={client.name}
-                  label={client.version ? `${client.name} ${client.version}` : client.name}
-                  description={t("settings.mcpServerClientSeen", { time: relativeTime(client.lastSeenAt) })}
-                />
-              ))
+              info.clients.map((client) => <ClientRow key={client.name} client={client} />)
             )}
           </SettingsCard>
           <p className="px-3 text-body-2-regular text-text-secondary">{t("settings.mcpServerFootnote")}</p>
@@ -155,6 +149,17 @@ function McpServerPane() {
         />
       )}
     </div>
+  );
+}
+
+function ClientRow({ client }: { client: McpServerClient }) {
+  const { t } = useTranslation();
+  const time = useRelativeTime(client.lastSeenAt);
+  return (
+    <SettingsRow
+      label={client.version ? `${client.name} ${client.version}` : client.name}
+      description={t("settings.mcpServerClientSeen", { time })}
+    />
   );
 }
 

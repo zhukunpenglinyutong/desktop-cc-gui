@@ -7,6 +7,7 @@ struct ForkSessionArgs {
     engine: String,
     session_id: String,
     at: Option<crate::engine::fork::ForkAnchor>,
+    codex_channel: Option<crate::engine::fork::CodexForkChannel>,
 }
 
 #[derive(Deserialize)]
@@ -81,7 +82,7 @@ routes! {
                 .await,
         ),
     fork_session(a: ForkSessionArgs) =>
-        ser(crate::engine::fork::fork_session(app.state(), a.engine, a.session_id, a.at).await),
+        ser(crate::engine::fork::fork_session(app.state(), a.engine, a.session_id, a.at, a.codex_channel).await),
     remember_session_model(a: RememberModelArgs) =>
         ser(crate::history::reader::remember_session_model(
             app.state(),
