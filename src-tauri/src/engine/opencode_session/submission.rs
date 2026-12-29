@@ -27,6 +27,18 @@ pub(super) async fn claim_session(
     Ok(false)
 }
 
+/// v2 `/api/session/:id/prompt` expects the turn input inside a required
+/// top-level `prompt` object (`{ "prompt": { "text", "files"?, "agents"? } }`).
+/// A bare `{ "text": ... }` body fails server-side schema validation with
+/// `400 Missing key at ["prompt"]`.
+pub(super) fn v2_prompt_payload(text: &str, files: Vec<Value>) -> Value {
+    let mut prompt = json!({ "text": text });
+    if !files.is_empty() {
+        prompt["files"] = Value::Array(files);
+    }
+    json!({ "prompt": prompt })
+}
+
 fn prepare_prompt(
     server: &ServerHandle,
     directory: &str,
@@ -70,11 +82,7 @@ fn prepare_prompt(
                     "source": { "type": "inline" },
                 }));
             }
-            let mut body = json!({ "text": req.prompt });
-            if !files.is_empty() {
-                body["files"] = Value::Array(files);
-            }
-            body
+            v2_prompt_payload(&req.prompt, files)
         }
     };
     let path = match server.api {

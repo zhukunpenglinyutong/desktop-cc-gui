@@ -194,3 +194,29 @@ async fn immediate_resend_waits_for_previous_stop_and_claims_the_session() {
     assert_eq!(owner.run_id, "next");
     assert!(Arc::ptr_eq(&owner.killed, &next.killed));
 }
+
+#[test]
+fn v2_prompt_payload_wraps_input_under_prompt() {
+    use super::super::submission::v2_prompt_payload;
+    // opencode 2.x validates the body against
+    // `Struct({ prompt: PromptInput, ... })`; a top-level `text` is
+    // rejected with 400 `Missing key at ["prompt"]`.
+    let text_only = v2_prompt_payload("测试提问", Vec::new());
+    assert_eq!(text_only, json!({ "prompt": { "text": "测试提问" } }));
+    assert!(text_only.get("text").is_none());
+    assert!(text_only["prompt"].get("files").is_none());
+
+    let with_file = v2_prompt_payload(
+        "看图",
+        vec![json!({
+            "uri": "data:image/png;base64,AA==",
+            "source": { "type": "inline" },
+        })],
+    );
+    assert_eq!(with_file["prompt"]["text"], "看图");
+    assert_eq!(
+        with_file["prompt"]["files"][0]["uri"],
+        "data:image/png;base64,AA=="
+    );
+    assert!(with_file.get("files").is_none());
+}
