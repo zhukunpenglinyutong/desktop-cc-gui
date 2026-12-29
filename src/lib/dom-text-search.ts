@@ -86,21 +86,49 @@ function createMatcher(query: string, options: TextSearchOptions): TextMatcher |
   const literal = options.caseSensitive ? needle : needle.toLowerCase();
   return {
     exec(text) {
-      const haystack = options.caseSensitive ? text : text.toLowerCase();
+      const folded = options.caseSensitive ? { haystack: text, map: null } : foldCase(text);
+      const { haystack, map } = folded;
       const matches: TextMatchRange[] = [];
       let from = 0;
       for (;;) {
         const at = haystack.indexOf(literal, from);
         if (at === -1) break;
-        const end = at + literal.length;
-        if (!options.wholeWord || isWholeWord(text, at, end)) {
-          matches.push({ start: at, end });
+        from = at + literal.length;
+        const start = map ? map.start[at] : at;
+        const end = map ? map.end[from - 1] : from;
+        if (!options.wholeWord || isWholeWord(text, start, end)) {
+          matches.push({ start, end });
         }
-        from = end;
       }
       return matches;
     },
   };
+}
+
+interface CaseFoldMap {
+  /** For each code unit of the folded text, where its character starts in the source. */
+  start: number[];
+  /** For each code unit of the folded text, where its character ends in the source. */
+  end: number[];
+}
+
+/** Lower-cases `text` for a case-insensitive search. A few characters grow
+ *  when lower-cased ("İ" becomes "i" plus a combining dot), which shifts every
+ *  later offset, so in that case also map folded offsets back to `text`. */
+function foldCase(text: string): { haystack: string; map: CaseFoldMap | null } {
+  const haystack = text.toLowerCase();
+  if (haystack.length === text.length) return { haystack, map: null };
+  const map: CaseFoldMap = { start: [], end: [] };
+  let source = 0;
+  for (const char of text) {
+    const next = source + char.length;
+    for (let i = char.toLowerCase().length; i > 0; i -= 1) {
+      map.start.push(source);
+      map.end.push(next);
+    }
+    source = next;
+  }
+  return { haystack, map };
 }
 
 /** Matches of `query` in a plain string, using the same options as the DOM
