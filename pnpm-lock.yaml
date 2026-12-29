@@ -103,6 +103,9 @@ importers:
       lowlight:
         specifier: 3.3.0
         version: 3.3.0
+      mdast-util-from-markdown:
+        specifier: ^2.0.3
+        version: 2.0.3
       lucide-react:
         specifier: ^0.562.0
         version: 0.562.0(react@18.3.1)
@@ -160,6 +163,9 @@ importers:
       unified:
         specifier: ^11.0.5
         version: 11.0.5
+      unist-util-visit:
+        specifier: ^5.1.0
+        version: 5.1.0
       zustand:
         specifier: ^5
         version: 5.0.15(@types/react@18.3.31)(react@18.3.1)(use-sync-external-store@1.6.0(react@18.3.1))

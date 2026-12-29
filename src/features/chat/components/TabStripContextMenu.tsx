@@ -12,7 +12,7 @@ import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
-import { resolveExportTargetByIdentity } from "../export-target";
+import { canExportActiveSession, resolveExportTarget } from "../export-target";
 import { useChatStore } from "../store";
 import { copyText } from "@/lib/clipboard";
 import { ipc, type SessionMeta } from "@/lib/ipc";
@@ -106,11 +106,8 @@ function sessionActions(
         label: t("chat.exportSessionMarkdown"),
         icon: <Download className="size-4" aria-hidden />,
         onSelect: () => {
-          const resolved = target?.sessionId
-            ? resolveExportTargetByIdentity(
-                { engine: target.engine, sessionId: target.sessionId, workspacePath: target.workspacePath },
-                useChatStore.getState(),
-              )
+          const resolved = target && canExportActiveSession(targetMeta, target)
+            ? resolveExportTarget(targetMeta, useChatStore.getState())
             : { status: "invalid" as const };
           if (resolved.status === "invalid") {
             useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });

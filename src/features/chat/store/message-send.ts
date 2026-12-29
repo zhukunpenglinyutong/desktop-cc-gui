@@ -5,6 +5,7 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import { sessionKey, type ActiveSession } from "./persistence";
 import {
+  EMPTY_SESSION,
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
@@ -28,7 +29,7 @@ import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
-import { appendCommittedRows } from "./session-utils";
+import { appendCommittedRows, historyRoute, matchesHistorySource } from "./session-utils";
 import { prepareSessionContributions, sessionContributionScope } from "./session-contributions";
 import { workspaceMetadata } from "./lifecycle";
 import {
@@ -109,6 +110,22 @@ function beginTurn(
     patchSession(set, key, { error: i18n.t(cuaRefusal) });
     return null;
   }
+  const listedSource = tab.sessionId
+    ? historyRoute(get(), engine, tab.sessionId, tab.workspacePath)
+    : undefined;
+  const cached = get().bySession[key];
+  const existingSource = cached?.historySource;
+  if (listedSource && cached && !matchesHistorySource(listedSource, existingSource)) {
+    if (cached.streaming || cached.loading || cached.queue.length || get().streamingByKey[key]) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return null;
+    }
+    set((s) => ({ bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: listedSource, historyEvicted: true } } }));
+  }
+  if (!listedSource && existingSource?.remote) {
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+    return null;
+  }
   const { model, effort, provider } = resolveSelection(context, tab, key);
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
@@ -125,15 +142,6 @@ function beginTurn(
   set((s) => ({
     streamingByKey: setSessionFlag(s.streamingByKey, key, true),
   }));
-  const listedSource = tab.sessionId
-    ? get().sessions.find(
-        (row) =>
-          row.engine === tab.engine &&
-          row.sessionId === tab.sessionId &&
-          row.workspacePath === tab.workspacePath,
-      )
-    : undefined;
-  const existingSource = get().bySession[key]?.historySource;
   const historySource = listedSource
     ? {
         workspacePath: listedSource.workspacePath,

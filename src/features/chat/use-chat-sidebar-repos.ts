@@ -1,3 +1,4 @@
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { AiChatRepo, AiChatRepoSection } from "@/components/application/ai-chat/ai-chat-sidebar";
@@ -47,6 +48,7 @@ function indexThreads(
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
   });
+  const index = sessionsByKey(sessions);
   for (const session of ordered) {
     const { engine, sessionId, workspacePath, pinned, updatedAt } = session;
     const id = sessionKey(engine, sessionId, workspacePath);
@@ -54,7 +56,7 @@ function indexThreads(
     const threads = bucket(rows, workspacePath);
     bucket(positions, id).push({ path: workspacePath, index: threads.length });
     threads.push({
-      id, engine, pinned, label: sessionTitle(session, untitled), time: updatedAt,
+      id: catalogThreadId(index, id, workspacePath), engine, pinned, label: sessionTitle(session, untitled), time: updatedAt,
       streaming: false, retrying: false, unseen: false,
     });
   }

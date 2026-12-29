@@ -301,7 +301,7 @@ describe("resolveSessionMessagesForExport & saveSessionMarkdownFile", () => {
     useChatStore.setState({ sessions: [], bySession: {}, streamingByKey: {}, active: null });
   });
 
-  it("reuses complete in-memory messages while streaming or before persistence", async () => {
+  it("checks persisted history even while streaming and only trusts memory before persistence", async () => {
     const session = makeSession();
     const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
     const inMemory = [msg({ seq: 1, role: "user", text: "live prompt" })];
@@ -315,11 +315,13 @@ describe("resolveSessionMessagesForExport & saveSessionMarkdownFile", () => {
         }),
       },
     });
-    const spy = vi.spyOn(ipc, "loadAllSessionMessages");
-
-    const resolved = await resolveSessionMessagesForExport(session);
-    expect(resolved).toBe(inMemory);
-    expect(spy).not.toHaveBeenCalled();
+    const full = [msg({ seq: 1, role: "user", text: "Q1" }), msg({ seq: 2, role: "assistant", text: "A1" }), ...inMemory];
+    const spy = vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValueOnce(full)
+      .mockRejectedValueOnce(new Error("export_opencode_limit"));
+    await expect(resolveSessionMessagesForExport(session)).resolves.toEqual(full);
+    await expect(resolveSessionMessagesForExport(session)).rejects.toThrow("export_opencode_limit");
+    expect(spy).toHaveBeenCalledTimes(2);
+    spy.mockClear();
 
     // Unpersisted session (empty filePath, not remote) also reuses complete memory.
     const unpersisted = makeSession({ filePath: "", remote: false });
@@ -428,6 +430,8 @@ describe("resolveSessionMessagesForExport & saveSessionMarkdownFile", () => {
       session.sessionId,
       session.workspacePath,
       session.remotePath,
+      undefined,
+      undefined,
     );
   });
 
@@ -737,7 +741,7 @@ it("aligns live tail against host-truncated web tool payloads and re-reads lates
   const q2 = msg({ seq: 3, role: "user", text: "Analyze huge dump" });
   const hugeArgs = JSON.parse(`{"b":1.0,"10":"ten","2":"two","data":"${"z".repeat(10_030)}"}`) as Record<string, unknown>;
   const prettyArgs = JSON.stringify(hugeArgs, null, 2);
-  const hugeResultObj = JSON.parse(`{"tail":"ok","2":"second","0":"first","dump":"${"R".repeat(10_040)}"}`) as Record<string, unknown>;
+  const hugeResultObj = JSON.parse(`{"tail":"ok","n":0.000001,"2":"second","0":"first","dump":"${"R".repeat(10_040)}"}`) as Record<string, unknown>;
   const prettyResult = JSON.stringify(hugeResultObj, null, 2);
   const savedTruncatedTool: Message = {
     ...msg({
@@ -886,6 +890,24 @@ it("preserves heading boundaries, indented code, millisecond timestamps and safe
   expect(buildExportFilename(makeSession({ title: "CON.txt" }))).toMatch(/^session-/);
 });
 
+it("isolates HTML, non-breaking fence suffixes and reference links across messages", async () => {
+  const { createElement } = await import("react");
+  const { renderToStaticMarkup } = await import("react-dom/server");
+  const { default: Markdown } = await import("react-markdown");
+  for (const body of ["<!-- open", "<pre>\nopen", "~~~\ncode\n~~~\u00a0\nstill code"]) {
+    const { markdown } = formatSessionMarkdown(makeSession(), [
+      msg({ seq: 1, role: "user", text: "[first][1]\n\n[1]: https://first.test" }),
+      msg({ seq: 2, role: "assistant", text: body }),
+      msg({ seq: 3, role: "user", text: "[second][1]\n\n[1]: https://second.test" }),
+    ], DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS);
+    const html = renderToStaticMarkup(createElement(Markdown, { children: markdown }));
+    expect(html.match(/<h2>/g)).toHaveLength(3);
+    expect(html).toContain('href="https://first.test">first</a>');
+    expect(html).toContain('href="https://second.test">second</a>');
+    if (body.startsWith("~~~")) expect(html).toContain("still code\n</code>");
+  }
+});
+
 it("keeps valid list-embedded code fences intact and closes only leaking top-level fences", async () => {
   const { createElement } = await import("react");
   const { renderToStaticMarkup } = await import("react-dom/server");
@@ -1008,6 +1030,24 @@ it("keeps valid list-embedded code fences intact and closes only leaking top-lev
     }),
     { numRuns: 300 },
   );
+});
+
+it("reads only the new remote route after sending and rejects a temporarily hidden remote as a draft", async () => {
+  const session = makeSession({ filePath: "", remote: true, remotePath: "/remote/B" });
+  const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+  const saved = [msg({ seq: 1, role: "user", text: "B" })];
+  const load = vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(saved);
+  const snapshot = makeSessionState({ messages: saved, historySource: session, streaming: true, historyEvicted: true });
+  useChatStore.setState({ sessions: [session], bySession: { [key]: snapshot } });
+  await expect(resolveSessionMessagesForExport(session)).resolves.toEqual(saved);
+  expect(load).toHaveBeenCalledWith(session.engine, session.sessionId, session.workspacePath, "/remote/B", undefined, undefined);
+  useChatStore.setState({ sessions: [], hiddenRemoteSessions: [session] });
+  try {
+    await expect(resolveSessionMessagesForExport({ ...session, remote: false, remotePath: undefined })).rejects.toThrow();
+    expect(load).toHaveBeenCalledTimes(1);
+  } finally {
+    useChatStore.setState({ hiddenRemoteSessions: [] });
+  }
 });
 
 it("never shares live memory owned by another workspace or remote path", async () => {

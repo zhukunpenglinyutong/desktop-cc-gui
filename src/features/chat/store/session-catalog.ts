@@ -18,7 +18,7 @@ import { dropComposerState } from "./attachments";
 import { listExternalSessionMetas, setSessionSourcesChangedCallback } from "@/features/plugins/runtime/session-source";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
-import { mergeExternalSessions, preserveUnscannedSessions, visibleSessions } from "./session-utils";
+import { matchesHistorySource, mergeExternalSessions, preserveUnscannedSessions, visibleSessions } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 import type { AppSettings, PlanReview } from "@/lib/ipc";
@@ -265,7 +265,7 @@ function reconcileSessions(
   for (const [index, meta] of merged.entries()) {
     const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
     const current = bySession[key];
-    if (!current) continue;
+    if (!current || (current.historySource && !matchesHistorySource(meta, current.historySource))) continue;
     // A successful local selection can be newer than this scan even when
     // the sessions_changed read it triggered has yet to return.
     const provider = (current.providerChoice?.committed ?? 0) > request

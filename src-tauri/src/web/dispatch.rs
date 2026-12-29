@@ -87,83 +87,38 @@ fn js_array_index(key: &str) -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
-/// Convert integral floats within JS's safe integer range (`1.0` -> `1`, `-0.0` -> `0`)
-/// so host pretty-printing matches browser `JSON.stringify`.
-fn js_safe_integral_float(num: &serde_json::Number) -> Option<i64> {
-    if num.is_i64() || num.is_u64() {
-        return None;
-    }
-    let f = num.as_f64()?;
-    if f.is_finite()
-        && f.fract() == 0.0
-        && (-9_007_199_254_740_991.0..=9_007_199_254_740_991.0).contains(&f)
-    {
-        Some(f as i64)
-    } else {
-        None
-    }
-}
+/// Use the same number spelling and object key order as JSON.stringify.
+/// Delegate indentation, string escaping and container layout to serde_json.
+struct JsValue<'a>(&'a Value);
 
-/// Cheap read-only check so ordinary oversized JSON tool payloads (without
-/// out-of-order array-index keys or `.0` integral floats) avoid deep-cloning
-/// the `Value` tree and re-serializing a second time.
-fn needs_js_json_normalization(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => {
-            let mut seen_non_index = false;
-            let mut last_index: Option<u32> = None;
-            for (k, v) in map {
-                if let Some(idx) = js_array_index(k) {
-                    if seen_non_index || last_index.is_some_and(|prev| idx < prev) {
-                        return true;
-                    }
-                    last_index = Some(idx);
-                } else {
-                    seen_non_index = true;
-                }
-                if needs_js_json_normalization(v) {
-                    return true;
-                }
+impl serde::Serialize for JsValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(key, _)| js_array_index(key).unwrap_or(u32::MAX));
+                serializer.collect_map(entries.into_iter().map(|(k, v)| (k, JsValue(v))))
             }
-            false
+            Value::Array(items) => serializer.collect_seq(items.iter().map(JsValue)),
+            Value::Number(num)
+                if num
+                    .as_i64()
+                    .is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991) =>
+            {
+                num.serialize(serializer)
+            }
+            Value::Number(num) => {
+                let mut buffer = ryu_js::Buffer::new();
+                let text = buffer.format(
+                    num.as_f64()
+                        .ok_or_else(|| serde::ser::Error::custom("invalid export number"))?,
+                );
+                serde_json::value::RawValue::from_string(text.to_owned())
+                    .map_err(serde::ser::Error::custom)?
+                    .serialize(serializer)
+            }
+            other => other.serialize(serializer),
         }
-        Value::Array(items) => items.iter().any(needs_js_json_normalization),
-        Value::Number(num) => js_safe_integral_float(num).is_some(),
-        _ => false,
-    }
-}
-
-/// Normalize JSON object key ordering (array-index keys ascending first, then
-/// remaining keys in original insertion order) and integral floats (`1.0` -> `1`)
-/// so host-truncated Web tool payloads match browser `JSON.stringify(v, null, 2)`.
-fn normalize_value_for_js_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut indexed: Vec<(u32, &String, &Value)> = Vec::new();
-            let mut others: Vec<(&String, &Value)> = Vec::new();
-            for (k, v) in map {
-                if let Some(idx) = js_array_index(k) {
-                    indexed.push((idx, k, v));
-                } else {
-                    others.push((k, v));
-                }
-            }
-            indexed.sort_by_key(|(idx, _, _)| *idx);
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (_, k, v) in indexed {
-                out.insert(k.clone(), normalize_value_for_js_json(v));
-            }
-            for (k, v) in others {
-                out.insert(k.clone(), normalize_value_for_js_json(v));
-            }
-            Value::Object(out)
-        }
-        Value::Array(items) => Value::Array(items.iter().map(normalize_value_for_js_json).collect()),
-        Value::Number(num) => match js_safe_integral_float(num) {
-            Some(int) => Value::Number(int.into()),
-            None => Value::Number(num.clone()),
-        },
-        _ => value.clone(),
     }
 }
 
@@ -175,23 +130,17 @@ fn truncate_export_tool_field(
     };
     let formatted;
     let (text, lang) = if let Some(text) = value.as_str() {
-        (text.trim(), None)
+        let trimmed =
+            text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+        (trimmed, None)
     } else {
-        let initial = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-        if initial.char_indices().nth(MAX_EXPORT_TOOL_PAYLOAD_CHARS).is_none() {
-            return Ok((None, None));
-        }
-        if needs_js_json_normalization(value) {
-            // Release the first buffer before allocating the normalized Value and output.
-            drop(initial);
-            let normalized = normalize_value_for_js_json(value);
-            formatted = serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?;
-        } else {
-            formatted = initial;
-        }
+        formatted = serde_json::to_string_pretty(&JsValue(value)).map_err(|e| e.to_string())?;
         (formatted.as_str(), Some("json"))
     };
     let Some((boundary, _)) = text.char_indices().nth(MAX_EXPORT_TOOL_PAYLOAD_CHARS) else {
+        if value.as_str().is_some_and(|raw| raw.len() != text.len()) {
+            *slot = Some(Value::String(text.to_owned()));
+        }
         return Ok((None, None));
     };
     let omitted = text[boundary..].chars().count();
@@ -244,6 +193,7 @@ async fn load_export_messages(
         a.session_id,
         a.workspace_path,
         a.remote_path,
+        raw["expectedFilePath"].as_str().map(str::to_owned),
     )
     .await
 }

@@ -17,6 +17,7 @@ export interface ExportSnapshotLike {
 
 export interface ExportStoreSlice {
   sessions: SessionMeta[];
+  hiddenRemoteSessions?: SessionMeta[];
   bySession?: Record<string, ExportSnapshotLike | undefined>;
   streamingByKey?: Record<string, boolean | undefined>;
   active?: ActiveSession | null;
@@ -36,20 +37,6 @@ export function exportCandidates(sessions: SessionMeta[], target: Target) {
 
 function isPersistedSession(session: SessionMeta): boolean {
   return Boolean(session.remote || session.filePath.trim());
-}
-
-function sameExportSource(listed: SessionMeta, requested: SessionMeta) {
-  if (
-    listed.engine !== requested.engine ||
-    listed.sessionId !== requested.sessionId ||
-    listed.workspacePath !== requested.workspacePath ||
-    Boolean(listed.remote) !== Boolean(requested.remote)
-  ) {
-    return false;
-  }
-  if (listed.remote) return listed.remotePath === requested.remotePath;
-  // An unpersisted local draft may flush to disk while the dialog is open.
-  return !requested.filePath.trim() || listed.filePath === requested.filePath;
 }
 
 export function hasSessionIdCollision(session: Target, state: ExportStoreSlice): boolean {
@@ -123,7 +110,7 @@ export function resolveExportTarget(
   const hasLiveContent = snapshotHasMessages(snapshot);
   const matches = exportCandidates(state.sessions, session);
   if (matches.length > 0) {
-    if (matches.length !== 1 || !sameExportSource(matches[0], session)) {
+    if (matches.length !== 1 || !matchesHistorySource(matches[0], session)) {
       return { status: "invalid" };
     }
     const target = matches[0];
@@ -137,7 +124,7 @@ export function resolveExportTarget(
       hasLiveContent,
     };
   }
-  if (isPersistedSession(session)) return { status: "invalid" };
+  if (isPersistedSession(session) || exportCandidates(state.hiddenRemoteSessions ?? [], session).length) return { status: "invalid" };
   if (
     state.sessions.some(
       (row) => row.engine === session.engine && row.sessionId === session.sessionId,
@@ -162,7 +149,15 @@ export function resolveExportTargetByIdentity(
   if (!target.sessionId) return { status: "invalid" };
   const matches = exportCandidates(state.sessions, target);
   if (matches.length > 1) return { status: "invalid" };
-  if (matches.length === 1) return resolveExportTarget(matches[0], state);
+  if (matches.length === 1) {
+    const row = matches[0];
+    const key = sessionKey(row.engine, row.sessionId, row.workspacePath);
+    const cached = state.bySession?.[key];
+    if (snapshotHasMessages(cached) && cached?.historySource && !matchesHistorySource(row, cached.historySource)) {
+      return { status: "invalid" };
+    }
+    return resolveExportTarget(row, state);
+  }
   if (target.workspacePath === undefined || !target.workspacePath.trim()) {
     return { status: "invalid" };
   }

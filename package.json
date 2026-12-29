@@ -50,6 +50,7 @@
     "katex": "^0.16.47",
     "lowlight": "3.3.0",
     "lucide-react": "^0.562.0",
+    "mdast-util-from-markdown": "^2.0.3",
     "motion": "^12.43.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
@@ -68,6 +69,7 @@
     "streamdown": "^2.6.0",
     "tailwind-merge": "^3.6.0",
     "unified": "^11.0.5",
+    "unist-util-visit": "^5.1.0",
     "zustand": "^5"
   },
   "devDependencies": {

@@ -1,3 +1,4 @@
+import { historyRoute, matchesHistorySource } from "./session-utils";
 import { joinCodexPatches } from "../codex-patches";
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -130,10 +131,8 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   return result;
 }
 
-function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: string) {
-  const meta = s.sessions.find(
-    (x) => x.engine === engine && x.sessionId === sessionId,
-  );
+function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: string, workspacePath: string) {
+  const meta = historyRoute(s, engine, sessionId, workspacePath);
   const curSession = s.bySession[key];
   let bySession = s.bySession;
   if (meta) {
@@ -176,7 +175,7 @@ function activateSession(
     // remembered fields, tab activation, unseen clearing, and restored
     // bookkeeping into ONE store commit so tab switches do not fan out
     // multiple renders.
-    const bySession = restoreSelectors(s, key, engine, sessionId);
+    const bySession = restoreSelectors(s, key, engine, sessionId, workspacePath);
     // Native sessions read effort/provider from SessionState/database.
     // Strip legacy per-tab fields only when actually present; otherwise
     // preserve the stored tab & openTabs references so the sidebar and
@@ -285,6 +284,18 @@ export class SessionHistory {
       get().sessions,
     );
     const key = sessionKey(engine, sessionId, workspacePath);
+    const rows = get().sessions.filter((row) => row.engine === engine && row.sessionId === sessionId && row.workspacePath === workspacePath);
+    const source = rows[0] ?? historyRoute(get(), engine, sessionId, workspacePath);
+    const cached = get().bySession[key];
+    const changed = source && cached && !matchesHistorySource(source, cached.historySource);
+    if (rows.length > 1 || (changed && (cached.streaming || cached.queue.length || get().streamingByKey[key])) ||
+        (!source && (cached?.historySource?.remote || get().sessions.some((row) =>
+          row.engine === engine && row.sessionId === sessionId && row.workspacePath !== workspacePath))) ||
+        get().openTabs.some((tab) => tab.engine === engine && tab.sessionId === sessionId && tab.workspacePath !== workspacePath)) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return;
+    }
+    if (changed) set((s) => ({ bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: source } } }));
     activateSession(this.deps, key, engine, sessionId, workspacePath);
     const existing = get().bySession[key];
     // A follow-up can resume after its original transcript was evicted.
@@ -299,6 +310,7 @@ export class SessionHistory {
     const readId = ++this.historyReloadId;
     patchSession(set, key, {
       loading: true,
+      historySource: source ?? cached?.historySource ?? { workspacePath },
       error: null,
       historyReadId: readId,
       ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
@@ -308,12 +320,6 @@ export class SessionHistory {
       .listPlanReviews(engine, sessionId)
       .catch(() => null);
     try {
-      const source = get().sessions.find(
-        (row) =>
-          row.engine === engine &&
-          row.sessionId === sessionId &&
-          row.workspacePath === workspacePath,
-      );
       const page = await loadHistoryPage(engine, sessionId, workspacePath, 100, undefined, source);
       if (!this.ownsRead(key, readId)) return;
       const current = get().bySession[key];
@@ -323,7 +329,6 @@ export class SessionHistory {
       const pending = drainPending(key);
       const liveMessages = applyPendingStream(current, pending);
       patchSession(set, key, {
-        historySource: source ?? { workspacePath },
         messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
         historyReceipts: undefined,
         historyEvicted: false,
@@ -517,6 +522,11 @@ export class SessionHistory {
     if (!tab?.sessionId) return;
     const state = bySession[targetKey];
     if (!state?.nextBefore || state.loading) return;
+    const source = historyRoute(get(), tab.engine, tab.sessionId, tab.workspacePath);
+    if (source ? !matchesHistorySource(source, state.historySource) : state.historySource?.remote) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return;
+    }
     const readId = state.historyReadId ?? ++this.historyReloadId;
     patchSession(set, targetKey, { loading: true, historyReadId: readId });
     try {
@@ -526,6 +536,7 @@ export class SessionHistory {
         tab.workspacePath,
         100,
         state.nextBefore,
+        source,
       );
       if (!this.ownsRead(targetKey, readId)) return;
       const current = get().bySession[targetKey];

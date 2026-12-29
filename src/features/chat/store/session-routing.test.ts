@@ -83,6 +83,24 @@ it("never loads local history if a disabled remote tab's plugin misses one scan"
   }
 });
 
+it("binds hidden remote history before fetching and rejects stale pagination after a path change", async () => {
+  const route = { ...meta, remote: true, remotePath: "/A" };
+  set({ hiddenRemoteSessions: [route] });
+  vi.mocked(ipc.loadRemoteSessionPage).mockResolvedValueOnce({
+    messages: [{ role: "user", seq: 4, text: "A", ts: null }], nextBefore: 4, subagentHistory: [],
+  });
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  expect(get().bySession["codex/r1"].historySource).toMatchObject(route);
+  set({ sessions: [{ ...route, remotePath: "/B" }], hiddenRemoteSessions: [] });
+  await get().loadEarlier();
+  expect(ipc.loadRemoteSessionPage).toHaveBeenCalledTimes(1);
+  expect(get().actionError).toBeTruthy();
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  expect(ipc.loadRemoteSessionPage).toHaveBeenLastCalledWith(WS, "codex", "r1", "/B", 100, undefined);
+  expect(get().bySession["codex/r1"].messages).toEqual([]);
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+});
+
 async function setupComputerUse() {
   await get().init();
   const esc = vi.mocked(listenComputerUseEscape).mock.calls.at(-1)![0];

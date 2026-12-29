@@ -224,12 +224,14 @@ export const conversationCommands = {
     workspacePath?: string,
     remotePath?: string,
     options?: { includeTools: boolean; includeThinking: boolean },
+    expectedFilePath?: string,
   ) =>
     invoke<Message[]>("load_all_session_messages", {
       engine,
       sessionId,
       workspacePath: workspacePath ?? null,
       remotePath: remotePath ?? null,
+      expectedFilePath,
       ...(isWeb && { ...options, chunked: true }),
     }),
   deleteSession: (engine: string, sessionId: string) =>

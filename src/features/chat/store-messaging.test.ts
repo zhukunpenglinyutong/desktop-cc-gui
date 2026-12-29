@@ -571,6 +571,20 @@ describe("Claude parked send ownership", () => {
       filePath: "",
     });
 
+    const oldPath = remoteMeta.remotePath;
+    const updated = { ...remoteMeta, remotePath: "/home/u/.codex/sessions/new.jsonl" };
+    useChatStore.setState({
+      sessions: [updated], streamingByKey: {},
+      bySession: { "codex/remote-send-1": {
+        ...useChatStore.getState().bySession["codex/remote-send-1"], streaming: false,
+      } },
+    });
+    await useChatStore.getState().send("new question", []);
+    const changed = useChatStore.getState().bySession["codex/remote-send-1"];
+    expect(changed.messages.map((m) => m.text)).toEqual(["new question"]);
+    expect(changed.historySource?.remotePath).not.toBe(oldPath);
+    expect(changed.historySource?.remotePath).toBe(updated.remotePath);
+
     // When a stale historySource from another workspace (or missing remote info)
     // is already cached under the shared sessionKey, send refreshes it from the
     // matching catalog entry rather than keeping the wrong workspace/source.

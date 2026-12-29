@@ -191,7 +191,7 @@ async fn a_socket_won_as_the_switch_flips_is_not_published() {
 fn full_outbound_queue_does_not_arm_heartbeat_timeout() {
     let (out, _rx) = mpsc::channel(1);
     assert!(
-        out.try_send(OutFrame::Ping).is_ok(),
+        out.try_send(OutFrame::Text(String::new())).is_ok(),
         "fill the only queue slot"
     );
     let mut ping_sent_at = None;
@@ -201,6 +201,31 @@ fn full_outbound_queue_does_not_arm_heartbeat_timeout() {
         ping_sent_at.is_none(),
         "a Ping that never entered the queue cannot be awaited"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_export_does_not_start_ping_deadline_before_flush() {
+    let (out, mut rx) = mpsc::channel(100);
+    for _ in 0..81 {
+        out.try_send(OutFrame::Text(String::new())).unwrap();
+    }
+    let mut pending = None;
+    assert!(queue_heartbeat(&out, &mut pending));
+    let mut ack = pending.unwrap();
+    for _ in 0..81 {
+        tokio::time::advance(std::time::Duration::from_millis(600)).await;
+        assert!(matches!(rx.recv().await, Some(OutFrame::Text(_))));
+        assert!(matches!(
+            ack.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    let Some(OutFrame::Ping(sent)) = rx.recv().await else {
+        panic!()
+    };
+    let now = tokio::time::Instant::now();
+    sent.send(now).unwrap();
+    assert_eq!(ack.await.unwrap(), now);
 }
 
 #[test]

@@ -254,6 +254,27 @@ fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
 }
 
 #[test]
+fn export_tool_matches_browser_fraction_and_bounds_wire_padding() {
+    let mut padded = Some(Value::String(format!("abc{}", " ".repeat(50_000))));
+    assert_eq!(
+        truncate_export_tool_field(&mut padded).unwrap(),
+        (None, None)
+    );
+    assert_eq!(padded.unwrap(), "abc");
+    let mut value = Some(serde_json::json!({"n":0.000001,"s":"a".repeat(12_000)}));
+    let expected = format!(
+        "{{\n  \"n\": 0.000001,\n  \"s\": \"{}\"\n}}",
+        "a".repeat(12_000)
+    );
+    let (omitted, _) = truncate_export_tool_field(&mut value).unwrap();
+    assert_eq!(
+        omitted,
+        Some(expected.len() - MAX_EXPORT_TOOL_PAYLOAD_CHARS)
+    );
+    assert_eq!(value.unwrap(), &expected[..MAX_EXPORT_TOOL_PAYLOAD_CHARS]);
+}
+
+#[test]
 fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     // Parse from raw JSON so preserve_order keeps original non-JS key order
     // and preserves `1.0` as an f64 before truncation.
@@ -266,14 +287,11 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
         r#"{{"tail":"ok","2":"second","0":"first","dump":"{blob}"}}"#
     ))
     .unwrap();
-    assert!(needs_js_json_normalization(&raw_args));
-    assert!(needs_js_json_normalization(&raw_result));
-    assert!(!needs_js_json_normalization(&serde_json::json!({
-        "0": "ok",
-        "2": "ok",
-        "blob": blob,
-        "count": 42
-    })));
+    let ordinary = serde_json::json!({"0": "ok", "2": "ok", "blob": blob, "count": 42});
+    assert_eq!(
+        serde_json::to_string_pretty(&JsValue(&ordinary)).unwrap(),
+        serde_json::to_string_pretty(&ordinary).unwrap()
+    );
 
     let tool = crate::history::Message {
         seq: 1,
@@ -299,7 +317,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     assert!(visible[0]["argsOmitted"].as_u64().unwrap() > 0);
     // Matches JS JSON.stringify(v, null, 2): array indices ascending first (0..=2^32-2),
     // then non-index keys in original insertion order, safe integral floats as integers,
-    // and >2^53 floats left intact without i64 saturation.
+    // and numbers written with ECMAScript decimal/exponent cutoffs.
     let expected_prefix = concat!(
         "{\n",
         "  \"0\": \"zero\",\n",
@@ -308,7 +326,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
         "  \"4294967294\": \"maxIdx\",\n",
         "  \"b\": 1,\n",
         "  \"negZero\": 0,\n",
-        "  \"big\": 1e+20,\n",
+        "  \"big\": 100000000000000000000,\n",
         "  \"frac\": 1.5,\n",
         "  \"00\": \"z2\",\n",
         "  \"01\": \"pad\",\n",
@@ -343,8 +361,7 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     let raw_near_limit: Value = serde_json::from_str(&format!("[{}]", floats.join(","))).unwrap();
     let pretty_raw = serde_json::to_string_pretty(&raw_near_limit).unwrap();
     assert!(pretty_raw.chars().count() > MAX_EXPORT_TOOL_PAYLOAD_CHARS);
-    let normalized_pretty =
-        serde_json::to_string_pretty(&normalize_value_for_js_json(&raw_near_limit)).unwrap();
+    let normalized_pretty = serde_json::to_string_pretty(&JsValue(&raw_near_limit)).unwrap();
     assert!(normalized_pretty.chars().count() <= MAX_EXPORT_TOOL_PAYLOAD_CHARS);
     let near_tool = crate::history::Message {
         seq: 2,

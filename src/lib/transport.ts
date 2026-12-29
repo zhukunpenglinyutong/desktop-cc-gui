@@ -179,7 +179,7 @@ class WebBridge {
         const received = entry.exportChunks?.length ?? 0;
         if (
           !entry.exportChunks ||
-          (msg.chunks !== undefined && (typeof msg.chunks !== "number" || received !== msg.chunks))
+          received === 0 || received !== msg.chunks
         ) {
           entry.reject(new Error("Invalid export snapshot"));
         } else {

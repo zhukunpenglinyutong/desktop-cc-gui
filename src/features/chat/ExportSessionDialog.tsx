@@ -130,7 +130,10 @@ export function ExportSessionDialog({
         }
 
         if (mode === "copy") {
-          const ok = await copyText(markdown);
+          const ok = await copyText(markdown, () =>
+            mountedRef.current && requestId === requestIdRef.current &&
+            validExportTarget(session, useChatStore.getState()),
+          );
           if (!mountedRef.current || requestId !== requestIdRef.current) return;
           if (!ok) {
             setError(t("chat.exportMarkdown.copyFailed"));
@@ -162,6 +165,9 @@ export function ExportSessionDialog({
         const message = errorText(err);
         if (message === "export_opencode_limit") setError(t("chat.exportMarkdown.opencodeLimit"));
         else if (message === "export_source_mismatch") setError(t("chat.exportMarkdown.sourceError"));
+        else if (["export_incomplete", "Invalid export snapshot", "Invalid export chunk"].includes(message)) {
+          setError(t("chat.exportMarkdown.incomplete"));
+        }
         else setError(message || t("chat.exportMarkdown.failed"));
       } finally {
         if (mountedRef.current && requestId === requestIdRef.current) {
@@ -221,6 +227,14 @@ export function ExportSessionDialog({
             {t("chat.exportMarkdown.includeTools")}
           </Checkbox>
         </div>
+
+        <p className="text-caption-1-regular text-text-secondary">
+          {t("chat.exportMarkdown.privacy")}
+          {options.includeThinking && t("chat.exportMarkdown.shareThinking")}
+          {options.includeTools && t("chat.exportMarkdown.shareTools")}
+          {session.remote && t("chat.exportMarkdown.remoteCache")}
+          {session.engine === "dsh" && t("chat.exportMarkdown.dshScope")}
+        </p>
 
         {streaming && (
           <p className="text-caption-1-regular text-text-tertiary">

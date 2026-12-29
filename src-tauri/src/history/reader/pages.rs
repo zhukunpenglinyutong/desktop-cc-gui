@@ -535,6 +535,7 @@ pub(super) fn load_all_session_messages_blocking(
     engine: &str,
     session_id: &str,
     workspace: &str,
+    expected_path: &str,
 ) -> Result<Vec<Message>, String> {
     let path = db
         .read()
@@ -545,12 +546,25 @@ pub(super) fn load_all_session_messages_blocking(
         )
         .optional()
         .map_err(|e| e.to_string())?
+        .filter(|path| path.to_str() == Some(expected_path) && !expected_path.is_empty())
         .ok_or_else(|| "export_source_mismatch".to_string())?;
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
     if engine == "opencode" {
+        let actual = crate::history::split_opencode_db_path(&path)
+            .map(|(_, id)| id)
+            .or_else(|| path.file_stem()?.to_str().map(str::to_owned));
+        if actual.as_deref() != Some(session_id) {
+            return Err("export_source_mismatch".into());
+        }
         let mut messages = crate::history::extract::export_opencode_session(&path, &accepted_frames)?;
         crate::history::images::externalize_messages(&mut messages);
         return Ok(messages);
+    }
+    if engine == "agy" {
+        return Ok(crate::history::agy::read_agy_session(&path, &accepted_frames, true)?.messages);
+    }
+    if matches!(engine, "omp" | "pi" | "dsh") {
+        return crate::history::extract::export_line_messages(engine, &path, &accepted_frames);
     }
     let cached = cached_session(engine, &path, &accepted_frames, &accepted_signature, true)?;
     Ok(cached.parsed.messages.clone())

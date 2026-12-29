@@ -81,6 +81,12 @@ it("isolates concurrent export chunks and rejects out-of-order, truncated, or di
     socket.receive({ type: "response", id: 3, ok: true, chunked: true, chunks: 2 });
     await expect(missingLast).rejects.toThrow("Invalid export snapshot");
 
+    const noCount = invoke("load_all_session_messages");
+    await Promise.resolve();
+    socket.receive({ type: "exportChunk", id: 5, index: 0, payload: "[]" });
+    socket.receive({ type: "response", id: 5, ok: true, chunked: true });
+    await expect(noCount).rejects.toThrow("Invalid export snapshot");
+
     // Mid-stream disconnect rejects pending chunked export and releases state.
     socket.receive({ type: "exportChunk", id: 4, index: 0, payload: '[{"role":"user"' });
     socket.disconnect();

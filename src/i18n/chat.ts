@@ -392,6 +392,12 @@ export function chatMessages(text: Localize) {
     editSession: text("编辑会话", "Edit session", "세션 편집"),
     exportSessionMarkdown: text("导出为 Markdown", "Export as Markdown", "Markdown으로 내보내기"),
     exportMarkdown: {
+      incomplete: text("记录损坏或不完整，已停止导出。请刷新后重试。", "Export stopped because the history is incomplete or damaged. Refresh and retry.", "기록이 불완전하거나 손상되어 내보내기를 중단했습니다. 새로 고친 후 다시 시도하세요."),
+      privacy: text("分享前请核对正文、工作区名称和会话 ID。选项会保留，即使取消也一样。", "Review the text, workspace name and session ID before sharing. Options persist even if cancelled.", "공유 전 본문, 작업 공간 이름과 세션 ID를 확인하세요. 취소해도 설정은 유지됩니다."),
+      shareThinking: text(" 包含思考内容。", " Includes reasoning.", " 사고 과정이 포함됩니다."),
+      shareTools: text(" 包含工具路径、参数和结果，折叠不会隐藏这些数据。", " Tool paths, arguments and results are included even when collapsed.", " 접어도 도구 경로, 인수 및 결과가 포함됩니다."),
+      remoteCache: text(" 远端原始记录可能在复制或打开保存框前缓存到本机。", " Remote records may be cached locally before copying or opening the save dialog.", " 복사 또는 저장 대화상자가 열리기 전에 원격 원본이 로컬에 캐시될 수 있습니다."),
+      dshScope: text(" DSH 历史仅含问答和图片数量，不含工具调用。", " DSH history contains questions, replies and image counts only. Tool calls are unavailable.", " DSH 기록에는 질문, 답변 및 이미지 수만 포함되며 도구 호출은 제외됩니다."),
       sourceError: text(
         "无法唯一确认会话来源，请刷新会话列表后重试。",
         "Cannot identify the session source. Refresh the session list and try again.",

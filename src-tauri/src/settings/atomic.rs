@@ -13,8 +13,7 @@
 enum StagedPermissions {
     /// Owner-only (0600, preserving owner execute bit) for config/credential files.
     Private,
-    /// Preserve existing regular file permissions when overwriting; use OS umask
-    /// defaults for new user-facing documents.
+    /// Use OS umask defaults for new user-facing documents.
     PreserveOrDefault,
 }
 
@@ -62,6 +61,16 @@ where
     F: FnOnce(&mut std::fs::File) -> std::io::Result<()>,
 {
     let target = write_target(path)?;
+    match std::fs::metadata(&target) {
+        Ok(original) => {
+            let target = std::fs::canonicalize(&target).map_err(|err| err.to_string())?;
+            return crate::history::edit::stage_existing(&target, &original, None, |file| {
+                write_fn(file).map_err(|err| format!("write {}: {err}", target.display()))
+            });
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("inspect {}: {err}", target.display())),
+    }
     publish_staged_with(
         &target,
         StagedPermissions::PreserveOrDefault,
@@ -142,14 +151,7 @@ where
                 file.set_permissions(std::fs::Permissions::from_mode(mode))
                     .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
             }
-            StagedPermissions::PreserveOrDefault => {
-                if let Ok(meta) = std::fs::metadata(target) {
-                    if meta.is_file() {
-                        file.set_permissions(meta.permissions())
-                            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-                    }
-                }
-            }
+            StagedPermissions::PreserveOrDefault => {}
         }
     }
     #[cfg(not(unix))]

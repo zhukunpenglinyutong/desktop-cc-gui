@@ -155,14 +155,41 @@ fn opencode_rows(
     };
     let mut out = Vec::new();
     for (message, parts) in messages {
-        out.extend(opencode_message_rows(
-            &message,
-            &parts,
-            mode.images,
-            accepted_internal_frames,
-        ));
+        if mode.strict
+            && (!matches!(message["role"].as_str(), Some("user" | "assistant"))
+                || parts.iter().any(|part| {
+                    part["type"].as_str().is_none_or(str::is_empty)
+                        || (part["type"] == "text" && !part["text"].is_string())
+                })
+                || (message["role"] == "user" && parts.is_empty()))
+        {
+            return Err("export_incomplete".into());
+        }
+        let rows = opencode_message_rows(&message, &parts, mode.images, accepted_internal_frames);
+        if mode.strict && message["role"] == "user" && !rows.iter().any(|row| row.role == "user") {
+            return Err("export_incomplete".into());
+        }
+        out.extend(rows);
     }
     Ok(out)
+}
+
+// Older stores omit redundant IDs. Any explicit ID must agree with its container.
+fn check_owner(value: &Value, key: &str, expected: &str) -> Result<(), String> {
+    if !value.is_object()
+        || value
+            .get(key)
+            .is_some_and(|id| id.as_str() != Some(expected))
+    {
+        return Err("export_source_mismatch".into());
+    }
+    Ok(())
+}
+
+fn check_part(part: &Value, session: &str, message: &str, id: &str) -> Result<(), String> {
+    check_owner(part, "sessionID", session)?;
+    check_owner(part, "messageID", message)?;
+    check_owner(part, "id", id)
 }
 
 /// One session's `(message, parts)` pairs from the legacy JSON storage tree:
@@ -192,17 +219,10 @@ fn opencode_tree_messages(
         };
     };
     if mode.strict {
-        match session_meta.try_exists() {
-            Ok(true) => {}
-            Ok(false) => {
-                return Err(format!(
-                    "opencode session file not found: {}",
-                    session_meta.display()
-                ));
-            }
-            Err(err) => {
-                return Err(format!("stat {}: {err}", session_meta.display()));
-            }
+        let meta = read_json_file_result(session_meta, None)?;
+        check_owner(&meta, "id", session_id)?;
+        if !meta["id"].is_string() {
+            return Err("export_incomplete".into());
         }
     }
     let message_dir = storage.join("message").join(session_id);
@@ -219,6 +239,16 @@ fn opencode_tree_messages(
             Err(err) if mode.strict => return Err(err),
             Err(_) => continue,
         };
+        if mode.strict {
+            check_owner(&value, "sessionID", session_id)?;
+            let id = value["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("export_incomplete")?;
+            if path.file_stem().and_then(|s| s.to_str()) != Some(id) || matches!(id, "." | "..") {
+                return Err("export_source_mismatch".into());
+            }
+        }
         let created = value
             .get("time")
             .and_then(|t| t.get("created"))
@@ -238,7 +268,19 @@ fn opencode_tree_messages(
         let mut parts = Vec::with_capacity(paths.len());
         for path in paths {
             match read_json_file_result(&path, mode.part_byte_cap) {
-                Ok(value) => parts.push(value),
+                Ok(value) => {
+                    if mode.strict {
+                        check_part(
+                            &value,
+                            session_id,
+                            message_id,
+                            path.file_stem()
+                                .and_then(|s| s.to_str())
+                                .ok_or("export_source_mismatch")?,
+                        )?;
+                    }
+                    parts.push(value);
+                }
                 Err(err) if mode.strict => return Err(err),
                 Err(_) => continue,
             }
@@ -286,9 +328,17 @@ fn opencode_db_messages(
         Err(err) if mode.strict => return Err(err.to_string()),
         Err(_) => return Ok(Vec::new()),
     };
-    let mut part_stmt = match transaction.prepare(
-        "SELECT data FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2",
-    ) {
+    // 部分 SQLite 版本在 part 表冗余保存 session_id，旧版本只有 message_id。
+    let part_sql = if mode.strict
+        && transaction
+            .prepare("SELECT session_id FROM part LIMIT 0")
+            .is_ok()
+    {
+        "SELECT id, data, session_id FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+    } else {
+        "SELECT id, data, NULL FROM part WHERE message_id=?1 ORDER BY time_created, id LIMIT ?2"
+    };
+    let mut part_stmt = match transaction.prepare(part_sql) {
         Ok(stmt) => stmt,
         Err(err) if mode.strict => return Err(err.to_string()),
         Err(_) => return Ok(Vec::new()),
@@ -310,9 +360,19 @@ fn opencode_db_messages(
             }
             Err(_) => continue,
         };
+        if mode.strict {
+            check_owner(&message, "id", &message_id)?;
+            check_owner(&message, "sessionID", session_id)?;
+        }
         let part_rows = match part_stmt.query_map(
             rusqlite::params![&message_id, mode.part_limit() as i64],
-            |r| r.get::<_, String>(0),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
         ) {
             Ok(rows) => rows,
             Err(err) if mode.strict => return Err(err.to_string()),
@@ -326,16 +386,24 @@ fn opencode_db_messages(
             if mode.strict && part_index >= MAX_OPENCODE_PARTS_PER_MESSAGE {
                 return Err("export_opencode_limit".into());
             }
-            let data = match row {
+            let (part_id, data, owner) = match row {
                 Ok(data) => data,
                 Err(err) if mode.strict => return Err(err.to_string()),
                 Err(_) => continue,
             };
+            if owner.as_deref().is_some_and(|owner| owner != session_id) {
+                return Err("export_source_mismatch".into());
+            }
             if mode.part_byte_cap.is_some_and(|cap| data.len() as u64 > cap) {
                 continue;
             }
             match serde_json::from_str::<Value>(&data) {
-                Ok(value) => parts.push(value),
+                Ok(value) => {
+                    if mode.strict {
+                        check_part(&value, session_id, &message_id, &part_id)?;
+                    }
+                    parts.push(value);
+                }
                 Err(err) if mode.strict => {
                     return Err(format!("invalid opencode part for {message_id}: {err}"));
                 }

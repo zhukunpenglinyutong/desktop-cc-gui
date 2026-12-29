@@ -55,6 +55,74 @@ pub fn parse_session_file(
     parse_with_images(engine, path, accepted_internal_frames, ImageMode::Collect)
 }
 
+/// 导出不需要原图，直接计数，避免远端引用误读本机 blob。坏行不能静默跨轮。
+pub(super) fn export_line_messages(
+    engine: &str,
+    path: &Path,
+    accepted: &HashSet<String>,
+) -> Result<Vec<Message>, String> {
+    let mut rows = Vec::new();
+    let extract = extractor_for(engine, ImageMode::SkipDataUrls);
+    for line in open_line_reader(engine, path)?.lines() {
+        let line = line.map_err(|_| "export_incomplete")?;
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line).map_err(|_| "export_incomplete")?;
+        let kind = value["type"].as_str().ok_or("export_incomplete")?;
+        let content = match kind {
+            "user/message" => &value["data"]["content"],
+            "message" if value["message"]["role"].is_string() => &value["message"]["content"],
+            "message" => return Err("export_incomplete".into()),
+            _ => &Value::Null,
+        };
+        let count = content.as_array().map_or(0, |parts| {
+            parts
+                .iter()
+                .filter(|part| matches!(type_str(part), "image" | "image_url" | "input_image"))
+                .count()
+        });
+        let mut extracted = extract(&value);
+        let user =
+            kind == "user/message" || (kind == "message" && value["message"]["role"] == "user");
+        if user && !content.is_array() && !content.is_string() {
+            return Err("export_incomplete".into());
+        }
+        if user
+            && extracted.is_empty()
+            && count > 0
+            && content_text(Some(content)).trim().is_empty()
+        {
+            extracted.push(LineRow::new(
+                "user",
+                String::new(),
+                value["time"].as_i64().map(|t| t.to_string()),
+            ));
+        }
+        if kind == "message" && user && extracted.is_empty() {
+            return Err("export_incomplete".into());
+        }
+        for mut row in extracted {
+            if row.role == "user" {
+                row.images = vec![String::new(); count];
+            }
+            let original = (row.role == "user" && row.text.starts_with([' ', '\t']))
+                .then(|| row.text.clone());
+            if let Some(mut row) = normalize_extracted_row(row, accepted) {
+                if let Some(text) = original {
+                    let visible = strip_internal_prompt_tail(&text);
+                    if visible.trim() == row.text {
+                        row.text = visible.trim_end_matches(['\r', '\n']).to_owned();
+                    }
+                }
+                rows.push(row);
+            }
+        }
+    }
+    Ok(fold_rows(rows).messages)
+}
+
 /// The text index needs the same row positions, but no Codex tool payloads.
 pub(super) fn parse_for_index(
     engine: &str,

@@ -230,8 +230,20 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             STEP_ASSISTANT,
             assistant("这是第二轮的中文回复内容，字数足够通过过滤。"),
         ),
+        payload(STEP_USER, vec![encode_string_field(2, "第三轮提问")]),
+        (
+            STEP_ASSISTANT,
+            assistant("这是第三轮的中文回复内容，字数足够通过过滤。"),
+        ),
     ];
-    let path = std::env::temp_dir().join(format!("ccgui-agy-{}.db", uuid::Uuid::new_v4()));
+    let scratch = crate::history::fixtures::Scratch::new();
+    let _guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
+    std::fs::write(
+        scratch.path("history.jsonl"),
+        r#"{"conversationId":"partial","display":"第二轮提问","timestamp":2}"#,
+    )
+    .unwrap();
+    let path = scratch.path("partial.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -247,6 +259,11 @@ fn multi_turn_steps_parse_into_ordered_messages() {
         }
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(
+        serde_json::to_value(&strict.messages).unwrap(),
+        serde_json::to_value(&parsed.messages).unwrap()
+    );
     std::fs::remove_file(&path).unwrap();
     let roles: Vec<(&str, &str)> = parsed
         .messages
@@ -260,6 +277,8 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             ("assistant", "这是第一轮的中文回复内容，字数足够通过过滤。"),
             ("user", "第二轮提问"),
             ("assistant", "这是第二轮的中文回复内容，字数足够通过过滤。"),
+            ("user", "第三轮提问"),
+            ("assistant", "这是第三轮的中文回复内容，字数足够通过过滤。"),
         ]
     );
 }

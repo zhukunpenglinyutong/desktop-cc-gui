@@ -10,7 +10,7 @@ const USER_QUERY = /^<user_query>([\s\S]*)<\/user_query>$/;
  *  while preserving multiline Markdown formatting inside the prompt. */
 export function stripUserEnvelopes(text: string): { text: string; agentName?: string } {
   const stripped = stripAgentBlock(text);
-  let body = stripped.text.replace(INTERNAL_TAIL, "").replace(/^(?:[ \t]*\r?\n)+/, "").trimEnd();
+  let body = stripped.text.replace(INTERNAL_TAIL, "").replace(/^(?:[ \t]*\r?\n)+/, "").replace(/[ \t\r\n]+$/, "");
   for (;;) {
     const source = body.trimStart();
     const context = LEADING_CONTEXT.exec(source);

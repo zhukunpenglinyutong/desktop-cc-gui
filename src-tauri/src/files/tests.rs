@@ -115,6 +115,14 @@ fn markdown_export_atomic_write_preserves_original_permissions_and_symlinks() {
     }
     assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
 
+    let original = std::fs::metadata(&file).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&file, readonly).unwrap();
+    assert!(super::write_markdown_export_file(&file, "forbidden").is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "updated");
+    std::fs::set_permissions(&file, original).unwrap();
+
     // 2. Mid-write failure (e.g. FileTooLarge / ENOSPC) keeps the existing regular file intact
     //    and removes the staging temp file.
     let err = crate::settings::atomic_write_document_with(&file, |staged| {

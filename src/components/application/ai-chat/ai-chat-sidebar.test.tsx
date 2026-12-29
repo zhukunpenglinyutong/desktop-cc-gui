@@ -5,6 +5,14 @@ import { AiChatSidebar } from "./ai-chat-sidebar";
 import type { AiChatRepo } from "./ai-chat-sidebar";
 import i18n from "@/lib/i18n";
 
+// Remote-control status and settings subscriptions must not open a WebBridge
+// socket while the test counts sidebar clock timers.
+vi.mock("@/lib/transport", async (original) => ({
+  ...(await original<typeof import("@/lib/transport")>()),
+  invoke: vi.fn(async () => false),
+  listen: vi.fn(async () => () => {}),
+}));
+
 it("updates idle thread times across minute boundaries and a clock rollback without a catalog refresh", async () => {
   const now = new Date(2026, 11, 27, 16, 57, 39).getTime();
   vi.useFakeTimers({ now });

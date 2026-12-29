@@ -583,11 +583,70 @@ fn load_all_session_messages_returns_full_transcript_across_pages() {
     assert!(page.next_before.is_some());
 
     // ...while full export returns every message in order without truncation.
-    let all = load_all_session_messages_blocking(&db, "omp", "full-export", "/ws").unwrap();
-    assert!(load_all_session_messages_blocking(&db, "omp", "full-export", "/other").is_err());
+    let all = load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/ws",
+        &path.to_string_lossy(),
+    )
+    .unwrap();
+    assert!(load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/other",
+        &path.to_string_lossy()
+    )
+    .is_err());
     assert_eq!(all.len(), 16);
     assert_eq!(all[0].text, "question 0");
     assert_eq!(all[15].text, "answer 7");
+    assert_eq!(
+        load_all_session_messages_blocking(&db, "omp", "full-export", "/ws", "old").unwrap_err(),
+        "export_source_mismatch"
+    );
+    std::fs::write(&path, format!("{body}\n{{bad\n{body}")).unwrap();
+    assert!(load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/ws",
+        &path.to_string_lossy()
+    )
+    .is_err());
+    for (engine, image) in [
+        (
+            "omp",
+            json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":"blob:sha256:missing"}]}}),
+        ),
+        (
+            "dsh",
+            json!({"type":"user/message","data":{"content":[{"type":"image_url"}]}}),
+        ),
+    ] {
+        let bytes = format!("{image}\n").into_bytes();
+        std::fs::write(
+            &path,
+            if engine == "dsh" {
+                zstd::encode_all(&bytes[..], 1).unwrap()
+            } else {
+                bytes
+            },
+        )
+        .unwrap();
+        let rows =
+            crate::history::extract::export_line_messages(engine, &path, &HashSet::new()).unwrap();
+        assert_eq!(rows[0].images.len(), 1);
+    }
+    std::fs::write(
+        &path,
+        r#"{"type":"message","message":{"role":"user","content":"    code"}}"#,
+    )
+    .unwrap();
+    let rows =
+        crate::history::extract::export_line_messages("omp", &path, &HashSet::new()).unwrap();
+    assert_eq!(rows[0].text, "    code");
 }
 
 #[test]
@@ -614,7 +673,9 @@ fn load_all_session_messages_hides_recorded_internal_frames() {
     )
     .unwrap();
 
-    let all = load_all_session_messages_blocking(&db, "omp", "sid-full", "/ws").unwrap();
+    let all =
+        load_all_session_messages_blocking(&db, "omp", "sid-full", "/ws", &path.to_string_lossy())
+            .unwrap();
     let assistant = all
         .iter()
         .find(|m| m.role == "assistant")
@@ -689,7 +750,14 @@ fn load_all_session_messages_externalizes_opencode_attachments_and_nested_tool_i
     let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
     register_history_source(&app_db, "opencode", "ses_img", &address);
 
-    let exported = load_all_session_messages_blocking(&app_db, "opencode", "ses_img", "/ws").unwrap();
+    let exported = load_all_session_messages_blocking(
+        &app_db,
+        "opencode",
+        "ses_img",
+        "/ws",
+        &address.to_string_lossy(),
+    )
+    .unwrap();
     let user = exported
         .iter()
         .find(|m| m.role == "user")

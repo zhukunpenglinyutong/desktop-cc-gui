@@ -253,6 +253,14 @@ fn opencode_export_refuses_silent_message_and_part_truncation() {
     assert!(!export_opencode_session(&address, &HashSet::new())
         .unwrap()
         .is_empty());
+    conn.execute_batch(
+        "ALTER TABLE part ADD COLUMN session_id TEXT; UPDATE part SET session_id='other';",
+    )
+    .unwrap();
+    assert_eq!(
+        export_opencode_session(&address, &HashSet::new()).unwrap_err(),
+        "export_source_mismatch"
+    );
     drop(conn);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -331,6 +339,26 @@ fn opencode_tree_export_fails_strictly_on_missing_meta_corrupt_json_overflow_and
     let ok_rows = export_opencode_session(&meta, &HashSet::new()).unwrap();
     assert_eq!(ok_rows.len(), 1);
     assert_eq!(ok_rows[0].text, "healthy tree message");
+
+    let extra = msg_dir.join("msg_2.json");
+    for bad in [
+        serde_json::json!({"id":"msg_2","role":"user","sessionID":"ses_other"}),
+        serde_json::json!({"id":"msg_2"}),
+        serde_json::json!({"role":"user"}),
+        serde_json::json!({"id":"msg_3","role":"assistant"}),
+    ] {
+        std::fs::write(&extra, bad.to_string()).unwrap();
+        assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+    }
+    std::fs::remove_file(extra).unwrap();
+    let foreign = part_dir.join("prt_2.json");
+    std::fs::write(
+        &foreign,
+        r#"{"type":"text","messageID":"msg_2","text":"foreign"}"#,
+    )
+    .unwrap();
+    assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+    std::fs::remove_file(foreign).unwrap();
 
     // 1. Corrupt part JSON: normal reader/scanner tolerate and keep healthy parts; strict export fails.
     let bad_part = part_dir.join("prt_2_bad.json");

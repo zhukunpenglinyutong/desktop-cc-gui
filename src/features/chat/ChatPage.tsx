@@ -198,6 +198,7 @@ function PageTabs({
     activeSessionKey ? s.bySession[activeSessionKey]?.historySource : undefined,
   );
   const exportSessions = useChatStore((s) => s.sessions);
+  const hiddenRemoteSessions = useChatStore((s) => s.hiddenRemoteSessions);
   const activeExportSession = useMemo<SessionMeta | null>(() => {
     if (!active?.sessionId) return null;
     const bySession = activeSessionKey
@@ -205,10 +206,10 @@ function PageTabs({
       : undefined;
     const resolved = resolveExportTargetByIdentity(
       { engine: active.engine, sessionId: active.sessionId, workspacePath: active.workspacePath },
-      { sessions: exportSessions, bySession, active },
+      { sessions: exportSessions, hiddenRemoteSessions, bySession, active },
     );
     return resolved.status === "ok" ? resolved.session : null;
-  }, [active, activeSessionKey, exportSessions, activeHasMessages, activeHistorySource]);
+  }, [active, activeSessionKey, exportSessions, hiddenRemoteSessions, activeHasMessages, activeHistorySource]);
   const conversationMode = useConversationMode(active);
   const inConversationMode = Boolean(
     active && (conversationMode.mode || conversationMode.exitBlocked),

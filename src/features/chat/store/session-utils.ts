@@ -8,14 +8,32 @@ import { EMPTY_SESSION, type SessionState } from "./stream";
 import { sessionKey } from "./persistence";
 import type { ChatStore } from "./types";
 
-// Tabs and the active monitor share the same immutable catalog. Last row
-// wins for duplicate ids. Replacing the array invalidates the entire index.
+// Live routing still uses engine/id. Never let catalog order decide which
+// workspace an ambiguous sidebar action targets.
+function scopedThreadId(key: string, workspace: string) {
+  return JSON.stringify([key, workspace]);
+}
+
+export function catalogThreadId(index: ReadonlyMap<string, SessionMeta>, key: string, workspace: string) {
+  return index.has(key) ? key : scopedThreadId(key, workspace);
+}
+
 const indexes = new WeakMap<SessionMeta[], ReadonlyMap<string, SessionMeta>>();
 export function sessionsByKey(sessions: SessionMeta[]): ReadonlyMap<string, SessionMeta> {
   const cached = indexes.get(sessions);
   if (cached) return cached;
   const index = new Map<string, SessionMeta>();
-  for (const s of sessions) index.set(sessionKey(s.engine, s.sessionId, s.workspacePath), s);
+  const collisions = new Set<string>();
+  for (const row of sessions) {
+    const key = sessionKey(row.engine, row.sessionId, row.workspacePath);
+    const prior = index.get(key);
+    if (prior && prior.workspacePath !== row.workspacePath) {
+      collisions.add(key);
+      index.delete(key);
+      index.set(scopedThreadId(key, prior.workspacePath), prior);
+    }
+    index.set(collisions.has(key) ? scopedThreadId(key, row.workspacePath) : key, row);
+  }
   indexes.set(sessions, index);
   return index;
 }
@@ -51,6 +69,16 @@ function sessionCatalogKey(
   session: Pick<SessionMeta, "engine" | "sessionId" | "workspacePath">,
 ): string {
   return `${session.engine}\0${session.sessionId}\0${session.workspacePath}`;
+}
+
+/** A temporarily unlisted remote tab retains its read route, never local fallback. */
+export function historyRoute(
+  state: Pick<ChatStore, "sessions" | "hiddenRemoteSessions">,
+  engine: string, sessionId: string, workspacePath: string,
+) {
+  const matches = (row: SessionMeta) => row.engine === engine && row.sessionId === sessionId &&
+    (!workspacePath || row.workspacePath === workspacePath);
+  return state.sessions.find(matches) ?? state.hiddenRemoteSessions.find(matches);
 }
 
 /** Verify whether a cached session's recorded source matches a catalog entry. */

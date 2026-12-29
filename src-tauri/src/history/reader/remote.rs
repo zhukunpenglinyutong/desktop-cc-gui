@@ -286,6 +286,9 @@ pub(super) fn load_all_remote_session_messages_blocking(
     cache_path: &Path,
 ) -> Result<Vec<Message>, String> {
     let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
+    if matches!(engine, "omp" | "pi" | "dsh") {
+        return crate::history::extract::export_line_messages(engine, cache_path, &accepted_frames);
+    }
     let cached = cached_session(
         engine,
         cache_path,
@@ -307,6 +310,7 @@ pub async fn load_all_session_messages(
     session_id: String,
     workspace_path: Option<String>,
     remote_path: Option<String>,
+    expected_file_path: Option<String>,
 ) -> Result<Vec<Message>, String> {
     if remote_path
         .as_ref()
@@ -348,7 +352,15 @@ pub async fn load_all_session_messages(
         let workspace = workspace_path
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| "Missing export workspace".to_string())?;
-        load_all_session_messages_blocking(&db, &engine, &session_id, &workspace)
+        load_all_session_messages_blocking(
+            &db,
+            &engine,
+            &session_id,
+            &workspace,
+            expected_file_path
+                .as_deref()
+                .ok_or("export_source_mismatch")?,
+        )
     })
     .await
     .map_err(|e| e.to_string())?

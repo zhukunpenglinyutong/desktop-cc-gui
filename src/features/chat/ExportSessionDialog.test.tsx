@@ -114,6 +114,35 @@ describe("ExportSessionDialog", () => {
     vi.restoreAllMocks();
   });
 
+  it.each([true, false])("orders pending writes and suppresses stale fallback (success=%s)", async (success) => {
+    const first = Promise.withResolvers<void>();
+    const writeText = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(undefined);
+    const fallback = vi.fn(() => true);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    const previous = document.execCommand;
+    document.execCommand = fallback;
+    try {
+      vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(SAMPLE_MESSAGES);
+      const a = makeSession();
+      const b = makeSession({ sessionId: "second-copy" });
+      useChatStore.setState({ sessions: [a, b] });
+      for (const target of [a, b]) {
+        renderDialog(target);
+        act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+        await flushMicrotasks();
+      }
+      expect(writeText).toHaveBeenCalledTimes(1);
+      await act(async () => { if (success) first.resolve(); else first.reject(new Error("late")); });
+      expect(fallback).not.toHaveBeenCalled();
+      expect(writeText).toHaveBeenCalledTimes(2);
+      expect(writeText.mock.calls[1][0]).toContain("second-copy");
+      expect(findButton(/已复制|Copied/)).toBeDefined();
+    } finally {
+      document.execCommand = previous;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("discards the previous target's pending copy and feedback", async () => {
     const deferred = Promise.withResolvers<Message[]>();
     vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
@@ -191,6 +220,20 @@ describe("ExportSessionDialog", () => {
     expect(findButton(/已复制|Copied/)).toBeDefined();
     renderDialog({ ...makeSession(), workspacePath: "/other" });
     expect(findButton(/复制 Markdown|Copy Markdown/).disabled).toBe(false);
+  });
+
+  it("discloses remote caching and retained sensitive options before copying", async () => {
+    const remote = makeSession({ remote: true, remotePath: "/remote/session.jsonl" });
+    const load = vi.spyOn(ipc, "loadAllSessionMessages").mockRejectedValue(new Error("export_incomplete"));
+    renderDialog(remote);
+    expect(document.body.textContent).toMatch(/缓存到本机|cached locally/);
+    act(() => { for (const box of dialogCheckboxes()) box.click(); });
+    expect(document.body.textContent).toMatch(/包含思考内容|Includes reasoning/);
+    expect(document.body.textContent).toMatch(/折叠不会隐藏|even when collapsed/);
+    expect(load).not.toHaveBeenCalled();
+    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    await flushMicrotasks();
+    expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/不完整|incomplete/);
   });
 
   it("passes the selected options to a single Web snapshot read", async () => {
