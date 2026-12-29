@@ -1,5 +1,6 @@
 import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
+import { confirmSteer } from "./codex-steering";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
 import {
@@ -377,6 +378,19 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
     handleTrailingEvent(event, key, deps, state);
+    return;
+  }
+
+  if (event.kind === "codex_steer_ready") {
+    const session = state.bySession[key];
+    const owner = session?.codexSteer;
+    if (event.engine === "codex" && owner && owner.runId === event.runId &&
+        session.streaming && !session.interrupted && runRouting.get(event.runId) === key &&
+        event.sessionId && sessionKey("codex", event.sessionId, owner.workspacePath) === key &&
+        (!event.workspacePath || event.workspacePath === owner.workspacePath) &&
+        typeof event.data === "string" && event.data.trim()) {
+      confirmSteer(deps.set, deps.get, key, event.data, event.sessionId);
+    }
     return;
   }
 

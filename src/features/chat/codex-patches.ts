@@ -1,4 +1,5 @@
 import type { Message } from "@/lib/ipc";
+import { startsUserTurn } from "./internal-rows";
 
 type Fields = Record<string, unknown>;
 
@@ -88,7 +89,7 @@ export function joinCodexPatches<T extends FileEvent>(
   let prompt: Message | undefined;
   for (let i = history.length - 1; i >= 0; i--) {
     const row = history[i];
-    if (row.role === "user") {
+    if (startsUserTurn(row)) {
       prompt = row;
       break;
     }
@@ -100,7 +101,7 @@ export function joinCodexPatches<T extends FileEvent>(
   let seenPrompt = false;
   let sameTurn = true;
   const remaining = incoming.filter(event => {
-    if (event.role === "user") {
+    if (startsUserTurn(event)) {
       sameTurn = !seenPrompt && !!prompt && !!samePrompt?.(prompt, event);
       seenPrompt = true;
     }

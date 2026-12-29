@@ -51,6 +51,10 @@ function bindAcknowledgement(
     if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
       patchSession(set, ownerKey, { computerUseRunId: result.runId });
     }
+    const owner = ownerKey && get().bySession[ownerKey]?.codexSteer;
+    if (ownerKey && owner && owner.runId === hookRunId) {
+      patchSession(set, ownerKey, { codexSteer: { ...owner, runId: result.runId } });
+    }
     runRouting.delete(hookRunId);
     untrackRun(hookRunId);
   }

@@ -1,4 +1,5 @@
 import type { Message } from "@/lib/ipc";
+import { startsUserTurn } from "../internal-rows";
 import { type TimelineRow } from "./timeline-rows";
 
 /** 一条消息的分叉锚点：该轮用户消息的原始文本、seq，以及**从尾部数**的同文本序号。 */
@@ -58,7 +59,7 @@ export function resolveForkAnchors(
   for (const row of neighbors) {
     // 卡片行（授权 / 问答 / 计划）不是对话轮次：`continue` 而不是清空 `current`，
     // 它们夹在轮次中间，不该切断已有锚点。
-    if (row.role === "user") {
+    if (startsUserTurn(row)) {
       current = anchorOfUserRow(row, tailOf.get(row) ?? 0);
       previousOutput = undefined;
     } else if (row.role === "assistant" || row.role === "tool" || row.role === "thinking") {

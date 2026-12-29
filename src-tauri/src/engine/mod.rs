@@ -622,6 +622,15 @@ pub async fn interrupt_run(
         .await
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub async fn steer_codex_turn(
+    state: tauri::State<'_, crate::AppState>,
+    request: codex_app::steering::Request,
+) -> Result<codex_app::steering::Outcome, String> {
+    Ok(codex_app::steering::send(&state.processes, request).await)
+}
+
 #[tauri::command]
 pub async fn interrupt_session(
     app: tauri::AppHandle,

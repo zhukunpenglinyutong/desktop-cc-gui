@@ -169,7 +169,8 @@ const CLOSED_CACHE_LIMIT = 4;
 const CLOSED_CACHE_MAX_CHARS = 8_000_000;
 
 function running(state: ChatStore, key: string) {
-  return state.streamingByKey[key] || state.bySession[key]?.streaming;
+  const session = state.bySession[key];
+  return state.streamingByKey[key] || session?.streaming || !!session?.pendingSteers?.length;
 }
 
 function tabKey(tab: ActiveSession) {

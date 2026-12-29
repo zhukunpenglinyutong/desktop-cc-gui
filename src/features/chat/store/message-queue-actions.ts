@@ -1,4 +1,5 @@
 import { newId } from "@/lib/id";
+import { startingSteer, waitingSteers } from "./codex-steering";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import { EMPTY_SESSION, patchSession, type QueuedMessage } from "./stream";
 import type { ChatStore } from "./types";
@@ -100,6 +101,7 @@ export function createDrainQueue({ get, set }: MessagingDeps, sendPrompt: SendPr
     const s = get();
     const session = s.bySession[key];
     if (!session || session.streaming || session.interrupted || !session.queue.length || preparing.has(key)) return false;
+    if ((session.pendingSteers?.length || session.deliveryUncertain) && !confirmedItem) return false;
     const [head, ...rest] = session.queue;
     if ((head.manualOnly && head !== confirmedItem) || head.blocked) return false;
     const tab = sourceTab(key, head.source);
@@ -136,23 +138,21 @@ export function createQueueActions(
       );
       set((s) => {
         const prev = s.bySession[key] ?? EMPTY_SESSION;
+        const tab = s.openTabs.find(candidate =>
+          sameTab(candidate, session.engine, session.sessionId, session.workspacePath)) ?? session;
+        const item: QueuedMessage = {
+          id: newId(), text, images, source: origin(tab), queuedAt: Date.now(),
+          computerUse: options?.computerUse === true,
+        };
+        const owner = options?.steerOnReady && !item.computerUse && sourceTab(key, item.source)
+          ? startingSteer(s, key, tab, text) : null;
         return {
           bySession: {
             ...s.bySession,
             [key]: {
               ...prev,
-              queue: [
-                ...prev.queue,
-                {
-                  id: newId(),
-                  text,
-                  images,
-                  source: origin(s.openTabs.find(candidate =>
-                    sameTab(candidate, session.engine, session.sessionId, session.workspacePath)) ?? session),
-                  queuedAt: Date.now(),
-                  computerUse: options?.computerUse === true,
-                },
-              ],
+              queue: [...prev.queue, item],
+              ...(owner && { codexSteer: { ...owner, waiting: [...(owner.waiting ?? []), item] } }),
             },
           },
         };
@@ -181,8 +181,13 @@ export function createQueueActions(
         const prev = s.bySession[targetKey];
         if (!prev) return {};
         const index = prev.queue.findIndex((item) => item.id === id);
-        if (index < 0) return {};
-        const target = direction === "up" ? index + 1 : index - 1;
+        const waiting = waitingSteers(prev);
+        if (index < 0 || waiting?.includes(prev.queue[index])) return {};
+        const step = direction === "up" ? 1 : -1;
+        let target = index + step;
+        while (target >= 0 && target < prev.queue.length && waiting?.includes(prev.queue[target])) {
+          target += step;
+        }
         if (target < 0 || target >= prev.queue.length) return {};
         const queue = [...prev.queue];
         [queue[index], queue[target]] = [queue[target], queue[index]];
@@ -200,10 +205,12 @@ export function createQueueActions(
       set((s) => {
         const prev = s.bySession[targetKey];
         if (!prev || prev.queue.length === 0) return {};
+        const waiting = waitingSteers(prev);
+        const queue = waiting?.length ? prev.queue.filter(item => waiting.includes(item)) : [];
         return {
           bySession: {
             ...s.bySession,
-            [targetKey]: { ...prev, queue: [] },
+            [targetKey]: { ...prev, queue },
           },
         };
       });

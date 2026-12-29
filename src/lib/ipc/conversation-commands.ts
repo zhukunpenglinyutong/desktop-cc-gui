@@ -57,6 +57,16 @@ export const conversationCommands = {
     invoke<void>("close_omp_session", { sessionId }),
   closeIdleCodeBuddy: (sessionId: string) =>
     invoke<void>("close_idle_codebuddy", { sessionId }),
+  steerCodexTurn: (request: {
+    runId: string;
+    sessionId: string;
+    turnId: string;
+    workspacePath: string;
+    permission: string;
+    prompt: string;
+    imagePaths: string[];
+  }) => invoke<"accepted" | "unavailable" | "rejected" | "uncertain">("steer_codex_turn", { request }),
+
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Which of these run ids the host still runs: the orphan sweep asks

@@ -97,8 +97,10 @@ export interface ComposerProps {
   sendShortcut?: "enter" | "cmdEnter";
   /** Fires on the stop button while streaming. */
   onStop?: () => void;
-  /** A turn is in flight: send becomes stop. */
+  /** Show the stop action while a turn is running. */
   streaming?: boolean;
+  /** Offer a separate submit action for the current Persistent turn. */
+  steering?: boolean;
   /** Greys out send. */
   disabled?: boolean;
   /** Why send is inert ("prerequisite not met"). Carried to the send control as
@@ -307,6 +309,7 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
 export function Composer(props: ComposerProps = {}) {
   const {
     className, value, onSubmit, onStop, sendShortcut = "enter", streaming = false,
+    steering = false,
     disabled = false, disabledReason, addMenu, cliMenu, permissionMenu, onPasteImages,
     onPastePaths, workspacePath, engine, placeholder,
   } = props;
@@ -363,6 +366,7 @@ export function Composer(props: ComposerProps = {}) {
           cliMenu={cliMenu}
           permissionMenu={permissionMenu}
           streaming={streaming}
+          steering={steering}
           disabled={disabled}
           disabledReason={disabledReason}
           onStop={onStop}

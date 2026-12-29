@@ -266,6 +266,66 @@ describe("Composer 中文编辑与历史召回", () => {
   });
 });
 
+describe("Composer 回复生成期间的操作", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  const button = (label: string) =>
+    container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+
+  it("点击补充按钮提交最新正文，点击停止只触发 onStop", async () => {
+    const onSubmit = vi.fn();
+    const onStop = vi.fn();
+    const render = (value: string) =>
+      act(async () => {
+        root.render(
+          <HashRouter>
+            <Composer streaming steering value={value} onSubmit={onSubmit} onStop={onStop} />
+          </HashRouter>,
+        );
+      });
+
+    await render("初稿");
+    await render("补充说明");
+    const steer = button(i18n.t("chat.steer"));
+    const stop = button(i18n.t("chat.stop"));
+    expect(steer).not.toBeNull();
+    expect(stop).not.toBeNull();
+
+    await act(async () => steer!.click());
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("补充说明");
+    expect(onStop).not.toHaveBeenCalled();
+
+    await act(async () => stop!.click());
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+  });
+
+  it("默认只显示停止按钮", async () => {
+    await act(async () => {
+      root.render(
+        <HashRouter>
+          <Composer streaming value="补充说明" onSubmit={vi.fn()} onStop={vi.fn()} />
+        </HashRouter>,
+      );
+    });
+    expect(button(i18n.t("chat.stop"))).not.toBeNull();
+    expect(button(i18n.t("chat.steer"))).toBeNull();
+    expect(button(i18n.t("chat.send"))).toBeNull();
+  });
+});
+
 describe("代理快捷开关", () => {
   it("无配置时保留图标并打开代理设置", () => {
     expect(getProxyQuickToggleAction({ enabled: false, url: null })).toBe("settings");

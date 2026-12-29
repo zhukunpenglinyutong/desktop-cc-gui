@@ -273,7 +273,7 @@ function ModelRow({
 }
 
 /** The flyout's effort section: label with a keyed blur-in value, the
- *  faster/smarter captions, and the five-stop slider. */
+ *  faster/smarter captions, and the effort slider. */
 function FlyoutEffortSection({
   effort,
   onChange,
@@ -289,7 +289,6 @@ function FlyoutEffortSection({
   const hintId = useId();
   const persistent = effort === "persistent";
   const unavailable = persistentStatus === "unavailable";
-  const regularEffort = persistent ? "medium" : effort;
   return (
     <div className="flex w-full flex-col">
       {header ?? <span className="pl-2 text-body-medium text-text-secondary">
@@ -314,7 +313,7 @@ function FlyoutEffortSection({
         </span>
       </div>
       <div className="flex w-full items-center gap-2 px-2 pb-2">
-        <EffortSlider value={regularEffort} onChange={onChange} disabled={persistent} />
+        <EffortSlider value={effort} onChange={onChange} />
         {(persistentStatus !== "hidden" || persistent) && (
           <button
             type="button"
@@ -329,7 +328,7 @@ function FlyoutEffortSection({
                 ? "bg-background-tertiary-hover text-text-primary"
                 : "bg-background-secondary-default text-text-tertiary enabled:hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-60",
             )}
-            onClick={() => onChange(persistent ? regularEffort : "persistent")}
+            onClick={() => onChange(persistent ? "medium" : "persistent")}
           >
             <InfinityIcon className="size-4" aria-hidden />
           </button>

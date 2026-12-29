@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vite
 import "@/lib/i18n";
 import i18n from "@/lib/i18n";
 import { EngineFlyout, EngineModelPanel } from "./engine-model-panel";
+import { EFFORT_LABEL_KEYS, EFFORT_LEVELS, type EffortLevel } from "./effort-levels";
 import type { ModelOption } from "./cli-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -298,14 +299,15 @@ describe("EngineModelPanel model sections", () => {
 });
 
 describe("Codex 持久模式", () => {
-  it("按所选模型显示开关，并在开启时禁用普通档位", () => {
+  it("按所选模型显示开关，开启时将滑块锁定在最右端，关闭时恢复中档", () => {
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
     const onEffortChange = vi.fn();
     const label = i18n.t("chat.effortPersistent");
+    const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     const toggle = () => container.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
-    const render = (selectedModelId: string, effort: "high" | "persistent", isCurrentEngine = true) => act(() => root.render(
+    const render = (selectedModelId: string, effort: EffortLevel, isCurrentEngine = true) => act(() => root.render(
       <EngineModelPanel
         option={{ id: "codex", label: "Codex" }}
         isCurrentEngine={isCurrentEngine}
@@ -334,11 +336,15 @@ describe("Codex 持久模式", () => {
       expect(toggle()?.disabled).toBe(true);
       const hint = document.getElementById(toggle()!.getAttribute("aria-describedby")!);
       expect(hint?.textContent).toBe(i18n.t("chat.effortPersistentCatalogHint"));
-      expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(false);
+      const slider = container.querySelector<HTMLInputElement>('input[type="range"]')!;
+      expect(slider.disabled).toBe(false);
       act(() => toggle()?.click());
       expect(onEffortChange).not.toHaveBeenCalled();
       render("gpt-6.3-astra", "persistent");
       expect(toggle()?.disabled).toBe(false);
+      expect(slider.disabled).toBe(true);
+      expect(slider.value).toBe(slider.max);
+      expect(slider.getAttribute("aria-valuetext")).toBe(label);
       act(() => toggle()?.click());
       expect(onEffortChange).toHaveBeenLastCalledWith("codex", "medium");
       render("gpt-6.3-astra", "high", false);
@@ -353,10 +359,25 @@ describe("Codex 持久模式", () => {
       expect(onEffortChange).toHaveBeenLastCalledWith("codex", "persistent");
       render("astra", "persistent");
       expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
-      expect(container.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(true);
+      expect(slider.disabled).toBe(true);
+      expect(slider.value).toBe(slider.max);
+      expect(slider.getAttribute("aria-valuetext")).toBe(label);
+      expect(canvas).not.toHaveBeenCalled();
       act(() => toggle()?.click());
       expect(onEffortChange).toHaveBeenLastCalledWith("codex", "medium");
+      render("astra", "medium");
+      expect(slider.disabled).toBe(false);
+      expect(slider.valueAsNumber).toBe(EFFORT_LEVELS.indexOf("medium"));
+      for (const [index, level] of EFFORT_LEVELS.entries()) {
+        render("astra", level);
+        expect(slider.valueAsNumber).toBe(index);
+        expect(slider.disabled).toBe(false);
+        expect(slider.getAttribute("aria-valuetext")).toBe(i18n.t(EFFORT_LABEL_KEYS[level]));
+      }
+      render("astra", "persistent");
+      expect(slider.getAttribute("aria-valuetext")).toBe(label);
     } finally {
+      canvas.mockRestore();
       act(() => root.unmount());
       container.remove();
     }

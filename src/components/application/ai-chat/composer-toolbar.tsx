@@ -16,6 +16,7 @@ export function ComposerToolbar({
   cliMenu,
   permissionMenu,
   streaming = false,
+  steering = false,
   disabled = false,
   disabledReason,
   onStop,
@@ -27,8 +28,8 @@ export function ComposerToolbar({
   cliMenu?: ReactNode;
   /** Slot for the permission-mode picker (PermissionMenu). */
   permissionMenu?: ReactNode;
-  /** A turn is in flight: send becomes stop. */
   streaming?: boolean;
+  steering?: boolean;
   /** Greys out send. */
   disabled?: boolean;
   /** Why send is inert ("prerequisite not met"): rendered as the send
@@ -52,7 +53,7 @@ export function ComposerToolbar({
 
       <div aria-hidden className="min-w-0 flex-1" />
 
-      {streaming ? (
+      {streaming && (
         <button
           type="button"
           aria-label={t("chat.stop")}
@@ -61,7 +62,8 @@ export function ComposerToolbar({
         >
           <CircleStop className="size-5 text-text-white" aria-hidden />
         </button>
-      ) : disabledReason ? (
+      )}
+      {streaming && !steering ? null : disabledReason ? (
         // 前置条件未满足（无会话/无工作区）：保持可 hover、可聚焦，把原因
         // 说出来。原生 disabled 收不到 hover，tooltip 永远读不到，所以这里
         // 用 aria-disabled + 点击守卫——与自动压缩开关同一条规则。
@@ -95,7 +97,8 @@ export function ComposerToolbar({
       ) : (
         <button
           type="button"
-          aria-label={t("chat.send")}
+          aria-label={t(steering ? "chat.steer" : "chat.send")}
+          title={steering ? t("chat.steer") : undefined}
           disabled={disabled}
           onClick={onSend}
           className={cx(

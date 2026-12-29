@@ -1,5 +1,6 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import { editedFileRows } from "../edit-results";
+import { startsUserTurn } from "../internal-rows";
 import { collectAgentRuns, resolveDispatch, type AgentTaskStepState, type SubagentRef } from "./agent-runs";
 
 export {
@@ -145,10 +146,10 @@ export function isEditToolLabel(text: string): boolean {
   ].includes(first);
 }
 
-/** Index just past the last user message — the start of the current turn. */
+/** Index just past the prompt that opened the current turn. */
 function currentTurnStart(messages: Message[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i + 1;
+    if (startsUserTurn(messages[i])) return i + 1;
   }
   return 0;
 }
@@ -164,7 +165,7 @@ export function sameSummaryHistory(a: Message[], b: Message[]): boolean {
     if (a[i] === b[i]) continue;
     const left = a[i];
     const right = b[i];
-    if (left.seq !== right.seq || left.role !== right.role) return false;
+    if (left.seq !== right.seq || left.role !== right.role || left.steerId !== right.steerId) return false;
     // Only tool rows and hidden status rows carry fold inputs (args, result,
     // todos, toolCallId). A growing answer or thinking row changes nothing.
     if (right.role === "tool" || right.role === AGENT_STATUS_ROLE) return false;

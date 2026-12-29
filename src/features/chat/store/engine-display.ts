@@ -181,6 +181,8 @@ export function onServed(
         ...s.bySession,
         [key]: {
           ...cur,
+          ...(cur.codexSteer?.runId === event.runId && effort && effort !== "persistent" &&
+            { codexSteer: undefined }),
           responseCheck: {
             ...prev,
             served: {

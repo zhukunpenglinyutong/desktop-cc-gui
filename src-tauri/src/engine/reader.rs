@@ -133,7 +133,7 @@ impl TurnState {
             .map(|(id, deadline)| (id.clone(), *deadline))
     }
 
-    fn push(
+    pub(super) fn push(
         &mut self,
         sink: &Arc<event_sink::EventSink>,
         run_id: &str,

@@ -240,6 +240,10 @@ impl Handshake<'_> {
             .or_else(|| result.pointer("/thread/reasoningEffort"))
             .and_then(Value::as_str)
             .map(str::to_string);
+        self.view.persistent = req.effort.as_deref() == Some("persistent")
+            && reported_effort
+                .as_deref()
+                .is_none_or(|effort| effort == "persistent");
         if let Some(effort) = req.effort.as_deref().or(reported_effort.as_deref()) {
             self.core
                 .dispatch_event(self.state, EngineEvent::Effort(effort.to_string()));

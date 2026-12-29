@@ -309,11 +309,13 @@ export interface ChatStore {
   /** Re-send the session's last user message (grant card's one-click retry
    * after a directory grant takes effect on the next launch). */
   resendLastUser: (key: string) => Promise<boolean>;
+  /** Return false when this input needs a separate turn. */
+  trySteer: (text: string, images: string[], target: ActiveSession) => boolean;
   /** Enqueue a message while a turn streams (default: the active session). */
   queueMessage: (
     text: string,
     images: string[],
-    options?: SendOptions,
+    options?: SendOptions & { steerOnReady?: boolean },
     target?: ActiveSession | null,
   ) => void;
   /** Drop a queued message (default: the active session). */

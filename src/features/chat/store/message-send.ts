@@ -232,6 +232,9 @@ async function preparePrompt(
   }
   if (queued) patchSession(set, key, { queue: get().bySession[key].queue.slice(1) });
   const hookRunId = newId();
+  let codexSteer = engine === "codex" && effort === "persistent" &&
+    !options?.onStarted && !options?.nativeCompact && !options?.computerUse
+    ? { ...submitted, runId: hookRunId, model, provider } : undefined;
   const pendingSend: PendingSend = { cancelled: false, runId: hookRunId };
   pendingSends.set(key, pendingSend);
   const releaseUnacked = trackUnackedSend(key, hookRunId);
@@ -298,12 +301,13 @@ async function preparePrompt(
       streamingByKey: setSessionFlag(s.streamingByKey, key, true),
       bySession: {
         ...s.bySession,
-        [key]: { ...(s.bySession[key] ?? EMPTY_SESSION), streaming: true, interrupted: false, error: null },
+        [key]: { ...(s.bySession[key] ?? EMPTY_SESSION), streaming: true, interrupted: false, error: null, codexSteer },
       },
     }));
     let failure: string | null = null;
     try {
       const catalog = await ipc.listEngineModels(engine, tab.workspacePath, true);
+      if (catalog.remote) codexSteer = undefined;
       if (!catalog.authoritative) {
         failure = i18n.t("chat.effortCatalogFailed", { reason: "" });
       } else if (!model || !supportsPersistent(catalog.supportedReasoningEfforts, model)) {
@@ -374,6 +378,7 @@ async function preparePrompt(
     {
       streaming: true,
       observedTurn: undefined,
+      codexSteer: codexSteer && timeline?.codexSteer?.runId === hookRunId ? timeline.codexSteer : codexSteer,
       closedDraft: timeline?.streaming ? timeline.closedDraft : undefined,
       error: null,
       deliveryUncertain: false,

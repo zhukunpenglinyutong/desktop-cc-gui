@@ -31,6 +31,7 @@ function useComposerStoreActions() {
       clearPendingMention: s.clearPendingMention,
       send: s.send,
       queueMessage: s.queueMessage,
+      trySteer: s.trySteer,
       interrupt: s.interrupt,
       startNewChat: s.startNewChat,
       compactContext: s.compactContext,
@@ -43,7 +44,7 @@ type ComposerActions = ReturnType<typeof useComposerStoreActions>;
 
 function useSubmit(
   { active, sessionKey, streaming, images, clearImages, prepareFollow }: ComposerActionOptions,
-  { setDraft, send, queueMessage, startNewChat, compactContext, setSessionError }: ComposerActions,
+  { setDraft, send, queueMessage, trySteer, startNewChat, compactContext, setSessionError }: ComposerActions,
 ) {
   const { t } = useTranslation();
   const engines = useChatStore((s) => s.engines);
@@ -101,9 +102,10 @@ function useSubmit(
       const options = computerUse ? { computerUse: true } : undefined;
       const resume = prepareFollow?.();
       if (streaming) {
-        // Queue acceptance is synchronous. Automatic drain is not a second
-        // user action and must respect a later pause.
-        queueMessage(prompt, images, options, active);
+        if (computerUse || !trySteer(prompt, images, active)) {
+          const pending = active.engine === "codex" && !computerUse ? { steerOnReady: true } : options;
+          queueMessage(prompt, images, pending, active);
+        }
         resume?.();
         return;
       }
@@ -111,7 +113,7 @@ function useSubmit(
         if (accepted) resume?.();
       });
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, trySteer, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
 }
 

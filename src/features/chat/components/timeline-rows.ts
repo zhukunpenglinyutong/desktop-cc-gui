@@ -1,5 +1,5 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
+import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow, startsUserTurn } from "../internal-rows";
 
 export type ProcessItem = {
   type: "tool" | "thinking";
@@ -264,14 +264,14 @@ export function createTimelineRowsBuilder() {
 
 /** The last real assistant message before a user row or a new observed turn.
  *  A compaction summary is a record inside a turn and never
- *  splits it; a `user` row opens a request even when it never renders (the
- *  hidden resume nudge), because that is the row the fork anchors key on. */
+ *  splits it. A hidden resume nudge opens a request, supplemental input
+ *  stays with the request it updates. */
 function turnFinalSeqs(messages: readonly Message[]): Set<number> {
   const finalSeqs = new Set<number>();
   let lastReply: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message.role === "user") {
+    if (startsUserTurn(message)) {
       lastReply = undefined;
     } else if (
       message.role === "assistant" &&
@@ -293,7 +293,7 @@ export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
   let reply: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message.role === "user") {
+    if (startsUserTurn(message)) {
       reply = undefined;
     } else if (message.role === "assistant") {
       if (!isPlaceholderMessage(message)) reply = message;

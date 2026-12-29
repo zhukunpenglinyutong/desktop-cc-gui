@@ -49,6 +49,18 @@ export interface SessionState {
    * even if a queued send took over before the recovery microtask ran. */
   recoverEarlyHistory?: boolean;
   streaming: boolean;
+  pendingSteers?: readonly string[];
+  /** Only the originating desktop can append to a confirmed Persistent turn. */
+  codexSteer?: {
+    runId: string;
+    turnId?: string;
+    /** Untouched composer submissions from this launch. */
+    waiting?: readonly QueuedMessage[];
+    workspacePath: string;
+    permission: string;
+    model: string | null;
+    provider: string | null;
+  };
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
   /** Epoch ms when the current streaming turn began; drives the tail
@@ -482,6 +494,7 @@ export function applyStreamParts(
   model: string | null,
   effort: string | null = null,
   observedTurn?: number,
+  pendingSteers?: readonly string[],
 ): Message[] {
   const base = observedTurn != null && parts.some(part => part.text)
     ? resumeAfterCompaction(messages, observedTurn)
@@ -494,6 +507,9 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
+      // An unacknowledged addition cannot split a live Markdown segment.
+      const steerId = out[i].steerId;
+      if (steerId && pendingSteers?.includes(steerId)) continue;
       if (out[i].live && out[i].observedTurn === observedTurn) {
         if (out[i].role === role) {
           target = i;
@@ -539,7 +555,7 @@ export function applyPendingStream(
   if (!pending) return session.messages;
   return applyStreamParts(
     session.messages, pending.parts, pending.model ?? fallbackModel,
-    pending.effort ?? fallbackEffort, session.observedTurn,
+    pending.effort ?? fallbackEffort, session.observedTurn, session.pendingSteers,
   );
 }
 

@@ -19,6 +19,7 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { startingSteer, steerTarget, waitingSteers } from "../store/codex-steering";
 import { centerColumnClass } from "../chat-column";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
@@ -182,6 +183,11 @@ function FooterComposer({
 }) {
   const wide = useChatStore((s) => s.wideLayout);
   const { t } = useTranslation();
+  const steering = useChatStore((state) => {
+    if (!streaming || active?.engine !== "codex") return false;
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    return !!(steerTarget(state, key, active, draft) ?? startingSteer(state, key, active, draft));
+  });
   // 「前置条件未满足」的原因：发送键用它做 tooltip，输入框用它顶掉那句会
   // 骗人的「Enter 发送」——那种状态下 Enter 会被 onKeyDown 的守卫直接丢弃。
   // 别复用 chat.noEngineEnabled：那句带「点击前往设置」，是给旁边那颗真会跳
@@ -202,6 +208,7 @@ function FooterComposer({
       sendShortcut={sendShortcut === "cmdEnter" ? "cmdEnter" : "enter"}
       onStop={onStop}
       streaming={streaming}
+      steering={steering}
       disabled={!active || noEnabledEngines || (!draft.trim() && images.length === 0)}
       disabledReason={blockedReason}
       placeholder={blockedPlaceholder}
@@ -573,15 +580,29 @@ interface FooterProps {
 }
 
 function QueuedMessagesAndErrors({
-  queue, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
+  active, queue, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
   imageError, branchError, onDismissImageError, onDismissBranchError,
 }: FooterProps) {
   // 宽幕布: the queue follows the same track as the composer below it.
+  const { t } = useTranslation();
+  const queueKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const waiting = useChatStore(state => waitingSteers(state.bySession[queueKey]));
+  const starting = waiting?.length ? queue.filter(item => waiting.includes(item)) : [];
   const wideLayout = useChatStore((s) => s.wideLayout);
   return (
     <>
+      {starting.map(item => (
+        <div key={item.id} role="status" className={centerColumnClass(wideLayout)}>
+          <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
+            <span>{t("chat.steerStarting")}</span>
+            {item.images.length > 0 && <span>{t("chat.queueImages", { count: item.images.length })}</span>}
+            <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
+            <button type="button" onClick={() => onRemoveQueued(item.id)}>{t("common.cancel")}</button>
+          </div>
+        </div>
+      ))}
       <MessageQueue
-        queue={queue}
+        queue={starting.length ? queue.filter(item => !starting.includes(item)) : queue}
         onRemove={onRemoveQueued}
         onMove={onMoveQueued}
         onSendNow={onSendQueuedNow}

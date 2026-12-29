@@ -2,7 +2,7 @@
 use super::items::handle_item;
 use super::plan::plan_id_for;
 use super::questions::{park_question, question_cards};
-use super::{non_blank, Handled, TurnView};
+use super::{non_blank, steering, Handled, TurnView};
 use crate::engine::qoder_session::jsonrpc_result_response;
 use crate::engine::{codex_approval, EngineEvent, TurnCore, TurnState};
 use serde_json::{json, Map, Value};
@@ -17,14 +17,18 @@ pub(super) fn route(
     let Some(method) = value.get("method").and_then(Value::as_str) else {
         if let Some(request_id) = value.get("id").and_then(Value::as_str) {
             let result = if let Some(error) = value.get("error") {
-                let message = error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Codex rejected the question answer");
-                Err(format!(
-                    "Codex did not accept the question answer: {}",
-                    crate::engine::reader::redact_secrets(message)
-                ))
+                if request_id.starts_with(steering::PREFIX) {
+                    Err(steering::REJECTED.to_string())
+                } else {
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Codex rejected the question answer");
+                    Err(format!(
+                        "Codex did not accept the question answer: {}",
+                        crate::engine::reader::redact_secrets(message)
+                    ))
+                }
             } else {
                 Ok(value.get("result").cloned().unwrap_or(Value::Null))
             };

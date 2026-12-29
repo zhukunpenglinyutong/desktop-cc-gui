@@ -53,6 +53,7 @@ mod plan;
 mod pump;
 mod questions;
 mod rename;
+pub(super) mod steering;
 
 pub(crate) use decision::run_plan_decision;
 pub(super) use questions::{answer_frame, async_answer_request, next_async_question_rpc_id};
@@ -126,6 +127,7 @@ enum Handled {
 /// Per-run projection state: what streamed, and what to report at settle time.
 #[derive(Default)]
 struct TurnView {
+    persistent: bool,
     /// Item id whose text already streamed as deltas. A completed
     /// `agentMessage` repeats that text in full, and a `message` row appends as
     /// a settled snapshot (the UI collapses the live row first), so replaying
@@ -418,6 +420,11 @@ async fn handshake_and_turn(
     .await?
     else {
         return Ok(());
+    };
+    let _steering = if view.persistent && decision.is_none() {
+        steering::open(core, state, req, &started, server, killed)
+    } else {
+        None
     };
     pump_turn_to_end(server, core, state, view, &started, killed).await
 }

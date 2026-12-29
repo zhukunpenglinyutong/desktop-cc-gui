@@ -4,6 +4,7 @@ import {
   deriveAgentTaskSteps,
   deriveTodoList,
   agentState,
+  sameSummaryHistory,
   subagentRefsFromArgs,
 } from "./agent-task-steps";
 
@@ -648,6 +649,26 @@ describe("subagent counting", () => {
     ]);
     // An engine whose agents outlive the turn keeps the reported state.
     expect(deriveAgentTaskSteps(rows, false, "omp").map((s) => s.state)).toEqual(["complete", "active"]);
+  });
+
+  it("keeps a Codex agent active across a steer until its result arrives", () => {
+    const prompt = { seq: 1, role: "user", text: "review", ts: null };
+    const agent = (status: string) => ({
+      ...tool(2, "spawn_agent", { tasks: [{ id: "t-1", description: "reviewer" }] }, {
+        details: { progress: [{ index: 0, id: "t-1", status }] },
+      }),
+      toolCallId: "subagent-t-1",
+    });
+    const running = agent("running");
+    const next = { ...prompt, seq: 3, text: "include tests" };
+    const steer = { ...next, steerId: "more" };
+    const rows = [prompt, running, steer];
+
+    expect(deriveAgentTaskSteps(rows, true, "codex")).toMatchObject([{ label: "reviewer", state: "active" }]);
+    expect(sameSummaryHistory(rows, [prompt, running, next])).toBe(false);
+    expect(deriveAgentTaskSteps([prompt, agent("completed"), steer], true, "codex")).toMatchObject([
+      { label: "reviewer", state: "complete" },
+    ]);
   });
 
   it("reads named agents but ignores background-job ids", () => {

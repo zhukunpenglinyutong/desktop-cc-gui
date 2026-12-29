@@ -2,6 +2,7 @@ import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { resolveAttachmentKey } from "./attachments";
+import { appendSteer, steerTarget } from "./codex-steering";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import {
   EMPTY_SESSION,
@@ -310,6 +311,7 @@ export function createMessagingActions(
   | "resumePlanReview"
   | "respondToQuestion"
   | "resendLastUser"
+  | "trySteer"
   | "queueMessage"
   | "removeQueued"
   | "moveQueued"
@@ -519,6 +521,21 @@ export function createMessagingActions(
         return true;
       }
       return sendPrompt(session, prompt, images, options);
+    },
+
+    trySteer: (text, images, tab) => {
+      const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+      const target = steerTarget(get(), key, tab, text);
+      if (!target || (!text.trim() && !images.length)) return false;
+      const source = { engine: tab.engine, workspacePath: tab.workspacePath, permission: target.permission };
+      const current = sourceTab(key, source);
+      if (!current || (current !== tab && !steerTarget(get(), key, current, text))) return false;
+      const row = appendSteer({
+        set, get, key, target, drainQueue,
+        canRestoreDraft: () => !!sourceTab(key) && !!sourceTab(key, source),
+      }, text, images);
+      origins.set(row, source);
+      return true;
     },
 
     ...createReplyActions(deps),

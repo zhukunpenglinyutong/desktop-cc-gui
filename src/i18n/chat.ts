@@ -307,6 +307,18 @@ export function chatMessages(text: Localize) {
     queueSendNow: text("发送", "Send", "보내기"),
     queueMoveUp: text("上移", "Move up", "위로 이동"),
     queueMoveDown: text("下移", "Move down", "아래로 이동"),
+    steer: text("补充到当前任务", "Send to current task", "현재 작업에 보내기"),
+    steerStarting: text("任务启动后立即补充", "Send as soon as the task starts", "작업이 시작되면 바로 보내기"),
+    steerRejected: text(
+      "当前任务未接收这条补充，内容已保留，请检查后重新发送。",
+      "The current task did not accept this message. Your input was saved for review.",
+      "현재 작업에 메시지가 전달되지 않았습니다. 보관된 내용을 확인한 후 다시 보내세요.",
+    ),
+    steerUncertain: text(
+      "未能确认当前任务是否收到这条补充，请核对后再决定是否重发。",
+      "Delivery to the current task is unconfirmed. Check the conversation before resending.",
+      "현재 작업에 메시지가 전달되었는지 확인할 수 없습니다. 다시 보내기 전에 대화를 확인하세요.",
+    ),
     queueImages: text("{{count}} 张图片", "{{count}} images", "이미지 {{count}}개"),
     queueTitle: text("排队消息", "Queued messages", "대기 중인 메시지"),
     queueClear: text("清空", "Clear all", "모두 지우기"),

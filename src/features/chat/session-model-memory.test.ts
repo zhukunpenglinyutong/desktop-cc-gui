@@ -10,7 +10,8 @@ import { setPluginSessionEffort, useChatStore } from "./store";
 import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
 import { OPEN_TABS_KEY, PERMISSION_PREF_KEY, persistTabs, readPersistedTabs, sessionKey } from "./store/persistence";
 import { restoreCodexPermission, tabPermission } from "./store/permissions";
-import { EMPTY_SESSION, hasUnackedSend, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
+import { EMPTY_SESSION, flushPendingStreams, hasUnackedSend, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
+import { turnStartIndex } from "./internal-rows";
 
 // Deliver done through the same queue handler that owns the store's pending sends.
 const queueHandler = vi.hoisted(() => ({} as Pick<EngineEventDeps, "drainQueue">));
@@ -37,6 +38,7 @@ vi.mock("@/lib/ipc", () => ({
     isSessionEffortPending: vi.fn(() => false),
     rememberSessionProvider: vi.fn(async () => {}),
     listEngineModels: vi.fn(),
+    steerCodexTurn: vi.fn(),
     listWorkspaces: vi.fn(),
     addWorkspace: vi.fn(),
     removeWorkspace: vi.fn(async () => {}),
@@ -589,6 +591,445 @@ describe("a session's provider and model memory", () => {
       });
       vi.mocked(ipc.listEngineModels).mockResolvedValue(catalog);
       vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "first-run", sessionId: SID });
+    });
+
+    describe("supplemental input to a Persistent turn", () => {
+      const event = { engine: "codex", sessionId: SID, workspacePath: WS, runId: "first-run" };
+      const ready = { ...event, seq: 1, kind: "codex_steer_ready" as const, data: "turn-1" };
+      const steer = (text: string, images: string[] = []) => store().trySteer(text, images, store().active!);
+
+      async function start() {
+        vi.mocked(ipc.steerCodexTurn).mockReset().mockResolvedValue("accepted");
+        vi.mocked(ipc.sendMessage).mockReset().mockImplementation(async request => ({
+          runId: request.runId!, sessionId: SID,
+        }));
+        await store().setEffort("codex", "persistent");
+        await store().send("first", []);
+        const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+        return { ...ready, runId };
+      }
+
+      async function submitDuringTurn(text: string, images: string[] = []) {
+        const follow = vi.fn();
+        const clearImages = vi.fn();
+        let submit!: ReturnType<typeof useComposerActions>["submit"];
+        function Composer() {
+          submit = useComposerActions({
+            active: store().active, sessionKey: key, streaming: true, images,
+            clearImages, importImageFiles: vi.fn(), supportsImages: true,
+            composerInputRef: { current: null }, prepareFollow: () => follow,
+          }).submit;
+          return null;
+        }
+        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+        const root = createRoot(document.createElement("div"));
+        try {
+          await act(async () => root.render(createElement(Composer)));
+          store().setDraft(key, text);
+          await act(async () => submit(text));
+          expect(follow).toHaveBeenCalledTimes(1);
+          expect(clearImages).toHaveBeenCalledTimes(1);
+        } finally {
+          await act(async () => root.unmount());
+          vi.unstubAllGlobals();
+        }
+      }
+
+      it("submits directly to the current Persistent turn from the composer", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        await submitDuringTurn("补充要求", ["note.png"]);
+        expect(store().bySession[key].queue).toEqual([]);
+        expect(ipc.steerCodexTurn).toHaveBeenCalledExactlyOnceWith({
+          runId: live.runId, sessionId: SID, turnId: "turn-1", permission: "manual",
+          workspacePath: WS, prompt: "补充要求", imagePaths: ["note.png"],
+        });
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+        expect(store().bySession[key].streaming).toBe(true);
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first", "补充要求"]);
+        expect(store().drafts[key]).toBeFalsy();
+      });
+
+      it("submits to the same turn as soon as Codex confirms the start", async () => {
+        const live = await start();
+        store().queueMessage("keep queued", [], undefined, tab);
+        await submitDuringTurn("补充 1", ["photo.png"]);
+        await submitDuringTurn("补充 2");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        handleEngineEvents([live, { ...live, seq: 2 }], deps());
+        await vi.waitFor(() => expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(2));
+        expect(vi.mocked(ipc.steerCodexTurn).mock.calls.map(([v]) => [v.prompt, v.imagePaths, v.turnId]))
+          .toEqual([["补充 1", ["photo.png"], live.data], ["补充 2", [], live.data]]);
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["keep queued"]);
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+      });
+
+      it("clears the visible queue without discarding startup text and images", async () => {
+        const live = await start();
+        store().queueMessage("queued first", [], undefined, tab);
+        await submitDuringTurn("补充图片", ["photo.png"]);
+        store().queueMessage("queued last", [], undefined, tab);
+        store().clearQueue(key);
+        expect(store().bySession[key].queue).toMatchObject([{ text: "补充图片", images: ["photo.png"] }]);
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        handleEngineEvents([live, { ...live, seq: 2 }], deps());
+        expect(ipc.steerCodexTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          runId: live.runId, turnId: live.data, prompt: "补充图片", imagePaths: ["photo.png"],
+        }));
+        expect(store().bySession[key].queue).toEqual([]);
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(["up", "down"] as const)("moves a visible queued message %s across pending startup input", async direction => {
+        const live = await start();
+        store().queueMessage("queued first", [], undefined, tab);
+        await submitDuringTurn("补充 1");
+        await submitDuringTurn("补充 2");
+        store().queueMessage("queued last", [], undefined, tab);
+        const queue = store().bySession[key].queue;
+        const item = direction === "up" ? queue[0] : queue.at(-1)!;
+        store().moveQueued(item.id, direction, key);
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        handleEngineEvents([live], deps());
+        expect(store().bySession[key].queue.map(entry => entry.text)).toEqual(["queued last", "queued first"]);
+        expect(vi.mocked(ipc.steerCodexTurn).mock.calls.map(([request]) => request.prompt))
+          .toEqual(["补充 1", "补充 2"]);
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      });
+
+      it("preserves input typed while checking Persistent support until the start is confirmed", async () => {
+        const validation = Promise.withResolvers<typeof catalog>();
+        await store().setEffort("codex", "persistent");
+        vi.mocked(ipc.steerCodexTurn).mockReset().mockResolvedValue("accepted");
+        vi.mocked(ipc.listEngineModels).mockReturnValueOnce(validation.promise);
+        const launching = store().send("first", []);
+        await vi.waitFor(() => expect(store().bySession[key].streaming).toBe(true));
+        await submitDuringTurn("尽快补充");
+        validation.resolve(catalog);
+        await launching;
+        handleEngineEvents([ready], deps());
+        expect(ipc.steerCodexTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          runId: ready.runId, turnId: ready.data, prompt: "尽快补充",
+        }));
+        expect(store().bySession[key].messages.map(item => item.text)).toEqual(["first", "尽快补充"]);
+        expect(store().bySession[key].queue).toEqual([]);
+      });
+
+      it("does not transfer a held message after the original permission was revoked", async () => {
+        const live = await start();
+        await submitDuringTurn("hold");
+        store().setPermission("plan");
+        store().setPermission("manual");
+        handleEngineEvents([live], deps());
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        expect(store().bySession[key].queue).toMatchObject([{ text: "hold", manualOnly: true }]);
+      });
+
+      it("leaves cancelled startup input out of the running turn", async () => {
+        const live = await start();
+        await submitDuringTurn("cancel me");
+        const item = store().bySession[key].queue[0];
+        store().removeQueued(item.id, key);
+        handleEngineEvents([live], deps());
+        expect(store().bySession[key].queue).toEqual([]);
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+      });
+
+      it("retains the queue when Codex reports a lower effort", async () => {
+        const live = await start();
+        await submitDuringTurn("first addition");
+        handleEngineEvents([
+          { ...live, kind: "served", data: { model, effort: "high" } },
+          { ...live, seq: 2 },
+        ], deps());
+        await submitDuringTurn("second addition");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["first addition", "second addition"]);
+      });
+
+      it("keeps computer control scoped to a separate turn", async () => {
+        handleEngineEvents([await start()], deps());
+        await submitDuringTurn("/ccgui-cua inspect");
+        expect(store().bySession[key].queue).toMatchObject([{ text: "inspect", computerUse: true }]);
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+      });
+
+      it("keeps the usual queue when an ordinary turn is running", async () => {
+        await store().send("ordinary", []);
+        await submitDuringTurn("next");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["next"]);
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      });
+
+      it("keeps a compact command separate from live input", async () => {
+        handleEngineEvents([await start()], deps());
+        await submitDuringTurn("/compact");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["/compact"]);
+      });
+
+      it("accepts text and images after the native turn is ready, keeping the same reply and clock", async () => {
+        const live = await start();
+        expect(steer("not ready")).toBe(false);
+        handleEngineEvents([{ ...live, workspacePath: WS + "-other" }], deps());
+        expect(steer("other workspace")).toBe(false);
+        handleEngineEvents([live, { ...live, seq: 2, kind: "delta", data: "before" }], deps());
+        const started = store().bySession[key].turnStartedAt;
+        expect(steer("details", ["picture.png"])).toBe(true);
+        expect(steer("", ["second.png"])).toBe(true);
+        expect(steer("  ")).toBe(false);
+        expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(2);
+        expect(ipc.steerCodexTurn).toHaveBeenNthCalledWith(1, {
+          runId: live.runId, sessionId: SID, turnId: "turn-1", permission: "manual",
+          workspacePath: WS, prompt: "details", imagePaths: ["picture.png"],
+        });
+        const current = store().bySession[key];
+        expect(current).toMatchObject({ streaming: true, turnStartedAt: started, queue: [] });
+        expect(current.messages.map(row => row.text)).toEqual(["first", "before", "details", ""]);
+        expect(turnStartIndex(current.messages)).toBe(1);
+        await vi.waitFor(() => expect(store().bySession[key].pendingSteers).toEqual([]));
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+        handleEngineEvents([
+          { ...live, seq: 3, kind: "delta", data: "after" },
+          { ...live, seq: 4, kind: "done", data: { usage: null } },
+          { ...live, seq: 5 },
+        ], deps());
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first", "before", "details", "", "after"]);
+        expect(steer("finished")).toBe(false);
+      });
+
+      it("keeps commands and changed settings out of the running turn", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        expect(steer(" /compact")).toBe(false);
+        expect(store().trySteer("wrong workspace", [], { ...tab, workspacePath: "other" })).toBe(false);
+        expect(store().trySteer("new model", [], { ...tab, model: "another" })).toBe(false);
+        localStorage.setItem(permissionKey, "plan");
+        expect(steer("changed elsewhere")).toBe(false);
+        localStorage.setItem(permissionKey, "manual");
+        store().setPermission("plan");
+        expect(steer("next plan")).toBe(false);
+        store().setPermission("manual");
+        await store().setEffort("codex", "medium");
+        expect(steer("next effort")).toBe(false);
+        await store().setEffort("codex", "persistent");
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+      });
+
+      it("delivers new input immediately while retaining the existing queue", async () => {
+        handleEngineEvents([await start()], deps());
+        store().queueMessage("earlier", [], undefined, tab);
+        await submitDuringTurn("later");
+        expect(ipc.steerCodexTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "later" }));
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+        expect(store().bySession[key].queue.map(item => item.text)).toEqual(["earlier"]);
+      });
+
+      it.each(["event", "ack"] as const)("follows the draft's first session id by %s", async order => {
+        const draft = { ...tab, sessionId: null, effort: "persistent" as const };
+        const draftKey = sessionKey("codex", null, WS);
+        useChatStore.setState({
+          openTabs: [draft], active: draft, sessions: [],
+          bySession: { [draftKey]: { ...EMPTY_SESSION } },
+        });
+        const launch = Promise.withResolvers<{ runId: string; sessionId: string }>();
+        vi.mocked(ipc.steerCodexTurn).mockReset().mockResolvedValue("accepted");
+        vi.mocked(ipc.sendMessage).mockReset().mockReturnValueOnce(launch.promise);
+        const sending = store().send("first", []);
+        await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+        const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+        expect(steer("no id")).toBe(false);
+        if (order === "event") {
+          handleEngineEvents([{ ...event, sessionId: null, seq: 1, kind: "session", data: SID, runId }], deps());
+          handleEngineEvents([{ ...ready, runId, seq: 2 }], deps());
+        }
+        launch.resolve({ runId, sessionId: SID });
+        await sending;
+        if (order === "ack") handleEngineEvents([{ ...ready, runId, seq: 2 }], deps());
+        expect(store().active).toMatchObject({ sessionId: SID, permission: "manual" });
+        expect(steer("after adoption")).toBe(true);
+        expect(ipc.steerCodexTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          sessionId: SID, runId, turnId: "turn-1", permission: "manual",
+        }));
+        expect(store().bySession[draftKey]).toBeUndefined();
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first", "after adoption"]);
+      });
+
+      it("does not reopen a stopped turn when both acknowledgements arrive late", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        const response = Promise.withResolvers<"accepted">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("last")).toBe(true);
+        vi.mocked(ipc.interruptSession).mockResolvedValueOnce(true);
+        await store().interrupt(tab);
+        response.resolve("accepted");
+        await response.promise;
+        handleEngineEvents([{ ...live, seq: 3 }], deps());
+        expect(steer("late")).toBe(false);
+        expect(store().bySession[key]).toMatchObject({ streaming: false, queue: [] });
+        expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(1);
+      });
+
+      it.each(["accepted", "rejected", "unavailable"] as const)(
+        "continues the ordinary queue after a late %s response without resending the addition",
+        async result => {
+          const live = await start();
+          handleEngineEvents([live], deps());
+          store().queueMessage("queued", [], undefined, tab);
+          const response = Promise.withResolvers<typeof result>();
+          vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+          expect(steer("addition", ["extra.png"])).toBe(true);
+          handleEngineEvents([{ ...live, seq: 2, kind: "done", data: { usage: null } }], deps());
+          expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+          response.resolve(result);
+          await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+          expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.prompt)).toEqual(["first", "queued"]);
+          expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(1);
+          expect(store().bySession[key].queue).toEqual([]);
+          if (result === "accepted") {
+            expect(store().drafts[key]).toBeFalsy();
+          } else {
+            expect(store().drafts[key]).toBe("addition");
+            expect(store().composerAttachments[key]?.images).toEqual(["extra.png"]);
+          }
+        },
+      );
+
+      it("keeps the replacement run and its draft intact on a late rejection", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        const response = Promise.withResolvers<"rejected">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("unsent")).toBe(true);
+        handleEngineEvents([{ ...live, kind: "done", seq: 3, data: { usage: null } }], deps());
+        await store().send("replacement", []);
+        store().setDraft(key, "later");
+        response.resolve("rejected");
+        await vi.waitFor(() => expect(store().bySession[key].queue).toHaveLength(1));
+        const current = store().bySession[key];
+        expect(current).toMatchObject({ streaming: true, error: null, queue: [{ text: "unsent", manualOnly: true }] });
+        expect(current.messages.map(row => row.text)).toEqual(["first", "replacement"]);
+        expect(store().drafts[key]).toBe("later");
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+      });
+
+      it("never injects an unconfirmed message into a deleted session", async () => {
+        handleEngineEvents([await start()], deps());
+        const response = Promise.withResolvers<"unavailable">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("removed")).toBe(true);
+        await store().deleteSession("codex", SID);
+        response.resolve("unavailable");
+        await response.promise;
+        expect(store().bySession[key]).toBeUndefined();
+        expect(store().drafts[key]).toBeUndefined();
+      });
+
+      it("keeps a rejected input with its workspace when the same session is open elsewhere", async () => {
+        handleEngineEvents([await start()], deps());
+        const response = Promise.withResolvers<"rejected">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("private", ["private.png"])).toBe(true);
+        const elsewhere = { ...tab, workspacePath: WS + "-other" };
+        useChatStore.setState({ active: elsewhere, openTabs: [tab, elsewhere] });
+        response.resolve("rejected");
+        await response.promise;
+        expect(store().drafts[key]).toBeFalsy();
+        expect(store().composerAttachments[key]?.images).toBeUndefined();
+        expect(store().bySession[key].queue).toMatchObject([{
+          text: "private", images: ["private.png"], source: { workspacePath: WS }, manualOnly: true,
+        }]);
+      });
+
+      it("recovers the original input after history replaced the optimistic row", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        const response = Promise.withResolvers<"rejected">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("restore", ["saved.png"])).toBe(true);
+        handleEngineEvents([{ ...live, seq: 2, kind: "done", data: { usage: null } }], deps());
+        useChatStore.setState(state => ({
+          bySession: { [key]: { ...state.bySession[key], messages: state.bySession[key].messages.slice(0, 1) } },
+        }));
+        response.resolve("rejected");
+        await response.promise;
+        expect(store().drafts[key]).toBe("restore");
+        expect(store().composerAttachments[key]?.images).toEqual(["saved.png"]);
+      });
+
+      it("continues the same markdown segment if input is rejected during streaming", async () => {
+        const live = await start();
+        handleEngineEvents([live, { ...live, seq: 2, kind: "delta", data: "**before" }], deps());
+        const response = Promise.withResolvers<"rejected">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("rejected")).toBe(true);
+        handleEngineEvents([{ ...live, seq: 3, kind: "delta", data: " middle" }], deps());
+        flushPendingStreams(useChatStore.setState);
+        response.resolve("rejected");
+        await response.promise;
+        handleEngineEvents([
+          { ...live, seq: 4, kind: "delta", data: " after**" },
+          { ...live, seq: 5, kind: "done", data: { usage: null } },
+        ], deps());
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first", "**before middle after**"]);
+      });
+
+      it("ignores a ready event on an ordinary turn", async () => {
+        await store().send("ordinary", []);
+        await store().setEffort("codex", "persistent");
+        handleEngineEvents([ready], deps());
+        expect(steer("next")).toBe(false);
+        expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
+      });
+
+      it.each(["unavailable", "rejected"] as const)("restores an unsent %s message with its images", async result => {
+        handleEngineEvents([await start()], deps());
+        vi.mocked(ipc.steerCodexTurn).mockResolvedValueOnce(result);
+        expect(steer("more", ["photo.png"])).toBe(true);
+        await vi.waitFor(() => expect(store().drafts[key]).toBe("more"));
+        expect(store().composerAttachments[key]?.images).toEqual(["photo.png"]);
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first"]);
+        expect(store().bySession[key].streaming).toBe(true);
+        expect(store().bySession[key].queue).toEqual([]);
+        expect(ipc.interruptSession).not.toHaveBeenCalled();
+      });
+
+      it("keeps newer input when a rejection arrives after switching tabs", async () => {
+        handleEngineEvents([await start()], deps());
+        const response = Promise.withResolvers<"rejected">();
+        vi.mocked(ipc.steerCodexTurn).mockReturnValueOnce(response.promise);
+        expect(steer("unsent", ["image.png"])).toBe(true);
+        store().setDraft(key, "new text");
+        store().startNewChat("other", "codex");
+        response.resolve("rejected");
+        await vi.waitFor(() => expect(store().bySession[key].queue).toHaveLength(1));
+        expect(store().bySession[key].queue[0]).toMatchObject({
+          text: "unsent", images: ["image.png"], manualOnly: true,
+          source: { engine: "codex", workspacePath: WS, permission: "manual" },
+        });
+        expect(store().drafts[key]).toBe("new text");
+        expect(store().active?.workspacePath).toBe("other");
+      });
+
+      it("does not send an uncertain input twice, even if the turn finishes", async () => {
+        const live = await start();
+        handleEngineEvents([live], deps());
+        vi.mocked(ipc.steerCodexTurn).mockRejectedValueOnce(new Error("disconnected"));
+        expect(steer("extra")).toBe(true);
+        await vi.waitFor(() => expect(store().bySession[key].error).toBeTruthy());
+        handleEngineEvents([{ ...live, seq: 2, kind: "done", data: { usage: null } }], deps());
+        expect(store().bySession[key].error).toBeTruthy();
+        expect(store().bySession[key].deliveryUncertain).toBe(true);
+        expect(store().bySession[key].messages.map(row => row.text)).toEqual(["first", "extra"]);
+        expect(store().bySession[key].queue).toEqual([]);
+        expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+        expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(1);
+      });
     });
 
     function finishFirst() {
