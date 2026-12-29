@@ -88,3 +88,39 @@ fn rename_preserves_requested_case_and_both_grant_checks() {
         .any(|e| e.file_name() == "Note.txt"));
     assert_eq!(std::fs::read(&to).unwrap(), b"source");
 }
+
+#[tokio::test]
+async fn write_file_invalidates_global_workspace_vcs_cache() {
+    let scratch = Scratch::new();
+    let repo_dir = scratch.0.join("repo");
+    let repo = git2::Repository::init(&repo_dir).unwrap();
+    let tracked = repo_dir.join("tracked.txt");
+    std::fs::write(&tracked, "clean\n").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(std::path::Path::new("tracked.txt")).unwrap();
+    index.write().unwrap();
+    let tree_id = index.write_tree().unwrap();
+    let tree = repo.find_tree(tree_id).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+        .unwrap();
+
+    // Seed global VCS cache with clean state (15s TTL).
+    let before = crate::git::workspace_vcs_metadata_cached(repo_dir.clone())
+        .await
+        .unwrap();
+    assert!(!before.dirty);
+
+    // Save through in-app `write_file_in`; cache must be invalidated immediately.
+    let db = crate::db::Db::open_at(&scratch.0.join("test.db")).unwrap();
+    db.add_granted_root(&repo_dir.to_string_lossy()).unwrap();
+    super::write_file_in(&db, &tracked.to_string_lossy(), "edited\n", None, false, None).unwrap();
+
+    let after = crate::git::workspace_vcs_metadata_cached(repo_dir)
+        .await
+        .unwrap();
+    assert!(
+        after.dirty,
+        "in-app file write must immediately invalidate cached clean VCS state"
+    );
+}

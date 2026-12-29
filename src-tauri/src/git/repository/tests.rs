@@ -248,3 +248,34 @@ fn workspace_vcs_metadata_ignores_sparse_skip_worktree_and_omits_detached_branch
     assert_eq!(detached.git_branch, None);
     assert_eq!(detached.git_head.as_deref(), Some(head_oid.to_string().as_str()));
 }
+
+#[test]
+fn workspace_vcs_metadata_bare_repository_reports_conservative_dirty() {
+    let scratch = Scratch::new();
+    let bare_dir = scratch.0.join("bare.git");
+    let bare = Repository::init_bare(&bare_dir).unwrap();
+
+    // Unborn bare repository: no working tree to verify as clean, so keep
+    // the conservative `dirty = true` contract.
+    let empty_meta = workspace_vcs_metadata(&bare_dir).unwrap();
+    assert_eq!(empty_meta.git_branch, None);
+    assert_eq!(empty_meta.git_head, None);
+    assert!(empty_meta.dirty);
+
+    // Populate a commit on the bare repo's default branch and verify branch/HEAD
+    // are still reported while `dirty` stays conservatively `true`.
+    let tree_oid = bare.treebuilder(None).unwrap().write().unwrap();
+    let tree = bare.find_tree(tree_oid).unwrap();
+    let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+    let commit_oid = bare
+        .commit(Some("HEAD"), &sig, &sig, "init bare", &tree, &[])
+        .unwrap();
+
+    let populated = workspace_vcs_metadata(&bare_dir).unwrap();
+    assert!(populated.git_branch.is_some());
+    assert_eq!(
+        populated.git_head.as_deref(),
+        Some(commit_oid.to_string().as_str())
+    );
+    assert!(populated.dirty);
+}

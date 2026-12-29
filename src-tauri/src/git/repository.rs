@@ -43,7 +43,9 @@ pub(super) fn read_vcs_head(repo: &Repository) -> WorkspaceVcsHead {
 /// Conservative `dirty = true` only makes a plugin refresh more.
 pub(super) fn repo_is_dirty(repo: &Repository) -> bool {
     if repo.is_bare() {
-        return false;
+        // Bare repositories have no working tree to verify as clean; keep the
+        // previous conservative contract (`statuses().unwrap_or(true)`).
+        return true;
     }
     let Ok(index) = repo.index() else {
         return true;
@@ -191,7 +193,9 @@ pub(super) fn init_repository(path: &str) -> Result<(), String> {
     let mut opts = git2::RepositoryInitOptions::new();
     opts.mkdir(false).mkpath(false).no_reinit(true);
     Repository::init_opts(dir, &opts)
-        .map(|_| ())
+        .map(|_| {
+            super::vcs_cache::invalidate_workspace_vcs_metadata(dir);
+        })
         .map_err(|e| e.to_string())
 }
 
