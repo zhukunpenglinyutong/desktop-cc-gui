@@ -17,6 +17,7 @@ import i18n from "@/lib/i18n";
 import { AiChatSidebar } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { ThreadContextMenu } from "@/components/application/ai-chat/thread-context-menu";
+import { LAUNCH_SCRIPT_PIN_MIGRATION_KEY } from "@/features/open-app/open-app";
 import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
 import { TabStripContextMenu } from "./components/TabStripContextMenu";
 import { ChatPanelHeader } from "./ChatPanelHeader";
@@ -29,10 +30,6 @@ vi.mock("@/lib/transport", async (importOriginal) => ({
   isWeb: false,
   invoke: vi.fn(async () => null),
   listen: vi.fn(async () => () => {}),
-}));
-
-vi.mock("@/features/open-app/HeaderOpenActions", () => ({
-  HeaderOpenActions: () => null,
 }));
 
 vi.mock("@/features/launch-script/LaunchScriptActions", () => ({
@@ -175,76 +172,88 @@ describe("Markdown export entry points", () => {
     expect(onExportSession).toHaveBeenCalledWith(SAMPLE_SESSION);
   });
 
-  it("toggles ChatPanelHeader export button visibility and disabled state cleanly", () => {
+  describe("ChatPanelHeader", () => {
     const onExport = vi.fn();
-    const panelHeaderRef = createRef<HTMLDivElement>();
+    const headerButton = () => container.querySelector<HTMLButtonElement>('button[aria-label*="Markdown"]');
+    const menuButton = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find((button) => button.textContent === i18n.t("chat.exportSessionMarkdown"));
+    const pin = () => menuButton()!.parentElement!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
 
-    // Hidden when center surface is not chat
-    act(() => {
-      root.render(
-        <ChatPanelHeader
-          workspacePath="/Users/alice/repo"
-          panelTab="files"
-          onPanelTabChange={() => {}}
-          panelCollapsed
-          onTogglePanelCollapsed={() => {}}
-          panelWidth={320}
-          panelHeaderRef={panelHeaderRef}
-          dragging={null}
-          showExportSession={false}
-          canExportSession={false}
-          onExportSession={onExport}
-        />,
-      );
+    beforeEach(() => {
+      localStorage.clear();
+      onExport.mockClear();
     });
-    expect(container.querySelector('button[aria-label*="Markdown"]')).toBeNull();
 
-    // Visible but disabled when no exportable session
-    act(() => {
-      root.render(
-        <ChatPanelHeader
-          workspacePath="/Users/alice/repo"
-          panelTab="files"
-          onPanelTabChange={() => {}}
-          panelCollapsed
-          onTogglePanelCollapsed={() => {}}
-          panelWidth={320}
-          panelHeaderRef={panelHeaderRef}
-          dragging={null}
-          showExportSession
-          canExportSession={false}
-          onExportSession={onExport}
-        />,
-      );
-    });
-    const disabledBtn = container.querySelector<HTMLButtonElement>('button[aria-label*="Markdown"]');
-    expect(disabledBtn).not.toBeNull();
-    expect(disabledBtn!.disabled).toBe(true);
+    function renderHeader(showExportSession: boolean, canExportSession: boolean) {
+      act(() => {
+        root.render(
+          <ChatPanelHeader
+            workspacePath="/Users/alice/repo"
+            panelTab="files"
+            onPanelTabChange={() => {}}
+            panelCollapsed
+            onTogglePanelCollapsed={() => {}}
+            panelWidth={320}
+            panelHeaderRef={createRef<HTMLDivElement>()}
+            dragging={null}
+            showExportSession={showExportSession}
+            canExportSession={canExportSession}
+            onExportSession={onExport}
+          />,
+        );
+      });
+    }
 
-    // Enabled when an active exportable session exists
-    act(() => {
-      root.render(
-        <ChatPanelHeader
-          workspacePath="/Users/alice/repo"
-          panelTab="files"
-          onPanelTabChange={() => {}}
-          panelCollapsed
-          onTogglePanelCollapsed={() => {}}
-          panelWidth={320}
-          panelHeaderRef={panelHeaderRef}
-          dragging={null}
-          showExportSession
-          canExportSession
-          onExportSession={onExport}
-        />,
-      );
+    async function openMore() {
+      await act(async () => {
+        container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("openApp.more")}"]`)!.click();
+      });
+    }
+
+    it("keeps both export actions in sync with the chat surface and session availability", async () => {
+      renderHeader(false, true);
+      expect(headerButton()).toBeNull();
+      await openMore();
+      expect(menuButton()).toBeUndefined();
+
+      renderHeader(true, false);
+      expect(headerButton()?.disabled).toBe(true);
+      expect(menuButton()?.disabled).toBe(true);
+      expect(menuButton()?.title).toBe(i18n.t("chat.exportMarkdown.noSessionHint"));
+      expect(pin().disabled).toBe(false);
+
+      renderHeader(true, true);
+      expect(headerButton()?.disabled).toBe(false);
+      act(() => headerButton()!.click());
+      expect(onExport).toHaveBeenCalledTimes(1);
     });
-    const enabledBtn = container.querySelector<HTMLButtonElement>('button[aria-label*="Markdown"]')!;
-    expect(enabledBtn.disabled).toBe(false);
-    act(() => {
-      enabledBtn.click();
+
+    it("preserves existing pins, remembers hiding export and still exports from More", async () => {
+      const key = "ccgui-next.headerPinnedActions";
+      localStorage.setItem(key, JSON.stringify(["idea", "custom:editor"]));
+      localStorage.setItem(LAUNCH_SCRIPT_PIN_MIGRATION_KEY, "1");
+      renderHeader(true, true);
+      expect(headerButton()).not.toBeNull();
+      await openMore();
+      expect(pin().checked).toBe(true);
+      await act(async () => pin().click());
+      expect(headerButton()).toBeNull();
+      expect(pin().checked).toBe(false);
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual(["idea", "custom:editor"]);
+      expect(onExport).not.toHaveBeenCalled();
+
+      await act(async () => menuButton()!.click());
+      expect(onExport).toHaveBeenCalledTimes(1);
+      expect(menuButton()).toBeUndefined();
+
+      act(() => root.render(null));
+      renderHeader(true, true);
+      expect(headerButton()).toBeNull();
+      await openMore();
+      await act(async () => pin().click());
+      expect(headerButton()?.disabled).toBe(false);
+      expect(onExport).toHaveBeenCalledTimes(1);
     });
-    expect(onExport).toHaveBeenCalledTimes(1);
   });
 
   it("registers builtin:exportSessionMarkdown in commandRegistry via useLayoutCommands", () => {

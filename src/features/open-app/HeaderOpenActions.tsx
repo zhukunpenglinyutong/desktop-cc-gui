@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
+import type { LucideIcon } from "lucide-react";
 import {
   Button as AriaButton,
   Dialog as AriaDialog,
@@ -45,8 +46,8 @@ import {
 /**
  * Titlebar cluster migrated from the legacy MainHeader: pinned "open in"
  * targets, the terminal dock toggle, and the "更多" menu holding every open
- * target plus the terminal row, each with a pin checkbox controlling header
- * visibility. The menu footer can add a custom program (executable path the
+ * target and action with a pin checkbox controlling header visibility.
+ * The menu footer can add a custom program (executable path the
  * backend spawns directly), which then appears as a normal target row.
  */
 
@@ -278,11 +279,9 @@ function useOpenAppPreferences() {
   // Set form of pinnedIds: lookups below run once per target per render.
   const pinnedIdSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
-  const terminalPinned = pinnedIdSet.has(TERMINAL_ACTION_ID);
-
   return {
     customApps, addCustomApp, removeCustomApp, addDialogOpen, setAddDialogOpen,
-    pinnedIdSet, togglePinned, terminalPinned,
+    pinnedIdSet, togglePinned,
   };
 }
 
@@ -344,7 +343,7 @@ function PinnedActions({ workspacePath, preferences, actions }: {
   actions: AppActions;
 }) {
   const { t } = useTranslation();
-  const { customApps, pinnedIdSet, terminalPinned } = preferences;
+  const { customApps, pinnedIdSet } = preferences;
   const { openTarget } = actions;
   const terminalOpen = useTerminalStore((s) => s.open);
   const toggleTerminal = useTerminalStore((s) => s.toggle);
@@ -381,7 +380,7 @@ function PinnedActions({ workspacePath, preferences, actions }: {
           </button>,
         ];
       })}
-      {terminalPinned && (
+      {pinnedIdSet.has(TERMINAL_ACTION_ID) && (
         <button
           type="button"
           title={terminalLabel}
@@ -400,64 +399,69 @@ function PinnedActions({ workspacePath, preferences, actions }: {
   );
 }
 
-function MoreActions({ workspacePath, preferences, closeMenu }: {
+type HeaderMenuAction = {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  onClick: () => void;
+  disabled?: boolean;
+  title?: string;
+};
+
+type HeaderOpenActionsProps = {
   workspacePath: string;
+  sessionAction?: HeaderMenuAction;
+};
+
+function MoreActions({ workspacePath, sessionAction, preferences, closeMenu }: HeaderOpenActionsProps & {
   preferences: Preferences;
   closeMenu: () => void;
 }) {
   const { t } = useTranslation();
-  const { terminalPinned, togglePinned, pinnedIdSet, setAddDialogOpen } = preferences;
+  const { togglePinned, pinnedIdSet, setAddDialogOpen } = preferences;
   const toggleTerminal = useTerminalStore((s) => s.toggle);
-  const terminalLabel = t("openApp.terminal");
   const showInHeaderLabel = t("openApp.showInHeader");
+  const actions: HeaderMenuAction[] = [
+    {
+      id: TERMINAL_ACTION_ID,
+      label: t("openApp.terminal"),
+      icon: SquareTerminal,
+      onClick: () => toggleTerminal(workspacePath),
+    },
+    {
+      id: LAUNCH_SCRIPT_ACTION_ID,
+      label: t("launchScript.title"),
+      icon: Play,
+      onClick: requestLaunchScriptEditor,
+    },
+  ];
+  if (sessionAction) actions.push(sessionAction);
+
   return (
     <>
-      <div className="flex items-center gap-1 rounded-2lg pr-1.5">
-        <button
-          type="button"
-          onClick={() => {
-            toggleTerminal(workspacePath);
-            closeMenu();
-          }}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
-        >
-          <SquareTerminal
-            className="size-4 shrink-0 text-foreground-icon-secondary"
-            aria-hidden
+      {actions.map(({ id, label, icon: Icon, onClick, disabled, title }) => (
+        <div key={id} className="flex items-center gap-1 rounded-2lg pr-1.5">
+          <button
+            type="button"
+            title={title}
+            disabled={disabled}
+            onClick={() => {
+              onClick();
+              closeMenu();
+            }}
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors enabled:hover:bg-background-primary-hover focus-visible:bg-background-primary-hover disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Icon className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+            <span className="truncate text-body-medium text-text-primary">{label}</span>
+          </button>
+          <Checkbox
+            size="sm"
+            isSelected={pinnedIdSet.has(id)}
+            onChange={() => togglePinned(id)}
+            aria-label={`${label} · ${showInHeaderLabel}`}
           />
-          <span className="truncate text-body-medium text-text-primary">
-            {terminalLabel}
-          </span>
-        </button>
-        <Checkbox
-          size="sm"
-          isSelected={terminalPinned}
-          onChange={() => togglePinned(TERMINAL_ACTION_ID)}
-          aria-label={showInHeaderLabel}
-        />
-      </div>
-
-      <div className="flex items-center gap-1 rounded-2lg pr-1.5">
-        <button
-          type="button"
-          onClick={() => {
-            requestLaunchScriptEditor();
-            closeMenu();
-          }}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
-        >
-          <Play className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-          <span className="truncate text-body-medium text-text-primary">
-            {t("launchScript.title")}
-          </span>
-        </button>
-        <Checkbox
-          size="sm"
-          isSelected={pinnedIdSet.has(LAUNCH_SCRIPT_ACTION_ID)}
-          onChange={() => togglePinned(LAUNCH_SCRIPT_ACTION_ID)}
-          aria-label={showInHeaderLabel}
-        />
-      </div>
+        </div>
+      ))}
       <div className="my-0.5 h-px bg-border-secondary" aria-hidden />
       <button
         type="button"
@@ -476,7 +480,7 @@ function MoreActions({ workspacePath, preferences, closeMenu }: {
   );
 }
 
-export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) {
+export function HeaderOpenActions({ workspacePath, sessionAction }: HeaderOpenActionsProps) {
   const { t } = useTranslation();
   const {
     isOpen: menuOpen,
@@ -526,7 +530,12 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
               {[...OPEN_APP_TARGETS, ...customApps].map((target) => (
                 <ProgramRow key={target.id} target={target} preferences={preferences} actions={actions} />
               ))}
-              <MoreActions workspacePath={workspacePath} preferences={preferences} closeMenu={closeMenu} />
+              <MoreActions
+                workspacePath={workspacePath}
+                sessionAction={sessionAction}
+                preferences={preferences}
+                closeMenu={closeMenu}
+              />
             </div>
           </AriaDialog>
         </AriaPopover>
