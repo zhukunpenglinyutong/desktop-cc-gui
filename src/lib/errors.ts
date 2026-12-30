@@ -53,6 +53,9 @@ function errorWithDetail(text: string): string | null {
 export function errorText(err: unknown): string {
   const text = typeof err === "string" ? err : err instanceof Error ? err.message : null;
   if (text !== null) {
+    if (text === "GIT_COMMIT_CHANGED") return i18n.t("git.commitChanged") || text;
+    if (text === "GIT_WRITE_BUSY") return i18n.t("git.writeBusy") || text;
+    if (text === "GIT_STATUS_TIMEOUT") return i18n.t("git.statusTimeout") || text;
     if (text === "CCGUI_SESSION_DELETE_REFUSED") {
       return i18n.t("chat.sessionDeleteRefused") || text;
     }

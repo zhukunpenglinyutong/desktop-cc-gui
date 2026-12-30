@@ -25,6 +25,7 @@ struct GitTreeArgs {
 struct GitCommitArgs {
     path: String,
     message: String,
+    expected: Option<crate::git::GitCommitExpectation>,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +60,7 @@ routes! {
     // Same shared changes panel as the desktop, so the remote client's
     // 「撤销更改」 must route too (it falls through to unknown otherwise).
     git_discard(a: GitFilesArgs) => ser(crate::git::git_discard(a.path, a.files).await),
-    git_commit(a: GitCommitArgs) => ser(crate::git::git_commit(a.path, a.message).await),
+    git_commit(a: GitCommitArgs) => ser(crate::git::git_commit(a.path, a.message, a.expected).await),
     git_push(a: PathArgs) => ser(crate::git::git_push(a.path).await),
     git_pull(a: PathArgs) => ser(crate::git::git_pull(a.path).await),
     git_branches(a: PathArgs) => ser(crate::git::git_branches(a.path).await),
@@ -67,4 +68,22 @@ routes! {
     git_create_branch(a: GitCreateBranchArgs) =>
         ser(crate::git::git_create_branch(a.path, a.name).await),
     git_init(a: PathArgs) => ser(crate::git::git_init(app.state(), a.path).await),
+}
+
+#[test]
+fn commit_scope_is_optional_but_not_silently_dropped() {
+    let mut args = serde_json::json!({"path": "/repo", "message": "update"});
+    assert!(parse_args::<GitCommitArgs>(args.clone())
+        .unwrap()
+        .expected
+        .is_none());
+    args["expected"] = serde_json::json!({"files": ["a.txt"], "branch": "topic"});
+    let expected = parse_args::<GitCommitArgs>(args.clone())
+        .unwrap()
+        .expected
+        .unwrap();
+    assert_eq!(expected.files, ["a.txt"]);
+    assert_eq!(expected.branch, "topic");
+    args["expected"] = serde_json::json!({"branch": "topic"});
+    assert!(parse_args::<GitCommitArgs>(args).is_err());
 }

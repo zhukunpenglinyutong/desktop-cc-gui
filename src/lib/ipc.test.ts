@@ -115,6 +115,13 @@ describe("app settings cache", () => {
   });
 });
 
+it("forwards the exact reviewed file list and branch to git_commit", async () => {
+  const expected = { branch: "topic", files: ["docs/说明.md", "a.ts"] };
+  invoke.mockResolvedValueOnce("sha");
+  await expect(ipc.gitCommit("/repo", "update", expected)).resolves.toBe("sha");
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("git_commit", { path: "/repo", message: "update", expected });
+});
+
 describe("git tree batch", () => {
   it("sends all directory levels through one command and preserves the response", async () => {
     const levels = [{ path: "C:/workspace", files: ["src"], directories: ["src"] }];

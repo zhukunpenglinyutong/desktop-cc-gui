@@ -240,6 +240,12 @@ export interface GitFileEntry {
   deletions?: number;
 }
 
+/** The selected files and branch the user reviewed before committing. */
+export interface GitCommitExpectation {
+  branch: string;
+  files: string[];
+}
+
 export interface GitStatus {
   branch: string;
   /** Commits ahead of / behind the upstream; absent when there is none. */

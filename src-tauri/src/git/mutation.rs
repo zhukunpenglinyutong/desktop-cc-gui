@@ -1,5 +1,5 @@
-use super::open_repo;
-use std::collections::HashMap;
+use super::{open_repo, status::head_branch_label, GitCommitExpectation};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Index and ref writers used to queue on the IPC main thread. Off it, two
@@ -126,7 +126,42 @@ pub(crate) fn git_discard_blocking(path: &str, files: &[String]) -> Result<(), S
     result
 }
 
-pub(super) fn git_commit_blocking(path: &str, message: &str) -> Result<String, String> {
+/// Compare the immutable trees used by commit, not a second read of the index.
+/// Raw Git paths keep filenames that cannot be represented by the UI distinct.
+fn verify_commit(
+    repo: &git2::Repository,
+    parent: Option<&git2::Commit>,
+    tree: &git2::Tree,
+    expected: &GitCommitExpectation,
+) -> Result<(), String> {
+    let base = parent
+        .map(git2::Commit::tree)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let diff = repo
+        .diff_tree_to_tree(base.as_ref(), Some(tree), None)
+        .map_err(|e| e.to_string())?;
+    let selected: HashSet<_> = expected.files.iter().map(|path| path.as_bytes()).collect();
+    let mut actual = HashSet::new();
+    for delta in diff.deltas() {
+        let file = if delta.status() == git2::Delta::Deleted {
+            delta.old_file()
+        } else {
+            delta.new_file()
+        };
+        actual.insert(file.path_bytes().ok_or("GIT_COMMIT_CHANGED")?);
+    }
+    if actual.is_empty() || actual != selected || expected.branch != head_branch_label(repo) {
+        return Err("GIT_COMMIT_CHANGED".into());
+    }
+    Ok(())
+}
+
+pub(super) fn git_commit_blocking(
+    path: &str,
+    message: &str,
+    expected: Option<&GitCommitExpectation>,
+) -> Result<String, String> {
     let gate = repo_write_gate(path);
     let _queued = gate.lock();
     let trimmed = message.trim();
@@ -140,7 +175,14 @@ pub(super) fn git_commit_blocking(path: &str, message: &str) -> Result<String, S
     let sig = repo
         .signature()
         .map_err(|e| format!("git identity not configured (user.name/user.email): {e}"))?;
-    let parent = repo.head().and_then(|h| h.peel_to_commit()).ok();
+    let parent = match repo.head() {
+        Ok(head) => Some(head.peel_to_commit().map_err(|e| e.to_string())?),
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    if let Some(expected) = expected {
+        verify_commit(&repo, parent.as_ref(), &tree, expected)?;
+    }
     let parents: Vec<&git2::Commit> = parent.iter().collect();
     let oid = repo
         .commit(Some("HEAD"), &sig, &sig, trimmed, &tree, &parents)

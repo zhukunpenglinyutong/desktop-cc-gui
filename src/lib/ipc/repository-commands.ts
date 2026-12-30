@@ -1,6 +1,6 @@
 import { invoke } from "../transport";
 import type {
-  WorktreeInfo, WorktreeCreateArgs, WorktreeRemoveResult, PrPreview, GitStatus, GitImageDiff,
+  WorktreeInfo, WorktreeCreateArgs, WorktreeRemoveResult, PrPreview, GitStatus, GitImageDiff, GitCommitExpectation,
   RepositorySummary, WorkspaceOwner, FileTreeColor, GitTreeLevel, GitTreeStatus, BranchInfo,
 } from "./workspace";
 
@@ -26,8 +26,8 @@ export const repositoryCommands = {
     invoke<void>("git_unstage", { path, files }),
   gitDiscard: (path: string, files: string[]) =>
     invoke<void>("git_discard", { path, files }),
-  gitCommit: (path: string, message: string) =>
-    invoke<string>("git_commit", { path, message }),
+  gitCommit: (path: string, message: string, expected?: GitCommitExpectation) =>
+    invoke<string>("git_commit", { path, message, expected }),
   gitPush: (path: string) => invoke<void>("git_push", { path }),
   gitPull: (path: string) => invoke<void>("git_pull", { path }),
   gitBranches: (path: string) => invoke<BranchInfo[]>("git_branches", { path }),
