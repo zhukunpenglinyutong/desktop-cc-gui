@@ -216,7 +216,10 @@ fn handle_notification(
             view.prediction_eligible = method == "turn/completed"
                 && completed_id.is_some()
                 && completed_id == view.turn_id.as_deref()
-                && non_blank(params.get("threadId")).is_some()
+                && view
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && params["threadId"] == id)
                 && params["turn"]["status"] == "completed";
             return finish_turn(core, state, method, params);
         }

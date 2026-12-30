@@ -3,6 +3,7 @@ import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
+import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
   stoppingRuns,
@@ -366,6 +367,7 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   if (key) touchRun(event.runId);
   if (!key && event.sessionId) {
     key = sessionKey(event.engine, event.sessionId, "");
+    if (ambiguousEventSource(state, key)) return;
   }
   if (!key) {
     if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {

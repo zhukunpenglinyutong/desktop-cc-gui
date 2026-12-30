@@ -6,6 +6,7 @@ mod notifications;
 mod ordering;
 mod plan;
 mod predictions;
+mod provider;
 mod questions;
 mod shutdown;
 

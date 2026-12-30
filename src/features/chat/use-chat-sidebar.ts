@@ -14,6 +14,8 @@ import { isCompressedCodexSession } from "@/lib/session-file";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
+import { matchesHistorySource, sessionsByKey } from "./store/session-utils";
+import { resolveExportTarget } from "./export-target";
 import { parseDraftSessionKey, sessionKey, useChatStore } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
 import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
@@ -124,13 +126,28 @@ function useThreadActions(
   // requested history can still refresh in the background.
   const navigation = useRef(0);
   useEffect(() => () => { navigation.current++; }, []);
+  const thread = useCallback((id: string) => {
+    const rows = useChatStore.getState().sessions;
+    const current = sessionsByKey(rows).get(id);
+    const rendered = sessionById.get(id);
+    if ((rendered && (!current || !matchesHistorySource(current, rendered))) ||
+        (current && rows.filter((s) => s.engine === current.engine && s.sessionId === current.sessionId &&
+          s.workspacePath === current.workspacePath).length !== 1) ||
+        (!current && rows.some((s) => sessionKey(s.engine, s.sessionId, s.workspacePath) === id))) {
+      useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+      return null;
+    }
+    return current;
+  }, [sessionById, t]);
   const handleThreadSelect = useCallback(
     (id: string) => {
       navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const session = sessionById.get(id) ?? sessionFromThreadId(id) ??
+      const row = thread(id);
+      if (row === null) return;
+      const session = row ?? sessionFromThreadId(id) ??
         useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
       if (!session) return;
       if (session.sessionId === null) {
@@ -140,7 +157,7 @@ function useThreadActions(
       }
       collapseSidebarOnMobile();
     },
-    [sessionById, selectSession, focusTab, collapseSidebarOnMobile],
+    [thread, selectSession, focusTab, collapseSidebarOnMobile],
   );
 
   const refresh = useCallback(
@@ -165,8 +182,15 @@ function useThreadActions(
 
   const handleThreadAction = useCallback(
     (id: string, action: ThreadAction) => {
-      const session = sessionById.get(id);
+      const session = action === "copyClaudeResume" || action === "copyPath" || action === "reveal"
+        ? sessionById.get(id) : thread(id);
       if (session) {
+        if (["archive", "delete", "pin", "rename", "refresh", "edit"].includes(action) &&
+            useChatStore.getState().sessions.some((row) => row.engine === session.engine &&
+              row.sessionId === session.sessionId && row.workspacePath !== session.workspacePath)) {
+          useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+          return;
+        }
         if (action === "pin") {
           void pinSession(session.engine, session.sessionId, !session.pinned);
         } else if (action === "rename") {
@@ -179,6 +203,17 @@ function useThreadActions(
           revealSession(session, t);
         } else if (action === "edit") {
           openSessionFile(session, t);
+        } else if (action === "exportMarkdown") {
+          const resolved = resolveExportTarget(session, useChatStore.getState());
+          if (resolved.status === "invalid") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+            return;
+          }
+          if (resolved.status === "empty") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+            return;
+          }
+          setDialog({ kind: "exportMarkdown", session: resolved.session });
         } else if (action === "refresh") {
           refresh(session);
         } else if (action === "archive") {
@@ -193,17 +228,17 @@ function useThreadActions(
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [sessionById, pinSession, archiveSession, refresh, setDialog, closeTab, t],
+    [thread, sessionById, pinSession, archiveSession, refresh, setDialog, closeTab, t],
   );
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。
   const handleCopyThreadId = useCallback(
     (id: string) => {
-      const session = sessionById.get(id);
+      const session = thread(id);
       if (!session) return;
       void copyText(session.sessionId);
     },
-    [sessionById],
+    [thread],
   );
   return { handleThreadSelect, handleThreadAction, handleCopyThreadId };
 }

@@ -300,10 +300,11 @@ fn parse_output(ctx: &RunContext, state: &mut TurnState, line: Vec<u8>) -> Vec<E
     events
 }
 
-async fn settle_permissions(
+async fn prepare_background_turn(
     ctx: &RunContext,
     state: &mut TurnState,
     child_exited: bool,
+    handoff: bool,
     event: &EngineEvent,
 ) -> bool {
     // A parked Claude turn keeps stdin alive for its background tasks.
@@ -321,6 +322,17 @@ async fn settle_permissions(
             {
                 ctx.dispatch_event(state, EngineEvent::Error(error));
                 return false;
+            }
+        }
+        if !handoff && ctx.core.prompt_suggestions && !state.prediction_init_rejected {
+            // 驻留期间 CLI 可能自行续答，在公布可复用状态前先暂停预测。
+            let off = crate::engine::prompt_suggestions::claude_prediction_control(false);
+            let write = ctx.core.registry.write_line(&ctx.core.run_id, off);
+            if !matches!(
+                tokio::time::timeout(PREDICTION_EXIT_GRACE, write).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("[claude] failed to pause predictions on the background process");
             }
         }
     }
@@ -559,10 +571,12 @@ pub(crate) async fn run_process_reader(
             .any(|event| matches!(event, EngineEvent::SessionId(_)));
         for mut event in events {
             control.usage.before_terminal(&ctx, &mut state, &mut event);
-            if !settle_permissions(&ctx, &mut state, output.child_exited, &event).await {
+            let handoff = !matches!(control.frame, Frame::Idle);
+            if !prepare_background_turn(&ctx, &mut state, output.child_exited, handoff, &event)
+                .await
+            {
                 break 'read;
             }
-            let handoff = !matches!(control.frame, Frame::Idle);
             control.frame.note_control_request(&event);
             if decline_hidden_question(&ctx, &state, handoff, &event, &mut control.declines) {
                 continue;

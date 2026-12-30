@@ -16,7 +16,8 @@ import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
-import { ErrorBanner } from "./ErrorBanner";
+import { SessionErrorBanner } from "./SessionErrorBanner";
+import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -202,6 +203,7 @@ function ConversationBody({
   active,
   hasSession,
   sessionError,
+  codexChannels,
   sessionKey: key,
   onDismissError,
   onLoadEarlier,
@@ -209,6 +211,7 @@ function ConversationBody({
   active: ActiveSession | null;
   hasSession: boolean;
   sessionError: string | null;
+  codexChannels?: ChannelOption[];
   sessionKey: string;
   onDismissError: () => void;
   onLoadEarlier: (sessionKey: string) => void;
@@ -223,8 +226,8 @@ function ConversationBody({
   const showTimeline = Boolean(active && hasSession);
   return (
     <>
-      {showTimeline && sessionError && (
-        <ErrorBanner className="mx-4 mt-3" message={sessionError} onDismiss={onDismissError} />
+      {active && hasSession && sessionError && (
+        <SessionErrorBanner key={key} active={active} channels={codexChannels} message={sessionError} onDismiss={onDismissError} />
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -463,7 +466,7 @@ function useConversation(
   });
 
   return {
-    key, session, actions, branch, attachments, composer, menus,
+    key, session, actions, branch, attachments, composer, menus, codexChannels: menu.channelsByEngine.codex,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   };
 }
@@ -487,7 +490,7 @@ export const ChatConversation = memo(function ChatConversation({
 }) {
   const { t, i18n } = useTranslation();
   const {
-    key, session, actions, branch, attachments, composer, menus,
+    key, session, actions, branch, attachments, composer, menus, codexChannels,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   } = useConversation(active, engines, composerInputRef);
   const { streaming, sessionError, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
@@ -515,6 +518,7 @@ export const ChatConversation = memo(function ChatConversation({
           active={active}
           hasSession={hasSession}
           sessionError={sessionError}
+          codexChannels={codexChannels}
           sessionKey={key}
           onDismissError={handleDismissSessionError}
           onLoadEarlier={actions.handleLoadEarlier}

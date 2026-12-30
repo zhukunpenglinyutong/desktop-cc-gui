@@ -3,7 +3,8 @@ import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { cx } from "@/utils/cx";
-import { sessionKey, type ActiveSession } from "./store";
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
+import { sessionKey, useChatStore, type ActiveSession } from "./store";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
 
 interface ChatSidebarFrameProps {
@@ -91,6 +92,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
 }: ChatSidebarFrameProps) {
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
+  const index = useChatStore((s) => sessionsByKey(s.sessions));
   const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
   return (
     <>
@@ -108,7 +110,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
           // padding, so the drawer needs its own top safe-area inset.
           "max-md:absolute max-md:top-[env(safe-area-inset-top)] max-md:bottom-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl",
         )}
-        activeThreadId={activeThreadId}
+        activeThreadId={active?.sessionId && activeThreadId ? catalogThreadId(index, activeThreadId, active.workspacePath) : activeThreadId}
         workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={sidebar.onThreadSelect} />}
         onOpenSettings={handleOpenSettings}
         onClose={onClose}

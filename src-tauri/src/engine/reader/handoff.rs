@@ -93,7 +93,7 @@ pub(super) fn begin_claude_frame(
     None
 }
 
-// 正文不含 NDJSON 换行。并行读取旧轮 stdout，通常在切换编号后才提交换行。
+// 可先写入完整的预测控制帧。用户正文仍只有一行，切换编号后才提交它的换行。
 pub(in crate::engine) async fn stage_claude_frame(
     mut request: crate::engine::registry::FollowupRequest,
 ) -> crate::engine::registry::FollowupRequest {
@@ -119,25 +119,38 @@ pub(in crate::engine) async fn stage_claude_frame(
     request
 }
 
-pub(super) async fn finish_frame(request: &mut crate::engine::registry::FollowupRequest) -> bool {
+pub(super) async fn finish_frame(
+    request: &mut crate::engine::registry::FollowupRequest,
+    registry: &ProcessRegistry,
+) -> bool {
     let Some(mut guard) = request.stdin.take() else {
         return false;
     };
     let Some(writer) = guard.as_mut() else {
         return false;
     };
-    let ok = matches!(
-        tokio::time::timeout(READER_SETTLE_GRACE, writer.write_all(b"\n")).await,
-        Ok(Ok(()))
-    );
-    if ok {
+    let result = tokio::time::timeout(READER_SETTLE_GRACE, async {
+        writer.write_all(b"\n").await?;
         request
             .committed
             .store(true, std::sync::atomic::Ordering::Release);
+        // 半帧写入期间发生撤销时，紧跟提交换行发送关闭指令，不能重放已提交的正文。
+        if request
+            .prediction_generation
+            .is_some_and(|g| g != registry.prediction_generation())
+        {
+            let off = crate::engine::prompt_suggestions::claude_prediction_control(false);
+            writer.write_all(format!("{off}\n").as_bytes()).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    if matches!(result, Ok(Ok(()))) {
+        true
     } else {
         *guard = None;
+        false
     }
-    ok
 }
 
 pub(in crate::engine) async fn accept_claude_turn(
@@ -193,7 +206,7 @@ pub(in crate::engine) async fn accept_claude_turn(
     }
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
-    if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
+    if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request, registry).await) {
         ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
     }
     Ok(true)

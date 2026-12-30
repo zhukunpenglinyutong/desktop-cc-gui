@@ -1,4 +1,4 @@
-import { useCallback, useReducer } from "react";
+import { useCallback, useEffect, useReducer } from "react";
 import { conversationModeRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import { useChatStore, sessionKey, type ActiveSession } from "@/features/chat/store";
 import { getConversationModeState } from "./state";
@@ -33,11 +33,11 @@ if (import.meta.hot) import.meta.hot.dispose(() => {
 export function useConversationMode(active: ActiveSession | null) {
   const modes = useRegistry(conversationModeRegistry);
   const [, rerender] = useReducer((value: number) => value + 1, 0);
+  useEffect(() => state.subscribe(rerender), []);
   const key = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
   const identity = active ? state.identity(key, active.workspacePath, active.sessionId === null) : "";
   const onExit = useCallback(() => {
     state.exit(identity);
-    rerender();
   }, [identity]);
   const onSelect = useCallback((modeId: string) => {
     const current = useChatStore.getState();
@@ -45,7 +45,7 @@ export function useConversationMode(active: ActiveSession | null) {
     if (sessionKey(current.active.engine, current.active.sessionId, current.active.workspacePath) !== key) return;
     if (!conversationModeRegistry.get(modeId)) return;
     const session = current.bySession[key];
-    if (state.select(identity, modeId, session?.streaming ?? false, session?.queue.length ?? 0)) rerender();
+    state.select(identity, modeId, session?.streaming ?? false, session?.queue.length ?? 0);
   }, [active, identity, key]);
   return { conversationId: identity, mode: modes.find((mode) => mode.id === state.selected(identity)), exitBlocked: state.isExitBlocked(identity), onExit, onSelect };
 }

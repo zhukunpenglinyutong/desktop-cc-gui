@@ -14,6 +14,7 @@ pub fn parse_worktree_porcelain(text: &str) -> Vec<WorktreeInfo> {
             }
             cur = Some(WorktreeInfo {
                 path: path.to_string(),
+                registered_paths: Vec::new(),
                 branch: None,
                 head: String::new(),
                 is_main: out.is_empty(),
@@ -55,6 +56,38 @@ pub(super) fn same_path(a: &str, b: &str) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => a.trim_end_matches(['/', '\\']) == b.trim_end_matches(['/', '\\']),
     }
+}
+
+/// Canonicalize each local path once, without holding the database lock
+/// across filesystem operations. Never probe a remote workspace locally.
+pub(super) fn mark_registered(
+    db: &crate::db::Db,
+    entries: &mut [WorktreeInfo],
+) -> Result<(), String> {
+    let mut aliases = std::collections::HashMap::<_, Vec<String>>::new();
+    for path in db.local_workspace_paths()? {
+        if let Ok(key) = std::fs::canonicalize(&path) {
+            aliases.entry(key).or_default().push(path);
+        }
+    }
+    for entry in entries {
+        if let Ok(key) = std::fs::canonicalize(&entry.path) {
+            if let Some(paths) = aliases.get(&key) {
+                entry.registered_paths = paths.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_unregistered(db: &crate::db::Db, path: &str) -> Result<(), String> {
+    let target = std::fs::canonicalize(path).map_err(|_| "WORKTREE_CHANGED")?;
+    for registered in db.local_workspace_paths()? {
+        if registered == path || std::fs::canonicalize(registered).is_ok_and(|p| p == target) {
+            return Err("WORKTREE_CHANGED".into());
+        }
+    }
+    Ok(())
 }
 
 /// Attaching never runs worktree add or checkout. Check both sides of the

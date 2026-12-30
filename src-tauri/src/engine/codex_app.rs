@@ -10,7 +10,8 @@
 //! module owns the pump, item projection, and both answer routes.
 //!
 //! Wire (verified against the installed CLI, whose shipped JSON schema is the
-//! source of truth here): `initialize {clientInfo}` → `thread/start
+//! source of truth here): `initialize {clientInfo}` → [`config/read` for a
+//! non-isolated resume] → `thread/start
 //! {cwd, sandbox, approvalPolicy}` (or `thread/resume {threadId, excludeTurns}`
 //! for a session the app already holds) → `turn/start {threadId, input}`, which
 //! acknowledges immediately with `{turn:{id}}`; the work then streams as `item/*` and
@@ -84,6 +85,9 @@ use super::{
 /// killed flag already said why) and lets the turn settle as an interruption,
 /// the same contract as the sibling drivers.
 const CANCELLED: &str = "codex turn cancelled";
+const PROVIDER_MISSING: &str = "CCGUI_CODEX_PROVIDER_MISSING:";
+const PROVIDER_CONFLICT: &str = "CCGUI_CODEX_PROVIDER_CONFLICT:";
+const PROVIDER_CHECK_FAILED: &str = "CCGUI_CODEX_PROVIDER_CHECK_FAILED";
 
 /// `thread/start` builds the thread's context before it can answer — on a large
 /// workspace that is the expensive call of the whole turn, so it gets far more
@@ -422,7 +426,7 @@ async fn handshake_and_turn(
     killed: &Arc<AtomicBool>,
     decision: Option<&DecisionCheck>,
 ) -> Result<(), String> {
-    let Some(started) = handshake_and_start(
+    let started = handshake_and_start(
         server,
         core,
         state,
@@ -432,31 +436,39 @@ async fn handshake_and_turn(
         decision,
         PROMPT_TIMEOUT,
     )
-    .await?
-    else {
-        return Ok(());
-    };
-    pump_turn_to_end(server, core, state, view, &started, killed).await?;
+    .await?;
+    // 快速回合可能在启动回执前就已结束。两条路径都从同一组已校验的通知取归属。
+    if let Some(started) = started {
+        pump_turn_to_end(server, core, state, view, &started, killed).await?;
+    }
     // No approval decisions can be consumed by the prediction pump.
     view.approvals.take();
-    if core.prompt_suggestions
-        && view.prediction_eligible
-        && !state.saw_error
-        && !killed.load(Ordering::SeqCst)
+    if !core.prompt_suggestions
+        || !view.prediction_eligible
+        || state.saw_error
+        || killed.load(Ordering::SeqCst)
     {
-        if let Some(turn_id) = started.turn_id.as_deref() {
-            if core.complete_for_prediction(state, view.last_usage.clone(), killed) {
-                let text = request_prediction(
-                    server,
-                    &started.thread_id,
-                    turn_id,
-                    killed,
-                    super::prompt_suggestions::enabled,
-                )
-                .await;
-                core.dispatch_event(state, EngineEvent::PromptSuggestion(text));
-            }
-        }
+        return Ok(());
+    }
+    let (Some(thread), Some(turn)) = (view.thread_id.as_deref(), view.turn_id.as_deref()) else {
+        return Ok(());
+    };
+    if core.complete_for_prediction(state, view.last_usage.clone(), killed) {
+        let text = request_prediction(
+            server,
+            thread,
+            turn,
+            killed,
+            super::prompt_suggestions::enabled,
+        )
+        .await;
+        core.dispatch_event(
+            state,
+            EngineEvent::PromptSuggestion {
+                text,
+                session_id: None,
+            },
+        );
     }
     Ok(())
 }
@@ -500,9 +512,10 @@ async fn predict_until(
         return None;
     }
     let key = server
-        .request(
+        .request_checked(
             "thread/prediction/request",
             json!({"threadId": thread, "sourceTurnId": turn}),
+            Some(killed),
         )
         .await
         .ok()?;
@@ -574,7 +587,10 @@ async fn request_prediction_sample(
         "prompt": "Predict the short next message the user would naturally type in this conversation. Use the user's language. Output only that user message, without quotes, labels, explanations, or tool calls. Do not invent new goals. If there is no clear useful follow-up, output nothing.",
         "stream": false,
     });
-    let key = server.request("thread/sample", params).await.ok()?;
+    let key = server
+        .request_checked("thread/sample", params, Some(killed))
+        .await
+        .ok()?;
     match server
         .pump_to(
             "prompt sample",
@@ -649,6 +665,14 @@ struct DecisionCheck {
 /// else its stderr tail (a crash or a rejected launch speaks there), else the
 /// driver's own words.
 fn terminal_message(raw: String, stderr_buf: &Mutex<String>) -> String {
+    // Keep the recovery payload parseable. Config diagnostics and stderr
+    // can contain literal credentials and must not travel with these errors.
+    if raw.starts_with(PROVIDER_CONFLICT)
+        || raw.starts_with(PROVIDER_MISSING)
+        || raw == PROVIDER_CHECK_FAILED
+    {
+        return raw;
+    }
     if let Some(rest) = raw.strip_prefix("rpc:") {
         if let Some((_, message)) = rest.split_once(':') {
             if !message.trim().is_empty() {

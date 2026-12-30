@@ -1,3 +1,6 @@
+import { captureSuggestionOwner, clearSessionSuggestion } from "../prompt-suggestions";
+import { dropComposerState } from "./attachments";
+import { historyRoute, matchesHistorySource, sourceConflict } from "./session-utils";
 import { joinCodexPatches } from "../codex-patches";
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -27,7 +30,7 @@ import { sessionLifecycleBase } from "./lifecycle";
 import type { ChatStore } from "./types";
 import { isCompactSummaryRow } from "../internal-rows";
 import type { SessionState } from "./stream";
-import type { PlanReview } from "@/lib/ipc";
+import type { PlanReview, SessionMeta } from "@/lib/ipc";
 import type { SessionDeps } from "./sessions";
 import { markTranscriptRows } from "./subagent-status-rows";
 import { windowsAgyWorkspace } from "./session-catalog";
@@ -130,10 +133,8 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   return result;
 }
 
-function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: string) {
-  const meta = s.sessions.find(
-    (x) => x.engine === engine && x.sessionId === sessionId,
-  );
+function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: string, workspacePath: string) {
+  const meta = historyRoute(s, engine, sessionId, workspacePath);
   const curSession = s.bySession[key];
   let bySession = s.bySession;
   if (meta) {
@@ -176,7 +177,7 @@ function activateSession(
     // remembered fields, tab activation, unseen clearing, and restored
     // bookkeeping into ONE store commit so tab switches do not fan out
     // multiple renders.
-    const bySession = restoreSelectors(s, key, engine, sessionId);
+    const bySession = restoreSelectors(s, key, engine, sessionId, workspacePath);
     // Native sessions read effort/provider from SessionState/database.
     // Strip legacy per-tab fields only when actually present; otherwise
     // preserve the stored tab & openTabs references so the sidebar and
@@ -273,9 +274,45 @@ export class SessionHistory {
     private readonly runs: RunChecks,
   ) {}
 
-  private ownsRead(key: string, id: number): boolean {
-    const { get } = this.deps;
-    return get().bySession[key]?.historyReadId === id && !get().archivedSessionKeys[key];
+  private sourceStillCurrent(session: SessionMeta): boolean {
+    const { get, set } = this.deps;
+    const { engine, sessionId, workspacePath } = session;
+    const listed = historyRoute(get(), engine, sessionId, workspacePath);
+    if (listed ? matchesHistorySource(listed, session)
+      : !get().sessions.some(row => row.engine === engine && row.sessionId === sessionId)) return true;
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+    return false;
+  }
+
+  private ownsRead(key: string, id: number, source?: SessionMeta): boolean {
+    const { get, set } = this.deps;
+    if (get().bySession[key]?.historyReadId !== id || get().archivedSessionKeys[key]) return false;
+    if (!source || this.sourceStillCurrent(source)) return true;
+    patchSession(set, key, { loading: false, historyReadId: undefined, historyReceipts: undefined });
+    return false;
+  }
+
+  /** Both explicit refresh and navigation can rebind a shared engine/ID
+   * key. Never move the previous owner's unsent work to that new source. */
+  private bindSource(key: string, source: SessionMeta) {
+    const { get, set } = this.deps;
+    const state = get();
+    const conflict = sourceConflict(state, key, source);
+    if (conflict) {
+      set({ actionError: i18n.t(conflict) });
+      return false;
+    }
+    const cached = state.bySession[key];
+    if (cached && !matchesHistorySource(source, cached.historySource)) {
+      this.status.cancelStatusRefresh(key);
+      clearSessionSuggestion(key);
+      set(s => ({
+        bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: source } },
+        // A picker or paste may still be in progress for the old owner.
+        ...dropComposerState(s, [key]),
+      }));
+    }
+    return true;
   }
 
   readonly selectSession: ChatStore["selectSession"] = async (engine, sessionId, requestedWorkspace) => {
@@ -285,6 +322,19 @@ export class SessionHistory {
       get().sessions,
     );
     const key = sessionKey(engine, sessionId, workspacePath);
+    const state = get();
+    const sameId = (row: Pick<ActiveSession, "engine" | "sessionId">) =>
+      row.engine === engine && row.sessionId === sessionId;
+    const rows = state.sessions.filter(row => sameId(row) && row.workspacePath === workspacePath);
+    const source = rows[0] ?? historyRoute(state, engine, sessionId, workspacePath);
+    const cached = state.bySession[key];
+    const previous = cached?.historySource;
+    if (rows.length > 1 || (!source && (previous?.remote || (previous && previous.workspacePath !== workspacePath) ||
+        state.sessions.some(sameId) || state.openTabs.some(tab => sameId(tab) && tab.workspacePath !== workspacePath)))) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return;
+    }
+    if (source && !this.bindSource(key, source)) return;
     activateSession(this.deps, key, engine, sessionId, workspacePath);
     const existing = get().bySession[key];
     // A follow-up can resume after its original transcript was evicted.
@@ -296,9 +346,11 @@ export class SessionHistory {
       return;
     }
     const reopened = get().pendingPlanReviewsByKey[key]?.find((review) => review.status === "deferred");
+    const clearPrevious = captureSuggestionOwner(key);
     const readId = ++this.historyReloadId;
     patchSession(set, key, {
       loading: true,
+      historySource: source ?? cached?.historySource ?? { workspacePath },
       error: null,
       historyReadId: readId,
       ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
@@ -308,14 +360,15 @@ export class SessionHistory {
       .listPlanReviews(engine, sessionId)
       .catch(() => null);
     try {
-      const page = await loadHistoryPage(engine, sessionId, workspacePath, 100);
-      if (!this.ownsRead(key, readId)) return;
+      const page = await loadHistoryPage(engine, sessionId, workspacePath, 100, undefined, source);
+      if (!this.ownsRead(key, readId, source)) return;
       const current = get().bySession[key];
       const history = applyHistoryReceipts(page.messages, current.historyReceipts);
       markTranscriptRows(history);
       markTranscriptRows(page.subagentHistory);
       const pending = drainPending(key);
       const liveMessages = applyPendingStream(current, pending);
+      if (!existing?.streaming) clearPrevious();
       patchSession(set, key, {
         messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
         historyReceipts: undefined,
@@ -333,10 +386,10 @@ export class SessionHistory {
       // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
       // 可否恢复由后端状态保证,前端只按 record.status 渲染)。
       const plans = await plansPromise;
-      if (!this.ownsRead(key, readId)) return;
+      if (!this.ownsRead(key, readId, source)) return;
       set((s) => mergeReviews(s, key, plans));
     } catch (error) {
-      if (this.ownsRead(key, readId)) {
+      if (this.ownsRead(key, readId, source)) {
         patchSession(set, key, { loading: false, historyReceipts: undefined, error: get().bySession[key].error ?? String(error) });
       }
     }
@@ -353,6 +406,7 @@ export class SessionHistory {
 
   private commitReload(
     key: string,
+    session: SessionMeta,
     snapshot: SessionState,
     history: Message[],
     plans: PlanReview[] | null,
@@ -380,6 +434,7 @@ export class SessionHistory {
           ...s.bySession,
           [key]: {
             ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
+            historySource: session,
             loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
           },
         },
@@ -388,8 +443,9 @@ export class SessionHistory {
     });
   }
 
-  private beginReload(key: string, onAccepted?: () => void) {
+  private beginReload(key: string, session: SessionMeta, onAccepted?: () => void) {
     const { set, get } = this.deps;
+    if (!this.sourceStillCurrent(session) || !this.bindSource(key, session)) return;
     const existing = get().bySession[key];
     if (existing?.historyReloadId != null) {
       onAccepted?.();
@@ -403,7 +459,9 @@ export class SessionHistory {
     // check below fail and drop this refresh without any feedback.
     this.status.cancelStatusRefresh(key);
     patchSession(set, key, {
-      loading: true, historyReadId: undefined, historyReloadId: ++this.historyReloadId,
+      // onAccepted may synchronously select this session. It must see the
+      // owner now, or it will supersede a first remote refresh with a second read.
+      loading: true, historySource: session, historyReadId: undefined, historyReloadId: ++this.historyReloadId,
       // Recovering missing deltas must not dismiss the terminal error.
       error: existing?.recoverEarlyHistory ? existing.error : null,
     });
@@ -451,11 +509,12 @@ export class SessionHistory {
         check.finish();
       }
     }
-    const reload = this.beginReload(key, options?.onAccepted);
+    const clearPrevious = captureSuggestionOwner(key);
+    const reload = this.beginReload(key, session, options?.onAccepted);
     if (!reload) return;
     const { snapshot, extra } = reload;
     const plansPromise = ipc.listPlanReviews(engine, sessionId).catch(() => null);
-    const unchanged = () => this.unchanged(key, snapshot);
+    const unchanged = () => this.unchanged(key, snapshot) && this.sourceStillCurrent(session);
     try {
       // Keep the already-visible history window, including more than one native page.
       let remaining = Math.max(100, snapshot.messages.length + extra);
@@ -478,7 +537,8 @@ export class SessionHistory {
       const messages = pages.reverse().flat();
       const plans = await plansPromise;
       if (!unchanged()) return;
-      this.commitReload(key, snapshot, messages, plans, latestUsage, before, subagentHistory);
+      clearPrevious();
+      this.commitReload(key, session, snapshot, messages, plans, latestUsage, before, subagentHistory);
     } catch (error) {
       if (unchanged()) set({ actionError: i18n.t("chat.sessionRefreshFailed", { error: errorText(error) }) });
     } finally {
@@ -508,6 +568,11 @@ export class SessionHistory {
     if (!tab?.sessionId) return;
     const state = bySession[targetKey];
     if (!state?.nextBefore || state.loading) return;
+    const source = historyRoute(get(), tab.engine, tab.sessionId, tab.workspacePath);
+    if (source ? !matchesHistorySource(source, state.historySource) : state.historySource?.remote) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return;
+    }
     const readId = state.historyReadId ?? ++this.historyReloadId;
     patchSession(set, targetKey, { loading: true, historyReadId: readId });
     try {
@@ -517,8 +582,9 @@ export class SessionHistory {
         tab.workspacePath,
         100,
         state.nextBefore,
+        source,
       );
-      if (!this.ownsRead(targetKey, readId)) return;
+      if (!this.ownsRead(targetKey, readId, source)) return;
       const current = get().bySession[targetKey];
       const history = applyHistoryReceipts(page.messages, current.historyReceipts);
       markTranscriptRows(history);
@@ -531,7 +597,7 @@ export class SessionHistory {
         loading: false,
       });
     } catch {
-      if (this.ownsRead(targetKey, readId)) patchSession(set, targetKey, { loading: false, historyReceipts: undefined });
+      if (this.ownsRead(targetKey, readId, source)) patchSession(set, targetKey, { loading: false, historyReceipts: undefined });
     }
   };
 }

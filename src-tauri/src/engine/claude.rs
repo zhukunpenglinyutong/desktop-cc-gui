@@ -357,11 +357,17 @@ impl ClaudeEngine {
             "user" => self.on_user(&value, out),
             "result" => self.on_result(&value, out),
             "prompt_suggestion" => {
-                out.push(EngineEvent::PromptSuggestion(
-                    super::prompt_suggestions::normalize(
+                let session_id = match value.get("session_id") {
+                    None => None,
+                    Some(Value::String(id)) if !id.trim().is_empty() => Some(id.clone()),
+                    Some(_) => return,
+                };
+                out.push(EngineEvent::PromptSuggestion {
+                    text: super::prompt_suggestions::normalize(
                         value.get("suggestion").and_then(Value::as_str),
                     ),
-                ));
+                    session_id,
+                });
             }
             "control_response" => {
                 let response = value.get("response");

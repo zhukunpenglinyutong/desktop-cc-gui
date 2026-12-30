@@ -2,7 +2,7 @@
 //! interrupt request, its reply and the terminal notification.
 use super::{
     approvals, non_blank, AppServer, Expect, Handled, PumpTarget, TurnStarted, TurnView, CANCELLED,
-    INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT,
+    INTERRUPT_ID_TIMEOUT, INTERRUPT_SETTLE_TIMEOUT, PROVIDER_MISSING,
 };
 use crate::engine::qoder_session::{encode_ndjson, jsonrpc_id_key, jsonrpc_request, KILL_POLL};
 use crate::engine::{read_line_capped, LineRead, TurnCore, TurnState, MAX_LINE_BYTES};
@@ -98,9 +98,19 @@ impl AppServer {
 
     /// Send a request and return the id key its reply will carry.
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<String, String> {
+        self.request_checked(method, params, None).await
+    }
+
+    pub(super) async fn request_checked(
+        &mut self,
+        method: &str,
+        params: Value,
+        killed: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         let id = self.next_id;
         self.next_id += 1;
-        self.write(&jsonrpc_request(id, method, params)).await?;
+        self.write_checked(&jsonrpc_request(id, method, params), killed)
+            .await?;
         Ok(id.to_string())
     }
 
@@ -188,7 +198,7 @@ impl AppServer {
                     continue;
                 }
 
-                return rpc_result(&value).map(Some);
+                return rpc_result(label, &value).map(Some);
             }
             if id.is_none() && value["method"] == "turn/started" {
                 let PumpTarget::Chat(_, _, view) = &mut receiver else {
@@ -308,8 +318,13 @@ fn observe_start(thread: Option<&str>, turn: &mut Option<String>, params: &Value
     }
 }
 
-fn rpc_result(value: &Value) -> Result<Value, String> {
+fn rpc_result(method: &str, value: &Value) -> Result<Value, String> {
     if let Some(error) = value.get("error") {
+        if method == "thread/resume" && error["data"]["type"] == "modelProviderNotConfigured" {
+            if let Some(provider) = non_blank(error.pointer("/data/modelProvider")) {
+                return Err(format!("{PROVIDER_MISSING}{provider}"));
+            }
+        }
         // Label-free so `terminal_message` surfaces the CLI's own
         // words instead of this driver's.
         return Err(format!(

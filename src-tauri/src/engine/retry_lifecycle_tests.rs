@@ -38,7 +38,10 @@ async fn prompt_suggestion_arrives_after_done_without_reopening_the_turn() {
     assert!(state.saw_done);
     core.dispatch_event(
         &mut state,
-        EngineEvent::PromptSuggestion(Some("继续检查😀".into())),
+        EngineEvent::PromptSuggestion {
+            text: Some("继续检查😀".into()),
+            session_id: None,
+        },
     );
     core.dispatch_event(&mut state, EngineEvent::Delta("must not reopen".into()));
     core.sink.flush();
@@ -87,7 +90,10 @@ async fn claude_skips_prediction_for_local_commands_and_rejected_initialization(
         }
         core.dispatch_event(
             &mut state,
-            EngineEvent::PromptSuggestion(Some("ignore".into())),
+            EngineEvent::PromptSuggestion {
+                text: Some("ignore".into()),
+                session_id: None,
+            },
         );
         core.sink.flush();
         let events = emitter.0.lock().unwrap();
@@ -126,7 +132,10 @@ async fn prompt_suggestion_is_ignored_when_disabled_or_after_error() {
         core.dispatch_event(&mut state, terminal);
         core.dispatch_event(
             &mut state,
-            EngineEvent::PromptSuggestion(Some("ignore".into())),
+            EngineEvent::PromptSuggestion {
+                text: Some("ignore".into()),
+                session_id: None,
+            },
         );
         core.sink.flush();
         assert_eq!(emitter.0.lock().unwrap().len(), 1);
@@ -226,3 +235,49 @@ fn claude_tasks_changed(task_ids: &[&str]) -> Value {
 mod background;
 mod parked;
 mod terminal;
+
+#[tokio::test]
+async fn prompt_suggestion_rejects_foreign_session_without_consuming_slot() {
+    for legacy in [false, true] {
+        let emitter = Arc::new(CollectingEmitter::default());
+        let registry = Arc::new(ProcessRegistry::default());
+        reserve_chat_run(&registry, "claude", None, "prediction-run", false, None).unwrap();
+        registry.allow_prompt_suggestions("prediction-run", true);
+        let core = TurnCore {
+            prompt_suggestions: true,
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry,
+            engine_id: "claude".into(),
+            run_id: "prediction-run".into(),
+            db: None,
+            followup: None,
+        };
+        let mut state = TurnState::new(Some("s1".into()));
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::Done {
+                session_id: None,
+                usage: None,
+            },
+        );
+        let mut valid = serde_json::json!({"type":"prompt_suggestion","suggestion":"correct"});
+        if !legacy {
+            valid["session_id"] = serde_json::json!("s1");
+        }
+        let engine = claude::ClaudeEngine::new();
+        for frame in [
+            serde_json::json!({"type":"prompt_suggestion","session_id":"other","suggestion":"wrong"}),
+            valid,
+        ] {
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+        }
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1]["data"]["text"], "correct");
+    }
+}

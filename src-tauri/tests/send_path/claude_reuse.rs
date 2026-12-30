@@ -384,7 +384,7 @@ async fn parked_claude_broken_pipe_restarts_once_without_cancellation() {
 #[allow(clippy::await_holding_lock)]
 async fn claude_prediction_reuse_initializes_once_and_honors_handoff_cancellation() {
     use ccgui_next_lib::settings::set_prompt_suggestions;
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
     for (tag, initially_on, disable_during_write, rejected) in [
         ("prediction-on", true, false, false),
         ("prediction-off", false, false, false),
@@ -408,6 +408,14 @@ esac
             APPROVAL_INIT,
             APPROVAL_BACKGROUND_TASK,
             APPROVAL_RESULT,
+            if initially_on && !rejected {
+                r#"read -r pause
+read -r configure
+printf '%s\n%s\n' "$pause" "$configure" >> frames
+"#
+            } else {
+                ""
+            },
             r#"dd bs=1 count=1 > started 2>/dev/null
 for i in $(seq 1 500); do
   [ -f release ] && break
@@ -415,7 +423,15 @@ for i in $(seq 1 500); do
 done
 read -r next
 printf '%s%s\n' "$(cat started)" "$next" >> frames
-echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+"#,
+            if disable_during_write {
+                r#"read -r revoked
+printf '%s\n' "$revoked" >> frames
+"#
+            } else {
+                ""
+            },
+            r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
 "#,
             APPROVAL_RESULT,
             r#"echo '{"type":"prompt_suggestion","suggestion":"next step"}'
@@ -495,7 +511,30 @@ echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
                 frame["type"].as_str().unwrap().to_owned()
             })
             .collect();
-        if initially_on {
+        if initially_on && !rejected {
+            let controls: Vec<Value> = frames
+                .lines()
+                .filter_map(|line| {
+                    let frame: Value = serde_json::from_str(line).unwrap();
+                    (frame["type"] == "control_request").then(|| frame["request"].clone())
+                })
+                .collect();
+            assert_eq!(controls.len(), 3 + usize::from(disable_during_write));
+            assert_eq!(controls[0]["subtype"], "initialize");
+            assert_eq!(
+                controls[1]["settings"]["env"]["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"],
+                "false"
+            );
+            assert_eq!(controls[2]["subtype"], "apply_flag_settings");
+            assert_eq!(kinds[1], "user");
+            assert_eq!(kinds[4], "user");
+            if disable_during_write {
+                assert_eq!(
+                    controls[3]["settings"]["env"]["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"],
+                    "false"
+                );
+            }
+        } else if initially_on {
             assert_eq!(kinds, ["control_request", "user", "user"]);
         } else {
             assert_eq!(kinds, ["user", "user"]);

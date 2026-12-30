@@ -6,6 +6,8 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import { sessionKey, type ActiveSession } from "./persistence";
 import {
+  EMPTY_SESSION,
+  type QueuedMessage,
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
@@ -29,7 +31,7 @@ import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
-import { appendCommittedRows } from "./session-utils";
+import { appendCommittedRows, hasUnsentInput, historyRoute, matchesHistorySource } from "./session-utils";
 import { prepareSessionContributions, sessionContributionScope } from "./session-contributions";
 import { workspaceMetadata } from "./lifecycle";
 import {
@@ -43,12 +45,14 @@ import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
 import { acceptLaunch } from "./message-ack";
+import { isResumeNudgeRow } from "../internal-rows";
 
 export type SendPrompt = (
   tab: ActiveSession,
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ) => Promise<boolean>;
 
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
@@ -92,6 +96,7 @@ function beginTurn(
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ) {
   const { set, get, pendingSends, computerUseRows } = context;
   const engine = tab.engine;
@@ -108,6 +113,33 @@ function beginTurn(
     : null;
   if (cuaRefusal) {
     patchSession(set, key, { error: i18n.t(cuaRefusal) });
+    return null;
+  }
+  const listedSource = tab.sessionId
+    ? historyRoute(get(), engine, tab.sessionId, tab.workspacePath)
+    : undefined;
+  const cached = get().bySession[key];
+  // Bot resolution may have awaited IPC after the user clicked "send now".
+  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  const existingSource = cached?.historySource;
+  if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+    return null;
+  }
+  if (listedSource && cached && !matchesHistorySource(listedSource, existingSource)) {
+    if (hasUnsentInput(get(), key)) {
+      set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
+      return null;
+    }
+    if (cached.streaming || cached.loading || get().streamingByKey[key]) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return null;
+    }
+    set((s) => ({ bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: listedSource, historyEvicted: true } } }));
+  }
+  if (!listedSource && existingSource && (existingSource.remote || existingSource.workspacePath !== tab.workspacePath ||
+      get().sessions.some(row => row.engine === engine && row.sessionId === tab.sessionId))) {
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
     return null;
   }
   // 插件可能因会话忙而被拒绝，确认能发送后再清除上一轮建议。
@@ -127,6 +159,20 @@ function beginTurn(
   set((s) => ({
     streamingByKey: setSessionFlag(s.streamingByKey, key, true),
   }));
+  // A second turn can start before the scanner replaces the optimistic row.
+  // Keep the original registration until we see a real transcript.
+  const historySource = !tab.sessionId
+    ? { workspacePath: workspace.path, pendingWorkspaceId: workspace.id }
+    : listedSource && (listedSource.filePath || listedSource.remote)
+      ? {
+          workspacePath: listedSource.workspacePath,
+          remote: listedSource.remote,
+          remotePath: listedSource.remotePath,
+          filePath: listedSource.filePath,
+        }
+      : existingSource?.workspacePath === tab.workspacePath
+        ? existingSource
+        : { workspacePath: tab.workspacePath };
   appendCommittedRows(
     set,
     key,
@@ -140,8 +186,11 @@ function beginTurn(
     ],
     {
       streaming: true,
+      ...(queued && { queue: cached.queue.filter(item => item !== queued) }),
+      historySource,
       observedTurn: undefined,
       error: null,
+      codexProviderConflict: undefined,
       deliveryUncertain: false,
       interrupted: false,
       turnStartedAt: Date.now(),
@@ -249,6 +298,10 @@ function registerLaunch(
   // events would lose their runtime and afterTurn delivery.
   const lifecycle = {
     turnId: hookRunId,
+    codexInput: engine === "codex" && tab.sessionId && turn.optimisticRow &&
+      !options?.nativeCompact && !options?.onStarted && !options?.computerUse &&
+      !hasAgentBlock(turn.composerText) && !isResumeNudgeRow(turn.optimisticRow)
+      ? { row: turn.optimisticRow, text: turn.composerText, images: turn.images } : undefined,
     engine,
     computerUse: options?.computerUse === true,
     sessionId: tab.sessionId,
@@ -407,6 +460,7 @@ export async function sendPrompt(
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
@@ -460,8 +514,11 @@ export async function sendPrompt(
       }
     }
   }
-  const turn = beginTurn(hookRunId, context, tab, composerText, prompt, images, options);
-  if (!turn) return false;
+  const turn = beginTurn(hookRunId, context, tab, composerText, prompt, images, options, queued);
+  if (!turn) {
+    if (sendSource === "user") abandonPendingPromptSuggestion(key, hookRunId);
+    return false;
+  }
   const { workspace, pendingSend, releaseUnacked } = turn;
   const pendingSwitch = get().pendingRuntimeSwitch;
   const switchEvent = switchForTurn(turn, pendingSwitch);

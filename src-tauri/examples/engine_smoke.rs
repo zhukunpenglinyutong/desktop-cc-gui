@@ -32,6 +32,7 @@ async fn run_one(engine_id: &str, workspace: &PathBuf) -> Result<(), String> {
     let req = SendRequest {
         session_id: None,
         workspace: workspace.clone(),
+        wsl: false,
         prompt: "Reply with exactly: ok".to_string(),
         // 冒烟示例不经插件回合,没有可注入的贡献。
         prompt_contributions: Vec::new(),
@@ -49,9 +50,13 @@ async fn run_one(engine_id: &str, workspace: &PathBuf) -> Result<(), String> {
         no_tools: false,
         workspace_extensions: false,
     };
-    let bin = which::which(if engine_id == "minimax" { "mcode" } else { engine_id })
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| engine_id.to_string());
+    let bin = which::which(if engine_id == "minimax" {
+        "mcode"
+    } else {
+        engine_id
+    })
+    .map(|p| p.to_string_lossy().to_string())
+    .unwrap_or_else(|_| engine_id.to_string());
     let built = engine.build_command(&req, &bin)?;
     let mut command = built.command;
     command
@@ -148,12 +153,13 @@ async fn run_one(engine_id: &str, workspace: &PathBuf) -> Result<(), String> {
                 EngineEvent::QuestionSettled { request_id } => {
                     println!("  question settled: request_id={request_id}")
                 }
-                EngineEvent::ControlPermissionDeny {
+                EngineEvent::ControlPermission {
                     request_id,
                     tool_name,
+                    ..
                 } => {
                     println!(
-                        "  control permission denied: tool={tool_name} request_id={request_id}"
+                        "  control permission requested: tool={tool_name} request_id={request_id}"
                     )
                 }
                 EngineEvent::Done { usage, .. } => {

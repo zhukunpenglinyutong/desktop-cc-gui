@@ -5,6 +5,7 @@ import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-ch
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import { composerSourceChanged } from "../store/session-utils";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
@@ -84,6 +85,10 @@ function useSubmit(
       };
       if (appCommand?.command === "new") {
         startNewChat(active.workspacePath, undefined, commitDraft);
+        return;
+      }
+      if (appCommand?.command !== "mcp" && composerSourceChanged(useChatStore.getState(), active)) {
+        useChatStore.setState({ actionError: t("chat.sessionUnsentSourceChanged") });
         return;
       }
       commitDraft();

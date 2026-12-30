@@ -224,6 +224,15 @@ pub(super) async fn deliver_to_idle_followup(
         Some(stdin) if payload.is_some() => Some(stdin.lock_owned().await),
         _ => None,
     };
+    // 已取得写锁，在用户帧之前覆盖进程级开关。非用户来源和已撤销的发送绝不沿用旧权限。
+    let payload = payload.map(|body| {
+        if !parked.prompt_suggestions {
+            return body;
+        }
+        let allowed = prediction_generation == Some(registry.prediction_generation());
+        let control = prompt_suggestions::claude_prediction_control(allowed);
+        format!("{control}\n{body}")
+    });
     let (reply, result) = tokio::sync::oneshot::channel();
     let committed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sender = registry

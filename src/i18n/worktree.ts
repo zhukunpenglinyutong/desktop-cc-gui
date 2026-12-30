@@ -13,6 +13,7 @@ export function worktreeMessages(text: Localize) {
       "현재 HEAD는 브랜치에 연결되지 않고 특정 커밋을 직접 가리킵니다.",
     ),
     badgeDetails: text("查看详情（{{status}}）", "Show details for {{status}}", "{{status}} 세부 정보 보기"),
+    reviewingShort: text("在审", "Rev", "검토"),
     unlisted: text("Git 未列出", "Not in Git", "Git 목록에 없음"),
     unlistedHint: text(
       "Git 已不再列出这个目录，已登记的会话仍保留。",
@@ -233,14 +234,24 @@ export function worktreeMessages(text: Localize) {
       "병합 상태를 확인할 수 없어 브랜치를 유지합니다.",
     ),
     deleteDetached: text(
-      "分离的 HEAD 提交尚无其他分支或标签保留。请先创建分支保存提交。仅移除登记会保留磁盘上的文件。",
-      "No other branch or tag contains this detached commit. Create a branch to keep it. Removing only the registration keeps the files on disk.",
-      "분리된 HEAD 커밋을 포함하는 다른 브랜치나 태그가 없습니다. 먼저 브랜치를 만들어 커밋을 보존하세요. 등록만 해제하면 디스크의 파일은 유지됩니다.",
+      "分离的 HEAD 提交尚无其他分支或标签保留。请先创建分支保存提交。",
+      "No other branch or tag contains this detached commit. Create a branch to keep it.",
+      "분리된 HEAD 커밋을 포함하는 다른 브랜치나 태그가 없습니다. 먼저 브랜치를 만들어 커밋을 보존하세요.",
     ),
     deleteUnknown: text(
-      "无法确认 Worktree 的状态或身份。请重新打开对话框检查。仅移除登记会保留目录和分支。",
-      "Unable to verify this worktree or its status. Reopen the dialog to check again. Removing only the registration keeps the directory and branch.",
-      "Worktree의 위치나 상태를 확인할 수 없습니다. 대화 상자를 다시 열어 확인하세요. 등록만 해제하면 디렉터리와 브랜치는 유지됩니다.",
+      "无法确认 Worktree 的状态或身份。请收起并重新展开 Worktrees 分组后再试。",
+      "Unable to verify this worktree or its status. Collapse and reopen the Worktrees group, then try again.",
+      "워크트리의 위치나 상태를 확인할 수 없습니다. 워크트리 그룹을 접었다가 다시 열고 시도하세요.",
+    ),
+    deleteUnregisterHint: text(
+      "仅移除登记会保留目录和分支。",
+      "Removing only the registration keeps the directory and branch.",
+      "등록만 해제하면 디렉터리와 브랜치는 유지됩니다.",
+    ),
+    deleteExternalHint: text(
+      "确认后将从磁盘删除上面的目录，目录内未提交的改动会丢失。",
+      "This will delete the directory shown above from disk. Any uncommitted changes in it will be lost.",
+      "위 디렉터리가 디스크에서 삭제됩니다. 디렉터리 안의 커밋하지 않은 변경 사항은 사라집니다.",
     ),
     deleteUnregisterOnly: text("仅移除登记", "Remove registration only", "등록만 해제"),
     deleteChanged: text(
@@ -260,9 +271,9 @@ export function worktreeMessages(text: Localize) {
     ),
     deleteBranchOption: text("同时删除本地分支 {{branch}}", "Also delete local branch {{branch}}", "로컬 브랜치 {{branch}}도 삭제"),
     deleteBranchHint: text(
-      "未合入 {{base}} 的分支删除后不可恢复；不勾选则分支保留在仓库里",
-      "A branch not merged into {{base}} cannot be recovered once deleted; unchecked keeps the branch in the repository",
-      "{{base}}에 병합되지 않은 브랜치는 삭제하면 복구할 수 없습니다. 선택하지 않으면 저장소에 브랜치가 유지됩니다",
+      "请先确认分支已合入 {{base}}。如果 Git 拒绝删除，将保留分支。",
+      "Check that the branch is merged into {{base}}. If Git refuses deletion, the branch will be kept.",
+      "브랜치가 {{base}}에 병합되었는지 확인하세요. Git에서 삭제를 거부하면 브랜치를 유지합니다.",
     ),
     deleteSessionsKept: text(
       "会话历史保存在引擎侧，删目录不丢；日后重新注册该目录时会重新出现。",

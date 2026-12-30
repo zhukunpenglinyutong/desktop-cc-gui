@@ -266,6 +266,7 @@ pub(super) fn prepare_launch(
     let mut req = SendRequest {
         session_id: session_id.filter(|s| !s.trim().is_empty()),
         workspace: PathBuf::from(workspace_path),
+        wsl,
         prompt: effective_prompt(&prompt, prompt_contributions),
         prompt_contributions: Vec::new(),
         native_compact: native_compact.unwrap_or(false) && honors_native_compact(engine),
@@ -304,7 +305,7 @@ pub(super) fn prepare_launch(
         engine_bin(&settings, engine)
     };
 
-    build_launch(engine, engine_impl, req, bin, wsl, channel)
+    build_launch(engine, engine_impl, req, bin, channel)
 }
 
 fn build_launch(
@@ -312,9 +313,9 @@ fn build_launch(
     engine_impl: Box<dyn Engine>,
     req: SendRequest,
     bin: String,
-    wsl: bool,
     channel: LaunchChannel,
 ) -> Result<Launch, String> {
+    let wsl = req.wsl;
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
     // (channel flags and env land on it below, as for any child), while the

@@ -1,6 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
-import type { ChatSendSource, Message } from "@/lib/ipc";
+import type { ChatSendSource, CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
@@ -29,6 +29,15 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** The session key alone cannot distinguish identical IDs from different workspaces. */
+  historySource?: {
+    workspacePath: string;
+    remote?: boolean;
+    remotePath?: string;
+    filePath?: string;
+    /** Only a new turn launched here may acquire its first remote route. */
+    pendingWorkspaceId?: string;
+  };
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -87,6 +96,12 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** Only valid for the matching error from this failed turn. */
+  codexProviderConflict?: {
+    message: string;
+    channel: CodexForkChannel;
+    restored?: { text: string; images: string[] };
+  };
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The

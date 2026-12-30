@@ -3,7 +3,8 @@ use super::plan::{
     check_plan_item, collaboration_mode, decision_collaboration, plan_collaboration,
 };
 use super::{
-    approvals, AppServer, DecisionCheck, Expect, TurnStarted, TurnView, RESUME_TIMEOUT,
+    approvals, non_blank, AppServer, DecisionCheck, Expect, TurnStarted, TurnView,
+    PROVIDER_CHECK_FAILED, PROVIDER_CONFLICT, PROVIDER_MISSING, RESUME_TIMEOUT,
     RPC_HANDSHAKE_TIMEOUT, THREAD_TIMEOUT,
 };
 use crate::engine::{codex_read_only, images, EngineEvent, SendRequest, TurnCore, TurnState};
@@ -59,6 +60,7 @@ pub(super) async fn handshake_and_start(
         killed,
     };
     let manual = handshake.core.sink.is_chat()
+        && !req.wsl
         && req.permission.as_deref() == Some("manual")
         && !req.native_compact
         && decision.is_none();
@@ -68,7 +70,8 @@ pub(super) async fn handshake_and_start(
         .await?;
     let thread = handshake.open_thread(req, manual).await?;
     if req.native_compact && req.images.is_empty() {
-        return handshake.compact(thread.id, ack_timeout).await;
+        let tier = req.session_id.as_ref().and(req.service_tier.as_deref());
+        return handshake.compact(thread, tier, ack_timeout).await;
     }
     // A decision turn may only start once the reviewed plan is proven live and
     // unchanged: re-fetch the final plan item from the thread and compare id +
@@ -94,6 +97,8 @@ struct OpenThread {
     id: String,
     model: Option<String>,
     effort: Option<String>,
+    // An explicit null clears the tier. An absent field is unknown.
+    service_tier: Option<Value>,
 }
 
 impl Handshake<'_> {
@@ -169,6 +174,36 @@ impl Handshake<'_> {
         Ok(())
     }
 
+    // The GUI channel id is not a Codex provider id. Read the effective
+    // selection in this process (including -c overrides and native config)
+    // and discard all other fields before opening the thread.
+    async fn resume_provider(
+        &mut self,
+        req: &SendRequest,
+        deadline: Instant,
+    ) -> Result<Option<String>, String> {
+        let params = json!({
+            "cwd": req.workspace.to_string_lossy(),
+            "includeLayers": false,
+            "excludeOrigins": true,
+        });
+        let reply = match self.required_reply("config/read", params, deadline).await {
+            Ok(reply) => reply,
+            // Older servers may not expose config/read.
+            Err(error) if error.starts_with("rpc:-32601:") => return Ok(None),
+            Err(_) => return Err(PROVIDER_CHECK_FAILED.into()),
+        };
+        match reply.pointer("/config/model_provider") {
+            // Codex 0.180 explicitly reports null for its built-in default.
+            Some(Value::Null) => Ok(Some("openai".into())),
+            // A malformed successful reply is not an older server rejecting
+            // the method. Don't submit the next turn on an unknown route.
+            other => non_blank(other)
+                .map(|id| Some(id.to_owned()))
+                .ok_or_else(|| PROVIDER_CHECK_FAILED.into()),
+        }
+    }
+
     async fn open_thread(&mut self, req: &SendRequest, manual: bool) -> Result<OpenThread, String> {
         // Resuming re-attaches the conversation the app already holds; starting
         // opens a new one. Restate the policy on both paths: changing mode on
@@ -181,7 +216,50 @@ impl Handshake<'_> {
             };
 
         let (method, params) = thread_params(req, manual);
-        let result = self.required_reply(method, params, deadline).await?;
+        // An omitted GUI channel selects the engine's current channel. The
+        // running process is authoritative for both implicit and explicit
+        // choices, including overrides and WSL's own configuration.
+        let target = if req.session_id.is_some() && !codex_read_only::requested(req) {
+            self.resume_provider(req, deadline).await?
+        } else {
+            None
+        };
+        let reply = self.required_reply(method, params, deadline).await;
+        if let Some(selected) = target {
+            // Codex pins the provider on resume. It may reject a missing
+            // provider or succeed on the old one if both remain configured.
+            // Stop before submitting any input, compact or plan decision.
+            let required = match &reply {
+                Ok(result) => {
+                    let live = non_blank(result.get("modelProvider"));
+                    let saved = non_blank(result.pointer("/thread/modelProvider"));
+                    // Some versions report only one field. Conflicting or
+                    // missing IDs cannot establish a safe destination.
+                    if live.zip(saved).is_some_and(|(a, b)| a != b) {
+                        return Err(PROVIDER_CHECK_FAILED.into());
+                    }
+                    Some(live.or(saved).ok_or(PROVIDER_CHECK_FAILED)?)
+                }
+                Err(error) => error.strip_prefix(PROVIDER_MISSING),
+            };
+            if let Some(required) = required.filter(|provider| *provider != selected) {
+                // Only a known GUI channel can be offered as a fork target.
+                let Some(channel) = req
+                    .provider_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                else {
+                    return Err(reply.err().unwrap_or_else(|| PROVIDER_CHECK_FAILED.into()));
+                };
+                let payload = json!({
+                    "requiredProvider": required,
+                    "modelProvider": selected,
+                    "providerId": channel,
+                });
+                return Err(format!("{PROVIDER_CONFLICT}{payload}"));
+            }
+        }
+        let result = reply?;
         if codex_read_only::requested(req) {
             codex_read_only::validate_thread(&result)?;
         }
@@ -191,6 +269,14 @@ impl Handshake<'_> {
             .map(str::to_string)
             .or_else(|| req.session_id.clone())
             .ok_or_else(|| format!("{method} returned no thread id"))?;
+        // WSL manual runs have no interactive permission grants. Do not
+        // submit input if the remote CLI did not honor the read-only sandbox.
+        if req.wsl
+            && req.permission.as_deref() == Some("manual")
+            && (result["sandbox"]["type"] != "readOnly" || result["approvalPolicy"] != "never")
+        {
+            return Err("CCGUI_CODEX_MANUAL_UNAVAILABLE: expected read-only and never".into());
+        }
         if manual {
             if result["approvalPolicy"] != "on-request"
                 || result["approvalsReviewer"] != "user"
@@ -262,7 +348,42 @@ impl Handshake<'_> {
             id: thread_id,
             model: thread_model,
             effort: reported_effort,
+            service_tier: result
+                .get("serviceTier")
+                .filter(|v| v.is_null() || v.is_string())
+                .cloned(),
         }
+    }
+
+    // Compaction has no turn/start. Once a settings write has gone out, wait
+    // briefly for its ack even on Stop so we can undo a confirmed write.
+    async fn set_compact_tier(
+        &mut self,
+        id: &str,
+        tier: &Value,
+        restore: bool,
+    ) -> Result<(), String> {
+        let method = "thread/settings/update";
+        let key = self
+            .server
+            .request_checked(
+                method,
+                json!({"threadId": id, "serviceTier": tier}),
+                (!restore).then_some(self.killed),
+            )
+            .await?;
+        self.server
+            .pump(
+                method,
+                Expect::Reply(&key),
+                Instant::now() + super::INTERRUPT_SETTLE_TIMEOUT,
+                &AtomicBool::new(false),
+                None,
+                (self.core, self.state, self.view),
+            )
+            .await?
+            .ok_or("Codex closed before confirming the compaction tier")?;
+        Ok(())
     }
 
     // Host-initiated compaction is a thread command, not a turn: the CLI
@@ -274,29 +395,56 @@ impl Handshake<'_> {
     // can learn the turn id from `turn/started`, including during Stop.
     async fn compact(
         &mut self,
-        thread_id: String,
+        thread: OpenThread,
+        tier: Option<&str>,
         ack_timeout: Option<Duration>,
     ) -> Result<Option<TurnStarted>, String> {
-        let key = self
-            .server
-            .request("thread/compact/start", json!({ "threadId": thread_id }))
-            .await?;
+        let change =
+            tier.filter(|t| thread.service_tier.as_ref().and_then(Value::as_str) != Some(*t));
+        if let Some(tier) = change {
+            self.set_compact_tier(&thread.id, &json!(tier), false)
+                .await?;
+        }
         let mut started = TurnStarted {
-            thread_id,
+            thread_id: thread.id,
             turn_id: None,
         };
-        let acknowledged = self
+        let method = "thread/compact/start";
+        let request = self
             .server
-            .pump(
-                "thread/compact/start",
-                Expect::Reply(&key),
-                ack_timeout.map(|limit| Instant::now() + limit),
-                self.killed,
-                Some(&mut started),
-                (self.core, self.state, self.view),
+            .request_checked(
+                method,
+                json!({"threadId": started.thread_id}),
+                Some(self.killed),
             )
-            .await?;
-        Ok(acknowledged.map(|_| started))
+            .await;
+        let sent = request.is_ok();
+        let reply = match request {
+            Err(error) => Err(error),
+            Ok(key) => {
+                self.server
+                    .pump(
+                        method,
+                        Expect::Reply(&key),
+                        ack_timeout.map(|limit| Instant::now() + limit),
+                        self.killed,
+                        Some(&mut started),
+                        (self.core, self.state, self.view),
+                    )
+                    .await
+            }
+        };
+        // Never roll back a possible live turn on disconnect or a lost ack.
+        if let (Err(error), Some(_), Some(previous)) = (&reply, change, &thread.service_tier) {
+            if started.turn_id.is_none()
+                && ((!sent && error == super::CANCELLED) || error.starts_with("rpc:"))
+            {
+                self.set_compact_tier(&started.thread_id, previous, true)
+                    .await
+                    .map_err(|undo| format!("{error} (failed to restore Codex tier: {undo})"))?;
+            }
+        }
+        Ok(reply?.map(|_| started))
     }
 
     async fn start_turn(
@@ -305,7 +453,10 @@ impl Handshake<'_> {
         turn_params: Value,
         ack_timeout: Option<Duration>,
     ) -> Result<Option<TurnStarted>, String> {
-        let key = self.server.request("turn/start", turn_params).await?;
+        let key = self
+            .server
+            .request_checked("turn/start", turn_params, Some(self.killed))
+            .await?;
         // A fast turn can be over before its own acknowledgement is read, so an
         // ended pump here is a settled turn and not a missing reply.
         let Some(result) = self
@@ -380,7 +531,10 @@ impl Handshake<'_> {
         params: Value,
         deadline: Instant,
     ) -> Result<Value, String> {
-        let key = self.server.request(method, params).await?;
+        let key = self
+            .server
+            .request_checked(method, params, Some(self.killed))
+            .await?;
         self.server
             .pump(
                 method,
@@ -415,6 +569,11 @@ fn thread_params(req: &SendRequest, manual: bool) -> (&'static str, Value) {
     if let Some(model) = req.model.as_deref() {
         params["model"] = json!(model);
     }
+    // thread/resume persists this override even when plan verification or
+    // the provider check subsequently rejects the proposed turn.
+    if let (None, Some(tier)) = (&req.session_id, &req.service_tier) {
+        params["serviceTier"] = json!(tier);
+    }
     if !codex_read_only::requested(req) {
         if let Some(effort) = req.effort.as_deref() {
             // Both request constructors return objects with no config. Keep
@@ -439,6 +598,9 @@ fn turn_params(
     let thread_model = &thread.model;
     let reported_effort = &thread.effort;
     let mut turn_params = json!({ "threadId": thread_id, "input": turn_input(req) });
+    if let (Some(_), Some(tier)) = (&req.session_id, &req.service_tier) {
+        turn_params["serviceTier"] = json!(tier);
+    }
     if codex_read_only::requested(req) {
         turn_params["approvalPolicy"] = json!("never");
         turn_params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
@@ -522,8 +684,15 @@ pub(super) fn sandbox_for(permission: Option<&str>) -> &'static str {
 /// the exec transport's `-i` argument is.
 fn turn_input(req: &SendRequest) -> Vec<Value> {
     let mut input = vec![json!({ "type": "text", "text": req.prompt })];
+    // The distro CLI resolves relative paths in its own cwd. Joining them
+    // on a Windows host would introduce Windows separators into Linux paths.
+    let workspace = if req.wsl {
+        std::path::Path::new("")
+    } else {
+        &req.workspace
+    };
     for raw in &req.images {
-        if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {
+        if let Some(path) = images::absolutize_image_path(raw, workspace) {
             input.push(json!({ "type": "localImage", "path": path.to_string_lossy() }));
         }
     }

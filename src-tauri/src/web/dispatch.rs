@@ -60,6 +60,165 @@ fn parse_args<T: serde::de::DeserializeOwned>(raw: Value) -> Result<T, String> {
     serde_json::from_value(raw).map_err(|e| format!("invalid args: {e}"))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportMessage {
+    #[serde(flatten)]
+    message: crate::history::Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    args_lang: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_omitted: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result_lang: Option<&'static str>,
+}
+
+const MAX_EXPORT_TOOL_PAYLOAD_CHARS: usize = 10_000;
+
+/// Match ECMAScript `OrdinaryOwnPropertyKeys` array-index recognition:
+/// canonical decimal integer in `0..=2^32 - 2` (no leading zeros or sign).
+fn js_array_index(key: &str) -> Option<u32> {
+    if key.starts_with('+') || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    let index = key.parse::<u32>().ok()?;
+    (index != u32::MAX).then_some(index)
+}
+
+/// Use the same number spelling and object key order as JSON.stringify.
+/// Delegate indentation, string escaping and container layout to serde_json.
+struct JsValue<'a>(&'a Value);
+
+impl serde::Serialize for JsValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(key, _)| js_array_index(key).unwrap_or(u32::MAX));
+                serializer.collect_map(entries.into_iter().map(|(k, v)| (k, JsValue(v))))
+            }
+            Value::Array(items) => serializer.collect_seq(items.iter().map(JsValue)),
+            Value::Number(num)
+                if num
+                    .as_i64()
+                    .is_some_and(|n| n.unsigned_abs() <= 9_007_199_254_740_991) =>
+            {
+                num.serialize(serializer)
+            }
+            Value::Number(num) => {
+                let mut buffer = ryu_js::Buffer::new();
+                let text = buffer.format(
+                    num.as_f64()
+                        .ok_or_else(|| serde::ser::Error::custom("invalid export number"))?,
+                );
+                serde_json::value::RawValue::from_string(text.to_owned())
+                    .map_err(serde::ser::Error::custom)?
+                    .serialize(serializer)
+            }
+            other => other.serialize(serializer),
+        }
+    }
+}
+
+fn truncate_export_tool_field(
+    slot: &mut Option<Value>,
+) -> Result<(Option<usize>, Option<&'static str>), String> {
+    let Some(value) = slot.as_ref() else {
+        return Ok((None, None));
+    };
+    let formatted;
+    let (text, lang) = if let Some(text) = value.as_str() {
+        let trimmed =
+            text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'));
+        (trimmed, None)
+    } else {
+        formatted = serde_json::to_string_pretty(&JsValue(value)).map_err(|e| e.to_string())?;
+        (formatted.as_str(), Some("json"))
+    };
+    let Some((boundary, _)) = text.char_indices().nth(MAX_EXPORT_TOOL_PAYLOAD_CHARS) else {
+        if value.as_str().is_some_and(|raw| raw.len() != text.len()) {
+            *slot = Some(Value::String(text.to_owned()));
+        }
+        return Ok((None, None));
+    };
+    let omitted = text[boundary..].chars().count();
+    *slot = Some(Value::String(text[..boundary].to_owned()));
+    Ok((Some(omitted), lang))
+}
+
+// Bound tool text before it enters the relay. The client localizes the omitted count.
+fn prepare_export_messages(
+    messages: Vec<crate::history::Message>,
+    args: &Value,
+) -> Result<Vec<ExportMessage>, String> {
+    let skip_tools = args["includeTools"] == false;
+    let skip_thinking = args["includeThinking"] == false;
+    let mut rows = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if (message.role == "tool" && skip_tools) || (message.role == "thinking" && skip_thinking) {
+            continue;
+        }
+        message.images.iter_mut().for_each(String::clear);
+        message.todos = None;
+        message.usage = None;
+        let ((args_omitted, args_lang), (result_omitted, result_lang)) = if message.role == "tool" {
+            (
+                truncate_export_tool_field(&mut message.args)?,
+                truncate_export_tool_field(&mut message.result)?,
+            )
+        } else {
+            ((None, None), (None, None))
+        };
+        rows.push(ExportMessage {
+            message,
+            args_omitted,
+            args_lang,
+            result_omitted,
+            result_lang,
+        });
+    }
+    Ok(rows)
+}
+
+async fn load_export_messages(
+    app: &tauri::AppHandle,
+    raw: &Value,
+) -> Result<Vec<crate::history::Message>, String> {
+    let a: session_files::SessionFileArgs = parse_args(raw.clone())?;
+    crate::history::reader::load_all_session_messages(
+        app.state(),
+        a.engine,
+        a.session_id,
+        a.workspace_path,
+        a.remote_path,
+        raw["expectedFilePath"].as_str().map(str::to_owned),
+    )
+    .await
+}
+
+pub(super) fn export_payload_json(
+    messages: Vec<crate::history::Message>,
+    args: &Value,
+) -> Result<String, String> {
+    let rows = prepare_export_messages(messages, args)?;
+    serde_json::to_string(&rows).map_err(|e| e.to_string())
+}
+
+pub(super) async fn dispatch_export_json(
+    app: &tauri::AppHandle,
+    raw: Value,
+) -> Result<String, String> {
+    let messages = load_export_messages(app, &raw).await?;
+    export_payload_json(messages, &raw)
+}
+
+fn export_payload(messages: Vec<crate::history::Message>, args: &Value) -> Result<Value, String> {
+    let rows = prepare_export_messages(messages, args)?;
+    serde_json::to_value(rows).map_err(|e| e.to_string())
+}
+
 fn ser<T: serde::Serialize>(r: Result<T, String>) -> Result<Value, String> {
     r.and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
 }

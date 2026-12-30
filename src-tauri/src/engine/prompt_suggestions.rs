@@ -62,6 +62,33 @@ pub(super) fn claude_payload(user_payload: &str) -> String {
     format!("{init}\n{user_payload}")
 }
 
+/// initialize 是进程级能力。只改当前 CLI 的临时环境，不写入用户设置。
+/// 空字符串恢复 CLI 默认判断，不能强制设 true 绕过 CLI 的额度保护。
+pub(super) fn claude_prediction_control(allowed: bool) -> String {
+    let value = if allowed {
+        // 只恢复明确的布尔偏好，不能把任意环境变量内容写入控制帧。
+        match std::env::var("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "false" | "0" | "no" | "off" => "false",
+            _ => "",
+        }
+    } else {
+        "false"
+    };
+    json!({
+        "type": "control_request",
+        "request_id": uuid::Uuid::new_v4().to_string(),
+        "request": {
+            "subtype": "apply_flag_settings",
+            "settings": { "env": { "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION": value } }
+        }
+    })
+    .to_string()
+}
+
 /// None = 不属于请求；Some(None) = 本次已结束但无建议（失败 / 主动抑制）。
 pub(super) fn codex_result(value: &Value, thread: &str, turn: &str) -> Option<Option<String>> {
     if value.get("id").is_some_and(|id| !id.is_null())

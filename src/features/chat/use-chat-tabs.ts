@@ -19,7 +19,7 @@ import { RELEASE_NOTES_TAB_KEY, useReleaseNotesTabStore } from "@/features/updat
 import { fileName, useFilesStore } from "@/features/files/store";
 import { useGitStore, type DiffTarget } from "@/features/git/store";
 import type { SessionMeta } from "@/lib/ipc";
-import { sessionsByKey } from "./store/session-utils";
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { sessionTitle } from "@/lib/session-title";
 import { sessionKey, useChatStore, type ActiveSession } from "./store";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -171,7 +171,7 @@ function useSessionItems({ t, sessions, openTabs, unseen }: TabSources) {
     () =>
       openTabs.map((tab) => {
         const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
-        const meta = tab.sessionId ? sessionById.get(key) : undefined;
+        const meta = tab.sessionId ? sessionById.get(catalogThreadId(sessionById, key, tab.workspacePath)) : undefined;
         return {
           key,
           // 会话身份随页签带下去：向下拖出页签条即分屏（split/drag.tsx）。

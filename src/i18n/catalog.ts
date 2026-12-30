@@ -182,10 +182,31 @@ export function messages(text: Localize) {
         "Discard all changes to {{count}} files? This cannot be undone.",
         "파일 {{count}}개의 변경 사항을 모두 버릴까요? 되돌릴 수 없습니다.",
       ),
+      statusTimeout: text("读取 Git 状态超时，请重试。", "Git status timed out. Try again.", "Git 상태 조회 시간이 초과되었습니다. 다시 시도하세요."),
+      commitChanged: text(
+        "分支或待提交文件已变化，未提交。请核对后重试。",
+        "The branch or files changed. Nothing was committed. Review your selection and try again.",
+        "브랜치 또는 커밋할 파일이 변경되어 커밋하지 않았습니다. 선택 항목을 확인하고 다시 시도하세요.",
+      ),
+      writeBusy: text(
+        "仓库正在执行其他 Git 操作，请稍后重试。",
+        "Another Git operation is in progress. Try again shortly.",
+        "다른 Git 작업이 진행 중입니다. 잠시 후 다시 시도하세요.",
+      ),
+      discardUnsafe: text(
+        "文件已变化或无法安全撤销。请刷新后核对。",
+        "The file changed or cannot be safely discarded. Refresh and check the changes.",
+        "파일이 변경되었거나 안전하게 되돌릴 수 없습니다. 새로 고친 후 확인하세요.",
+      ),
+      commitIndexFailed: text(
+        "提交已创建，但暂存区更新失败。请核对 Git 状态，勿重复提交。{{message}}",
+        "The commit was created, but the index update failed. Check Git status before committing again. {{message}}",
+        "커밋은 생성되었지만 인덱스 업데이트에 실패했습니다. 다시 커밋하기 전에 Git 상태를 확인하세요. {{message}}",
+      ),
       commitUnstageConfirm: text(
-        "提交所选变更前，需要先将 {{count}} 个已暂存但未勾选的文件移出暂存区（改动本身不会丢失）。继续提交吗？",
-        "Committing the selected files will first unstage {{count}} staged file(s) that are not selected (their changes stay in the worktree). Continue?",
-        "선택한 파일을 커밋하려면 먼저 선택하지 않은 스테이징된 파일 {{count}}개의 스테이징을 해제합니다 (변경 사항은 워크트리에 유지됩니다). 계속할까요?",
+        "提交所选变更会取消暂存 {{count}} 个未勾选的文件，工作区文件保持原样。继续提交吗？",
+        "Committing your selection will unstage {{count}} unselected file(s) without changing the working tree. Continue?",
+        "선택 항목을 커밋하면 선택하지 않은 파일 {{count}}개의 스테이징이 해제됩니다. 작업 폴더의 파일은 변경되지 않습니다. 계속할까요?",
       ),
       stageAll: text("全部暂存", "Stage all", "모두 스테이징"),
       unstageAll: text("全部取消暂存", "Unstage all", "모두 스테이징 해제"),
@@ -353,6 +374,16 @@ export function messages(text: Localize) {
       ),
       toggleSidebar: text("切换侧边栏", "Toggle Sidebar", "사이드바 표시/숨기기"),
       toggleSidebarKeywords: text("sidebar,sessions,cebian,侧边栏", "sidebar,sessions,cebian,侧边栏", "사이드바,세션,cebian,侧边栏"),
+      exportSessionMarkdown: text(
+        "导出当前会话为 Markdown",
+        "Export Current Session as Markdown",
+        "현재 세션을 Markdown으로 내보내기",
+      ),
+      exportSessionMarkdownKeywords: text(
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "내보내기,마크다운,markdown,md,export,share,daochu,导出",
+      ),
       openShortcutsGuide: text("快捷键指南", "Keyboard Shortcuts", "키보드 단축키"),
       openShortcutsGuideKeywords: text(
         "shortcuts,keyboard,hotkeys,kuaijiejian,快捷键,键盘",

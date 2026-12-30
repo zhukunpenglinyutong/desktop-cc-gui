@@ -20,15 +20,15 @@ type AgentSocket =
 /// drops the socket so the outer loop redials.
 pub(super) const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Queue one liveness probe. A full queue already proves the writer has work;
-/// only a Ping that actually entered the queue may arm the response timeout.
+/// The response deadline starts only once the writer has flushed the ping.
 pub(super) fn queue_heartbeat(
     out: &mpsc::Sender<OutFrame>,
-    ping_sent_at: &mut Option<tokio::time::Instant>,
+    pending: &mut Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
 ) -> bool {
-    match out.try_send(OutFrame::Ping) {
+    let (sent, ack) = tokio::sync::oneshot::channel();
+    match out.try_send(OutFrame::Ping(sent)) {
         Ok(()) => {
-            *ping_sent_at = Some(tokio::time::Instant::now());
+            *pending = Some(ack);
             true
         }
         Err(mpsc::error::TrySendError::Full(_)) => true,
@@ -85,12 +85,18 @@ async fn write_frames(
     mut out_rx: mpsc::Receiver<OutFrame>,
 ) {
     while let Some(frame) = out_rx.recv().await {
-        let message = match frame {
-            OutFrame::Text(text) => Message::Text(text.into()),
-            OutFrame::Ping => Message::Ping(Vec::new().into()),
+        let (message, ack) = match frame {
+            OutFrame::Text(text) => (Message::Text(text.into()), None),
+            OutFrame::Ping(sent) => (Message::Ping(Vec::new().into()), Some(sent)),
         };
-        if tx.send(message).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(HEARTBEAT_INTERVAL * 2, tx.send(message)).await,
+            Ok(Ok(()))
+        ) {
             break;
+        }
+        if let Some(sent) = ack {
+            let _ = sent.send(tokio::time::Instant::now());
         }
     }
 }
@@ -109,17 +115,21 @@ async fn read_frames(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // First tick fires immediately; the first probe belongs one interval in.
     heartbeat.tick().await;
-    let mut ping_sent_at: Option<tokio::time::Instant> = None;
+    let mut pending = None;
+    let mut awaiting_reply = false;
 
     loop {
         let frame = tokio::select! {
             _ = heartbeat.tick() => {
-                if ping_sent_at.take().is_some() {
-                    break;
-                }
-                if !queue_heartbeat(&streams.out, &mut ping_sent_at) {
-                    break;
-                }
+                if awaiting_reply { break; }
+                if pending.is_none() && !queue_heartbeat(&streams.out, &mut pending) { break; }
+                continue;
+            }
+            sent = async { pending.as_mut().unwrap().await }, if pending.is_some() => {
+                let Ok(sent) = sent else { break };
+                pending = None;
+                awaiting_reply = true;
+                heartbeat.reset_at(sent + HEARTBEAT_INTERVAL);
                 continue;
             }
             result = streams.tasks.join_next_with_id(), if !streams.tasks.is_empty() => {
@@ -130,7 +140,8 @@ async fn read_frames(
             }
             next = rx.next() => {
                 // A Pong or any other frame proves the Worker is still alive.
-                ping_sent_at = None;
+                pending = None;
+                awaiting_reply = false;
                 match next {
                     Some(Ok(Message::Text(text))) => serde_json::from_str(&text),
                     Some(Ok(Message::Binary(bytes))) => serde_json::from_slice(&bytes),

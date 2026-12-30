@@ -10,6 +10,12 @@ use serde_json::Value;
 /// `codex exec` answers every question itself.
 pub struct CodexEngine;
 
+/// Codex 0.180 exec resume ignores priority when the saved tier is standard.
+/// Keep exec for the other WSL cases, including its process-only Fast opt-out.
+pub(super) fn wsl_app_server(req: &SendRequest) -> bool {
+    req.wsl && req.session_id.is_some() && req.service_tier.as_deref() == Some("priority")
+}
+
 /// TOML basic-string literal for a `-c key=<value>` override. codex parses
 /// the value as TOML, so a Windows path's backslashes would otherwise read
 /// as escape sequences.
@@ -100,7 +106,7 @@ fn apply_memory(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<
     Ok(())
 }
 
-fn channel_config(
+pub(super) fn channel_config(
     provider: &Value,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<toml::Table, String> {
@@ -301,8 +307,8 @@ impl Engine for CodexEngine {
         true
     }
 
-    /// A remote workspace keeps the CLI child path: the app-server driver
-    /// spawns the CLI locally and has no ssh path into the distro.
+    /// WSL commands always go through the child path's SSH wrapper first.
+    /// Priority resumes hand the wrapped stdio pipes to the app-server driver.
     fn transport_for(&self, wsl: bool) -> Transport {
         if wsl {
             Transport::Child
@@ -315,22 +321,29 @@ impl Engine for CodexEngine {
     /// from [`apply_channel`] like any child; only the app-server's own
     /// switches live here (the question tool on, skill MCP auto-install off).
     fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
-        let mut cmd = command_for_binary(bin);
-        apply_computer_use(&mut cmd, req)?;
-        apply_memory(&mut cmd, req)?;
+        let mut cmd = if req.wsl {
+            // Use the distro binary. Never resolve a local Windows CLI shim
+            // or mount tools backed by host executables on the remote server.
+            tokio::process::Command::new(bin)
+        } else {
+            let mut cmd = command_for_binary(bin);
+            apply_computer_use(&mut cmd, req)?;
+            apply_memory(&mut cmd, req)?;
+            cmd
+        };
         app_server_subcommand(&mut cmd);
-        // Without this the model never asks: it emits a plain agent message
-        // (plus a sleep item) instead of a client request.
-        cmd.arg("--enable");
+        // Local chat can ask the user. Preserve non-interactive exec behavior in WSL.
+        cmd.arg(if req.wsl { "--disable" } else { "--enable" });
         cmd.arg("default_mode_request_user_input");
-        // Fast mode is Codex's service_tier=priority; the driver's thread/start
-        // carries model and sandbox, but not the tier.
         if let Some(tier) = req.service_tier.as_deref() {
             if !matches!(tier, "default" | "priority") {
                 return Err("Invalid Codex service tier".to_string());
             }
-            cmd.arg("-c");
-            cmd.arg(format!("service_tier=\"{tier}\""));
+            // A legacy thread without saved settings can persist even a process
+            // default on resume. Defer the override until validation succeeds.
+            if req.session_id.is_none() {
+                cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
+            }
         }
         if let Some(effort) = req.effort.as_deref() {
             cmd.arg("-c");
@@ -419,6 +432,9 @@ impl Engine for CodexEngine {
         if req.memory_bot.is_some() {
             return Err("记忆工具不支持远程工作区(WSL):注入的是本机程序".into());
         }
+        if wsl_app_server(req) {
+            return self.host_command(req, bin);
+        }
         let mut cmd = command_for_binary(bin);
         cmd.arg("exec");
         let mut preassigned = None;
@@ -469,6 +485,11 @@ impl Engine for CodexEngine {
             }
             cmd.arg("-c");
             cmd.arg(format!("service_tier=\"{tier}\""));
+            // WSL 走 exec resume，Codex 0.180 不接受 --service-tier，
+            // 且会沿用会话保存的 priority。显式关闭时仅对本次进程禁用 Fast。
+            if req.session_id.is_some() && tier == "default" {
+                cmd.arg("-c").arg("features.fast_mode=false");
+            }
         }
         for raw in &req.images {
             if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {

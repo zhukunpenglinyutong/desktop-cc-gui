@@ -183,6 +183,8 @@ fn effective_prompt(prompt: &str, contributions: Vec<PromptContribution>) -> Str
 pub struct SendRequest {
     pub session_id: Option<String>,
     pub workspace: PathBuf,
+    /// The engine process runs inside the registered WSL distro, via SSH.
+    pub wsl: bool,
     pub prompt: String,
     pub prompt_contributions: Vec<PromptContribution>,
     /// True only for ccgui's intercepted `/compact`; a user-defined catalog

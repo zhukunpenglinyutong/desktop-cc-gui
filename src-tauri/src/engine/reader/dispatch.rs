@@ -27,7 +27,7 @@ impl TurnCore {
     pub(super) fn dispatch(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         let prediction_event = matches!(
             event,
-            EngineEvent::PromptSuggestion(_) | EngineEvent::PromptSuggestionInitRejected
+            EngineEvent::PromptSuggestion { .. } | EngineEvent::PromptSuggestionInitRejected
         );
         // Terminal state is monotonic, even if a CLI or its usage tail emits
         // more data before exiting: no late retry/content/warn event may
@@ -77,9 +77,19 @@ impl TurnCore {
         match event {
             EngineEvent::PromptSuggestionInitRejected => {
                 state.prediction_init_rejected = true;
-                self.dispatch_event(state, EngineEvent::PromptSuggestion(None));
+                self.dispatch_event(
+                    state,
+                    EngineEvent::PromptSuggestion {
+                        text: None,
+                        session_id: None,
+                    },
+                );
             }
-            EngineEvent::PromptSuggestion(text) => {
+            EngineEvent::PromptSuggestion { text, session_id } => {
+                // 旧 CLI 可能不带来源。明确的来源必须与当前会话一致，不能抢占唯一名额。
+                if session_id.is_some() && session_id != state.native_session_id {
+                    return;
+                }
                 if !state.saw_done && !state.saw_error && text.is_none() {
                     state.prompt_suggestion_disabled = true;
                 } else if self.prompt_suggestions_active()

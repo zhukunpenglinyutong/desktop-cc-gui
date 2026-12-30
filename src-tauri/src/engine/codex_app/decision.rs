@@ -139,6 +139,7 @@ async fn decision_command(
     let req = SendRequest {
         session_id: Some(thread_id.to_owned()),
         workspace: PathBuf::from(&review.workspace_path),
+        wsl: false,
         prompt,
         // 内部校验 spawn:不属于任何插件回合,没有可注入的贡献。
         prompt_contributions: Vec::new(),

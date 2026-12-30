@@ -129,7 +129,7 @@ describe("plugin worktree bridge", () => {
       branch: "pr-7-x",
       deleteBranch: true,
     });
-    expect(removeMock).toHaveBeenCalledWith("/repo/app", "/repo/app-worktrees/pr-7-x", "pr-7-x", true);
+    expect(removeMock).toHaveBeenCalledWith("/repo/app", "/repo/app-worktrees/pr-7-x", "pr-7-x", true, undefined, false);
     expect(removeWorkspaceMock).toHaveBeenCalledWith("ws-wt");
     expect(terminalRemoveMock).toHaveBeenCalledWith("/repo/app-worktrees/pr-7-x");
     expect(result).toEqual({ orphanDirectory: true, branchKeptReason: "unknown" });
@@ -142,6 +142,20 @@ describe("plugin worktree bridge", () => {
     await expect(
       removePluginWorktree("git-tasks", { repoPath: "/repo/app", worktreePath: "/repo/app-worktrees/pr-7-x" }),
     ).rejects.toThrow(/^remove_failed: worktree is dirty/);
+  });
+
+  it("未登记的目录删除中不能重复发起，成功后不注销工作区", async () => {
+    const target = { repoPath: "/repo/app", worktreePath: "/repo/external" };
+    const pending = Promise.withResolvers<{ orphanDirectory: boolean; branchDeleted: boolean }>();
+    removeMock.mockClear().mockReturnValueOnce(pending.promise);
+    removeWorkspaceMock.mockClear();
+    const first = removePluginWorktree("git-tasks", target);
+    await expect(removePluginWorktree("git-tasks", target)).rejects.toThrow("WORKTREE_CHANGED");
+    pending.resolve({ orphanDirectory: false, branchDeleted: false });
+    await expect(first).resolves.toEqual({ orphanDirectory: false, branchKeptReason: null });
+    expect(removeMock).toHaveBeenCalledExactlyOnceWith(target.repoPath, target.worktreePath, null, false, undefined, true);
+    expect(removeWorkspaceMock).not.toHaveBeenCalled();
+    expect(useWorktreeStore.getState().removingPaths.size).toBe(0);
   });
 
   it("remove 缺参数直接 reject invalid_args", async () => {

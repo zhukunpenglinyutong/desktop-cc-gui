@@ -100,6 +100,147 @@ fn read_json_lines(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[test]
+fn codex_channel_branch_rebinds_only_routing_records_and_pins_the_gui_channel() {
+    let source = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let settings = |model: &str| {
+        serde_json::json!({
+            "type": "event_msg", "payload": { "type": "thread_settings_applied",
+                "thread_id": source, "thread_settings": {
+                    "model_provider_id": "custom", "model": model, "approval_policy": "never"
+                }
+            }
+        })
+    };
+    let question = serde_json::json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":"custom 中文😀"}]
+    }});
+    let records = [
+        serde_json::json!({"type":"session_meta","payload":{
+            "id":source,"session_id":source,"cwd":"/w","model_provider":"custom"
+        }}),
+        settings("first"),
+        question.clone(),
+        settings("second"),
+    ];
+    let body = records
+        .iter()
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let (dir, db, path) = fork_source_fixture("codex", source, "/w", &body);
+    db.remember_session_provider("codex", source, "gui-relay", 1)
+        .unwrap();
+    let channel = CodexForkChannel {
+        provider_id: "gui-relay".into(),
+        model_provider: "relay".into(),
+    };
+    let plan = fork_session_blocking(&db, "codex", source, None, Some(&channel)).unwrap();
+    let row = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.provider.as_deref(), Some("gui-relay"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+    let lines = read_json_lines(Path::new(&row.file_path));
+    assert_eq!(lines.len(), records.len());
+    assert_eq!(lines[0]["payload"]["model_provider"], "relay");
+    assert_eq!(lines[0]["payload"]["forked_from_id"], source);
+    assert_eq!(lines[2], question);
+    for index in [1, 3] {
+        let mut expected = records[index].clone();
+        expected["payload"]["thread_id"] = serde_json::json!(plan.target_session_id);
+        expected["payload"]["thread_settings"]["model_provider_id"] = serde_json::json!("relay");
+        assert_eq!(lines[index], expected);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn codex_channel_rejects_stale_targets_and_partial_or_unrelated_forks() {
+    let mut section = crate::config::ProviderSection::default();
+    section.providers.insert(
+        "gui".into(),
+        serde_json::json!({
+            "settingsConfig":{"config":"model_provider = \"relay\""}
+        }),
+    );
+    let mut channel = CodexForkChannel {
+        provider_id: "gui".into(),
+        model_provider: "relay".into(),
+    };
+    let validate = |channel: &CodexForkChannel, engine: &str, at: Option<&ForkAnchor>| {
+        channel.validate(engine, at, &section)
+    };
+    validate(&channel, "codex", None).unwrap();
+    assert!(validate(&channel, "claude", None).is_err());
+    let anchor = ForkAnchor {
+        user_text_sha256: "0".repeat(64),
+        seq_hint: None,
+        tail_occurrence: None,
+    };
+    assert!(validate(&channel, "codex", Some(&anchor)).is_err());
+    channel.model_provider = "old".into();
+    assert!(validate(&channel, "codex", None).is_err());
+    channel.provider_id = "removed".into();
+    assert!(validate(&channel, "codex", None).is_err());
+    channel.provider_id = crate::config::LOCAL_PROVIDER_ID.into();
+    validate(&channel, "codex", None).unwrap();
+    channel.model_provider = "invalid\n".into();
+    assert!(validate(&channel, "codex", None).is_err());
+}
+
+#[test]
+fn stale_codex_channel_and_bad_identity_never_leave_a_branch() {
+    let source = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let meta = serde_json::json!({"type":"session_meta","payload":{"id":source,"model_provider":"custom"}});
+    let (dir, db, path) = fork_source_fixture("codex", source, "/w", &format!("{meta}\n"));
+    let channel = CodexForkChannel {
+        provider_id: "gui-relay".into(),
+        model_provider: "relay".into(),
+    };
+    db.remember_session_provider("codex", source, "gui-relay", 1)
+        .unwrap();
+    let plan = resolve_fork_plan(&db, "codex", source, None).unwrap();
+    let target = &plan.target_session_id;
+    let written = channel.copy_history(&db, &plan).unwrap();
+    db.remember_session_provider("codex", source, "different", 2)
+        .unwrap();
+    let error = register_fork_or_rollback(
+        &db,
+        "codex",
+        source,
+        target,
+        &written,
+        "branch",
+        Some("gui-relay"),
+        &mut Vec::new(),
+    )
+    .unwrap_err();
+    assert_eq!(error, codex_channel::CHANNEL_CHANGED);
+    assert!(!written.exists());
+    assert_eq!(session_row_count(&db, "codex", target), 0);
+    assert_eq!(
+        channel.copy_history(&db, &plan).unwrap_err(),
+        codex_channel::CHANNEL_CHANGED
+    );
+    db.remember_session_provider("codex", source, "gui-relay", 3)
+        .unwrap();
+    std::fs::write(
+        path,
+        r#"{"type":"session_meta","payload":{"id":"someone-else"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        channel.copy_history(&db, &plan).unwrap_err(),
+        "CCGUI_CODEX_FORK_SOURCE_CHANGED"
+    );
+    assert!(!std::fs::read_dir(&dir).unwrap().any(|item| item
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .contains(target)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 分支第一条 `session_meta` 与 Codex 原生分叉同形（0.164 `codex exec fork` 实测）：
 /// `id` / `session_id` 换新、`forked_from_id` 指向源；`cwd` 不动。没有
 /// `forked_from_id` 时，用量统计按"新血缘"把复制过来的旧用量再算一遍。回放进来的
@@ -295,7 +436,7 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
             let (db, barrier) = (db.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                fork_session_blocking(&db, "claude", src_id, None)
+                fork_session_blocking(&db, "claude", src_id, None, None)
                     .unwrap()
                     .target_session_id
             })

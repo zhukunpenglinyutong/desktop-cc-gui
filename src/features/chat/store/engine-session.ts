@@ -13,6 +13,7 @@ import { dispatchSessionCreated } from "@/features/plugins/runtime/hooks";
 import { workspaceMetadata } from "./lifecycle";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
+import { scannedHistorySource } from "./session-utils";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 import { runLifecycles, persistAcceptedFrames } from "./engine-lifecycle";
@@ -57,15 +58,28 @@ export function upsertSessionMetaInto(
   meta: SessionMeta,
 ) {
   set((s) => {
-    if (s.archivedSessionKeys[sessionKey(meta.engine, meta.sessionId, meta.workspacePath)]) {
+    const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
+    if (s.archivedSessionKeys[key]) {
       return {};
     }
     const idx = s.sessions.findIndex(
-      (x) => x.engine === meta.engine && x.sessionId === meta.sessionId,
+      (x) => x.engine === meta.engine && x.sessionId === meta.sessionId && x.workspacePath === meta.workspacePath,
     );
-    if (idx < 0) return { sessions: [meta, ...s.sessions] };
+    if (idx < 0) {
+      // A same-ID row elsewhere is not a placeholder for this workspace.
+      if (s.sessions.some(row => row.engine === meta.engine && row.sessionId === meta.sessionId)) return {};
+      return { sessions: [meta, ...s.sessions] };
+    }
     const sessions = s.sessions.slice();
     sessions[idx] = { ...sessions[idx], updatedAt: meta.updatedAt };
+    // The scan may have beaten the native ID announcement / launch reply.
+    const current = s.bySession[key];
+    if (current?.historySource?.pendingWorkspaceId) {
+      const historySource = scannedHistorySource(current.historySource, sessions[idx], sessions, s.workspaces);
+      if (historySource !== current.historySource) {
+        return { sessions, bySession: { ...s.bySession, [key]: { ...current, historySource } } };
+      }
+    }
     return { sessions };
   });
 }

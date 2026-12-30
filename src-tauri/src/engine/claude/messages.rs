@@ -241,7 +241,10 @@ impl ClaudeEngine {
                     });
                 }
                 // 本地命令不触发模型回合，不会有 prompt_suggestion；提前标记以在 Done 时立即关闭 stdin。
-                out.push(EngineEvent::PromptSuggestion(None));
+                out.push(EngineEvent::PromptSuggestion {
+                    text: None,
+                    session_id: None,
+                });
             }
             out.push(EngineEvent::Done { session_id, usage });
         }

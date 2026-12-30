@@ -412,3 +412,66 @@ fn remote_cache_replacement_invalidates_equal_size_same_mtime_page() {
     assert_eq!(crate::history::stat_signature(&path).unwrap(), original);
     assert_eq!(assistant_text(&page()), "new");
 }
+
+#[test]
+fn load_all_remote_session_messages_rejects_invalid_remote_path() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+    let traversal = rt.block_on(fetch_remote_session_bytes(
+        &db,
+        "/remote/ws",
+        "claude",
+        "sid-1",
+        "/home/dev/.claude/projects/../secrets.jsonl",
+    ));
+    assert!(traversal.is_err());
+    assert!(traversal.unwrap_err().contains("远程会话路径不合法"));
+
+    let outside = rt.block_on(fetch_remote_session_bytes(
+        &db,
+        "/remote/ws",
+        "claude",
+        "sid-1",
+        "/etc/passwd.jsonl",
+    ));
+    assert!(outside.is_err());
+    assert!(outside.unwrap_err().contains("远程会话路径不合法"));
+}
+
+#[test]
+fn load_all_remote_codex_zst_session_returns_full_transcript() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let raw = [
+        json!({"type":"session_meta","payload":{"id":"sid-zst"}}).to_string(),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first question"}]}}).to_string(),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"first answer"}]}}).to_string(),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second question"}]}}).to_string(),
+        json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"second answer"}]}}).to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let compressed = zstd::encode_all(raw.as_bytes(), 0).unwrap();
+    let fetch = RemoteFetch::begin(scratch.0.join("codex-zst.jsonl.zst"));
+    fetch.store("codex", "sid-zst", &compressed).unwrap();
+    let cache_path = fetch.path;
+    assert!(cache_path.to_string_lossy().ends_with(".jsonl.zst"));
+
+    let all =
+        load_all_remote_session_messages_blocking(&db, "codex", "sid-zst", &cache_path).unwrap();
+    let texts: Vec<&str> = all.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "first question",
+            "first answer",
+            "second question",
+            "second answer"
+        ]
+    );
+}

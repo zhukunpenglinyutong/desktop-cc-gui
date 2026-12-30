@@ -28,14 +28,14 @@ const TONE_CLASS: Record<WorktreeBadgeTone, string> = {
 };
 
 // The Worktrees container measures the available row width, excluding the
-// sidebar's 12px padding on each side. Keep icons visible as labels shrink.
+// sidebar's 12px padding on each side. 226 / 256 / 290 correspond to 250 / 280 / 314.
 const CHIP_CLASS = "inline-flex min-w-[17px] items-center justify-center gap-1 rounded-sm px-1 py-px text-caption-2-medium";
 const ICON_CLASS = "size-3 shrink-0";
 
 /** The SDK supplies text, not icon names. Match known status captions (with
  *  optional compact ages), never infer a plugin's meaning from its color. */
-function badgeIcon(label: string) {
-  switch (label.replace(/·?\d+[mhd]$/, "")) {
+function badgeIcon(status: string) {
+  switch (status) {
     case "待修复": case "Chg": return Wrench;
     case "待复审": case "Re":
     case "待审查": case "New":
@@ -49,21 +49,50 @@ function badgeIcon(label: string) {
   }
 }
 
+/** Restore the prefix before the age. 审查中 needs a distinct short form from 待审查. */
+function TaskCaption({ status, age }: { status: string; age: string }) {
+  const { t } = useTranslation();
+  const caption = status === "审查中" ? (
+    <>
+      <span className="@min-[256px]:hidden">{t("worktree.reviewingShort")}</span>
+      <span className="@max-[256px]:hidden">{status}</span>
+    </>
+  ) : (
+    <><span className="@max-[256px]:hidden">{status[0]}</span>{status.slice(1)}</>
+  );
+  return <>{caption}{age && <span className="@max-[290px]:hidden">{age}</span>}</>;
+}
+
 export function WorktreeBadgeChips({ badges }: { badges: readonly ResolvedWorktreeBadge[] }) {
   return badges.map((badge) => {
-    const Icon = badgeIcon(badge.label);
+    const { label, tooltip } = badge;
+    const status = label.replace(/·?\d+[mhd]$/, "");
+    const Icon = badgeIcon(status);
+    // Only shorten recognized captions. A custom plugin label may also start with 待 or 已.
+    const compact = Icon !== Tag && (/^[待已]..$/.test(status) || status === "审查中");
     const content = (
       <>
-        <Icon aria-hidden className={ICON_CLASS} />
-        <span className="truncate @max-[290px]:sr-only">{badge.label}</span>
+        <Icon aria-hidden className={cx(ICON_CLASS, compact && "@min-[226px]:@max-[290px]:hidden")} />
+        <span className={cx(
+          "truncate",
+          compact ? "@max-[226px]:hidden" : "@max-[290px]:hidden",
+          badge.tone === "green" && "text-status-green-label",
+        )}>
+          {compact ? <TaskCaption status={status} age={label.slice(status.length)} /> : label}
+        </span>
       </>
     );
-    const title = badge.tooltip || badge.label;
-    const classes = cx(CHIP_CLASS, TONE_CLASS[badge.tone], "@max-[290px]:size-[19px] @max-[212px]:size-[17px]");
+    const title = compact && tooltip && !tooltip.includes(status) ? `${label}\n${tooltip}` : tooltip || label;
+    const classes = cx(
+      CHIP_CLASS, TONE_CLASS[badge.tone], "@max-[212px]:size-[17px]",
+      compact ? "@max-[226px]:size-[19px]" : "@max-[290px]:size-[19px]",
+      compact && badges.length > 1 && "@min-[226px]:@max-[290px]:px-0.5",
+    );
     return badge.onClick ? (
       <button
         key={badge.key}
         type="button"
+        aria-label={label}
         title={title}
         onClick={(event) => {
           event.stopPropagation();
@@ -74,7 +103,7 @@ export function WorktreeBadgeChips({ badges }: { badges: readonly ResolvedWorktr
         {content}
       </button>
     ) : (
-      <span key={badge.key} title={title} className={classes}>{content}</span>
+      <span key={badge.key} role="img" aria-label={label} title={title} className={classes}>{content}</span>
     );
   });
 }

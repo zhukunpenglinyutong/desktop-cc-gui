@@ -227,7 +227,10 @@ async fn codex_prediction_revocation_is_final_for_an_active_turn() {
     assert!(state.saw_done);
     core.dispatch_event(
         &mut state,
-        EngineEvent::PromptSuggestion(Some("late".into())),
+        EngineEvent::PromptSuggestion {
+            text: Some("late".into()),
+            session_id: None,
+        },
     );
     let events = flushed(&core, &emitter);
     assert_eq!(events.len(), 1);
@@ -351,4 +354,131 @@ async fn stale_prediction_cannot_settle_a_same_id_successor() {
     assert!(flushed(&core, &emitter).is_empty());
     assert_eq!(registry.active_run_count(), 1);
     assert_eq!(registry.take_questions(&core.run_id), ["new-card"]);
+}
+
+#[tokio::test]
+async fn prompt_prediction_cancelled_while_waiting_for_stdin_never_reaches_peer() {
+    // 对端以退出码报告实际收到的帧数，不能用前端是否收到建议来代替。
+    let script = r#"
+        let count = 0;
+        require('node:readline').createInterface({ input: process.stdin })
+          .on('line', () => ++count).on('close', () => { process.exitCode = count; });
+    "#;
+    for fallback in [false, true] {
+        let mut child = Command::new("node")
+            .args(["-e", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+        let mut server = AppServer::new(stdin.clone(), child.stdout.take().unwrap());
+        let lock = stdin.lock().await;
+        let killed = AtomicBool::new(false);
+        let pending = async {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            if fallback {
+                request_prediction_sample(&mut server, "s", "t", &killed, deadline).await
+            } else {
+                predict_until(&mut server, "s", "t", &killed, deadline, || true).await
+            }
+        };
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("应等待写锁"),
+            _ = std::future::ready(()) => {}
+        }
+        killed.store(true, Ordering::SeqCst);
+        drop(lock);
+        assert!(pending.await.is_none());
+        stdin.lock().await.take();
+        let status = timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "fallback={fallback}");
+    }
+}
+
+#[tokio::test]
+async fn prompt_prediction_settles_fast_and_acknowledged_turns_once() {
+    // 使用独立设置，确保主请求真的发出，不依赖开发机开关。
+    let _home = crate::engine::launch_tests::ScratchHome::new();
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(crate::paths::settings_path().starts_with(&dir));
+    std::fs::create_dir_all(crate::paths::app_home()).unwrap();
+    std::fs::write(
+        crate::paths::settings_path(),
+        r#"{"promptSuggestions":true}"#,
+    )
+    .unwrap();
+    let peer = r#"
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+const threadId = 'thread-123', turn = {id:'t',status:'completed'};
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method} = JSON.parse(line);
+  if (method === 'initialize') return send({id,result:{}});
+  if (method === 'config/read') return send({id,result:{config:{model_provider:null}}});
+  if (method === 'thread/resume') return send({id,result:{modelProvider:'openai',thread:{id:threadId}}});
+  if (method === 'turn/start') {
+    const ack = () => send({id,result:{turn}});
+    if (process.argv[1] === 'first') ack();
+    if (process.argv[1] !== 'unknown') send({method:'turn/started',params:{threadId,turn}});
+    send({method:'turn/completed',params:{threadId,turn}});
+    if (process.argv[1] !== 'first') ack();
+    return;
+  }
+  if (method !== 'thread/prediction/request') throw new Error(method);
+  send({id,result:{}});
+  send({method:'thread/prediction/updated',params:{threadId,sourceTurnId:'t',result:{type:'completed',text:'next'}}});
+});
+"#;
+    for order in ["last", "first", "unknown"] {
+        let (mut core, registry, emitter) = test_core();
+        core.prompt_suggestions = true;
+        registry.allow_prompt_suggestions(&core.run_id, true);
+        let killed = registry.get(&core.run_id).unwrap().killed;
+        let mut req = compact_request();
+        req.native_compact = false;
+        req.prompt = "test".into();
+        let mut command = Command::new("node");
+        command.args(["-e", peer, order]);
+        let mut spawned = spawn_app_server(&mut command, &req.workspace).unwrap();
+        let mut state = TurnState::new(req.session_id.clone());
+        let mut view = TurnView::default();
+        let result = timeout(
+            Duration::from_secs(8),
+            handshake_and_turn(
+                &mut spawned.server,
+                &core,
+                &mut state,
+                &mut view,
+                &req,
+                &killed,
+                None,
+            ),
+        )
+        .await;
+        teardown(&mut spawned.child).await;
+        result.unwrap().unwrap();
+        assert_eq!(
+            registry.prediction(&core.run_id).is_some(),
+            order != "unknown"
+        );
+        let events = flushed(&core, &emitter);
+        let done = events.iter().filter(|(kind, _)| kind == "done").count();
+        assert_eq!(done, usize::from(order != "unknown"), "{order}");
+        let suggestions: Vec<_> = events
+            .iter()
+            .filter(|(kind, _)| kind == "prompt_suggestion")
+            .map(|(_, data)| data["text"].as_str())
+            .collect();
+        if order == "unknown" {
+            assert!(suggestions.is_empty());
+        } else {
+            assert_eq!(suggestions, [Some("next")], "{order}");
+        }
+    }
 }

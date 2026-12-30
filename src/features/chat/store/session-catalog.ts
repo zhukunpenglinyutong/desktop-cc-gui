@@ -1,4 +1,4 @@
-import { setPromptSuggestionsEnabled } from "../prompt-suggestions";
+import { clearSessionSuggestion, setPromptSuggestionsEnabled } from "../prompt-suggestions";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import { ipc, type EngineInfo, type SessionMeta, type Workspace } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
@@ -19,7 +19,7 @@ import { dropComposerState } from "./attachments";
 import { listExternalSessionMetas, setSessionSourcesChangedCallback } from "@/features/plugins/runtime/session-source";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
-import { mergeExternalSessions, preserveUnscannedSessions, visibleSessions } from "./session-utils";
+import { matchesHistorySource, mergeExternalSessions, preserveUnscannedSessions, scannedHistorySource, visibleSessions } from "./session-utils";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 import type { AppSettings, PlanReview } from "@/lib/ipc";
@@ -30,16 +30,19 @@ export function windowsAgyWorkspace(tab: ActiveSession, sessions: SessionMeta[])
   if (tab.engine !== "agy" || !tab.sessionId || !/^[a-z]:[\\/]/i.test(tab.workspacePath)) {
     return tab.workspacePath;
   }
-  const indexed = sessions.find(
-    (row) => !row.remote && row.engine === "agy" && row.sessionId === tab.sessionId,
+  const candidates = sessions.filter(
+    (row) => row.engine === "agy" && row.sessionId === tab.sessionId,
   );
+  const indexed = candidates.length === 1 && !candidates[0].remote ? candidates[0] : undefined;
   return indexed?.filePath && /^[a-z]:[\\/]/i.test(indexed.workspacePath)
     ? indexed.workspacePath
     : tab.workspacePath;
 }
 
-function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[]): ActiveSession {
+function syncWindowsAgyTab(tab: ActiveSession, sessions: SessionMeta[], bySession?: ChatStore["bySession"]): ActiveSession {
   const workspacePath = windowsAgyWorkspace(tab, sessions);
+  const source = bySession?.[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)]?.historySource;
+  if (source && source.workspacePath !== workspacePath) return tab;
   return workspacePath === tab.workspacePath ? tab : { ...tab, workspacePath };
 }
 
@@ -258,7 +261,6 @@ function applyPendingPlans(
 function reconcileSessions(
   s: ChatStore,
   request: number,
-  sessions: SessionMeta[],
   merged: SessionMeta[],
   archivedSessionKeys: Record<string, true>,
   engines = s.engines,
@@ -279,6 +281,8 @@ function reconcileSessions(
     const key = sessionKey(meta.engine, meta.sessionId, meta.workspacePath);
     const current = bySession[key];
     if (!current) continue;
+    const historySource = scannedHistorySource(current.historySource, meta, merged, s.workspaces);
+    if (historySource && !matchesHistorySource(meta, historySource)) continue;
     // A successful local selection can be newer than this scan even when
     // the sessions_changed read it triggered has yet to return.
     const provider = (current.providerChoice?.committed ?? 0) > request
@@ -286,6 +290,7 @@ function reconcileSessions(
     if (provider !== meta.provider) merged[index] = { ...meta, provider };
     bySession[key] = {
       ...current,
+      historySource,
       // Saved selectors drive the next send, not the model already running.
       activeModel: current.streaming && current.activeModel
         ? current.activeModel
@@ -306,12 +311,12 @@ function reconcileSessions(
       tab.sessionId === null ||
       !archivedSessionKeys[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)],
   );
-  const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
+  const syncedTabs = survivingTabs.map((tab) => syncWindowsAgyTab(tab, merged, bySession));
   const openTabs = syncedTabs.some((tab, index) => tab !== survivingTabs[index])
     ? dedupeTabs(syncedTabs)
     : survivingTabs;
   const rows = withoutArchived(
-    preserveUnscannedSessions(merged, s.sessions, s.bySession), archivedSessionKeys,
+    preserveUnscannedSessions(merged, s.sessions, bySession), archivedSessionKeys,
   );
   const catalog = catalogRows(rows, engines);
   keepOpenRemoteRoutes(s, openTabs, rows, catalog.hiddenRemoteSessions);
@@ -319,7 +324,7 @@ function reconcileSessions(
     !!archivedSessionKeys[sessionKey(s.active.engine, s.active.sessionId, s.active.workspacePath)];
   const active = activeArchived
     ? automaticTab({ openTabs, engines, sessions: catalog.sessions, bySession })
-    : s.active && syncWindowsAgyTab(s.active, sessions);
+    : s.active && syncWindowsAgyTab(s.active, merged, bySession);
   return {
     activeArchived,
     ...catalog,
@@ -454,6 +459,7 @@ export class SessionCatalog {
     for (const session of archivedSessions) {
       const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
       cancelRefreshCheck(key);
+      clearSessionSuggestion(key);
       if (!get().archivedSessionKeys[key]) forgetClosedTab(key);
       clearScopedContributions(set, session.engine, session.sessionId, session.workspacePath);
       const tab = get().openTabs.find((candidate) =>
@@ -462,7 +468,7 @@ export class SessionCatalog {
       if (tab) dispatchSessionClosed(sessionLifecycleBase(get, tab));
     }
     const { activeArchived, ...next } = reconcileSessions(
-      get(), request, sessions, merged, archivedSessionKeys, engineUpdate?.engines,
+      get(), request, merged, archivedSessionKeys, engineUpdate?.engines,
     );
     if (!this.restoring) persistTabs(next.openTabs, next.active);
     set({ ...engineUpdate, ...next });

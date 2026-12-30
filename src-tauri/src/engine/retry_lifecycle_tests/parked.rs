@@ -6,7 +6,9 @@ async fn parked_claude() -> (RunContext, TurnState) {
 
 async fn parked_claude_with(prompt_suggestions: bool) -> (RunContext, TurnState) {
     let registry = Arc::new(ProcessRegistry::default());
-    let mut child = tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
+    // Windows sort 会改变多帧的先后，使用无缓冲的原样回显。
+    let mut child = tokio::process::Command::new("node")
+        .args(["-e", "process.stdin.pipe(process.stdout)"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -240,4 +242,63 @@ async fn stopped_request_never_falls_back_after_a_broken_pipe() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn claude_prediction_reuse_controls_the_peer_before_any_ineligible_turn() {
+    use tokio::io::AsyncReadExt;
+    for (source, disabled, expected) in [
+        ("user", false, 3),
+        ("user", true, 2),
+        ("plugin", false, 2),
+        ("autoResume", false, 2),
+    ] {
+        let (mut ctx, mut state) = parked_claude_with(true).await;
+        let registry = Arc::clone(&ctx.core.registry);
+        let parked = registry.awaiting_followup("session").unwrap();
+        let generation = prompt_suggestions::user_chat(Some(source), None)
+            .then(|| registry.prediction_generation());
+        if disabled {
+            registry.cancel_predictions();
+        }
+        let send = deliver_to_idle_followup(
+            &registry,
+            &parked,
+            "new",
+            Some(r#"{"type":"user"}"#.to_string()),
+            generation,
+        );
+        let accept = async {
+            let request = state.followup_rx.take().unwrap().await.unwrap();
+            let mut request = reader::stage_claude_frame(request).await;
+            let result =
+                reader::accept_claude_turn(&mut ctx, &mut state, &mut request, false).await;
+            request.reply.send(result).unwrap();
+        };
+        assert!(tokio::join!(send, accept).0.unwrap());
+        registry.close_stdin("new");
+        let mut stdout = ctx.child.lock().await.stdout.take().unwrap();
+        let mut echoed = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stdout.read_to_string(&mut echoed),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut prediction = true;
+        let mut calls = 1;
+        for line in echoed.lines() {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            if frame["type"] == "user" {
+                calls += 1 + i32::from(prediction);
+            } else {
+                assert_eq!(frame["request"]["subtype"], "apply_flag_settings");
+                prediction = frame["request"]["settings"]["env"]
+                    ["CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION"]
+                    != "false";
+            }
+        }
+        assert_eq!(calls, expected, "{source}, disabled={disabled}");
+    }
 }

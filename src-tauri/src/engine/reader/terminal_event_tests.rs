@@ -157,7 +157,10 @@ async fn revoking_prediction_mid_reply_does_not_park_or_forward_late_suggestions
     assert!(registry.prediction("prediction-run").is_none());
     core.dispatch_event(
         &mut state,
-        EngineEvent::PromptSuggestion(Some("late".into())),
+        EngineEvent::PromptSuggestion {
+            text: Some("late".into()),
+            session_id: None,
+        },
     );
     core.sink.flush();
     let events = collector.0.lock().unwrap();
@@ -244,7 +247,10 @@ async fn stopped_prediction_cannot_park_or_forward_buffered_text() {
         }
         core.dispatch_event(
             &mut state,
-            EngineEvent::PromptSuggestion(Some("late".into())),
+            EngineEvent::PromptSuggestion {
+                text: Some("late".into()),
+                session_id: None,
+            },
         );
         core.sink.flush();
         let events = collector.0.lock().unwrap();
@@ -291,7 +297,10 @@ async fn background_followup_revokes_prediction_gate_before_self_resume() {
     assert!(awaiting.prompt_suggestions);
     core.dispatch_event(
         &mut state,
-        EngineEvent::PromptSuggestion(Some("late".into())),
+        EngineEvent::PromptSuggestion {
+            text: Some("late".into()),
+            session_id: None,
+        },
     );
     core.sink.flush();
     let events = collector.0.lock().unwrap();
