@@ -9,6 +9,9 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
     let local_command = std::cell::Cell::new(false);
     let scope = std::cell::Cell::new(0);
     Box::new(move |value| {
+        if value["parent_tool_use_id"].as_str().is_some_and(|id| !id.trim().is_empty()) {
+            return Vec::new();
+        }
         // The compaction summary is a `user` line the CLI labels with its
         // own marker; the model only writes the body (issue #1603). Tag it
         // before the local-command window runs: a summary that follows a

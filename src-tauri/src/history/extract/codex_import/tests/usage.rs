@@ -27,6 +27,25 @@ fn assert_billing(reading: &Value, input: i64, output: i64, cached: i64, occupan
 }
 
 #[test]
+fn metrics_codex_reasoning_aliases_share_a_bucket_without_inflating_totals() {
+    let mut first = cumulative_count(10, 90, 110);
+    let mut second = cumulative_count(20, 10, 230);
+    first["payload"]["info"]["last_token_usage"]["reasoning_tokens"] = json!(3);
+    second["payload"]["info"]["last_token_usage"]["reasoning_output_tokens"] = json!(7);
+    let rows = parse_usage_log(&[
+        codex_event("task_started", "t"),
+        codex_message("user", "question"),
+        codex_turn_message("assistant", "done", "t"),
+        first,
+        second,
+    ]);
+    let reading = rows[1].usage.as_ref().unwrap();
+    assert_billing(reading, 200, 30, 100, 120);
+    assert_eq!(reading["reasoning_output_tokens"], 10);
+    assert_eq!(reading["context_usage"]["reasoning_output_tokens"], 7);
+}
+
+#[test]
 fn codex_named_steps_ignore_anonymous_rollback_and_legacy_steps_use_cumulative_progress() {
     let a = cumulative_count(10, 90, 110);
     let b = cumulative_count(20, 10, 230);

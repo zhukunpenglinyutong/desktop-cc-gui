@@ -109,7 +109,8 @@ function retainMeasuredSpans(history: Message[], prior: Message[]): Message[] {
     const measured = parseUsage(old.usage);
     if (!saved || !measured || saved.output !== old.generationOutputTokens || measured.output !== saved.output ||
         saved.total !== measured.total || saved.input !== measured.input ||
-        saved.cacheRead !== measured.cacheRead || saved.cacheWrite !== measured.cacheWrite) return row;
+        saved.cacheRead !== measured.cacheRead || saved.cacheWrite !== measured.cacheWrite ||
+        saved.reasoning !== measured.reasoning) return row;
     const restored = { ...row, generationMs: old.generationMs, generationOutputTokens: old.generationOutputTokens };
     markTranscriptRows([restored]);
     return restored;

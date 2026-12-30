@@ -174,28 +174,23 @@ fn merge_reading(previous: &Value, next: &mut Value) {
 /// for the source message, regardless of how many text/tool rows it makes.
 fn append_response_usage(rows: &mut LineRows, id: Option<&str>, message: &Value) {
     let raw = &message["usage"];
-    if !raw.is_object() {
-        return;
-    }
     let mut usage = serde_json::json!({});
     for (name, aliases) in [
         ("input_tokens", &["input", "inputTokens"][..]),
         ("output_tokens", &["output", "outputTokens"][..]),
         (
             "cache_read_input_tokens",
-            &["cacheRead", "cacheReadTokens"][..],
+            &["cacheRead", "cacheReadTokens", "cachedReadTokens", "cache_read"][..],
         ),
         (
             "cache_creation_input_tokens",
-            &["cacheWrite", "cacheWriteTokens"][..],
+            &["cacheWrite", "cacheWriteTokens", "cachedWriteTokens", "cache_write"][..],
         ),
         ("total_tokens", &["totalTokens"][..]),
-        ("reasoning_tokens", &["reasoningTokens"][..]),
+        ("reasoning_tokens", &["reasoningTokens", "reasoningOutputTokens", "reasoning_output_tokens"][..]),
     ] {
-        if let Some(n) = raw
-            .get(name)
-            .or_else(|| aliases.iter().find_map(|key| raw.get(key)))
-            .and_then(usage_counter)
+        if let Some(n) = usage_counter(&raw[name])
+            .or_else(|| aliases.iter().find_map(|key| usage_counter(&raw[*key])))
         {
             usage[name] = Value::from(n);
         }
@@ -216,6 +211,16 @@ fn append_response_usage(rows: &mut LineRows, id: Option<&str>, message: &Value)
     }
     let billed = usage.as_object().is_some_and(|fields| !fields.is_empty());
     if !billed {
+        // An independent response without counters makes the turn's
+        // cache ratio unknown. A later reading for the same id repairs it.
+        if !raw["context_usage"].is_object() && valid_context_window(raw).is_none() {
+            if let Some(row) = rows.iter_mut().rev().find(|row| {
+                row.role == "tool" || (row.role == "assistant" && fold::visible_reply(&row.text))
+            }) {
+                row.missing_response_usage = true;
+                row.response_id = id.filter(|id| !id.trim().is_empty()).map(str::to_owned);
+            }
+        }
         if let Some(context) = raw.get("context_usage").filter(|value| value.is_object()) {
             rows.push(LineRow {
                 occupancy_only: true,
@@ -727,6 +732,7 @@ struct LineRow {
     /// Assigned before normalization can hide a prompt or split a response.
     request_scope: usize,
     response_id: Option<String>,
+    missing_response_usage: bool,
     codex_usage_key: Option<CodexUsageKey>,
     occupancy_only: bool,
     /// The native turn identity agrees with this command or compaction marker.

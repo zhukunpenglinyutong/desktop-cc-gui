@@ -86,12 +86,13 @@ fn opencode_history_normalizes_nested_cache_for_a_fifty_percent_badge() {
 #[test]
 fn minimax_partial_history_preserves_read_write_and_output_without_a_total() {
     let usage = minimax_usage(Some(&serde_json::json!({
-        "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
+        "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10,"reasoningTokens":5
     }))).unwrap();
     assert_eq!(usage["input_tokens"], 40);
     assert_eq!(usage["output_tokens"], 20);
     assert_eq!(usage["cache_read"], 50);
     assert_eq!(usage["cache_creation_input_tokens"], 10);
+    assert_eq!(usage["reasoning_tokens"], 5);
     assert!(usage.get("total_tokens").is_none());
 }
 

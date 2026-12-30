@@ -261,6 +261,10 @@ describe("mergeUsage", () => {
 });
 
 describe("usageBreakdown", () => {
+  it.each([0, -1, NaN, Infinity])("hides the percentage for an invalid capacity %s", capacity => {
+    expect(usageBreakdown({ input_tokens: 0, output_tokens: 0 }, capacity)).toBeNull();
+  });
+
   /** 验证空用量安全返回 null */
   it("returns null when usage cannot be parsed", () => {
     expect(usageBreakdown(null, 200000)).toBeNull();

@@ -146,18 +146,12 @@ enum ChatDriver {
     MiniMax,
 }
 
-pub(super) const MAX_SAFE_TOKENS: u64 = (1_u64 << 53) - 1;
-
-fn token_count(value: &Value) -> Option<u64> {
-    value.as_u64().filter(|&count| count <= MAX_SAFE_TOKENS)
-}
-
 /// Both Kimi and MiniMax report current occupancy, never cumulative spend,
 /// in ACP usage_update. Keep the window visible to older gauge consumers.
 pub(super) fn usage_update(params: &Value) -> Option<Value> {
     let context = super::qoder_session::usage_update(params)?;
-    token_count(&context["input_tokens"])?;
-    let size = token_count(&context["model_context_window"])?;
+    super::usage::token_count(&context["input_tokens"])?;
+    let size = super::usage::token_count(&context["model_context_window"]).filter(|&n| n > 0)?;
     Some(json!({
         "model_context_window": size,
         "context_usage": context
@@ -349,33 +343,12 @@ impl ChatDriver {
         Some(bill)
     }
 
-    /// MiniMax may report only usage_update. Grok/Kimi also include cache
-    /// reads in _meta; the frontend names those tokens cacheRead.
     fn prompt_usage(self, result: &Value) -> Option<Value> {
+        // Only MiniMax also uses the bare exec names (input/output/total).
         if self == Self::MiniMax {
             return minimax_acp::prompt_usage(result);
         }
-        let meta = result.get("_meta")?;
-        let input = token_count(&meta["inputTokens"]);
-        let output = token_count(&meta["outputTokens"]);
-        let total = match token_count(&meta["totalTokens"]) {
-            Some(n) => n,
-            None => input? + output?,
-        };
-        let mut usage = json!({});
-        if total <= MAX_SAFE_TOKENS {
-            usage["totalTokens"] = json!(total);
-        }
-        if let Some(n) = input {
-            usage["inputTokens"] = json!(n);
-        }
-        if let Some(n) = output {
-            usage["outputTokens"] = json!(n);
-        }
-        if let Some(n) = token_count(&meta["cachedReadTokens"]) {
-            usage["cacheRead"] = json!(n);
-        }
-        Some(usage)
+        super::usage::disjoint_usage(result.get("_meta")?).map(super::usage::with_prompt_total)
     }
 }
 

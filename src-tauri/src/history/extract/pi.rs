@@ -344,7 +344,10 @@ fn assistant_rows(value: &Value, message: &Value, ts: Option<String>) -> LineRow
             ..LineRow::new("assistant", text, ts)
         });
     }
-    let id = message["id"].as_str().or_else(|| value["id"].as_str());
+    let id = message["responseId"].as_str()
+        .or_else(|| message["response_id"].as_str())
+        .or_else(|| message["id"].as_str())
+        .or_else(|| value["id"].as_str());
     super::append_response_usage(&mut rows, id, message);
     rows
 }

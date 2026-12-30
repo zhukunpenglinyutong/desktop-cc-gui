@@ -58,6 +58,7 @@ pub(super) fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
         ("totalTokens", "total_tokens"),
         ("cacheRead", "cache_read"),
         ("cacheWrite", "cache_creation_input_tokens"),
+        ("reasoningTokens", "reasoning_tokens"),
     ] {
         if let Some(value) = source.get(from) {
             normalized.insert(to.into(), value.clone());

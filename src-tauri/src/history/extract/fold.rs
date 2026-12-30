@@ -128,7 +128,7 @@ fn inferred_duration(row: &LineRow, user_ts: Option<i64>) -> Option<i64> {
 
 /// Match the live reply predicate. Keep punctuation-only rows for sequence
 /// numbers and command pairing without making them the owner of turn spend.
-fn visible_reply(text: &str) -> bool {
+pub(super) fn visible_reply(text: &str) -> bool {
     static VISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"[\p{L}\p{N}\p{Extended_Pictographic}]").unwrap()
     });
@@ -190,6 +190,9 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         if row.role == "__window__" {
             turn_usage.window = row.usage.as_ref().and_then(super::valid_context_window);
             continue;
+        }
+        if row.missing_response_usage {
+            turn_usage.source_step(row.response_id.take(), None);
         }
         if row.role == "__response_step__" {
             turn_usage.keep_request_occupancy = true;

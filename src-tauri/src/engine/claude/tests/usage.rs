@@ -79,6 +79,24 @@ fn compact_boundary_emits_occupancy_and_preserves_billing_once() {
 }
 
 #[test]
+fn metrics_claude_child_result_cannot_settle_parent_and_errors_keep_usage() {
+    let engine = ClaudeEngine::new();
+    for filter in [true, false] {
+        let mut out = Vec::new();
+        let mut frame = serde_json::json!({
+            "type":"result","is_error":true,"parent_tool_use_id":"child",
+            "result":"failed","usage":{"input_tokens":30,"output_tokens":7}
+        });
+        engine.parse_line_with(&frame.to_string(), &mut out, filter);
+        assert!(out.is_empty(), "{out:?}");
+        frame["parent_tool_use_id"] = Value::Null;
+        engine.parse_line_with(&frame.to_string(), &mut out, filter);
+        assert!(matches!(&out[..], [EngineEvent::Usage(usage), EngineEvent::Error(_)]
+            if usage["output_tokens"] == 7), "{out:?}");
+    }
+}
+
+#[test]
 fn result_without_compact_boundary_keeps_billing_usage() {
     let mut out = Vec::new();
     ClaudeEngine::new().parse_line(&compact_result_line(), &mut out);
@@ -108,6 +126,16 @@ fn compact_boundary_without_metadata_stays_silent() {
 /// read the window the CLI reports per model. The result line carries it
 /// under `modelUsage`; the model that did the work is the busiest one, so
 /// a cheap subagent's window must not win a mixed turn.
+#[test]
+fn metrics_claude_invalid_model_counters_do_not_overflow_window_selection() {
+    let result = serde_json::json!({"modelUsage":{
+        "invalid":{"contextWindow":100,"inputTokens":i64::MAX,"outputTokens":10},
+        "main":{"contextWindow":200,"inputTokens":50}
+    }});
+    let usage = attach_reported_context_window(serde_json::json!({}), &result);
+    assert_eq!(usage["model_context_window"], 200);
+}
+
 #[test]
 fn result_reports_the_window_of_the_model_that_did_the_work() {
     let line = serde_json::json!({

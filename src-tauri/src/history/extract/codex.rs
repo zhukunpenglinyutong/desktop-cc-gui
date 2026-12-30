@@ -13,14 +13,19 @@ pub(super) fn response_usage(raw: &Value) -> Option<Value> {
         "total_tokens",
         "cached_input_tokens",
         "cache_write_input_tokens",
-        "reasoning_output_tokens",
-        "reasoning_tokens",
     ] {
         if let Some(n) = super::usage_counter(&raw[field]) {
             usage.insert(field.into(), Value::from(n));
         }
     }
     let mut usage = Value::Object(usage);
+    // Rollout records and token_count echoes can use different spellings.
+    // Fold one counter per response before summing separate responses.
+    if let Some(n) = super::usage_counter(&raw["reasoning_output_tokens"])
+        .or_else(|| super::usage_counter(&raw["reasoning_tokens"]))
+    {
+        usage["reasoning_output_tokens"] = n.into();
+    }
     if !crate::engine::codex_usage::has_response_counters(&usage) {
         return None;
     }

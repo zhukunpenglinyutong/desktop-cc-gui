@@ -32,8 +32,8 @@ import { askLoops } from "./ask-loop";
 import { EMPTY_ATTACHMENTS, isEmptyAttachments } from "./attachments";
 import { sessionKey } from "./persistence";
 import {
-  hasConsistentCacheRead, hasReportedInput, hasReportedOutput, mergeUsage,
-  occupancyUsageOf, parseUsage, reportedContextWindow, type ParsedUsage,
+  hasCacheReadField, hasConsistentCacheRead, mergeUsage,
+  occupancyUsageOf, parseUsage, reportedContextWindow, usageReport, type UsageReport,
 } from "../usage";
 import type { ChatEngineEvent, EngineEventDeps, EventNotifications } from "./engine-events";
 import {
@@ -57,7 +57,7 @@ export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
 /** A revision replaces its step's counters and evidence. The reader consumes
  * disjoint generation windows, so their durations belong to the whole run. */
 interface UsageStep {
-  billing: ParsedUsage | null;
+  billing: UsageReport | null;
   timed: boolean;
   untimedOutput: boolean;
   outputReported: boolean;
@@ -68,7 +68,7 @@ interface TurnMetrics {
   steps: Map<string, UsageStep>;
   latestStepId?: string;
   pendingMs: number;
-  totals: ParsedUsage;
+  totals: UsageReport;
   reportedSteps: number;
   generationMs: number;
   untimedSteps: number;
@@ -84,7 +84,6 @@ const turnMetrics = new Map<string, TurnMetrics>();
 interface PublicationRun {
   key: string;
   order: number;
-  startedAt: number;
 }
 const publicationRuns = new Map<string, PublicationRun>();
 const publicationWinners = new Map<string, number>();
@@ -102,7 +101,7 @@ function pruneWinner(key: string) {
 export function beginRunIdentity(runId: string, key: string, resumed = false): number {
   const current = publicationRuns.get(runId);
   if (!current) {
-    publicationRuns.set(runId, { key, order: ++nextPublicationOrder, startedAt: Date.now() });
+    publicationRuns.set(runId, { key, order: ++nextPublicationOrder });
   } else if (current.key !== key) {
     const oldKey = current.key;
     current.key = key;
@@ -349,15 +348,17 @@ export function onUsage(
   key: string,
   deps: EngineEventDeps,
 ) {
-  const billing = parseUsage(event.data);
+  const billing = usageReport(event.data);
   const previous = deps.get().bySession[key]?.usage;
   const occupancy = occupancyUsageOf(event.data);
-  if (!billing && (occupancy !== event.data || reportedContextWindow(occupancy))) {
+  const stepId = usageStepIdOf(event);
+  const newBoundary = stepId && !turnMetrics.get(event.runId)?.steps.has(stepId);
+  if (!billing && (occupancy !== event.data || (!newBoundary && reportedContextWindow(occupancy)))) {
     // A context update can close a generation interval before the bill.
     // Only the next output reading can consume that interval.
     const turn = metricsForRun(event.runId);
     turn.pendingMs += generationSpan(event);
-    turn.totals.contextWindow = reportedContextWindow(occupancy) ?? turn.totals.contextWindow;
+    turn.totals.counts.contextWindow = reportedContextWindow(occupancy) ?? turn.totals.counts.contextWindow;
     if (!canPublish(key, event.runId, true)) return;
     patchSession(deps.set, key, { usage: mergeUsage(occupancy, previous) });
     return;
@@ -366,7 +367,7 @@ export function onUsage(
   const usage = stepOccupancy(turn, event, event.data, previous);
   if (!canPublish(key, event.runId, billing !== null)) return;
   // Keep the latest occupancy for the meter and whole-turn billing for the strip.
-  const turnUsage = turn.reportedSteps ? usageSnapshot(turn.totals, turn.incompleteCaches === 0) : null;
+  const turnUsage = turn.reportedSteps ? usageSnapshot(turn.totals) : null;
   turn.published = turnUsage ? { snapshot: turnUsage, get: deps.get, set: deps.set } : undefined;
   patchSession(deps.set, key, {
     usage,
@@ -388,7 +389,7 @@ function stepOccupancy(turn: TurnMetrics, event: ChatEngineEvent, data: unknown,
 
 function generationSpan(event: ChatEngineEvent): number {
   const ms = event.genMs;
-  return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
+  return typeof ms === "number" && Number.isSafeInteger(ms) && ms > 0 ? ms : 0;
 }
 
 /** Keep the running sum and completeness counts in sync without rescanning
@@ -397,11 +398,11 @@ function applyUsageStep(turn: TurnMetrics, step: UsageStep, sign: 1 | -1) {
   const { billing } = step;
   if (billing) {
     turn.reportedSteps += sign;
-    turn.totals.input += sign * billing.input;
-    turn.totals.output += sign * billing.output;
-    turn.totals.cacheRead += sign * billing.cacheRead;
-    turn.totals.cacheWrite += sign * billing.cacheWrite;
-    turn.totals.total += sign * billing.total;
+    const { counts, reported } = turn.totals;
+    for (const key of ["input", "output", "cacheRead", "cacheWrite", "reasoning", "total"] as const) {
+      counts[key] = (counts[key] ?? 0) + sign * (billing.counts[key] ?? 0);
+      reported[key] += sign * billing.reported[key];
+    }
   }
   if (!step.timed) turn.untimedSteps += sign;
   if (!step.outputReported) turn.missingOutputs += sign;
@@ -413,7 +414,10 @@ function metricsForRun(runId: string): TurnMetrics {
   if (!turn) {
     turn = {
       steps: new Map(),
-      totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      totals: {
+        counts: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, contextWindow: undefined },
+        reported: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, total: 0 },
+      },
       reportedSteps: 0,
       generationMs: 0,
       pendingMs: 0,
@@ -429,26 +433,29 @@ function metricsForRun(runId: string): TurnMetrics {
 function recordUsageStep(
   event: ChatEngineEvent,
   data: unknown,
-  billing: ParsedUsage | null,
+  billing: UsageReport | null,
   span: number,
 ): TurnMetrics {
   const turn = metricsForRun(event.runId);
   const id = usageStepIdOf(event);
   const previous = id ? turn.steps.get(id) : undefined;
-  const outputReported = hasReportedOutput(data);
+  const outputReported = !!billing?.reported.output;
   // A keyed echo confirms an already measured step. A context span
   // arriving after that step still needs a new bill of its own.
-  if (outputReported && !(event.kind === "done" && previous?.billing?.output === billing?.output)) {
+  const sameOutput = previous?.outputReported && previous.billing?.counts.output === billing?.counts.output;
+  if (outputReported && !sameOutput) {
     span += turn.pendingMs;
     turn.pendingMs = 0;
   }
   // A cache-only correction can retain the same output's timing. A later
   // disjoint span cannot account for output already produced without timing.
-  const sameOutput = previous?.timed && previous.billing?.output === billing?.output;
-  const untimedOutput = !!previous?.untimedOutput || (!span && !sameOutput && !!billing?.output);
+  // A keyed boundary can precede its counters (Codex rollout tail across
+  // polls). Its existing span belongs to this response alone.
+  const measuredBefore = previous?.timed && (sameOutput || !previous.outputReported);
+  const untimedOutput = !!previous?.untimedOutput || (!span && !measuredBefore && !!billing?.counts.output);
   const step: UsageStep = {
     billing,
-    timed: !untimedOutput && (span > 0 || !!sameOutput),
+    timed: !untimedOutput && (span > 0 || !!measuredBefore),
     untimedOutput,
     outputReported,
     cacheComplete: hasConsistentCacheRead(data),
@@ -459,7 +466,7 @@ function recordUsageStep(
   applyUsageStep(turn, step, 1);
   turn.generationMs += span;
   if (turn.latestStepId === id) {
-    turn.totals.contextWindow = reportedContextWindow(data) ?? turn.totals.contextWindow;
+    turn.totals.counts.contextWindow = reportedContextWindow(data) ?? turn.totals.counts.contextWindow;
   }
   return turn;
 }
@@ -468,40 +475,43 @@ function recordUsageStep(
  * may carry over from a previous turn to the reply. */
 function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
   const usage = (event.data as { usage?: unknown } | null)?.usage;
-  const doneBilling = parseUsage(usage);
+  const doneBilling = usageReport(usage);
   const turn = turnMetrics.get(event.runId);
   let doneMs = generationSpan(event);
   // These adapters can supply an authoritative whole-turn output count.
   // Codex app-server and OpenCode instead repeat the last response at done.
-  const hasTurnTotal = ["claude", "omp", "qoder", "qoder-cn", "minimax", "grok", "agy", "kimi"]
-    .includes(event.engine) && doneBilling != null && hasReportedOutput(usage);
+  const hasTurnTotal = ["claude", "codebuddy", "omp", "qoder", "qoder-cn", "minimax", "grok", "agy", "kimi"]
+    .includes(event.engine) && doneBilling != null && doneBilling.reported.output > 0;
   const stepId = usageStepIdOf(event);
   if (turn && !hasTurnTotal && doneBilling && stepId) {
     // A keyed terminal can finish a step. An untimed echo of an existing
     // snapshot contributes neither new counters nor a missing timing window.
-    recordUsageStep(event, usage, doneBilling, doneMs);
-    doneMs = 0;
+    const prior = turn.steps.get(stepId);
+    const echo = prior?.timed && prior.outputReported && doneBilling.reported.output &&
+      prior.billing?.counts.output === doneBilling.counts.output;
+    recordUsageStep(event, usage, doneBilling, echo ? 0 : doneMs);
+    if (!echo) doneMs = 0;
   }
   const totals = turn?.reportedSteps ? turn.totals : null;
   const billing = hasTurnTotal ? doneBilling : totals ?? doneBilling;
   // An unkeyed done after step reports only confirms those readings. A
   // terminal-only bill can itself be the first eligible output reading.
-  const terminalBill = !totals && doneBilling && hasReportedOutput(usage);
-  const elapsed = (turn?.generationMs ?? 0) + doneMs + (terminalBill ? turn?.pendingMs ?? 0 : 0);
+  const terminalBill = hasTurnTotal || (!totals && !!doneBilling?.reported.output);
+  const pendingMs = turn?.pendingMs ?? 0;
+  const elapsed = (turn?.generationMs ?? 0) + doneMs + (terminalBill ? pendingMs : 0);
   // Without an authoritative total, every timed span needs its own output
   // counter. A trailing unassigned span makes the response sum incomplete.
   const timingComplete = !turn || (turn.untimedSteps === 0 &&
-    (hasTurnTotal || terminalBill || (turn.missingOutputs === 0 && doneMs === 0)));
-  const measured = billing && billing.output > 0 && elapsed > 0 && timingComplete;
+    (terminalBill || (turn.missingOutputs === 0 && doneMs === 0 && pendingMs === 0)));
+  const measured = billing && billing.counts.output > 0 && Number.isSafeInteger(billing.counts.output)
+    && elapsed > 0 && Number.isSafeInteger(elapsed) && timingComplete;
 
   // Only reuse a missing terminal cache read if it covers exactly the same
   // billing scope. An explicit zero always wins over an earlier cache hit.
-  const reuseCache = hasTurnTotal && hasReportedInput(usage) &&
-    !["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"]
-      .some(field => Object.hasOwn(usage as object, field))
-    && turn?.incompleteCaches === 0 && totals && doneMs === 0
-    && totals.input === doneBilling.input && totals.output === doneBilling.output
-    && totals.cacheWrite === doneBilling.cacheWrite;
+  const reuseCache = hasTurnTotal && doneBilling.reported.input && !hasCacheReadField(usage)
+    && turn?.incompleteCaches === 0 && totals && doneMs === 0 && pendingMs === 0
+    && totals.counts.input === doneBilling.counts.input && totals.counts.output === doneBilling.counts.output
+    && totals.counts.cacheWrite === doneBilling.counts.cacheWrite;
   const cacheReadReported = !!billing && (hasTurnTotal || !totals
     ? !!reuseCache || hasConsistentCacheRead(usage)
     : turn?.incompleteCaches === 0);
@@ -509,7 +519,7 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
   // A dedicated context_usage can update the meter even after step reports.
   // Otherwise keep the latest step's occupancy, never the multi-step sum.
   const occupancy = occupancyUsageOf(usage);
-  const localWindow = turn?.totals.contextWindow;
+  const localWindow = turn?.totals.counts.contextWindow;
   let settledUsage = turn && stepId && !hasTurnTotal && doneBilling
     ? stepOccupancy(turn, event, usage, previousUsage)
     : mergeUsage(totals && occupancy === usage ? null : occupancy, previousUsage);
@@ -520,8 +530,8 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
       reportedContextWindow(settledUsage) !== window) {
     settledUsage = { ...settledUsage, model_context_window: window };
   }
-  const finalUsage = billing ? usageSnapshot(billing, cacheReadReported) : null;
-  if (finalUsage && reuseCache) finalUsage.cache_read_input_tokens = totals.cacheRead;
+  const finalUsage = billing ? usageSnapshot(billing) : null;
+  if (finalUsage && reuseCache) finalUsage.cache_read_input_tokens = totals.counts.cacheRead;
   if (finalUsage && window) finalUsage.model_context_window = window;
 
   return {
@@ -529,21 +539,21 @@ function settleTurnMetrics(event: ChatEngineEvent, previousUsage: unknown) {
     finalUsage,
     cacheReadReported,
     generationMs: measured ? elapsed : undefined,
-    generationOutputTokens: measured ? billing.output : undefined,
+    generationOutputTokens: measured ? billing.counts.output : undefined,
   };
 }
 
 /** Engine-shaped snapshot of a running total: parseUsage reads it back, and
  *  every consumer downstream (strip, row, breakdown) stays engine-agnostic. */
-function usageSnapshot(totals: ParsedUsage, cacheReadReported: boolean): Record<string, number> {
+function usageSnapshot({ counts, reported }: UsageReport): Record<string, number> {
   return {
-    input_tokens: totals.input,
-    output_tokens: totals.output,
-    ...(totals.total !== totals.input + totals.output + totals.cacheRead + totals.cacheWrite
-      ? { total_tokens: totals.total } : {}),
-    ...(cacheReadReported || totals.cacheRead > 0 ? { cache_read_input_tokens: totals.cacheRead } : {}),
-    cache_creation_input_tokens: totals.cacheWrite,
-    ...(totals.contextWindow ? { model_context_window: totals.contextWindow } : {}),
+    ...(reported.input && { input_tokens: counts.input }),
+    ...(reported.output && { output_tokens: counts.output }),
+    ...(reported.total && { total_tokens: counts.total }),
+    ...(reported.cacheRead && { cache_read_input_tokens: counts.cacheRead }),
+    ...(reported.cacheWrite && { cache_creation_input_tokens: counts.cacheWrite }),
+    ...(reported.reasoning && { reasoning_tokens: counts.reasoning! }),
+    ...(counts.contextWindow && { model_context_window: counts.contextWindow }),
   };
 }
 
@@ -579,7 +589,7 @@ function terminalReply(event: ChatEngineEvent, key: string, prev: Session) {
   const { settledUsage, finalUsage, cacheReadReported, generationMs, generationOutputTokens } =
     settleTurnMetrics(event, prev.usage);
   const current = canPublish(key, runId, !!finalUsage || settledUsage !== prev.usage);
-  const startedAt = publicationRuns.get(runId)?.startedAt ?? prev.turnStartedAt;
+  const startedAt = display?.startedAt ?? prev.turnStartedAt;
   const published = releaseRunMetrics(runId);
   const pending = drainPending(key);
   return {

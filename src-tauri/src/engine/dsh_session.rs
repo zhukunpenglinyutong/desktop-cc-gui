@@ -76,6 +76,9 @@ type Ws =
 #[derive(Default)]
 struct TurnView {
     attempt_streamed_text: bool,
+    /// Only group usage snapshots when the host supplied a stream boundary.
+    attempt_number: u64,
+    attempt_has_usage: Option<bool>,
     last_usage: Option<Value>,
     turn_ended: bool,
     /// 本次发送的轮次已开始（follow 增量里见到了 `turn/start`）。续聊复用同一

@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn metrics_pi_response_revisions_and_missing_tool_usage_survive_reload() {
+    use serde_json::json;
+    let log = [
+        json!({"type":"message","message":{"role":"user","content":"prompt"}}),
+        json!({"type":"message","message":{"role":"assistant","responseId":"tool",
+            "content":[{"type":"toolCall","name":"read","id":"call"}]}}),
+        json!({"type":"message","id":"a","message":{"role":"assistant","responseId":"same",
+            "content":"first","usage":{"input":5,"output":4,"cacheRead":10}}}),
+        json!({"type":"message","id":"b","message":{"role":"assistant","responseId":"same",
+            "content":"final","usage":{"input":6,"output":7,"cacheRead":10}}}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    for engine in ["pi", "omp"] {
+        let rows = collect_session(log.as_bytes(), &extractor_for(engine, ImageMode::Collect),
+            &HashSet::new()).messages;
+        let usage = rows.last().unwrap().usage.as_ref().unwrap();
+        assert_eq!(usage["output_tokens"], 7);
+        assert_eq!(usage["total_tokens"], 23);
+        assert!(usage.get("cache_read_input_tokens").is_none());
+        assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+    }
+}
+
+#[test]
 fn pi_and_omp_count_interleaved_blocks_and_repeated_source_ids_only_once() {
     use serde_json::json;
     let a = json!({"input":10,"cacheRead":90,"output":10,"totalTokens":110});

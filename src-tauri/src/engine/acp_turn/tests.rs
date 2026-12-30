@@ -98,6 +98,29 @@ fn session_id_survives_both_handshake_shapes() {
 }
 
 #[test]
+fn metrics_acp_preserves_partial_and_disjoint_counters() {
+    for driver in [ChatDriver::Grok, ChatDriver::Kimi, ChatDriver::MiniMax] {
+        for output in [0, 7] {
+            let partial = json!({"_meta":{"outputTokens":output,"inputTokens":-1}});
+            assert_eq!(driver.prompt_usage(&partial), Some(json!({"outputTokens":output})));
+        }
+        let result = json!({"_meta":{
+            "inputTokens":5,"outputTokens":7,"cachedReadTokens":12,
+            "cachedWriteTokens":3,"reasoningTokens":2
+        }});
+        let mut bill = driver.prompt_usage(&result).unwrap();
+        assert_eq!(bill["cacheWrite"], 3);
+        assert_eq!(bill["cacheRead"], 12);
+        assert_eq!(bill["reasoningTokens"], 2);
+        assert_eq!(bill["totalTokens"], 27);
+        bill["totalTokens"] = json!(29);
+        let mut with_total = result;
+        with_total["_meta"]["totalTokens"] = json!(29);
+        assert_eq!(driver.prompt_usage(&with_total), Some(bill));
+    }
+}
+
+#[test]
 fn usage_and_updates_project_onto_frontend_keys() {
     let usage = ChatDriver::MiniMax
         .prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } }))

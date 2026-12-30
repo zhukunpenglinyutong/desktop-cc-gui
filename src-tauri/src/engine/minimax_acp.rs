@@ -22,7 +22,7 @@
 //!   parks them as question cards and `answer_question` releases them
 //!   through the registry-held stdin, exactly like grok's ask channel.
 
-use super::acp_turn::{Handshake, MAX_SAFE_TOKENS};
+use super::acp_turn::Handshake;
 use super::qoder_session::{
     initialize_params, jsonrpc_id_key, jsonrpc_result_response, spawn_piped_acp, teardown,
     AcpProcess, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
@@ -74,30 +74,8 @@ pub(super) fn prompt_blocks(text: &str, images: &[String], workspace: &Path) -> 
     vec![json!({ "type": "text", "text": prompt })]
 }
 
-/// The prompt result's `_meta` token totals, projected onto the names the
-/// frontend's usage parser reads (same convention as grok).
 pub(super) fn prompt_usage(result: &Value) -> Option<Value> {
-    let meta = result.get("_meta").filter(|meta| meta.is_object())?;
-    let mut usage = super::minimax::normalize_exec_usage(Some(meta))?;
-    let counters = usage.as_object_mut()?;
-    counters.retain(|_, value| value.as_u64().is_some_and(|n| n <= MAX_SAFE_TOKENS));
-    if counters.is_empty() {
-        return None;
-    }
-    if let (None, Some(input), Some(output)) = (
-        usage.get("totalTokens"),
-        usage["inputTokens"].as_u64(),
-        usage["outputTokens"].as_u64(),
-    ) {
-        let mut total = input.checked_add(output)?;
-        for name in ["cacheRead", "cacheWrite"] {
-            total = total.checked_add(usage[name].as_u64().unwrap_or(0))?;
-        }
-        if total <= MAX_SAFE_TOKENS {
-            usage["totalTokens"] = json!(total);
-        }
-    }
-    Some(usage)
+    super::minimax::normalize_exec_usage(result.get("_meta")).map(super::usage::with_prompt_total)
 }
 
 /// Live model catalog via a throwaway `mcode acp` handshake in the temp

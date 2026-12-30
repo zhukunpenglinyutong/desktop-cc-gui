@@ -1,7 +1,7 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { zh } from "@/i18n/zh";
-import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc/conversation";
 import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 import { answeredRunSeqs, buildRows, collectToolKeys, createTimelineRowsBuilder, rowKey } from "./timeline-rows";
 

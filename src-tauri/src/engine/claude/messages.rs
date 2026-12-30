@@ -217,6 +217,11 @@ impl ClaudeEngine {
             .map(str::trim)
             .filter(|text| !text.is_empty());
         if is_error || subtype.starts_with("error") {
+            // Error carries only a diagnostic. Publish the bill first while
+            // the reader still owns this response's generation window.
+            if let Some(usage) = usage.filter(Value::is_object) {
+                out.push(EngineEvent::Usage(usage));
+            }
             out.push(EngineEvent::Error(
                 localized_result.unwrap_or("claude turn failed").to_string(),
             ));

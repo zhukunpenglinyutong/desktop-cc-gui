@@ -20,6 +20,7 @@ import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-life
 
 export type RunDisplay = {
   phase: number;
+  startedAt: number;
   model: string | null;
   effort: string | null;
   responseCheck: Message["responseCheck"];
@@ -38,7 +39,7 @@ export function beginRunPhase(runId: string, key: string, resumed: boolean): num
   }
   const phase = resumed ? ++nextResumePhase : 0;
   streamDisplayContexts.set(runId, {
-    key, display: { phase, model: null, effort: null, responseCheck: null },
+    key, display: { phase, startedAt: Date.now(), model: null, effort: null, responseCheck: null },
   });
   return phase;
 }
@@ -134,7 +135,7 @@ function applyDisplay(
   key: string,
   deps: EngineEventDeps,
   runId: string,
-  change: Partial<Omit<RunDisplay, "phase">>,
+  change: Partial<Omit<RunDisplay, "phase" | "startedAt">>,
 ) {
   const { display } = streamDisplayContext(runId, key);
   const { model, effort, responseCheck } = change;
@@ -346,9 +347,7 @@ export function onMessage(
       };
     }
     const seq = settled.length ? settled[settled.length - 1].seq + 1 : 1;
-    const durationMs = prev.turnStartedAt
-      ? Math.max(0, Date.now() - prev.turnStartedAt)
-      : null;
+    const durationMs = Math.max(0, Date.now() - display.startedAt);
     return {
       bySession: {
         ...s.bySession,

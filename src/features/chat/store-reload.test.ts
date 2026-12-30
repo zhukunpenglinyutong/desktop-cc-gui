@@ -63,7 +63,7 @@ describe("reloadSession renders the edited native history", () => {
     },
   );
 
-  it.each(["same", "edited prompt", "edited reply", "recount"] as const)(
+  it.each(["same", "edited prompt", "edited reply", "recount", "reasoning changed"] as const)(
     "retains measured speed only for an unchanged turn on reload (%s)", async change => {
       const prompt = { ...row(1, "Question"), role: "user" };
       const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
@@ -73,6 +73,7 @@ describe("reloadSession renders the edited native history", () => {
         messages: [
           change === "edited prompt" ? { ...prompt, text: "Another question" } : prompt,
           { ...latest, ...(change === "edited reply" && { text: "Edited" }),
+            ...(change === "reasoning changed" && { usage: { ...billed, reasoning_output_tokens: 4 } }),
             ...(change === "recount" && { usage: { ...billed, output_tokens: 20 } }) },
         ],
       });

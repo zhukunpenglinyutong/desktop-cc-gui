@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn metrics_claude_history_ignores_nested_assistant_usage() {
+    use serde_json::json;
+    let log = [
+        claude_user("question", false),
+        json!({"type":"assistant","message":{"content":"parent","usage":{
+            "input_tokens":10,"output_tokens":8,"cache_read_input_tokens":0
+        }}}),
+        json!({"type":"assistant","parent_tool_use_id":"child","message":{
+            "content":"nested","usage":{"input_tokens":50,"output_tokens":99}
+        }}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let rows = collect_session(log.as_bytes(), &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new()).messages;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].text, "parent");
+    assert_eq!(rows[1].usage.as_ref().unwrap()["output_tokens"], 8);
+}
+
+#[test]
 fn claude_anonymous_equal_responses_bill_once_each_on_the_last_visible_text() {
     use serde_json::json;
     let response = json!({"type":"assistant","message":{"content":"相同🙂","usage":{

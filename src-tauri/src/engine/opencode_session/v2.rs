@@ -106,11 +106,16 @@ fn step_update(
             // Preserve each finished step as a usage boundary, even when
             // OpenCode omits its token report. The consumer uses the empty
             // report to mark timing/output pairs incomplete for this turn.
-            let usage = data
+            let mut usage = data
                 .get("tokens")
                 .filter(|tokens| !tokens.is_null())
                 .map(|tokens| attach_v2_context(normalize_usage(tokens), view, &view.context_windows))
                 .unwrap_or_else(|| json!({}));
+            if let Some(step) = data["stepID"].as_str().or_else(|| data["stepId"].as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                usage["usage_step_id"] = step.into();
+            }
             if usage.get("total_tokens").is_some() {
                 view.last_usage = Some(usage.clone());
             }

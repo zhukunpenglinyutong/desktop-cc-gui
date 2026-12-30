@@ -81,7 +81,7 @@ pub(crate) struct TurnState {
     resolved_denials: HashSet<String>,
     // 主动发送切换运行编号时重建 TurnState，不能沿用上轮的输出和终态。
     saw_any_output: bool,
-    pending_terminal: Option<(String, Value)>,
+    pending_terminal: Option<(String, Value, Option<u64>)>,
     exit_confirmed: bool,
     /// Start of the model-generation window currently open, if any.
     gen_open_since: Option<Instant>,
@@ -171,7 +171,7 @@ impl TurnState {
             && matches!(engine_id, "pi" | "codex")
             && matches!(kind, "done" | "error")
         {
-            self.pending_terminal = Some((kind.to_string(), data));
+            self.pending_terminal = Some((kind.to_string(), data, gen_ms));
             return;
         }
         self.seq += 1;
@@ -228,8 +228,8 @@ impl TurnState {
 
     pub(crate) fn confirm_exit(&mut self, core: &TurnCore) {
         self.exit_confirmed = true;
-        if let Some((kind, data)) = self.pending_terminal.take() {
-            self.push(&core.sink, &core.run_id, &core.engine_id, &kind, data);
+        if let Some((kind, data, gen_ms)) = self.pending_terminal.take() {
+            self.push_meta(&core.sink, &core.run_id, &core.engine_id, &kind, data, gen_ms);
         }
     }
 }

@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn metrics_omp_distinguishes_zero_missing_and_partial_bills() {
+    let (core, _, _) = test_core("omp");
+    let mut state = TurnState::new(None);
+    for bill in [
+        json!({}),
+        json!({"outputTokens":3, "reasoningTokens":1}),
+        json!({"totalTokens":0, "inputTokens":0, "outputTokens":0}),
+    ] {
+        let mut view = TurnView::default();
+        for used in [87, 0] {
+            handle_session_update(&core, &mut state, &mut view, &json!({
+                "update":{"sessionUpdate":"usage_update", "used":used, "size":100}
+            }));
+        }
+        finalize_turn_usage(&core, &mut state, &mut view, &json!({"usage":bill}));
+        let last = view.last_usage.unwrap();
+        assert_eq!(last["context_usage"]["input_tokens"], 0);
+        assert!(last.get("input_tokens").is_none());
+        for field in ["totalTokens", "inputTokens", "outputTokens", "reasoningTokens"] {
+            assert_eq!(last.get(field), bill.get(field));
+        }
+    }
+}
+
+#[tokio::test]
 async fn finalize_turn_usage_preserves_occupancy_separate_from_multi_step_billing() {
     let (core, _registry, emitter) = test_core("omp");
     let mut state = TurnState::new(Some("s-omp".to_string()));
@@ -82,8 +107,10 @@ async fn finalize_turn_usage_falls_back_to_occupancy_when_prompt_usage_absent() 
     );
 
     let last = view.last_usage.as_ref().expect("occupancy fallback");
-    assert_eq!(last["input_tokens"], json!(18_500));
-    assert_eq!(last["total_tokens"], json!(18_500));
+    assert!(last.get("input_tokens").is_none());
+    assert!(last.get("total_tokens").is_none());
+    assert_eq!(last["context_usage"]["input_tokens"], json!(18_500));
+    assert_eq!(last["context_usage"]["total_tokens"], json!(18_500));
     assert_eq!(last["model_context_window"], json!(200_000));
 }
 

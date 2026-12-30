@@ -187,36 +187,16 @@ fn item_events(item: &Value) -> Vec<EngineEvent> {
 /// docs) projected onto the camelCase keys the frontend's usage parser
 /// reads. Absent or shapeless usage yields None.
 pub(crate) fn normalize_exec_usage(usage: Option<&Value>) -> Option<Value> {
-    let usage = usage?;
-    let object = usage.as_object()?;
-    let mut normalized = serde_json::Map::new();
-    let grab = |keys: &[&str]| {
-        keys.iter().find_map(|key| {
-            object
-                .get(*key)
-                .and_then(Value::as_u64)
-        })
-    };
-    if let Some(total) = grab(&["totalTokens", "total"]) {
-        normalized.insert("totalTokens".to_string(), Value::from(total));
+    let raw = usage?;
+    let mut tokens = super::usage::disjoint_usage(raw).unwrap_or_else(|| serde_json::json!({}));
+    for (alias, key) in [("input", "inputTokens"), ("output", "outputTokens"), ("total", "totalTokens")] {
+        if tokens.get(key).is_none() {
+            if let Some(count) = super::usage::token_count(&raw[alias]) {
+                tokens[key] = count.into();
+            }
+        }
     }
-    if let Some(input) = grab(&["inputTokens", "input"]) {
-        normalized.insert("inputTokens".to_string(), Value::from(input));
-    }
-    if let Some(output) = grab(&["outputTokens", "output"]) {
-        normalized.insert("outputTokens".to_string(), Value::from(output));
-    }
-    if let Some(cache_read) = grab(&["cacheRead", "cacheReadTokens", "cachedReadTokens", "cache_read"]) {
-        normalized.insert("cacheRead".to_string(), Value::from(cache_read));
-    }
-    if let Some(cache_write) = grab(&["cacheWrite", "cacheWriteTokens", "cache_write"]) {
-        normalized.insert("cacheWrite".to_string(), Value::from(cache_write));
-    }
-    if normalized.is_empty() {
-        None
-    } else {
-        Some(Value::Object(normalized))
-    }
+    (!tokens.as_object()?.is_empty()).then_some(tokens)
 }
 
 #[cfg(test)]

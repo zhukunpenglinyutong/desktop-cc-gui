@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn metrics_pi_only_times_assistant_responses_and_marks_missing_usage() {
+    use serde_json::json;
+    let mut out = Vec::new();
+    for role in ["user", "toolResult"] {
+        for kind in ["message_start", "message_end"] {
+            let frame = json!({"type":kind,"message":{"role":role,"usage":{"output":99}}});
+            parse_pi_family_line(&frame.to_string(), &mut out);
+        }
+    }
+    assert!(out.is_empty(), "{out:?}");
+    for report in [Value::Null, json!({"output":5})] {
+        let frame = json!({"type":"message_end","message":{
+            "role":"assistant","responseId":"step-a","usage":report
+        }});
+        parse_pi_family_line(&frame.to_string(), &mut out);
+        let [EngineEvent::Usage(data)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(data["usage_step_id"], "step-a");
+        assert_eq!(data.get("output"), report.get("output"));
+        out.clear();
+    }
+}
+
+#[test]
 fn message_start_opens_the_generation_window() {
     let mut out = Vec::new();
     let line = r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#;

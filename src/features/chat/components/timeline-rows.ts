@@ -1,4 +1,4 @@
-import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc/conversation";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
 import { isVisibleAssistantReply } from "../visible-reply";
 

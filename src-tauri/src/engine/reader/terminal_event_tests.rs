@@ -64,6 +64,7 @@ async fn plugin_pi_and_codex_terminals_wait_for_confirmed_exit() {
                 followup: None,
             };
             let mut state = TurnState::new(None);
+            state.gen_ms = 321;
             core.dispatch_event(
                 &mut state,
                 if fail {
@@ -83,6 +84,7 @@ async fn plugin_pi_and_codex_terminals_wait_for_confirmed_exit() {
             let events = collector.0.lock().unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0]["kind"], if fail { "error" } else { "done" });
+            assert_eq!(events[0]["genMs"], 321);
         }
     }
 }

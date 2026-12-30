@@ -14,6 +14,8 @@ export interface ParsedUsage {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** Informational. Codex includes it in output, OpenCode supplies its own total. */
+  reasoning?: number;
   total: number;
   /** Engine-reported window (Codex `model_context_window`). */
   contextWindow?: number;
@@ -25,8 +27,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 const inputKeys = ["input_tokens", "input", "inputTokens"];
 const outputKeys = ["output_tokens", "output", "outputTokens"];
-const readKeys = ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"];
-const writeKeys = ["cache_creation_input_tokens", "cacheWrite", "cache_write_input_tokens", "cacheWriteTokens"];
+const readKeys = ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens", "cachedReadTokens"];
+const writeKeys = ["cache_creation_input_tokens", "cacheWrite", "cache_write_input_tokens", "cacheWriteTokens", "cachedWriteTokens", "cache_write"];
+const reasoningKeys = ["reasoning_tokens", "reasoning_output_tokens", "reasoningTokens", "reasoningOutputTokens"];
+const totalKeys = ["total_tokens", "totalTokens"];
 
 function usageCounters(usage: unknown) {
   const raw = asRecord(usage);
@@ -56,6 +60,12 @@ export function hasReportedCacheRead(usage: unknown): boolean {
 
 export const hasReportedInput = (usage: unknown) => reportedCounter(usage, inputKeys);
 export const hasReportedOutput = (usage: unknown) => reportedCounter(usage, outputKeys);
+
+/** Invalid explicit reads must not be repaired from an older measurement. */
+export function hasCacheReadField(usage: unknown): boolean {
+  const counters = usageCounters(usage);
+  return !!counters && readKeys.some(key => Object.hasOwn(counters, key));
+}
 
 /** Check the original inclusive input before normalization can make an
  * impossible Codex read look like a fully cached prompt. */
@@ -108,6 +118,11 @@ function cacheInsideInput(u: Record<string, unknown>): boolean {
  * keys for pi/omp) into one token breakdown. Returns null when no counter was
  * reported at all, while preserving explicit all-zero reports. */
 export function parseUsage(usage: unknown): ParsedUsage | null {
+  return usageReport(usage)?.counts ?? null;
+}
+
+/** Keep presence distinct from zero through addition and step replacement. */
+export function usageReport(usage: unknown) {
   // Codex token_count info: occupancy is last_token_usage; the sibling
   // total_token_usage is session-billed cumulative and must not fill the bar.
   const u = usageCounters(usage);
@@ -138,25 +153,35 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   const input = inclusive
     ? Math.max(0, reportedInput - cacheRead - cacheWrite)
     : reportedInput;
-  const totalReport = reportedNumber(u, ["total_tokens", "totalTokens"]);
+  const totalReport = reportedNumber(u, totalKeys);
+  const reasoning = reportedNumber(u, reasoningKeys);
   // A report with explicit zero counters is a real terminal snapshot. A
   // window-only payload has none of these fields and remains unparseable so it
   // can refine the gauge without inheriting a previous turn's billing.
   const hasCounter = inputReport.present || outputReport.present || cacheReadReport.present ||
-    cacheWriteReport.present || totalReport.present;
+    cacheWriteReport.present || totalReport.present || reasoning.present;
   if (!hasCounter) return null;
   const total = totalReport.present
     ? totalReport.value
     : input + output + cacheRead + cacheWrite;
   return {
-    input,
-    output,
-    cacheRead,
-    cacheWrite,
-    total,
-    contextWindow: reportedContextWindow(usage),
+    counts: {
+      input, output, cacheRead, cacheWrite, total,
+      ...(reasoning.present && { reasoning: reasoning.value }),
+      contextWindow: reportedContextWindow(usage),
+    },
+    reported: {
+      input: Number(inputReport.present),
+      output: Number(outputReport.present),
+      cacheRead: Number(cacheReadReport.present && !contradictory),
+      cacheWrite: Number(cacheWriteReport.present && !contradictory),
+      reasoning: Number(reasoning.present),
+      total: Number(totalReport.present),
+    },
   };
 }
+
+export type UsageReport = NonNullable<ReturnType<typeof usageReport>>;
 
 /** Extract the dedicated context-occupancy payload when an engine reports
  *  both the turn's billed total and the current window occupancy in one event

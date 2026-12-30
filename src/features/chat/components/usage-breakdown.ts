@@ -17,7 +17,7 @@ export interface UsageBreakdown {
 
 export function usageBreakdown(usage: unknown, maxTokens: number): UsageBreakdown | null {
   const u = parseUsage(usage);
-  if (!u) return null;
+  if (!u || !Number.isFinite(maxTokens) || maxTokens <= 0) return null;
   const parts = [
     { kind: "input" as const, tokens: u.input },
     { kind: "output" as const, tokens: u.output },

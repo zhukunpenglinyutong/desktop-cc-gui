@@ -129,7 +129,7 @@ async fn v2_step_ended_without_tokens_emits_boundary_without_replacing_last_usag
         "once",
     )
     .await;
-    handle_server_event(&core, &mut state, &mut view, &json!({"type":"session.step.ended","data":{"tokens":{"input":100,"output":30,"cache":{"read":10}}}}), &server, "", "once").await;
+    handle_server_event(&core, &mut state, &mut view, &json!({"type":"session.step.ended","data":{"stepID":"a","tokens":{"input":100,"output":30,"cache":{"read":10}}}}), &server, "", "once").await;
     core.sink.flush();
     let events = sink.0.lock().unwrap();
     let usages = events
@@ -138,6 +138,7 @@ async fn v2_step_ended_without_tokens_emits_boundary_without_replacing_last_usag
         .collect::<Vec<_>>();
     assert_eq!(usages.len(), 2);
     assert_eq!(usages[0]["data"], json!({}));
+    assert_eq!(usages[1]["data"]["usage_step_id"], "a");
     assert_eq!(usages[1]["data"]["output_tokens"], 30);
     assert_eq!(usages[1]["data"]["cache_read_input_tokens"], 10);
     assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
