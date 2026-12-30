@@ -112,6 +112,28 @@ describe("Conversation TOC in MessageTimeline", () => {
     expect(panel().querySelector("ol")).toBeNull();
   });
 
+  it("previews and jumps by id when several prompts have the same Chinese and emoji text", () => {
+    const duplicateHistory = messages.map((message) =>
+      message.role === "user" ? { ...message, text: "继续 👩‍💻" } : message,
+    );
+    render(true, duplicateHistory);
+    const second = container.querySelector<HTMLButtonElement>('[data-anchor-id="u-5"]')!;
+    act(() => second.focus());
+    expect(container.querySelector('[role="tooltip"]')?.textContent).toContain("2. 继续 👩‍💻");
+
+    // The tail becomes current during a repaint. The preview stays on the
+    // focused prompt, even though both labels are identical.
+    act(() => { vi.advanceTimersByTime(16); });
+    expect(container.querySelector('[data-anchor-id="u-7"]')?.getAttribute("aria-current")).toBe("location");
+    expect(container.querySelector('[role="tooltip"]')?.textContent).toContain("2. 继续 👩‍💻");
+
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    act(() => { second.dispatchEvent(enter); });
+    expect(enter.defaultPrevented).toBe(true);
+    expect(virtualList.scrollToIndex).toHaveBeenCalledExactlyOnceWith(3, { align: "start", behavior: undefined });
+    expect(container.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
   it("opens on hover, stays open across the pill and card, and closes on exit or Escape", () => {
     render();
     act(() => pointer(trigger(), "pointerover", "mouse"));

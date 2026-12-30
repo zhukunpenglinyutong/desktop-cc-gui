@@ -14,9 +14,11 @@
 //! protocol core ([`Proxy`]) does no I/O so it can be tested directly; the
 //! runner ([`serve`]) owns the pipes and the child process.
 
+mod cache;
+mod runner;
+
+use cache::FileStore;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -24,10 +26,6 @@ use serde_json::{json, value::RawValue, Value};
 /// argv[1] that selects proxy mode (checked before every other MCP mode).
 pub(crate) const FLAG: &str = "--mcp-lazy";
 const INTERNAL_PREFIX: &str = "ccgui-lazy-";
-const START_TIMEOUT: Duration = Duration::from_secs(60);
-const EOF_GRACE: Duration = Duration::from_secs(2);
-const CACHE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// What the last real run answered: the `initialize` result and one result
 /// per discovery list method.
@@ -78,10 +76,18 @@ const METHOD_NOT_FOUND: i64 = -32601;
 
 enum Phase {
     Dormant,
-    Starting { gen: u64, init_id: String, lists: Option<ListFetch> },
-    Ready { gen: u64 },
+    Starting {
+        gen: u64,
+        init_id: String,
+        lists: Option<ListFetch>,
+    },
+    Ready {
+        gen: u64,
+    },
     /// No `initialize` was seen (e.g. a stateless client): forward verbatim.
-    Raw { gen: u64 },
+    Raw {
+        gen: u64,
+    },
 }
 
 struct ListFetch {
@@ -162,7 +168,11 @@ impl<S: CacheStore> Proxy<S> {
             // 2026-07-28 probe: refusing it makes dual-revision clients fall
             // back to the `initialize` handshake this proxy can cache.
             (Some(id), Some("server/discover")) => {
-                vec![Action::ToClient(error_line(&id, -32601, "Method not found"))]
+                vec![Action::ToClient(error_line(
+                    &id,
+                    -32601,
+                    "Method not found",
+                ))]
             }
             (None, Some("notifications/initialized")) => Vec::new(),
             (Some(id), Some(method)) => self.request(id, method, envelope.params, line),
@@ -222,7 +232,11 @@ impl<S: CacheStore> Proxy<S> {
             return vec![Action::Spawn(self.gen), Action::ToChild(line.to_string())];
         }
         if matches!(self.phase, Phase::Dormant) && !has_cursor(params) {
-            if let Some(result) = self.cache.as_ref().and_then(|cache| cache.lists.get(method)) {
+            if let Some(result) = self
+                .cache
+                .as_ref()
+                .and_then(|cache| cache.lists.get(method))
+            {
                 return vec![Action::ToClient(result_line(&id, result))];
             }
         }
@@ -266,8 +280,15 @@ impl<S: CacheStore> Proxy<S> {
             "method": "initialize",
             "params": self.init_params.clone().unwrap_or_else(|| json!({})),
         });
-        self.phase = Phase::Starting { gen: self.gen, init_id, lists: None };
-        vec![Action::Spawn(self.gen), Action::ToChild(request.to_string())]
+        self.phase = Phase::Starting {
+            gen: self.gen,
+            init_id,
+            lists: None,
+        };
+        vec![
+            Action::Spawn(self.gen),
+            Action::ToChild(request.to_string()),
+        ]
     }
 
     pub(crate) fn on_child(&mut self, gen: u64, line: &str) -> Vec<Action> {
@@ -287,7 +308,8 @@ impl<S: CacheStore> Proxy<S> {
         let result = envelope
             .result
             .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok());
-        let not_found = envelope.error.as_ref().and_then(|error| error.code) == Some(METHOD_NOT_FOUND);
+        let not_found =
+            envelope.error.as_ref().and_then(|error| error.code) == Some(METHOD_NOT_FOUND);
         if let (Some(Value::String(internal)), None) = (&id, &envelope.method) {
             if internal.starts_with(INTERNAL_PREFIX) {
                 return self.internal_response(internal.clone(), result, not_found);
@@ -313,7 +335,12 @@ impl<S: CacheStore> Proxy<S> {
         }
     }
 
-    fn internal_response(&mut self, id: String, result: Option<Value>, not_found: bool) -> Vec<Action> {
+    fn internal_response(
+        &mut self,
+        id: String,
+        result: Option<Value>,
+        not_found: bool,
+    ) -> Vec<Action> {
         if let Some(method) = self.refresh.remove(&id) {
             if let (Some(result), Some(cache)) = (result, self.cache.as_mut()) {
                 cache.lists.insert(method, result);
@@ -321,7 +348,12 @@ impl<S: CacheStore> Proxy<S> {
             }
             return Vec::new();
         }
-        let Phase::Starting { gen, init_id, lists } = &mut self.phase else {
+        let Phase::Starting {
+            gen,
+            init_id,
+            lists,
+        } = &mut self.phase
+        else {
             return Vec::new();
         };
         let gen = *gen;
@@ -346,7 +378,11 @@ impl<S: CacheStore> Proxy<S> {
             let Phase::Starting { lists, .. } = &mut self.phase else {
                 unreachable!("phase checked above");
             };
-            *lists = Some(ListFetch { waiting, results: BTreeMap::new(), complete: true });
+            *lists = Some(ListFetch {
+                waiting,
+                results: BTreeMap::new(),
+                complete: true,
+            });
             if lists.as_ref().is_some_and(|fetch| fetch.waiting.is_empty()) {
                 out.extend(self.finish_start(gen));
             }
@@ -376,8 +412,9 @@ impl<S: CacheStore> Proxy<S> {
     }
 
     fn finish_start(&mut self, gen: u64) -> Vec<Action> {
-        let Phase::Starting { lists: Some(fetch), .. } =
-            std::mem::replace(&mut self.phase, Phase::Ready { gen })
+        let Phase::Starting {
+            lists: Some(fetch), ..
+        } = std::mem::replace(&mut self.phase, Phase::Ready { gen })
         else {
             return Vec::new();
         };
@@ -387,7 +424,10 @@ impl<S: CacheStore> Proxy<S> {
             out.push(Action::ToClient(result_line(&id, &init_result)));
         }
         if fetch.complete {
-            let fresh = Cache { initialize: init_result, lists: fetch.results };
+            let fresh = Cache {
+                initialize: init_result,
+                lists: fetch.results,
+            };
             if let Some(old) = &self.cache {
                 for notice in changed_notices(old, &fresh) {
                     out.push(Action::ToClient(
@@ -422,7 +462,11 @@ impl<S: CacheStore> Proxy<S> {
         for line in std::mem::take(&mut self.queue) {
             if let Ok(envelope) = serde_json::from_str::<Envelope>(&line) {
                 if let (Some(id), Some(_)) = (envelope.id, envelope.method) {
-                    out.push(Action::ToClient(error_line(&raw_to_value(id), -32603, message)));
+                    out.push(Action::ToClient(error_line(
+                        &raw_to_value(id),
+                        -32603,
+                        message,
+                    )));
                 }
             }
         }
@@ -528,52 +572,6 @@ pub(crate) fn wrap(command: &str, args: &[String]) -> Result<(String, Vec<String
     Ok((exe.to_string_lossy().into_owned(), wrapped))
 }
 
-struct FileStore {
-    dir: PathBuf,
-    command: Vec<String>,
-    cwd: String,
-}
-
-impl FileStore {
-    fn path(&self, protocol_version: &str) -> PathBuf {
-        use sha2::{Digest, Sha256};
-        let mut parts = self.command.clone();
-        parts.push(self.cwd.clone());
-        parts.push(protocol_version.to_string());
-        let digest = Sha256::digest(parts.join("\0").as_bytes());
-        self.dir.join(format!("{digest:x}.json"))
-    }
-}
-
-impl CacheStore for FileStore {
-    fn load(&self, protocol_version: &str) -> Option<Cache> {
-        let path = self.path(protocol_version);
-        let age = std::fs::metadata(&path).ok()?.modified().ok()?.elapsed().ok()?;
-        if age > CACHE_MAX_AGE {
-            return None;
-        }
-        let cache: Cache = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
-        let complete = list_methods(&cache.initialize)
-            .into_iter()
-            .all(|method| cache.lists.contains_key(method));
-        (cache.initialize.is_object() && complete).then_some(cache)
-    }
-
-    fn save(&self, protocol_version: &str, cache: &Cache) {
-        let path = self.path(protocol_version);
-        let write = || -> std::io::Result<()> {
-            std::fs::create_dir_all(&self.dir)?;
-            let bytes = serde_json::to_vec(cache).map_err(std::io::Error::other)?;
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&temp, bytes)?;
-            std::fs::rename(&temp, &path)
-        };
-        if let Err(error) = write() {
-            eprintln!("[mcp-lazy] cache write failed: {error}");
-        }
-    }
-}
-
 /// Entry point for `--mcp-lazy -- <command> <args…>` (argv after the flag).
 pub(crate) fn serve(args: Vec<String>) -> Result<(), String> {
     let command = match args.split_first() {
@@ -594,246 +592,6 @@ pub(crate) fn serve(args: Vec<String>) -> Result<(), String> {
         .build()
         .map_err(|e| format!("start runtime: {e}"))?;
     runtime.block_on(runner::run(Proxy::new(store), command))
-}
-
-mod runner {
-    use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::process::{Child, ChildStdin};
-    use tokio::sync::mpsc;
-
-    enum Event {
-        Client(String),
-        ClientEof,
-        Child(u64, String),
-        ChildExit(u64),
-    }
-
-    struct Live {
-        gen: u64,
-        child: Child,
-        stdin: Option<ChildStdin>,
-        #[cfg(windows)]
-        _job: Option<std::sync::Arc<crate::engine::job::KillOnCloseJob>>,
-    }
-
-    pub(super) async fn run<S: CacheStore>(
-        mut proxy: Proxy<S>,
-        command: Vec<String>,
-    ) -> Result<(), String> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Event>();
-        let client_tx = tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(tokio::io::stdin());
-            while let Some(line) = read_line(&mut reader).await {
-                if client_tx.send(Event::Client(line)).is_err() {
-                    return;
-                }
-            }
-            let _ = client_tx.send(Event::ClientEof);
-        });
-        let mut stdout = tokio::io::stdout();
-        let mut live: Option<Live> = None;
-        let mut start_deadline: Option<(u64, tokio::time::Instant)> = None;
-        let mut shutdown: Option<tokio::time::Instant> = None;
-        loop {
-            let deadline = match (start_deadline, shutdown) {
-                (Some((_, a)), Some(b)) => Some(a.min(b)),
-                (Some((_, a)), None) => Some(a),
-                (None, b) => b,
-            };
-            let event = tokio::select! {
-                event = rx.recv() => event,
-                _ = sleep_until(deadline) => None,
-            };
-            let actions = match event {
-                Some(Event::Client(line)) => proxy.on_client(&line),
-                Some(Event::ClientEof) => {
-                    if let Some(live) = live.as_mut() {
-                        live.stdin = None;
-                    }
-                    if live.is_none() || !proxy.has_pending() {
-                        break;
-                    }
-                    shutdown = Some(tokio::time::Instant::now() + EOF_GRACE);
-                    Vec::new()
-                }
-                Some(Event::Child(gen, line)) => proxy.on_child(gen, &line),
-                Some(Event::ChildExit(gen)) => {
-                    if live.as_ref().is_some_and(|live| live.gen == gen) {
-                        live = None;
-                    }
-                    let actions = proxy.on_child_exit(gen);
-                    if shutdown.is_some() {
-                        break;
-                    }
-                    actions
-                }
-                None => {
-                    let now = tokio::time::Instant::now();
-                    if shutdown.is_some_and(|at| at <= now) {
-                        break;
-                    }
-                    match start_deadline.take() {
-                        Some((gen, at)) if at <= now => proxy.on_start_timeout(gen),
-                        other => {
-                            start_deadline = other;
-                            Vec::new()
-                        }
-                    }
-                }
-            };
-            for action in actions {
-                match action {
-                    Action::ToClient(line) => {
-                        if write_line(&mut stdout, &line).await.is_err() {
-                            close_gracefully(&mut live).await;
-                            return Ok(());
-                        }
-                    }
-                    Action::ToChild(line) => {
-                        if let Some(stdin) = live.as_mut().and_then(|live| live.stdin.as_mut()) {
-                            let _ = write_line(stdin, &line).await;
-                        }
-                    }
-                    Action::Spawn(gen) => {
-                        kill(&mut live).await;
-                        match spawn(&command, gen, tx.clone()) {
-                            Ok(next) => {
-                                live = Some(next);
-                                start_deadline = Some((gen, tokio::time::Instant::now() + START_TIMEOUT));
-                            }
-                            Err(error) => {
-                                eprintln!("[mcp-lazy] {error}");
-                                let _ = tx.send(Event::ChildExit(gen));
-                            }
-                        }
-                    }
-                    Action::Kill => kill(&mut live).await,
-                    Action::Exit => {
-                        kill(&mut live).await;
-                        return Ok(());
-                    }
-                }
-            }
-            if let Some((gen, _)) = start_deadline {
-                if !proxy.is_starting(gen) {
-                    start_deadline = None;
-                }
-            }
-        }
-        close_gracefully(&mut live).await;
-        Ok(())
-    }
-
-    async fn sleep_until(deadline: Option<tokio::time::Instant>) {
-        match deadline {
-            Some(at) => tokio::time::sleep_until(at).await,
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn read_line<R: tokio::io::AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Option<String> {
-        loop {
-            let mut bytes = Vec::new();
-            let read = reader.read_until(b'\n', &mut bytes).await.ok()?;
-            if read == 0 {
-                return None;
-            }
-            while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-                bytes.pop();
-            }
-            if bytes.is_empty() || bytes.len() > MAX_LINE_BYTES {
-                continue;
-            }
-            match String::from_utf8(bytes) {
-                Ok(line) => return Some(line),
-                Err(_) => eprintln!("[mcp-lazy] dropped a non-UTF-8 line"),
-            }
-        }
-    }
-
-    async fn write_line<W: tokio::io::AsyncWrite + Unpin>(writer: &mut W, line: &str) -> std::io::Result<()> {
-        writer.write_all(line.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await
-    }
-
-    fn spawn(command: &[String], gen: u64, tx: mpsc::UnboundedSender<Event>) -> Result<Live, String> {
-        let (program, args) = command.split_first().ok_or("empty command")?;
-        let mut cmd = launch_command(program);
-        cmd.args(args)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        crate::engine::hide_console(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| format!("start {program}: {e}"))?;
-        #[cfg(windows)]
-        let job = crate::engine::job::assign_kill_on_close(&child);
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().ok_or("child stdout missing")?;
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout);
-            while let Some(line) = read_line(&mut reader).await {
-                if tx.send(Event::Child(gen, line)).is_err() {
-                    return;
-                }
-            }
-            let _ = tx.send(Event::ChildExit(gen));
-        });
-        Ok(Live {
-            gen,
-            child,
-            stdin,
-            #[cfg(windows)]
-            _job: job,
-        })
-    }
-
-    /// `npx` and friends ship as `.cmd` shims that CreateProcess cannot run
-    /// by bare name; resolve through PATH/PATHEXT and wrap like the engines do.
-    fn launch_command(program: &str) -> tokio::process::Command {
-        #[cfg(windows)]
-        {
-            if let Ok(path) = which::which(program) {
-                return crate::engine::command_for_binary(&path.to_string_lossy());
-            }
-        }
-        tokio::process::Command::new(program)
-    }
-
-    /// 会话结束：按 MCP stdio 的关闭顺序先关 stdin、等 server 自己收尾退出，
-    /// Unix 上再给一次 SIGTERM，仍不退才强制结束（[`kill`]）。启动失败 /
-    /// 超时那种 server 不需要收尾，直接 [`kill`]。
-    async fn close_gracefully(live: &mut Option<Live>) {
-        if let Some(current) = live.as_mut() {
-            current.stdin = None;
-            let exited = tokio::time::timeout(EOF_GRACE, current.child.wait()).await.is_ok();
-            #[cfg(unix)]
-            if !exited {
-                // wait() 未返回 = 进程还没被回收，pid 仍属于它。
-                if let Some(pid) = current.child.id() {
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                    }
-                    let _ = tokio::time::timeout(Duration::from_secs(1), current.child.wait()).await;
-                }
-            }
-            #[cfg(not(unix))]
-            let _ = exited;
-        }
-        kill(live).await;
-    }
-
-    async fn kill(live: &mut Option<Live>) {
-        if let Some(mut live) = live.take() {
-            live.stdin = None;
-            let _ = live.child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(3), live.child.wait()).await;
-        }
-    }
 }
 
 #[cfg(test)]

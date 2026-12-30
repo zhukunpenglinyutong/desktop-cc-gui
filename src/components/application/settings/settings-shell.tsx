@@ -1,37 +1,15 @@
 "use client";
 
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ComponentType,
-  type ReactNode,
-} from "react";
-import { useTranslation } from "react-i18next";
-import X from "lucide-react/dist/esm/icons/x";
-import ArrowLeft from "lucide-react/dist/esm/icons/arrow-left";
-import Search from "lucide-react/dist/esm/icons/search";
-import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
-import { SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
-import {
-  WorkspaceSortableList,
-  type RepoDragChrome,
-} from "@/components/application/ai-chat/workspace-sortable-list";
-import { Input } from "@/components/base/input/input";
-import { SettingsAnchorFlashProvider } from "./settings-rows";
-import { WindowControls } from "@/components/application/window-controls";
+import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { IS_MAC } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useBrowserOcclusion } from "@/features/browser/occlusion";
-import { isImeKey, useImeComposition } from "@/hooks/use-ime-composition";
-import {
-  matchSettingsSearch,
-  type SettingsSearchEntry,
-  type SettingsSearchHit,
-} from "@/features/settings/settings-search";
+import { isImeKey } from "@/hooks/use-ime-composition";
+import type { SettingsSearchEntry, SettingsSearchHit } from "@/features/settings/settings-search";
+import { SettingsContent, type AnchorRequest } from "./settings-content";
+import { SettingsRail } from "./settings-rail";
+import { useSettingsSearch } from "./settings-rail-search";
 
 /**
  * The app-wide fullscreen settings page, opened on the /settings route from
@@ -90,41 +68,6 @@ type IconComponent = ComponentType<{
   className?: string;
   "aria-hidden"?: boolean | "true" | "false";
 }>;
-
-/** One rail row recipe: back row, nav item and sortable row render from it,
- *  so icon and label columns stay aligned (the collapsible heading copies the
- *  same metrics). */
-const RAIL_ROW = "flex items-center gap-1.5 rounded-lg p-1.5 text-left";
-
-/** Reading column shared by the content title row and every page body:
- *  centered in the pane so wide windows keep rows compact (label left,
- *  control right) instead of stretching them edge to edge. */
-const CONTENT_COLUMN = "mx-auto w-full max-w-[720px]";
-
-/** Wider reading column for pages whose body is a row of equal cards with a
- *  label + control header each (远程访问 › 外网访问). At 720 the three cards get
- *  234px and the widest header ("部署中转" / "Deploy relay" + its two buttons)
- *  needs ~248 / ~284, so the label wrapped onto a second line. */
-const WIDE_CONTENT_COLUMN = "mx-auto w-full max-w-[880px]";
-
-/** Pages that read wider than the default column. */
-const WIDE_PAGES: Record<string, true> = { webAccess: true };
-
-/** Search-hit reveal: how long the target row keeps its ring once it is on
- *  screen, and how long the shell waits for a page to paint it — 通用 only
- *  renders its rows after its settings read lands, so a click usually reveals
- *  a row that does not exist yet. */
-const ANCHOR_FLASH_MS = 1200;
-const ANCHOR_WAIT_MS = 3000;
-
-/** Reveal scroll: jump in place when the user asked for reduced motion. */
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
-}
 
 /** Default for a shell that was handed no index (tests, future pages). */
 const NO_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [];
@@ -188,684 +131,7 @@ export interface SettingsShellProps {
   searchEntries?: readonly SettingsSearchEntry[];
 }
 
-/** One page's search hits, rendered as a rail group: the page title is the
- *  heading and every hit a two-line row (label over its card heading), so the
- *  result reads as the path 通用 › 桌面宠物 › 显示桌面宠物. */
-interface SearchResultGroup {
-  page: string;
-  title: string;
-  icon?: IconComponent;
-  hits: SettingsSearchHit[];
-}
-
-/** Plain rail row: icon + label in one select button (unchanged recipe). */
-function NavButton({
-  item,
-  selected,
-  onSelect,
-}: {
-  item: SettingsNavItem;
-  selected: boolean;
-  onSelect: (key: string) => void;
-}) {
-  return (
-    <button
-      type="button"
-      aria-current={selected ? "page" : undefined}
-      onClick={() => onSelect(item.key)}
-      className={cx(
-        RAIL_ROW,
-        "w-auto shrink-0 cursor-pointer md:w-full",
-        "outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-        selected
-          ? "bg-background-secondary-hover"
-          : "hover:bg-background-secondary-hover/60",
-      )}
-    >
-      <span
-        className={cx("flex shrink-0", item.disabled && "opacity-50 grayscale")}
-      >
-        <item.icon
-          className="size-4 text-foreground-icon-primary"
-          aria-hidden
-        />
-      </span>
-      <span
-        className={cx(
-          "truncate text-body-regular",
-          item.disabled ? "text-text-tertiary" : "text-text-primary",
-        )}
-      >
-        {item.label}
-      </span>
-    </button>
-  );
-}
-
-/** One search hit: the row label over the card heading it sits under (the page
- *  name is the group heading above), so the result reads as a path. */
-function SearchHitRow({
-  hit,
-  icon: Icon,
-  onSelect,
-}: {
-  hit: SettingsSearchHit;
-  icon?: IconComponent;
-  onSelect: (hit: SettingsSearchHit) => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(hit)}
-      className={cx(
-        "flex w-auto shrink-0 cursor-pointer items-start gap-1.5 rounded-lg p-1.5 text-left md:w-full",
-        "outline-none transition-colors duration-150 ease hover:bg-background-secondary-hover/60 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-      )}
-    >
-      <span className="flex shrink-0 pt-0.5">
-        {Icon && (
-          <Icon className="size-4 text-foreground-icon-primary" aria-hidden />
-        )}
-      </span>
-      <span className="flex min-w-0 flex-col">
-        <span className="truncate text-body-regular text-text-primary">
-          {hit.label}
-        </span>
-        <span className="truncate text-body-2-regular text-text-tertiary">
-          {hit.section}
-        </span>
-      </span>
-    </button>
-  );
-}
-
-/**
- * Drag-sortable rail group (WorkspaceSortableList, same grip pattern as the
- * CLI channel rows): the item icon is the grip. Two sibling buttons — a
- * nested grip inside the select button would be invalid HTML. The grip only
- * exists on the md+ vertical rail; the horizontal mobile rail keeps a
- * static icon because the reorder axis is vertical.
- */
-function SortableNavItems({
-  group,
-  page,
-  collapsed = false,
-  onSelect,
-}: {
-  group: SettingsNavGroup;
-  page: string;
-  /** Folded on the md+ rail; the mobile rail keeps the list either way. */
-  collapsed?: boolean;
-  onSelect: (key: string) => void;
-}) {
-  const sortableItems = useMemo(
-    () => group.items.map((item) => ({ id: item.key, item })),
-    [group.items],
-  );
-  return (
-    <WorkspaceSortableList
-      items={sortableItems}
-      onReorder={(orderedKeys) => group.onReorderItems?.(orderedKeys)}
-      className={cx(
-        "flex w-auto flex-row gap-1 md:w-full md:flex-col md:gap-0",
-        collapsed && "md:hidden",
-      )}
-      renderItem={({ item }, drag: RepoDragChrome | null) => {
-        const selected = item.key === page;
-        if (!drag?.dragHandleProps) {
-          return (
-            <NavButton item={item} selected={selected} onSelect={onSelect} />
-          );
-        }
-        return (
-          <div
-            className={cx(
-              RAIL_ROW,
-              "w-full transition-colors duration-150 ease",
-              selected
-                ? "bg-background-secondary-hover"
-                : "hover:bg-background-secondary-hover/60",
-            )}
-          >
-            <button
-              type="button"
-              aria-label={group.dragHandleLabel}
-              title={group.dragHandleLabel}
-              {...drag.dragHandleProps}
-              onClick={(event) => event.stopPropagation()}
-              className={cx(
-                "hidden shrink-0 cursor-grab touch-none md:flex",
-                "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-              )}
-            >
-              <item.icon
-                className="size-4 shrink-0 text-foreground-icon-primary"
-                aria-hidden
-              />
-            </button>
-            <button
-              type="button"
-              aria-current={selected ? "page" : undefined}
-              onClick={() => onSelect(item.key)}
-              className={cx(
-                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-2lg text-left md:gap-2",
-                "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-              )}
-            >
-              <item.icon
-                className="size-4 shrink-0 text-foreground-icon-primary md:hidden"
-                aria-hidden
-              />
-              <span className="truncate text-body-regular text-text-primary">
-                {item.label}
-              </span>
-            </button>
-          </div>
-        );
-      }}
-    />
-  );
-}
-
-/** Expanded state for one rail group: explicit user fold state wins, then
- *  the group default, then "the current page lives here" (so a deep link
- *  never lands in a folded group). A persisted (controlled) fold yields to
- *  the current page too, since it outlives the deep-link remount that
- *  clears `expandedGroups`. An active search expands everything. */
-function isRailGroupExpanded(
-  group: SettingsNavGroup,
-  groupKey: string,
-  page: string,
-  searching: boolean,
-  expandedGroups: Record<string, boolean>,
-): boolean {
-  if (!group.collapsible || searching) return true;
-  const explicit = expandedGroups[groupKey];
-  if (explicit !== undefined) return explicit;
-  if (group.expanded !== undefined) {
-    return group.expanded || group.items.some((item) => item.key === page);
-  }
-  if (group.defaultExpanded) return true;
-  return group.items.some((item) => item.key === page);
-}
-
-/** One rail section: heading (static or fold toggle) plus item list. */
-function RailGroupSection({
-  group,
-  groupIndex,
-  page,
-  searching,
-  expandedGroups,
-  onToggleGroup,
-  onSelect,
-}: {
-  group: SettingsNavGroup;
-  groupIndex: number;
-  page: string;
-  searching: boolean;
-  expandedGroups: Record<string, boolean>;
-  onToggleGroup: (key: string, nextExpanded: boolean) => void;
-  onSelect: (key: string) => void;
-}) {
-  const groupKey = group.id ?? group.label ?? String(groupIndex);
-  // Folded is the default for a collapsible group; an active search opens
-  // matches so none stay hidden behind a chevron. A page reached inside a
-  // folded group (deep link, probe landing later) unfolds that group —
-  // unless the user folded it by hand, which stores an explicit `false`.
-  const expanded = isRailGroupExpanded(group, groupKey, page, searching, expandedGroups);
-  return (
-    <div
-      className={cx(
-        "flex w-auto shrink-0 flex-row gap-1.5 pt-1 md:w-full md:flex-col md:gap-1",
-        // Pull a nested bucket 12px up into the gap above it; index 0 keeps
-        // the container's own edge (a search can promote a bucket to the
-        // first visible row).
-        group.nested && groupIndex > 0 && "md:-mt-3",
-      )}
-    >
-      {/* Section heading (Codex style): muted label on the rail's left
-          inset, aligned with a static heading. A collapsible group turns
-          the heading row into a toggle whose chevron trails the label; the
-          rest stay static. */}
-      {group.label &&
-        (group.collapsible ? (
-          <button
-            type="button"
-            aria-expanded={expanded}
-            onClick={() => {
-              if (searching && group.onExpandedChange) return;
-              onToggleGroup(groupKey, !expanded);
-              group.onExpandedChange?.(!expanded);
-            }}
-            className={cx(
-              "hidden w-auto shrink-0 cursor-pointer items-center gap-1.5 rounded-lg p-1.5 text-left md:flex md:w-full",
-              "outline-none transition-colors duration-150 ease hover:bg-background-secondary-hover/60 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-            )}
-          >
-            <span className="min-w-0 flex-1 truncate text-body-regular text-text-tertiary">
-              {group.label}
-            </span>
-            <ChevronRight
-              className={cx(
-                "size-4 shrink-0 text-foreground-icon-secondary transition-transform duration-150 ease",
-                expanded && "rotate-90",
-              )}
-              aria-hidden
-            />
-          </button>
-        ) : (
-          <span className="hidden truncate pl-1.5 text-body-regular text-text-tertiary md:block">
-            {group.label}
-          </span>
-        ))}
-      {group.onExpandedChange ? (
-        <>
-          <div className="flex flex-row gap-1 md:hidden">
-            {group.items.map((item) => (
-              <NavButton key={item.key} item={item} selected={item.key === page} onSelect={onSelect} />
-            ))}
-          </div>
-          <div className="hidden md:block" data-settings-plugin-items>
-            <SidebarDisclosure expanded={expanded} keepMounted>
-              {group.onReorderItems && !searching ? (
-                <SortableNavItems group={group} page={page} onSelect={onSelect} />
-              ) : group.items.map((item) => (
-                <NavButton key={item.key} item={item} selected={item.key === page} onSelect={onSelect} />
-              ))}
-            </SidebarDisclosure>
-          </div>
-        </>
-      ) : group.onReorderItems && !searching ? (
-        <SortableNavItems
-          group={group}
-          page={page}
-          collapsed={!expanded}
-          onSelect={onSelect}
-        />
-      ) : (
-        <div
-          className={cx(
-            "flex w-auto flex-row gap-1 md:w-full md:flex-col md:gap-0",
-            !expanded && "md:hidden",
-          )}
-        >
-          {group.items.map((item) => (
-            <NavButton
-              key={item.key}
-              item={item}
-              selected={item.key === page}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** The rail: drag strip, back/search header, then the scrollable group
- *  list with its progressive top fade. */
-function SettingsRail({
-  ariaLabel,
-  customControls,
-  trafficLightInset,
-  query,
-  onQueryChange,
-  onClose,
-  searching,
-  visibleGroups,
-  resultGroups,
-  page,
-  expandedGroups,
-  onToggleGroup,
-  onSelect,
-  onSelectHit,
-  railScrolled,
-  onRailScrolled,
-}: {
-  ariaLabel: string;
-  customControls: boolean;
-  trafficLightInset: boolean;
-  query: string;
-  onQueryChange: (value: string) => void;
-  onClose: () => void;
-  searching: boolean;
-  visibleGroups: SettingsNavGroup[];
-  /** Rows inside the pages that the query matched, grouped by page. */
-  resultGroups: SearchResultGroup[];
-  page: string;
-  expandedGroups: Record<string, boolean>;
-  onToggleGroup: (key: string, nextExpanded: boolean) => void;
-  onSelect: (key: string) => void;
-  onSelectHit: (hit: SettingsSearchHit) => void;
-  railScrolled: boolean;
-  onRailScrolled: (scrolled: boolean) => void;
-}) {
-  const { t } = useTranslation();
-  const { ownsKey, inputProps } = useImeComposition();
-  /** Enter opens the top result: the label lane and the hit lane both put
-   *  their best match first, the hit lane because it leads the rail. */
-  const firstHit = resultGroups[0]?.hits[0] ?? null;
-  return (
-    <nav
-      aria-label={ariaLabel}
-      className="flex w-full shrink-0 flex-row gap-5 overflow-x-auto border-b border-separator-border bg-background-secondary-default p-2.5 md:w-[300px] md:flex-col md:gap-5 md:overflow-x-visible md:border-r md:border-b-0"
-    >
-      {/* Window drag strip reaching the overlay titlebar (same recipe as
-          SidebarDragStrip): clears the floating macOS traffic lights so
-          back/search don't sit under them, and drags the window from
-          blank spots — Tauri toggles maximize on double-click. */}
-      <div
-        data-tauri-drag-region="deep"
-        className={cx(
-          "hidden w-full shrink-0 items-center md:flex md:-mb-3",
-          trafficLightInset ? "h-6.25" : "h-3",
-        )}
-      >
-        {customControls && <WindowControls className="pl-2" />}
-      </div>
-      {/* Back + search — vertical rail only; mobile closes via the X. */}
-      <div className="hidden md:flex md:w-full md:shrink-0 md:flex-col md:gap-1.5">
-        <button
-          type="button"
-          onClick={onClose}
-          className={cx(
-            RAIL_ROW,
-            "w-full cursor-pointer",
-            "outline-none transition-colors duration-150 ease hover:bg-background-secondary-hover/60 focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          )}
-        >
-          <ArrowLeft
-            className="size-4 shrink-0 text-foreground-icon-secondary"
-            aria-hidden
-          />
-          <span className="truncate text-body-regular text-text-secondary">
-            {t("settings.backToApp")}
-          </span>
-        </button>
-        <Input
-          {...inputProps}
-          aria-label={t("common.search")}
-          placeholder={t("settings.searchPlaceholder")}
-          value={query}
-          onChange={onQueryChange}
-          onKeyDown={(event) => {
-            if (ownsKey(event.nativeEvent)) return;
-            if (event.key === "Enter" && firstHit) {
-              event.preventDefault();
-              onSelectHit(firstHit);
-              return;
-            }
-            if (event.key === "Escape") {
-              // The react-aria input stops keydown propagation, so
-              // Escape can't fall through to the window close listener —
-              // clear a query first, close the page when the box is empty.
-              if (query) onQueryChange("");
-              else onClose();
-            }
-          }}
-          leadingIcon={Search}
-          size="small"
-          /* Codex-style field: white fill with a 1px hairline (the shell's
-             idle ring is transparent; the inset shadow supplies the
-             border without fighting hover/focus ring colors). The fill
-             needs `!` — the shell's own bg utility is emitted later in
-             the stylesheet and would win otherwise. */
-          fieldClassName="bg-background-primary-default! shadow-[inset_0_0_0_1px_var(--color-separator-border)]"
-        />
-      </div>
-
-      {/* Group list — the rail's only scroll region on md+, so rows never
-          slide under the floating traffic lights and back/search stay
-          fixed. `contents` on mobile keeps the groups as direct flex
-          children of the horizontal-scrolling nav (unchanged recipe). */}
-      <div className="contents md:relative md:min-h-0 md:flex-1">
-        <div
-          className="scrollbar-none contents md:flex md:h-full md:w-full md:flex-col md:gap-5 md:overflow-y-auto"
-          onScroll={(e) => onRailScrolled(e.currentTarget.scrollTop > 0)}
-        >
-          {searching && visibleGroups.length === 0 && resultGroups.length === 0 ? (
-            <span className="hidden px-1.5 text-body-2-medium text-text-tertiary md:block">
-              {t("settings.searchEmpty")}
-            </span>
-          ) : (
-            <>
-              {/* 命中行（页面内部的行）：组标题是页面名，行内两行是「行标签 +
-                  所在卡片」，连起来读就是路径 通用 › 桌面宠物 › 显示桌面宠物。 */}
-              {resultGroups.map((group) => (
-                <div
-                  key={group.page}
-                  className="flex w-auto shrink-0 flex-row gap-1.5 pt-1 md:w-full md:flex-col md:gap-1"
-                >
-                  <span className="hidden truncate pl-1.5 text-body-regular text-text-tertiary md:block">
-                    {group.title}
-                  </span>
-                  <div className="flex w-auto flex-row gap-1 md:w-full md:flex-col md:gap-0">
-                    {group.hits.map((hit) => (
-                      <SearchHitRow
-                        key={hit.entry.anchor}
-                        hit={hit}
-                        icon={group.icon}
-                        onSelect={onSelectHit}
-                      />
-                    ))}
-                  </div>
-                </div>
-              ))}
-              {/* 页面标题 lane：消息查询命中页名时仍按原来的分组列出行。 */}
-              {visibleGroups.map((group, groupIndex) => (
-                <RailGroupSection
-                  key={group.id ?? group.label ?? groupIndex}
-                  group={group}
-                  groupIndex={groupIndex}
-                  page={page}
-                  searching={searching}
-                  expandedGroups={expandedGroups}
-                  onToggleGroup={onToggleGroup}
-                  onSelect={onSelect}
-                />
-              ))}
-            </>
-          )}
-        </div>
-        {/* Progressive top fade (same recipe as the content pane): rows
-            dissolve under the fixed header instead of hard-cutting. */}
-        <div
-          aria-hidden
-          className={cx(
-            "pointer-events-none absolute inset-x-0 top-0 hidden h-8 bg-linear-to-b from-background-secondary-default to-transparent md:block",
-            "transition-opacity duration-200 ease-out",
-            railScrolled ? "opacity-100" : "opacity-0",
-          )}
-        />
-      </div>
-    </nav>
-  );
-}
-
-/** The content pane: fixed title row (doubling as a window drag region) and
- *  the scrollable page body on the shared reading column. */
-function SettingsContent({
-  ariaLabel,
-  page,
-  titles,
-  renderHeaderActions,
-  renderPage,
-  anchorRequest,
-  contentScrolled,
-  onContentScrolled,
-  onClose,
-}: {
-  ariaLabel: string;
-  page: string;
-  titles: Record<string, string>;
-  renderHeaderActions?: (key: string) => ReactNode;
-  renderPage: (key: string) => ReactNode;
-  /** Search hit to reveal: object identity is the request token, so choosing
-   *  the same hit twice scrolls (and flashes) again. */
-  anchorRequest: { anchor: string; activatorAnchor?: string } | null;
-  contentScrolled: boolean;
-  onContentScrolled: (scrolled: boolean) => void;
-  onClose: () => void;
-}) {
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  /** Whether the request's anchor is currently flashing. A transient
-   *  timer-driven flag, not a copy of the anchor prop: the anchor itself is
-   *  read from `anchorRequest` when rendering the provider, so no prop value
-   *  is stored and nothing survives a request change. */
-  const [flashOn, setFlashOn] = useState(false);
-
-  useEffect(() => {
-    const request = anchorRequest;
-    if (!request) return;
-    const container = bodyRef.current;
-    if (!container) return;
-    const { anchor } = request;
-    setFlashOn(false);
-    let activated = false;
-    let flashTimer: number | undefined;
-    let waitTimer: number | undefined;
-    let observer: MutationObserver | undefined;
-    const find = (target: string) =>
-      container.querySelector<HTMLElement>(
-        `[data-setting-anchor="${target}"]`,
-      );
-    const reveal = () => {
-      // Open the declared activator once — a pane tab or a collapsed card the
-      // row lives behind. It may be the target itself (a settings-page tab the
-      // hit names): selecting it is what makes that landing meaningful. A tab
-      // that already reports itself selected is never clicked again (that
-      // would close it).
-      const opener = request.activatorAnchor
-        ? find(request.activatorAnchor)
-        : null;
-      const alreadyOpen = (el: HTMLElement) =>
-        el.getAttribute("aria-pressed") === "true" ||
-        el.getAttribute("aria-expanded") === "true";
-      if (opener && !activated && !alreadyOpen(opener)) {
-        activated = true;
-        opener.click();
-      }
-      const target = find(anchor);
-      if (!target) return false;
-      target.scrollIntoView?.({
-        block: "center",
-        behavior: prefersReducedMotion() ? "auto" : "smooth",
-      });
-      setFlashOn(true);
-      flashTimer = window.setTimeout(
-        () => setFlashOn(false),
-        ANCHOR_FLASH_MS,
-      );
-      return true;
-    };
-    if (!reveal()) {
-      // The page is still loading its data (通用 paints its rows once the
-      // settings read lands): wait for the row to mount, reveal it once, and
-      // give up on a page that never renders the anchor.
-      observer = new MutationObserver(() => {
-        if (reveal()) observer?.disconnect();
-      });
-      observer.observe(container, { childList: true, subtree: true });
-      waitTimer = window.setTimeout(() => observer?.disconnect(), ANCHOR_WAIT_MS);
-    }
-    return () => {
-      observer?.disconnect();
-      window.clearTimeout(flashTimer);
-      window.clearTimeout(waitTimer);
-    };
-  }, [anchorRequest]);
-  return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      {/* The title row doubles as a window drag region ("deep": blank spots
-          drag, Tauri toggles maximize on double-click, buttons stay
-          clickable). Title and page body share the page's column (same px,
-          same padding), so wide windows center both on one axis; the close
-          button sits in the title's grid cell (justify-self) and never
-          shifts that axis. */}
-      <div
-        data-tauri-drag-region="deep"
-        className="grid shrink-0 items-center px-4 pt-4 pb-3 md:px-8 md:pt-16 select-none"
-      >
-        <div
-          className={cx(
-            WIDE_PAGES[page] ? WIDE_CONTENT_COLUMN : CONTENT_COLUMN,
-            "col-start-1 row-start-1 flex min-w-0 items-center gap-3 pr-8",
-          )}
-        >
-          <h2 className="shrink-0 text-title-2-medium text-text-primary">
-            {titles[page] ?? page}
-          </h2>
-          {renderHeaderActions?.(page)}
-        </div>
-        <button
-          type="button"
-          aria-label={ariaLabel}
-          onClick={onClose}
-          className={cx(
-            "col-start-1 row-start-1 justify-self-end flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full",
-            "bg-background-tertiary-default text-foreground-icon-secondary",
-            "transition-colors duration-150 ease hover:bg-background-tertiary-hover",
-            "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          )}
-        >
-          <X className="size-4" aria-hidden />
-        </button>
-      </div>
-      <div className="relative min-h-0 flex-1">
-        <div
-          className="h-full overflow-y-auto px-4 pb-4 md:px-8 md:pb-8"
-          onScroll={(e) => onContentScrolled(e.currentTarget.scrollTop > 0)}
-        >
-          <div
-            className={WIDE_PAGES[page] ? WIDE_CONTENT_COLUMN : CONTENT_COLUMN}
-            ref={bodyRef}
-          >
-            <SettingsAnchorFlashProvider anchor={flashOn ? anchorRequest?.anchor ?? null : null}>
-              {renderPage(page)}
-            </SettingsAnchorFlashProvider>
-          </div>
-        </div>
-        {/* Progressive top fade — eases in once the page is scrolled so
-            content dissolves under the title row instead of hard-cutting. */}
-        <div
-          aria-hidden
-          className={cx(
-            "pointer-events-none absolute inset-x-0 top-0 h-10 bg-linear-to-b from-background-primary-default to-transparent",
-            "transition-opacity duration-200 ease-out",
-            contentScrolled ? "opacity-100" : "opacity-0",
-          )}
-        />
-      </div>
-    </div>
-  );
-}
-
-export function SettingsShell({
-  onClose,
-  defaultPage,
-  ariaLabel,
-  groups,
-  titles,
-  renderPage,
-  renderHeaderActions,
-  searchEntries = NO_SEARCH_ENTRIES,
-}: SettingsShellProps) {
-  // macOS Overlay titlebar: the system traffic lights float over the
-  // rail's top-left; Windows 仿 mac mode draws its own controls instead.
-  // Both need the rail's first content row pushed below them.
-  const titlebarStyle = useTitlebarStyle();
-  const customControls = needsWindowControls(titlebarStyle);
-  const trafficLightInset = IS_MAC || customControls;
-  const { t, i18n } = useTranslation();
-  const firstKey = groups[0]?.items[0]?.key ?? "general";
-  // The page renders above any surface, including the native browser
-  // webview — which must hide for HTML to paint over it.
-  useBrowserOcclusion(true);
-  /** Page selected on mount (the ?page= deep link), General otherwise. */
-  const openPage = defaultPage ?? firstKey;
-  const [page, setPage] = useState<string>(openPage);
-
+function useSettingsDialog(onClose: () => void) {
   // A dialog above Settings owns its Escape regardless of window listener order.
   const shellRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -886,11 +152,12 @@ export function SettingsShell({
     return () => cancelAnimationFrame(id);
   }, []);
 
-  // Rail search, two lanes: rows inside the pages (`resultGroups`, built
-  // below from `searchEntries`) and page titles (the label filter below,
-  // groups keep their headings as context and empty buckets drop entirely).
-  const [query, setQuery] = useState("");
-  const searching = query.trim().length > 0;
+  return { shellRef, entered };
+}
+
+function useSettingsNavigation(initialPage: string) {
+  const [page, setPage] = useState(initialPage);
+  const [anchorRequest, setAnchorRequest] = useState<AnchorRequest | null>(null);
   /** Fold state of collapsible groups, keyed by group id; session-local, so
    *  reopening settings starts from each group's default again. */
   const [expandedGroups, setExpandedGroups] = useState<
@@ -902,65 +169,6 @@ export function SettingsShell({
   /** Rail counterpart of contentScrolled: drives the group list's top fade
    *  now that the list scrolls on its own under the fixed header. */
   const [railScrolled, setRailScrolled] = useState(false);
-  const visibleGroups = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return groups;
-    return groups.flatMap((group) => {
-      const items = group.items.filter((item) =>
-        item.label.toLowerCase().includes(needle),
-      );
-      return items.length > 0 ? [{ ...group, items }] : [];
-    });
-  }, [groups, query]);
-
-  /** Page key → its rail icon, so a hit row shows the page's own mark. */
-  const iconByPage = useMemo(() => {
-    const map = new Map<string, SettingsNavItem["icon"]>();
-    for (const group of groups) {
-      for (const item of group.items) map.set(item.key, item.icon);
-    }
-    return map;
-  }, [groups]);
-
-  /** Rows *inside* the pages matching the query, grouped by page in rail
-   *  order (the shell owns the matching so `searchEntries` stays data —
-   *  `settings-search.ts` documents the index). Pages are only listed when
-   *  the rail knows them: a page whose title the rail cannot render must not
-   *  produce a hit that opens nowhere. */
-  const resultGroups = useMemo(() => {
-    if (!searching) return [];
-    const hits = matchSettingsSearch(searchEntries, query, t);
-    if (hits.length === 0) return [];
-    const byPage = new Map<string, SettingsSearchHit[]>();
-    for (const hit of hits) {
-      const bucket = byPage.get(hit.entry.page);
-      if (bucket) bucket.push(hit);
-      else byPage.set(hit.entry.page, [hit]);
-    }
-    const ordered: SearchResultGroup[] = [];
-    for (const group of groups) {
-      for (const item of group.items) {
-        const pageHits = byPage.get(item.key);
-        if (!pageHits) continue;
-        ordered.push({
-          page: item.key,
-          title: titles[item.key] ?? item.label,
-          icon: iconByPage.get(item.key),
-          hits: pageHits,
-        });
-      }
-    }
-    return ordered;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searching, query, searchEntries, t, i18n.language, groups, titles, iconByPage]);
-
-  /** Row the last search hit revealed; the request token keeps `selectHit`
-   *  idempotent per click instead of per anchor value. */
-  const [anchorRequest, setAnchorRequest] = useState<{
-    anchor: string;
-    activatorAnchor?: string;
-  } | null>(null);
-
   // A page reached inside a folded group (deep link, page change) unfolds
   // that group so the selected row is never hidden; the fold stays
   // user-owned, so an explicit fold is never re-opened. Computed during
@@ -989,6 +197,57 @@ export function SettingsShell({
       activatorAnchor: hit.entry.activatorAnchor,
     });
   }, []);
+
+  return {
+    page,
+    anchorRequest,
+    contentScrolled,
+    setContentScrolled,
+    railScrolled,
+    setRailScrolled,
+    expandedGroups,
+    toggleGroup,
+    selectPage,
+    selectHit,
+  };
+}
+
+export function SettingsShell({
+  onClose,
+  defaultPage,
+  ariaLabel,
+  groups,
+  titles,
+  renderPage,
+  renderHeaderActions,
+  searchEntries = NO_SEARCH_ENTRIES,
+}: SettingsShellProps) {
+  // macOS Overlay titlebar: the system traffic lights float over the
+  // rail's top-left; Windows 仿 mac mode draws its own controls instead.
+  // Both need the rail's first content row pushed below them.
+  const titlebarStyle = useTitlebarStyle();
+  const customControls = needsWindowControls(titlebarStyle);
+  const trafficLightInset = IS_MAC || customControls;
+  const firstKey = groups[0]?.items[0]?.key ?? "general";
+  // The page renders above any surface, including the native browser
+  // webview — which must hide for HTML to paint over it.
+  useBrowserOcclusion(true);
+  /** Page selected on mount (the ?page= deep link), General otherwise. */
+  const {
+    page,
+    anchorRequest,
+    contentScrolled,
+    setContentScrolled,
+    railScrolled,
+    setRailScrolled,
+    expandedGroups,
+    toggleGroup,
+    selectPage,
+    selectHit,
+  } = useSettingsNavigation(defaultPage ?? firstKey);
+  const { shellRef, entered } = useSettingsDialog(onClose);
+  const { query, setQuery, searching, visibleGroups, resultGroups } =
+    useSettingsSearch(groups, titles, searchEntries);
 
   return (
     <dialog

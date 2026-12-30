@@ -19,6 +19,8 @@ const platform = vi.hoisted(() => ({ isWeb: false }));
 const focusComposer = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
 vi.mock("@/features/chat/focus-composer", () => ({ focusComposerWhenVisible: focusComposer }));
+vi.mock("@/features/chat/split/SplitLayout", () => ({ SplitLayout: () => null }));
+vi.mock("@/features/browser/BrowserPane", () => ({ useBrowserNavSync: vi.fn() }));
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...await importOriginal<typeof Platform>(),
   get isWeb() { return platform.isWeb; },
@@ -28,6 +30,7 @@ import { sessionKey, useChatStore } from "@/features/chat/store";
 import { composerBridgeRef } from "@/features/chat/split/composer-bridge";
 import { useFilesStore } from "./store";
 import { EditorPane } from "./EditorPane";
+import { ChatCenterPane } from "@/features/chat/ChatCenterPane";
 
 // React's testing flag is a test-runner global, not part of the DOM globals.
 const reactTestGlobal = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -77,6 +80,58 @@ describe("session editor recovery and wrapping", () => {
 
   const button = (key: string) =>
     container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`);
+
+  function Center() {
+    const openFiles = useFilesStore((s) => s.openFiles);
+    const activeFilePath = useFilesStore((s) => s.activeFilePath);
+    return (
+      <ChatCenterPane
+        active={null} engines={[]} workspaces={[]} startNewChat={vi.fn()} composerInputRef={{ current: null }}
+        openFiles={openFiles} activeFilePath={activeFilePath} browserTabs={[]} activeBrowserId={null}
+        pluginTabs={[]} activePluginTabId={null} pluginHubOpen={false} pluginHubActive={false}
+        missionOpen={false} missionActive={false} notesOpen={false} notesActive={false}
+        diffView={null} diffStatus={undefined} closeDiff={vi.fn()}
+      />
+    );
+  }
+
+  it.each([false, true])("preserves a dirty draft on parent rename with an old save pending (%s)", async (saving) => {
+    const from = "/repo/old/note.txt";
+    const to = "/repo/new/note.txt";
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "A", dataUrl: null, truncated: false });
+    await useFilesStore.getState().openFile(from);
+    await act(async () => root.render(<Center />));
+    const editor = () => EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+    await act(async () => editor().dispatch({ changes: { from: 1, insert: " 草稿🙂" } }));
+    expect(useFilesStore.getState().dirtyPaths[from]).toBe(true);
+    const save = () => [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((node) => node.textContent?.trim() === i18n.t("files.saveFile"))!;
+    const pending = Promise.withResolvers<void>();
+    if (saving) {
+      mocks.writeFile.mockReturnValueOnce(pending.promise);
+      await act(async () => save().click());
+      expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith(from, "A 草稿🙂", "utf-8", false, "lf");
+    }
+    await act(async () => useFilesStore.getState().remapTreePath("/repo/old", "/repo/new"));
+    await act(async () => pending.resolve());
+    expect(editor().state.doc.toString()).toBe("A 草稿🙂");
+    expect(useFilesStore.getState().dirtyPaths).toEqual({ [to]: true });
+    await act(async () => save().click());
+    expect(mocks.writeFile).toHaveBeenCalledTimes(saving ? 2 : 1);
+    expect(mocks.writeFile).toHaveBeenLastCalledWith(to, "A 草稿🙂", "utf-8", false, "lf");
+    expect(useFilesStore.getState().dirtyPaths).toEqual({});
+  });
+
+  it("does not open HTML preview when a Markdown preview is renamed", async () => {
+    const from = "/repo/note.md";
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "# Draft", dataUrl: null, truncated: false });
+    await useFilesStore.getState().openFile(from);
+    await act(async () => root.render(<Center />));
+    expect(container.querySelector(".cm-editor")).toBeNull();
+    await act(async () => useFilesStore.getState().remapTreePath(from, "/repo/note.html"));
+    expect(container.querySelector(".cm-editor")).not.toBeNull();
+    expect(container.querySelector("iframe")).toBeNull();
+  });
 
   async function openOversized(target = session, error = sizeError) {
     mocks.readSessionFile.mockRejectedValue(error);
@@ -491,7 +546,7 @@ describe("session editor recovery and wrapping", () => {
         effects: setSearchQuery.of(new SearchQuery({ search: "test", replace: "TEST" })),
       });
     });
-    expect(replaceNext(view)).toBe(true);
+    await act(async () => { expect(replaceNext(view)).toBe(true); });
     expect(view.state.doc.toString()).toBe("const TEST = 1;\nconst other = test;\n");
 
     await act(async () => {

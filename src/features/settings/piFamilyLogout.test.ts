@@ -33,7 +33,7 @@ vi.mock("@/features/terminal/sessions", () => ({
   terminalBacklog: () => "",
 }));
 
-import { launchPiFamilyLogout, waitForPiFamilyLogout } from "./piFamilyLogin";
+import { confirmPiFamilyLogouts, launchPiFamilyLogout, notePiFamilyLogout } from "./piFamilyLogin";
 
 beforeEach(() => {
   getAppSettings.mockClear();
@@ -83,12 +83,13 @@ describe("Pi family subscription logout", () => {
   });
 
   it("accepts logout only after every credential id for the row disappears", async () => {
-    vi.useFakeTimers();
-    piFamilyAuthList
-      .mockResolvedValueOnce({ oauthProviders: ["openai-codex"] })
-      .mockResolvedValueOnce({ oauthProviders: [] });
-    const result = waitForPiFamilyLogout("pi", ["openai", "openai-codex"]);
-    await vi.advanceTimersByTimeAsync(2000);
-    await expect(result).resolves.toBe(true);
+    const ids = ["openai", "openai-codex"];
+    notePiFamilyLogout("pi", ids);
+    expect(confirmPiFamilyLogouts("pi", ["openai-codex"])).toBe(false);
+    expect(confirmPiFamilyLogouts("pi", ["openai"])).toBe(false);
+    expect(confirmPiFamilyLogouts("omp", [])).toBe(false);
+    expect(confirmPiFamilyLogouts("pi", [])).toBe(true);
+    expect(confirmPiFamilyLogouts("pi", [])).toBe(false);
+    expect(piFamilyAuthList).not.toHaveBeenCalled();
   });
 });

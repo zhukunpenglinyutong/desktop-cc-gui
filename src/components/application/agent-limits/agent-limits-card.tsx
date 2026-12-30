@@ -579,6 +579,28 @@ function PlanLimitsSection({
   );
 }
 
+function useContextLegend(context: AgentLimitsCardProps["context"]) {
+  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
+
+  const counted = useMemo(() => context.segments.filter((s) => !s.deferred), [context.segments]);
+  const used = useMemo(() => counted.reduce((sum, s) => sum + s.tokens, 0), [counted]);
+  const free = useMemo(() => Math.max(0, context.max - used), [context.max, used]);
+  const tones = useMemo(
+    () => context.segments.map((s, i) => resolveTone(i + 1, s.color)),
+    [context.segments],
+  );
+
+  const toggleGroup = (label: string) =>
+    setOpenGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(label)) next.delete(label);
+      else next.add(label);
+      return next;
+    });
+
+  return { openGroups, used, free, tones, toggleGroup };
+}
+
 export function AgentLimitsCard({
   context,
   plan,
@@ -596,29 +618,12 @@ export function AgentLimitsCard({
   className,
 }: AgentLimitsCardProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [openGroups, setOpenGroups] = useState<Set<string>>(new Set());
-
-  const counted = useMemo(() => context.segments.filter((s) => !s.deferred), [context.segments]);
-  const used = useMemo(() => counted.reduce((sum, s) => sum + s.tokens, 0), [counted]);
-  const free = useMemo(() => Math.max(0, context.max - used), [context.max, used]);
-  const tones = useMemo(
-    () => context.segments.map((s, i) => resolveTone(i + 1, s.color)),
-    [context.segments],
-  );
-
+  const { openGroups, used, free, tones, toggleGroup } = useContextLegend(context);
   const toggle = () => {
     const next = !expanded;
     setExpanded(next);
     onExpandedChange?.(next);
   };
-
-  const toggleGroup = (label: string) =>
-    setOpenGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(label)) next.delete(label);
-      else next.add(label);
-      return next;
-    });
 
   return (
     <section

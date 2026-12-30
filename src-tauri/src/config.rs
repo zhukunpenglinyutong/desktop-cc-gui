@@ -163,7 +163,7 @@ pub fn ensure_engine_enabled(engine: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_official_provider(id: &str) -> bool {
+pub(crate) fn is_official_provider(id: &str) -> bool {
     id.is_empty() || id == LOCAL_PROVIDER_ID || id == LEGACY_LOCAL_CONFIG_TOML_ID
 }
 
@@ -605,7 +605,7 @@ mod tests {
                 None,
                 json!({"baseUrl":"https://a.example", "apiKey":"sk-a"}),
             );
-            let paths = crate::provider_files::provider_file_paths(engine.into());
+            let paths = crate::provider_files::provider_file_paths(engine.into()).unwrap();
             for path in &paths {
                 std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
                 // Intentionally arbitrary bytes: switching must not parse/reformat

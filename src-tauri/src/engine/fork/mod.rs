@@ -12,8 +12,8 @@
 //! **点击即落盘**：`fork_session` 命令内完成切点解析、前缀文件写入与 `sessions`
 //! 行登记，返回时分叉会话已经存在，不经过发送路径。
 //!
-//! **引擎差异只有一处**：全部收口在 `ForkSupport` 能力表。主流程（解析切点 → 写
-//! 前缀 → 登记 → 回滚）里没有一个引擎特判，接入新引擎只需要给表加一行。
+//! 一般分叉按 `ForkSupport` 能力表选择前缀写法。Codex 跨渠道续聊只接受整份
+//! 历史，额外绑定用户确认的渠道，共用分叉的登记、体积限制与回滚。
 //!
 //! 分叉点一律落在**完整轮次**（提问 + 回答）边界上：只有提问没有回答的半截
 //! 轮次不值得保留，分叉时丢掉它是正确行为。
@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use crate::history::reader::{MAX_RECORDED_FRAMES_PER_SESSION, MAX_RECORDED_FRAMES_TOTAL};
 
 mod anchor;
+mod codex_channel;
 mod landing;
 mod title;
 
@@ -38,6 +39,7 @@ pub(crate) use anchor::anchor_turn;
 
 // 这两个名字对外是 pub（web::dispatch 与 fork_dsh 都要用）。
 pub use anchor::{text_sha256_hex, ForkAnchor};
+pub use codex_channel::CodexForkChannel;
 
 /// `fork_session` 的返回：**已经落地**的分支（命令内已完成前缀文件写入与
 /// `sessions` 行登记，前端拿 `target_session_id` 建 tab 即可直接读历史）。
@@ -301,14 +303,32 @@ pub async fn fork_session(
     engine: String,
     session_id: String,
     at: Option<ForkAnchor>,
+    codex_channel: Option<CodexForkChannel>,
 ) -> Result<ForkPlan, String> {
     // 整条链路都是**阻塞 IO**：最多 64 MiB 的转录本读取、整份解析、写分支文件、
     // SQLite 事务。直接跑在 async 命令里会占住运行时的工作线程（同 crate 的
     // `load_session_page` 也是这个理由包在 `spawn_blocking` 里）。分叉本身只有一次，
     // 但一次就能顶住几百毫秒到数秒。
     let db = std::sync::Arc::clone(&state.db);
+    let processes = std::sync::Arc::clone(&state.processes);
     let plan = tauri::async_runtime::spawn_blocking(move || {
-        fork_session_blocking(&db, &engine, &session_id, at.as_ref())
+        let _lease = if let Some(channel) = &codex_channel {
+            channel.validate(&engine, at.as_ref(), &crate::config::read_config()?.codex)?;
+            Some(
+                processes
+                    .begin_session_edit(&session_id)
+                    .map_err(|reason| format!("CCGUI_SESSION_NATIVE_BUSY:{reason}"))?,
+            )
+        } else {
+            None
+        };
+        fork_session_blocking(
+            &db,
+            &engine,
+            &session_id,
+            at.as_ref(),
+            codex_channel.as_ref(),
+        )
     })
     .await
     .map_err(|e| format!("会话分叉任务异常结束: {e}"))??;
@@ -332,6 +352,7 @@ pub(crate) fn fork_session_blocking(
     engine: &str,
     session_id: &str,
     at: Option<&ForkAnchor>,
+    codex_channel: Option<&CodexForkChannel>,
 ) -> Result<ForkPlan, String> {
     // 某次分叉 panic 只会让锁"中毒"，锁保护的是空元组、没有可损坏的状态，照常取用。
     let _serial = FORK_SERIAL
@@ -350,13 +371,16 @@ pub(crate) fn fork_session_blocking(
     // 只有后端知道它们；而后缀是语言中立的，不需要翻译。
     let branch_title = next_fork_title(db, engine, &plan.source_title)?;
     let keep = plan.keep_records.unwrap_or(usize::MAX);
-    let written = materialize_trimmed_fork(
-        db,
-        engine,
-        &plan.source_session_id,
-        &plan.target_session_id,
-        keep,
-    )?;
+    let written = match codex_channel {
+        Some(channel) => channel.copy_history(db, &plan)?,
+        None => materialize_trimmed_fork(
+            db,
+            engine,
+            &plan.source_session_id,
+            &plan.target_session_id,
+            keep,
+        )?,
+    };
     // panic 守卫：文件已经写出来了，之后（解析刚写出的分支文件、stat、事务里
     // 的意外）如果 **panic**，`register_fork_or_rollback` 的回滚分支根本走不到——
     // 那会留下"有文件、没行"的孤儿：重试会再生成一个新 uuid，随后一次扫描给它
@@ -382,6 +406,7 @@ pub(crate) fn fork_session_blocking(
         &plan.target_session_id,
         &written,
         &branch_title,
+        codex_channel.map(|channel| channel.provider_id.as_str()),
         &mut plan.degraded,
     )?;
     Ok(plan)

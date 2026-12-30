@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { textFingerprint } from "./fingerprint";
 import { findTranslationLanguage } from "./languages";
@@ -91,6 +91,8 @@ export interface TranslationJobError {
   reason: TranslationErrorReason;
   /** 引擎/IPC 原始报错（failed 时），用于提示的 title。 */
   detail?: string;
+  /** A list refresh can repair the summary, but never a failed README. */
+  includesReadme?: true;
 }
 
 export interface TranslationJob {
@@ -112,6 +114,8 @@ interface TranslationStore extends PersistedTranslations {
      * 现在拿不到（拉取失败），只翻摘要，已有的 README 译文原样保留。
      */
     readme: string | null | undefined;
+    /** 懒加载原文。先登记任务，等待来源时也能取消或切换显示语言。 */
+    loadReadme?: () => Promise<string | undefined>;
     execution: TranslationExecution;
   }) => Promise<void>;
   translateList: (args: {
@@ -378,11 +382,30 @@ function errorFor(error: unknown): TranslationJobError {
 
 // ------------------------------------------------------------------- store
 
-export const usePluginTranslationStore = create<TranslationStore>()((set, get) => {
-  /** 登记一个任务；同 key 的旧任务先中止（重新翻译替换掉它）。 */
-  const begin = (key: string, total: number): AbortController => {
-    get().jobs[key]?.controller.abort();
+type TranslationApi = Pick<StoreApi<TranslationStore>, "getState" | "setState">;
+type PluginRequest = Parameters<TranslationStore["translatePlugin"]>[0];
+type ListRequest = Parameters<TranslationStore["translateList"]>[0];
+type ListItem = ListRequest["items"][number];
+
+function translationTasks({ getState: get, setState: set }: TranslationApi) {
+  // 列表和详情共用摘要缓存，但两种任务的 key 不同。每条摘要只接受最后
+  // 一次请求的结果。任务结束后删除自己的占位，旧任务也不会重新获得写权。
+  const summaryOwners = new Map<string, AbortController>();
+  const ownsSummary = (key: string, controller: AbortController) => summaryOwners.get(key) === controller;
+  const release = (controller: AbortController) => {
+    for (const [key, owner] of summaryOwners) {
+      if (owner === controller) summaryOwners.delete(key);
+    }
+  };
+
+  const begin = (key: string, total: number, summaryKeys: string[]): AbortController => {
+    const previous = get().jobs[key];
+    if (previous) {
+      release(previous.controller);
+      previous.controller.abort();
+    }
     const controller = new AbortController();
+    for (const summaryKey of summaryKeys) summaryOwners.set(summaryKey, controller);
     set((s) => ({
       jobs: { ...s.jobs, [key]: { controller, done: 0, total } },
       errors: without(s.errors, key),
@@ -392,174 +415,234 @@ export const usePluginTranslationStore = create<TranslationStore>()((set, get) =
   /** 只有仍是本任务时才更新：被替换掉的旧任务晚到的结果不能覆盖新状态。 */
   const owns = (key: string, controller: AbortController): boolean =>
     get().jobs[key]?.controller === controller;
-  const progress = (key: string, controller: AbortController, done: number): void => {
+  const progress = (key: string, controller: AbortController, done: number, total?: number): void => {
     if (!owns(key, controller)) return;
-    set((s) => ({ jobs: { ...s.jobs, [key]: { ...s.jobs[key], done } } }));
+    set((s) => ({
+      jobs: { ...s.jobs, [key]: { controller, done, total: total ?? s.jobs[key].total } },
+    }));
   };
-  const finish = (key: string, controller: AbortController, error: unknown | null): void => {
+  const finish = (key: string, controller: AbortController, error: unknown | null, includesReadme = false): void => {
     if (!owns(key, controller)) return;
+    release(controller);
     set((s) => ({
       jobs: without(s.jobs, key),
       errors:
         error === null || error instanceof TranslationCancelledError
           ? s.errors
-          : { ...s.errors, [key]: errorFor(error) },
+          : { ...s.errors, [key]: includesReadme ? { ...errorFor(error), includesReadme: true } : errorFor(error) },
     }));
   };
-  const showLanguage = (language: string): void => {
-    set({ displayLanguage: language, lastLanguage: language });
-    persist(get());
+
+  const cancel = (key: string) => {
+    const job = get().jobs[key];
+    if (!job) return;
+    release(job.controller);
+    job.controller.abort();
+    set((s) => ({ jobs: without(s.jobs, key) }));
   };
 
+  // A user can switch languages or return to the original while a translation
+  // is in flight. The late result is cached, without changing that selection.
+  let displayRevision = 0;
+  const reserveDisplay = () => ++displayRevision;
+  const isLatestDisplay = (revision: number) => revision === displayRevision;
+  const showLanguage = (language: string | null): void => {
+    reserveDisplay();
+    set(language === null ? { displayLanguage: null } : { displayLanguage: language, lastLanguage: language });
+    persist(get());
+  };
+  return { begin, owns, ownsSummary, progress, finish, cancel, showLanguage, reserveDisplay, isLatestDisplay, get, set };
+}
+
+type TranslationTasks = ReturnType<typeof translationTasks>;
+
+function savePlugin(
+  tasks: TranslationTasks,
+  { pluginId, language, summary, readme, execution }: PluginRequest,
+  first: Record<string, string>,
+  parts: string[],
+  displayRevision: number,
+  controller: AbortController,
+) {
+  const meta = {
+    pluginId,
+    language,
+    engine: execution.engine,
+    model: execution.model,
+    translatedAt: Date.now(),
+  };
+  const summaryEntry: SummaryTranslation = {
+    ...meta,
+    ...summaryFromSections(pluginId, summary, first),
+    hash: summaryFingerprint(summary),
+  };
+  tasks.set((s) => ({
+    ...(tasks.isLatestDisplay(displayRevision) ? { displayLanguage: language, lastLanguage: language } : {}),
+    // A newer list may own this summary. Only the detail task writes README.
+    summaries: tasks.ownsSummary(translationKey(pluginId, language), controller)
+      ? withEntries(s.summaries, [summaryEntry], MAX_SUMMARIES)
+      : s.summaries,
+    readmes:
+      readme === undefined
+        ? s.readmes
+        : readme === null
+          ? without(s.readmes, translationKey(pluginId, language))
+          : withEntries(
+              s.readmes,
+              [{ ...meta, text: parts.join("\n\n"), hash: textFingerprint(readme) }],
+              MAX_READMES,
+            ),
+  }));
+  persist(tasks.get());
+}
+
+async function translatePlugin(tasks: TranslationTasks, request: PluginRequest) {
+  const { pluginId, language, summary, execution } = request;
+  const { begin, owns, progress, finish } = tasks;
+  const target = findTranslationLanguage(language);
+  if (!target) return;
+  const key = pluginJobKey(pluginId, language);
+  const displayRevision = tasks.reserveDisplay();
+  const summaryKey = translationKey(pluginId, language);
+  const controller = begin(key, 1, [summaryKey]);
+  let includesReadme = false;
+  try {
+    const readme = request.readme === undefined && request.loadReadme
+      ? await request.loadReadme()
+      : request.readme;
+    if (!owns(key, controller)) return;
+    includesReadme = !!readme?.trim();
+    const chunks = readme ? chunkMarkdown(readme) : [];
+    if (chunks.length > 1) progress(key, controller, 0, chunks.length);
+
+    // 第一轮：摘要 + README 第一块；之后每轮一块。整块都是代码的块照原样
+    // 保留，不交给模型（模型只会原样抄回，还要白白重问一次）。
+    const first = await translateGroup(
+      execution,
+      [
+        ...summarySections(pluginId, summary),
+        ...(chunks.length && !isCodeOnly(chunks[0]) ? [{ key: "readme:0", text: chunks[0] }] : []),
+      ],
+      target.english,
+      controller.signal,
+    );
+    const parts = chunks.length ? [first["readme:0"] ?? chunks[0]] : [];
+    for (let i = 1; i < chunks.length; i += 1) {
+      if (!owns(key, controller)) return;
+      progress(key, controller, i);
+      if (isCodeOnly(chunks[i])) {
+        parts.push(chunks[i]);
+        continue;
+      }
+      const next = await translateGroup(
+        execution,
+        [{ key: `readme:${i}`, text: chunks[i] }],
+        target.english,
+        controller.signal,
+      );
+      parts.push(next[`readme:${i}`]);
+    }
+    if (!owns(key, controller)) return;
+    savePlugin(tasks, { ...request, readme }, first, parts, displayRevision, controller);
+    finish(key, controller, null);
+  } catch (error) {
+    const relevant = includesReadme || tasks.ownsSummary(summaryKey, controller);
+    finish(key, controller, relevant ? error : null, includesReadme);
+  }
+}
+
+const groupOf = ({ pluginId, summary }: ListItem): SectionGroup => summarySections(pluginId, summary);
+
+/** 每批立即落盘，后续取消或失败时仍保留已完成的部分。 */
+function saveBatch(
+  { set, get, ownsSummary }: TranslationTasks,
+  { language, execution }: ListRequest,
+  controller: AbortController,
+  items: ListItem[],
+  sections: Record<string, string>,
+) {
+  const done = items.filter(({ pluginId }) => ownsSummary(translationKey(pluginId, language), controller));
+  if (done.length === 0) return;
+  const translatedAt = Date.now();
+  set((s) => ({
+    summaries: withEntries(
+      s.summaries,
+      done.map(({ pluginId, summary }) => ({
+        pluginId,
+        language,
+        engine: execution.engine,
+        model: execution.model,
+        translatedAt,
+        ...summaryFromSections(pluginId, summary, sections),
+        hash: summaryFingerprint(summary),
+      })),
+      MAX_SUMMARIES,
+    ),
+    // A new summary resolves a row failure, not the separate README request.
+    errors: done.reduce((errors, { pluginId }) => {
+      const key = pluginJobKey(pluginId, language);
+      return errors[key]?.includesReadme ? errors : without(errors, key);
+    }, s.errors),
+  }));
+  persist(get());
+}
+
+async function translateList(tasks: TranslationTasks, request: ListRequest) {
+  const { language, items, execution } = request;
+  const { get, showLanguage, begin, owns, progress, finish } = tasks;
+  const target = findTranslationLanguage(language);
+  if (!target) return;
+  const key = listJobKey(language);
+  // 只翻没有译文或译文已过期的：已有的新鲜译文不重复花调用。
+  const todo = items.filter(({ pluginId, summary }) => {
+    const cached = get().summaries[translationKey(pluginId, language)];
+    return !cached || summaryFreshness(cached, summary) === "stale";
+  });
+  showLanguage(language);
+  if (todo.length === 0) return;
+  const controller = begin(key, todo.length, todo.map(({ pluginId }) => translationKey(pluginId, language)));
+  const stillRequested = ({ pluginId }: ListItem) => tasks.ownsSummary(translationKey(pluginId, language), controller);
+  let skipped = 0;
+  try {
+    for (let i = 0; i < todo.length; i += LIST_BATCH_SIZE) {
+      const batch = todo.slice(i, i + LIST_BATCH_SIZE);
+      const first = await translateOnce(execution, batch.map(groupOf), target.english, controller.signal);
+      if (!owns(key, controller)) return;
+      // 第一次就完整的插件先落盘：重问失败或被取消时它们照样保留。
+      const again = batch.filter((item) => stillRequested(item) && needsRetry(groupOf(item), first));
+      saveBatch(tasks, request, controller, batch.filter((item) => !again.includes(item)), first);
+      if (again.length > 0) {
+        // 漏译、空译或原样抄回的插件单独重问一次；第二次仍一字不差就接受。
+        const retried = await translateOnce(execution, again.map(groupOf), target.english, controller.signal);
+        if (!owns(key, controller)) return;
+        const merged = { ...first, ...retried };
+        // 仍没译全的插件不写缓存：保持「缺译文」，下次「翻译列表」再补。
+        const pending = again.filter(stillRequested);
+        const complete = pending.filter((item) => !groupMissing(groupOf(item), merged));
+        skipped += pending.length - complete.length;
+        saveBatch(tasks, request, controller, complete, merged);
+      }
+      progress(key, controller, i + batch.length);
+    }
+    finish(key, controller, skipped > 0 ? new UnparsableOutputError("missingSections") : null);
+  } catch (error) {
+    finish(key, controller, error);
+  }
+}
+
+export const usePluginTranslationStore = create<TranslationStore>()((set, get) => {
+  const tasks = translationTasks({ getState: get, setState: set });
   return {
     ...readPersisted(),
     jobs: {},
     errors: {},
 
-    translatePlugin: async ({ pluginId, language, summary, readme, execution }) => {
-      const target = findTranslationLanguage(language);
-      if (!target) return;
-      const key = pluginJobKey(pluginId, language);
-      const chunks = readme ? chunkMarkdown(readme) : [];
-      const controller = begin(key, Math.max(1, chunks.length));
-      try {
-        // 第一轮：摘要 + README 第一块；之后每轮一块。整块都是代码的块照原样
-        // 保留，不交给模型（模型只会原样抄回，还要白白重问一次）。
-        const first = await translateGroup(
-          execution,
-          [
-            ...summarySections(pluginId, summary),
-            ...(chunks.length && !isCodeOnly(chunks[0]) ? [{ key: "readme:0", text: chunks[0] }] : []),
-          ],
-          target.english,
-          controller.signal,
-        );
-        const parts = chunks.length ? [first["readme:0"] ?? chunks[0]] : [];
-        for (let i = 1; i < chunks.length; i += 1) {
-          progress(key, controller, i);
-          if (isCodeOnly(chunks[i])) {
-            parts.push(chunks[i]);
-            continue;
-          }
-          const next = await translateGroup(
-            execution,
-            [{ key: `readme:${i}`, text: chunks[i] }],
-            target.english,
-            controller.signal,
-          );
-          parts.push(next[`readme:${i}`]);
-        }
-        if (!owns(key, controller)) return;
-        const meta = {
-          pluginId,
-          language,
-          engine: execution.engine,
-          model: execution.model,
-          translatedAt: Date.now(),
-        };
-        const summaryEntry: SummaryTranslation = {
-          ...meta,
-          ...summaryFromSections(pluginId, summary, first),
-          hash: summaryFingerprint(summary),
-        };
-        set((s) => ({
-          summaries: withEntries(s.summaries, [summaryEntry], MAX_SUMMARIES),
-          readmes:
-            readme === undefined
-              ? s.readmes
-              : readme === null
-                ? without(s.readmes, translationKey(pluginId, language))
-                : withEntries(
-                    s.readmes,
-                    [{ ...meta, text: parts.join("\n\n"), hash: textFingerprint(readme) }],
-                    MAX_READMES,
-                  ),
-        }));
-        showLanguage(language);
-        finish(key, controller, null);
-      } catch (error) {
-        finish(key, controller, error);
-      }
-    },
-
-    translateList: async ({ language, items, execution }) => {
-      const target = findTranslationLanguage(language);
-      if (!target) return;
-      const key = listJobKey(language);
-      // 只翻没有译文或译文已过期的：已有的新鲜译文不重复花调用。
-      const todo = items.filter(({ pluginId, summary }) => {
-        const cached = get().summaries[translationKey(pluginId, language)];
-        return !cached || summaryFreshness(cached, summary) === "stale";
-      });
-      showLanguage(language);
-      if (todo.length === 0) return;
-      const controller = begin(key, todo.length);
-      type ListItem = (typeof todo)[number];
-      const groupOf = ({ pluginId, summary }: ListItem): SectionGroup => summarySections(pluginId, summary);
-      /** 每批立即落盘：取消或后续失败时已译的部分保留。 */
-      const save = (done: ListItem[], sections: Record<string, string>): void => {
-        if (done.length === 0) return;
-        const translatedAt = Date.now();
-        set((s) => ({
-          summaries: withEntries(
-            s.summaries,
-            done.map(({ pluginId, summary }) => ({
-              pluginId,
-              language,
-              engine: execution.engine,
-              model: execution.model,
-              translatedAt,
-              ...summaryFromSections(pluginId, summary, sections),
-              hash: summaryFingerprint(summary),
-            })),
-            MAX_SUMMARIES,
-          ),
-          // 这些插件有了新译文：之前单独翻译留下的失败标记不再适用。
-          errors: done.reduce(
-            (errors, { pluginId }) => without(errors, pluginJobKey(pluginId, language)),
-            s.errors,
-          ),
-        }));
-        persist(get());
-      };
-      let skipped = 0;
-      try {
-        for (let i = 0; i < todo.length; i += LIST_BATCH_SIZE) {
-          const batch = todo.slice(i, i + LIST_BATCH_SIZE);
-          const first = await translateOnce(execution, batch.map(groupOf), target.english, controller.signal);
-          if (!owns(key, controller)) return;
-          // 第一次就完整的插件先落盘：重问失败或被取消时它们照样保留。
-          const again = batch.filter((item) => needsRetry(groupOf(item), first));
-          save(batch.filter((item) => !again.includes(item)), first);
-          if (again.length > 0) {
-            // 漏译、空译或原样抄回的插件单独重问一次；第二次仍一字不差就接受。
-            const retried = await translateOnce(execution, again.map(groupOf), target.english, controller.signal);
-            if (!owns(key, controller)) return;
-            const merged = { ...first, ...retried };
-            // 仍没译全的插件不写缓存：保持「缺译文」，下次「翻译列表」再补。
-            const complete = again.filter((item) => !groupMissing(groupOf(item), merged));
-            skipped += again.length - complete.length;
-            save(complete, merged);
-          }
-          progress(key, controller, i + batch.length);
-        }
-        finish(key, controller, skipped > 0 ? new UnparsableOutputError("missingSections") : null);
-      } catch (error) {
-        finish(key, controller, error);
-      }
-    },
-
-    cancel: (jobKey) => {
-      const job = get().jobs[jobKey];
-      if (!job) return;
-      job.controller.abort();
-      set((s) => ({ jobs: without(s.jobs, jobKey) }));
-    },
-
+    translatePlugin: (request) => translatePlugin(tasks, request),
+    translateList: (request) => translateList(tasks, request),
+    cancel: tasks.cancel,
     setDisplayLanguage: (language) => {
       if (language !== null && !findTranslationLanguage(language)) return;
-      set(language === null ? { displayLanguage: null } : { displayLanguage: language, lastLanguage: language });
-      persist(get());
+      tasks.showLanguage(language);
     },
 
     setPreference: (preference) => {

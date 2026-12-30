@@ -121,9 +121,6 @@ impl ServerHandle {
         Ok(request)
     }
 
-    /// One request, returning the raw response. `directory` is routed as the
-    /// v1 query parameter; v2 addresses sessions by id and only takes the
-    /// location when creating a session.
     async fn send(
         &self,
         method: reqwest::Method,
@@ -131,6 +128,22 @@ impl ServerHandle {
         directory: Option<&str>,
         body: Option<Value>,
     ) -> Result<reqwest::Response, String> {
+        self.prepare_request(method, path, directory, body)?
+            .send()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Build a request before tracking a possibly delivered prompt. `directory` is routed as the
+    /// v1 query parameter; v2 addresses sessions by id and only takes the
+    /// location when creating a session.
+    pub(super) fn prepare_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        directory: Option<&str>,
+        body: Option<Value>,
+    ) -> Result<reqwest::RequestBuilder, String> {
         let mut request = self.request(method, path, Duration::from_secs(10))?;
         if self.api == ApiFlavor::V1 {
             if let Some(directory) = directory {
@@ -140,7 +153,7 @@ impl ServerHandle {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        request.send().await.map_err(|e| format!("{e}"))
+        Ok(request)
     }
 
     pub(crate) async fn get_json(
@@ -177,6 +190,13 @@ impl ServerHandle {
         let response = self
             .send(reqwest::Method::POST, path, Some(directory), body)
             .await?;
+        Self::check_post_response(path, response).await
+    }
+
+    pub(super) async fn check_post_response(
+        path: &str,
+        response: reqwest::Response,
+    ) -> Result<(), String> {
         if response.status().is_success() {
             return Ok(());
         }

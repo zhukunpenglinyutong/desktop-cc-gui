@@ -1,4 +1,6 @@
 import { useMemo, useState } from "react";
+import type { TFunction } from "i18next";
+import type { EngineInfo } from "@/lib/ipc";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
@@ -9,6 +11,7 @@ import {
   pluginIdFromRegistryKey,
   settingsRegistry,
   useRegistry,
+  type SettingsSectionDef,
 } from "@ccgui/plugin-sdk";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { pluginSettingsNavIcon } from "@/features/plugins/hub/PluginSettingsNavIcon";
@@ -26,12 +29,14 @@ import { settingsSearchEntries } from "./settings-search";
 // (and their page-internal search rows, see ./sections).
 import "./sections";
 
+/** A nav group plus its rail order, sorted before handing to the modal. */
+type RailGroup = SettingsNavGroup & { order: number };
+type RailItems = SettingsNavGroup["items"];
+
 /** Rail meta for known nav groups (label + rail order). A group the SDK adds
  *  later isn't listed here — it falls back to label = group id, appended
  *  after the known rails, so new groups render instead of silently
  *  vanishing (empty groups are filtered out as before). */
-/** A nav group plus its rail order, sorted before handing to the modal. */
-type RailGroup = SettingsNavGroup & { order: number };
 const GROUP_META: Record<string, { labelKey: string; order: number }> = {
   system: { labelKey: "settings.groupSystem", order: 0 },
   plugins: { labelKey: "settings.groupPlugins", order: 1 },
@@ -74,6 +79,111 @@ const renderHeaderActions = (key: string) => {
   return <CliHeaderActions engine={engine as EngineId} />;
 };
 
+function usePluginRail() {
+  const [pluginsNavOrder, setPluginsNavOrder] = useState<string[]>(() =>
+    readStoredJson(PLUGINS_NAV_ORDER_KEY, (value) =>
+      Array.isArray(value) && value.every((key) => typeof key === "string") ? value as string[] : null,
+    ) ?? [],
+  );
+  const [pluginsExpanded, setPluginsExpanded] = useState(() =>
+    readStoredJson(PLUGINS_NAV_EXPANDED_KEY, (value) =>
+      typeof value === "boolean" ? value : null,
+    ) ?? true,
+  );
+
+  return useMemo(() => ({
+    order: pluginsNavOrder,
+    expanded: pluginsExpanded,
+    onExpandedChange(expanded: boolean) {
+      setPluginsExpanded(expanded);
+      writeStored(PLUGINS_NAV_EXPANDED_KEY, JSON.stringify(expanded));
+    },
+    onReorderItems(keys: string[]) {
+      // Disabled plugins keep their slots so enabling them restores their order.
+      let index = 0;
+      const visible = new Set(keys);
+      const next = pluginsNavOrder.map((key) => visible.has(key) ? keys[index++] : key);
+      next.push(...keys.slice(index));
+      setPluginsNavOrder(next);
+      writeStored(PLUGINS_NAV_ORDER_KEY, JSON.stringify(next));
+    },
+  }), [pluginsNavOrder, pluginsExpanded]);
+}
+
+function groupSections(sections: readonly SettingsSectionDef[]) {
+  const groups = new Map<string, RailItems>();
+  for (const def of [...sections].sort((a, b) => a.order - b.order)) {
+    const item = { key: def.key, label: def.label(), icon: pluginSettingsNavIcon(def) };
+    const bucket = groups.get(def.group);
+    if (bucket) bucket.push(item);
+    else groups.set(def.group, [item]);
+  }
+  return groups;
+}
+
+function cliGroups(
+  ordered: RailItems,
+  engines: readonly EngineInfo[],
+  order: number,
+  t: TFunction,
+): RailGroup[] {
+  const enabled = new Set(engines.filter((engine) => engine.enabled).map((engine) => engine.id));
+  const available = new Set(engines.filter((engine) => engine.available).map((engine) => engine.id));
+  const active: RailItems = [];
+  const missing: RailItems = [];
+  const disabled: RailItems = [];
+  for (const item of ordered) {
+    // Don't classify plugin sections or CLIs while the probe is pending.
+    if (engines.length > 0 && item.key.startsWith("cli:")) {
+      const id = item.key.slice("cli:".length);
+      if (!available.has(id)) {
+        missing.push({ ...item, disabled: true });
+        continue;
+      }
+      if (!enabled.has(id)) {
+        disabled.push({ ...item, disabled: true });
+        continue;
+      }
+    }
+    active.push(item);
+  }
+
+  const rail: RailGroup[] = [{
+    id: "cli",
+    label: t(GROUP_META.cli.labelKey),
+    order,
+    items: active,
+    collapsible: true,
+    defaultExpanded: true,
+    onReorderItems(keys) {
+      // Only the visible active rows participate in a drag.
+      writeCliNavOrder([...keys, ...disabled.map((item) => item.key), ...missing.map((item) => item.key)]);
+    },
+    dragHandleLabel: t("settings.cliDrag"),
+  }];
+  if (missing.length > 0) {
+    rail.push({
+      id: "cli-missing",
+      label: t("settings.cliNotInstalledGroup"),
+      order: order + 0.5,
+      items: missing,
+      collapsible: true,
+      nested: true,
+    });
+  }
+  if (disabled.length > 0) {
+    rail.push({
+      id: "cli-disabled",
+      label: t("settings.cliDisabledGroup"),
+      order: order + 0.6,
+      items: disabled,
+      collapsible: true,
+      nested: true,
+    });
+  }
+  return rail;
+}
+
 /**
  * Settings route: fullscreen settings shell. ChatPage itself is mounted once
  * by App on every route, so opening and closing settings never rebuilds
@@ -89,16 +199,7 @@ export default function SettingsPage() {
   const [searchParams] = useSearchParams();
   const sections = useRegistry(settingsRegistry);
   const cliNavOrder = useCliNavOrder();
-  const [pluginsNavOrder, setPluginsNavOrder] = useState<string[]>(() =>
-    readStoredJson(PLUGINS_NAV_ORDER_KEY, (value) =>
-      Array.isArray(value) && value.every((key) => typeof key === "string") ? value as string[] : null,
-    ) ?? [],
-  );
-  const [pluginsExpanded, setPluginsExpanded] = useState(() =>
-    readStoredJson(PLUGINS_NAV_EXPANDED_KEY, (value) =>
-      typeof value === "boolean" ? value : null,
-    ) ?? true,
-  );
+  const plugins = usePluginRail();
   /** Engine enable states; the chat store refreshes them on every CLI config
    *  change, so toggling a CLI's enable switch moves its rail row live. An
    *  empty list (probe still running or failed) means "don't split" — never
@@ -130,162 +231,32 @@ export default function SettingsPage() {
           : rawPage;
 
   const groups = useMemo<RailGroup[]>(() => {
-    const sorted = [...sections].sort((a, b) => a.order - b.order);
-    // Bucket by group in first-seen order; unknown groups (new SDK group
-    // values) keep their own rail instead of joining nothing.
-    const byGroup = new Map<string, SettingsNavGroup["items"]>();
-    for (const def of sorted) {
-      const item = {
-        key: def.key,
-        label: def.label(),
-        icon: pluginSettingsNavIcon(def),
-      };
-      const bucket = byGroup.get(def.group);
-      if (bucket) bucket.push(item);
-      else byGroup.set(def.group, [item]);
+    const rail: RailGroup[] = [];
+    for (const [index, [id, items]] of [...groupSections(sections)].entries()) {
+      const meta = GROUP_META[id];
+      const order = meta?.order ?? KNOWN_GROUP_COUNT + index;
+      if (id === "cli") {
+        rail.push(...cliGroups(orderByStoredKeys(items, orderedCliKeys), engines, order, t));
+      } else if (id === "plugins") {
+        rail.push({
+          id,
+          label: t("settings.groupPlugins"),
+          order,
+          items: orderByStoredKeys(items, plugins.order),
+          collapsible: true,
+          expanded: plugins.expanded,
+          onExpandedChange: plugins.onExpandedChange,
+          onReorderItems: plugins.onReorderItems,
+          dragHandleLabel: t("settings.cliDrag"),
+        });
+      } else {
+        rail.push({ id, label: meta ? t(meta.labelKey) : id, order, items });
+      }
     }
-    /** Enabled engine ids; empty when the engine probe hasn't landed, in
-     *  which case every CLI stays in the main rail. */
-    const enabledEngines = new Set(
-      engines.flatMap((engine) => (engine.enabled ? [engine.id] : [])),
-    );
-    /** Installed engine ids; empty while the probe is out, in which case
-     *  every CLI stays in the main rail. */
-    const availableEngines = new Set(
-      engines.flatMap((engine) => (engine.available ? [engine.id] : [])),
-    );
-    // Re-render the rail on language flips: labels are functions of i18n.
-    return [...byGroup.entries()]
-      .flatMap(([group, items], index) => {
-        const meta = GROUP_META[group];
-        const order = meta?.order ?? KNOWN_GROUP_COUNT + index;
-        if (group === "plugins") {
-          return [{
-            id: group,
-            label: t("settings.groupPlugins"),
-            order,
-            items: orderByStoredKeys(items, pluginsNavOrder),
-            collapsible: true,
-            expanded: pluginsExpanded,
-            onExpandedChange: (expanded: boolean) => {
-              setPluginsExpanded(expanded);
-              writeStored(PLUGINS_NAV_EXPANDED_KEY, JSON.stringify(expanded));
-            },
-            onReorderItems: (keys: string[]) => {
-              // 保留已禁用插件的位置，重新启用后恢复顺序。
-              let index = 0;
-              const visible = new Set(keys);
-              const next = pluginsNavOrder.map((key) => visible.has(key) ? keys[index++] : key);
-              next.push(...keys.slice(index));
-              setPluginsNavOrder(next);
-              writeStored(PLUGINS_NAV_ORDER_KEY, JSON.stringify(next));
-            },
-            dragHandleLabel: t("settings.cliDrag"),
-          }];
-        }
-        if (group !== "cli") {
-          // 其余非 CLI 分组保持静态标题和始终可见的条目。
-          return [
-            {
-              id: group,
-              label: meta ? t(meta.labelKey) : group,
-              order,
-              items,
-            },
-          ];
-        }
-        const ordered = orderByStoredKeys(items, orderedCliKeys);
-        // CLIs whose binary isn't installed drop into a 未安装 bucket with
-        // grayed icons, CLIs the user turned off into the 未启用 bucket.
-        // Both buckets only exist once the engine
-        // probe has landed and at least one CLI qualifies.
-        // Plugin sections in this rail have no `cli:` key — no engine state,
-        // they always stay in the main group.
-        const uninstalledItems =
-          engines.length > 0
-            ? ordered.flatMap((item) =>
-                item.key.startsWith("cli:") &&
-                !availableEngines.has(item.key.slice("cli:".length))
-                  ? [{ ...item, disabled: true }]
-                  : [],
-              )
-            : [];
-        const installedItems =
-          uninstalledItems.length > 0
-            ? ordered.filter(
-                (item) => !uninstalledItems.some((u) => u.key === item.key),
-              )
-            : ordered;
-        const disabledItems =
-          engines.length > 0
-            ? installedItems.flatMap((item) =>
-                item.key.startsWith("cli:") &&
-                !enabledEngines.has(item.key.slice("cli:".length))
-                  ? [{ ...item, disabled: true }]
-                  : [],
-              )
-            : [];
-        const enabledItems =
-          disabledItems.length > 0
-            ? installedItems.filter(
-                (item) => !disabledItems.some((d) => d.key === item.key),
-              )
-            : installedItems;
-        const rail: RailGroup[] = [
-          {
-            id: "cli",
-            label: meta ? t(meta.labelKey) : group,
-            order,
-            items: enabledItems,
-            // The rail, the 未安装 bucket and the 未启用 bucket fold; the two
-            // buckets start folded so the installed-and-enabled CLIs stay in
-            // view, while the main rail starts open.
-            collapsible: true,
-            defaultExpanded: true,
-            // The CLI 管理 rail is drag-sortable; the order persists across
-            // sessions (localStorage) and new engines append at the end. A
-            // reorder only covers the enabled rows — the stored list keeps
-            // the bucketed keys trailing in their current relative order.
-            onReorderItems: (orderedKeys: string[]) => {
-              const next = [
-                ...orderedKeys,
-                ...disabledItems.map((item) => item.key),
-                ...uninstalledItems.map((item) => item.key),
-              ];
-              writeCliNavOrder(next);
-            },
-            dragHandleLabel: t("settings.cliDrag"),
-          },
-        ];
-        // Bucket order: 未安装 sorts before 未启用; both are folded buckets
-        // that unfold on click (and stay visible on the mobile rail, which
-        // has no headings to toggle). `nested` tucks each bucket under the
-        // CLI 管理 rail with a tighter gap than a full section gets.
-        if (uninstalledItems.length > 0) {
-          rail.push({
-            id: "cli-missing",
-            label: t("settings.cliNotInstalledGroup"),
-            order: order + 0.5,
-            items: uninstalledItems,
-            collapsible: true,
-            nested: true,
-          });
-        }
-        if (disabledItems.length > 0) {
-          rail.push({
-            id: "cli-disabled",
-            label: t("settings.cliDisabledGroup"),
-            order: order + 0.6,
-            items: disabledItems,
-            collapsible: true,
-            nested: true,
-          });
-        }
-        return rail;
-      })
-      .sort((a, b) => a.order - b.order);
+    return rail.sort((a, b) => a.order - b.order);
+    // Label getters capture the current language.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sections, t, i18n.language, cliNavOrder, orderedCliKeys, engines, pluginsNavOrder, pluginsExpanded]);
+  }, [sections, t, i18n.language, orderedCliKeys, engines, plugins]);
 
   const titles = useMemo(() => {
     const map: Record<string, string> = {};

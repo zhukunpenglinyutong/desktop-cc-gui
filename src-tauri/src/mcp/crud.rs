@@ -309,7 +309,7 @@ pub(super) fn read_raw(
         .path
         .canonicalize()
         .map_err(|error| McpError::from_io(error, &target.path))?;
-    consent::require(CredentialAccess::McpConfig {
+    consent::require(CredentialAccess::ConfigFile {
         path: &target.path,
         confirmed_path,
     })

@@ -252,6 +252,184 @@ function FooterComposer({
 /** Branch/folder/usage status bar under the composer. The quick-switch
  * folder chip mirrors the sidebar: archived workspaces stay hidden until
  * unarchived. */
+function useFolderSelector(
+  workspaces: Workspace[],
+  startNewChat: (workspacePath: string) => void,
+) {
+  const archivedWorkspaces = useChatStore((s) => s.archivedWorkspaces);
+  const workspaceAliases = useChatStore((s) => s.workspaceAliases);
+  const visibleWorkspaces = useMemo(
+    () => {
+      const archivedIds = new Set(archivedWorkspaces);
+      return workspaces.filter((w) => !archivedIds.has(w.id));
+    },
+    [workspaces, archivedWorkspaces],
+  );
+  const statusFolders = useMemo(
+    () =>
+      visibleWorkspaces.map((w) => {
+        const alias = workspaceAliases[w.id]?.trim();
+        return alias || baseName(w.path);
+      }),
+    [visibleWorkspaces, workspaceAliases],
+  );
+  const handleFolderSelect = useCallback(
+    (index: number) => {
+      // Positional, not name-based: statusFolders is aligned with
+      // visibleWorkspaces, and duplicate aliases/basenames would all match
+      // the first entry under string equality.
+      const target = visibleWorkspaces[index];
+      if (target) startNewChat(target.path);
+    },
+    [visibleWorkspaces, startNewChat],
+  );
+
+  return { workspaceAliases, statusFolders, handleFolderSelect };
+}
+
+function useResumeAfterAutoCompact() {
+  const { t } = useTranslation();
+  /** Hand the task back after a threshold compaction: the point of
+   *  auto-compact is not having to type 「继续」 by hand. Manual clicks stay
+   *  the user's own move, and a failed compaction / pressed stop / queued
+   *  message / parked dialog all mean someone else owns what happens next
+   *  (see shouldResumeAfterAutoCompact). */
+  return useCallback(
+    (key: string) => {
+      const state = useChatStore.getState();
+      const session = state.bySession[key];
+      // No active fallback: a closed tab means there is nothing to resume
+      // into, and the fallback would send the nudge to a different session.
+      const tab = state.openTabs.find(
+        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
+      );
+      const shouldResume = shouldResumeAfterAutoCompact({
+        trigger: "threshold",
+        // A send clears the error up front, so anything set here came from
+        // this very compaction attempt.
+        errorAfter: session?.error ?? null,
+        interrupted: session?.interrupted === true,
+        streaming: session?.streaming === true,
+        queued: session?.queue.length ?? 0,
+        parked: hasPendingUserInput(session?.messages ?? []),
+        sessionId: tab?.sessionId ?? null,
+      });
+      if (!shouldResume || !tab) return;
+      void state
+        .send(
+          t("chat.autoCompactResume"),
+          [],
+          {},
+          {
+            engine: tab.engine,
+            sessionId: tab.sessionId,
+            workspacePath: tab.workspacePath,
+          },
+        )
+        .catch(() => {});
+    },
+    [t],
+  );
+}
+
+// Preserve the last trigger across tab switches. A closed tab no longer
+// owns an attempt, even if that session is reopened in the same pane.
+function useCompactionAttempts() {
+  const attempts = useRef(new Map<string, number>());
+  const tabs = useChatStore((s) => s.openTabs);
+  useEffect(() => {
+    if (attempts.current.size === 0) return;
+    const open = new Set(tabs.map((tab) => sessionKey(tab.engine, tab.sessionId, tab.workspacePath)));
+    for (const key of attempts.current.keys()) {
+      if (!open.has(key)) attempts.current.delete(key);
+    }
+  }, [tabs]);
+  return attempts;
+}
+
+function useSessionCompaction(sessionKeyValue: string, streaming: boolean, usagePct: number | undefined) {
+  const resumeAfterAutoCompact = useResumeAfterAutoCompact();
+  const compactContext = useChatStore((s) => s.compactContext);
+  // 进行中的压缩按会话 key 记账：同一格子里切换会话时 footer 不会重挂载，
+  // 单个布尔值会把 A 的压缩带到 B 上，B 的手动与自动压缩都会被挡住直到 A 结束。
+  const [compactingKeys, setCompactingKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const compacting = sessionKeyValue !== "" && compactingKeys.has(sessionKeyValue);
+  const autoCompact = useAutoCompactSettings(sessionKeyValue);
+  const attempts = useCompactionAttempts();
+
+  // Two handlers may run in one React batch, before the busy state commits.
+  const inFlight = useRef(new Set<string>());
+  const compactSession = useCallback(
+    async (trigger: "manual" | "threshold") => {
+      const key = sessionKeyValue;
+      if (!key || streaming || compacting || inFlight.current.has(key)) return;
+      inFlight.current.add(key);
+      setCompactingKeys((prev) => new Set(prev).add(key));
+      try {
+        await compactContext(key, { trigger });
+        if (trigger === "threshold") {
+          resumeAfterAutoCompact(key);
+        }
+      } finally {
+        inFlight.current.delete(key);
+        setCompactingKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }
+    },
+    [compactContext, compacting, resumeAfterAutoCompact, sessionKeyValue, streaming],
+  );
+
+  const handleCompact = useCallback(() => {
+    if (usagePct !== undefined && usagePct >= autoCompact.threshold) {
+      attempts.current.set(sessionKeyValue, usagePct);
+    }
+    void compactSession("manual").catch(() => {});
+  }, [attempts, autoCompact.threshold, compactSession, sessionKeyValue, usagePct]);
+
+  useEffect(() => {
+    if (usagePct !== undefined && usagePct < autoCompact.threshold) {
+      // Back under the threshold: the next upward crossing is a new event.
+      attempts.current.delete(sessionKeyValue);
+    }
+    if (
+      !sessionKeyValue ||
+      !shouldAutoCompact({
+        enabled: autoCompact.enabled,
+        threshold: autoCompact.threshold,
+        usagePct,
+        streaming,
+        compacting,
+        attemptedAtPct: attempts.current.get(sessionKeyValue) ?? null,
+      })
+    ) {
+      return;
+    }
+
+    // Arm at the level just tried: a retry needs the context to grow past it,
+    // so a failed compaction (or one that left usage above the threshold)
+    // neither spins nor disarms the session for good.
+    if (usagePct !== undefined) attempts.current.set(sessionKeyValue, usagePct);
+    void compactSession("threshold").catch(() => {});
+  }, [
+    attempts,
+    autoCompact.enabled,
+    autoCompact.threshold,
+    compactSession,
+    compacting,
+    sessionKeyValue,
+    streaming,
+    usagePct,
+  ]);
+
+  return { compacting, autoCompact, handleCompact };
+}
+
 const FooterStatusBar = memo(function FooterStatusBar({
   active,
   streaming,
@@ -290,9 +468,6 @@ const FooterStatusBar = memo(function FooterStatusBar({
       })),
     [usage, t],
   );
-  const archivedWorkspaces = useChatStore((s) => s.archivedWorkspaces);
-  const workspaceAliases = useChatStore((s) => s.workspaceAliases);
-  const compactContext = useChatStore((s) => s.compactContext);
   const refreshSessionUsage = useChatStore((s) => s.refreshSessionUsage);
   const wide = useChatStore((s) => s.wideLayout);
   const [refreshing, setRefreshing] = useState(false);
@@ -301,131 +476,10 @@ const FooterStatusBar = memo(function FooterStatusBar({
   const sessionKeyValue = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : "";
-  // 进行中的压缩按会话 key 记账：同一格子里切换会话时 footer 不会重挂载，
-  // 单个布尔值会把 A 的压缩带到 B 上，B 的手动与自动压缩都会被挡住直到 A 结束。
-  const [compactingKeys, setCompactingKeys] = useState<ReadonlySet<string>>(
-    () => new Set(),
+  const { compacting, autoCompact, handleCompact } = useSessionCompaction(
+    sessionKeyValue, streaming, usage?.pct,
   );
-  const compacting = sessionKeyValue !== "" && compactingKeys.has(sessionKeyValue);
-  const autoCompact = useAutoCompactSettings(sessionKeyValue);
-  const autoCompactLatch = useRef<{
-    sessionKey: string;
-    attemptedAtPct: number | null;
-  }>({ sessionKey: "", attemptedAtPct: null });
-
-  /** Hand the task back after a threshold compaction: the point of
-   *  auto-compact is not having to type 「继续」 by hand. Manual clicks stay
-   *  the user's own move, and a failed compaction / pressed stop / queued
-   *  message / parked dialog all mean someone else owns what happens next
-   *  (see shouldResumeAfterAutoCompact). */
-  const resumeAfterAutoCompact = useCallback(
-    (key: string) => {
-      const state = useChatStore.getState();
-      const session = state.bySession[key];
-      // No active fallback: a closed tab means there is nothing to resume
-      // into, and the fallback would send the nudge to a different session.
-      const tab = state.openTabs.find(
-        (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-      );
-      const shouldResume = shouldResumeAfterAutoCompact({
-        trigger: "threshold",
-        // A send clears the error up front, so anything set here came from
-        // this very compaction attempt.
-        errorAfter: session?.error ?? null,
-        interrupted: session?.interrupted === true,
-        streaming: session?.streaming === true,
-        queued: session?.queue.length ?? 0,
-        parked: hasPendingUserInput(session?.messages ?? []),
-        sessionId: tab?.sessionId ?? null,
-      });
-      if (!shouldResume || !tab) return;
-      void state
-        .send(
-          t("chat.autoCompactResume"),
-          [],
-          {},
-          {
-            engine: tab.engine,
-            sessionId: tab.sessionId,
-            workspacePath: tab.workspacePath,
-          },
-        )
-        .catch(() => {});
-    },
-    [t],
-  );
-
-  const compactSession = useCallback(
-    async (trigger: "manual" | "threshold") => {
-      const key = sessionKeyValue;
-      if (!key || streaming || compacting) return;
-      setCompactingKeys((prev) => new Set(prev).add(key));
-      try {
-        await compactContext(key, { trigger });
-        if (trigger === "threshold") {
-          resumeAfterAutoCompact(key);
-        }
-      } finally {
-        setCompactingKeys((prev) => {
-          if (!prev.has(key)) return prev;
-          const next = new Set(prev);
-          next.delete(key);
-          return next;
-        });
-      }
-    },
-    [compactContext, compacting, resumeAfterAutoCompact, sessionKeyValue, streaming],
-  );
-
-  const handleCompact = useCallback(() => {
-    if (usage?.pct !== undefined && usage.pct >= autoCompact.threshold) {
-      autoCompactLatch.current = {
-        sessionKey: sessionKeyValue,
-        attemptedAtPct: usage.pct,
-      };
-    }
-    void compactSession("manual").catch(() => {});
-  }, [autoCompact.threshold, compactSession, sessionKeyValue, usage?.pct]);
-
-  useEffect(() => {
-    if (autoCompactLatch.current.sessionKey !== sessionKeyValue) {
-      autoCompactLatch.current = { sessionKey: sessionKeyValue, attemptedAtPct: null };
-    }
-
-    const usagePct = usage?.pct;
-    if (usagePct !== undefined && usagePct < autoCompact.threshold) {
-      // Back under the threshold: the next upward crossing is a new event.
-      autoCompactLatch.current.attemptedAtPct = null;
-    }
-    if (
-      !sessionKeyValue ||
-      !shouldAutoCompact({
-        enabled: autoCompact.enabled,
-        threshold: autoCompact.threshold,
-        usagePct,
-        streaming,
-        compacting,
-        attemptedAtPct: autoCompactLatch.current.attemptedAtPct,
-      })
-    ) {
-      return;
-    }
-
-    // Arm at the level just tried: a retry needs the context to grow past it,
-    // so a failed compaction (or one that left usage above the threshold)
-    // neither spins nor disarms the session for good.
-    autoCompactLatch.current.attemptedAtPct = usagePct ?? null;
-    void compactSession("threshold").catch(() => {});
-  }, [
-    autoCompact.enabled,
-    autoCompact.threshold,
-    compactSession,
-    compacting,
-    sessionKeyValue,
-    streaming,
-    usage?.pct,
-  ]);
-
+  const { workspaceAliases, statusFolders, handleFolderSelect } = useFolderSelector(workspaces, startNewChat);
   const handleRefresh = useCallback(async () => {
     if (!active || refreshing) return;
     setRefreshing(true);
@@ -437,32 +491,6 @@ const FooterStatusBar = memo(function FooterStatusBar({
       setRefreshing(false);
     }
   }, [active, refreshing, refreshSessionUsage, sessionKeyValue]);
-
-  const visibleWorkspaces = useMemo(
-    () => {
-      const archivedIds = new Set(archivedWorkspaces);
-      return workspaces.filter((w) => !archivedIds.has(w.id));
-    },
-    [workspaces, archivedWorkspaces],
-  );
-  const statusFolders = useMemo(
-    () =>
-      visibleWorkspaces.map((w) => {
-        const alias = workspaceAliases[w.id]?.trim();
-        return alias || baseName(w.path);
-      }),
-    [visibleWorkspaces, workspaceAliases],
-  );
-  const handleFolderSelect = useCallback(
-    (index: number) => {
-      // Positional, not name-based: statusFolders is aligned with
-      // visibleWorkspaces, and duplicate aliases/basenames would all match
-      // the first entry under string equality.
-      const target = visibleWorkspaces[index];
-      if (target) startNewChat(target.path);
-    },
-    [visibleWorkspaces, startNewChat],
-  );
 
   return (
     <div className={centerColumnClass(wide)}>
@@ -511,47 +539,7 @@ function AttachmentLightbox({
   return <ImageLightbox src={zoom.src} name={zoom.name} onClose={onClose} />;
 }
 
-/** Bottom column of the conversation: the message queue, error banners,
- * attachment chips, the composer, and the branch/folder/usage status bar. */
-export function ConversationFooter({
-  active,
-  workspaces,
-  queue,
-  onRemoveQueued,
-  onMoveQueued,
-  onSendQueuedNow,
-  onClearQueued,
-  imageError,
-  branchError,
-  onDismissImageError,
-  onDismissBranchError,
-  images,
-  previews,
-  onRemoveImage,
-  draft,
-  onDraftChange,
-  onSubmit,
-  sendShortcut,
-  onStop,
-  streaming,
-  noEnabledEngines,
-  composerInputRef,
-  addMenu,
-  cliMenu,
-  permissionMenu,
-  supportsImages,
-  onPasteImages,
-  onPastePaths,
-  onDropPaths,
-  onDropFiles,
-  sessionUsage,
-  contextMax,
-  branch,
-  branches,
-  branchRepoName,
-  onBranchSelect,
-  startNewChat,
-}: {
+interface FooterProps {
   active: ActiveSession | null;
   workspaces: Workspace[];
   queue: QueuedMessage[];
@@ -594,11 +582,34 @@ export function ConversationFooter({
   onBranchSelect: (name: string) => void;
   branchRepoName: string | undefined;
   startNewChat: (workspacePath: string) => void;
-}) {
-  /** Composer attachment chip lightbox: preview URL + display name. */
-  const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
+}
+
+function QueuedMessagesAndErrors({
+  queue, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
+  imageError, branchError, onDismissImageError, onDismissBranchError,
+}: FooterProps) {
   // 宽幕布: the queue follows the same track as the composer below it.
   const wideLayout = useChatStore((s) => s.wideLayout);
+  return (
+    <>
+      <MessageQueue
+        queue={queue}
+        onRemove={onRemoveQueued}
+        onMove={onMoveQueued}
+        onSendNow={onSendQueuedNow}
+        onClear={onClearQueued}
+        className={centerColumnClass(wideLayout)}
+      />
+      <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
+      <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
+    </>
+  );
+}
+
+function ComposerOrRequest({
+  active, draft, onDraftChange, onSubmit, sendShortcut, onStop, streaming, noEnabledEngines,
+  images, composerInputRef, addMenu, cliMenu, permissionMenu, supportsImages, onPasteImages, onPastePaths,
+}: FooterProps) {
   // While the CLI waits on an AskUserQuestion the panel takes the composer's
   // place — it covers the input box instead of floating beside it.
   const pendingQuestion = usePendingQuestion();
@@ -606,6 +617,45 @@ export function ConversationFooter({
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
 
+  const composerKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  if (pendingPlan || pendingQuestion) return <>
+    <ActiveRunStatus active={active} integrated={false} awaiting={pendingPlan ? "plan" : pendingQuestion?.question?.permission ? "permission" : "question"} />
+    <div id={runStatusAnchorId(composerKey, "approval")} tabIndex={-1} className="min-w-0">
+      {pendingPlan ? <PlanReviewDock /> : <QuestionDock onStop={onStop} />}
+    </div>
+  </>;
+  return (
+    <FooterComposer
+      active={active}
+      draft={draft}
+      onDraftChange={onDraftChange}
+      onSubmit={onSubmit}
+      sendShortcut={sendShortcut}
+      onStop={onStop}
+      streaming={streaming}
+      noEnabledEngines={noEnabledEngines}
+      images={images}
+      composerInputRef={composerInputRef}
+      addMenu={addMenu}
+      cliMenu={cliMenu}
+      permissionMenu={permissionMenu}
+      supportsImages={supportsImages}
+      onPasteImages={onPasteImages}
+      onPastePaths={onPastePaths}
+            headerSlot={<ActiveRunStatus active={active} onStop={onStop} integrated />}
+    />
+  );
+}
+
+/** Bottom column of the conversation: the message queue, error banners,
+ * attachment chips, the composer, and the branch/folder/usage status bar. */
+export function ConversationFooter(props: FooterProps) {
+  const {
+    active, workspaces, images, previews, onRemoveImage, draft, onDropPaths, onDropFiles, streaming,
+    sessionUsage, contextMax, branch, branches, branchRepoName, onBranchSelect, startNewChat,
+  } = props;
+  /** Composer attachment chip lightbox: preview URL + display name. */
+  const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
   const { t } = useTranslation();
   // OS file drop target: the whole footer column (chips + composer + status
   // bar). Images become attachments, other files @mentions at the caret.
@@ -615,7 +665,7 @@ export function ConversationFooter({
     onDropFiles,
   });
 
-  const composerKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+
 
   return (
     <>
@@ -631,45 +681,15 @@ export function ConversationFooter({
             </span>
           </div>
         )}
-        <MessageQueue queue={queue} onRemove={onRemoveQueued} onMove={onMoveQueued} onSendNow={onSendQueuedNow} onClear={onClearQueued} className={centerColumnClass(wideLayout)} />
-        <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
-        <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
+        <QueuedMessagesAndErrors {...props} />
         <AttachmentChips
           images={images}
           previews={previews}
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
         />
-        {(pendingPlan || pendingQuestion) && <ActiveRunStatus
-          active={active}
-          integrated={false}
-          awaiting={pendingPlan ? "plan" : pendingQuestion?.question?.permission ? "permission" : "question"}
-        />}
-        {pendingPlan || pendingQuestion ? (
-          <div id={runStatusAnchorId(composerKey, "approval")} tabIndex={-1} className="min-w-0">
-            {pendingPlan ? <PlanReviewDock /> : <QuestionDock onStop={onStop} />}
-          </div>
-        ) : (
-          <FooterComposer
-            active={active}
-            draft={draft}
-            onDraftChange={onDraftChange}
-            onSubmit={onSubmit}
-            sendShortcut={sendShortcut}
-            onStop={onStop}
-            streaming={streaming}
-            noEnabledEngines={noEnabledEngines}
-            images={images}
-            composerInputRef={composerInputRef}
-            addMenu={addMenu}
-            cliMenu={cliMenu}
-            permissionMenu={permissionMenu}
-            supportsImages={supportsImages}
-            onPasteImages={onPasteImages}
-            onPastePaths={onPastePaths}
-            headerSlot={<ActiveRunStatus active={active} onStop={onStop} integrated />}
-          />
-        )}
+
+        <ComposerOrRequest {...props} />
         <FooterStatusBar
           active={active}
           streaming={streaming}

@@ -1,6 +1,8 @@
 import { create } from "zustand";
+import i18n from "@/lib/i18n";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { useChatStore } from "../store";
+import { composerSourceChanged, historyRoute, sessionsByKey, sourceConflict } from "../store/session-utils";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
 import {
   findPane,
@@ -97,27 +99,26 @@ function persist(state: SplitState): void {
   );
 }
 
-export const useSplitStore = create<SplitStore>((set, get) => {
-  /** 统一的写入口：只在真的变化时落盘（拖动分隔条会高频调用）。 */
-  const commit = (next: Partial<SplitState>) => {
-    const before = get();
-    const root = next.root !== undefined ? next.root : before.root;
-    const focusedPaneId =
-      next.focusedPaneId !== undefined ? next.focusedPaneId : before.focusedPaneId;
-    if (root === before.root && focusedPaneId === before.focusedPaneId) return;
-    set({ root, focusedPaneId });
-    persist({ root, focusedPaneId });
-  };
-
-  const focusHold = (paneId: string) => commit({ focusedPaneId: paneId });
-
-  /** 分屏开启后新格子要跟全局 active 对齐（见 reconcileLayout）。 */
+function createDropActions(
+  get: () => SplitStore,
+  commit: (next: Partial<SplitState>) => void,
+): Pick<SplitActions, "dropPane" | "dropSession"> {
   return {
-    ...readPersisted(),
-
     dropSession: (targetPaneId, zone, session) => {
       const { root } = get();
       const sessionKeyValue = keyOf(session);
+      // Recheck on drop. A drag can outlive a rescan or the original tab.
+      // Never commit a pane if the chat store will refuse to activate it.
+      if (session.sessionId && sessionKeyValue) {
+        const chat = useChatStore.getState();
+        const row = historyRoute(chat, session.engine, session.sessionId, session.workspacePath);
+        const conflict = row ? sourceConflict(chat, sessionKeyValue, row)
+          : composerSourceChanged(chat, session) ? "chat.exportMarkdown.sourceError" : undefined;
+        if (conflict) {
+          useChatStore.setState({ actionError: i18n.t(conflict) });
+          return;
+        }
+      }
 
       if (!root) {
         // 单栏模式：中心 = 直接切到该会话；边 = 以当前会话为邻切出分屏。
@@ -155,7 +156,7 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       if (sourcePaneId) {
         // 已在某个格子里：整格搬过来（同格自身落边是空操作）。
         if (sourcePaneId === targetPaneId) {
-          focusHold(targetPaneId);
+          commit({ focusedPaneId: targetPaneId });
           return;
         }
         const moved = movePane(root, sourcePaneId, targetPaneId, zone);
@@ -183,6 +184,25 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       commit({ root: moved, focusedPaneId: sourcePaneId });
       activateSession(findPane(moved, sourcePaneId)?.session ?? null);
     },
+  };
+}
+
+export const useSplitStore = create<SplitStore>((set, get) => {
+  /** 统一的写入口：只在真的变化时落盘（拖动分隔条会高频调用）。 */
+  const commit = (next: Partial<SplitState>) => {
+    const before = get();
+    const root = next.root !== undefined ? next.root : before.root;
+    const focusedPaneId =
+      next.focusedPaneId !== undefined ? next.focusedPaneId : before.focusedPaneId;
+    if (root === before.root && focusedPaneId === before.focusedPaneId) return;
+    set({ root, focusedPaneId });
+    persist({ root, focusedPaneId });
+  };
+
+  /** 分屏开启后新格子要跟全局 active 对齐（见 reconcileLayout）。 */
+  return {
+    ...readPersisted(),
+    ...createDropActions(get, commit),
 
     splitPane: (paneId, direction) => {
       const { root } = get();
@@ -224,7 +244,7 @@ export const useSplitStore = create<SplitStore>((set, get) => {
       const { root } = get();
       const pane = findPane(root, paneId);
       if (!pane) return;
-      focusHold(paneId);
+      commit({ focusedPaneId: paneId });
       activateSession(pane.session);
     },
 
@@ -339,15 +359,21 @@ export function sessionFromThreadId(threadId: string | undefined): ActiveSession
       ? { engine: draft.engine, sessionId: null, workspacePath: draft.workspacePath }
       : null;
   }
+  const chat = useChatStore.getState();
+  const source = sessionsByKey(chat.sessions).get(threadId);
+  if (source) {
+    const { engine, sessionId, workspacePath } = source;
+    // Split panes also use the live engine/id slot. Never re-use another workspace's tab.
+    if (sourceConflict(chat, sessionKey(engine, sessionId, workspacePath), source)) return null;
+    return { engine, sessionId, workspacePath };
+  }
+  if (threadId.startsWith("[")) return null;
   const slash = threadId.indexOf("/");
   if (slash <= 0) return null;
   const engine = threadId.slice(0, slash);
   const sessionId = threadId.slice(slash + 1);
-  const chat = useChatStore.getState();
-  const tab = chat.openTabs.find((t) => t.engine === engine && t.sessionId === sessionId);
-  if (tab) return tab;
-  const meta = chat.sessions.find((s) => s.engine === engine && s.sessionId === sessionId);
-  return meta ? { engine, sessionId, workspacePath: meta.workspacePath } : null;
+  if (chat.sessions.some((s) => s.engine === engine && s.sessionId === sessionId)) return null;
+  return chat.openTabs.find((t) => t.engine === engine && t.sessionId === sessionId) ?? null;
 }
 
 /** 「在右侧/下方分屏打开」类入口：等价于把会话拖到聚焦格的对应边上。 */

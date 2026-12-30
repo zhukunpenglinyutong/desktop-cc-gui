@@ -3,25 +3,13 @@
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ListFilter from "lucide-react/dist/esm/icons/list-filter";
-import {
-  Dropdown,
-  DropdownDivider,
-  DropdownGroup,
-  DropdownItem,
-  DropdownPopover,
-  DropdownTrigger,
-} from "@/components/base/dropdown/dropdown";
+import { Dropdown, DropdownDivider, DropdownGroup, DropdownItem, DropdownPopover, DropdownTrigger } from "@/components/base/dropdown/dropdown";
 import { MENU_ITEM, MENU_ITEM_INTERACTIVE } from "@/components/base/dropdown/menu-styles";
 import { CheckboxGlyph } from "@/components/base/checkbox/checkbox-glyph";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
 import type { AiChatRepo } from "./sidebar-types";
-import {
-  engineDisplayName,
-  engineSessionCounts,
-  toggleFilterEngine,
-  type SessionEngineFilter,
-} from "./session-engine-filter";
+import { engineDisplayName, engineSessionCounts, toggleFilterEngine, type SessionEngineFilter } from "./session-engine-filter";
 
 /** One engine row: the row body toggles the checkbox; 仅此 is a sibling
  *  button (no nested controls) revealed on hover / keyboard focus. */
@@ -100,6 +88,51 @@ function EngineFilterRow({
   );
 }
 
+interface EngineFilterMenuProps {
+  repos: readonly AiChatRepo[];
+  filter: SessionEngineFilter;
+  onHiddenChange: (hidden: readonly string[]) => void;
+  onGroupedChange: (grouped: boolean) => void;
+}
+
+function SessionLayoutOptions({
+  filter,
+  onGroupedChange,
+}: Pick<EngineFilterMenuProps, "filter" | "onGroupedChange">) {
+  const { t } = useTranslation();
+  return (
+    <DropdownGroup label={t("chat.sessionLayout")}>
+      <DropdownItem
+        selected={!filter.grouped}
+        className="px-2 py-1.5"
+        onSelect={() => onGroupedChange(false)}
+      >
+        <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutMixed")}</span>
+      </DropdownItem>
+      <DropdownItem
+        selected={filter.grouped}
+        className="px-2 py-1.5"
+        onSelect={() => onGroupedChange(true)}
+      >
+        <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutGrouped")}</span>
+      </DropdownItem>
+    </DropdownGroup>
+  );
+}
+
+function useFilterOptions(repos: readonly AiChatRepo[], filter: SessionEngineFilter) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const counts = useMemo(() => engineSessionCounts(repos, filter.hidden), [repos, filter.hidden]);
+  const filtering = filter.hidden.length > 0;
+  const available = counts.map((item) => item.engine);
+  const shown = available.filter((engine) => !filter.hidden.includes(engine));
+  const label = filtering
+    ? t("chat.engineFilterActive", { engines: shown.map(engineDisplayName).join(", ") })
+    : t("chat.engineFilter");
+  return { open, setOpen, counts, filtering, available, shown, label };
+}
+
 /** 工作区标题行的筛选按钮 + 弹层：按引擎多选筛选会话，并切换「按时间混排 /
  *  按引擎分组」。只有一个引擎有会话且没在筛选时不渲染（没有可筛的）。
  *  生效时只靠按钮着色 + 圆点提示，不在侧栏额外占位。 */
@@ -108,16 +141,9 @@ export function SessionEngineFilterMenu({
   filter,
   onHiddenChange,
   onGroupedChange,
-}: {
-  repos: readonly AiChatRepo[];
-  filter: SessionEngineFilter;
-  onHiddenChange: (hidden: readonly string[]) => void;
-  onGroupedChange: (grouped: boolean) => void;
-}) {
+}: EngineFilterMenuProps) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const counts = useMemo(() => engineSessionCounts(repos, filter.hidden), [repos, filter.hidden]);
-  const filtering = filter.hidden.length > 0;
+  const { open, setOpen, counts, filtering, available, shown, label } = useFilterOptions(repos, filter);
   if (counts.length < 2 && !filtering && !filter.grouped) {
     // Close while hidden, or the popover would pop back open by itself the
     // next time a second engine brings the button back.
@@ -125,11 +151,6 @@ export function SessionEngineFilterMenu({
     return null;
   }
 
-  const available = counts.map((item) => item.engine);
-  const shown = available.filter((engine) => !filter.hidden.includes(engine));
-  const label = filtering
-    ? t("chat.engineFilterActive", { engines: shown.map(engineDisplayName).join(", ") })
-    : t("chat.engineFilter");
   return (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
       {/* The trigger (react-aria Button) takes no title; the wrapper carries
@@ -177,22 +198,7 @@ export function SessionEngineFilterMenu({
           })}
         </DropdownGroup>
         <DropdownDivider />
-        <DropdownGroup label={t("chat.sessionLayout")}>
-          <DropdownItem
-            selected={!filter.grouped}
-            className="px-2 py-1.5"
-            onSelect={() => onGroupedChange(false)}
-          >
-            <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutMixed")}</span>
-          </DropdownItem>
-          <DropdownItem
-            selected={filter.grouped}
-            className="px-2 py-1.5"
-            onSelect={() => onGroupedChange(true)}
-          >
-            <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutGrouped")}</span>
-          </DropdownItem>
-        </DropdownGroup>
+        <SessionLayoutOptions filter={filter} onGroupedChange={onGroupedChange} />
         {filtering && (
           <>
             <DropdownDivider />

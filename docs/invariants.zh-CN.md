@@ -28,11 +28,11 @@ pnpm bench:reveal
 | 卡片重放 | 新卡片排在已收到的正文后面。重复卡片不切断进行中的正文和思考，不重复通知，没有待刷内容时不发布新状态 | [事件通知](../src/features/chat/store/engine-events.notifications.test.ts) 覆盖普通提问、工具确认、权限拒绝。[状态订阅](../src/features/chat/store/tool-batching.test.ts) 检查无变化时的引用与通知次数 |
 | 工具事件 | 开始调用时无需给历史序号建索引。结果按调用 ID 对应，乱序或重复序号保留原有补丁行为 | [工具批处理](../src/features/chat/store/tool-batching.test.ts) 覆盖反序结果、旧序号、无 ID 回退和历史读取次数 |
 | 会话隔离和终态 | 各会话的正文、思考和工具内容分别有序。普通迟到增量或重试不能复活已完成或出错的运行。显式恢复另有语义 | [双会话交错](../src/features/chat/store/tool-batching.test.ts) 生成分批边界及终态前后事件，检查路由和队列消费次数。历史修复 `009bc643d` |
-| 关闭会话 | 活跃任务不被淘汰。历史晚到、终态和临时键转正后重新核算预算。保留待发队列和可操作卡片。删除后不能通过旧的恢复事件重新挂接 | [真实状态仓库](../src/features/chat/store.test.ts)、[关闭预算](../src/features/chat/store/tabs.test.ts)、[重试生命周期](../src/features/chat/store/subagent-status.test.ts) 覆盖关闭重开、同批与跨批恢复、跨引擎同名会话、发送回执晚到及重试期间关闭 |
+| 关闭会话 | 活跃任务不被淘汰。历史晚到、终态和临时键转正后重新核算预算。保留待发队列和可操作卡片。删除后不能通过旧的恢复事件重新挂接 | [真实状态仓库](../src/features/chat/store-closed-tabs.test.ts)、[关闭预算](../src/features/chat/store/tabs.test.ts)、[重试生命周期](../src/features/chat/store/subagent-status.test.ts) 覆盖关闭重开、同批与跨批恢复、跨引擎同名会话、发送回执晚到及重试期间关闭 |
 | 隐藏时间线 | 隐藏后停止渐显、分批解析和头像动画。返回保留原位置并显示最新文字。可见的非焦点分屏继续工作 | [分屏切换](../src/features/chat/session-timeline-keepalive.test.tsx)、[Markdown](../src/features/chat/components/Markdown.test.tsx)、[头像](../src/features/bots/bot-avatar-view.test.tsx) |
 | 历史图片 | 共享在途缩略图读取，卸载时解除订阅。跨消息选择只允许最后一次有效点击打开预览 | [图片回归](../src/features/chat/components/MessageImages.test.tsx) 交错读取成功、失败、换图、关闭与快速重挂载 |
 | 启动模型 | 显式选择优先，其次是上次请求和引擎默认值。回报名称和历史模型名不影响下一次请求 | [#1554 回归](../src/features/chat/launch-model.test.ts) 包含无请求记录、只有一条历史模型名和用户主动选择带 `-code` 的名称 |
-| 持久化 | 相同会话 ID 在不同引擎下独立。乱序写入后，重开数据库仍读取时间戳最新的请求模型 | [数据库测试](../src-tauri/src/db.rs) 的 `session_model_survives_reopen_per_engine_and_session_in_any_write_order` 穷举三次写入的六种排列，含无记录的引擎 |
+| 持久化 | 相同会话 ID 在不同引擎下独立。乱序写入后，重开数据库仍读取时间戳最新的请求模型 | [数据库测试](../src-tauri/src/db/tests/preferences.rs) 的 `session_model_survives_reopen_per_engine_and_session_in_any_write_order` 穷举三次写入的六种排列，含无记录的引擎 |
 | 分屏 | 拖动途中切换落点不触发拖拽源额外提交。在一致的页签快照下，非空格子只引用已打开的会话，同一会话至多占一格。空格可以重复 | [分屏同步](../src/features/chat/split/store.test.ts) 覆盖关闭活动页签、切换到空格、草稿转正及冷启动。[拖动回放](../src/features/chat/split/SplitLayout.test.tsx) 检查落点高亮、实际分屏、焦点和源行提交次数 |
 | Markdown 高亮 | 缓存命中和淘汰不改变最终高亮与复制原文。纯文本代码块命中缓存后保留选区，组件扩展修改节点不能污染共享缓存 | [高亮对照](../tests/cached-highlight.test.ts) 使用独立的 rehype-highlight 参考结果。[长代码回归](../src/features/chat/components/Markdown.test.tsx) 覆盖未知语言、未闭合围栏、转义、复制、选区及插件卸载 |
 | 问答与审批 | 侧栏和输入区指向同一待办。不同会话或轮次的回答、提交状态相互隔离。同一问题重编号或续帧时保留输入 | [监控组合](../src/features/chat/active-monitor.test.ts) 穷举 96 种状态。[组件联动](../src/features/chat/active-monitor.test.tsx) 和[问答回放](../src/features/chat/question.test.tsx) 覆盖旧轮审批、同序号、迟到回执及 OMP 续帧 |

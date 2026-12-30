@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ipcMocks = vi.hoisted(() => ({
   terminalOpen: vi.fn(async () => {}),
+  terminalClose: vi.fn(async () => {}),
   terminalWrite: vi.fn(async () => {}),
   terminalResize: vi.fn(async () => {}),
   revealInFileManager: vi.fn(async () => {}),
@@ -20,15 +21,21 @@ const ipcMocks = vi.hoisted(() => ({
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     terminalOpen: ipcMocks.terminalOpen,
+    terminalClose: ipcMocks.terminalClose,
     terminalWrite: ipcMocks.terminalWrite,
     terminalResize: ipcMocks.terminalResize,
     revealInFileManager: ipcMocks.revealInFileManager,
   },
 }));
 
-// The global terminal output listener opens a Tauri event; not under test here.
+const output = vi.hoisted(() => ({
+  deliver: (_chunks: { id: string; data: string }[]) => {},
+}));
 vi.mock("@/lib/events", () => ({
-  listenTerminalOutput: vi.fn(async () => () => {}),
+  listenTerminalOutput: async (deliver: typeof output.deliver) => {
+    output.deliver = deliver;
+    return () => {};
+  },
 }));
 
 const xtermMocks = vi.hoisted(() => {
@@ -164,7 +171,7 @@ import {
   FONT_CHANGE_EVENT,
 } from "@/features/settings/font";
 import { applyInterfaceTypography } from "@/features/settings/interface-typography";
-import { clearTerminalSessionState } from "./sessions";
+import { clearTerminalSessionState, terminalBacklog, hasTerminalSession } from "./sessions";
 
 void i18n;
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -249,6 +256,7 @@ describe("TerminalView wiring", () => {
     fontMocks.pending.length = 0;
     fontMocks.load.mockClear();
     ipcMocks.terminalOpen.mockClear();
+    ipcMocks.terminalClose.mockClear();
     ipcMocks.terminalWrite.mockClear();
     ipcMocks.terminalResize.mockClear();
     clearTerminalSessionState(ID);
@@ -448,5 +456,62 @@ describe("TerminalView wiring", () => {
       [ID, "x"],
       [ID, "x"],
     ]);
+  });
+
+  it("buffers while hidden, replays once and drops terminal output after the tab closes", async () => {
+    await mount();
+    output.deliver([{ id: ID, data: "中文" }]);
+    await unmount();
+    output.deliver([{ id: ID, data: "🙂" }]);
+    await mount();
+    expect(xtermMocks.instances[0].writes).toEqual(["中文"]);
+    expect(xtermMocks.instances[1].writes).toEqual(["中文🙂"]);
+    await unmount();
+    clearTerminalSessionState(ID);
+    output.deliver([{ id: ID, data: "stale" }]);
+    expect(terminalBacklog(ID)).toBe("");
+  });
+
+  it("does not start a bounded replay in the middle of an emoji", async () => {
+    await mount();
+    output.deliver([{ id: ID, data: "🙂" + "x".repeat(199_999) }]);
+    const backlog = terminalBacklog(ID);
+    expect(backlog.length).toBeLessThanOrEqual(200_000);
+    expect(backlog.charAt(0)).toBe("x");
+    expect(backlog.endsWith("xxx")).toBe(true);
+  });
+
+  it("does not resurrect a closed tab when a write fails after teardown", async () => {
+    const pending = Promise.withResolvers<void>();
+    ipcMocks.terminalWrite.mockReturnValueOnce(pending.promise);
+    await mount();
+    xtermMocks.instances[0].emitData("first");
+    xtermMocks.instances[0].emitData("queued");
+    clearTerminalSessionState(ID);
+    await unmount();
+    await act(async () => pending.reject(new Error("Terminal session not found")));
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledTimes(1);
+    expect(ipcMocks.terminalWrite).toHaveBeenCalledExactlyOnceWith(ID, "first");
+  });
+
+  it("retires a PTY that opens after the tab was removed", async () => {
+    const pending = Promise.withResolvers<void>();
+    ipcMocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    await mount();
+    clearTerminalSessionState(ID);
+    await unmount();
+    await act(async () => pending.resolve());
+    expect(ipcMocks.terminalClose).toHaveBeenCalledExactlyOnceWith(ID);
+    expect(hasTerminalSession(ID)).toBe(false);
+  });
+
+  it("keeps a PTY that opens after the dock was only hidden", async () => {
+    const pending = Promise.withResolvers<void>();
+    ipcMocks.terminalOpen.mockReturnValueOnce(pending.promise);
+    await mount();
+    await unmount();
+    await act(async () => pending.resolve());
+    expect(ipcMocks.terminalClose).not.toHaveBeenCalled();
+    expect(ipcMocks.terminalResize).not.toHaveBeenCalled();
   });
 });

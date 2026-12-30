@@ -3,7 +3,6 @@ import {
   memo,
   startTransition,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -18,24 +17,20 @@ import "katex/dist/katex.min.css";
 import { remarkDisplayMath } from "./remark-display-math";
 import { isAlertClassName, remarkGithubAlerts } from "./remark-github-alerts";
 import { AlertTitle } from "./github-alerts";
-import {
-  prepareMathText,
-  restoreMathDollars,
-} from "./math-delimiters";
+import { restoreMathDollars } from "./math-delimiters";
 import { RevealText } from "./reveal-text";
-import { useLiveReveal } from "./use-live-reveal";
+import type { StreamReveal } from "./stream-reveal";
 import { useTimelineVisible } from "./timeline-visibility";
-import { planLiveMarkdown, type LiveMarkdown } from "./live-markdown";
+import type { LiveMarkdown } from "./live-markdown";
+import { afterPaint, PROGRESSIVE_MARKDOWN_FROM, useMarkdownSource } from "./use-markdown-source";
 import { codeTokens, createCachedHighlighter, fenceTokens, sharedCachedHighlighter } from "./cached-highlight";
 import { readLongFence } from "./long-fence";
-import { splitMarkdown } from "./markdown-chunks";
 import { openExternal } from "@/lib/platform";
 import { useTranslation } from "react-i18next";
 import Copy from "lucide-react/dist/esm/icons/copy";
 import Check from "lucide-react/dist/esm/icons/check";
 import { useCopied } from "@/hooks/use-copied";
-import { useLiveMarkdownText } from "@/hooks/use-throttled";
-import { markdownRegistry, useRegistry } from "@ccgui/plugin-sdk";
+import { markdownRegistry, useRegistry, type MarkdownRendererDef } from "@ccgui/plugin-sdk";
 import { FileLinkContextMenu } from "./FileLinkContextMenu";
 import {
   imageCacheKey,
@@ -60,22 +55,6 @@ const MemoMarkdown = memo(ReactMarkdown);
 type PluginListProp = NonNullable<
   ComponentProps<typeof ReactMarkdown>["remarkPlugins"]
 >;
-
-/** Above this size a single ReactMarkdown tree is split into independent
- *  ~8k-char chunk trees: live streaming only re-parses the growing tail chunk
- *  (earlier memoized chunks stay untouched), and settled historical replies
- *  mount their chunks progressively across frames. */
-const PROGRESSIVE_MARKDOWN_FROM = 16_000;
-
-/** Let the plain snapshot paint before the transition starts parsing. */
-function afterPaint(callback: () => void): () => void {
-  if (typeof requestAnimationFrame === "function") {
-    const id = requestAnimationFrame(callback);
-    return () => cancelAnimationFrame(id);
-  }
-  const id = setTimeout(callback, 0);
-  return () => clearTimeout(id);
-}
 
 function openExternalUrl(url: string) {
   openExternal(url);
@@ -376,118 +355,46 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
-export default memo(function Markdown({
-  text: source,
-  workspacePath,
-  streaming = false,
-}: {
-  text: string;
-  workspacePath: string;
-  streaming?: boolean;
-}) {
-  const contributions = useRegistry(markdownRegistry);
-  const builtInOnly = contributions.length === 0;
-  // Flush a pending parse on hide. The first visible snapshot can include
-  // background appends and must reach the reveal cursor in the same commit.
-  const visible = useTimelineVisible();
-  const wasVisible = useRef(visible);
-  const text = useLiveMarkdownText(source, streaming && visible && wasVisible.current, builtInOnly);
-  // Both rehype plugins and component overrides can mutate highlighted nodes.
-  const cachedHighlight = useMemo(
-    () =>
-      builtInOnly
-        ? sharedCachedHighlighter
-        : createCachedHighlighter(undefined, { entries: 0, characters: 0 }),
-    [builtInOnly],
-  );
-  // Historical rows need no reveal spans/subscriptions. Once a live row uses
-  // them, retain its DOM shape on settle so selection does not jump.
-  const [revealEnabled, setRevealEnabled] = useState(streaming);
-  if (streaming && !revealEnabled) setRevealEnabled(true);
-  // `\[...\]` / `\(...\)` become the `$` delimiters remark-math knows, and
-  // nested `$...$` inside box commands (e.g. `\colorbox{yellow}{$x$}`) must
-  // not end remark-math's span early; the prepared text feeds both the plan
-  // and the renderer so reveal offsets stay aligned with the DOM.
-  const mathText = useMemo(() => prepareMathText(text), [text]);
-  const large = text.length > PROGRESSIVE_MARKDOWN_FROM;
-  // Above 16k chars, split into independent ~8k-char chunks. During live
-  // streaming all chunks stay mounted as rich Markdown so the user never sees
-  // formatted text collapse into raw plain text, while `MarkdownChunk` memo
-  // keeps settled prefix chunks from re-parsing on each tail flush. For
-  // settled historical mounts, paint plain-text placeholders first and mount
-  // chunks a couple per frame so opening a huge session never blocks input.
-  const chunks = useMemo(
-    () => (large ? splitMarkdown(mathText) : []),
-    [large, mathText],
-  );
-  const [markdownReadyFor, setMarkdownReadyFor] = useState<string | null>(null);
-  const [visibleChunks, setVisibleChunks] = useState(0);
-  useEffect(() => {
-    // Returning to a kept timeline must continue from the mounted chunks.
-    if (!visible || !large || streaming || revealEnabled || markdownReadyFor === mathText) return;
-    let cancelled = false;
-    const cancel = afterPaint(() => {
-      if (cancelled) return;
-      startTransition(() => {
-        setVisibleChunks(1);
-        setMarkdownReadyFor(mathText);
-      });
-    });
-    return () => {
-      cancelled = true;
-      cancel();
-    };
-  }, [visible, large, streaming, revealEnabled, markdownReadyFor, mathText]);
-  const showMarkdown = !large || streaming || revealEnabled || markdownReadyFor === mathText;
-  const mountedChunks = streaming || revealEnabled ? chunks.length : visibleChunks;
-  useEffect(() => {
-    if (!visible || streaming || revealEnabled || !showMarkdown || !large || visibleChunks === 0 || visibleChunks >= chunks.length) {
-      return;
-    }
-    let cancelled = false;
-    let frame = 0;
-    const schedule = (callback: () => void) => {
-      if (typeof requestAnimationFrame === "function") {
-        frame = requestAnimationFrame(callback);
-      } else {
-        frame = window.setTimeout(callback, 16);
-      }
-    };
-    const cancel = () => {
-      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frame);
-      else window.clearTimeout(frame);
-    };
-    const step = () => {
-      schedule(() => {
-        if (cancelled) return;
-        setVisibleChunks((count) => Math.min(count + 2, chunks.length));
-        step();
-      });
-    };
-    step();
-    return () => {
-      cancelled = true;
-      cancel();
-    };
-  }, [visible, streaming, revealEnabled, showMarkdown, large, visibleChunks, chunks.length]);
-  // Only committed snapshots can seed reuse. External plugins may transform
-  // the whole document, so give them a single fresh tree every time.
-  const reveal = revealEnabled && !large;
-  const committed = useRef<LiveMarkdown>();
-  const plan = useMemo(
-    () => reveal ? planLiveMarkdown(mathText, contributions.length ? undefined : committed.current) : undefined,
-    [mathText, contributions, reveal],
-  );
-  useLayoutEffect(() => {
-    wasVisible.current = visible;
-    committed.current = contributions.length ? undefined : plan;
-  }, [plan, contributions, visible]);
-  // Show already-received text on mount (including virtualizer remounts);
-  // smooth only subsequent arrivals, never replay a paragraph from empty.
-  const controller = useLiveReveal(plan ?? "", streaming && reveal);
+function renderMarkdownLink(url: string, children: ReactNode, workspacePath: string) {
+  if (isFileLinkUrl(url)) {
+    return (
+      <FileLink href={url} path={decodeFileLink(url)} workspacePath={workspacePath}>
+        {children}
+      </FileLink>
+    );
+  }
+  if (/^(https?:|mailto:)/.test(url)) {
+    return (
+      <a
+        href={url}
+        onClick={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          openExternalUrl(url);
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
+  // A relative/absolute link target that is itself a file path.
+  if (url && isLinkableFilePath(url)) {
+    return (
+      <FileLink href={url} path={url} workspacePath={workspacePath}>
+        {children}
+      </FileLink>
+    );
+  }
+  // Unrecognized or blocked scheme (blanked by urlTransform, file:,
+  // in-page "#" which would hit HashRouter, ...): render the label as
+  // plain text, never a navigable anchor.
+  return <span>{children}</span>;
+}
+
+function useHostComponents(workspacePath: string, controller: StreamReveal) {
   // Stable components map: a new reference makes ReactMarkdown discard its
   // HAST tree and re-parse the whole document.
-  const hostComponents = useMemo<Components>(
+  return useMemo<Components>(
     () => ({
       span: ({ node, className, children, ...rest }) => {
         const start = node?.properties.dataStreamStart;
@@ -502,42 +409,7 @@ export default memo(function Markdown({
       img: ({ src, alt, title }) => (
         <MarkdownImage src={src} alt={alt} title={title} workspacePath={workspacePath} />
       ),
-      a: ({ href, children }) => {
-        const url = href ?? "";
-        if (isFileLinkUrl(url)) {
-          return (
-            <FileLink href={url} path={decodeFileLink(url)} workspacePath={workspacePath}>
-              {children}
-            </FileLink>
-          );
-        }
-        if (/^(https?:|mailto:)/.test(url)) {
-          return (
-            <a
-              href={url}
-              onClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                openExternalUrl(url);
-              }}
-            >
-              {children}
-            </a>
-          );
-        }
-        // A relative/absolute link target that is itself a file path.
-        if (url && isLinkableFilePath(url)) {
-          return (
-            <FileLink href={url} path={url} workspacePath={workspacePath}>
-              {children}
-            </FileLink>
-          );
-        }
-        // Unrecognized or blocked scheme (blanked by urlTransform, file:,
-        // in-page "#" which would hit HashRouter, ...): render the label as
-        // plain text, never a navigable anchor.
-        return <span>{children}</span>;
-      },
+      a: ({ href, children }) => renderMarkdownLink(href ?? "", children, workspacePath),
       code: ({ node, className, children }) => {
         const tokens = node && codeTokens(node);
         if (tokens) return <code className={className}><HighlightedTokens tokens={tokens} /></code>;
@@ -568,6 +440,23 @@ export default memo(function Markdown({
       },
     }),
     [workspacePath, controller],
+  );
+}
+
+function useMarkdownPipeline(
+  hostComponents: Components,
+  contributions: readonly MarkdownRendererDef[],
+  large: boolean,
+  streaming: boolean,
+) {
+  const builtInOnly = contributions.length === 0;
+  // Both rehype plugins and component overrides can mutate highlighted nodes.
+  const cachedHighlight = useMemo(
+    () =>
+      builtInOnly
+        ? sharedCachedHighlighter
+        : createCachedHighlighter(undefined, { entries: 0, characters: 0 }),
+    [builtInOnly],
   );
   // Plugin pipeline contributions (plan §4.2 #5): host defaults first, then
   // each plugin's in registration order. Plugin halves arrive as `unknown[]`
@@ -617,6 +506,25 @@ export default memo(function Markdown({
     }
     return merged;
   }, [hostComponents, contributions]);
+  return { components, remarkPlugins, rehypePlugins, chunkRehypePlugins };
+}
+
+export default memo(function Markdown({
+  text: source,
+  workspacePath,
+  streaming = false,
+}: {
+  text: string;
+  workspacePath: string;
+  streaming?: boolean;
+}) {
+  const contributions = useRegistry(markdownRegistry);
+  const {
+    text, mathText, chunks, large, showMarkdown, mountedChunks, plan, controller, builtInOnly,
+  } = useMarkdownSource(source, streaming, contributions);
+  const hostComponents = useHostComponents(workspacePath, controller);
+  const { components, remarkPlugins, rehypePlugins, chunkRehypePlugins } =
+    useMarkdownPipeline(hostComponents, contributions, large, streaming);
 
   return (
     <div className="prose-chat text-body-regular text-text-primary">

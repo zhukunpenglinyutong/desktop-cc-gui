@@ -148,6 +148,34 @@ fn infer_provider(id: &str) -> &'static str {
     }
 }
 
+const MODEL_NAMES: &[(&str, &str)] = &[
+    ("hy4-preview", "Hunyuan 4 Preview"),
+    ("hy3", "Hunyuan 3"),
+    ("hy3-x", "Hunyuan 3X"),
+    ("step-5-preview", "Step 5 Preview"),
+    ("space-bunny", "Space Bunny"),
+    ("deepseek-v4-pro", "DeepSeek V4 Pro"),
+    ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    ("deepseek-flash", "DeepSeek Flash"),
+    ("glm-5.3", "GLM 5.3"),
+    ("glm-5.3-flash", "GLM 5.3 Flash"),
+    ("glm-5.3-flashx", "GLM 5.3 FlashX"),
+    ("glm-5.2", "GLM 5.2"),
+    ("glm-5.1", "GLM 5.1"),
+    ("glm-5v-turbo", "GLM 5V Turbo"),
+    ("minimax-m3.1-flash", "MiniMax M3.1 Flash"),
+    ("minimax-m3-pay", "MiniMax M3"),
+    ("minimax-m2.7", "MiniMax M2.7"),
+    ("kimi-k3", "Kimi K3"),
+    ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
+    ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+    ("kimi-k3-2", "Kimi K3.2"),
+    ("kimi-k2.8-preview", "Kimi K2.8 Preview"),
+    ("kimi-k2.7", "Kimi K2.7"),
+    ("kimi-k2.6", "Kimi K2.6"),
+    ("mimo-v2.6-pro", "MiMo V2.6 Pro"),
+];
+
 fn friendly_model_name(id: &str) -> String {
     let bare = id.strip_prefix("custom:").unwrap_or(id);
     let (prefix, model) = if let Some((vendor, rest)) = bare.split_once('/') {
@@ -155,34 +183,10 @@ fn friendly_model_name(id: &str) -> String {
     } else {
         (None, bare)
     };
-    let model_name = match model {
-        "hy4-preview" => "Hunyuan 4 Preview",
-        "hy3" => "Hunyuan 3",
-        "hy3-x" => "Hunyuan 3X",
-        "step-5-preview" => "Step 5 Preview",
-        "space-bunny" => "Space Bunny",
-        "deepseek-v4-pro" => "DeepSeek V4 Pro",
-        "deepseek-v4.1-flash" => "DeepSeek V4.1 Flash",
-        "deepseek-flash" => "DeepSeek Flash",
-        "glm-5.3" => "GLM 5.3",
-        "glm-5.3-flash" => "GLM 5.3 Flash",
-        "glm-5.3-flashx" => "GLM 5.3 FlashX",
-        "glm-5.2" => "GLM 5.2",
-        "glm-5.1" => "GLM 5.1",
-        "glm-5v-turbo" => "GLM 5V Turbo",
-        "minimax-m3.1-flash" => "MiniMax M3.1 Flash",
-        "minimax-m3-pay" => "MiniMax M3",
-        "minimax-m2.7" => "MiniMax M2.7",
-        "kimi-k3" => "Kimi K3",
-        "kimi-k3.1-pro" => "Kimi K3.1 Pro",
-        "kimi-k3.1-pro-highspeed" => "Kimi K3.1 Pro Highspeed",
-        "kimi-k3-2" => "Kimi K3.2",
-        "kimi-k2.8-preview" => "Kimi K2.8 Preview",
-        "kimi-k2.7" => "Kimi K2.7",
-        "kimi-k2.6" => "Kimi K2.6",
-        "mimo-v2.6-pro" => "MiMo V2.6 Pro",
-        _ => model,
-    };
+    let model_name = MODEL_NAMES
+        .iter()
+        .find_map(|&(id, name)| (id == model).then_some(name))
+        .unwrap_or(model);
     if let Some(vendor) = prefix {
         format!("{vendor}/{model_name}")
     } else {
@@ -229,6 +233,20 @@ fn fallback_catalog(default_model: Option<&str>) -> Vec<EngineModel> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn known_aliases_keep_vendor_and_unknown_names_remain_verbatim() {
+        let mut ids = std::collections::HashSet::new();
+        for &(id, name) in MODEL_NAMES {
+            assert!(ids.insert(id), "duplicate model {id}");
+            assert_eq!(friendly_model_name(id), name);
+            assert_eq!(
+                friendly_model_name(&format!("custom:vendor/{id}")),
+                format!("vendor/{name}")
+            );
+        }
+        assert_eq!(friendly_model_name("custom:v/new/route"), "v/new/route");
+        assert_eq!(friendly_model_name("Unlisted"), "Unlisted");
+    }
     #[test]
     fn parse_help_models_separates_enterprise_models_to_bottom() {
         let help = r#"

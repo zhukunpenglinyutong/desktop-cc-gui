@@ -34,6 +34,8 @@ describe("engine-compat polyfills", () => {
     remove(Object, "hasOwn");
     remove(Promise, "withResolvers");
     remove(Array.prototype, "at");
+    remove(Array.prototype, "findLast");
+    remove(Array.prototype, "findLastIndex");
     remove(String.prototype, "at");
     remove(URL, "canParse");
     remove(globalThis, "structuredClone");
@@ -43,6 +45,10 @@ describe("engine-compat polyfills", () => {
     expect(Object.hasOwn({ a: 1 }, "a")).toBe(true);
     expect(Object.hasOwn({ a: 1 }, "b")).toBe(false);
     expect([1, 2, 3].at(-1)).toBe(3);
+    expect([1, 2, 3].findLast(n => n < 3)).toBe(2);
+    expect([1, 2, 3].findLast(n => n > 3)).toBeUndefined();
+    expect([1, 2, 3].findLastIndex(n => n < 3)).toBe(1);
+    expect([1, 2, 3].findLastIndex(n => n > 3)).toBe(-1);
     expect("abc".at(-1)).toBe("c");
     expect(URL.canParse("https://example.com/x")).toBe(true);
     expect(URL.canParse(":: not a url")).toBe(false);
@@ -53,6 +59,19 @@ describe("engine-compat polyfills", () => {
     const rejectMe = Promise.withResolvers<number>();
     rejectMe.reject(new Error("nope"));
     await expect(rejectMe.promise).rejects.toThrow("nope");
+  });
+
+  it("checks cancellation when the WebView lacks throwIfAborted and reason", () => {
+    remove(AbortSignal.prototype, "throwIfAborted");
+    installEngineCompatPolyfills();
+    const controller = new AbortController();
+    const { signal } = controller;
+    expect(() => signal.throwIfAborted()).not.toThrow();
+    const reason = new Error("export cancelled");
+    controller.abort(reason);
+    expect(() => signal.throwIfAborted()).toThrow(reason);
+    Object.defineProperty(signal, "reason", { value: undefined });
+    expect(() => signal.throwIfAborted()).toThrow(expect.objectContaining({ name: "AbortError" }));
   });
 
   it("keeps a native implementation instead of overriding it", () => {

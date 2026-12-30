@@ -122,6 +122,78 @@ describe("ordered tool batches", () => {
     expect(messages[3]).toBe(history[3]);
   });
 
+  it("skips an already settled ordered prefix across frames, parallel results and replays", () => {
+    let reads = 0;
+    const history = Array.from({ length: 256 }, (_, index): Message => new Proxy({
+      seq: index + 1, role: "tool", text: "history", ts: null, toolCallId: String(index),
+    }, { get(target, property, receiver) { reads++; return Reflect.get(target, property, receiver); } }));
+    const { store, deps } = setup(history);
+    // Avoid a separate history walk to resolve missing launch metadata.
+    store.setState(s => ({ bySession: { ...s.bySession, [KEY]: {
+      ...s.bySession[KEY], activeModel: "m", activeEffort: "high",
+    } } }));
+    const result = (id: string) => tool("Read", { toolCallId: id, patch: true, result: id });
+    handleEngineEvents([tool("Read", { toolCallId: "first" }), result("first")], deps);
+    reads = 0;
+    handleEngineEvents([event("delta", "中🙂")], deps);
+    flushPendingStreams(deps.set);
+    handleEngineEvents([event("thinking", "想"), tool("Read", { toolCallId: "a" }), tool("Read", { toolCallId: "b" })], deps);
+    handleEngineEvents([result("b"), result("a")], deps);
+    const snapshot = store.getState();
+    handleEngineEvents([result("b"), result("a")], deps);
+    expect(store.getState()).toBe(snapshot);
+    expect(reads).toBe(0);
+    expect(snapshot.bySession[KEY].messages.slice(256)).toMatchObject([
+      { result: "first" }, { live: false, text: "中🙂" }, { live: false, text: "想" }, { result: "a" }, { result: "b" },
+    ]);
+  });
+
+  it("matches a cold history scan after each batch even when ids or sequence numbers repeat", () => {
+    const id = fc.constantFrom("a", "b", "c", undefined);
+    const entry = fc.record({
+      text: fc.constantFrom("Read", "ReadFile", "Write"), toolCallId: id,
+      patch: fc.boolean(), partialResult: fc.boolean(), result: fc.option(fc.string({ maxLength: 3 }), { nil: undefined }),
+      args: fc.constantFrom(null, { value: "中" }, undefined),
+    });
+    fc.assert(fc.property(
+      fc.boolean(), fc.array(fc.array(entry, { minLength: 1, maxLength: 6 }), { minLength: 2, maxLength: 10 }),
+      (ordered, batches) => {
+        const initial: Message[] = [
+          { seq: 1, role: "tool", text: "Read", ts: null, toolCallId: "a" },
+          { seq: 2, role: "assistant", text: "🙂", ts: null, live: true },
+          { seq: ordered ? 3 : 1, role: "tool", text: "Write", ts: null, toolCallId: "a" },
+        ];
+        const { store, deps } = setup(initial);
+        for (const batch of batches) {
+          const previous = store.getState().bySession[KEY].messages;
+          const cold = setup(previous.slice());
+          appendToolMessages(cold.deps.set, KEY, batch, null);
+          appendToolMessages(deps.set, KEY, batch, null);
+          expect(store.getState().bySession[KEY].messages).toEqual(cold.store.getState().bySession[KEY].messages);
+        }
+      },
+    ), { seed: 281, numRuns: 128 });
+  });
+
+  it("rechecks non-tail live rows and duplicate seqs on same-length history replacement", () => {
+    const { store, deps } = setup();
+    handleEngineEvents([
+      tool("Read", { toolCallId: "a" }), tool("Write", { toolCallId: "b" }),
+      tool("Read", { toolCallId: "a", patch: true, result: "done" }),
+    ], deps);
+    const before = store.getState().bySession[KEY];
+    const replaced: Message[] = [
+      { ...before.messages[0], live: true }, { ...before.messages[1], seq: before.messages[0].seq },
+    ];
+    store.setState(s => ({ bySession: { ...s.bySession, [KEY]: { ...before, messages: replaced } } }));
+    handleEngineEvents([tool("Write", { toolCallId: "b", patch: true, args: { path: "x" } })], deps);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([
+      { live: false, args: { path: "x" } }, { args: { path: "x" } },
+    ]);
+    expect(replaced[0].live).toBe(true);
+    expect(before.messages[0].args).toBeUndefined();
+  });
+
   it("commits 128 starts, args and results once with bounded history work", () => {
     let reads = 0;
     const history = Array.from({ length: 256 }, (_, index): Message => new Proxy({

@@ -347,6 +347,8 @@
   --color-status-cyan-text:         var(--color-cyan-800);
   --color-status-green-background:  var(--color-green-200);
   --color-status-green-text:        var(--color-green-600);
+  /* Small status captions need more contrast than the checkmark on green-200. */
+  --color-status-green-label:       #007936;
   --color-status-blue-background:   var(--color-blue-200);
   --color-status-blue-text:         var(--color-blue-800);
   --color-status-purple-background: var(--color-purple-100);
@@ -541,6 +543,7 @@
   --color-status-cyan-text:         var(--color-cyan-400);
   --color-status-green-background:  color-mix(in srgb, var(--color-green-950) 60%, transparent);
   --color-status-green-text:        var(--color-green-400);
+  --color-status-green-label:       var(--color-status-green-text);
   --color-status-blue-background:   color-mix(in srgb, var(--color-blue-950) 60%, transparent);
   --color-status-blue-text:         var(--color-blue-300);
   --color-status-purple-background: color-mix(in srgb, var(--color-purple-900) 50%, transparent);
@@ -664,6 +667,7 @@
   --color-status-cyan-text:         var(--color-status-cyan-text);
   --color-status-green-background:  var(--color-status-green-background);
   --color-status-green-text:        var(--color-status-green-text);
+  --color-status-green-label:       var(--color-status-green-label);
   --color-status-blue-background:   var(--color-status-blue-background);
   --color-status-blue-text:         var(--color-status-blue-text);
   --color-status-purple-background: var(--color-status-purple-background);
