@@ -87,19 +87,41 @@ function createMatcher(query: string, options: TextSearchOptions): TextMatcher |
   return {
     exec(text) {
       const haystack = options.caseSensitive ? text : text.toLowerCase();
+      const locate = haystack.length === text.length ? null : createSourceLocator(text);
       const matches: TextMatchRange[] = [];
       let from = 0;
       for (;;) {
         const at = haystack.indexOf(literal, from);
         if (at === -1) break;
-        const end = at + literal.length;
-        if (!options.wholeWord || isWholeWord(text, at, end)) {
-          matches.push({ start: at, end });
+        from = at + literal.length;
+        const start = locate ? locate(at).start : at;
+        const last = locate?.(from - 1);
+        const end = last?.end ?? from;
+        if (!options.wholeWord || isWholeWord(text, start, end)) {
+          matches.push({ start, end });
+          // A hit ending on the i of lower-cased İ also consumes its dot.
+          if (last) from = last.foldedEnd;
         }
-        from = end;
       }
       return matches;
     },
+  };
+}
+
+/** Locate the source character containing a UTF-16 offset in the lower-cased
+ * copy. Match offsets arrive in order, so only scan as far as the last hit. */
+function createSourceLocator(text: string) {
+  let start = 0;
+  let end = 0;
+  let foldedEnd = 0;
+  return (offset: number) => {
+    while (foldedEnd <= offset && end < text.length) {
+      start = end;
+      const char = codePointAt(text, start);
+      end += char.length;
+      foldedEnd += char.toLowerCase().length;
+    }
+    return { start, end, foldedEnd };
   };
 }
 

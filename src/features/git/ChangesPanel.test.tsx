@@ -155,6 +155,28 @@ describe("ChangesPanel virtual rows", () => {
     expect(vi.mocked(useGitStore.getState().stage).mock.lastCall?.[1]).toHaveLength(2000);
   });
 
+  it("never offers row, folder or group discard for a nested repository", () => {
+    act(() => useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: {
+        "/repo": {
+          ...statusByWorkspace["/repo"]!,
+          untracked: [
+            { path: "src/embedded/", status: "added" },
+            { path: "src/submodule", status: "added", discardable: false },
+            { path: "src/ordinary.ts", status: "added", discardable: true },
+          ],
+        },
+      },
+    })));
+    const section = container.querySelectorAll("section")[2];
+    expect(section.textContent).toContain("embedded");
+    expect(section.textContent).toContain("submodule");
+    expect(section.textContent).not.toContain("git.discardAll");
+    const buttons = section.querySelectorAll('[aria-label="git.discard"]');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest("li")?.textContent).toContain("ordinary.ts");
+  });
+
   it("unmounts a collapsed group's rows and restores them on expand", () => {
     const section = container.querySelectorAll("section")[1];
     const toggle = section.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
@@ -293,6 +315,41 @@ describe("ChangesPanel virtual rows", () => {
     act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" visible />));
     expect(container.querySelector("header")!.textContent).toContain("stage failed");
     expect(container.querySelector("header")!.textContent).not.toContain("stage pending");
+  });
+
+  function showNestedRepository() {
+    // The file tree can select a second repository under the same workspace,
+    // including one with identical relative paths.
+    act(() => useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: { ...statusByWorkspace, "/repo/nested": statusByWorkspace["/repo"] },
+    })));
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo/nested" />));
+  }
+
+  it("does not retarget a discard confirmation to the newly selected repository", async () => {
+    const discard = container.querySelector<HTMLButtonElement>('[aria-label="git.discard"]')!;
+    const confirm = () => [...container.querySelectorAll("button")].find((b) => b.textContent === "confirm");
+    act(() => discard.click());
+    expect(confirm()).toBeDefined();
+    showNestedRepository();
+    await act(async () => confirm()?.click());
+    expect(useGitStore.getState().discard).not.toHaveBeenCalled();
+    expect(confirm()).toBeUndefined();
+  });
+
+  it("keeps draft text and late action errors with their own repository", async () => {
+    let reject!: (error: Error) => void;
+    useGitStore.setState({ stage: () => new Promise((_, fail) => { reject = fail; }) });
+    act(() => [...container.querySelectorAll("button")].find((b) => b.textContent === "write draft")!.click());
+    act(() => container.querySelector<HTMLButtonElement>('[aria-label="git.stage"]')!.click());
+    showNestedRepository();
+    expect(container.querySelector("textarea")!.value).toBe("");
+    expect(container.querySelector("header")!.textContent).not.toContain("stage pending");
+    await act(async () => reject(new Error("parent stage failed")));
+    expect(container.querySelector("header")!.textContent).not.toContain("parent stage failed");
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    expect(container.querySelector("textarea")!.value).toBe("saved draft");
+    expect(container.querySelector("header")!.textContent).toContain("parent stage failed");
   });
 
   it("keeps an open discard confirmation in place when a refresh fails meanwhile", () => {

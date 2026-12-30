@@ -431,24 +431,20 @@ fn remove_dir_except_tool_results(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::fixtures::HomeGuard;
 
     struct Fixture {
         home: PathBuf,
-        previous: Option<std::ffi::OsString>,
-        _lock: parking_lot::MutexGuard<'static, ()>,
+        _guard: HomeGuard,
     }
     impl Fixture {
         fn new() -> Self {
-            let lock = super::super::scanner::tests::HOME_LOCK.lock();
             let home = std::env::temp_dir()
                 .join(format!("ccgui-claude-sessions-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(home.join("projects/project")).unwrap();
-            let previous = std::env::var_os("CLAUDE_CONFIG_DIR");
-            std::env::set_var("CLAUDE_CONFIG_DIR", &home);
             Self {
+                _guard: HomeGuard::set_var("CLAUDE_CONFIG_DIR", &home),
                 home,
-                previous,
-                _lock: lock,
             }
         }
         fn path(&self) -> PathBuf {
@@ -457,10 +453,6 @@ mod tests {
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
-                None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
-            }
             let _ = std::fs::remove_dir_all(&self.home);
         }
     }
@@ -716,7 +708,10 @@ mod tests {
         std::fs::write(&path, "original").unwrap();
         std::fs::create_dir(path.with_extension("")).unwrap();
         std::fs::write(sidecar(&path), r#"{"customTitle":"linked"}"#).unwrap();
-        assert_eq!(read_sidecar_title(&path).unwrap().as_deref(), Some("linked"));
+        assert_eq!(
+            read_sidecar_title(&path).unwrap().as_deref(),
+            Some("linked")
+        );
         rename(&path, "renamed").unwrap();
         assert_eq!(read_title(&path).unwrap().as_deref(), Some("renamed"));
         delete(&path).unwrap();

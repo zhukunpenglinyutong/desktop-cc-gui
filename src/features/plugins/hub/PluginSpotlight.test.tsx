@@ -185,6 +185,28 @@ describe("PluginSpotlight", () => {
     expect(carousel()!.textContent).toContain("2 / 2");
   });
 
+  it("keeps a single progress timer paused until both visibility and focus permit playback", async () => {
+    await renderMarket(
+      [entry(), entry({ id: "auto-title", name: "会话自动命名" })],
+      [featured(), featured({ id: "auto-title" })],
+    );
+    const tab = carousel()!.querySelector<HTMLButtonElement>('[role="tab"]')!;
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    try {
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(progress()!.className).toContain("[animation-play-state:paused]");
+      act(() => tab.focus());
+      hidden.mockReturnValue(false);
+      act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(progress()!.className).toContain("[animation-play-state:paused]");
+      act(() => tab.blur());
+      expect(progress()!.className).not.toContain("[animation-play-state:paused]");
+      expect(carousel()!.querySelectorAll(".animate-spotlight-progress")).toHaveLength(1);
+    } finally {
+      hidden.mockRestore();
+    }
+  });
+
   it("does not autoplay under prefers-reduced-motion", async () => {
     reduceMotion.value = true;
     await renderMarket([entry()], [featured()]);

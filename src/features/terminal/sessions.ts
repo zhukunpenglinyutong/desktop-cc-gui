@@ -28,6 +28,14 @@ function sessionFor(id: string): Session {
   return session;
 }
 
+export function registerTerminalTab(id: string): void {
+  sessionFor(id);
+}
+
+export function hasTerminalTab(id: string): boolean {
+  return sessions.has(id);
+}
+
 function append(buffer: string, data: string): string {
   const next = buffer + data;
   const start = next.length - MAX_BUFFER_CHARS;

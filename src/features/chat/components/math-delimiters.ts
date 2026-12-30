@@ -24,147 +24,101 @@ export const NESTED_DOLLAR = "\uE000";
 /** The delimiter that ends the math span the walker is inside. */
 type Closer = "$" | "$$" | "\\)" | "\\]";
 
+function tildeFenceEnd(text: string, i: number): number {
+  // A tilde fence may contain shorter runs and literal math delimiters.
+  let openEnd = i + 3;
+  while (text[openEnd] === "~") openEnd++;
+  const closing = /\n {0,3}(~{3,})[ \t]*(?=\r?\n|$)/g;
+  closing.lastIndex = openEnd;
+  let close;
+  do {
+    close = closing.exec(text);
+  } while (close && close[1].length < openEnd - i);
+  return close ? closing.lastIndex : text.length;
+}
+
+function backtickEnd(text: string, start: number): number {
+  let end = start + 1;
+  while (text[end] === "`") end += 1;
+  const run = end - start;
+  if (run >= 3) {
+    // Preserve the closing line for the outer scanner, just as for prose.
+    const close = text.slice(end).search(/\n`{3,}[ \t]*(?=\n|$)/);
+    return close === -1 ? text.length : end + close;
+  }
+  const close = text.indexOf("`".repeat(run), end);
+  return close === -1 ? text.length : close + run;
+}
+
+// Consume one formula through its matching delimiter. Braces inside
+// command arguments shield nested dollars from the Markdown parser.
+function appendMath(text: string, start: number, closer: Closer, out: string[]): number {
+  let depth = 0;
+  let i = start;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      if (closer.length === 2 && text[i + 1] === closer[1]) {
+        out.push(closer === "\\)" ? "$" : "$$");
+        return i + 2;
+      }
+      out.push(text.slice(i, i + 2));
+      i += 2;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    if (ch === "}") depth = Math.max(0, depth - 1);
+    if (ch === "$") {
+      if (depth === 0 && (closer === "$" || (closer === "$$" && text[i + 1] === "$"))) {
+        out.push(closer);
+        return i + closer.length;
+      }
+      out.push(NESTED_DOLLAR);
+    } else {
+      out.push(ch);
+    }
+    i += 1;
+  }
+  return i;
+}
+
 /** Rewrite the delimiters remark-math does not know, and hide the nested
  *  dollars it would otherwise end a formula on. */
 export function prepareMathText(text: string): string {
   if (!text.includes("$") && !text.includes("\\")) return text;
   const out: string[] = [];
-  let mode: "none" | "inline" | "display" = "none";
-  let closer: Closer = "$";
-  let depth = 0;
   let i = 0;
   const n = text.length;
+
   while (i < n) {
     const ch = text[i];
-    if (mode !== "none") {
-      if (ch === "\\") {
-        // `\)` / `\]` end the span LaTeX opened with `\(` / `\[`; every other
-        // backslash pair is TeX the engine needs verbatim (`\frac`, `\,`, …).
-        if (closer.length === 2 && text[i + 1] === closer[1]) {
-          mode = "none";
-          out.push(closer === "\\)" ? "$" : "$$");
-        } else {
-          out.push(ch);
-          if (i + 1 < n) out.push(text[i + 1]);
-        }
-        i += 2;
-        continue;
-      }
-      if (ch === "{") {
-        depth += 1;
-        out.push(ch);
-        i += 1;
-        continue;
-      }
-      if (ch === "}") {
-        depth = Math.max(0, depth - 1);
-        out.push(ch);
-        i += 1;
-        continue;
-      }
-      if (ch === "$") {
-        if (closer === "$$" && text[i + 1] === "$" && depth === 0) {
-          mode = "none";
-          out.push("$$");
-          i += 2;
-        } else if (closer === "$" && depth === 0) {
-          mode = "none";
-          out.push("$");
-          i += 1;
-        } else {
-          // Inside a command argument (or a lone dollar in display math)
-          // this is a nested math-mode marker — keep it for KaTeX, hide it
-          // from remark-math.
-          out.push(NESTED_DOLLAR);
-          i += 1;
-        }
-        continue;
-      }
-      out.push(ch);
-      i += 1;
-      continue;
-    }
     if (ch === "~" && text.startsWith("~~~", i) && /(?:^|\n) {0,3}$/.test(text.slice(Math.max(0, i - 4), i))) {
-      // A tilde fence may contain shorter runs and literal math delimiters.
-      let openEnd = i + 3;
-      while (text[openEnd] === "~") openEnd++;
-      const closing = /\n {0,3}(~{3,})[ \t]*(?=\r?\n|$)/g;
-      closing.lastIndex = openEnd;
-      let close;
-      do {
-        close = closing.exec(text);
-      } while (close && close[1].length < openEnd - i);
-      const end = close ? closing.lastIndex : n;
+      const end = tildeFenceEnd(text, i);
       out.push(text.slice(i, end));
       i = end;
       continue;
     }
     if (ch === "`") {
-      let run = 0;
-      while (i + run < n && text[i + run] === "`") run += 1;
-      const backticks = "`".repeat(run);
-      i += run;
-      if (run >= 3) {
-        // Fenced block: copy verbatim through the closing fence line.
-        const rest = text.slice(i);
-        const close = rest.search(/\n`{3,}[ \t]*(?=\n|$)/);
-        if (close === -1) {
-          out.push(backticks + rest);
-          i = n;
-        } else {
-          out.push(backticks + rest.slice(0, close));
-          i += close;
-        }
-      } else {
-        // Code span: copy verbatim through a run of the same length.
-        const rest = text.slice(i);
-        const close = rest.indexOf("`".repeat(run));
-        if (close === -1) {
-          out.push(backticks + rest);
-          i = n;
-        } else {
-          out.push(backticks + rest.slice(0, close + run));
-          i += close + run;
-        }
-      }
+      const end = backtickEnd(text, i);
+      out.push(text.slice(i, end));
+      i = end;
       continue;
     }
     if (ch === "\\") {
       const next = text[i + 1];
-      if (next === "(") {
-        mode = "inline";
-        closer = "\\)";
-        depth = 0;
-        out.push("$");
+      if (next === "(" || next === "[") {
+        out.push(next === "(" ? "$" : "$$");
+        i = appendMath(text, i + 2, next === "(" ? "\\)" : "\\]", out);
+      } else {
+        out.push(text.slice(i, i + 2));
         i += 2;
-        continue;
       }
-      if (next === "[") {
-        mode = "display";
-        closer = "\\]";
-        depth = 0;
-        out.push("$$");
-        i += 2;
-        continue;
-      }
-      out.push(ch);
-      if (i + 1 < n) out.push(next);
-      i += 2;
       continue;
     }
     if (ch === "$") {
-      if (text[i + 1] === "$") {
-        mode = "display";
-        closer = "$$";
-        out.push("$$");
-        i += 2;
-      } else {
-        mode = "inline";
-        closer = "$";
-        out.push("$");
-        i += 1;
-      }
-      depth = 0;
+      const closer = text[i + 1] === "$" ? "$$" : "$";
+      out.push(closer);
+      i = appendMath(text, i + closer.length, closer, out);
       continue;
     }
     out.push(ch);

@@ -14,7 +14,9 @@ import { createInputQueue } from "./input-queue";
 import { TerminalContextMenu, type TerminalMenuState } from "./TerminalContextMenu";
 import {
   getOpenedTerminal,
+  hasTerminalSession,
   markTerminalClosed,
+  hasTerminalTab,
   openTerminalSession,
   setTerminalWriter,
   terminalBacklog,
@@ -43,6 +45,261 @@ function waitForFontLoad(family: string, size: number): Promise<void> {
   }
 }
 
+function terminalLayout(term: Terminal, fit: FitAddon, id: string) {
+  let disposed = false;
+  let resizeTimer: number | undefined;
+  const safeFit = () => {
+    try {
+      fit.fit();
+    } catch {
+      // Zero-size host mid-layout; the next ResizeObserver tick refits.
+    }
+  };
+
+  // Debounced PTY size sync. Fit every frame so the canvas tracks drags, but
+  // only push cols/rows once the change settles.
+  const schedulePtyResize = () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = window.setTimeout(() => {
+      resizeTimer = undefined;
+      if (!disposed && hasTerminalSession(id)) {
+        void ipc.terminalResize(id, term.cols, term.rows).catch(() => {});
+      }
+    }, PTY_RESIZE_DEBOUNCE_MS);
+  };
+
+  const refit = () => {
+    if (disposed) return;
+    safeFit();
+    schedulePtyResize();
+  };
+
+  return {
+    refit,
+    schedulePtyResize,
+    dispose() {
+      disposed = true;
+      clearTimeout(resizeTimer);
+    },
+  };
+}
+
+function watchFonts(term: Terminal, refit: () => void): IDisposable {
+  let disposed = false;
+  let currentFontFamily = term.options.fontFamily ?? terminalFontFamily();
+  let fontLoadVersion = 0;
+
+  // OptionsService treats an identical fontFamily assignment as a no-op, so a
+  // face that finished loading after the previous measure would never be
+  // picked up. Bounce through a probe stack to push xterm down its public
+  // option path (re-measure char size + reset the texture atlas), then
+  // restore the real family. Never touches xterm private internals.
+  const remeasureFont = (family: string) => {
+    term.options.fontFamily = `${family}, monospace`;
+    term.options.fontFamily = family;
+  };
+
+  // Wait for the face to be usable, then re-measure. Late arrivals (unmount,
+  // or a newer font choice) must not touch the live view.
+  const refitAfterFontLoad = (family: string, size: number) => {
+    const version = ++fontLoadVersion;
+    void waitForFontLoad(family, size).then(() => {
+      if (disposed || version !== fontLoadVersion) return;
+      remeasureFont(family);
+      refit();
+    });
+  };
+
+  // Follow 设置 → 通用 → 外观 → 代码字体 changes live.
+  const onFontChange = () => {
+    const family = terminalFontFamily();
+    const size = terminalFontSize();
+    term.options.fontSize = size;
+    if (family !== currentFontFamily) {
+      currentFontFamily = family;
+      // Assigning a new family already re-measures, but the face may not be
+      // loaded yet — refitAfterFontLoad re-runs the measure once it is.
+      term.options.fontFamily = family;
+    } else {
+      // Same family (an uploaded face finished loading): force the measure.
+      remeasureFont(family);
+    }
+    refit();
+    refitAfterFontLoad(family, size);
+  };
+
+  const onTypographyChange = () => {
+    const size = terminalFontSize();
+    if (term.options.fontSize === size) return;
+    term.options.fontSize = size;
+    refit();
+    refitAfterFontLoad(currentFontFamily, size);
+  };
+
+  window.addEventListener(FONT_CHANGE_EVENT, onFontChange);
+  window.addEventListener(TYPOGRAPHY_CHANGE_EVENT, onTypographyChange);
+  // The bundled code font may not be ready when xterm opens.
+  refitAfterFontLoad(currentFontFamily, term.options.fontSize ?? terminalFontSize());
+  return {
+    dispose() {
+      disposed = true;
+      window.removeEventListener(FONT_CHANGE_EVENT, onFontChange);
+      window.removeEventListener(TYPOGRAPHY_CHANGE_EVENT, onTypographyChange);
+    },
+  };
+}
+
+function createTerminal(xterm: XtermModules) {
+  const { Terminal } = xterm;
+  const initialFontFamily = terminalFontFamily();
+  const initialFontSize = terminalFontSize();
+  return new Terminal({
+    fontFamily: initialFontFamily,
+    fontSize: initialFontSize,
+    cursorBlink: true,
+    scrollback: 5000,
+    theme: terminalTheme(),
+    // Option-as-meta so word jumps (⌥←/⌥→) reach readline on macOS.
+    macOptionIsMeta: true,
+    // Option+click is the reveal gesture on macOS (links.ts); xterm's
+    // default alt-click-moves-cursor would fire for the same click and
+    // move the shell cursor to the clicked cell. Keep the feature where
+    // it cannot collide (Windows/Linux reveal with Ctrl+click).
+    altClickMovesCursor: !isMacPlatform(),
+  });
+}
+
+function enableWebGL(term: Terminal, xterm: XtermModules) {
+  const { WebglAddon } = xterm;
+  try {
+    // GPU renderer; falls back to canvas when WebGL is unavailable.
+    const webgl = new WebglAddon();
+    webgl.onContextLoss(() => webgl.dispose());
+    term.loadAddon(webgl);
+  } catch {
+    // Canvas renderer remains active.
+  }
+}
+
+function connectTerminal(
+  term: Terminal,
+  id: string,
+  cwd: string,
+  layout: ReturnType<typeof terminalLayout>,
+  purpose: TerminalPurpose,
+  onError: (message: string | null) => void,
+): IDisposable {
+  let disposed = false;
+  const openSession = async () => {
+    if (!hasTerminalTab(id)) return;
+    const opened = await openTerminalSession({ id, cwd, cols: term.cols, rows: term.rows, purpose });
+    if (!disposed && opened) {
+      layout.schedulePtyResize();
+      onError(null);
+    }
+    return opened;
+  };
+  const initialOpen = openSession();
+  void initialOpen.catch((error: unknown) => {
+    if (!disposed) onError(String(error));
+  });
+
+  // One ordered write channel for typed input: xterm's onData plus the
+  // WKWebView/IME insertion fallback (input-bridge.ts).
+  // Bind before coalescing bytes. A launch script can replace the PTY
+  // while an earlier write is blocked, without remounting this view.
+  const queueFor = (instanceId: string) => {
+    const current = () => getOpenedTerminal(id)?.instanceId === instanceId;
+    const queue = createInputQueue({
+      write: async (data) => {
+        if (!current()) return;
+        try {
+          await ipc.terminalWrite(id, data, instanceId);
+        } catch (e) {
+          if (current() && !disposed) {
+            if (!String(e).includes("Terminal session not found")) onError(String(e));
+            else if (purpose === "installer") markTerminalClosed(id, instanceId);
+          }
+          throw e;
+        }
+      },
+      reopen: async () => {
+        if (!current()) return;
+        markTerminalClosed(id, instanceId);
+        try {
+          const reopened = await openSession();
+          if (reopened) instanceId = reopened.instanceId;
+        } catch (e) {
+          if (!disposed) onError(String(e));
+          throw e;
+        }
+      },
+      isSessionGone: (error) =>
+        purpose !== "installer" && current() && String(error).includes("Terminal session not found"),
+    });
+    return { current, send: queue.send };
+  };
+  let inputQueue: ReturnType<typeof queueFor> | undefined;
+  const input = attachInputBridge(term, async (data) => {
+    if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
+    try {
+      const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
+      if (!opened || getOpenedTerminal(id)?.instanceId !== opened.instanceId) return;
+      if (!inputQueue?.current()) inputQueue = queueFor(opened.instanceId);
+      await inputQueue.send(purpose === "installer" ? "\x03" : data);
+    } catch (e) {
+      if (!disposed) onError(String(e));
+    }
+  });
+
+  return {
+    dispose() {
+      disposed = true;
+      input.dispose();
+    },
+  };
+}
+
+function observeTerminal(
+  host: HTMLDivElement,
+  term: Terminal,
+  refit: () => void,
+): IDisposable {
+  const resize = new ResizeObserver(refit);
+  const theme = new MutationObserver(() => {
+    term.options.theme = terminalTheme();
+  });
+  resize.observe(host);
+  theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  return {
+    dispose() {
+      resize.disconnect();
+      theme.disconnect();
+    },
+  };
+}
+
+function useXterm(setError: (message: string) => void) {
+  const [xterm, setXterm] = useState<XtermModules | null>(null);
+  // xterm loads lazily on mount; the module-level promise caches the load,
+  // so this resolves immediately for every tab after the first.
+  useEffect(() => {
+    let cancelled = false;
+    void loadXterm()
+      .then((modules) => {
+        if (!cancelled) setXterm(modules);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setError(String(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return xterm;
+}
+
 /**
  * One xterm instance for the active tab; remounts per tab (key = tab id).
  * The backend PTY session persists across mounts and buffered output replays
@@ -60,190 +317,44 @@ export const TerminalView = memo(function TerminalView({
   const { t } = useTranslation();
   const hostRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
-  const [xterm, setXterm] = useState<XtermModules | null>(null);
+  const xterm = useXterm(setError);
   const [menu, setMenu] = useState<TerminalMenuState | null>(null);
   // The live xterm instance, for the contextmenu handler outside the
   // setup effect's closure.
   const liveTermRef = useRef<Terminal | null>(null);
 
-  // xterm loads lazily on mount; the module-level promise caches the load,
-  // so this resolves immediately for every tab after the first.
-  useEffect(() => {
-    let cancelled = false;
-    void loadXterm()
-      .then((modules) => {
-        if (!cancelled) setXterm(modules);
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setError(String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
   useEffect(() => {
     const host = hostRef.current;
     if (!host || !xterm) return;
-    let resizeTimer: number | undefined;
-    let termRef: Terminal | null = null;
-    let fitRef: FitAddon | null = null;
-    let inputDisposable: IDisposable | null = null;
-    let linkDisposable: IDisposable | null = null;
-    let resizeObserver: ResizeObserver | null = null;
-    let themeObserver: MutationObserver | null = null;
-    // The family currently assigned to xterm; OptionsService silently ignores
-    // an identical reassignment, so the code below needs to detect "same face,
-    // freshly loaded" to force a re-measure through a probe value.
-    let currentFontFamily = "";
-    let fontLoadVersion = 0;
-    let disposed = false;
-
-    const safeFit = () => {
-      try {
-        fitRef?.fit();
-      } catch {
-        // Zero-size host mid-layout; the next ResizeObserver tick refits.
-      }
-    };
-
-    // Debounced PTY size sync. Fit every frame so the canvas tracks drags, but
-    // only push cols/rows once the change settles.
-    const schedulePtyResize = () => {
-      clearTimeout(resizeTimer);
-      resizeTimer = window.setTimeout(() => {
-        resizeTimer = undefined;
-        const instance = getOpenedTerminal(id);
-        if (termRef && instance) {
-          void ipc.terminalResize(id, termRef.cols, termRef.rows).catch((e: unknown) => {
-            if (disposed || instance !== getOpenedTerminal(id)) return;
-            if (String(e).includes("Terminal session not found")) {
-              markTerminalClosed(id, instance.instanceId);
-            } else {
-              setError(String(e));
-            }
-          });
-        }
-      }, PTY_RESIZE_DEBOUNCE_MS);
-    };
-
-    // OptionsService treats an identical fontFamily assignment as a no-op, so a
-    // face that finished loading after the previous measure would never be
-    // picked up. Bounce through a probe stack to push xterm down its public
-    // option path (re-measure char size + reset the texture atlas), then
-    // restore the real family. Never touches xterm private internals.
-    const remeasureFont = (family: string) => {
-      const term = termRef;
-      if (!term) return;
-      term.options.fontFamily = `${family}, monospace`;
-      term.options.fontFamily = family;
-    };
-
-    // Wait for the face to be usable, then re-measure. Late arrivals (unmount,
-    // or a newer font choice) must not touch the live view.
-    const refitAfterFontLoad = (family: string, size: number) => {
-      const version = ++fontLoadVersion;
-      void waitForFontLoad(family, size).then(() => {
-        if (disposed || !termRef || version !== fontLoadVersion) return;
-        remeasureFont(family);
-        safeFit();
-        schedulePtyResize();
-      });
-    };
-
-    // Follow 设置 → 通用 → 外观 → 代码字体 changes live. Declared outside
-    // the try so the cleanup below removes the very same listener references.
-    const onFontChange = () => {
-      const term = termRef;
-      if (!term) return;
-      const family = terminalFontFamily();
-      const size = terminalFontSize();
-      term.options.fontSize = size;
-      if (family !== currentFontFamily) {
-        currentFontFamily = family;
-        // Assigning a new family already re-measures, but the face may not be
-        // loaded yet — refitAfterFontLoad re-runs the measure once it is.
-        term.options.fontFamily = family;
-      } else {
-        // Same family (an uploaded face finished loading): force the measure.
-        remeasureFont(family);
-      }
-      safeFit();
-      schedulePtyResize();
-      refitAfterFontLoad(family, size);
-    };
-
-    const onTypographyChange = () => {
-      const term = termRef;
-      if (!term) return;
-      const size = terminalFontSize();
-      if (term.options.fontSize === size) return;
-      term.options.fontSize = size;
-      safeFit();
-      schedulePtyResize();
-      refitAfterFontLoad(currentFontFamily, size);
+    const resources: IDisposable[] = [];
+    const dispose = () => {
+      liveTermRef.current = null;
+      while (resources.length) resources.pop()?.dispose();
     };
 
     try {
-      const { Terminal, FitAddon, WebglAddon } = xterm;
-      const initialFontFamily = terminalFontFamily();
-      const initialFontSize = terminalFontSize();
-      currentFontFamily = initialFontFamily;
-      const term = new Terminal({
-        fontFamily: initialFontFamily,
-        fontSize: initialFontSize,
-        cursorBlink: true,
-        scrollback: 5000,
-        theme: terminalTheme(),
-        // Option-as-meta so word jumps (⌥←/⌥→) reach readline on macOS.
-        macOptionIsMeta: true,
-        // Option+click is the reveal gesture on macOS (links.ts); xterm's
-        // default alt-click-moves-cursor would fire for the same click and
-        // move the shell cursor to the clicked cell. Keep the feature where
-        // it cannot collide (Windows/Linux reveal with Ctrl+click).
-        altClickMovesCursor: !isMacPlatform(),
-      });
-      termRef = term;
+      const term = createTerminal(xterm);
+      resources.push(term);
       liveTermRef.current = term;
-      const fit = new FitAddon();
-      fitRef = fit;
+      const fit = new xterm.FitAddon();
       term.loadAddon(fit);
       term.open(host);
-      try {
-        // GPU renderer; falls back to canvas when WebGL is unavailable.
-        const webgl = new WebglAddon();
-        webgl.onContextLoss(() => webgl.dispose());
-        term.loadAddon(webgl);
-      } catch {
-        // Canvas renderer remains active.
-      }
+      enableWebGL(term, xterm);
 
       const backlog = terminalBacklog(id);
       if (backlog) term.write(backlog);
       setTerminalWriter(id, (data) => term.write(data));
-
-      const openSession = async () => {
-        if (disposed) return;
-        const opened = await openTerminalSession({ id, cwd, cols: term.cols, rows: term.rows, purpose });
-        if (disposed || !opened) return;
-        // Font loading may have refitted while PTY spawn was pending.
-        schedulePtyResize();
-        setError(null);
-        return opened;
-      };
-
-      safeFit();
-      const initialOpen = openSession();
-      void initialOpen.catch((e: unknown) => {
-        if (!disposed) setError(String(e));
-      });
-      // The default 代码 face is a bundled webfont; xterm measured at open,
-      // possibly against a fallback. Re-measure once the face is ready.
-      refitAfterFontLoad(initialFontFamily, initialFontSize);
+      resources.push({ dispose: () => setTerminalWriter(id, null) });
+      const layout = terminalLayout(term, fit, id);
+      resources.push(layout);
+      layout.refit();
+      resources.push(connectTerminal(term, id, cwd, layout, purpose, setError));
+      resources.push(watchFonts(term, layout.refit));
+      resources.push(observeTerminal(host, term, layout.refit));
 
       // Absolute paths in output become modifier-click-to-reveal links
       // (see links.ts).
-      linkDisposable = term.registerLinkProvider(
+      const links = term.registerLinkProvider(
         createPathLinkProvider({
           term,
           cwd,
@@ -252,93 +363,13 @@ export const TerminalView = memo(function TerminalView({
           },
         }),
       );
-
-      // One ordered write channel for typed input: xterm's onData plus the
-      // WKWebView/IME insertion fallback (input-bridge.ts).
-      // Bind before coalescing bytes. A launch script can replace the PTY
-      // while an earlier write is blocked, without remounting this view.
-      const queueFor = (instanceId: string) => {
-        const current = () => !disposed && getOpenedTerminal(id)?.instanceId === instanceId;
-        const queue = createInputQueue({
-          write: async (data) => {
-            if (!current()) return;
-            try {
-              await ipc.terminalWrite(id, data, instanceId);
-            } catch (e) {
-              if (current()) {
-                if (!String(e).includes("Terminal session not found")) setError(String(e));
-                else if (purpose === "installer") markTerminalClosed(id, instanceId);
-              }
-              throw e;
-            }
-          },
-          reopen: async () => {
-            if (!current()) return;
-            markTerminalClosed(id, instanceId);
-            try {
-              const reopened = await openSession();
-              if (reopened) instanceId = reopened.instanceId;
-            } catch (e) {
-              if (!disposed) setError(String(e));
-              throw e;
-            }
-          },
-          isSessionGone: (error) =>
-            purpose !== "installer" && current() && String(error).includes("Terminal session not found"),
-        });
-        return { current, send: queue.send };
-      };
-      let inputQueue: ReturnType<typeof queueFor> | undefined;
-      inputDisposable = attachInputBridge(term, async (data) => {
-        if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
-        try {
-          const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
-          if (!opened || disposed || getOpenedTerminal(id)?.instanceId !== opened.instanceId) return;
-          if (!inputQueue?.current()) inputQueue = queueFor(opened.instanceId);
-          await inputQueue.send(purpose === "installer" ? "\x03" : data);
-        } catch (e) {
-          if (!disposed) setError(String(e));
-        }
-      });
-
-      resizeObserver = new ResizeObserver(() => {
-        safeFit();
-        // Fit every frame so the canvas tracks the drag; the PTY resize
-        // itself waits for the drag to settle (see schedulePtyResize).
-        schedulePtyResize();
-      });
-      resizeObserver.observe(host);
-
-      // Follow app theme flips (the dark class on <html>).
-      themeObserver = new MutationObserver(() => {
-        term.options.theme = terminalTheme();
-      });
-      themeObserver.observe(document.documentElement, {
-        attributes: true,
-        attributeFilter: ["class"],
-      });
-      // Follow 设置 → 通用 → 外观 → 代码字体 / 代码字号 changes live.
-      window.addEventListener(FONT_CHANGE_EVENT, onFontChange);
-      window.addEventListener(TYPOGRAPHY_CHANGE_EVENT, onTypographyChange);
+      resources.push(links);
     } catch (e: unknown) {
+      dispose();
       setError(String(e));
     }
 
-    return () => {
-      disposed = true;
-      clearTimeout(resizeTimer);
-      inputDisposable?.dispose();
-      linkDisposable?.dispose();
-      resizeObserver?.disconnect();
-      themeObserver?.disconnect();
-      window.removeEventListener(FONT_CHANGE_EVENT, onFontChange);
-      window.removeEventListener(TYPOGRAPHY_CHANGE_EVENT, onTypographyChange);
-      if (termRef) {
-        setTerminalWriter(id, null);
-        termRef.dispose();
-        liveTermRef.current = null;
-      }
-    };
+    return dispose;
   }, [xterm, id, cwd, purpose]);
 
   return (
@@ -359,9 +390,7 @@ export const TerminalView = memo(function TerminalView({
       )}
       {error && (
         <div className="absolute inset-x-0 top-0 z-10 border-b border-separator-border bg-background-quaternary-error px-3 py-1.5 text-caption-1-medium text-text-error-primary">
-          {error === "TERMINAL_SPAWN_FAILED" || error === "CLI_TERMINAL_EXITED"
-            ? t("settings.cliUpdateErrors." + error)
-            : t("terminal.failed", { message: error })}
+          {t("terminal.failed", { message: error })}
         </div>
       )}
     </div>

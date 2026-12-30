@@ -99,58 +99,48 @@ export interface ComposerPickers {
   clearSelectedBot: () => void;
 }
 
-/**
- * `@` mention / `/` slash / `#` bot / `!` prompt pickers for the composer:
- * trigger tracking, priority arbitration (one picker at a time), select
- * actions that rewrite the field, and the per-thread pinned-bot selection.
- * Returns everything the Composer renders (menus, pinned-bot chip) plus the
- * callbacks the editable field and input handle consume.
- */
-export function useComposerPickers({
-  editableRef,
-  wrapperRef,
-  workspacePath,
-  value,
-  lastEmittedRef,
-  emitChange,
-  syncTags,
-}: UseComposerPickersArgs): ComposerPickers {
-  // @-mention file picker: trigger tracking, caret anchoring, and workspace
-  // lifecycle live in useMentionPicker; the menu + select action stay wired
-  // here. The parent owns the wrapper ref (root div + popover anchor).
-  const { mention, setMention, mentionMenuRef, updateMentionTrigger } =
-    useMentionPicker({ editableRef, wrapperRef, workspacePath, value, lastEmittedRef });
-  // `/` command picker: same trigger-tracking model as the mention picker.
-  const { slash, setSlash, slashMenuRef, updateSlashTrigger } =
-    useSlashPicker({ editableRef, wrapperRef, workspacePath, value, lastEmittedRef });
+type TriggerFinder = (text: string, caret: number) => { start: number; query: string } | null;
 
-  // `#` bot picker and `!` prompt picker: same trigger-tracking model.
-  const { bot, setBot, botMenuRef, updateBotTrigger } =
-    useBotPicker({ editableRef, wrapperRef, workspacePath, value, lastEmittedRef });
-  const { prompt, setPrompt, promptMenuRef, updatePromptTrigger } =
-    usePromptPicker({ editableRef, wrapperRef, workspacePath, value, lastEmittedRef });
+/** Re-check the caret at selection time since the user may have moved it.
+ * Pinning a bot removes the trigger without inserting any text. */
+function replaceTrigger(el: HTMLDivElement, find: TriggerFinder, replacement: string | null) {
+  const caret = getCaretOffset(el);
+  const text = extractText(el);
+  const trigger = caret >= 0 ? find(text, caret) : null;
+  el.focus();
+  if (!trigger) {
+    if (replacement !== null) insertTextAtCaret(el, replacement);
+    return;
+  }
+  const token = replacement ?? "";
+  const end = trigger.start + 1 + trigger.query.length;
+  const next = text.slice(0, trigger.start) + token + text.slice(end);
+  el.innerHTML = sanitizeEditableHtml(htmlFromText(next));
+  setCaretOffset(el, trigger.start + token.length);
+}
 
-  const navigate = useNavigate();
-  // The pinned bot is keyed per thread; draft tabs share a slot until the
-  // engine stamps a native session id (see selected-bot.ts).
-  const activeSessionId = useChatStore((s) => s.active?.sessionId ?? null);
-  const {
-    bot: selectedBot,
-    select: selectBot,
-    clear: clearSelectedBot,
-  } = useSelectedBot(workspacePath ?? "", activeSessionId);
+function usePickerTriggers(args: UseComposerPickersArgs) {
+  const { editableRef, workspacePath } = args;
+  const { mention, setMention, mentionMenuRef, updateMentionTrigger } = useMentionPicker(args);
+  const { slash, setSlash, slashMenuRef, updateSlashTrigger: detectSlash } = useSlashPicker(args);
+  const { bot, setBot, botMenuRef, updateBotTrigger } = useBotPicker(args);
+  const { prompt, setPrompt, promptMenuRef, updatePromptTrigger } = usePromptPicker(args);
+
+  // The toolbar shortcut and keyboard input must claim the same exclusive menu.
+  const updateSlashTrigger = useCallback(() => {
+    if (!detectSlash()) return false;
+    setMention(null);
+    setBot(null);
+    setPrompt(null);
+    return true;
+  }, [detectSlash, setMention, setBot, setPrompt]);
 
   // One detection pass per input, priority `/` > `@` > `#` > `!`
   // (desktop-cc-gui parity: a line-start slash owns the completion surface;
   // `@` inside a slash query must not open the file picker on top of it;
   // only one picker is active at a time).
   const updateTriggers = useCallback(() => {
-    if (updateSlashTrigger()) {
-      setMention(null);
-      setBot(null);
-      setPrompt(null);
-      return;
-    }
+    if (updateSlashTrigger()) return;
     // `@` outranks `#`/`!`; the mention hook's update returns void, so
     // pre-check with the same finder its picker uses.
     const el = editableRef.current;
@@ -184,137 +174,6 @@ export function useComposerPickers({
     editableRef,
   ]);
 
-  /** Replace the active `@query` trigger with the picked file's mention
-   *  token (+ trailing space) and render it as a chip. */
-  const handleMentionSelect = useCallback(
-    (entry: MentionEntry) => {
-      const el = editableRef.current;
-      if (!el || !workspacePath) return;
-      setMention(null);
-      const token = mentionToken(joinPath(workspacePath, entry.rel)) + " ";
-      const caret = getCaretOffset(el);
-      const text = extractText(el);
-      // Recompute the trigger at select time — the caret may have moved
-      // since the menu last sampled it.
-      const trigger = caret >= 0 ? findMentionTrigger(text, caret) : null;
-      el.focus();
-      if (!trigger) {
-        insertTextAtCaret(el, token);
-      } else {
-        const next =
-          text.slice(0, trigger.start) +
-          token +
-          text.slice(trigger.start + 1 + trigger.query.length);
-        el.innerHTML = sanitizeEditableHtml(htmlFromText(next));
-        setCaretOffset(el, trigger.start + token.length);
-      }
-      emitChange();
-      syncTags();
-    },
-    [workspacePath, emitChange, syncTags, setMention, editableRef],
-  );
-  /** Replace the active `/query` trigger with the picked command
-   *  (+ trailing space). Plain text, no chip: the CLI expands `/name args`
-   *  itself when the prompt is sent. The `/mcp` app command acts on the
-   *  click instead — it opens a panel, not a prompt. */
-  const handleSlashSelect = useCallback(
-    (entry: SlashCommandEntry) => {
-      if (entry.kind === "app" && entry.name === "mcp") {
-        setSlash(null);
-        editableRef.current?.focus();
-        useMcpPanel.getState().openPanel();
-        return;
-      }
-      const el = editableRef.current;
-      if (!el) return;
-      setSlash(null);
-      const token = `/${entry.name} `;
-      const caret = getCaretOffset(el);
-      const text = extractText(el);
-      // Recompute the trigger at select time — the caret may have moved
-      // since the menu last sampled it.
-      const trigger = caret >= 0 ? findSlashTrigger(text, caret) : null;
-      el.focus();
-      if (!trigger) {
-        insertTextAtCaret(el, token);
-      } else {
-        const next =
-          text.slice(0, trigger.start) +
-          token +
-          text.slice(trigger.start + 1 + trigger.query.length);
-        el.innerHTML = sanitizeEditableHtml(htmlFromText(next));
-        setCaretOffset(el, trigger.start + token.length);
-      }
-      emitChange();
-      syncTags();
-    },
-    [emitChange, syncTags, setSlash, editableRef],
-  );
-  /** Pin the picked bot to this thread and strip the `#query` trigger
-   *  from the field (the bot rides the message as a role block on send,
-   *  not as text). The create row jumps to the settings page instead. */
-  const handleBotSelect = useCallback(
-    (entry: BotMenuEntry) => {
-      setBot(null);
-      if (entry.kind === "create") {
-        navigate("/settings?page=agents");
-        return;
-      }
-      const el = editableRef.current;
-      if (!el) return;
-      selectBot(toSelectedBot(entry));
-      const caret = getCaretOffset(el);
-      const text = extractText(el);
-      // Recompute the trigger at select time — the caret may have moved
-      // since the menu last sampled it.
-      const trigger = caret >= 0 ? findHashTrigger(text, caret) : null;
-      el.focus();
-      if (trigger) {
-        const next =
-          text.slice(0, trigger.start) +
-          text.slice(trigger.start + 1 + trigger.query.length);
-        el.innerHTML = sanitizeEditableHtml(htmlFromText(next));
-        setCaretOffset(el, trigger.start);
-      }
-      emitChange();
-      syncTags();
-    },
-    [emitChange, syncTags, setBot, selectBot, navigate, editableRef],
-  );
-  /** Replace the active `!query` trigger with the picked prompt's content,
-   *  caret to the end of the inserted text. The create row jumps to the
-   *  settings page instead. */
-  const handlePromptSelect = useCallback(
-    (entry: CustomPromptEntry) => {
-      setPrompt(null);
-      if (entry.path === CREATE_NEW_PROMPT_PATH) {
-        navigate("/settings?page=prompts");
-        return;
-      }
-      const el = editableRef.current;
-      if (!el) return;
-      const caret = getCaretOffset(el);
-      const text = extractText(el);
-      // Recompute the trigger at select time — the caret may have moved
-      // since the menu last sampled it.
-      const trigger = caret >= 0 ? findBangTrigger(text, caret) : null;
-      el.focus();
-      if (!trigger) {
-        insertTextAtCaret(el, entry.content);
-      } else {
-        const next =
-          text.slice(0, trigger.start) +
-          entry.content +
-          text.slice(trigger.start + 1 + trigger.query.length);
-        el.innerHTML = sanitizeEditableHtml(htmlFromText(next));
-        setCaretOffset(el, trigger.start + entry.content.length);
-      }
-      emitChange();
-      syncTags();
-    },
-    [emitChange, syncTags, setPrompt, navigate, editableRef],
-  );
-
   return {
     // Picker trigger state + close setters + menu refs.
     mention,
@@ -332,6 +191,113 @@ export function useComposerPickers({
     promptMenuRef,
     // Priority-arbitrated trigger pass for the editable field.
     updateTriggers,
+  };
+}
+
+function useBotChoice(
+  editableRef: UseComposerPickersArgs["editableRef"],
+  workspacePath: string | undefined,
+  setBot: ComposerPickers["setBot"],
+  commit: typeof replaceTrigger,
+) {
+  const navigate = useNavigate();
+  // The pinned bot is keyed per thread; draft tabs share a slot until the
+  // engine stamps a native session id (see selected-bot.ts).
+  const activeSessionId = useChatStore((s) => s.active?.sessionId ?? null);
+  const {
+    bot: selectedBot,
+    select: selectBot,
+    clear: clearSelectedBot,
+  } = useSelectedBot(workspacePath ?? "", activeSessionId);
+
+  /** Pin the picked bot to this thread and strip the `#query` trigger
+   *  from the field (the bot rides the message as a role block on send,
+   *  not as text). The create row jumps to the settings page instead. */
+  const handleBotSelect = useCallback(
+    (entry: BotMenuEntry) => {
+      setBot(null);
+      if (entry.kind === "create") {
+        navigate("/settings?page=agents");
+        return;
+      }
+      const el = editableRef.current;
+      if (!el) return;
+      selectBot(toSelectedBot(entry));
+      commit(el, findHashTrigger, null);
+    },
+    [setBot, selectBot, navigate, editableRef, commit],
+  );
+
+  return { handleBotSelect, selectedBot, clearSelectedBot };
+}
+
+function usePickerActions(
+  { editableRef, workspacePath, emitChange, syncTags }: UseComposerPickersArgs,
+  { setMention, setSlash, setBot, setPrompt }: ReturnType<typeof usePickerTriggers>,
+) {
+  const navigate = useNavigate();
+  const commit = useCallback((el: HTMLDivElement, find: TriggerFinder, token: string | null) => {
+    replaceTrigger(el, find, token);
+    emitChange();
+    syncTags();
+  }, [emitChange, syncTags]);
+
+  /** Replace the active `@query` trigger with the picked file's mention
+   *  token (+ trailing space) and render it as a chip. */
+  const handleMentionSelect = useCallback(
+    (entry: MentionEntry) => {
+      const el = editableRef.current;
+      if (!el || !workspacePath) return;
+      setMention(null);
+      const token = mentionToken(joinPath(workspacePath, entry.rel)) + " ";
+      commit(el, findMentionTrigger, token);
+    },
+    [workspacePath, setMention, editableRef, commit],
+  );
+
+  /** Replace the active `/query` trigger with the picked command
+   *  (+ trailing space). Plain text, no chip: the CLI expands `/name args`
+   *  itself when the prompt is sent. The `/mcp` app command acts on the
+   *  click instead — it opens a panel, not a prompt. */
+  const handleSlashSelect = useCallback(
+    (entry: SlashCommandEntry) => {
+      if (entry.kind === "app" && entry.name === "mcp") {
+        setSlash(null);
+        editableRef.current?.focus();
+        useMcpPanel.getState().openPanel();
+        return;
+      }
+      const el = editableRef.current;
+      if (!el) return;
+      setSlash(null);
+      const token = `/${entry.name} `;
+      commit(el, findSlashTrigger, token);
+    },
+    [setSlash, editableRef, commit],
+  );
+
+  const { handleBotSelect, selectedBot, clearSelectedBot } = useBotChoice(
+    editableRef, workspacePath, setBot, commit,
+  );
+
+  /** Replace the active `!query` trigger with the picked prompt's content,
+   *  caret to the end of the inserted text. The create row jumps to the
+   *  settings page instead. */
+  const handlePromptSelect = useCallback(
+    (entry: CustomPromptEntry) => {
+      setPrompt(null);
+      if (entry.path === CREATE_NEW_PROMPT_PATH) {
+        navigate("/settings?page=prompts");
+        return;
+      }
+      const el = editableRef.current;
+      if (!el) return;
+      commit(el, findBangTrigger, entry.content);
+    },
+    [setPrompt, navigate, editableRef, commit],
+  );
+
+  return {
     // Menu select actions.
     handleMentionSelect,
     handleSlashSelect,
@@ -341,4 +307,17 @@ export function useComposerPickers({
     selectedBot,
     clearSelectedBot,
   };
+}
+
+/**
+ * `@` mention / `/` slash / `#` bot / `!` prompt pickers for the composer:
+ * trigger tracking, priority arbitration (one picker at a time), select
+ * actions that rewrite the field, and the per-thread pinned-bot selection.
+ * Returns everything the Composer renders (menus, pinned-bot chip) plus the
+ * callbacks the editable field and input handle consume.
+ */
+export function useComposerPickers(args: UseComposerPickersArgs): ComposerPickers {
+  const triggers = usePickerTriggers(args);
+  const actions = usePickerActions(args, triggers);
+  return { ...triggers, ...actions };
 }

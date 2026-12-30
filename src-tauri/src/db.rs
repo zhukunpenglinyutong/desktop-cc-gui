@@ -4,6 +4,11 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+mod legacy;
+mod migration;
+pub use legacy::import_legacy_workspaces_once;
+use migration::migrate;
+
 static WRITE_STAMP: AtomicI64 = AtomicI64::new(0);
 
 /// Monotonic write stamp sampled synchronously at the command entry point
@@ -199,36 +204,50 @@ impl Db {
         Ok(out)
     }
 
-    /// Return the persistent registration identity for an exact workspace path.
-    pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
-        let conn = self.read();
-        let mut metadata = conn
+    /// Look up a registered workspace's identity without running any Git I/O.
+    /// The boolean marks remote workspaces (e.g. WSL paths) that must not be
+    /// probed on the local filesystem.
+    fn workspace_identity(
+        conn: &Connection,
+        path: &str,
+    ) -> Result<Option<(WorkspaceMetadata, bool)>, String> {
+        let row = conn
             .query_row(
-                "SELECT id, path, name FROM workspaces WHERE path=?1",
+                "SELECT id, path, name, meta FROM workspaces WHERE path=?1",
                 [path],
                 |row| {
-                    Ok(WorkspaceMetadata {
-                        id: row.get(0)?,
-                        path: row.get(1)?,
-                        name: row.get(2)?,
-                        git_branch: None,
-                        git_head: None,
-                        dirty: None,
-                    })
+                    let meta: Option<String> = row.get(3)?;
+                    Ok((
+                        WorkspaceMetadata {
+                            id: row.get(0)?,
+                            path: row.get(1)?,
+                            name: row.get(2)?,
+                            git_branch: None,
+                            git_head: None,
+                            dirty: None,
+                        },
+                        remote_workspace_meta(meta.as_deref()),
+                    ))
                 },
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        drop(conn);
+        Ok(row)
+    }
 
-        if let Some(metadata) = metadata.as_mut() {
-            if let Some(vcs) = crate::git::workspace_vcs_metadata(std::path::Path::new(&metadata.path)) {
-                metadata.git_branch = vcs.git_branch;
-                metadata.git_head = vcs.git_head;
-                metadata.dirty = Some(vcs.dirty);
+    /// Return the persistent registration identity for an exact workspace path.
+    pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
+        let Some((mut metadata, is_remote)) = Self::workspace_identity(&self.read(), path)? else {
+            return Ok(None);
+        };
+        if !is_remote {
+            if let Some(vcs) =
+                crate::git::workspace_vcs_metadata(std::path::Path::new(&metadata.path))
+            {
+                apply_vcs_metadata(&mut metadata, vcs);
             }
         }
-        Ok(metadata)
+        Ok(Some(metadata))
     }
     /// Directories the user explicitly granted file access to on top of the
     /// registered workspaces (the on-demand grant flow, files::grant_root).
@@ -715,212 +734,110 @@ pub fn accepted_frame_set_signature(hashes: &HashSet<String>) -> String {
     }
     format!("{:x}", hasher.finalize())
 }
+fn apply_vcs_metadata(metadata: &mut WorkspaceMetadata, vcs: crate::git::WorkspaceVcsMetadata) {
+    metadata.git_branch = vcs.git_branch;
+    metadata.git_head = vcs.git_head;
+    metadata.dirty = Some(vcs.dirty);
+}
+
+const WORKSPACE_REGISTRATION_TIMEOUT: &str = "workspace metadata lookup timed out";
+
+/// Permission and registration are mandatory. Never return a cached identity
+/// after a timeout. A stalled disk read can outlive the caller, so each worker
+/// retains a permit until it actually finishes.
+async fn workspace_registration<F>(
+    db: std::sync::Arc<Db>,
+    plugin_id: String,
+    workspace_path: String,
+    access_check: F,
+    budget: std::time::Duration,
+) -> Result<(WorkspaceMetadata, bool), String>
+where
+    F: FnOnce(&str) -> Result<(bool, bool, Vec<String>), String> + Send + 'static,
+{
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let deadline = std::time::Instant::now() + budget;
+    tokio::time::timeout_at(deadline.into(), async move {
+        let permit = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if std::time::Instant::now() >= deadline {
+                return Err(WORKSPACE_REGISTRATION_TIMEOUT.to_string());
+            }
+            let (enabled, quarantined, permissions) = access_check(&plugin_id)?;
+            if !enabled {
+                return Err(format!("{plugin_id}: plugin is disabled"));
+            }
+            if quarantined {
+                return Err(format!("{plugin_id}: plugin is quarantined"));
+            }
+            if !permissions
+                .iter()
+                .any(|permission| permission == "workspace.metadata.read")
+            {
+                return Err(format!(
+                    "{plugin_id}: missing workspace.metadata.read permission"
+                ));
+            }
+
+            let reader =
+                db.1.try_lock_until(deadline)
+                    .ok_or(WORKSPACE_REGISTRATION_TIMEOUT)?;
+            if std::time::Instant::now() >= deadline {
+                return Err(WORKSPACE_REGISTRATION_TIMEOUT.to_string());
+            }
+            let trimmed = workspace_path.trim();
+            Db::workspace_identity(&reader, trimmed)?
+                .ok_or_else(|| format!("workspace is not registered: {trimmed}"))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|_| WORKSPACE_REGISTRATION_TIMEOUT.to_string())?
+}
+
+async fn workspace_metadata_async<F>(
+    db: std::sync::Arc<Db>,
+    plugin_id: String,
+    workspace_path: String,
+    access_check: F,
+) -> Result<WorkspaceMetadata, String>
+where
+    F: FnOnce(&str) -> Result<(bool, bool, Vec<String>), String> + Send + 'static,
+{
+    // Leave room for the 400 ms Git lookup and IPC within beforeTurn's 2 s limit.
+    let (mut metadata, is_remote) = workspace_registration(
+        db,
+        plugin_id,
+        workspace_path,
+        access_check,
+        std::time::Duration::from_secs(1),
+    )
+    .await?;
+
+    if !is_remote {
+        let path = std::path::PathBuf::from(&metadata.path);
+        if let Some(vcs) = crate::git::workspace_vcs_metadata_cached(path).await {
+            apply_vcs_metadata(&mut metadata, vcs);
+        }
+    }
+    Ok(metadata)
+}
+
 #[tauri::command]
-pub fn workspace_metadata(
+pub async fn workspace_metadata(
     db: tauri::State<'_, std::sync::Arc<Db>>,
     plugin_id: String,
     workspace_path: String,
 ) -> Result<WorkspaceMetadata, String> {
-    let (enabled, quarantined, permissions) = crate::plugins::plugin_access(&plugin_id)?;
-    if !enabled {
-        return Err(format!("{plugin_id}: plugin is disabled"));
-    }
-    if quarantined {
-        return Err(format!("{plugin_id}: plugin is quarantined"));
-    }
-    if !permissions.iter().any(|permission| permission == "workspace.metadata.read") {
-        return Err(format!("{plugin_id}: missing workspace.metadata.read permission"));
-    }
-    db.workspace_metadata(workspace_path.trim())?
-        .ok_or_else(|| format!("workspace is not registered: {}", workspace_path.trim()))
-}
-/// One-time import of the legacy desktop-cc-gui workspace list
-/// (`paths::legacy_workspaces_path`): old users open the upgrade and find
-/// their sidebar intact. Rows already registered (same path) only adopt the
-/// legacy order; new paths are inserted with their legacy id/name. Guarded
-/// by a meta flag so a workspace removed in the new app is never
-/// resurrected on the next launch.
-pub fn import_legacy_workspaces_once(db: &Db) -> Result<(), String> {
-    import_legacy_workspaces_from(db, &crate::paths::legacy_workspaces_path())
-}
-
-fn import_legacy_workspaces_from(db: &Db, path: &std::path::Path) -> Result<(), String> {
-    let conn = db.0.lock();
-    let done = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key='legacy_workspaces_import_v1'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .ok();
-    if done.is_some() {
-        return Ok(());
-    }
-
-    if path.is_file() {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let legacy: Vec<serde_json::Value> =
-            serde_json::from_str(&content).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        // Sidebar order: ungrouped workspaces first (file order), then each
-        // group with its internal sortOrder. Worktree children (parentId)
-        // import after their parents, once the parent's db id is known.
-        let mut entries: Vec<(usize, &serde_json::Value)> = legacy
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| {
-                w.get("parentId").and_then(|v| v.as_str()).is_none()
-                    && w.get("path")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|p| !p.trim().is_empty())
-            })
-            .collect();
-        entries.sort_by_key(|(i, w)| {
-            let group = w
-                .pointer("/settings/groupId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let sort = w
-                .pointer("/settings/sortOrder")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(i64::MAX);
-            (u8::from(!group.is_empty()), group.to_string(), sort, *i)
-        });
-
-        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-        let mut index = 0i64;
-        let mut imported_paths = std::collections::HashSet::new();
-        for (_, w) in &entries {
-            let path = w.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-            let name = w
-                .get("name")
-                .and_then(|v| v.as_str())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
-            let id = w
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            // Group assignment rides along with the row (legacy
-            // `settings.groupId`); a conflict keeps any assignment the user
-            // already made in the new app.
-            let group_id = w
-                .pointer("/settings/groupId")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty());
-            tx.execute(
-                "INSERT INTO workspaces(id, path, name, sort_order, group_id) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(path) DO UPDATE SET sort_order=excluded.sort_order,
-                    group_id=COALESCE(workspaces.group_id, excluded.group_id)",
-                rusqlite::params![id, path, name, index, group_id],
-            )
-            .map_err(|e| e.to_string())?;
-            imported_paths.insert(path.to_string());
-            index += 1;
-        }
-
-        // Worktree children (legacy kind:"worktree" + parentId). A child is
-        // imported only when its parent made it into the db — resolved
-        // parentId → parent's legacy row → path → db row (which may carry a
-        // pre-existing new-app id after an ON CONFLICT keep) — and the
-        // directory still exists on disk (stale worktree checkouts are
-        // common; the parent rows above import unconditionally by design).
-        {
-            let mut id_stmt = tx
-                .prepare("SELECT id, path FROM workspaces")
-                .map_err(|e| e.to_string())?;
-            let path_to_id: std::collections::HashMap<String, String> = id_stmt
-                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(0)?)))
-                .map_err(|e| e.to_string())?
-                .flatten()
-                .collect();
-            drop(id_stmt);
-            for w in &legacy {
-                let Some(parent_legacy_id) = w.get("parentId").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let path = w.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if path.is_empty() {
-                    continue;
-                }
-                let parent_path = legacy
-                    .iter()
-                    .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(parent_legacy_id))
-                    .and_then(|p| p.get("path").and_then(|v| v.as_str()))
-                    .map(str::trim);
-                let Some(parent_db_id) = parent_path.and_then(|p| path_to_id.get(p)) else {
-                    eprintln!(
-                        "[db] legacy import: worktree child {path} skipped (parent {parent_legacy_id} not imported)"
-                    );
-                    continue;
-                };
-                if !std::path::Path::new(path).is_dir() {
-                    eprintln!(
-                        "[db] legacy import: worktree child {path} skipped (directory gone)"
-                    );
-                    continue;
-                }
-                let name = w
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .filter(|n| !n.trim().is_empty())
-                    .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
-                let id = w
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                tx.execute(
-                    "INSERT INTO workspaces(id, path, name, sort_order, kind, parent_id)
-                     VALUES(?1,?2,?3,?4,'worktree',?5)
-                     ON CONFLICT(path) DO UPDATE SET
-                        kind=COALESCE(workspaces.kind, excluded.kind),
-                        parent_id=COALESCE(workspaces.parent_id, excluded.parent_id)",
-                    rusqlite::params![id, path, name, index, parent_db_id],
-                )
-                .map_err(|e| e.to_string())?;
-                imported_paths.insert(path.to_string());
-                index += 1;
-            }
-        }
-        // Rows the legacy list doesn't know (added in the new app before the
-        // upgrade) keep their relative order, appended after the import.
-        let mut stmt = tx
-            .prepare(
-                "SELECT id, path FROM workspaces
-                 ORDER BY sort_order IS NULL, sort_order, COALESCE(last_opened_at, 0) DESC",
-            )
-            .map_err(|e| e.to_string())?;
-        let remaining: Vec<(String, String)> = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(|e| e.to_string())?
-            .flatten()
-            .collect();
-        drop(stmt);
-        for (id, row_path) in remaining {
-            if imported_paths.contains(&row_path) {
-                continue;
-            }
-            tx.execute(
-                "UPDATE workspaces SET sort_order=?2 WHERE id=?1",
-                rusqlite::params![id, index],
-            )
-            .map_err(|e| e.to_string())?;
-            index += 1;
-        }
-        tx.commit().map_err(|e| e.to_string())?;
-    }
-
-    // Flag set even without a legacy file (fresh machine): never re-probe.
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_workspaces_import_v1', '1')",
-        [],
+    workspace_metadata_async(
+        std::sync::Arc::clone(db.inner()),
+        plugin_id,
+        workspace_path,
+        crate::plugins::plugin_access,
     )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    .await
 }
 
 #[cfg(any(windows, test))]
@@ -952,1102 +869,5 @@ fn remember_agy_revocation(conn: &Connection, path: &str) -> rusqlite::Result<()
     Ok(())
 }
 
-fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "
-        CREATE TABLE IF NOT EXISTS workspaces(
-            id TEXT PRIMARY KEY,
-            path TEXT UNIQUE NOT NULL,
-            name TEXT NOT NULL,
-            last_opened_at INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS pi_workspace_trust(
-            workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
-            path TEXT NOT NULL,
-            root TEXT NOT NULL,
-            directory_id TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS sessions(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            workspace_path TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            file_size INTEGER NOT NULL,
-            file_mtime_ms INTEGER NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            preview TEXT NOT NULL DEFAULT '',
-            created_at INTEGER,
-            updated_at INTEGER,
-            message_count INTEGER NOT NULL DEFAULT 0,
-            pinned INTEGER NOT NULL DEFAULT 0,
-            custom_title TEXT,
-            PRIMARY KEY(engine, session_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace_path);
-        -- App-owned archive markers. CLI transcripts remain untouched; the
-        -- independent marker survives scanner upserts and workspace re-adds.
-        -- The snapshot also covers plugin-fed remote sessions, which have no
-        -- local row in `sessions`.
-        CREATE TABLE IF NOT EXISTS session_archives(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            workspace_path TEXT NOT NULL,
-            snapshot_json TEXT NOT NULL,
-            archived_at INTEGER NOT NULL,
-            PRIMARY KEY(engine, session_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_session_archives_workspace
-            ON session_archives(workspace_path);
-        CREATE TABLE IF NOT EXISTS meta(
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
-        CREATE TABLE IF NOT EXISTS granted_roots(
-            path TEXT PRIMARY KEY,
-            granted_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS session_workspaces(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            workspace_path TEXT NOT NULL REFERENCES workspaces(path) ON DELETE CASCADE,
-            PRIMARY KEY(engine, session_id)
-        );
-        CREATE TABLE IF NOT EXISTS web_devices(
-            id TEXT PRIMARY KEY,
-            user_agent TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL,
-            last_seen_at INTEGER NOT NULL,
-            approved_at INTEGER,
-            name TEXT
-        );
-        CREATE TABLE IF NOT EXISTS plugin_kv(
-            plugin_id TEXT NOT NULL,
-            key TEXT NOT NULL,
-            value TEXT NOT NULL,
-            PRIMARY KEY(plugin_id, key)
-        );
-        -- `workspace_path` is the workspace the frame was accepted in. A
-        -- remote session has no `sessions` row, so a purge that joins through
-        -- it can never reach these identities; the column is what lets
-        -- removing a workspace reclaim them.
-        CREATE TABLE IF NOT EXISTS accepted_internal_frames(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            frame_hash TEXT NOT NULL,
-            workspace_path TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY(engine, session_id, frame_hash)
-        );
-        CREATE TABLE IF NOT EXISTS session_models(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            model TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY(engine, session_id)
-        );
-        -- Reasoning effort the session last ran, same shape and same reason as
-        -- the model row above: the transcript is not a reliable carrier, and a
-        -- session reopened here must keep running the level it used.
-        CREATE TABLE IF NOT EXISTS session_efforts(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            effort TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY(engine, session_id)
-        );
-        -- Channel the session last ran. Spawn injects env from this id; the
-        -- CLI's own files stay official so concurrent sessions can differ.
-        CREATE TABLE IF NOT EXISTS session_providers(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            provider_id TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY(engine, session_id)
-        );
-        -- Message bodies for full-text search. The transcript files stay
-        -- the source of truth; this table is a derived index rebuilt by
-        -- history::search::index_pending whenever a file's stat moves.
-        CREATE TABLE IF NOT EXISTS session_messages(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            seq INTEGER NOT NULL,
-            role TEXT NOT NULL,
-            text TEXT NOT NULL,
-            ts_ms INTEGER,
-            UNIQUE(engine, session_id, seq),
-            FOREIGN KEY(engine, session_id)
-                REFERENCES sessions(engine, session_id) ON DELETE CASCADE
-        );
-        -- External-content FTS5: text lives once in session_messages, the
-        -- FTS table is index-only and the triggers sync both in the same
-        -- transaction. trigram because unicode61 (agentsview's choice) has
-        -- no CJK substring capability: a run of Chinese is one token there,
-        -- while trigram gives substring match for Chinese and English alike.
-        CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-            text,
-            content='session_messages',
-            content_rowid='id',
-            tokenize='trigram'
-        );
-        CREATE TRIGGER IF NOT EXISTS session_messages_ai AFTER INSERT ON session_messages BEGIN
-            INSERT INTO messages_fts(rowid, text) VALUES(new.id, new.text);
-        END;
-        CREATE TRIGGER IF NOT EXISTS session_messages_ad AFTER DELETE ON session_messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
-        END;
-        CREATE TRIGGER IF NOT EXISTS session_messages_au AFTER UPDATE ON session_messages BEGIN
-            INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
-            INSERT INTO messages_fts(rowid, text) VALUES(new.id, new.text);
-        END;
-        -- Per-session index stamp: a session re-parses only when its file
-        -- stat or the index derivation version moved. Cascade-kept with the
-        -- sessions row like session_messages.
-        CREATE TABLE IF NOT EXISTS fts_state(
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            file_size INTEGER NOT NULL,
-            file_mtime_ms INTEGER NOT NULL,
-            version TEXT NOT NULL,
-            indexed_at INTEGER NOT NULL,
-            PRIMARY KEY(engine, session_id),
-            FOREIGN KEY(engine, session_id)
-                REFERENCES sessions(engine, session_id) ON DELETE CASCADE
-        );
-        -- 计划预览与人工审批的审批事实源(engine/plan_review.rs)。独立于
-        -- session_messages 搜索索引,不声明 FK:sessions 行由扫描器从
-        -- transcript 建立,可能晚于计划记录到达,删除由 sessions 的清理
-        -- 路径显式级联(delete_reviews_for_session/_workspace)。
-        CREATE TABLE IF NOT EXISTS plan_reviews(
-            plan_id TEXT NOT NULL,
-            engine TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            workspace_path TEXT NOT NULL,
-            run_id TEXT,
-            revision INTEGER NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            content TEXT NOT NULL,
-            content_hash TEXT NOT NULL,
-            complete INTEGER NOT NULL DEFAULT 0,
-            review_kind TEXT NOT NULL,
-            native_plan_id TEXT,
-            exec_permission TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            execution TEXT NOT NULL DEFAULT 'not_started',
-            decision TEXT,
-            decision_intent_at INTEGER,
-            applied_at INTEGER,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            superseded_by INTEGER,
-            PRIMARY KEY(plan_id, revision)
-        );
-        CREATE INDEX IF NOT EXISTS idx_plan_reviews_session
-            ON plan_reviews(engine, session_id);
-        -- 持久记忆条目(memory.rs):每个 Bot 一份 MEMORY(target='memory',
-        -- bot_id=Bot id),全局共用一份 USER(target='user', bot_id='')。
-        -- 上限是写入时的闸,不是存储的约束:超限的写入被拒绝而不是截断。
-        CREATE TABLE IF NOT EXISTS memory_entries(
-            id TEXT PRIMARY KEY,
-            target TEXT NOT NULL,
-            bot_id TEXT NOT NULL DEFAULT '',
-            content TEXT NOT NULL,
-            source TEXT NOT NULL DEFAULT 'user',
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_memory_scope
-            ON memory_entries(target, bot_id);
-        -- 待审批写入(memory/pending.rs):开启「写入需要审批」后,模型/复盘的
-        -- 写入先落在这里,用户批准才执行。target_snapshot 是暂存时目标条目的
-        -- 原文,审批时原文已变就拒绝执行(而不是覆盖用户的编辑)。
-        CREATE TABLE IF NOT EXISTS pending_memory_writes(
-            id TEXT PRIMARY KEY,
-            target TEXT NOT NULL,
-            bot_id TEXT NOT NULL DEFAULT '',
-            op TEXT NOT NULL,
-            content TEXT,
-            old_text TEXT,
-            target_entry_id TEXT,
-            target_snapshot TEXT,
-            origin TEXT NOT NULL DEFAULT 'agent',
-            created_at INTEGER NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_pending_memory_scope
-            ON pending_memory_writes(target, bot_id);
-        ",
-    )?;
-    // NB: no `cache_version` meta row — it was written but never read; cache
-    // freshness is carried by the scanner's stat signature (see CACHE_VERSION).
-    retire_usage_ledger(conn)?;
-    // Additive migration: a name the user gave a paired device, shown instead
-    // of the user-agent summary.
-    let has_device_name = conn
-        .prepare("PRAGMA table_info(web_devices)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "name");
-    if !has_device_name {
-        conn.execute("ALTER TABLE web_devices ADD COLUMN name TEXT", [])?;
-    }
-
-    // Additive migration: user-defined workspace order (drag reorder).
-    let has_sort_order = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "sort_order");
-    if !has_sort_order {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN sort_order INTEGER", [])?;
-    }
-    #[cfg(any(windows, test))]
-    if !conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('workspaces') WHERE name='agy_revoked_at')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )? {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN agy_revoked_at INTEGER", [])?;
-    }
-    let has_pinned = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "pinned");
-    if !has_pinned {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])?;
-    }
-
-    // Additive migration: sidebar group assignment (工作区分组), matching the
-    // legacy app's per-workspace `settings.groupId` in workspaces.json.
-    let has_group_id = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "group_id");
-    if !has_group_id {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN group_id TEXT", [])?;
-    }
-    // Additive migration: history hides only internal frames accepted by a
-    // live validator. The signature participates in scanner reuse decisions.
-    let has_accepted_frames_signature = conn
-        .prepare("PRAGMA table_info(sessions)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "accepted_frames_signature");
-    if !has_accepted_frames_signature {
-        conn.execute(
-            "ALTER TABLE sessions ADD COLUMN accepted_frames_signature TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-
-    // 原生标题的上次观测值与 sidecar 签名单独保存，不混入消息帧身份。
-    let mut added_native_title_columns = false;
-    for (name, definition) in [
-        ("native_title", "TEXT"),
-        ("native_title_signature", "TEXT NOT NULL DEFAULT ''"),
-    ] {
-        let exists = conn.prepare("PRAGMA table_info(sessions)")?
-            .query_map([], |row| row.get::<_, String>(1))?
-            .flatten().any(|column| column == name);
-        if !exists {
-            conn.execute(&format!("ALTER TABLE sessions ADD COLUMN {name} {definition}"), [])?;
-            added_native_title_columns = true;
-        }
-    }
-    if added_native_title_columns {
-        // 新列尚无观测值，不能沿用此前的全局扫描缓存。
-        conn.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
-    }
-
-    // Additive migration: opaque per-workspace metadata from host-capability
-    // callers (plugin `workspaces.add`, e.g. { wsl: { hostId, distro } } for
-    // remote distro paths that do not exist on this machine).
-    let has_meta = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "meta");
-    if !has_meta {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN meta TEXT", [])?;
-    }
-
-    // Additive migration: recorded frame identities carry the workspace they
-    // were accepted in. Remote sessions never get a `sessions` row, so without
-    // this the workspace purge cannot reach their rows and the table grows
-    // until the global cap rejects every later recording.
-    let has_frame_workspace = conn
-        .prepare("PRAGMA table_info(accepted_internal_frames)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "workspace_path");
-    if !has_frame_workspace {
-        conn.execute(
-            "ALTER TABLE accepted_internal_frames ADD COLUMN workspace_path TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-
-    // Additive migration: git worktree children hang under their parent
-    // workspace row in the sidebar (kind="worktree"). Matches the legacy
-    // app's per-workspace `kind` in workspaces.json.
-    let has_kind = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "kind");
-    if !has_kind {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN kind TEXT", [])?;
-    }
-
-    // Additive migration: worktree child's parent workspace row
-    // (parent_id → workspaces.id; only set when kind="worktree").
-    let has_parent_id = conn
-        .prepare("PRAGMA table_info(workspaces)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .flatten()
-        .any(|name| name == "parent_id");
-    if !has_parent_id {
-        conn.execute("ALTER TABLE workspaces ADD COLUMN parent_id TEXT", [])?;
-    }
-    // Codex tool rows now contribute to sidebar counts and full-text search.
-    // Invalidate the two derived records together; the scanner reads the
-    // native file again and retains user-managed session metadata.
-    let tx = conn.unchecked_transaction()?;
-    if tx.execute(
-        "INSERT OR IGNORE INTO meta(key,value) VALUES('codex_history_tool_rows_v1','1')",
-        [],
-    )? != 0 {
-        tx.execute("UPDATE sessions SET file_mtime_ms=-1 WHERE engine='codex'", [])?;
-        tx.execute("DELETE FROM fts_state WHERE engine='codex'", [])?;
-        tx.execute("DELETE FROM meta WHERE key='stat_signature'", [])?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// The old in-app usage ledger (settings 用量) is retired: usage statistics are
-/// now computed read-only from each CLI's own session logs (`usage_stats`,
-/// separate usage-stats.db). Nothing writes or reads the table any more, but
-/// it is renamed rather than dropped: it holds turns of engines the new
-/// scanner does not cover yet and history whose CLI logs were cleaned up, so
-/// the data stays recoverable. A later release can drop the legacy table.
-fn retire_usage_ledger(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
-    let table_exists = |name: &str| -> rusqlite::Result<bool> {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            [name],
-            |row| row.get(0),
-        )
-    };
-    if table_exists("usage_ledger")? && !table_exists("usage_ledger_legacy")? {
-        conn.execute_batch(
-            "ALTER TABLE usage_ledger RENAME TO usage_ledger_legacy;
-             DROP INDEX IF EXISTS idx_usage_ledger_ts;",
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn workspace_pin_migration_defaults_to_unpinned() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE workspaces(id TEXT PRIMARY KEY, path TEXT UNIQUE NOT NULL, name TEXT NOT NULL, last_opened_at INTEGER);
-             INSERT INTO workspaces(id, path, name) VALUES('w1', '/ws', 'ws');",
-        )
-        .unwrap();
-        migrate(&conn).unwrap();
-        let pinned: i64 = conn
-            .query_row("SELECT pinned FROM workspaces WHERE id='w1'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(pinned, 0);
-        conn.execute("UPDATE workspaces SET pinned=1 WHERE id='w1'", [])
-            .unwrap();
-        migrate(&conn).unwrap();
-        let pinned: i64 = conn
-            .query_row("SELECT pinned FROM workspaces WHERE id='w1'", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(pinned, 1);
-    }
-
-    struct Scratch(std::path::PathBuf);
-    impl Scratch {
-        fn new() -> Self {
-            let dir =
-                std::env::temp_dir().join(format!("ccgui-next-db-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-        fn path(&self, name: &str) -> std::path::PathBuf {
-            self.0.join(name)
-        }
-    }
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn session_effort_record_round_trips_and_takes_the_newest() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
-                 VALUES('omp', 's1', '/ws', 'f.jsonl', 1, 1, 'first message')",
-                [],
-            )
-            .unwrap();
-        // The join list_sessions runs: a session with no record has no effort.
-        let read = || -> Option<String> {
-            let conn = db.0.lock();
-            conn.query_row(
-                "SELECT e.effort FROM sessions s
-                 LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
-                 WHERE s.engine='omp' AND s.session_id='s1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(read(), None, "no record yet");
-
-        db.remember_session_effort("omp", "s1", "xhigh", 10)
-            .unwrap();
-        assert_eq!(read().as_deref(), Some("xhigh"), "the level survives");
-
-        db.remember_session_effort("omp", "s1", "low", 20).unwrap();
-        assert_eq!(read().as_deref(), Some("low"), "newest wins");
-
-        // Out-of-order older write (e.g. a slower blocking task from an earlier
-        // plugin/IPC call) must not clobber the newer choice.
-        db.remember_session_effort("omp", "s1", "high", 15).unwrap();
-        assert_eq!(read().as_deref(), Some("low"), "stale stamp is ignored");
-    }
-
-    #[test]
-    fn session_provider_record_round_trips_and_takes_the_newest() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
-                 VALUES('claude', 's1', '/ws', 'f.jsonl', 1, 1, 'first message')",
-                [],
-            )
-            .unwrap();
-        let read = || -> Option<String> {
-            let conn = db.0.lock();
-            conn.query_row(
-                "SELECT p.provider_id FROM sessions s
-                 LEFT JOIN session_providers p ON p.engine = s.engine AND p.session_id = s.session_id
-                 WHERE s.engine='claude' AND s.session_id='s1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(read(), None, "no record yet");
-
-        db.remember_session_provider("claude", "s1", "chan-a", 10)
-            .unwrap();
-        assert_eq!(read().as_deref(), Some("chan-a"), "the channel survives");
-
-        db.remember_session_provider("claude", "s1", "__local_settings_json__", 20)
-            .unwrap();
-        assert_eq!(
-            read().as_deref(),
-            Some("__local_settings_json__"),
-            "newest wins"
-        );
-
-        db.remember_session_provider("claude", "s1", "stale-chan", 12)
-            .unwrap();
-        assert_eq!(
-            read().as_deref(),
-            Some("__local_settings_json__"),
-            "stale stamp is ignored"
-        );
-    }
-
-    #[test]
-    fn session_model_record_round_trips_and_takes_the_newest() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
-                 VALUES('omp', 's1', '/ws', 'f.jsonl', 1, 1, 'first message')",
-                [],
-            )
-            .unwrap();
-        // The join list_sessions runs: a session with no record has no model.
-        let read = || -> Option<String> {
-            let conn = db.0.lock();
-            conn.query_row(
-                "SELECT m.model FROM sessions s
-                 LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
-                 WHERE s.engine='omp' AND s.session_id='s1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert_eq!(read(), None, "no record yet");
-
-        db.remember_session_model("omp", "s1", "agentrouter qunyou/deepseek-v4-flash", 10)
-            .unwrap();
-        assert_eq!(
-            read().as_deref(),
-            Some("agentrouter qunyou/deepseek-v4-flash"),
-            "the provider-qualified id is what survives"
-        );
-
-        db.remember_session_model("omp", "s1", "薄荷/claude-opus-5", 20)
-            .unwrap();
-        assert_eq!(read().as_deref(), Some("薄荷/claude-opus-5"), "newest wins");
-
-        db.remember_session_model("omp", "s1", "stale/model", 15)
-            .unwrap();
-        assert_eq!(
-            read().as_deref(),
-            Some("薄荷/claude-opus-5"),
-            "stale stamp is ignored"
-        );
-    }
-
-    #[test]
-    fn session_model_survives_reopen_per_engine_and_session_in_any_write_order() {
-        let scratch = Scratch::new();
-        let path = scratch.path("app.db");
-        let db = Db::open_at(&path).unwrap();
-        // Three engines share one session id. OMP changes models, Claude
-        // picks one explicitly, and Codex has no request-side model record.
-        let writes = [
-            ("omp", "old", 10),
-            ("omp", "薄荷", 30),
-            ("claude", "flash-code", 20),
-        ];
-        let orders = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        for (i, order) in orders.iter().enumerate() {
-            let id = format!("s{i}");
-            for engine in ["omp", "claude", "codex"] {
-                db.0.lock()
-                    .execute(
-                        "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms)
-                         VALUES(?1, ?2, '/ws', 'f.jsonl', 1, 1)",
-                        [engine, &id],
-                    )
-                    .unwrap();
-            }
-            for &index in order {
-                let (engine, model, stamp) = writes[index];
-                db.remember_session_model(engine, &id, &format!("relay{i}/{model}"), stamp)
-                    .unwrap();
-            }
-        }
-        drop(db);
-
-        let db = Db::open_at(&path).unwrap();
-        for (i, order) in orders.iter().enumerate() {
-            let id = format!("s{i}");
-            for (engine, expected) in [
-                ("omp", Some(format!("relay{i}/薄荷"))),
-                ("claude", Some(format!("relay{i}/flash-code"))),
-                ("codex", None),
-            ] {
-                let session = crate::history::reader::session_meta_by_id(&db, engine, &id)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(session.model, expected, "{engine}/{id}, order {order:?}");
-            }
-        }
-    }
-
-    /// The stamp counter restarts with the process. A row stamped while the
-    /// wall clock ran ahead must not make every later choice look stale once
-    /// the clock is corrected and the app reopens the database.
-    #[test]
-    fn write_stamps_resume_above_stamps_already_on_disk() {
-        let scratch = Scratch::new();
-        let path = scratch.path("app.db");
-        let read = |db: &Db| -> Option<String> {
-            db.read()
-                .query_row(
-                    "SELECT model FROM session_models WHERE engine='omp' AND session_id='s1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap()
-        };
-        {
-            let db = Db::open_at(&path).unwrap();
-            let clock_ran_an_hour_ahead = next_write_stamp() + 3_600_000_000;
-            db.remember_session_model("omp", "s1", "fast-clock/model", clock_ran_an_hour_ahead)
-                .unwrap();
-            assert_eq!(read(&db).as_deref(), Some("fast-clock/model"));
-        }
-
-        let db = Db::open_at(&path).unwrap();
-        db.remember_session_model("omp", "s1", "after-restart/model", next_write_stamp())
-            .unwrap();
-        assert_eq!(
-            read(&db).as_deref(),
-            Some("after-restart/model"),
-            "a choice made after reopening wins over the fast-clock row"
-        );
-    }
-
-    #[test]
-    fn web_device_needs_approval_before_the_gate_lets_it_through() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-
-        db.web_device_touch("d1", "iPhone Safari", 1_000).unwrap();
-        let pending = db.web_device_get("d1").unwrap().unwrap();
-        assert!(pending.approved_at.is_none(), "a fresh device is pending");
-        assert_eq!(pending.user_agent, "iPhone Safari");
-
-        assert!(db.web_device_approve("d1", 2_000).unwrap());
-        let approved = db.web_device_get("d1").unwrap().unwrap();
-        assert_eq!(approved.approved_at, Some(2_000));
-        assert_eq!(
-            approved.created_at, 1_000,
-            "approval keeps the first-seen time"
-        );
-
-        assert!(db.web_device_revoke("d1").unwrap());
-        assert!(
-            db.web_device_get("d1").unwrap().is_none(),
-            "revoked = forgotten"
-        );
-    }
-
-    #[test]
-    fn web_device_touch_keeps_approval_and_lists_approved_first() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-
-        db.web_device_touch("old", "ua", 1).unwrap();
-        db.web_device_approve("old", 2).unwrap();
-        db.web_device_touch("new", "ua", 3).unwrap();
-
-        // Polling again must not lose the approval, blank the UA, or reset
-        // first-seen — the waiting page reloads every 2.5s.
-        db.web_device_touch("old", "", 4).unwrap();
-        let old = db.web_device_get("old").unwrap().unwrap();
-        assert_eq!(old.approved_at, Some(2));
-        assert_eq!(old.user_agent, "ua");
-        assert_eq!(old.last_seen_at, 4);
-
-        let listed = db.web_devices().unwrap();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].id, "old", "approved devices list first");
-        assert_eq!(listed[1].id, "new");
-    }
-
-    fn list(db: &Db) -> Vec<(String, String, Option<i64>)> {
-        let conn = db.0.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, path, sort_order FROM workspaces
-                 ORDER BY sort_order IS NULL, sort_order",
-            )
-            .unwrap();
-        stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-            ))
-        })
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-    }
-
-    #[test]
-    fn legacy_import_merges_order_and_runs_once() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        // Pre-existing registrations: one path shared with the legacy list
-        // (keeps its new-app id), one the legacy list doesn't know.
-        {
-            let conn = db.0.lock();
-            conn.execute(
-                "INSERT INTO workspaces(id, path, name, last_opened_at, sort_order)
-                 VALUES('new-id-shared', '/ws/shared', 'shared-new-name', 100, 0)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO workspaces(id, path, name, last_opened_at, sort_order)
-                 VALUES('new-id-extra', '/ws/extra', 'extra', 200, 1)",
-                [],
-            )
-            .unwrap();
-        }
-        // Worktree children need real directories to survive the staleness
-        // check: one valid, one orphaned (parent never imports).
-        let child_dir = scratch.path("wt-child");
-        let orphan_dir = scratch.path("wt-orphan");
-        std::fs::create_dir_all(&child_dir).unwrap();
-        std::fs::create_dir_all(&orphan_dir).unwrap();
-        // Backslashes in a Windows path are invalid JSON escapes; serialize
-        // the paths the way the legacy settings writer did so the fixture
-        // parses on every platform.
-        let json_path = |p: &std::path::Path| {
-            serde_json::to_string(&p.display().to_string()).expect("json string")
-        };
-        let legacy = format!(
-            r#"[
-            {{"id":"legacy-grouped","name":"grouped-ws","path":"/ws/shared","kind":"main",
-             "parentId":null,"settings":{{"sortOrder":2,"groupId":"g1"}}}},
-            {{"id":"legacy-ungrouped","name":"ungrouped-ws","path":"/ws/ungrouped","kind":"main",
-             "parentId":null,"settings":{{"sortOrder":null,"groupId":null}}}},
-            {{"id":"legacy-child","name":"worktree-child","path":{child},"kind":"worktree",
-             "parentId":"legacy-grouped","settings":{{"sortOrder":null,"groupId":null}}}},
-            {{"id":"legacy-stale","name":"stale-child","path":"/ws/gone","kind":"worktree",
-             "parentId":"legacy-grouped","settings":{{"sortOrder":null,"groupId":null}}}},
-            {{"id":"legacy-orphan","name":"orphan-child","path":{orphan},"kind":"worktree",
-             "parentId":"missing-parent","settings":{{"sortOrder":null,"groupId":null}}}}
-        ]"#,
-            child = json_path(&child_dir),
-            orphan = json_path(&orphan_dir),
-        );
-        let legacy_path = scratch.path("workspaces.json");
-        std::fs::write(&legacy_path, legacy).unwrap();
-
-        import_legacy_workspaces_from(&db, &legacy_path).unwrap();
-        let rows = list(&db);
-        // Ungrouped first, then grouped, then the imported worktree child,
-        // then new-app-only rows. Stale (dir gone) and orphan (parent
-        // missing) children are skipped.
-        assert_eq!(
-            rows,
-            vec![
-                (
-                    "legacy-ungrouped".to_string(),
-                    "/ws/ungrouped".to_string(),
-                    Some(0)
-                ),
-                (
-                    "new-id-shared".to_string(),
-                    "/ws/shared".to_string(),
-                    Some(1)
-                ),
-                (
-                    "legacy-child".to_string(),
-                    child_dir.display().to_string(),
-                    Some(2)
-                ),
-                ("new-id-extra".to_string(), "/ws/extra".to_string(), Some(3)),
-            ]
-        );
-        // The child hangs under the parent's *db* id — the parent's legacy id
-        // lost the ON CONFLICT keep to the pre-existing new-app row.
-        {
-            let conn = db.0.lock();
-            let (kind, parent_id): (Option<String>, Option<String>) = conn
-                .query_row(
-                    "SELECT kind, parent_id FROM workspaces WHERE id='legacy-child'",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(kind.as_deref(), Some("worktree"));
-            assert_eq!(parent_id.as_deref(), Some("new-id-shared"));
-        }
-
-        // Second run is a no-op: a removal in the new app is not resurrected.
-        {
-            let conn = db.0.lock();
-            conn.execute("DELETE FROM workspaces WHERE id='legacy-ungrouped'", [])
-                .unwrap();
-        }
-        import_legacy_workspaces_from(&db, &legacy_path).unwrap();
-        assert_eq!(list(&db).len(), 3);
-    }
-
-    #[test]
-    fn legacy_import_without_legacy_file_only_sets_flag() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        import_legacy_workspaces_from(&db, &scratch.path("missing.json")).unwrap();
-        assert!(list(&db).is_empty());
-        let conn = db.0.lock();
-        let flag: String = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key='legacy_workspaces_import_v1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(flag, "1");
-    }
-    #[test]
-    fn plugin_kv_roundtrip_and_wipe() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        assert_eq!(db.plugin_kv_get("p1", "k").unwrap(), None);
-
-        db.plugin_kv_set("p1", "k", &serde_json::json!({"n": 1}))
-            .unwrap();
-        db.plugin_kv_set("p1", "other", &serde_json::json!("s"))
-            .unwrap();
-        db.plugin_kv_set("p2", "k", &serde_json::json!(true))
-            .unwrap();
-        // Same key under another plugin is an independent row; overwrite wins.
-        db.plugin_kv_set("p1", "k", &serde_json::json!({"n": 2}))
-            .unwrap();
-        assert_eq!(
-            db.plugin_kv_get("p1", "k").unwrap(),
-            Some(serde_json::json!({"n": 2}))
-        );
-        assert_eq!(
-            db.plugin_kv_get("p2", "k").unwrap(),
-            Some(serde_json::json!(true))
-        );
-
-        db.plugin_kv_delete("p1", "other").unwrap();
-        assert_eq!(db.plugin_kv_get("p1", "other").unwrap(), None);
-
-        db.plugin_kv_delete_all("p1").unwrap();
-        assert_eq!(db.plugin_kv_get("p1", "k").unwrap(), None);
-        assert_eq!(
-            db.plugin_kv_get("p2", "k").unwrap(),
-            Some(serde_json::json!(true))
-        );
-    }
-
-    #[test]
-    fn record_accepted_internal_frame_hash_invalidates_fts_stamp() {
-        // The FTS stamp tracks only file stat + INDEX_VERSION; a newly
-        // recorded identity must re-pend the session so frame text ingested
-        // before the record is re-indexed hidden.
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO sessions(engine, session_id, workspace_path, file_path, file_size, file_mtime_ms, title)
-                 VALUES('claude', 's1', '/ws', 'f.jsonl', 10, 20, 'first message')",
-                [],
-            )
-            .unwrap();
-        db.0.lock()
-            .execute(
-                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
-                 VALUES('claude', 's1', 10, 20, '1', 30)",
-                [],
-            )
-            .unwrap();
-        assert!(db
-            .record_accepted_internal_frame_hash("claude", "s1", &"a".repeat(64), "C:/repo")
-            .unwrap());
-        let remaining: i64 = db
-            .0
-            .lock()
-            .query_row(
-                "SELECT COUNT(*) FROM fts_state WHERE engine='claude' AND session_id='s1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 0);
-        // A duplicate record changes nothing and must leave stamps alone.
-        db.0.lock()
-            .execute(
-                "INSERT INTO fts_state(engine, session_id, file_size, file_mtime_ms, version, indexed_at)
-                 VALUES('claude', 's1', 10, 20, '1', 30)",
-                [],
-            )
-            .unwrap();
-        assert!(!db
-            .record_accepted_internal_frame_hash("claude", "s1", &"a".repeat(64), "C:/repo")
-            .unwrap());
-        let remaining: i64 = db
-            .0
-            .lock()
-            .query_row(
-                "SELECT COUNT(*) FROM fts_state WHERE engine='claude' AND session_id='s1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(remaining, 1);
-        // A write failure between registration and invalidation must not
-        // leave a new identity paired with a stale "current" stamp.
-        db.0.lock().execute_batch(
-            "CREATE TEMP TRIGGER block_invalidation BEFORE DELETE ON fts_state
-             BEGIN SELECT RAISE(ABORT, 'simulated stamp failure'); END;",
-        ).unwrap();
-        let next = "b".repeat(64);
-        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").is_err());
-        assert!(!db.accepted_internal_frames("claude", "s1").unwrap().0.contains(&next));
-        db.0.lock().execute_batch("DROP TRIGGER block_invalidation;").unwrap();
-        assert!(db.record_accepted_internal_frame_hash("claude", "s1", &next, "C:/repo").unwrap());
-    }
-
-    #[test]
-    fn accepted_internal_frames_are_deduplicated_and_signed_per_session() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        let first = "a".repeat(64);
-        let second = "b".repeat(64);
-
-        assert!(db
-            .record_accepted_internal_frame_hash("claude", "s1", &first, "C:/repo")
-            .unwrap());
-        assert!(!db
-            .record_accepted_internal_frame_hash("claude", "s1", &first, "C:/repo")
-            .unwrap());
-        assert!(db
-            .record_accepted_internal_frame_hash("claude", "s1", &second, "C:/repo")
-            .unwrap());
-
-        let (hashes, signature) = db.accepted_internal_frames("claude", "s1").unwrap();
-        assert_eq!(hashes, HashSet::from([first, second]));
-        assert_eq!(signature, accepted_frame_set_signature(&hashes));
-
-        // The scanner-facing index carries the same members and the same
-        // per-session signature, so a reuse decision and a parse agree.
-        let (index, table_signature) = db.accepted_internal_frame_index().unwrap();
-        let indexed = index
-            .get("claude")
-            .and_then(|sessions| sessions.get("s1"))
-            .expect("indexed session");
-        assert_eq!(indexed.hashes, hashes);
-        assert_eq!(indexed.signature, signature);
-        assert!(!table_signature.is_empty());
-        assert!(index.get("codex").is_none());
-    }
-
-    #[test]
-    fn workspace_metadata_reuses_registered_uuid() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        {
-            let conn = db.0.lock();
-            conn.execute(
-                "INSERT INTO workspaces(id, path, name) VALUES('persistent-id', '/ws/project', 'project')",
-                [],
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            db.workspace_metadata("/ws/project").unwrap(),
-            Some(WorkspaceMetadata {
-                id: "persistent-id".into(),
-                path: "/ws/project".into(),
-                name: Some("project".into()),
-                git_branch: None,
-                git_head: None,
-                dirty: None,
-            })
-        );
-        assert_eq!(db.workspace_metadata("/ws/missing").unwrap(), None);
-    }
-
-    #[test]
-    fn workspace_metadata_includes_repository_facts_only_for_repositories() {
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        let repo_path = scratch.path("repo");
-        let repo = git2::Repository::init(&repo_path).unwrap();
-        std::fs::write(repo_path.join("tracked.txt"), "clean\n").unwrap();
-        let mut index = repo.index().unwrap();
-        index.add_path(std::path::Path::new("tracked.txt")).unwrap();
-        index.write().unwrap();
-        let tree_id = index.write_tree().unwrap();
-        let tree = repo.find_tree(tree_id).unwrap();
-        let signature = git2::Signature::now("test", "test@example.com").unwrap();
-        let head = repo
-            .commit(Some("HEAD"), &signature, &signature, "init", &tree, &[])
-            .unwrap();
-        let plain_path = scratch.path("plain");
-        std::fs::create_dir(&plain_path).unwrap();
-        {
-            let conn = db.0.lock();
-            conn.execute(
-                "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
-                rusqlite::params!["repo-id", repo_path.to_string_lossy(), "repo"],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
-                rusqlite::params!["plain-id", plain_path.to_string_lossy(), "plain"],
-            )
-            .unwrap();
-        }
-
-        let repository = serde_json::to_value(
-            db.workspace_metadata(&repo_path.to_string_lossy())
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(repository["gitBranch"], repo.head().unwrap().shorthand().unwrap());
-        assert_eq!(repository["gitHead"], head.to_string());
-        assert_eq!(repository["dirty"], false);
-
-        let plain = serde_json::to_value(
-            db.workspace_metadata(&plain_path.to_string_lossy())
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(plain.get("gitBranch").is_none());
-        assert!(plain.get("gitHead").is_none());
-        assert!(plain.get("dirty").is_none());
-    }
-
-    #[test]
-    fn next_write_stamp_is_strictly_monotonic_and_wal_checkpoint_succeeds() {
-        let s1 = next_write_stamp();
-        let s2 = next_write_stamp();
-        let s3 = next_write_stamp();
-        assert!(s1 < s2 && s2 < s3, "stamps must strictly increase: {s1}, {s2}, {s3}");
-
-        let scratch = Scratch::new();
-        let db = Db::open_at(&scratch.path("app.db")).unwrap();
-        db.plugin_kv_set("p1", "k", &serde_json::json!(1)).unwrap();
-        let (_log, _checkpointed) = db.wal_checkpoint_passive().unwrap();
-    }
-    #[test]
-    fn retired_usage_ledger_is_renamed_not_dropped() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE usage_ledger(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL);
-             CREATE INDEX idx_usage_ledger_ts ON usage_ledger(ts);
-             INSERT INTO usage_ledger(ts) VALUES (1), (2);",
-        )
-        .unwrap();
-        super::retire_usage_ledger(&conn).unwrap();
-        super::retire_usage_ledger(&conn).unwrap(); // idempotent
-        let kept: i64 = conn
-            .query_row("SELECT COUNT(*) FROM usage_ledger_legacy", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(kept, 2, "legacy rows stay recoverable");
-        let old: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('usage_ledger', 'idx_usage_ledger_ts')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(old, 0);
-    }
-}
+mod tests;

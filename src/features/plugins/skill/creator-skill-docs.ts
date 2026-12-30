@@ -13,9 +13,9 @@ import ts from "typescript";
  *
  * - packages/plugin-sdk/src/version.ts          SDK_VERSION
  * - packages/plugin-sdk/src/manifest.ts         manifest 字段 + activate 契约
- * - packages/plugin-sdk/src/context.ts          PluginContext 各能力组与签名
+ * - packages/plugin-sdk/src/context.ts、context-types.ts  PluginContext 各能力组与签名
  * - packages/plugin-sdk/spec/permissions.json   权限全集（安全边界）
- * - src/features/plugins/runtime/context.ts     扩展点 → 权限门禁（requirePermission）
+ * - runtime/context.ts 及下方列明的装配模块    扩展点 → 权限门禁（requirePermission）
  *
  * `SKILL.md`（工作流与硬性约束）手写，references/ 下的 SDK 参考全部由本模块生成；
  * 测试断言磁盘内容 == 生成内容：SDK 改了没重新生成就红。
@@ -211,7 +211,7 @@ function extractActivateReturn(source: ts.SourceFile): string {
   return code;
 }
 
-/** Expand same-file capability interfaces as well as inline groups. */
+/** Expand the SDK capability interfaces as well as inline groups. */
 function extractContextGroups(source: ts.SourceFile): { groups: ContextGroup[]; scalars: ContextMember[] } {
   const groups: ContextGroup[] = [];
   const scalars: ContextMember[] = [];
@@ -241,37 +241,51 @@ function extractContextGroups(source: ts.SourceFile): { groups: ContextGroup[]; 
     ts.forEachChild(root, collect);
     return definitions;
   };
-  const walk = (node: ts.Node) => {
-    if (ts.isInterfaceDeclaration(node) && node.name.text === "PluginContext") {
-      for (const member of node.members) {
-        const name = literalName(member.name);
-        if (!name || !ts.isPropertySignature(member)) continue;
-        const type = member.type;
-        const referenced = type && ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
-          ? declarations.get(type.typeName.text)
-          : undefined;
-        const declaration = referenced && ts.isInterfaceDeclaration(referenced) ? referenced : undefined;
-        const groupMembers = type && ts.isTypeLiteralNode(type) ? type.members : declaration?.members;
-        if (groupMembers) {
-          const members: ContextMember[] = [];
-          for (const inner of groupMembers) {
-            const signature = compactMember(inner);
-            if (!signature) continue;
-            members.push({ name: signature.split(/[(?:]/)[0]!, signature, doc: jsDocLine(inner) });
-          }
-          groups.push({ name, doc: jsDocLine(member), members,
-            supportingTypes: declaration ? supportingTypes(declaration) : undefined });
-          continue;
-        }
-        scalars.push({ name, signature: `${name}${member.questionToken ? "?" : ""}: ${compactType(type)}`, doc: jsDocLine(member) });
-      }
-      return;
+  const context = declarations.get("PluginContext");
+  if (!context || !ts.isInterfaceDeclaration(context)) {
+    throw new Error("[plugin-skill] PluginContext not found in context.ts");
+  }
+  for (const member of context.members) {
+    const name = literalName(member.name);
+    if (!name || !ts.isPropertySignature(member)) continue;
+    const type = member.type;
+    const referenced = type && ts.isTypeReferenceNode(type) && ts.isIdentifier(type.typeName)
+      ? declarations.get(type.typeName.text)
+      : undefined;
+    const declaration = referenced && ts.isInterfaceDeclaration(referenced) ? referenced : undefined;
+    const groupMembers = type && ts.isTypeLiteralNode(type) ? type.members : declaration?.members;
+    if (!groupMembers) {
+      scalars.push({
+        name, signature: name + (member.questionToken ? "?" : "") + ": " + compactType(type),
+        doc: jsDocLine(member),
+      });
+      continue;
     }
-    ts.forEachChild(node, walk);
-  };
-  walk(source);
+    const members: ContextMember[] = [];
+    for (const inner of groupMembers) {
+      const signature = compactMember(inner);
+      if (signature) members.push({ name: signature.split(/[(?:]/)[0]!, signature, doc: jsDocLine(inner) });
+    }
+    groups.push({ name, doc: jsDocLine(member), members,
+      supportingTypes: declaration ? supportingTypes(declaration) : undefined });
+  }
   if (groups.length === 0) throw new Error("[plugin-skill] PluginContext not found in context.ts");
   return { groups, scalars };
+}
+
+// Follow only the explicit, literal capability builders included by the
+// generator. Never import or execute the runtime (or plugin-provided code).
+function capabilityBuilders(source: ts.SourceFile) {
+  const objects = new Map<string, ts.ObjectLiteralExpression>();
+  for (const decl of source.statements) {
+    if (!ts.isFunctionDeclaration(decl) || !decl.name || !decl.body) continue;
+    const ret = decl.body.statements.find(ts.isReturnStatement);
+    if (ret?.expression && ts.isObjectLiteralExpression(ret.expression)) {
+      if (objects.has(decl.name.text)) throw new Error("[plugin-skill] duplicate builder: " + decl.name.text);
+      objects.set(decl.name.text, ret.expression);
+    }
+  }
+  return objects;
 }
 
 /**
@@ -310,8 +324,25 @@ function extractPermissionGates(source: ts.SourceFile): Map<string, string[]> {
     }
     ts.forEachChild(node, (child) => collectCalls(child, gates, calls));
   };
+  const builders = capabilityBuilders(source);
+  const expanding = new Set<ts.ObjectLiteralExpression>();
   const walkObject = (obj: ts.ObjectLiteralExpression, prefix: string[]) => {
     for (const prop of obj.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        const call = prop.expression;
+        const factory = ts.isCallExpression(call) && ts.isIdentifier(call.expression)
+          ? call.expression.text
+          : null;
+        // Usage is served by its dedicated bridge, outside the host context files.
+        if (factory === "createUsageCaps") continue;
+        const part = factory && builders.get(factory);
+        if (!part) throw new Error("[plugin-skill] unknown context spread: " + prop.getText(source));
+        if (expanding.has(part)) throw new Error("[plugin-skill] recursive builder: " + factory);
+        expanding.add(part);
+        walkObject(part, prefix);
+        expanding.delete(part);
+        continue;
+      }
       const name = literalName(prop.name);
       if (!name) continue;
       const pathParts = [...prefix, name];
@@ -347,6 +378,10 @@ function extractPermissionGates(source: ts.SourceFile): Map<string, string[]> {
   };
   walk(source);
 
+  return resolvePermissions(raw);
+}
+
+function resolvePermissions(raw: ReadonlyMap<string, { direct: string[]; calls: string[] }>) {
   // 传递闭包：转发到受门禁方法的，继承其权限（固定点，链式转发也能收敛）。
   const resolve = (path: string, seen: Set<string>): string[] => {
     const entry = raw.get(path);
@@ -623,9 +658,14 @@ export function buildCreatorSkillFiles(repoRoot = repoRootFromHere()): SkillDocF
   const sdkDir = "packages/plugin-sdk/src";
 
   const manifestSource = parse(`${sdkDir}/manifest.ts`, read(`${sdkDir}/manifest.ts`));
-  const contextSource = parse(`${sdkDir}/context.ts`, read(`${sdkDir}/context.ts`));
-  const hostContextPath = "src/features/plugins/runtime/context.ts";
-  const hostContextSource = parse(hostContextPath, read(hostContextPath));
+  const contextSource = parse("context.ts", [
+    read(sdkDir + "/context-types.ts"),
+    read(sdkDir + "/context.ts"),
+  ].join("\n"));
+  const hostFiles = ["context", "context-ui", "context-host", "context-sessions", "context-storage"];
+  const hostContextSource = parse("runtime/context.ts", hostFiles
+    .map((file) => read("src/features/plugins/runtime/" + file + ".ts"))
+    .join("\n"));
 
   const sdkVersion = extractSdkVersion(path.join(repoRoot, `${sdkDir}/version.ts`));
   const manifestFields = extractManifest(manifestSource);

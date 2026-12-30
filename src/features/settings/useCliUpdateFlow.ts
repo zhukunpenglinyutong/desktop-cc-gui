@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
-import { listenCliUpdateProgress } from "@/lib/events";
+import { listenCliUpdateProgress, type CliUpdateProgress } from "@/lib/events";
 import { ipc, type CliUpdatePlan } from "@/lib/ipc";
 import { launchCliInstallInTerminal, type CliTerminalLaunch } from "./cliInstallTerminal";
 import type { EngineId } from "./providers";
@@ -72,63 +72,69 @@ export interface CliUpdateFlow {
   close: () => void;
 }
 
-export function useCliUpdateFlow(
-  engine: EngineId,
-  callbacks?: { onSuccess?: () => void; onError?: (message: string) => void },
-): CliUpdateFlow {
-  const { update, updating, refresh } = useCliVersionStatus(engine);
-  const [state, setState] = useState<CliUpdateFlowState>(IDLE);
-  const callbacksRef = useRef(callbacks);
-  /** Guard same-tick double clicks before React commits the busy state. */
-  const launchingRef = useRef(false);
-  /** Bumped by close/begin: a launch that settles afterwards must not
-   *  reopen a dialog the user dismissed. */
-  const generationRef = useRef(0);
-  useEffect(() => {
-    callbacksRef.current = callbacks;
-  });
+function appendRunLogs(state: CliUpdateFlowState, events: CliUpdateProgress[]): CliUpdateFlowState {
+  if (state.status !== "running" || state.runId === null) return state;
+  // Only the newest matching lines can survive. Allocate one bounded batch.
+  const batch: CliUpdateLogLine[] = [];
+  for (let i = events.length - 1; i >= 0 && batch.length < MAX_LOG_LINES; i--) {
+    const event = events[i];
+    if (event.runId !== state.runId) continue;
+    if (event.phase !== "stdout" && event.phase !== "stderr") continue;
+    batch.push({ stream: event.phase, text: event.line ?? "" });
+  }
+  if (!batch.length) return state;
+  const logs = [...state.logs, ...batch.reverse()].slice(-MAX_LOG_LINES);
+  return { ...state, logs };
+}
 
-  useEffect(() => {
-    setState(IDLE);
-    return () => {
-      generationRef.current += 1;
-      launchingRef.current = false;
-    };
-  }, [engine]);
-
-  // Subscribe only for the duration of a run; events carry the runId, so a
-  // stale/other-engine run can never leak lines into this dialog.
-  const running = state.status === "running";
+function useUpdateLogs(
+  running: boolean,
+  setState: React.Dispatch<React.SetStateAction<CliUpdateFlowState>>,
+) {
   useEffect(() => {
     if (!running) return;
     // subscribeTauriEvent also covers the race where this teardown runs
     // before the listen promise resolves (late unlistener fires at once).
     return subscribeTauriEvent(() =>
       listenCliUpdateProgress((events) => {
-        setState((cur) => {
-          if (cur.runId === null) return cur;
-          let logs = cur.logs;
-          for (const event of events) {
-            if (event.runId !== cur.runId) continue;
-            if (event.phase === "stdout" || event.phase === "stderr") {
-              logs = [...logs, { stream: event.phase, text: event.line ?? "" }];
-            }
-          }
-          if (logs === cur.logs) return cur;
-          if (logs.length > MAX_LOG_LINES) logs = logs.slice(-MAX_LOG_LINES);
-          return { ...cur, logs };
-        });
+        setState((current) => appendRunLogs(current, events));
       }),
     );
-  }, [running]);
+  }, [running, setState]);
+}
+
+type FlowCallbacks = { onSuccess?: () => void; onError?: (message: string) => void };
+
+export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): CliUpdateFlow {
+  const { update, updating, refresh } = useCliVersionStatus(engine);
+  const [state, setState] = useState<CliUpdateFlowState>(IDLE);
+  const callbacksRef = useRef(callbacks);
+  const generationRef = useRef(0);
+  const planRef = useRef<CliUpdatePlan | null>(null);
+  const active = useRef<{ status: "running" | "launching" } | null>(null);
+  useUpdateLogs(state.status === "running", setState);
+  useLayoutEffect(() => {
+    callbacksRef.current = callbacks;
+  });
+
+  useLayoutEffect(() => {
+    setState(IDLE);
+    return () => {
+      generationRef.current++;
+      planRef.current = null;
+      active.current = null;
+    };
+  }, [engine]);
 
   const begin = useCallback(async () => {
-    if (updating || state.status === "running") return;
+    if (updating || active.current?.status === "running") return;
     const generation = ++generationRef.current;
+    planRef.current = null;
     setState({ ...IDLE, status: "planning" });
     try {
       const plan = await ipc.cliUpdatePlan(engine);
       if (generation !== generationRef.current) return;
+      planRef.current = plan;
       setState({ ...IDLE, status: "ready", plan });
     } catch (e) {
       if (generation !== generationRef.current) return;
@@ -136,14 +142,16 @@ export function useCliUpdateFlow(
       setState({ ...IDLE, status: "error", error: message });
       callbacksRef.current?.onError?.(message);
     }
-  }, [engine, state.status, updating]);
+  }, [engine, updating]);
 
   const confirm = useCallback(async () => {
     const plan = state.plan;
-    if (state.status !== "ready" || !plan?.canRun || plan.engine !== engine ||
-        (plan.kind !== "npm" && plan.kind !== "native") || updating || launchingRef.current) return;
+    if (state.status !== "ready" || !plan?.canRun || plan !== planRef.current || plan.engine !== engine ||
+        (plan.kind !== "npm" && plan.kind !== "native") || updating || active.current) return;
 
-    launchingRef.current = true;
+    const run = { status: plan.kind === "native" ? "launching" as const : "running" as const };
+    active.current = run;
+    planRef.current = null;
     const generation = generationRef.current;
     const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const { kind, action, selectedPath, targetVersion, willStopIdle, command } = plan;
@@ -182,7 +190,7 @@ export function useCliUpdateFlow(
       callbacksRef.current?.onError?.(message);
       return;
     } finally {
-      if (generation === generationRef.current) launchingRef.current = false;
+      if (active.current === run) active.current = null;
     }
     if (generation !== generationRef.current) return;
     setState((cur) => ({ ...cur, status: "done" }));
@@ -190,11 +198,11 @@ export function useCliUpdateFlow(
   }, [engine, refresh, state.plan, state.status, update, updating]);
 
   const close = useCallback(() => {
-    if (state.status === "running") return;
+    if (active.current?.status === "running") return;
     generationRef.current += 1;
-    launchingRef.current = false;
+    planRef.current = null;
     setState(IDLE);
-  }, [state.status]);
+  }, []);
 
   return { state, begin, confirm, close };
 }

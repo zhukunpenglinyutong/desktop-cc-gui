@@ -117,6 +117,30 @@ async function openDetails(name = "grill-with-docs") {
 }
 
 describe("DiscoverPane", () => {
+  it("tracks simultaneous installs independently and reports failed targets", async () => {
+    const second = { ...popularSkill, key: "owner/repo/second", name: "second", directory: "second" };
+    api.popular.mockResolvedValue({ skills: [popularSkill, second], cached: false, generatedAt: Date.now() });
+    const firstInstall = Promise.withResolvers<unknown>();
+    const secondInstall = Promise.withResolvers<unknown>();
+    api.install.mockReturnValueOnce(firstInstall.promise).mockReturnValueOnce(secondInstall.promise);
+    await renderPane();
+    const buttons = [...container.querySelectorAll("button")].filter((b) => b.textContent === "安装");
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    await act(async () => buttons[1].click());
+    expect(buttons.map((button) => button.disabled)).toEqual([true, true]);
+    await act(async () => secondInstall.resolve({ ok: true }));
+    expect(buttons[0].disabled).toBe(true);
+    expect(buttons[1].textContent).toBe("已安装");
+    await act(async () => firstInstall.resolve({
+      ok: true,
+      targetResults: [{ target: "codex", ok: false, error: "conflict" }],
+    }));
+    expect(buttons[0].textContent).toBe("已安装");
+    expect(container.textContent).toContain("部分同步失败：codex");
+    expect(api.install).toHaveBeenCalledTimes(2);
+  });
+
   it("lists a skills.sh entry with repo and installs exactly once", async () => {
     await renderPane();
     const text = rowText();
@@ -190,3 +214,73 @@ function buttonByText(text: string): HTMLButtonElement {
   if (!button) throw new Error(`button "${text}" not found`);
   return button;
 }
+
+async function searchFromKeyboard() {
+  const input = container.querySelector("input")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "reader");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  expect(api.search).toHaveBeenCalledWith("reader");
+}
+
+describe("discovery request ownership", () => {
+  const hit = { ...popularSkill, key: "sample/reader", name: "reader" };
+
+  it("leaves search mode on back, without scanning configured repos", async () => {
+    api.search.mockResolvedValueOnce({ skills: [hit], totalCount: 1 });
+    await renderPane();
+    await searchFromKeyboard();
+    expect(rowText()).toContain(hit.name);
+    await act(async () => buttonByText("返回发现列表").click());
+    expect(rowText()).toContain(popularSkill.name);
+    expect(api.discover).not.toHaveBeenCalled();
+  });
+
+  it("a superseded popular load cannot keep the search button disabled", async () => {
+    let finish!: (value: unknown) => void;
+    api.popular.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    api.search.mockResolvedValueOnce({ skills: [hit], totalCount: 1 });
+    await renderPane();
+    await searchFromKeyboard();
+    await act(async () => finish({ skills: [popularSkill] }));
+    expect(rowText()).toContain(hit.name);
+    expect(buttonByText("搜索").disabled).toBe(false);
+  });
+
+  it("never displays repo rows as popular on a failed return from search", async () => {
+    api.discover.mockResolvedValueOnce({ skills: [hit], cached: true, generatedAt: 10 });
+    api.search.mockResolvedValueOnce({ skills: [], totalCount: 0 });
+    await renderPane();
+    await act(async () => buttonByText("仓库").click());
+    await act(async () => buttonByText("检查仓库").click());
+    expect(rowText()).toContain(hit.name);
+    await searchFromKeyboard();
+    api.popular.mockRejectedValueOnce(new Error("ranking offline"));
+    await act(async () => buttonByText("返回发现列表").click());
+    expect(container.textContent).toContain("ranking offline");
+    expect(rowText()).not.toContain(hit.name);
+    expect(container.textContent).not.toContain("缓存结果");
+    await act(async () => buttonByText("仓库").click());
+    expect(rowText()).toContain(hit.name);
+    expect(api.discover).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps repository scans explicit and allows retrying a failed install", async () => {
+    api.install.mockRejectedValueOnce(new Error("install failed"));
+    api.discover.mockResolvedValueOnce({ skills: [hit], cached: false, generatedAt: 10 });
+    await renderPane();
+    await act(async () => buttonByText("仓库").click());
+    expect(api.discover).not.toHaveBeenCalled();
+    await act(async () => buttonByText("检查仓库").click());
+    expect(api.discover).toHaveBeenCalledExactlyOnceWith(true);
+    expect(rowText()).toContain(hit.name);
+    await act(async () => buttonByText("安装").click());
+    expect(container.textContent).toContain("install failed");
+    await act(async () => buttonByText("安装").click());
+    expect(buttonByText("已安装").disabled).toBe(true);
+  });
+});

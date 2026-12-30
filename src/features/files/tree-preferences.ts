@@ -1,3 +1,4 @@
+import { updateSettings } from "@/features/settings/settings-write";
 import { create } from "zustand";
 import { ipc } from "@/lib/ipc";
 
@@ -19,12 +20,15 @@ let writeGeneration = 0;
 /** Writes in flight: until they land, the cached settings a read returns
  *  may predate them. */
 let pendingWrites = 0;
+let lastSaved = false;
 
 export const useFileTreePreferencesStore = create<FileTreePreferencesState>((set, get) => ({
   hideIgnored: false,
   hydrate: (hideIgnored) => set({ hideIgnored: hideIgnored === true }),
   setHideIgnored: async (hide) => {
-    const previous = get().hideIgnored;
+    // Later toggles see optimistic UI. Only a successful write advances
+    // the rollback value while this batch is in flight.
+    if (pendingWrites === 0) lastSaved = get().hideIgnored;
     writeGeneration += 1;
     const generation = writeGeneration;
     pendingWrites += 1;
@@ -32,10 +36,10 @@ export const useFileTreePreferencesStore = create<FileTreePreferencesState>((set
     // switch back instead of faking a saved state.
     set({ hideIgnored: hide });
     try {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, fileTreeHideIgnored: hide });
+      await updateSettings(() => ({ fileTreeHideIgnored: hide }));
+      lastSaved = hide;
     } catch (error) {
-      if (generation === writeGeneration) set({ hideIgnored: previous });
+      if (generation === writeGeneration) set({ hideIgnored: lastSaved });
       throw error;
     } finally {
       pendingWrites -= 1;

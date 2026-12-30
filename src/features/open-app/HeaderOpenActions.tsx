@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Button as AriaButton,
@@ -157,7 +157,7 @@ function AddProgramDialog({
   );
 }
 
-export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) {
+function useOpenTarget(workspacePath: string, closeMenu: () => void) {
   const { t } = useTranslation();
   // Session tab keys are identities; external editors need their native source.
   // Finder still reveals the workspace folder.
@@ -170,20 +170,8 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
     if (target.remote || target.remotePath || ["dsh", "opencode", "agy"].includes(target.engine)) return null;
     return entry.sourcePath || null;
   });
-  const terminalOpen = useTerminalStore((s) => s.open);
-  const toggleTerminal = useTerminalStore((s) => s.toggle);
-  const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
   const [selectedId, setSelectedId] = useState(readSelectedOpenAppId);
-  const [customApps, setCustomApps] = useState<CustomApp[]>(readCustomApps);
-  const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
-  const {
-    isOpen: menuOpen,
-    triggerRef,
-    popoverRef,
-    close: closeMenu,
-    setOpen,
-  } = usePopoverState();
 
   const openTarget = useCallback(
     async (target: OpenAppTarget | CustomApp) => {
@@ -214,6 +202,45 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
     [closeMenu, openTarget],
   );
 
+  return { openError, setOpenError, selectedId, openTarget, handleSelectTarget };
+}
+
+function useCustomAppIcons(
+  customApps: CustomApp[],
+  setCustomApps: Dispatch<SetStateAction<CustomApp[]>>,
+) {
+  // Extract OS icons for programs that don't have one yet (once per entry;
+  // a failed extraction persists `null` so it is not retried every mount).
+  useEffect(() => {
+    const pending = customApps.filter((app) => app.icon === undefined);
+    if (pending.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      pending.map(async (app) => ({ id: app.id, icon: await extractCustomAppIcon(app) })),
+    ).then((results) => {
+      if (cancelled) return;
+      const iconById = new Map(results.map((result) => [result.id, result.icon]));
+      setCustomApps((prev) => {
+        const next = prev.map((app) =>
+          app.icon === undefined && iconById.has(app.id)
+            ? { ...app, icon: iconById.get(app.id) ?? null }
+            : app,
+        );
+        writeCustomApps(next);
+        return next;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [customApps, setCustomApps]);
+}
+
+function useOpenAppPreferences() {
+  const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
+  const [customApps, setCustomApps] = useState<CustomApp[]>(readCustomApps);
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  useCustomAppIcons(customApps, setCustomApps);
   const togglePinned = useCallback(
     (id: string) => {
       writePinnedIds(
@@ -248,95 +275,82 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
     writePinnedIds(pinnedIds.filter((p) => p !== id));
   }, [pinnedIds]);
 
-  // Extract OS icons for programs that don't have one yet (once per entry;
-  // a failed extraction persists `null` so it is not retried every mount).
-  useEffect(() => {
-    const pending = customApps.filter((app) => app.icon === undefined);
-    if (pending.length === 0) return;
-    let cancelled = false;
-    void Promise.all(
-      pending.map(async (app) => ({ id: app.id, icon: await extractCustomAppIcon(app) })),
-    ).then((results) => {
-      if (cancelled) return;
-      const iconById = new Map(results.map((result) => [result.id, result.icon]));
-      setCustomApps((prev) => {
-        const next = prev.map((app) =>
-          app.icon === undefined && iconById.has(app.id)
-            ? { ...app, icon: iconById.get(app.id) ?? null }
-            : app,
-        );
-        writeCustomApps(next);
-        return next;
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [customApps]);
-
   // Set form of pinnedIds: lookups below run once per target per render.
   const pinnedIdSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
 
   const terminalPinned = pinnedIdSet.has(TERMINAL_ACTION_ID);
-  const terminalLabel = t("openApp.terminal");
-  const showInHeaderLabel = t("openApp.showInHeader");
 
-  const renderTargetRow = (target: OpenAppTarget | CustomApp) => {
-    const isCustom = "path" in target;
-    return (
-      <div
-        key={target.id}
-        className={cx(
-          "flex items-center gap-1 rounded-2lg pr-1.5",
-          target.id === selectedId && "bg-background-secondary-default",
-          // External-app targets are desktop-only; mobile keeps the
-          // terminal row below.
-          "max-md:hidden",
-        )}
+  return {
+    customApps, addCustomApp, removeCustomApp, addDialogOpen, setAddDialogOpen,
+    pinnedIdSet, togglePinned, terminalPinned,
+  };
+}
+
+type Preferences = ReturnType<typeof useOpenAppPreferences>;
+type AppActions = ReturnType<typeof useOpenTarget>;
+
+function ProgramRow({ target, preferences, actions }: {
+  target: OpenAppTarget | CustomApp;
+  preferences: Preferences;
+  actions: AppActions;
+}) {
+  const { t } = useTranslation();
+  const { selectedId, handleSelectTarget } = actions;
+  const { removeCustomApp, pinnedIdSet, togglePinned } = preferences;
+  const showInHeaderLabel = t("openApp.showInHeader");
+  const isCustom = "path" in target;
+  return (
+    <div
+      className={cx(
+        "flex items-center gap-1 rounded-2lg pr-1.5",
+        target.id === selectedId && "bg-background-secondary-default",
+        // External-app targets are desktop-only; mobile keeps the
+        // terminal row below.
+        "max-md:hidden",
+      )}
+    >
+      <button
+        type="button"
+        onClick={() => handleSelectTarget(target)}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
       >
+        <TargetIcon target={target} />
+        <span className="truncate text-body-medium text-text-primary">{target.label}</span>
+      </button>
+      {isCustom && (
         <button
           type="button"
-          onClick={() => handleSelectTarget(target)}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
+          title={t("openApp.removeProgram")}
+          aria-label={t("openApp.removeProgram")}
+          onClick={() => removeCustomApp(target.id)}
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary outline-none transition-colors hover:bg-background-primary-hover hover:text-foreground-icon-primary focus-visible:bg-background-primary-hover"
         >
-          <TargetIcon target={target} />
-          <span className="truncate text-body-medium text-text-primary">{target.label}</span>
+          <Trash2 className="size-3.5" aria-hidden />
         </button>
-        {isCustom && (
-          <button
-            type="button"
-            title={t("openApp.removeProgram")}
-            aria-label={t("openApp.removeProgram")}
-            onClick={() => removeCustomApp(target.id)}
-            className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary outline-none transition-colors hover:bg-background-primary-hover hover:text-foreground-icon-primary focus-visible:bg-background-primary-hover"
-          >
-            <Trash2 className="size-3.5" aria-hidden />
-          </button>
-        )}
-        <Checkbox
-          size="sm"
-          isSelected={pinnedIdSet.has(target.id)}
-          onChange={() => togglePinned(target.id)}
-          aria-label={showInHeaderLabel}
-        />
-      </div>
-    );
-  };
-
-  return (
-    <div className="flex items-center gap-0.5 px-1.5">
-      {openError && (
-        <ModalShell onClose={() => setOpenError(null)} label={t("openApp.openFailedTitle")}>
-          <p role="alert" className="break-words text-body-medium text-text-error-primary">
-            {openError}
-          </p>
-          <div className="mt-4 flex justify-end">
-            <Button size="small" onClick={() => setOpenError(null)}>
-              {t("common.close")}
-            </Button>
-          </div>
-        </ModalShell>
       )}
+      <Checkbox
+        size="sm"
+        isSelected={pinnedIdSet.has(target.id)}
+        onChange={() => togglePinned(target.id)}
+        aria-label={showInHeaderLabel}
+      />
+    </div>
+  );
+}
+
+function PinnedActions({ workspacePath, preferences, actions }: {
+  workspacePath: string;
+  preferences: Preferences;
+  actions: AppActions;
+}) {
+  const { t } = useTranslation();
+  const { customApps, pinnedIdSet, terminalPinned } = preferences;
+  const { openTarget } = actions;
+  const terminalOpen = useTerminalStore((s) => s.open);
+  const toggleTerminal = useTerminalStore((s) => s.toggle);
+  const terminalLabel = t("openApp.terminal");
+  return (
+    <>
       {OPEN_APP_TARGETS.flatMap((target) => {
         if (!pinnedIdSet.has(target.id)) return [];
         return [
@@ -382,6 +396,116 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
           <SquareTerminal className="size-4" aria-hidden />
         </button>
       )}
+    </>
+  );
+}
+
+function MoreActions({ workspacePath, preferences, closeMenu }: {
+  workspacePath: string;
+  preferences: Preferences;
+  closeMenu: () => void;
+}) {
+  const { t } = useTranslation();
+  const { terminalPinned, togglePinned, pinnedIdSet, setAddDialogOpen } = preferences;
+  const toggleTerminal = useTerminalStore((s) => s.toggle);
+  const terminalLabel = t("openApp.terminal");
+  const showInHeaderLabel = t("openApp.showInHeader");
+  return (
+    <>
+      <div className="flex items-center gap-1 rounded-2lg pr-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            toggleTerminal(workspacePath);
+            closeMenu();
+          }}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
+        >
+          <SquareTerminal
+            className="size-4 shrink-0 text-foreground-icon-secondary"
+            aria-hidden
+          />
+          <span className="truncate text-body-medium text-text-primary">
+            {terminalLabel}
+          </span>
+        </button>
+        <Checkbox
+          size="sm"
+          isSelected={terminalPinned}
+          onChange={() => togglePinned(TERMINAL_ACTION_ID)}
+          aria-label={showInHeaderLabel}
+        />
+      </div>
+
+      <div className="flex items-center gap-1 rounded-2lg pr-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            requestLaunchScriptEditor();
+            closeMenu();
+          }}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
+        >
+          <Play className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+          <span className="truncate text-body-medium text-text-primary">
+            {t("launchScript.title")}
+          </span>
+        </button>
+        <Checkbox
+          size="sm"
+          isSelected={pinnedIdSet.has(LAUNCH_SCRIPT_ACTION_ID)}
+          onChange={() => togglePinned(LAUNCH_SCRIPT_ACTION_ID)}
+          aria-label={showInHeaderLabel}
+        />
+      </div>
+      <div className="my-0.5 h-px bg-border-secondary" aria-hidden />
+      <button
+        type="button"
+        onClick={() => {
+          setAddDialogOpen(true);
+          closeMenu();
+        }}
+        className="flex w-full cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
+      >
+        <Plus className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+        <span className="truncate text-body-medium text-text-primary">
+          {t("openApp.addProgram.add")}
+        </span>
+      </button>
+    </>
+  );
+}
+
+export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) {
+  const { t } = useTranslation();
+  const {
+    isOpen: menuOpen,
+    triggerRef,
+    popoverRef,
+    close: closeMenu,
+    setOpen,
+  } = usePopoverState();
+
+  const preferences = useOpenAppPreferences();
+  const { customApps, addCustomApp, addDialogOpen, setAddDialogOpen } = preferences;
+  const actions = useOpenTarget(workspacePath, closeMenu);
+  const { openError, setOpenError } = actions;
+
+  return (
+    <div className="flex items-center gap-0.5 px-1.5">
+      {openError && (
+        <ModalShell onClose={() => setOpenError(null)} label={t("openApp.openFailedTitle")}>
+          <p role="alert" className="break-words text-body-medium text-text-error-primary">
+            {openError}
+          </p>
+          <div className="mt-4 flex justify-end">
+            <Button size="small" onClick={() => setOpenError(null)}>
+              {t("common.close")}
+            </Button>
+          </div>
+        </ModalShell>
+      )}
+      <PinnedActions workspacePath={workspacePath} preferences={preferences} actions={actions} />
       <AriaDialogTrigger isOpen={menuOpen} onOpenChange={setOpen}>
         <AriaButton
           ref={triggerRef}
@@ -399,68 +523,10 @@ export function HeaderOpenActions({ workspacePath }: { workspacePath: string }) 
         >
           <AriaDialog aria-label={t("openApp.more")} className="outline-none">
             <div className="flex w-full flex-col gap-0.5">
-              {OPEN_APP_TARGETS.map((target) => renderTargetRow(target))}
-              {customApps.map((app) => renderTargetRow(app))}
-              <div className="flex items-center gap-1 rounded-2lg pr-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    toggleTerminal(workspacePath);
-                    closeMenu();
-                  }}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
-                >
-                  <SquareTerminal
-                    className="size-4 shrink-0 text-foreground-icon-secondary"
-                    aria-hidden
-                  />
-                  <span className="truncate text-body-medium text-text-primary">
-                    {terminalLabel}
-                  </span>
-                </button>
-                <Checkbox
-                  size="sm"
-                  isSelected={terminalPinned}
-                  onChange={() => togglePinned(TERMINAL_ACTION_ID)}
-                  aria-label={showInHeaderLabel}
-                />
-              </div>
-
-              <div className="flex items-center gap-1 rounded-2lg pr-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    requestLaunchScriptEditor();
-                    closeMenu();
-                  }}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
-                >
-                  <Play className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-                  <span className="truncate text-body-medium text-text-primary">
-                    {t("launchScript.title")}
-                  </span>
-                </button>
-                <Checkbox
-                  size="sm"
-                  isSelected={pinnedIdSet.has(LAUNCH_SCRIPT_ACTION_ID)}
-                  onChange={() => togglePinned(LAUNCH_SCRIPT_ACTION_ID)}
-                  aria-label={showInHeaderLabel}
-                />
-              </div>
-              <div className="my-0.5 h-px bg-border-secondary" aria-hidden />
-              <button
-                type="button"
-                onClick={() => {
-                  setAddDialogOpen(true);
-                  closeMenu();
-                }}
-                className="flex w-full cursor-pointer items-center gap-2.5 rounded-2lg p-2 text-left outline-none transition-colors hover:bg-background-primary-hover focus-visible:bg-background-primary-hover"
-              >
-                <Plus className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-                <span className="truncate text-body-medium text-text-primary">
-                  {t("openApp.addProgram.add")}
-                </span>
-              </button>
+              {[...OPEN_APP_TARGETS, ...customApps].map((target) => (
+                <ProgramRow key={target.id} target={target} preferences={preferences} actions={actions} />
+              ))}
+              <MoreActions workspacePath={workspacePath} preferences={preferences} closeMenu={closeMenu} />
             </div>
           </AriaDialog>
         </AriaPopover>

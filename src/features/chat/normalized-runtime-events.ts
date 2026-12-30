@@ -131,94 +131,7 @@ export function normalizeEngineEvent(
   if (event.kind === "message") {
     const data = asToolMessage(event.data);
     if (!data) return null;
-    const label = data.text.trim();
-    const args = data.args;
-    const toolName = toolNameFromLabel(label).toLowerCase();
-
-    // 参数与结果常分两条 message 到达（先 call，后 result）。结果行往往
-    // 只有 toolCallId，路径与预览都要在 call 行按 id 暂存（OMP 的 hashline
-    // edit 把路径写在 `input` 的 `[path#tag]` 头里）。
-    if (Object.hasOwn(MUTATING_TOOLS, toolName) && !data.hasResult && data.toolCallId !== null) {
-      const paths = collectFileChangePaths(args);
-      const preview = fileChangePreview(args);
-      if (paths.length > 0 || preview !== null) {
-        rememberPendingFileChange(event.runId, data.toolCallId, paths, preview);
-      }
-    }
-
-    // A mutating tool call may report its path in the call args, while OMP's
-    // edit tool reports the authoritative path(s) in result.details.path or
-    // result.details.perFileResults[]. A failed call can report confirmed
-    // partial writes but must never fall back to paths from the request.
-    if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
-      const pending =
-        data.toolCallId !== null ? takePendingFileChange(event.runId, data.toolCallId) : null;
-      const files = resolveEditedFiles(data.result, context.workspacePath, args, pending?.paths);
-      const change = (file: EditedFile, index: number) => {
-        const preview = file.diff ? boundedPreview(file.diff)
-          : file.useRequest ? (args && fileChangePreview(args)) ?? pending?.preview : undefined;
-        return {
-          ...base,
-          ...(files.length > 1 && { eventId: `${base.eventId}:file:${index}` }),
-          kind: "file-changed" as const,
-          change: "touched" as const,
-          path: file.path,
-          ...(preview == null ? {} : { preview }),
-        };
-      };
-      if (files.length === 1) return change(files[0], 0);
-      if (files.length > 1) return files.map(change);
-    }
-
-    // A non-blank command arg means the engine invoked this command. Calls
-    // carrying an adapter identity are retained until the matching split
-    // result arrives; same-message call+result remains a pure projection.
-    const command = args ? firstString(args, COMMAND_ARGS) : null;
-    if (command !== null) {
-      if (!data.hasResult) {
-        if (data.toolCallId !== null) {
-          rememberPendingCommand(event.runId, data.toolCallId, {
-            command,
-            cwd: context.workspacePath,
-            startedAt: context.occurredAt,
-          });
-        }
-        return {
-          ...base,
-          kind: "command-started",
-          command,
-          cwd: context.workspacePath,
-          startedAt: context.occurredAt,
-        };
-      }
-      if (data.toolCallId !== null) takePendingCommand(event.runId, data.toolCallId);
-      return commandFinished(base, command, context.workspacePath, data.result, context.occurredAt);
-    }
-
-    if (data.hasResult && data.toolCallId !== null) {
-      const pending = takePendingCommand(event.runId, data.toolCallId);
-      if (pending && !pending.ambiguous) {
-        return commandFinished(
-          base,
-          pending.command,
-          pending.cwd,
-          data.result,
-          context.occurredAt,
-          pending.startedAt,
-        );
-      }
-    }
-
-    // Only a settled tool reports a completion fact; a bare call start with
-    // nothing actionable in its args stays silent.
-    if (!data.hasResult) return null;
-
-    return {
-      ...base,
-      kind: "tool-finished",
-      toolName: label,
-      status: "unknown",
-    };
+    return normalizeFileChanges(data, base) ?? normalizeCommandOrTool(data, base);
   }
 
   if (event.kind !== "done" || !context.terminal) return null;
@@ -241,6 +154,104 @@ export function normalizeEngineEvent(
         exitCode: context.terminal.exitCode,
       };
   }
+}
+
+function normalizeFileChanges(
+  data: ToolMessage,
+  base: NormalizedBase,
+): NormalizedRuntimeEvent | NormalizedRuntimeEvent[] | null {
+  const label = data.text.trim();
+  const args = data.args;
+  const toolName = toolNameFromLabel(label).toLowerCase();
+
+  // 参数与结果常分两条 message 到达（先 call，后 result）。结果行往往
+  // 只有 toolCallId，路径与预览都要在 call 行按 id 暂存（OMP 的 hashline
+  // edit 把路径写在 `input` 的 `[path#tag]` 头里）。
+  if (Object.hasOwn(MUTATING_TOOLS, toolName) && !data.hasResult && data.toolCallId !== null) {
+    const paths = collectFileChangePaths(args);
+    const preview = fileChangePreview(args);
+    if (paths.length > 0 || preview !== null) {
+      rememberPendingFileChange(base.runId, data.toolCallId, paths, preview);
+    }
+  }
+
+  // A mutating tool call may report its path in the call args, while OMP's
+  // edit tool reports the authoritative path(s) in result.details.path or
+  // result.details.perFileResults[]. A failed call can report confirmed
+  // partial writes but must never fall back to paths from the request.
+  if (Object.hasOwn(MUTATING_TOOLS, toolName) && data.hasResult) {
+    const pending =
+      data.toolCallId !== null ? takePendingFileChange(base.runId, data.toolCallId) : null;
+    const files = resolveEditedFiles(data.result, base.workspacePath, args, pending?.paths);
+    const change = (file: EditedFile, index: number) => {
+      const preview = file.diff ? boundedPreview(file.diff)
+        : file.useRequest ? (args && fileChangePreview(args)) ?? pending?.preview : undefined;
+      return {
+        ...base,
+        ...(files.length > 1 && { eventId: `${base.eventId}:file:${index}` }),
+        kind: "file-changed" as const,
+        change: "touched" as const,
+        path: file.path,
+        ...(preview == null ? {} : { preview }),
+      };
+    };
+    if (files.length === 1) return change(files[0], 0);
+    if (files.length > 1) return files.map(change);
+  }
+  return null;
+}
+
+function normalizeCommandOrTool(data: ToolMessage, base: NormalizedBase): NormalizedRuntimeEvent | null {
+  const { args } = data;
+  // A non-blank command arg means the engine invoked this command. Calls
+  // carrying an adapter identity are retained until the matching split
+  // result arrives; same-message call+result remains a pure projection.
+  const command = args ? firstString(args, COMMAND_ARGS) : null;
+  if (command !== null) {
+    if (!data.hasResult) {
+      if (data.toolCallId !== null) {
+        rememberPendingCommand(base.runId, data.toolCallId, {
+          command,
+          cwd: base.workspacePath,
+          startedAt: base.occurredAt,
+        });
+      }
+      return {
+        ...base,
+        kind: "command-started",
+        command,
+        cwd: base.workspacePath,
+        startedAt: base.occurredAt,
+      };
+    }
+    if (data.toolCallId !== null) takePendingCommand(base.runId, data.toolCallId);
+    return commandFinished(base, command, base.workspacePath, data.result, base.occurredAt);
+  }
+
+  if (data.hasResult && data.toolCallId !== null) {
+    const pending = takePendingCommand(base.runId, data.toolCallId);
+    if (pending && !pending.ambiguous) {
+      return commandFinished(
+        base,
+        pending.command,
+        pending.cwd,
+        data.result,
+        base.occurredAt,
+        pending.startedAt,
+      );
+    }
+  }
+
+  // Only a settled tool reports a completion fact; a bare call start with
+  // nothing actionable in its args stays silent.
+  if (!data.hasResult) return null;
+
+  return {
+    ...base,
+    kind: "tool-finished",
+    toolName: data.text.trim(),
+    status: "unknown",
+  };
 }
 
 function normalizedBase(

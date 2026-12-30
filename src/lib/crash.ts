@@ -294,10 +294,6 @@ export function markAppMounted(): void {
   document.documentElement.dataset.appMounted = "1";
 }
 
-export function isAppMounted(): boolean {
-  return typeof document !== "undefined" && document.documentElement.dataset.appMounted === "1";
-}
-
 export function reloadApp(): void {
   window.location.reload();
 }

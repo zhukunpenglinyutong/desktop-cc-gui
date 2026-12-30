@@ -4,6 +4,7 @@ import { useTerminalStore } from "@/features/terminal/store";
 import type { LaunchScriptEntry } from "./launch-script";
 import {
   getOpenedTerminal,
+  hasTerminalTab,
   markTerminalClosed,
   openTerminalSession,
 } from "@/features/terminal/sessions";
@@ -50,6 +51,7 @@ export async function runLaunchScript(workspacePath: string, entry: LaunchScript
   // Only the host knows whether this is Windows and whether the user has
   // configured a shell. Preserve the script verbatim, including cmd syntax.
   const opened = await openTerminalSession({ id, cwd: workspacePath, cols: 120, rows: 30, purpose });
+  if (!hasTerminalTab(id)) return;
   if (!opened || getOpenedTerminal(id)?.instanceId !== opened.instanceId) {
     throw new Error("TERMINAL_SPAWN_FAILED");
   }

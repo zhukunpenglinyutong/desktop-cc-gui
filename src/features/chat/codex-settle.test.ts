@@ -1,60 +1,20 @@
+import { draftIpc } from "./chat-ipc-test-fixture";
+import { deps, resetDraft } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
+import { ipc } from "@/lib/ipc";
+import { useChatStore } from "./store";
+import { handleEngineEvents } from "./store/engine-events";
+import { sessionKey } from "./store/persistence";
+import { runRouting } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId, sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
-// Node 26 ships a built-in `localStorage` that stays undefined unless the
-// process was started with --localstorage-file, and it shadows the jsdom one.
-// The store reads localStorage at import time, so shim it when it is missing.
-if (!globalThis.localStorage) {
-  const memory = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (k: string) => memory.get(k) ?? null,
-      setItem: (k: string, v: string) => void memory.set(k, String(v)),
-      removeItem: (k: string) => void memory.delete(k),
-      clear: () => memory.clear(),
-    },
-  });
-}
-
-const { ipc } = await import("@/lib/ipc");
-const { useChatStore } = await import("./store");
-const { handleEngineEvents } = await import("./store/engine-events");
-type EngineEventDeps = import("./store/engine-events").EngineEventDeps;
-const { sessionKey } = await import("./store/persistence");
-const { runRouting } = await import("./store/stream");
+vi.mock("@/lib/ipc", () => ({ ipc: draftIpc(() => runId) }));
 
 const WS = "/tmp/ws";
 const PENDING = sessionKey("codex", null, WS);
 const NATIVE = sessionKey("codex", "tid-1", WS);
 let runCounter = 0;
 let runId: string;
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 // The backend stamps the thread id onto every payload once thread.started
 // lands, the session event that announces it included.
@@ -69,20 +29,7 @@ function ev(
 
 function resetStore() {
   runId = `codex-settle-${++runCounter}`;
-  localStorage.clear();
-  vi.clearAllMocks();
-  runRouting.clear();
-  useChatStore.setState({
-    openTabs: [],
-    active: null,
-    activeEngine: "codex",
-    models: {},
-    efforts: {},
-    bySession: {},
-    streamingByKey: {},
-    unseen: {},
-    drafts: {},
-  });
+  resetDraft("codex");
 }
 
 describe("codex turn settling", () => {

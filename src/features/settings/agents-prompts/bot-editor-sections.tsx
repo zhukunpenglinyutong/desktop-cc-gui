@@ -132,25 +132,13 @@ export function ProseSection({
   );
 }
 
-/**
- * Skills the bot may use, plus the tool switches. The honours system is real:
- * the index handed to the model lists only the ticked skills (see
- * features/bots/bot-block.ts), and `*` means "every skill, now and later".
- */
-export function CapabilitiesSection({
-  bot,
-  onChange,
-}: {
+interface CapabilitiesProps {
   bot: BotConfig;
   onChange: (patch: { capabilities?: BotCapabilities }) => void;
-}) {
-  const { t } = useTranslation();
-  const [skills, setSkills] = useState<{ name: string; description: string }[] | null>(null);
-  const [search, setSearch] = useState("");
-  const caps = bot.capabilities;
-  const enabledSkills = useMemo(() => new Set(caps.skills), [caps.skills]);
-  const allEnabled = enabledSkills.has("*");
+}
 
+function useInstalledSkills() {
+  const [skills, setSkills] = useState<{ name: string; description: string }[] | null>(null);
   useEffect(() => {
     let cancelled = false;
     void cachedInstalledSkills()
@@ -166,6 +154,16 @@ export function CapabilitiesSection({
       cancelled = true;
     };
   }, []);
+
+  return skills;
+}
+
+function useSkillSelection({ bot, onChange }: CapabilitiesProps) {
+  const skills = useInstalledSkills();
+  const [search, setSearch] = useState("");
+  const caps = bot.capabilities;
+  const enabledSkills = useMemo(() => new Set(caps.skills), [caps.skills]);
+  const allEnabled = enabledSkills.has("*");
 
   const enabledCount = allEnabled ? (skills?.length ?? 0) : caps.skills.length;
   const index = useMemo(
@@ -205,6 +203,163 @@ export function CapabilitiesSection({
     );
   };
 
+  return {
+    skills, search, setSearch, visible, enabledCount, index,
+    allEnabled, enabledSkills, setSkillsEnabled, toggleSkill,
+  };
+}
+
+type SkillSelection = ReturnType<typeof useSkillSelection>;
+
+function SkillSummary({ selection }: { selection: SkillSelection }) {
+  const { t } = useTranslation();
+  const { skills, enabledCount, index, allEnabled, setSkillsEnabled } = selection;
+  return (
+    <div className="flex items-center gap-3 border-b border-separator-border px-3.5 py-3">
+      <div className="min-w-0">
+        <p className="text-body-regular text-text-primary">
+          {t("settings.botSkillsTitle", {
+            enabled: enabledCount,
+            total: skills?.length ?? 0,
+          })}
+        </p>
+        <p className="text-caption-1-regular text-text-tertiary">
+          {t("settings.botSkillsIndexUsage", {
+            used: index.text.length,
+            limit: SKILL_INDEX_LIMIT,
+          })}
+        </p>
+      </div>
+      <div className="ml-auto flex items-center gap-3">
+        <label className="flex cursor-pointer items-center gap-2 text-caption-1-regular text-text-secondary">
+          <Switch
+            size="sm"
+            isSelected={allEnabled}
+            onChange={(next) => setSkillsEnabled(next ? ["*"] : [])}
+            aria-label={t("settings.botSkillsAll")}
+          />
+          {t("settings.botSkillsAll")}
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function SkillList({ selection }: { selection: SkillSelection }) {
+  const { t } = useTranslation();
+  const { skills, search, setSearch, visible, allEnabled, enabledSkills, toggleSkill } = selection;
+  return (
+    <>
+      {skills === null ? (
+        <p className="px-3.5 py-4 text-body-2-regular text-text-tertiary">
+          {t("common.loading")}
+        </p>
+      ) : skills.length === 0 ? (
+        <div className="flex flex-col gap-2 px-3.5 py-4">
+          <p className="text-body-2-regular text-text-secondary">
+            {t("settings.botSkillsEmpty")}
+          </p>
+          <a
+            href="#/settings?page=skills"
+            className="inline-flex w-fit items-center gap-1 text-body-2-regular text-text-link-primary"
+          >
+            {t("settings.botSkillsOpenHub")}
+            <ExternalLink className="size-3.5" aria-hidden />
+          </a>
+        </div>
+      ) : (
+        <>
+          <div className="border-b border-separator-border px-3.5 py-2">
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder={t("settings.botSkillsSearch")}
+              aria-label={t("settings.botSkillsSearch")}
+              className="w-full bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder"
+            />
+          </div>
+          <div className="max-h-[320px] overflow-y-auto">
+            {visible.map((skill) => {
+              const enabled = allEnabled || enabledSkills.has(skill.name);
+              return (
+                <div
+                  key={skill.name}
+                  className={cx(
+                    "flex items-center gap-3 border-b border-separator-border px-3.5 py-2.5 last:border-b-0",
+                    !enabled && "opacity-60",
+                  )}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-mono text-body-2-medium text-text-primary">
+                      {skill.name}
+                    </p>
+                    <p className="truncate text-caption-1-regular text-text-tertiary">
+                      {skill.description || t("settings.botSkillsNoDescription")}
+                    </p>
+                  </div>
+                  <Switch
+                    size="sm"
+                    isSelected={enabled}
+                    onChange={(next) => toggleSkill(skill.name, next)}
+                    aria-label={skill.name}
+                  />
+                </div>
+              );
+            })}
+            {visible.length === 0 && (
+              <p className="px-3.5 py-4 text-body-2-regular text-text-tertiary">
+                {t("settings.botSkillsNoMatch")}
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+function ToolOptions() {
+  const { t } = useTranslation();
+  return (
+    <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
+      <div className="border-b border-separator-border px-3.5 py-3">
+        <p className="text-body-regular text-text-primary">{t("settings.botToolsTitle")}</p>
+        <p className="text-caption-1-regular text-text-tertiary">
+          {t("settings.botToolsDesc")}
+        </p>
+      </div>
+      {[
+        { id: "session_search", label: t("settings.botToolSessionSearch") },
+        { id: "delegate_task", label: t("settings.botToolDelegate") },
+      ].map((tool) => (
+        <div
+          key={tool.id}
+          className="flex items-center gap-3 border-b border-separator-border px-3.5 py-2.5 last:border-b-0"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="font-mono text-body-2-medium text-text-primary">{tool.label}</p>
+          </div>
+          <span className="rounded-md bg-background-tertiary-default px-2 py-0.5 text-caption-1-regular text-text-tertiary">
+            {t("settings.botComingSoon")}
+          </span>
+          <Switch size="sm" isSelected={false} isDisabled aria-label={tool.label} />
+        </div>
+      ))}
+      <p className="border-t border-separator-border px-3.5 py-2.5 text-caption-1-regular text-text-tertiary">
+        {t("settings.botToolsMemoryHint")}
+      </p>
+    </div>
+  );
+}
+
+/**
+ * Skills the bot may use, plus the tool switches. The honours system is real:
+ * the index handed to the model lists only the ticked skills (see
+ * features/bots/bot-block.ts), and `*` means "every skill, now and later".
+ */
+export function CapabilitiesSection(props: CapabilitiesProps) {
+  const { t } = useTranslation();
+  const selection = useSkillSelection(props);
   return (
     <div className="flex flex-col gap-4">
       <div>
@@ -215,128 +370,10 @@ export function CapabilitiesSection({
       </div>
 
       <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
-        <div className="flex items-center gap-3 border-b border-separator-border px-3.5 py-3">
-          <div className="min-w-0">
-            <p className="text-body-regular text-text-primary">
-              {t("settings.botSkillsTitle", {
-                enabled: enabledCount,
-                total: skills?.length ?? 0,
-              })}
-            </p>
-            <p className="text-caption-1-regular text-text-tertiary">
-              {t("settings.botSkillsIndexUsage", {
-                used: index.text.length,
-                limit: SKILL_INDEX_LIMIT,
-              })}
-            </p>
-          </div>
-          <div className="ml-auto flex items-center gap-3">
-            <label className="flex cursor-pointer items-center gap-2 text-caption-1-regular text-text-secondary">
-              <Switch
-                size="sm"
-                isSelected={allEnabled}
-                onChange={(next) => setSkillsEnabled(next ? ["*"] : [])}
-                aria-label={t("settings.botSkillsAll")}
-              />
-              {t("settings.botSkillsAll")}
-            </label>
-          </div>
-        </div>
-
-        {skills === null ? (
-          <p className="px-3.5 py-4 text-body-2-regular text-text-tertiary">
-            {t("common.loading")}
-          </p>
-        ) : skills.length === 0 ? (
-          <div className="flex flex-col gap-2 px-3.5 py-4">
-            <p className="text-body-2-regular text-text-secondary">
-              {t("settings.botSkillsEmpty")}
-            </p>
-            <a
-              href="#/settings?page=skills"
-              className="inline-flex w-fit items-center gap-1 text-body-2-regular text-text-link-primary"
-            >
-              {t("settings.botSkillsOpenHub")}
-              <ExternalLink className="size-3.5" aria-hidden />
-            </a>
-          </div>
-        ) : (
-          <>
-            <div className="border-b border-separator-border px-3.5 py-2">
-              <input
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder={t("settings.botSkillsSearch")}
-                aria-label={t("settings.botSkillsSearch")}
-                className="w-full bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder"
-              />
-            </div>
-            <div className="max-h-[320px] overflow-y-auto">
-              {visible.map((skill) => {
-                const enabled = allEnabled || enabledSkills.has(skill.name);
-                return (
-                  <div
-                    key={skill.name}
-                    className={cx(
-                      "flex items-center gap-3 border-b border-separator-border px-3.5 py-2.5 last:border-b-0",
-                      !enabled && "opacity-60",
-                    )}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate font-mono text-body-2-medium text-text-primary">
-                        {skill.name}
-                      </p>
-                      <p className="truncate text-caption-1-regular text-text-tertiary">
-                        {skill.description || t("settings.botSkillsNoDescription")}
-                      </p>
-                    </div>
-                    <Switch
-                      size="sm"
-                      isSelected={enabled}
-                      onChange={(next) => toggleSkill(skill.name, next)}
-                      aria-label={skill.name}
-                    />
-                  </div>
-                );
-              })}
-              {visible.length === 0 && (
-                <p className="px-3.5 py-4 text-body-2-regular text-text-tertiary">
-                  {t("settings.botSkillsNoMatch")}
-                </p>
-              )}
-            </div>
-          </>
-        )}
+        <SkillSummary selection={selection} />
+        <SkillList selection={selection} />
       </div>
-
-      <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
-        <div className="border-b border-separator-border px-3.5 py-3">
-          <p className="text-body-regular text-text-primary">{t("settings.botToolsTitle")}</p>
-          <p className="text-caption-1-regular text-text-tertiary">
-            {t("settings.botToolsDesc")}
-          </p>
-        </div>
-        {[
-          { id: "session_search", label: t("settings.botToolSessionSearch") },
-          { id: "delegate_task", label: t("settings.botToolDelegate") },
-        ].map((tool) => (
-          <div
-            key={tool.id}
-            className="flex items-center gap-3 border-b border-separator-border px-3.5 py-2.5 last:border-b-0"
-          >
-            <div className="min-w-0 flex-1">
-              <p className="font-mono text-body-2-medium text-text-primary">{tool.label}</p>
-            </div>
-            <span className="rounded-md bg-background-tertiary-default px-2 py-0.5 text-caption-1-regular text-text-tertiary">
-              {t("settings.botComingSoon")}
-            </span>
-            <Switch size="sm" isSelected={false} isDisabled aria-label={tool.label} />
-          </div>
-        ))}
-        <p className="border-t border-separator-border px-3.5 py-2.5 text-caption-1-regular text-text-tertiary">
-          {t("settings.botToolsMemoryHint")}
-        </p>
-      </div>
+      <ToolOptions />
     </div>
   );
 }

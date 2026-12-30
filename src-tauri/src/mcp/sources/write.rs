@@ -3,7 +3,7 @@
 //! 三个不变量：写入前比对文件哈希（外部改动即拒绝）、只改目标条目那一个
 //! 字段、原子替换后回读文件作为返回状态。
 
-use super::read::{is_jsonc, read_dsh_profile, read_json_source, read_toml_source, string_array};
+use super::read::{is_jsonc, string_array};
 use super::{
     candidate_paths, first_existing, omp_server_lists, source_spec, Source, Toggle,
     REASON_OMP_SERVER_LIST, SOURCES,
@@ -78,12 +78,8 @@ pub(crate) fn write_enabled(
 }
 
 fn reread_entry(source: &Source, path: &Path, name: &str) -> Result<McpConfigEntry, McpError> {
-    let entries = match source.format {
-        "toml" => read_toml_source(source, path)?,
-        "yaml" => read_dsh_profile(path)?,
-        _ => read_json_source(source, path)?,
-    };
-    entries
+    source
+        .read(path)?
         .into_iter()
         .find(|entry| entry.name == name)
         .ok_or_else(|| McpError::not_found(format!("写入后未找到 MCP 服务「{name}」")))

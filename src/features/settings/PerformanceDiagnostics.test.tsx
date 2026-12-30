@@ -104,6 +104,42 @@ describe("performance diagnostic feedback", () => {
     expect(container.textContent).not.toContain("已复制");
   });
 
+  it("ignores an export that finishes after a new report replaces the old one", async () => {
+    let finish!: () => void;
+    mocks.export.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve("saved");
+    }));
+    await render();
+    const button = [...container.querySelectorAll("button")].find((item) => item.textContent?.includes("导出完整诊断"))!;
+    await act(async () => button.click());
+    expect(button.disabled).toBe(true);
+    for (const enabled of [false, true]) {
+      await act(async () => {
+        mocks.enabled = enabled;
+        mocks.listeners.forEach((callback) => callback());
+      });
+    }
+    await act(async () => finish());
+    expect(mocks.native).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain("已保存");
+    expect(button.disabled).toBe(false);
+  });
+
+  it("releases the report subscription and copy feedback timer on unmount", async () => {
+    await render();
+    vi.useFakeTimers();
+    try {
+      await act(async () => copyButton().click());
+      expect(container.textContent).toContain("已复制");
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      act(() => root.render(null));
+      expect(mocks.listeners.size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("shows a save failure without claiming monitoring was disabled", async () => {
     mocks.toggle.mockRejectedValue(new Error("save failed"));
     await render();

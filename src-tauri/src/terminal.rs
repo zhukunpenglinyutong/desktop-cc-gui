@@ -333,54 +333,61 @@ fn spawn_installer(slave: &dyn portable_pty::SlavePty, argv: &[String]) -> Resul
     Err(SPAWN_FAILED.to_owned())
 }
 
-fn read_output(mut reader: Reader, tx: mpsc::Sender<String>) -> std::io::Result<()> {
-    let mut buffer = [0u8; 8192];
-    let mut pending = Vec::new();
+/// Keep an incomplete code point between reads. Invalid bytes must not
+/// discard the rest of the chunk (including a following valid character).
+fn emit_decoded(pending: &mut Vec<u8>, emit: &mut impl FnMut(String)) {
     loop {
-        let count = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
-            #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
-            Err(e) => return Err(e),
-        };
-        pending.extend_from_slice(&buffer[..count]);
-        let complete = match std::str::from_utf8(&pending) {
-            Ok(_) => pending.len(),
-            Err(_) => {
-                // A malformed byte earlier in the chunk must not destroy a
-                // split multi-byte character at its end.
-                let mut start = pending.len().saturating_sub(3);
-                while start < pending.len() && pending[start] & 0xc0 == 0x80 {
-                    start += 1;
-                }
-                let mut end = pending.len();
-                while let Err(err) = std::str::from_utf8(&pending[start..]) {
-                    start += err.valid_up_to();
-                    if let Some(skip) = err.error_len() {
-                        start += skip;
-                    } else {
-                        end = start;
-                        break;
-                    }
-                }
-                end
+        match std::str::from_utf8(&pending) {
+            Ok(decoded) => {
+                emit(decoded.to_string());
+                pending.clear();
+                break;
             }
-        };
-        if complete > 0 {
-            let text = String::from_utf8_lossy(&pending[..complete]).into_owned();
-            pending.drain(..complete);
-            if tx.blocking_send(text).is_err() {
-                return Ok(());
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if valid_up_to > 0 {
+                    emit(String::from_utf8_lossy(&pending[..valid_up_to]).into_owned());
+                    pending.drain(..valid_up_to);
+                }
+                // Incomplete trailing sequence: wait for more bytes.
+                if error.error_len().is_none() {
+                    break;
+                }
+                // Invalid bytes: drop them and resync.
+                let invalid_len = error.error_len().unwrap_or(1);
+                pending.drain(..invalid_len.min(pending.len()));
             }
         }
     }
-    if !pending.is_empty() {
-        let _ = tx.blocking_send(String::from_utf8_lossy(&pending).into_owned());
+}
+
+fn pump_output(reader: &mut dyn Read, mut emit: impl FnMut(String) -> bool) -> std::io::Result<()> {
+    let mut buffer = [0u8; 8192];
+    let mut pending = Vec::new();
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                pending.extend_from_slice(&buffer[..count]);
+                let mut listening = true;
+                emit_decoded(&mut pending, &mut |text| listening &= emit(text));
+                if !listening {
+                    return Ok(());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+}
+
+fn read_output(mut reader: Reader, tx: mpsc::Sender<String>) -> std::io::Result<()> {
+    match pump_output(&mut reader, |text| tx.blocking_send(text).is_ok()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::EIO) => Ok(()),
+        result => result,
+    }
 }
 
 fn output_event(sink: &Arc<EventSink>, id: &str, instance: &str, data: String, terminated: bool) {
@@ -911,6 +918,44 @@ pub async fn terminal_close(id: String, state: State<'_, AppState>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_read_boundaries_preserve_utf8_and_escape_sequences() {
+        let bytes = "A中华🙂\x1b[1m回车\r\n".as_bytes();
+        for width in 1..=bytes.len() {
+            let mut pending = Vec::new();
+            let mut output = String::new();
+            for chunk in bytes.chunks(width) {
+                pending.extend_from_slice(chunk);
+                emit_decoded(&mut pending, &mut |value| output.push_str(&value));
+            }
+            assert!(pending.is_empty());
+            assert_eq!(output.as_bytes(), bytes);
+        }
+    }
+
+    #[test]
+    fn interrupted_read_can_resume_before_a_real_failure() {
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        bytes[..3].copy_from_slice(b"x\xffy");
+                        Ok(3)
+                    }
+                    _ => Err(std::io::ErrorKind::BrokenPipe.into()),
+                }
+            }
+        }
+        let mut output = String::new();
+        let result = pump_output(&mut Reader(0), |s| { output.push_str(&s); true });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(output, "xy");
+    }
+
 
     #[cfg(windows)]
     #[test]

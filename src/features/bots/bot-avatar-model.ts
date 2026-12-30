@@ -4,10 +4,7 @@ import {
   FOLD_SHAPES,
   type AvatarConfig,
 } from "@/components/application/agent-avatar/model";
-import {
-  GLOSS_GRADIENTS,
-  type GlossHue,
-} from "@/components/application/theme/accent-gloss-model";
+import type { GlossHue } from "@/components/application/theme/accent-gloss-model";
 import type { BotAvatar } from "@/lib/ipc";
 
 /**
@@ -41,8 +38,6 @@ export const BOT_COLOR_PRESETS: Array<{
   { hue: 78, saturation: 72, gloss: "lime" },
   { hue: 145, saturation: 51, gloss: "green" },
 ];
-
-export const GLOSS_HUES = Object.keys(GLOSS_GRADIENTS) as GlossHue[];
 
 /** Stable per-bot number for the engine's idle rhythm (blink timing, wander):
  *  derived from the id so a bot blinks the same way across renders and

@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { missionId } from "./ids";
 import type {
   MissionConversationMessage,
@@ -87,28 +87,25 @@ function replaceById<T extends { id: string }>(list: T[], next: T): T[] {
   return copy;
 }
 
-/** 任务工作台状态：流程列表 / 草稿 / 运行 / 收件箱 + 中心页签开关。
- *
- * 运行与收件箱由 engine/runtime 通过 upsert* 同步进来；组件只读。
- * 运行期状态默认只在页面内有效（持久化里程碑见方案 §6 M4）。 */
-export const useMissionStore = create<MissionStoreState>()((set, get) => ({
-  open: false,
-  active: false,
-  activeView: "studio",
-  flows: [],
-  runs: {},
-  inbox: [],
-  selectedFlowId: null,
-  selectedRunId: null,
-  canvasMode: "run",
-  selectedNodeKey: null,
-  selectedInboxId: null,
-  flowFilter: "all",
-  flowSearch: "",
-  inboxFilter: "all",
-  inboxSearch: "",
-  generatingByFlow: {},
+type MissionActions<Keys extends keyof MissionStoreState> = (
+  set: StoreApi<MissionStoreState>["setState"],
+  get: StoreApi<MissionStoreState>["getState"],
+) => Pick<MissionStoreState, Keys>;
 
+function runForFlow(
+  flow: MissionFlow,
+  runs: Record<string, MissionRun>,
+  requested?: string | null,
+): string | null {
+  if (requested === null) return null;
+  if (requested && runs[requested]?.flowId === flow.id) return requested;
+  return flow.runIds.findLast((id) => runs[id]?.flowId === flow.id) ?? null;
+}
+
+const navigationActions: MissionActions<
+  | "openWorkbench" | "activate" | "deactivate" | "close" | "setActiveView"
+  | "setCanvasMode" | "selectFlow" | "selectNode" | "setFlowFilter" | "setFlowSearch"
+> = (set, get) => ({
   openWorkbench: () => set({ open: true, active: true }),
   activate: () => set({ active: true }),
   deactivate: () => {
@@ -122,8 +119,7 @@ export const useMissionStore = create<MissionStoreState>()((set, get) => ({
   selectFlow: (flowId, mode, runId) => {
     const flow = get().flows.find((item) => item.id === flowId);
     if (!flow) return;
-    const targetRunId =
-      runId !== undefined ? runId : (flow.runIds.at(-1) ?? null);
+    const targetRunId = runForFlow(flow, get().runs, runId);
     set({
       selectedFlowId: flowId,
       selectedRunId: targetRunId,
@@ -133,26 +129,13 @@ export const useMissionStore = create<MissionStoreState>()((set, get) => ({
     });
   },
   selectNode: (selectedNodeKey) => set({ selectedNodeKey }),
-  selectInbox: (selectedInboxId) => {
-    const state = get();
-    if (selectedInboxId) {
-      const item = state.inbox.find((row) => row.id === selectedInboxId);
-      if (item && !item.read) {
-        set({
-          selectedInboxId,
-          inbox: state.inbox.map((row) =>
-            row.id === selectedInboxId ? { ...row, read: true } : row,
-          ),
-        });
-        return;
-      }
-    }
-    set({ selectedInboxId });
-  },
   setFlowFilter: (flowFilter) => set({ flowFilter }),
   setFlowSearch: (flowSearch) => set({ flowSearch }),
-  setInboxFilter: (inboxFilter) => set({ inboxFilter }),
-  setInboxSearch: (inboxSearch) => set({ inboxSearch }),
+});
+
+const flowActions: MissionActions<
+  "setGenerating" | "upsertFlow" | "createFlow" | "updateDraft" | "setFlowExecution" | "appendMessage"
+> = (set) => ({
   setGenerating: (flowId, generating) =>
     set((state) => ({
       generatingByFlow: { ...state.generatingByFlow, [flowId]: generating },
@@ -204,6 +187,43 @@ export const useMissionStore = create<MissionStoreState>()((set, get) => ({
           : flow,
       ),
     })),
+});
+
+type MissionSnapshot = Parameters<MissionStoreState["hydrate"]>[0];
+
+function restoreSnapshot(state: MissionStoreState, snapshot: MissionSnapshot) {
+  const { runs, inbox } = snapshot;
+  const runMap = Object.fromEntries(runs.map((run) => [run.id, run]));
+  // Persistence bounds the run list independently from flow.runIds. Only
+  // retained snapshots belonging to this flow can be viewed after restore.
+  const byFlow = new Map<string, string[]>();
+  for (const run of runs) {
+    if (runMap[run.id] !== run) continue;
+    const ids = byFlow.get(run.flowId) ?? [];
+    ids.push(run.id);
+    byFlow.set(run.flowId, ids);
+  }
+  const flows = snapshot.flows.map((flow) => {
+    const ids = byFlow.get(flow.id) ?? [];
+    if (ids.length === flow.runIds.length && ids.every((id, index) => flow.runIds[index] === id)) return flow;
+    return { ...flow, runIds: ids };
+  });
+  const selected = flows.find((flow) => flow.id === state.selectedFlowId) ?? flows[0];
+  const selectedRunId = selected ? runForFlow(selected, runMap) : null;
+
+  return {
+    flows,
+    runs: runMap,
+    inbox,
+    selectedFlowId: selected?.id ?? null,
+    selectedRunId,
+    selectedInboxId: inbox.some((row) => row.id === state.selectedInboxId) ? state.selectedInboxId : null,
+    canvasMode: selectedRunId ? "run" as const : "definition" as const,
+    selectedNodeKey: null,
+  };
+}
+
+const runActions: MissionActions<"upsertRun" | "hydrate"> = (set) => ({
   upsertRun: (run) =>
     set((state) => ({
       runs: { ...state.runs, [run.id]: run },
@@ -215,28 +235,31 @@ export const useMissionStore = create<MissionStoreState>()((set, get) => ({
               : flow,
           ),
     })),
-  hydrate: ({ flows, runs, inbox }) => {
-    const runMap: Record<string, MissionRun> = {};
-    for (const run of runs) runMap[run.id] = run;
-    set((state) => {
-      const selectedFlowId =
-        state.selectedFlowId && flows.some((flow) => flow.id === state.selectedFlowId)
-          ? state.selectedFlowId
-          : (flows[0]?.id ?? null);
-      const selectedRunId = selectedFlowId
-        ? (runs.filter((run) => run.flowId === selectedFlowId).at(-1)?.id ?? null)
-        : null;
-      return {
-        flows,
-        runs: runMap,
-        inbox,
-        selectedFlowId,
-        selectedRunId,
-        canvasMode: selectedRunId ? "run" : "definition",
-        selectedNodeKey: null,
-      };
-    });
+  hydrate: (snapshot) => set((state) => restoreSnapshot(state, snapshot)),
+});
+
+const inboxActions: MissionActions<
+  | "selectInbox" | "setInboxFilter" | "setInboxSearch" | "upsertInbox"
+  | "markInboxRead" | "markAllInboxRead" | "resolveInbox" | "removeInbox"
+> = (set, get) => ({
+  selectInbox: (selectedInboxId) => {
+    const state = get();
+    if (selectedInboxId) {
+      const item = state.inbox.find((row) => row.id === selectedInboxId);
+      if (item && !item.read) {
+        set({
+          selectedInboxId,
+          inbox: state.inbox.map((row) =>
+            row.id === selectedInboxId ? { ...row, read: true } : row,
+          ),
+        });
+        return;
+      }
+    }
+    set({ selectedInboxId });
   },
+  setInboxFilter: (inboxFilter) => set({ inboxFilter }),
+  setInboxSearch: (inboxSearch) => set({ inboxSearch }),
   upsertInbox: (item) =>
     set((state) => {
       const existing = state.inbox.findIndex(
@@ -273,7 +296,38 @@ export const useMissionStore = create<MissionStoreState>()((set, get) => ({
       ),
     })),
   removeInbox: (id) =>
-    set((state) => ({ inbox: state.inbox.filter((item) => item.id !== id) })),
+    set((state) => ({
+      inbox: state.inbox.filter((item) => item.id !== id),
+      selectedInboxId: state.selectedInboxId === id ? null : state.selectedInboxId,
+    })),
+});
+
+/** 任务工作台状态：流程列表 / 草稿 / 运行 / 收件箱 + 中心页签开关。
+ *
+ * 运行与收件箱由 engine/runtime 通过 upsert* 同步进来；组件只读。
+ * 运行期状态默认只在页面内有效（持久化里程碑见方案 §6 M4）。 */
+export const useMissionStore = create<MissionStoreState>()((set, get) => ({
+  open: false,
+  active: false,
+  activeView: "studio",
+  flows: [],
+  runs: {},
+  inbox: [],
+  selectedFlowId: null,
+  selectedRunId: null,
+  canvasMode: "run",
+  selectedNodeKey: null,
+  selectedInboxId: null,
+  flowFilter: "all",
+  flowSearch: "",
+  inboxFilter: "all",
+  inboxSearch: "",
+  generatingByFlow: {},
+
+  ...navigationActions(set, get),
+  ...flowActions(set, get),
+  ...runActions(set, get),
+  ...inboxActions(set, get),
 }));
 
 /** 重置到初始状态（测试用）。 */

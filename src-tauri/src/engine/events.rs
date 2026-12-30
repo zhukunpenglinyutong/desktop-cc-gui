@@ -1,9 +1,9 @@
 //! Engine event types and tool-call/todo payload parsing shared by every
 //! engine adapter (claude, kimi, codex, omp, ...).
 
+use super::plan_review::PlanReview;
 use serde::Serialize;
 use serde_json::Value;
-use super::plan_review::PlanReview;
 
 #[derive(Debug)]
 pub enum EngineEvent {
@@ -144,18 +144,13 @@ pub enum EngineEvent {
     /// for form input or a confirmation). This client has no elicitation
     /// form, so the runner declines in place — the MCP tool call settles
     /// with a declined result instead of parking the turn forever.
-    ElicitationDecline {
-        request_id: String,
-    },
+    ElicitationDecline { request_id: String },
     /// A control_request whose subtype this client does not implement.
     /// Every request must get exactly one response or the CLI parks on it
     /// forever (e.g. an MCP elicitation once hung the whole turn); the
     /// error reply mirrors the official SDK's fallback for unknown
     /// subtypes and lets the CLI surface the failure to its caller.
-    ControlRequestError {
-        request_id: String,
-        subtype: String,
-    },
+    ControlRequestError { request_id: String, subtype: String },
     /// Turn finished successfully.
     Done {
         session_id: Option<String>,
@@ -358,9 +353,7 @@ fn created_task(result: &Value) -> Option<(String, String)> {
         let (id, tail) = rest.split_once(" created successfully")?;
         let id = id.trim();
         // The CLI separates subject with ": " (and localizes the colon).
-        let content = tail
-            .trim_start_matches(&[':', '：'][..])
-            .trim();
+        let content = tail.trim_start_matches(&[':', '：'][..]).trim();
         if id.is_empty() || content.is_empty() {
             return None;
         }
@@ -452,9 +445,19 @@ fn phases_payload(phases: &[Value]) -> Option<TodosPayload> {
                 continue;
             };
             let status = todo_status(task.get("status").and_then(Value::as_str));
-            let phase = phase_name.or_else(|| task.get("phase").and_then(Value::as_str)).map(str::to_string);
-            let reason = task.get("blocker").or_else(|| task.get("reason")).and_then(Value::as_str).map(str::to_string);
-            let detail = task.get("detail").or_else(|| task.get("description")).and_then(Value::as_str).map(str::to_string);
+            let phase = phase_name
+                .or_else(|| task.get("phase").and_then(Value::as_str))
+                .map(str::to_string);
+            let reason = task
+                .get("blocker")
+                .or_else(|| task.get("reason"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let detail = task
+                .get("detail")
+                .or_else(|| task.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             items.push(TodoItem {
                 id: None,
                 content: content.to_string(),
@@ -545,70 +548,90 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
         return None;
     }
 
-    let pending_item = |content: &str| TodoItem::new(content, "pending");
-    // `list` phases, each with an `items` string array, flattened.
-    let phase_items = |args: &Value| -> Vec<TodoItem> {
-        args.get("list")
-            .and_then(Value::as_array)
-            .map(|phases| {
-                phases
-                    .iter()
-                    .flat_map(|phase| {
-                        let phase_name = phase
-                            .get("phase")
-                            .or_else(|| phase.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        phase
-                            .get("items")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .map(move |content| TodoItem {
-                                id: None,
-                                content: content.to_string(),
-                                status: "pending".to_string(),
-                                phase: phase_name.clone(),
-                                reason: None,
-                                detail: None,
-                            })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
     if let Some(todos) = args.get("todos").and_then(Value::as_array) {
-        let items = todos
-            .iter()
-            .filter_map(|entry| {
-                let content = ["content", "text", "title", "task", "subject"]
-                    .iter()
-                    .filter_map(|key| entry.get(key).and_then(Value::as_str))
-                    .map(|s| s.trim())
-                    .find(|s| !s.is_empty())?;
-                let status = todo_status(entry.get("status").and_then(Value::as_str));
-                let id = entry
-                    .get("id")
-                    .or_else(|| entry.get("taskId"))
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_string());
-                Some(TodoItem {
-                    id,
-                    content: content.to_string(),
-                    status: status.to_string(),
-                    phase: entry.get("phase").and_then(Value::as_str).map(str::to_string),
-                    reason: entry.get("reason").or_else(|| entry.get("blocker")).and_then(Value::as_str).map(str::to_string),
-                    detail: entry.get("detail").or_else(|| entry.get("description")).and_then(Value::as_str).map(str::to_string),
-                })
-            })
-            .collect();
-        return Some(TodosPayload {
-            items,
-            replace: true,
-        });
+        return Some(todo_list(todos));
     }
+    match args.get("op") {
+        Some(op) => todo_operation(args, op.as_str()?),
+        None => task_change(args),
+    }
+}
 
+fn phase_items(args: &Value) -> Vec<TodoItem> {
+    args.get("list")
+        .and_then(Value::as_array)
+        .map(|phases| {
+            phases
+                .iter()
+                .flat_map(|phase| {
+                    let phase_name = phase
+                        .get("phase")
+                        .or_else(|| phase.get("name"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    phase
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(move |content| TodoItem {
+                            id: None,
+                            content: content.to_string(),
+                            status: "pending".to_string(),
+                            phase: phase_name.clone(),
+                            reason: None,
+                            detail: None,
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn todo_list(todos: &[Value]) -> TodosPayload {
+    let items = todos
+        .iter()
+        .filter_map(|entry| {
+            let content = ["content", "text", "title", "task", "subject"]
+                .iter()
+                .filter_map(|key| entry.get(key).and_then(Value::as_str))
+                .map(|s| s.trim())
+                .find(|s| !s.is_empty())?;
+            let status = todo_status(entry.get("status").and_then(Value::as_str));
+            let id = entry
+                .get("id")
+                .or_else(|| entry.get("taskId"))
+                .and_then(Value::as_str)
+                .map(|s| s.to_string());
+            Some(TodoItem {
+                id,
+                content: content.to_string(),
+                status: status.to_string(),
+                phase: entry
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                reason: entry
+                    .get("reason")
+                    .or_else(|| entry.get("blocker"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                detail: entry
+                    .get("detail")
+                    .or_else(|| entry.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            })
+        })
+        .collect();
+    TodosPayload {
+        items,
+        replace: true,
+    }
+}
+
+fn task_change(args: &Value) -> Option<TodosPayload> {
     // TaskCreate tool call support: MUST have explicit `subject` (never fallback to tool description)
     if let Some(subject) = args
         .get("subject")
@@ -616,9 +639,13 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if args.get("taskId").is_none() && args.get("op").is_none() {
+        if args.get("taskId").is_none() {
             let status = todo_status(args.get("status").and_then(Value::as_str));
-            let detail = args.get("description").or_else(|| args.get("detail")).and_then(Value::as_str).map(str::to_string);
+            let detail = args
+                .get("description")
+                .or_else(|| args.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             return Some(TodosPayload {
                 items: vec![TodoItem {
                     id: None,
@@ -637,43 +664,49 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
     // names is patched — a status it leaves out stays as it was. TaskGet
     // (a bare `taskId`) and owner/dependency-only updates change nothing the
     // list shows, so they are no patch at all.
-    if args.get("op").is_none() {
-        if let Some(task_id) = args
-            .get("taskId")
+    if let Some(task_id) = args
+        .get("taskId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let content = args
+            .get("subject")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            let content = args
-                .get("subject")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("");
-            let status = args
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|raw| todo_status(Some(raw)))
-                .unwrap_or("");
-            let detail = args.get("description").or_else(|| args.get("detail")).and_then(Value::as_str).map(str::to_string);
-            if content.is_empty() && status.is_empty() && detail.is_none() {
-                return None;
-            }
-            return Some(TodosPayload {
-                items: vec![TodoItem {
-                    id: Some(task_id.to_string()),
-                    content: content.to_string(),
-                    status: status.to_string(),
-                    phase: None,
-                    reason: None,
-                    detail,
-                }],
-                replace: false,
-            });
+            .unwrap_or("");
+        let status = args
+            .get("status")
+            .and_then(Value::as_str)
+            .map(|raw| todo_status(Some(raw)))
+            .unwrap_or("");
+        let detail = args
+            .get("description")
+            .or_else(|| args.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if content.is_empty() && status.is_empty() && detail.is_none() {
+            return None;
         }
+        return Some(TodosPayload {
+            items: vec![TodoItem {
+                id: Some(task_id.to_string()),
+                content: content.to_string(),
+                status: status.to_string(),
+                phase: None,
+                reason: None,
+                detail,
+            }],
+            replace: false,
+        });
     }
+    None
+}
 
-    let op = args.get("op").and_then(Value::as_str)?;
+fn todo_operation(args: &Value, op: &str) -> Option<TodosPayload> {
+    let pending_item = |content: &str| TodoItem::new(content, "pending");
+    // `list` phases, each with an `items` string array, flattened.
     match op {
         "init" => Some(TodosPayload {
             items: phase_items(args),
@@ -709,9 +742,20 @@ pub(crate) fn parse_todo_args(args: &Value) -> Option<TodosPayload> {
                 "unblock" => "pending",
                 _ => "dropped",
             };
-            let phase = args.get("phase").and_then(Value::as_str).map(str::to_string);
-            let reason = args.get("reason").or_else(|| args.get("blocker")).and_then(Value::as_str).map(str::to_string);
-            let detail = args.get("detail").or_else(|| args.get("i")).and_then(Value::as_str).map(str::to_string);
+            let phase = args
+                .get("phase")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let reason = args
+                .get("reason")
+                .or_else(|| args.get("blocker"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let detail = args
+                .get("detail")
+                .or_else(|| args.get("i"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             Some(TodosPayload {
                 items: vec![TodoItem {
                     id: None,
@@ -750,131 +794,4 @@ pub(crate) fn push_session_id(value: &Value, key: &str, out: &mut Vec<EngineEven
     }
 }
 #[cfg(test)]
-mod tool_args_tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn parse_tool_args_value_drops_empty_and_parses_strings() {
-        assert_eq!(parse_tool_args_value(&Value::Null), None);
-        assert_eq!(parse_tool_args_value(&json!({})), None);
-        assert_eq!(parse_tool_args_value(&json!([])), None);
-        assert_eq!(
-            parse_tool_args_value(&json!("{\"path\":\"a.ts\"}")),
-            Some(json!({"path": "a.ts"}))
-        );
-        assert_eq!(
-            parse_tool_args_value(&json!({"file_path": "a.ts"})),
-            Some(json!({"file_path": "a.ts"}))
-        );
-        assert_eq!(
-            parse_tool_args_value(&json!("plain command")),
-            Some(json!("plain command"))
-        );
-    }
-
-    #[test]
-    fn tool_call_message_extracts_path_and_marks_patch() {
-        match tool_call_message("Read", Some(&json!({"file_path": "src/a.ts"}))) {
-            EngineEvent::Message {
-                path, args, patch, ..
-            } => {
-                assert_eq!(path.as_deref(), Some("src/a.ts"));
-                assert_eq!(args, Some(json!({"file_path": "src/a.ts"})));
-                assert!(!patch);
-            }
-            _ => panic!("expected tool message"),
-        }
-        match tool_call_patch_with_id("Read", Some(&json!({"file_path": "src/a.ts"})), None) {
-            EngineEvent::Message { patch, .. } => assert!(patch),
-            _ => panic!("expected patch"),
-        }
-    }
-
-    /// Claude's TaskCreate answers with the id the CLI assigned; the call's
-    /// args carry no id, so this result is the only place the id exists.
-    #[test]
-    fn created_task_result_carries_the_id_task_update_addresses() {
-        // Live wire shape: the structured object the CLI streams back.
-        let payload = parse_todo_result("TaskCreate", &json!({
-            "task": {"id": "1", "subject": "编写 bili_app.py 网页版"}
-        }))
-        .expect("create envelope is a todo fact");
-        assert!(!payload.replace);
-        assert_eq!(payload.items.len(), 1);
-        assert_eq!(payload.items[0].id.as_deref(), Some("1"));
-        assert_eq!(payload.items[0].content, "编写 bili_app.py 网页版");
-        assert_eq!(payload.items[0].status, "pending");
-
-        // Transcript shape: the same fact as the CLI's own result line.
-        let payload = parse_todo_result("TaskCreate", &json!("Task #12 created successfully: 樱花\"整季选集\"批量下载设计"))
-            .expect("result line is a todo fact");
-        assert_eq!(payload.items[0].id.as_deref(), Some("12"));
-        assert_eq!(payload.items[0].content, "樱花\"整季选集\"批量下载设计");
-    }
-
-    /// Updates and unrelated tool output must not be mistaken for creations:
-    /// a phantom "pending" row per update would inflate the task count.
-    #[test]
-    fn non_create_results_are_not_todos() {
-        assert!(parse_todo_result("TaskUpdate", &json!({
-            "success": true,
-            "taskId": "13",
-            "statusChange": {"from": "pending", "to": "in_progress"}
-        }))
-        .is_none());
-        assert!(parse_todo_result("TaskUpdate", &json!("Updated task #13 status")).is_none());
-        assert!(parse_todo_result("TaskCreate", &json!({"stdout": "Task #1 created successfully: x"})).is_none());
-        assert!(parse_todo_result("TaskCreate", &json!("Task #1 created successfully: x\nextra line")).is_none());
-    }
-
-    /// TaskGet answers with the same `{task:{id,subject}}` envelope as
-    /// TaskCreate (plus the task's status), and its args are a bare `taskId`.
-    /// Reading a task changes nothing, so neither half may become a todo
-    /// patch: as a "creation" it forced the task back to pending.
-    #[test]
-    fn task_get_is_not_a_todo_fact() {
-        let envelope = json!({
-            "task": {"id": "1", "subject": "A", "description": "",
-                     "status": "completed", "blocks": [], "blockedBy": []}
-        });
-        assert!(parse_todo_result("TaskGet", &envelope).is_none());
-        assert!(parse_todo_args(&json!({"taskId": "1"})).is_none());
-        // Only TaskCreate's answer is a creation, whatever text another tool
-        // happens to print.
-        assert!(parse_todo_result("Bash", &json!("Task #1 created successfully: x")).is_none());
-        assert!(parse_todo_result("", &json!({"task": {"id": "1", "subject": "A"}})).is_none());
-    }
-
-    /// A TaskUpdate that does not name a status leaves the status alone:
-    /// renames and description edits patch only what they carry, and
-    /// owner/dependency-only updates have nothing the list shows.
-    #[test]
-    fn status_less_task_update_keeps_the_status() {
-        assert!(parse_todo_args(&json!({"taskId": "3", "addBlockedBy": ["1"]})).is_none());
-        assert!(parse_todo_args(&json!({"taskId": "3", "owner": "researcher"})).is_none());
-
-        let rename = parse_todo_args(&json!({"taskId": "12", "subject": "新标题"})).expect("rename patch");
-        assert_eq!(rename.items[0].id.as_deref(), Some("12"));
-        assert_eq!(rename.items[0].content, "新标题");
-        let wire = serde_json::to_value(&rename).unwrap();
-        assert!(wire["items"][0].get("status").is_none(), "unchanged status stays off the wire: {wire}");
-
-        let done = parse_todo_args(&json!({"taskId": "12", "status": "completed"})).expect("status patch");
-        assert_eq!(done.items[0].status, "complete");
-        let wire = serde_json::to_value(&done).unwrap();
-        assert_eq!(wire["items"][0]["status"], "complete");
-    }
-
-    /// omp still owns the `details.phases` shape; the created-task branch must
-    /// not swallow it.
-    #[test]
-    fn phases_snapshot_still_wins_over_the_create_envelope() {
-        let payload = parse_todo_result("todo", &json!({
-            "details": {"phases": [{"name": "P1", "tasks": [{"content": "Task 1", "status": "completed"}]}]}
-        }))
-        .expect("phases payload");
-        assert!(payload.replace);
-        assert_eq!(payload.items[0].status, "complete");
-    }
-}
+mod tool_args_tests;

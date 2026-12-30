@@ -1,12 +1,11 @@
-import { morphPaper, recordingPath, type ShapeMorph } from "./shape-morph";
+import { morphPaper, recordingPath, type PaperGeometry, type ShapeMorph } from "./shape-morph";
 import type { AvatarConfig } from "./model";
 import { isPaperSymbol, paperSymbolPoint } from "./fold-outlines";
 import { drawFace, drawSleepMarks, type FaceRig } from "./face";
 
-/** Two flat pieces of color, one continuous curved fold. No GPU or raster assets. */
-export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number], cssSize: number, grain: HTMLCanvasElement, arrivalFold = 0, faceOpacity = 1, workTurn = 0, shapeMorph?: ShapeMorph) {
+function foldPose(c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number], arrivalFold: number, workTurn: number) {
   const side = c.foldDirection === "left" ? -1 : 1;
-  let sx = c.foldShape === "slender" ? .86 : 1;
+  const sx = c.foldShape === "slender" ? .86 : 1;
   const sy = 1;
   const movement = c.motion / 100;
   const flutter = (Math.sin(phase - .5) * 3 + rig.bounce * 4 + rig.headTilt * 10) * movement;
@@ -39,81 +38,95 @@ export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: 
     -Math.sin(yaw) * 15 + arrivalFold * 9, -Math.sin(pitch) * 10 + arrivalFold * 14,
   ]), -5);
   const bodyTurn = rotateLayer(faceTurn, 0);
-  let paper = recordingPath(!!shapeMorph);
-  let back = recordingPath(!!shapeMorph);
-  let crease = recordingPath(!!shapeMorph);
-  const foldedSides = new Path2D();
-  if (shaped) {
-    const petals = c.foldShape === "flower" ? 6 : 5;
-    const flower = c.foldShape === "flower";
-    const tuck = 8 + c.foldDepth * .16 - curl * .35;
-    // Both paper layers follow the same rounded contour; only the near sheet
-    // tucks inward along one edge, leaving room for the eyes.
-    const point = (angle: number, front: boolean): [number, number] => {
-      const wave = Math.cos(petals * (angle + Math.PI / 2));
-      const r = flower ? 58 + 28 * Math.sqrt(.08 + .92 * (wave + 1) / 2) : 73 + 17 * wave;
-      const [x, y] = symbol ? paperSymbolPoint(symbol, angle) : [r * Math.cos(angle), r * Math.sin(angle)];
-      const bearing = symbol ? Math.atan2(y, x) : angle;
-      const edge = Math.max(0, Math.cos(bearing - .3));
-      const fold = front ? tuck * edge * edge : 0;
-      return [x - fold * Math.cos(bearing), y - fold * .45 * Math.sin(bearing)];
-    };
-    // Cubic interpolation keeps the tips and valleys soft, including at 24px.
-    const trace = (path: Path2D, front: boolean, start: number, end: number, closed: boolean) => {
-      const steps = Math.ceil((end - start) * 12);
-      const step = (end - start) / steps;
-      const derivative = (angle: number): [number, number] => {
-        const a = point(angle - .001, front), b = point(angle + .001, front);
-        return [(b[0] - a[0]) / .002, (b[1] - a[1]) / .002];
-      };
-      path.moveTo(...point(start, front));
-      for (let i = 0; i < steps; i++) {
-        const angle = start + i * step;
-        const a = point(angle, front), b = point(angle + step, front);
-        const da = derivative(angle), db = derivative(angle + step);
-        path.bezierCurveTo(a[0] + da[0] * step / 3, a[1] + da[1] * step / 3,
-          b[0] - db[0] * step / 3, b[1] - db[1] * step / 3, b[0], b[1]);
-      }
-      if (closed) path.closePath();
-    };
-    trace(paper, true, -Math.PI / 2, Math.PI * 1.5, true);
-    trace(back, false, -Math.PI / 2, Math.PI * 1.5, true);
-    trace(crease, true, -.65, 1.3, false);
-    if (turning) {
-      // Join matching contour points on the two sheets. A generic oval would
-      // fill the star's valleys and leave isolated tips poking out mid-turn.
-      const project = (angle: number, amount: number): [number, number] => {
-        const a = point(angle, false), b = point(angle, true);
-        const bx = backTurn.a * a[0] + backTurn.c * a[1] + backTurn.e;
-        const by = backTurn.b * a[0] + backTurn.d * a[1] + backTurn.f;
-        const fx = frontTurn.a * b[0] + frontTurn.c * b[1] + frontTurn.e;
-        const fy = frontTurn.b * b[0] + frontTurn.d * b[1] + frontTurn.f;
-        // A small curved bevel rounds the side instead of making a rigid prism.
-        const bevel = Math.sin(amount * Math.PI) * 5 * orbit * orbit;
-        const dx = Math.cos(angle) * bevel, dy = Math.sin(angle) * bevel;
-        return [bx + (fx - bx) * amount + bodyTurn.a * dx + bodyTurn.c * dy,
-          by + (fy - by) * amount + bodyTurn.b * dx + bodyTurn.d * dy];
-      };
-      const segments = 120, layers = 8;
-      for (let layer = 0; layer < layers; layer++) {
-        for (let i = 0; i < segments; i++) {
-          const a = -Math.PI / 2 + i / segments * Math.PI * 2;
-          const b = a + Math.PI * 2 / segments;
-          const corners = [project(a, layer / layers), project(b, layer / layers),
-            project(b, (layer + 1) / layers), project(a, (layer + 1) / layers)];
-          const area = corners.reduce((sum, p, index) => {
-            const next = corners[(index + 1) % corners.length];
-            return sum + p[0] * next[1] - next[0] * p[1];
-          }, 0);
-          // All wall patches must share the sheets' winding to form a solid union.
-          if ((area < 0) !== (facing < 0)) corners.reverse();
-          foldedSides.moveTo(...corners[0]);
-          for (let j = 1; j < corners.length; j++) foldedSides.lineTo(...corners[j]);
-          foldedSides.closePath();
-        }
-      }
+  return {
+    side, sx, sy, movement, flutter, depth, curl, seamX, faceTurn, facing, orbit, turning,
+    symbol, shaped, frontTurn, backTurn, bodyTurn, workTurn,
+  };
+}
+
+type FoldPose = ReturnType<typeof foldPose>;
+type Sheets = Pick<PaperGeometry, "paper" | "back" | "crease">;
+type Contour = (angle: number, front: boolean) => [number, number];
+
+function traceFoldedSides(foldedSides: Path2D, pose: FoldPose, point: Contour) {
+  const { frontTurn, backTurn, bodyTurn, orbit, facing } = pose;
+  // Join matching contour points on the two sheets. A generic oval would
+  // fill the star's valleys and leave isolated tips poking out mid-turn.
+  const project = (angle: number, amount: number): [number, number] => {
+    const a = point(angle, false), b = point(angle, true);
+    const bx = backTurn.a * a[0] + backTurn.c * a[1] + backTurn.e;
+    const by = backTurn.b * a[0] + backTurn.d * a[1] + backTurn.f;
+    const fx = frontTurn.a * b[0] + frontTurn.c * b[1] + frontTurn.e;
+    const fy = frontTurn.b * b[0] + frontTurn.d * b[1] + frontTurn.f;
+    // A small curved bevel rounds the side instead of making a rigid prism.
+    const bevel = Math.sin(amount * Math.PI) * 5 * orbit * orbit;
+    const dx = Math.cos(angle) * bevel, dy = Math.sin(angle) * bevel;
+    return [bx + (fx - bx) * amount + bodyTurn.a * dx + bodyTurn.c * dy,
+      by + (fy - by) * amount + bodyTurn.b * dx + bodyTurn.d * dy];
+  };
+  const segments = 120, layers = 8;
+  for (let layer = 0; layer < layers; layer++) {
+    for (let i = 0; i < segments; i++) {
+      const a = -Math.PI / 2 + i / segments * Math.PI * 2;
+      const b = a + Math.PI * 2 / segments;
+      const corners = [project(a, layer / layers), project(b, layer / layers),
+        project(b, (layer + 1) / layers), project(a, (layer + 1) / layers)];
+      const area = corners.reduce((sum, p, index) => {
+        const next = corners[(index + 1) % corners.length];
+        return sum + p[0] * next[1] - next[0] * p[1];
+      }, 0);
+      // All wall patches must share the sheets' winding to form a solid union.
+      if ((area < 0) !== (facing < 0)) corners.reverse();
+      foldedSides.moveTo(...corners[0]);
+      for (let j = 1; j < corners.length; j++) foldedSides.lineTo(...corners[j]);
+      foldedSides.closePath();
     }
-  } else if (c.foldShape === "pocket") {
+  }
+}
+
+function traceShapedSheets(c: AvatarConfig, pose: FoldPose, { paper, back, crease }: Sheets, foldedSides: Path2D) {
+  const { curl, symbol } = pose;
+  const petals = c.foldShape === "flower" ? 6 : 5;
+  const flower = c.foldShape === "flower";
+  const tuck = 8 + c.foldDepth * .16 - curl * .35;
+  // Both paper layers follow the same rounded contour; only the near sheet
+  // tucks inward along one edge, leaving room for the eyes.
+  const point = (angle: number, front: boolean): [number, number] => {
+    const wave = Math.cos(petals * (angle + Math.PI / 2));
+    const r = flower ? 58 + 28 * Math.sqrt(.08 + .92 * (wave + 1) / 2) : 73 + 17 * wave;
+    const [x, y] = symbol ? paperSymbolPoint(symbol, angle) : [r * Math.cos(angle), r * Math.sin(angle)];
+    const bearing = symbol ? Math.atan2(y, x) : angle;
+    const edge = Math.max(0, Math.cos(bearing - .3));
+    const fold = front ? tuck * edge * edge : 0;
+    return [x - fold * Math.cos(bearing), y - fold * .45 * Math.sin(bearing)];
+  };
+  // Cubic interpolation keeps the tips and valleys soft, including at 24px.
+  const trace = (path: Path2D, front: boolean, start: number, end: number, closed: boolean) => {
+    const steps = Math.ceil((end - start) * 12);
+    const step = (end - start) / steps;
+    const derivative = (angle: number): [number, number] => {
+      const a = point(angle - .001, front), b = point(angle + .001, front);
+      return [(b[0] - a[0]) / .002, (b[1] - a[1]) / .002];
+    };
+    path.moveTo(...point(start, front));
+    for (let i = 0; i < steps; i++) {
+      const angle = start + i * step;
+      const a = point(angle, front), b = point(angle + step, front);
+      const da = derivative(angle), db = derivative(angle + step);
+      path.bezierCurveTo(a[0] + da[0] * step / 3, a[1] + da[1] * step / 3,
+        b[0] - db[0] * step / 3, b[1] - db[1] * step / 3, b[0], b[1]);
+    }
+    if (closed) path.closePath();
+  };
+  trace(paper, true, -Math.PI / 2, Math.PI * 1.5, true);
+  trace(back, false, -Math.PI / 2, Math.PI * 1.5, true);
+  trace(crease, true, -.65, 1.3, false);
+  if (pose.turning) traceFoldedSides(foldedSides, pose, point);
+}
+
+function traceSoftSheets(c: AvatarConfig, pose: FoldPose, { paper, back, crease }: Sheets) {
+  const { curl, depth, seamX } = pose;
+  if (c.foldShape === "pocket") {
     // A broad, soft paper pocket. Its lower corner rolls inward as it turns.
     const tuck = 48 - depth * .6 + curl * .65;
     paper.moveTo(-56, -68);
@@ -178,19 +191,44 @@ export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: 
     crease.bezierCurveTo(69, 12, seamX - 6, 18, seamX + 1, 43);
     crease.bezierCurveTo(seamX + 7, 66, 27, 79, -9, 77);
   }
+}
+
+function verticalGaze(symbol: FoldPose["symbol"], star: boolean, taper: number) {
+  if (symbol === "diamond") return .65;
+  if (symbol === "heart") return .95;
+  if (symbol === "cloud") return .8;
+  if (symbol) return 1.4;
+  return star ? 1.05 : 1.9 - taper * .35;
+}
+
+function makeGeometry(c: AvatarConfig, pose: FoldPose, gaze: [number, number], shapeMorph?: ShapeMorph) {
+  const { sx, side, symbol, shaped } = pose;
+  const sheets = {
+    paper: recordingPath(!!shapeMorph),
+    back: recordingPath(!!shapeMorph),
+    crease: recordingPath(!!shapeMorph),
+  };
+  const foldedSides = new Path2D();
+  if (shaped) traceShapedSheets(c, pose, sheets, foldedSides);
+  else traceSoftSheets(c, pose, sheets);
+
   const taper = c.foldShape === "petal" ? Math.min(1, Math.max(0, -gaze[1]) / .3) : 0;
   // Star valleys sit closer to the face than the other outlines.
   const star = c.foldShape === "star";
-  let gazeX = symbol === "diamond" ? .65 : symbol ? 1.45 : star ? 1.5 : 1.85 - taper * .55;
-  let gazeY = symbol === "diamond" ? .65 : symbol === "heart" ? .95 : symbol === "cloud" ? .8 : symbol ? 1.4 : star ? 1.05 : 1.9 - taper * .35;
+  const gazeX = symbol === "diamond" ? .65 : symbol ? 1.45 : star ? 1.5 : 1.85 - taper * .55;
+  const gazeY = verticalGaze(symbol, star, taper);
   // The inward seam needs a little extra clearance at the strongest turns.
-  let faceInset = (symbol === "diamond" ? 0 : c.foldShape === "petal" ? -4 : shaped ? -6 : -12) - Math.max(0, gaze[0] * side - .23) * 28;
-  let faceY = symbol === "cloud" ? 8 : star ? 2 : -4;
+  const faceInset = (symbol === "diamond" ? 0 : c.foldShape === "petal" ? -4 : shaped ? -6 : -12) - Math.max(0, gaze[0] * side - .23) * 28;
+  const faceY = symbol === "cloud" ? 8 : star ? 2 : -4;
+  const geometry = { ...sheets, sx, gazeX, gazeY, faceInset, faceY };
+  return {
+    paper: shapeMorph ? morphPaper(geometry, shapeMorph, c.foldShape, performance.now()) : geometry,
+    foldedSides,
+  };
+}
 
-  if (shapeMorph) {
-    ({ paper, back, crease, sx, gazeX, gazeY, faceInset, faceY } = morphPaper(
-      { paper, back, crease, sx, gazeX, gazeY, faceInset, faceY }, shapeMorph, c.foldShape, performance.now()));
-  }
+function projectPaper(c: AvatarConfig, pose: FoldPose, { paper, back, crease }: PaperGeometry) {
+  const { frontTurn, backTurn, bodyTurn, turning, shaped, orbit, facing } = pose;
   const front = new Path2D(); front.addPath(paper, frontTurn);
   const reverse = new Path2D(); reverse.addPath(back, backTurn);
   const silhouette = new Path2D(); silhouette.addPath(paper, bodyTurn); silhouette.addPath(reverse);
@@ -207,13 +245,20 @@ export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: 
     silhouette.addPath(volume);
   }
   const turnedCrease = new Path2D(); turnedCrease.addPath(crease, frontTurn);
+  return { front, silhouette, turnedCrease };
+}
+
+type Projection = ReturnType<typeof projectPaper>;
+
+function paintPaper(
+  ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, cssSize: number,
+  grain: HTMLCanvasElement, pose: FoldPose, { front, silhouette, turnedCrease }: Projection, foldedSides: Path2D,
+) {
+  const { orbit, facing, shaped, turning, frontTurn, movement } = pose;
   const frontLightness = c.lightness ?? 76;
   const frontColor = `hsl(${c.hue}, ${c.saturation}%, ${frontLightness}%)`;
   const backColor = `hsl(${c.hue + Math.min(c.spread, 60) * .4}, ${c.saturation * .85}%, ${Math.max(0, frontLightness - 28)}%)`;
   const rear = facing < 0;
-  ctx.save();
-  ctx.scale(sx * side, sy);
-  ctx.rotate(-.06 + flutter * .002);
   ctx.fillStyle = backColor;
   // The connecting surface is absent at rest. Ease it in with the physical
   // turn, rather than adding a full-width bevel on the first animated frame.
@@ -257,27 +302,48 @@ export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: 
     ctx.fillRect(-cssSize, -cssSize, cssSize * 2, cssSize * 2);
     ctx.restore();
   }
+}
+
+function paintFoldFace(
+  ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number],
+  cssSize: number, faceOpacity: number, pose: FoldPose, { front, silhouette }: Projection,
+  { faceInset, faceY, gazeX, gazeY }: PaperGeometry,
+) {
+  const { shaped, turning, frontTurn, faceTurn, facing, side, workTurn } = pose;
+  ctx.save(); ctx.clip(turning && !shaped ? silhouette : front);
+  const faceProjection = shaped && turning ? frontTurn : faceTurn;
+  ctx.globalAlpha *= faceOpacity * (shaped && turning ? Math.max(0, Math.min(1, facing * 6)) : 1);
+  ctx.transform(faceProjection.a, faceProjection.b, faceProjection.c, faceProjection.d, faceProjection.e, faceProjection.f);
+  // Wrap the eyes farther around the face than the paper's gentle turn.
+  // Per-point sphere projection compresses and tilts the far eye at corners.
+  // Ease into the edge so full travel still leaves room for the eye contour.
+  const wrap = (angle: number, gain: number) => .62 * Math.tanh(angle * gain / .62);
+  // The petal narrows above the face, so upper glances follow that contour.
+  const eyeGaze: [number, number] = [wrap(gaze[0], gazeX), wrap(gaze[1], gazeY)];
+  // Mirror the paper, not expressions or eye perspective.
+  ctx.scale(side, 1); ctx.translate(faceInset * side * (shaped ? 1 : facing), faceY);
+  drawFace(ctx, c, phase, rig, eyeGaze, cssSize, shaped ? 0 : workTurn * side);
+  ctx.restore();
+  if (c.idle) {
+    ctx.save(); ctx.transform(frontTurn.a, frontTurn.b, frontTurn.c, frontTurn.d, frontTurn.e, frontTurn.f);
+    ctx.globalAlpha *= faceOpacity;
+    ctx.scale(side, 1); ctx.translate(faceInset * side, faceY);
+    drawSleepMarks(ctx, c, phase, eyeGaze); ctx.restore();
+  }
+}
+
+/** Two flat pieces of color, one continuous curved fold. No GPU or raster assets. */
+export function drawFold(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number], cssSize: number, grain: HTMLCanvasElement, arrivalFold = 0, faceOpacity = 1, workTurn = 0, shapeMorph?: ShapeMorph) {
+  const pose = foldPose(c, phase, rig, gaze, arrivalFold, workTurn);
+  const { paper, foldedSides } = makeGeometry(c, pose, gaze, shapeMorph);
+  const projection = projectPaper(c, pose, paper);
+
+  ctx.save();
+  ctx.scale(paper.sx * pose.side, pose.sy);
+  ctx.rotate(-.06 + pose.flutter * .002);
+  paintPaper(ctx, c, phase, cssSize, grain, pose, projection, foldedSides);
   if (c.face) {
-    ctx.save(); ctx.clip(turning && !shaped ? silhouette : front);
-    const faceProjection = shaped && turning ? frontTurn : faceTurn;
-    ctx.globalAlpha *= faceOpacity * (shaped && turning ? Math.max(0, Math.min(1, facing * 6)) : 1);
-    ctx.transform(faceProjection.a, faceProjection.b, faceProjection.c, faceProjection.d, faceProjection.e, faceProjection.f);
-    // Wrap the eyes farther around the face than the paper's gentle turn.
-    // Per-point sphere projection compresses and tilts the far eye at corners.
-    // Ease into the edge so full travel still leaves room for the eye contour.
-    const wrap = (angle: number, gain: number) => .62 * Math.tanh(angle * gain / .62);
-    // The petal narrows above the face, so upper glances follow that contour.
-    const eyeGaze: [number, number] = [wrap(gaze[0], gazeX), wrap(gaze[1], gazeY)];
-    // Mirror the paper, not expressions or eye perspective.
-    ctx.scale(side, 1); ctx.translate(faceInset * side * (shaped ? 1 : facing), faceY);
-    drawFace(ctx, c, phase, rig, eyeGaze, cssSize, shaped ? 0 : workTurn * side);
-    ctx.restore();
-    if (c.idle) {
-      ctx.save(); ctx.transform(frontTurn.a, frontTurn.b, frontTurn.c, frontTurn.d, frontTurn.e, frontTurn.f);
-      ctx.globalAlpha *= faceOpacity;
-      ctx.scale(side, 1); ctx.translate(faceInset * side, faceY);
-      drawSleepMarks(ctx, c, phase, eyeGaze); ctx.restore();
-    }
+    paintFoldFace(ctx, c, phase, rig, gaze, cssSize, faceOpacity, pose, projection, paper);
   }
   ctx.restore();
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import FileText from "lucide-react/dist/esm/icons/file-text";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
@@ -121,30 +121,14 @@ function PromptRow({
   );
 }
 
-/**
- * Custom-prompt library pane for the active workspace: scope filter + search
- * + create/open-folder toolbar over a card list. The store is per-root
- * (stale-while-revalidate); the standalone CRUD exports refresh the root and
- * dispatch the changed event themselves, so the pane never calls refresh.
- * Without an active workspace the IPC needs no root path, so the pane gates
- * on one (workspace prompts live under <root>/.ccgui/prompts).
- */
-export function PromptsPane() {
-  const { t } = useTranslation();
-  const root = useChatStore((s) => s.active?.workspacePath) ?? "";
+function usePromptFilters(root: string) {
   const cache = usePromptStore((s) => (root ? s.byRoot[root] : undefined));
 
   const [query, setQuery] = useState("");
   const [scopeFilter, setScopeFilter] = useState<ScopeFilter>("all");
-  const [error, setError] = useState<string | null>(null);
-  const [editing, setEditing] = useState<CustomPromptEntry | "new" | null>(null);
-  const [deleting, setDeleting] = useState<CustomPromptEntry | null>(null);
-
   useEffect(() => {
     if (root) usePromptStore.getState().ensure(root);
   }, [root]);
-
-  const reportFailure = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
 
   const entries = useMemo(() => {
     const matched = matchPrompts(cache?.entries ?? [], query);
@@ -153,21 +137,54 @@ export function PromptsPane() {
       : matched.filter((entry) => entry.scope === scopeFilter);
   }, [cache?.entries, query, scopeFilter]);
 
-  const submitEditor = (value: PromptEditorValue) => {
-    const target = editing;
-    setEditing(null);
-    setError(null);
-    if (target === "new") {
-      void createPrompt(root, value.scope, value).catch(reportFailure);
-    } else if (target) {
-      void updatePrompt(root, target.path, {
-        name: value.name,
-        description: value.description,
-        argumentHint: value.argumentHint,
-        content: value.content,
-      }).catch(reportFailure);
+  return { query, setQuery, scopeFilter, setScopeFilter, cache, entries };
+}
+
+function usePromptActions(root: string, scopeFilter: ScopeFilter) {
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<CustomPromptEntry | "new" | null>(null);
+  const [deleting, setDeleting] = useState<CustomPromptEntry | null>(null);
+
+  const [busy, setBusy] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const editingRevision = useRef(0);
+  const revealing = useRef(0);
+  const saving = useRef(false);
+  useLayoutEffect(() => () => { revealing.current++; }, [scopeFilter]);
+
+  function edit(target: typeof editing) {
+    editingRevision.current++;
+    setSaveError(null);
+    setEditing(target);
+  }
+
+  const submitEditor = async (value: PromptEditorValue) => {
+    if (!editing || saving.current) return;
+    const version = editingRevision.current;
+    saving.current = true;
+    setBusy(true);
+    setSaveError(null);
+    try {
+      if (editing === "new") {
+        await createPrompt(root, value.scope, value);
+      } else {
+        await updatePrompt(root, editing.path, {
+          name: value.name,
+          description: value.description,
+          argumentHint: value.argumentHint,
+          content: value.content,
+        });
+      }
+      if (version === editingRevision.current) edit(null);
+    } catch (e) {
+      if (version === editingRevision.current) setSaveError(e instanceof Error ? e.message : String(e));
+    } finally {
+      saving.current = false;
+      setBusy(false);
     }
   };
+
+  const reportFailure = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
 
   const confirmDelete = () => {
     const target = deleting;
@@ -177,34 +194,38 @@ export function PromptsPane() {
     void deletePrompt(root, target.path).catch(reportFailure);
   };
 
-  const openDir = () => {
+  const openDir = async () => {
+    const token = ++revealing.current;
     setError(null);
-    void ipc
-      .promptsDirs(root)
-      .then((dirs) =>
-        ipc.revealInFileManager(scopeFilter === "global" ? dirs.global : dirs.workspace),
-      )
-      .catch(reportFailure);
+    try {
+      const dirs = await ipc.promptsDirs(root);
+      if (token !== revealing.current) return;
+      await ipc.revealInFileManager(scopeFilter === "global" ? dirs.global : dirs.workspace);
+    } catch (error) {
+      if (token === revealing.current) reportFailure(error);
+    }
   };
 
-  if (!root) {
-    return (
-      <EmptyState className="rounded-2xl border border-dashed border-border-button-default px-4 py-8">
-        <p className="text-body-2-regular text-text-secondary">
-          {t("settings.promptWorkspaceRequired")}
-        </p>
-      </EmptyState>
-    );
-  }
+  const move = (entry: CustomPromptEntry, scope: PromptScope) => {
+    setError(null);
+    void movePrompt(root, entry.path, scope).catch(reportFailure);
+  };
 
+  return {
+    error, openDir, busy, saveError, editing, edit, submitEditor,
+    deleting, setDeleting, confirmDelete, move,
+  };
+}
+
+function PromptToolbar({ filters, actions }: {
+  filters: ReturnType<typeof usePromptFilters>;
+  actions: ReturnType<typeof usePromptActions>;
+}) {
+  const { t } = useTranslation();
+  const { query, setQuery, scopeFilter, setScopeFilter } = filters;
+  const { openDir, edit } = actions;
   return (
-    <div className="flex w-full flex-col gap-2">
-      {error && (
-        <p role="alert" className="text-body-regular text-text-error-primary">
-          {t("common.error")}: {error}
-        </p>
-      )}
-
+    <>
       <div className="flex items-center justify-between gap-3">
         <SettingsSectionLabel>
           {t("settings.prompts")}
@@ -221,7 +242,7 @@ export function PromptsPane() {
           >
             {t("settings.promptOpenDir")}
           </Button>
-          <Button size="small" leadingIcon={Plus} onClick={() => setEditing("new")}>
+          <Button size="small" leadingIcon={Plus} onClick={() => edit("new")}>
             {t("settings.promptNew")}
           </Button>
         </div>
@@ -251,6 +272,25 @@ export function PromptsPane() {
           className="flex-1"
         />
       </div>
+    </>
+  );
+}
+
+function WorkspacePrompts({ root }: { root: string }) {
+  const { t } = useTranslation();
+  const filters = usePromptFilters(root);
+  const { query, scopeFilter, cache, entries } = filters;
+  const actions = usePromptActions(root, scopeFilter);
+  const { error, edit, editing, busy, saveError, submitEditor, deleting, setDeleting, confirmDelete, move } = actions;
+  return (
+    <div className="flex w-full flex-col gap-2">
+      {error && (
+        <p role="alert" className="text-body-regular text-text-error-primary">
+          {t("common.error")}: {error}
+        </p>
+      )}
+
+      <PromptToolbar filters={filters} actions={actions} />
 
       {cache?.status === "ready" && entries.length === 0 ? (
         <EmptyState className="flex-col gap-1 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
@@ -271,11 +311,8 @@ export function PromptsPane() {
             <PromptRow
               key={entry.path}
               entry={entry}
-              onEdit={() => setEditing(entry)}
-              onMove={(scope) => {
-                setError(null);
-                void movePrompt(root, entry.path, scope).catch(reportFailure);
-              }}
+              onEdit={() => edit(entry)}
+              onMove={(scope) => move(entry, scope)}
               onDelete={() => setDeleting(entry)}
             />
           ))}
@@ -287,7 +324,9 @@ export function PromptsPane() {
           initial={editing === "new" ? undefined : editing}
           initialScope={scopeFilter === "all" ? "workspace" : scopeFilter}
           onSubmit={submitEditor}
-          onCancel={() => setEditing(null)}
+          busy={busy}
+          error={saveError}
+          onCancel={() => edit(null)}
         />
       )}
       {deleting && (
@@ -300,4 +339,28 @@ export function PromptsPane() {
       )}
     </div>
   );
+}
+
+/**
+ * Custom-prompt library pane for the active workspace: scope filter + search
+ * + create/open-folder toolbar over a card list. The store is per-root
+ * (stale-while-revalidate); the standalone CRUD exports refresh the root and
+ * dispatch the changed event themselves, so the pane never calls refresh.
+ * Without an active workspace the IPC needs no root path, so the pane gates
+ * on one (workspace prompts live under <root>/.ccgui/prompts).
+ */
+export function PromptsPane() {
+  const { t } = useTranslation();
+  const root = useChatStore((s) => s.active?.workspacePath) ?? "";
+  if (!root) {
+    return (
+      <EmptyState className="rounded-2xl border border-dashed border-border-button-default px-4 py-8">
+        <p className="text-body-2-regular text-text-secondary">
+          {t("settings.promptWorkspaceRequired")}
+        </p>
+      </EmptyState>
+    );
+  }
+
+  return <WorkspacePrompts key={root} root={root} />;
 }

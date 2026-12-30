@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { SettingsCard } from "@/components/application/settings/settings-rows";
-import { ipc } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
+import { readEditorSettings } from "./settings-write";
+import { useAccessTask } from "./useWebAccessTask";
 import { isWeb } from "@/lib/platform";
 import { WebRelayDeployCard } from "./WebRelayDeployCard";
 import { WebRelayCard } from "./WebRelayCard";
@@ -32,26 +34,37 @@ function WanDesktopOnlyNotice() {
 /** The relay URL/key fields are shared between the deploy card (which fills
  *  them) and the relay card (which edits them), so they live here. */
 function WanControls({ onInfoRefresh }: { onInfoRefresh: () => void }) {
-  const [relayUrl, setRelayUrl] = useState("");
-  const [relayKey, setRelayKey] = useState("");
+  const relayTasks = useAccessTask();
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const edited = useRef({ url: false, key: false });
+  const [relayUrl, setUrl] = useState("");
+  const [relayKey, setKey] = useState("");
 
   useEffect(() => {
-    void ipc
-      .getAppSettings()
-      .then((s) => {
-        setRelayUrl(s.webRelayUrl ?? "");
-        setRelayKey(s.webRelayKey ?? "");
-      })
-      .catch(() => {});
+    let current = true;
+    void readEditorSettings().then((settings) => {
+      if (!current) return;
+      if (!edited.current.url) setUrl(settings.webRelayUrl ?? "");
+      if (!edited.current.key) setKey(settings.webRelayKey ?? "");
+    }).catch((error) => {
+      if (current) setLoadError(errorText(error));
+    });
+    return () => { current = false; };
   }, []);
 
-  const saveRelayFields = useCallback(async (url: string, key: string) => {
-    const latest = await ipc.getAppSettings();
-    await ipc.updateAppSettings({ ...latest, webRelayUrl: url || null, webRelayKey: key || null });
-  }, []);
+  function setRelayUrl(url: string) {
+    edited.current.url = true;
+    setUrl(url);
+  }
+
+  function setRelayKey(key: string) {
+    edited.current.key = true;
+    setKey(key);
+  }
 
   return (
     <>
+      {loadError && <p role="alert" className="text-body-2-regular text-text-error-primary">{loadError}</p>}
       <div className="flex w-full items-stretch gap-2">
         <div className="flex min-w-0 flex-1">
           <WebRelayDeployCard
@@ -61,7 +74,7 @@ function WanControls({ onInfoRefresh }: { onInfoRefresh: () => void }) {
               setRelayUrl(url);
               setRelayKey(key);
             }}
-            saveRelayFields={saveRelayFields}
+            relayTasks={relayTasks}
           />
         </div>
         <div className="flex min-w-0 flex-1">
@@ -70,7 +83,7 @@ function WanControls({ onInfoRefresh }: { onInfoRefresh: () => void }) {
             relayKey={relayKey}
             onRelayUrlChange={setRelayUrl}
             onRelayKeyChange={setRelayKey}
-            saveRelayFields={saveRelayFields}
+            relayTasks={relayTasks}
             onInfoRefresh={onInfoRefresh}
           />
         </div>

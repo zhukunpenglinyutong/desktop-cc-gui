@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   ComponentPropsWithoutRef,
   PointerEvent as ReactPointerEvent,
@@ -76,153 +76,30 @@ function readInitialSize(): SizeState {
   return { wrapperHeightPx: null, isCollapsed: false };
 }
 
-function computeResize(
-  start: { startY: number; startWrapperHeightPx: number },
-  current: { y: number },
-  bounds: Bounds,
-): { wrapperHeightPx: number } {
-  const dy = current.y - start.startY;
-  // Dragging up (dy < 0) increases height.
-  return {
-    wrapperHeightPx: clamp(
-      Math.round(start.startWrapperHeightPx - dy),
-      bounds.minWrapperHeightPx,
-      bounds.maxWrapperHeightPx,
-    ),
-  };
+type SetSize = React.Dispatch<React.SetStateAction<SizeState>>;
+type ResizeHold = "collapse" | "expand" | "unlock";
+interface Drag {
+  originY: number;
+  height: number;
+  phase: "resizing" | "collapsed" | "expanding";
 }
 
-export function useResizableComposer({
-  editableRef,
-}: {
-  editableRef: React.RefObject<HTMLElement | null>;
-}): {
-  isResizing: boolean;
-  isCollapsed: boolean;
-  /** Explicit editable-area height; null = auto-grow layout. */
-  manualHeightPx: number | null;
-  getHandleProps: () => ComponentPropsWithoutRef<"div">;
-  nudge: (delta: { wrapperHeightPx?: number }) => void;
-} {
+function boundedHeight(height: number, bounds: Bounds): number {
+  return clamp(Math.round(height), bounds.minWrapperHeightPx, bounds.maxWrapperHeightPx);
+}
+
+function nextNudge(size: SizeState, delta: number, measured: number, bounds: Bounds): SizeState {
+  const current = size.wrapperHeightPx ?? measured;
+  if (size.isCollapsed && delta <= 0) return size;
+  if (delta < 0 && current <= bounds.minWrapperHeightPx) {
+    return { ...size, isCollapsed: true };
+  }
+  const base = size.isCollapsed ? boundedHeight(current, bounds) : current;
+  return { wrapperHeightPx: boundedHeight(base + delta, bounds), isCollapsed: false };
+}
+
+function usePersistedSize() {
   const [size, setSize] = useState<SizeState>(readInitialSize);
-  const sizeRef = useRef<SizeState>(size);
-  useEffect(() => {
-    sizeRef.current = size;
-  }, [size]);
-
-  const [isResizing, setIsResizing] = useState(false);
-  const startRef = useRef<{
-    startY: number;
-    startWrapperHeightPx: number;
-    bounds: Bounds;
-    prevUserSelect: string;
-    prevCursor: string;
-    startCollapsed: boolean;
-    expandResizeUnlocked: boolean;
-  } | null>(null);
-  const transitionTimerRef = useRef<number | null>(null);
-  const pendingTransitionRef = useRef<"collapse" | "expand" | null>(null);
-  const expandResizeTimerRef = useRef<number | null>(null);
-  const pendingExpandResizeRef = useRef(false);
-  const latestPointerYRef = useRef<number | null>(null);
-
-  const clearPendingTransition = useCallback(() => {
-    if (transitionTimerRef.current != null) {
-      window.clearTimeout(transitionTimerRef.current);
-      transitionTimerRef.current = null;
-    }
-    pendingTransitionRef.current = null;
-  }, []);
-
-  const clearPendingExpandResizeUnlock = useCallback(() => {
-    if (expandResizeTimerRef.current != null) {
-      window.clearTimeout(expandResizeTimerRef.current);
-      expandResizeTimerRef.current = null;
-    }
-    pendingExpandResizeRef.current = false;
-  }, []);
-
-  const scheduleExpandResizeUnlock = useCallback(() => {
-    if (pendingExpandResizeRef.current) return;
-
-    pendingExpandResizeRef.current = true;
-    expandResizeTimerRef.current = window.setTimeout(() => {
-      expandResizeTimerRef.current = null;
-      pendingExpandResizeRef.current = false;
-
-      const start = startRef.current;
-      if (!start) return;
-
-      start.expandResizeUnlocked = true;
-
-      const pointerY = latestPointerYRef.current ?? start.startY;
-      const { wrapperHeightPx } = computeResize(
-        {
-          startY: start.startY,
-          startWrapperHeightPx: start.startWrapperHeightPx,
-        },
-        { y: pointerY },
-        start.bounds,
-      );
-
-      setSize({ wrapperHeightPx, isCollapsed: false });
-    }, EXPAND_RESIZE_HOLD_MS);
-  }, []);
-
-  const applyTransition = useCallback(
-    (intent: "collapse" | "expand") => {
-      const start = startRef.current;
-      const pointerY = start ? (latestPointerYRef.current ?? start.startY) : null;
-
-      if (intent === "collapse") {
-        if (start && pointerY != null) {
-          start.startCollapsed = true;
-          start.startY = pointerY;
-          start.startWrapperHeightPx = start.bounds.minWrapperHeightPx;
-          start.expandResizeUnlocked = true;
-        }
-        clearPendingExpandResizeUnlock();
-        setSize((prev) => (prev.isCollapsed ? prev : { ...prev, isCollapsed: true }));
-        return;
-      }
-
-      if (!start || pointerY == null) return;
-
-      start.startCollapsed = false;
-      start.startY = pointerY;
-      start.startWrapperHeightPx = start.bounds.minWrapperHeightPx;
-      start.expandResizeUnlocked = false;
-      clearPendingExpandResizeUnlock();
-
-      setSize({
-        wrapperHeightPx: start.bounds.minWrapperHeightPx,
-        isCollapsed: false,
-      });
-    },
-    [clearPendingExpandResizeUnlock],
-  );
-
-  const scheduleTransition = useCallback(
-    (next: "collapse" | "expand" | null) => {
-      if (pendingTransitionRef.current === next) return;
-
-      if (transitionTimerRef.current != null) {
-        window.clearTimeout(transitionTimerRef.current);
-        transitionTimerRef.current = null;
-      }
-
-      pendingTransitionRef.current = next;
-      if (!next) return;
-
-      transitionTimerRef.current = window.setTimeout(() => {
-        transitionTimerRef.current = null;
-        if (pendingTransitionRef.current !== next) return;
-        applyTransition(next);
-      }, COLLAPSE_EXPAND_HOLD_MS);
-    },
-    [applyTransition],
-  );
-
   // Persist size changes (best-effort).
   useEffect(() => {
     try {
@@ -237,16 +114,9 @@ export function useResizableComposer({
     const onResize = () => {
       const bounds = getBounds();
       setSize((prev) => {
-        const nextWrapperHeightPx =
-          prev.wrapperHeightPx == null
-            ? null
-            : clamp(
-                prev.wrapperHeightPx,
-                bounds.minWrapperHeightPx,
-                bounds.maxWrapperHeightPx,
-              );
-        if (nextWrapperHeightPx === prev.wrapperHeightPx) return prev;
-        return { ...prev, wrapperHeightPx: nextWrapperHeightPx };
+        if (prev.wrapperHeightPx == null) return prev;
+        const wrapperHeightPx = boundedHeight(prev.wrapperHeightPx, bounds);
+        return wrapperHeightPx === prev.wrapperHeightPx ? prev : { ...prev, wrapperHeightPx };
       });
     };
 
@@ -254,190 +124,163 @@ export function useResizableComposer({
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+  return [size, setSize] as const;
+}
 
-  const currentHeightPx = useCallback(() => {
+function holdFor(drag: Drag, y: number, bounds: Bounds): ResizeHold | null {
+  const distance = drag.originY - y;
+  if (drag.phase === "resizing") {
+    const threshold = bounds.minWrapperHeightPx - COLLAPSE_OVERSHOOT_PX;
+    return drag.height + distance <= threshold ? "collapse" : null;
+  }
+  if (distance < EXPAND_DRAG_THRESHOLD_PX) return null;
+  return drag.phase === "collapsed" ? "expand" : "unlock";
+}
+
+function resizeAt(drag: Drag, y: number, bounds: Bounds): SizeState {
+  return {
+    isCollapsed: false,
+    wrapperHeightPx: boundedHeight(drag.height + drag.originY - y, bounds),
+  };
+}
+
+function finishHold(drag: Drag, action: ResizeHold, y: number, setSize: SetSize) {
+  const bounds = getBounds();
+  if (action === "unlock") {
+    drag.phase = "resizing";
+    setSize(resizeAt(drag, y, bounds));
+    return;
+  }
+
+  // The next gesture in this drag starts where the held transition completed.
+  drag.originY = y;
+  drag.height = bounds.minWrapperHeightPx;
+  if (action === "collapse") {
+    drag.phase = "collapsed";
+    setSize((prev) => ({ ...prev, isCollapsed: true }));
+  } else {
+    drag.phase = "expanding";
+    setSize({ wrapperHeightPx: drag.height, isCollapsed: false });
+  }
+}
+
+/** Only one hold can be pending. Continued movement past the threshold
+ * updates the position used by the timer without restarting its clock. */
+function createResizeGesture(drag: Drag, setSize: SetSize) {
+  let timer: number | undefined;
+  let pending: ResizeHold | null = null;
+  let latestY = drag.originY;
+
+  function cancel() {
+    if (timer !== undefined) window.clearTimeout(timer);
+    timer = undefined;
+    pending = null;
+  }
+
+  function move(y: number) {
+    latestY = y;
     const bounds = getBounds();
-    const measured = editableRef.current?.getBoundingClientRect().height;
-    return sizeRef.current.wrapperHeightPx ?? Math.round(measured ?? bounds.minWrapperHeightPx);
-  }, [editableRef]);
-
-  const nudge = useCallback(
-    (delta: { wrapperHeightPx?: number }) => {
-      const bounds = getBounds();
-      const currentHeight = currentHeightPx();
-
-      if (sizeRef.current.isCollapsed) {
-        if ((delta.wrapperHeightPx ?? 0) <= 0) return;
-        const baseHeight = clamp(
-          currentHeight,
-          bounds.minWrapperHeightPx,
-          bounds.maxWrapperHeightPx,
-        );
-        const nextHeight = clamp(
-          Math.round(baseHeight + (delta.wrapperHeightPx ?? 0)),
-          bounds.minWrapperHeightPx,
-          bounds.maxWrapperHeightPx,
-        );
-        setSize({ wrapperHeightPx: nextHeight, isCollapsed: false });
-        return;
+    const hold = holdFor(drag, y, bounds);
+    if (hold !== pending) {
+      cancel();
+      pending = hold;
+      if (hold) {
+        const delay = hold === "unlock" ? EXPAND_RESIZE_HOLD_MS : COLLAPSE_EXPAND_HOLD_MS;
+        timer = window.setTimeout(() => {
+          pending = null;
+          timer = undefined;
+          finishHold(drag, hold, latestY, setSize);
+        }, delay);
       }
+    }
+    if (drag.phase === "resizing" && !hold) setSize(resizeAt(drag, y, bounds));
+  }
 
-      const nextHeight =
-        delta.wrapperHeightPx == null
-          ? currentHeight
-          : clamp(
-              Math.round(currentHeight + delta.wrapperHeightPx),
-              bounds.minWrapperHeightPx,
-              bounds.maxWrapperHeightPx,
-            );
+  return { move, cancel };
+}
 
-      if (
-        delta.wrapperHeightPx != null &&
-        delta.wrapperHeightPx < 0 &&
-        currentHeight <= bounds.minWrapperHeightPx
-      ) {
-        setSize((prev) => ({ ...prev, isCollapsed: true }));
-        return;
-      }
+/** Listen only during an active drag and release its styles and timer together. */
+function trackPointer(
+  id: number,
+  gesture: ReturnType<typeof createResizeGesture>,
+  onEnd: () => void,
+) {
+  const style = document.body.style;
+  const { userSelect, cursor } = style;
+  style.userSelect = "none";
+  style.cursor = "ns-resize";
 
-      setSize((prev) => ({
-        ...prev,
-        isCollapsed: false,
-        wrapperHeightPx: delta.wrapperHeightPx == null ? prev.wrapperHeightPx : nextHeight,
-      }));
+  function move(event: PointerEvent) {
+    if (event.pointerId !== id) return;
+    event.preventDefault();
+    gesture.move(event.clientY);
+  }
+
+  function end(event: PointerEvent) {
+    if (event.pointerId === id) stop();
+  }
+
+  function stop() {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", end);
+    window.removeEventListener("pointercancel", end);
+    window.removeEventListener("blur", stop);
+    gesture.cancel();
+    style.userSelect = userSelect;
+    style.cursor = cursor;
+    onEnd();
+  }
+
+  window.addEventListener("pointermove", move, { passive: false });
+  window.addEventListener("pointerup", end);
+  window.addEventListener("pointercancel", end);
+  window.addEventListener("blur", stop);
+  return stop;
+}
+
+export function useResizableComposer({
+  editableRef,
+}: {
+  editableRef: React.RefObject<HTMLElement | null>;
+}): {
+  isResizing: boolean;
+  isCollapsed: boolean;
+  /** Explicit editable-area height; null = auto-grow layout. */
+  manualHeightPx: number | null;
+  getHandleProps: () => ComponentPropsWithoutRef<"div">;
+  nudge: (delta: { wrapperHeightPx?: number }) => void;
+} {
+  const [size, setSize] = usePersistedSize();
+  const [isResizing, setIsResizing] = useState(false);
+  const stopDrag = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => { stopDrag.current?.(); }, []);
+
+  const nudge = useCallback(({ wrapperHeightPx }: { wrapperHeightPx?: number }) => {
+    if (wrapperHeightPx === undefined) return;
+    const bounds = getBounds();
+    const measured = editableRef.current?.getBoundingClientRect().height ?? bounds.minWrapperHeightPx;
+    setSize((prev) => nextNudge(prev, wrapperHeightPx, measured, bounds));
+  }, [editableRef, setSize]);
+
+  const getHandleProps = useCallback((): ComponentPropsWithoutRef<"div"> => ({
+    onPointerDown: (event: ReactPointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (stopDrag.current) return;
+      const measured = editableRef.current?.getBoundingClientRect().height;
+      const drag: Drag = {
+        originY: event.clientY,
+        height: size.wrapperHeightPx ?? (measured ? Math.round(measured) : getBounds().minWrapperHeightPx),
+        phase: size.isCollapsed ? "collapsed" : "resizing",
+      };
+      const gesture = createResizeGesture(drag, setSize);
+      stopDrag.current = trackPointer(event.pointerId, gesture, () => {
+        stopDrag.current = null;
+        setIsResizing(false);
+      });
+      setIsResizing(true);
     },
-    [currentHeightPx],
-  );
-
-  const stopResize = useCallback(() => {
-    const start = startRef.current;
-    if (!start) return;
-
-    document.body.style.userSelect = start.prevUserSelect;
-    document.body.style.cursor = start.prevCursor;
-
-    clearPendingTransition();
-    clearPendingExpandResizeUnlock();
-    latestPointerYRef.current = null;
-    startRef.current = null;
-    setIsResizing(false);
-  }, [clearPendingExpandResizeUnlock, clearPendingTransition]);
-
-  useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      const start = startRef.current;
-      if (!start) return;
-      e.preventDefault();
-      const dy = e.clientY - start.startY;
-      latestPointerYRef.current = e.clientY;
-
-      if (start.startCollapsed) {
-        const shouldExpand = dy <= -EXPAND_DRAG_THRESHOLD_PX;
-        if (!shouldExpand) {
-          scheduleTransition(null);
-          setSize((prev) => (prev.isCollapsed ? prev : { ...prev, isCollapsed: true }));
-          return;
-        }
-        scheduleTransition("expand");
-        return;
-      }
-
-      if (!start.expandResizeUnlocked) {
-        const shouldUnlockResize = dy <= -EXPAND_DRAG_THRESHOLD_PX;
-        if (shouldUnlockResize) {
-          scheduleExpandResizeUnlock();
-        } else {
-          clearPendingExpandResizeUnlock();
-        }
-
-        setSize({
-          wrapperHeightPx: start.bounds.minWrapperHeightPx,
-          isCollapsed: false,
-        });
-        return;
-      }
-
-      const rawHeight = start.startWrapperHeightPx - dy;
-      const shouldCollapse = rawHeight <= start.bounds.minWrapperHeightPx - COLLAPSE_OVERSHOOT_PX;
-
-      if (shouldCollapse) {
-        clearPendingExpandResizeUnlock();
-        scheduleTransition("collapse");
-        return;
-      }
-
-      scheduleTransition(null);
-      clearPendingExpandResizeUnlock();
-      const { wrapperHeightPx } = computeResize(
-        {
-          startY: start.startY,
-          startWrapperHeightPx: start.startWrapperHeightPx,
-        },
-        { y: e.clientY },
-        start.bounds,
-      );
-
-      setSize({ wrapperHeightPx, isCollapsed: false });
-    };
-
-    const onUp = () => stopResize();
-    const onCancel = () => stopResize();
-
-    window.addEventListener("pointermove", onMove, { passive: false });
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onCancel);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onCancel);
-    };
-  }, [clearPendingExpandResizeUnlock, scheduleExpandResizeUnlock, scheduleTransition, stopResize]);
-
-  useEffect(() => {
-    return () => {
-      // Mid-drag unmount: stopResize restores the body userSelect/cursor
-      // captured in onPointerDown (no-op when no drag is active).
-      stopResize();
-      clearPendingTransition();
-      clearPendingExpandResizeUnlock();
-    };
-  }, [clearPendingExpandResizeUnlock, clearPendingTransition, stopResize]);
-
-  const getHandleProps = useCallback((): ComponentPropsWithoutRef<"div"> => {
-    return {
-      onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
-        e.preventDefault();
-        e.stopPropagation();
-
-        const bounds = getBounds();
-        const measured = editableRef.current?.getBoundingClientRect().height;
-        const startWrapperHeightPx =
-          sizeRef.current.wrapperHeightPx ??
-          (measured ? Math.round(measured) : bounds.minWrapperHeightPx);
-
-        const prevUserSelect = document.body.style.userSelect;
-        const prevCursor = document.body.style.cursor;
-
-        document.body.style.userSelect = "none";
-        document.body.style.cursor = "ns-resize";
-        clearPendingTransition();
-        clearPendingExpandResizeUnlock();
-        latestPointerYRef.current = e.clientY;
-
-        startRef.current = {
-          startY: e.clientY,
-          startWrapperHeightPx,
-          bounds,
-          prevUserSelect,
-          prevCursor,
-          startCollapsed: sizeRef.current.isCollapsed,
-          expandResizeUnlocked: !sizeRef.current.isCollapsed,
-        };
-
-        setIsResizing(true);
-      },
-    };
-  }, [clearPendingExpandResizeUnlock, clearPendingTransition, editableRef]);
+  }), [editableRef, size, setSize]);
 
   const manualHeightPx = size.isCollapsed ? null : size.wrapperHeightPx;
 
