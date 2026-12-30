@@ -195,7 +195,7 @@ describe("translatePlugin", () => {
       .translatePlugin({ pluginId: "demo", language: "ru", summary, readme, execution });
     const state = usePluginTranslationStore.getState();
     expect(runTranslationPrompt).toHaveBeenCalledTimes(3);
-    expect(state.errors[pluginJobKey("demo", "ru")]).toEqual({ reason: "unparsable" });
+    expect(state.errors[pluginJobKey("demo", "ru")]).toEqual({ reason: "unparsable", includesReadme: true });
     expect(state.summaries).toEqual({});
     expect(state.readmes).toEqual({});
   });
@@ -257,6 +257,46 @@ describe("translatePlugin", () => {
     expect(state.summaries).toEqual({});
   });
 
+  it("caches a late result without overriding a newer display choice", async () => {
+    let release!: () => void;
+    runTranslationPrompt.mockImplementationOnce((_execution, prompt: string) =>
+      new Promise((resolve) => { release = () => resolve(echoTranslation(prompt)); }),
+    );
+    const store = usePluginTranslationStore.getState();
+    const pending = store.translatePlugin({ pluginId: "demo", language: "ru", summary, readme: null, execution });
+    store.setDisplayLanguage("en");
+    release();
+    await pending;
+    const state = usePluginTranslationStore.getState();
+    expect(state.summaries[translationKey("demo", "ru")].name).toBe("RU 插件");
+    expect(state.displayLanguage).toBe("en");
+    expect(state.lastLanguage).toBe("en");
+  });
+
+  it("keeps the detail task alive when cancelling a list translation", async () => {
+    let release!: () => void;
+    runTranslationPrompt.mockImplementationOnce((_execution, prompt: string) =>
+      new Promise((resolve) => { release = () => resolve(echoTranslation(prompt)); }),
+    );
+    runTranslationPrompt.mockImplementationOnce((_execution, _prompt, signal: AbortSignal) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new TranslationCancelledError()));
+      }),
+    );
+    const store = usePluginTranslationStore.getState();
+    const detail = store.translatePlugin({ pluginId: "demo", language: "ru", summary, readme: null, execution });
+    const list = store.translateList({ language: "ru", items: [{ pluginId: "other", summary }], execution });
+    store.cancel(listJobKey("ru"));
+    await list;
+    expect(Object.keys(usePluginTranslationStore.getState().jobs)).toEqual([pluginJobKey("demo", "ru")]);
+    release();
+    await detail;
+    const state = usePluginTranslationStore.getState();
+    expect(state.jobs).toEqual({});
+    expect(state.errors).toEqual({});
+    expect(Object.keys(state.summaries)).toEqual([translationKey("demo", "ru")]);
+  });
+
   it("a superseded run cannot overwrite the newer one", async () => {
     let resolveFirst: (text: string) => void = () => {};
     let firstPrompt = "";
@@ -291,6 +331,79 @@ describe("translateList", () => {
     pluginId: `p${i}`,
     summary: { name: `名${i}`, description: `述${i}`, tagline: i === 0 ? "精选" : null, note: null },
   }));
+
+  it.each(["list", "detail"])("a late %s cannot overwrite a newer summary for the same plugin and language", async (older) => {
+    let release!: () => void;
+    runTranslationPrompt.mockImplementationOnce((_execution, prompt: string) =>
+      new Promise((resolve) => { release = () => resolve(echoTranslation(prompt)); }),
+    );
+    const store = usePluginTranslationStore.getState();
+    const list = (name: string) => store.translateList({
+      language: "ru", execution,
+      items: [
+        { pluginId: "demo", summary: { ...summary, name } },
+        { pluginId: "other", summary },
+      ],
+    });
+    const detail = (name: string) => store.translatePlugin({
+      pluginId: "demo", language: "ru", execution, summary: { ...summary, name }, readme: "说明",
+    });
+    const pending = older === "list" ? list("old") : detail("old");
+    await (older === "list" ? detail("new") : list("new"));
+    const key = translationKey("demo", "ru");
+    expect(usePluginTranslationStore.getState().summaries[key].name).toBe("RU new");
+    release();
+    await pending;
+    const state = usePluginTranslationStore.getState();
+    expect(state.summaries[key].name).toBe("RU new");
+    expect(state.summaries[translationKey("other", "ru")].name).toBe("RU 插件");
+    expect(state.readmes[key].text).toBe("RU 说明");
+    expect(state.jobs).toEqual({});
+    expect(state.errors).toEqual({});
+  });
+
+  it("a late batch cannot clear a newer detail error", async () => {
+    let release!: () => void;
+    runTranslationPrompt.mockImplementationOnce((_execution, prompt: string) =>
+      new Promise((resolve) => { release = () => resolve(echoTranslation(prompt)); }),
+    );
+    runTranslationPrompt.mockRejectedValueOnce(new Error("detail failed"));
+    const store = usePluginTranslationStore.getState();
+    const list = store.translateList({ language: "ru", execution, items: [{ pluginId: "demo", summary }] });
+    await store.translatePlugin({ pluginId: "demo", language: "ru", execution, summary, readme: null });
+    release();
+    await list;
+    const state = usePluginTranslationStore.getState();
+    expect(state.errors[pluginJobKey("demo", "ru")]).toMatchObject({ detail: "detail failed" });
+    expect(state.summaries).toEqual({});
+    expect(state.jobs).toEqual({});
+  });
+
+  it.each(["list", "detail"])("keeps a README failure when the %s finishes first", async (first) => {
+    const detailResult = Promise.withResolvers<string>();
+    const listResult = Promise.withResolvers<void>();
+    runTranslationPrompt.mockReturnValueOnce(detailResult.promise);
+    runTranslationPrompt.mockImplementationOnce(async (_execution, prompt: string) => {
+      await listResult.promise;
+      return echoTranslation(prompt);
+    });
+    const store = usePluginTranslationStore.getState();
+    const detail = store.translatePlugin({ pluginId: "demo", language: "ru", execution, summary, readme: "说明" });
+    const list = store.translateList({ language: "ru", execution, items: [{ pluginId: "demo", summary }] });
+    if (first === "list") {
+      listResult.resolve();
+      await list;
+    }
+    detailResult.reject(new Error("README failed"));
+    await detail;
+    listResult.resolve();
+    await list;
+    const state = usePluginTranslationStore.getState();
+    expect(state.summaries[translationKey("demo", "ru")].name).toBe("RU 插件");
+    expect(state.errors[pluginJobKey("demo", "ru")]).toMatchObject({ detail: "README failed" });
+    expect(state.jobs).toEqual({});
+    expect(state.readmes).toEqual({});
+  });
 
   it("translates in batches, keeps featured copy and shows the language", async () => {
     await usePluginTranslationStore.getState().translateList({ language: "ru", items, execution });

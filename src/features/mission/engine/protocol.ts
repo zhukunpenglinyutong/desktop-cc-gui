@@ -5,6 +5,7 @@ import type {
   MissionFlowEdge,
   MissionFlowNode,
   MissionNodeType,
+  MissionForeachConfig,
 } from "../types";
 import type { MissionValidationIssue } from "./validator";
 import { hasBlockingIssues, validateMissionFlow } from "./validator";
@@ -114,8 +115,7 @@ function parseAgentConfig(value: unknown): MissionAgentConfig | null {
   };
 }
 
-function parseNode(value: unknown): MissionFlowNode | null {
-  if (!isRecord(value)) return null;
+function parseNodeBase(value: Record<string, unknown>): MissionFlowNode | null {
   const id = asString(value.id);
   const type = asString(value.type) as MissionNodeType | null;
   const title = asString(value.title);
@@ -123,26 +123,60 @@ function parseNode(value: unknown): MissionFlowNode | null {
   const position = isRecord(value.position)
     ? { x: asNumber(value.position.x, 0), y: asNumber(value.position.y, 0) }
     : { x: 0, y: 0 };
-  const node: MissionFlowNode = {
+  return {
     id,
     type,
     title,
     description: asString(value.description) ?? undefined,
     position,
   };
-  switch (type) {
-    case "input": {
-      const input = isRecord(value.input) ? value.input : null;
-      const capabilityId = input ? asString(input.capabilityId) : null;
-      if (!capabilityId) return null;
-      node.input = { capabilityId, params: asParams(input?.params) };
-      break;
-    }
+}
+
+function parseCapability(value: unknown) {
+  if (!isRecord(value)) return null;
+  const capabilityId = asString(value.capabilityId);
+  return capabilityId ? { capabilityId, params: asParams(value.params) } : null;
+}
+
+function parseForeach(foreach: unknown): MissionForeachConfig | null {
+  if (!isRecord(foreach)) return null;
+  const over = asString(foreach.over);
+  const body = isRecord(foreach.body) ? foreach.body : null;
+  if (!over || !body || !Array.isArray(body.nodes)) return null;
+  const bodyNodes: MissionFlowNode[] = [];
+  for (const child of body.nodes) {
+    const parsed = parseNode(child);
+    if (parsed) bodyNodes.push(parsed);
+  }
+  const bodyEdges: MissionFlowEdge[] = [];
+  if (Array.isArray(body.edges)) {
+    body.edges.forEach((edge, index) => {
+      const parsed = parseEdge(edge, index);
+      if (parsed) bodyEdges.push(parsed);
+    });
+  }
+  return {
+    over,
+    concurrency: asNumber(foreach.concurrency, 5),
+    body: {
+      // 子流程里再出现 foreach 属于超出第一版边界；将被校验拒绝。
+      nodes: bodyNodes,
+      edges: bodyEdges,
+    },
+  };
+}
+
+function parseNode(value: unknown): MissionFlowNode | null {
+  if (!isRecord(value)) return null;
+  const node = parseNodeBase(value);
+  if (!node) return null;
+
+  switch (node.type) {
+    case "input":
     case "tool": {
-      const tool = isRecord(value.tool) ? value.tool : null;
-      const capabilityId = tool ? asString(tool.capabilityId) : null;
-      if (!capabilityId) return null;
-      node.tool = { capabilityId, params: asParams(tool?.params) };
+      const capability = parseCapability(value[node.type]);
+      if (!capability) return null;
+      node[node.type] = capability;
       break;
     }
     case "agent": {
@@ -152,46 +186,21 @@ function parseNode(value: unknown): MissionFlowNode | null {
       break;
     }
     case "human": {
-      const human = isRecord(value.human) ? value.human : null;
-      const ask = human ? asString(human.ask) : null;
+      const ask = isRecord(value.human) && asString(value.human.ask);
       if (!ask) return null;
       node.human = { ask };
       break;
     }
     case "output": {
-      const output = isRecord(value.output) ? value.output : null;
-      const artifact = output ? asString(output.artifact) : null;
+      const artifact = isRecord(value.output) && asString(value.output.artifact);
       if (!artifact) return null;
       node.output = { artifact };
       break;
     }
     case "foreach": {
-      const foreach = isRecord(value.foreach) ? value.foreach : null;
+      const foreach = parseForeach(value.foreach);
       if (!foreach) return null;
-      const over = asString(foreach.over);
-      const body = isRecord(foreach.body) ? foreach.body : null;
-      if (!over || !body || !Array.isArray(body.nodes)) return null;
-      const bodyNodes: MissionFlowNode[] = [];
-      for (const child of body.nodes) {
-        const parsed = parseNode(child);
-        if (parsed) bodyNodes.push(parsed);
-      }
-      const bodyEdges: MissionFlowEdge[] = [];
-      if (Array.isArray(body.edges)) {
-        body.edges.forEach((edge, index) => {
-          const parsed = parseEdge(edge, index);
-          if (parsed) bodyEdges.push(parsed);
-        });
-      }
-      node.foreach = {
-        over,
-        concurrency: asNumber(foreach.concurrency, 5),
-        body: {
-          // 子流程里再出现 foreach 属于超出第一版边界；将被校验拒绝。
-          nodes: bodyNodes,
-          edges: bodyEdges,
-        },
-      };
+      node.foreach = foreach;
       break;
     }
   }

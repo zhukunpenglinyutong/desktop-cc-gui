@@ -18,17 +18,7 @@ import { pickDirectory } from "@/lib/platform";
 import type { SkillTargetId, SkillTargetInfo } from "./types";
 import { defaultTargets, relativeToRoot } from "./utils";
 
-export function SkillImportDialog({
-  targets,
-  busy,
-  onClose,
-  onImport,
-}: {
-  targets: SkillTargetInfo[];
-  busy: boolean;
-  onClose: () => void;
-  onImport: (directory: string, engineTargets: SkillTargetId[]) => void;
-}) {
+function useImportSelection(targets: SkillTargetInfo[]) {
   const { t } = useTranslation();
   // Installed CLI first: importing into an engine that is not installed would
   // write a copy nothing reads. A target that still holds a copy stays
@@ -67,6 +57,23 @@ export function SkillImportDialog({
         : previous.filter((target) => target !== id),
     );
   };
+
+  return { offeredList, directory, setDirectory, selected, selectedSet, pickerError, pick, toggleTarget };
+}
+
+export function SkillImportDialog({
+  targets,
+  busy,
+  onClose,
+  onImport,
+}: {
+  targets: SkillTargetInfo[];
+  busy: boolean;
+  onClose: () => void;
+  onImport: (directory: string, engineTargets: SkillTargetId[]) => void;
+}) {
+  const { t } = useTranslation();
+  const { offeredList, directory, setDirectory, selected, selectedSet, pickerError, pick, toggleTarget } = useImportSelection(targets);
 
   const trimmed = directory.trim();
   const canImport = trimmed.length > 0 && selected.length > 0 && !busy;

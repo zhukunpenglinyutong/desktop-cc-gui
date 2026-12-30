@@ -78,22 +78,7 @@ export function PickerOption({
   );
 }
 
-export function ComposerPickerMenu<T>({
-  left,
-  width,
-  ariaLabel,
-  scope,
-  loading,
-  loadingText,
-  emptyText,
-  items,
-  rowKey,
-  renderRow,
-  groupHeaderAt,
-  onSelect,
-  onClose,
-  menuRef,
-}: {
+interface MenuProps<T> {
   /** Horizontal offset (px) of the trigger caret inside the composer wrapper. */
   left: number;
   /** Literal Tailwind width class — the scanner never sees interpolation. */
@@ -121,7 +106,9 @@ export function ComposerPickerMenu<T>({
   onSelect: (item: T) => void;
   onClose: () => void;
   menuRef?: MutableRefObject<ComposerPickerMenuHandle | null>;
-}) {
+}
+
+function useMenuCursor<T>({ scope, items, onClose, onSelect, menuRef }: MenuProps<T>) {
   const [activeIndex, setActiveIndex] = useState(0);
   // New scope (query/root) → highlight the top match again: render-time
   // adjustment via prev-prop comparison instead of a cascading effect.
@@ -131,14 +118,6 @@ export function ComposerPickerMenu<T>({
     setActiveIndex(0);
   }
   const active = items.length > 0 ? Math.min(activeIndex, items.length - 1) : -1;
-
-  // Keep the highlighted row in view while arrowing.
-  const listRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    listRef.current
-      ?.querySelector('[data-active="true"]')
-      ?.scrollIntoView({ block: "nearest" });
-  }, [active, items]);
 
   const handleKey = useCallback(
     (key: string): boolean => {
@@ -181,6 +160,53 @@ export function ComposerPickerMenu<T>({
     };
   }, [menuRef, handleKey]);
 
+  return { active, setActiveIndex };
+}
+
+function useActiveRow<T>(active: number, items: T[]) {
+  // Keep the highlighted row in view while arrowing.
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    listRef.current
+      ?.querySelector('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [active, items]);
+  return listRef;
+}
+
+function PickerRows<T>({
+  menu,
+  active,
+  onHover,
+}: {
+  menu: MenuProps<T>;
+  active: number;
+  onHover: (index: number) => void;
+}) {
+  const { loading, loadingText, emptyText, items, rowKey, renderRow, onSelect, groupHeaderAt } = menu;
+  if (loading || items.length === 0) {
+    return (
+      <div className="p-2 text-body-regular text-text-tertiary select-none">
+        {loading ? loadingText : emptyText}
+      </div>
+    );
+  }
+  return items.map((item, i) => {
+    const row = renderRow(item, i, i === active, { onSelect, onHover });
+    if (!groupHeaderAt) return <Fragment key={rowKey(item)}>{row}</Fragment>;
+    return (
+      <div key={rowKey(item)}>
+        {groupHeaderAt(item, i, items)}
+        {row}
+      </div>
+    );
+  });
+}
+
+export function ComposerPickerMenu<T>(props: MenuProps<T>) {
+  const { left, width, ariaLabel } = props;
+  const { active, setActiveIndex } = useMenuCursor(props);
+  const listRef = useActiveRow(active, props.items);
   return (
     <div
       role="listbox"
@@ -192,29 +218,7 @@ export function ComposerPickerMenu<T>({
       style={{ left }}
     >
       <div ref={listRef} className={cx(MENU_ITEMS_CONTAINER, "max-h-[300px] overflow-y-auto")}>
-        {loading ? (
-          <div className="p-2 text-body-regular text-text-tertiary select-none">
-            {loadingText}
-          </div>
-        ) : items.length === 0 ? (
-          <div className="p-2 text-body-regular text-text-tertiary select-none">
-            {emptyText}
-          </div>
-        ) : (
-          items.map((item, i) => {
-            const row = renderRow(item, i, i === active, {
-              onSelect,
-              onHover: setActiveIndex,
-            });
-            if (!groupHeaderAt) return <Fragment key={rowKey(item)}>{row}</Fragment>;
-            return (
-              <div key={rowKey(item)}>
-                {groupHeaderAt(item, i, items)}
-                {row}
-              </div>
-            );
-          })
-        )}
+        <PickerRows menu={props} active={active} onHover={setActiveIndex} />
       </div>
     </div>
   );

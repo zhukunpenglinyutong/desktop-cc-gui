@@ -31,7 +31,10 @@ pub(super) async fn opencode_catalog(bin: &str) -> (super::EngineCatalog, bool) 
             return (super::EngineCatalog::authoritative(models), true);
         }
     }
-    (super::EngineCatalog::authoritative(fallback_models()), false)
+    (
+        super::EngineCatalog::authoritative(fallback_models()),
+        false,
+    )
 }
 
 /// `opencode models` prints one `provider/model` id per line (plus ANSI
@@ -72,20 +75,22 @@ fn strip_ansi_codes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if let Some('[') = chars.peek().copied() {
-                let _ = chars.next();
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
-                    }
-                }
-                continue;
-            }
+        if ch == '\u{1b}' && chars.next_if_eq(&'[').is_some() {
+            consume_csi(&mut chars);
+            continue;
         }
         out.push(ch);
     }
     out
+}
+
+fn consume_csi(chars: &mut impl Iterator<Item = char>) {
+    // CSI final bytes include punctuation. An incomplete sequence ends at EOF.
+    for c in chars {
+        if ('@'..='~').contains(&c) {
+            break;
+        }
+    }
 }
 
 fn format_model_name(provider: &str, model_id: &str) -> String {
@@ -137,6 +142,12 @@ fn fallback_models() -> Vec<EngineModel> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ansi_consumes_only_csi_and_stops_at_punctuation() {
+        assert_eq!(strip_ansi_codes(" x\x1b[2~中文\x1b! "), " x中文\x1b! ");
+        assert_eq!(strip_ansi_codes("done\x1b[0;"), "done");
+        assert_eq!(strip_ansi_codes("ok\x1b"), "ok\x1b");
+    }
     #[test]
     fn parses_ids_through_ansi_and_chatter() {
         let stdout = "\

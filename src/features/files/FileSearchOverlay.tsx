@@ -17,36 +17,24 @@ import { joinPath, useFilesStore } from "./store";
 
 const INPUT_ID = "file-search-input";
 
-/**
- * Workspace file search scoped to one folder, opened from the tree's
- * right-click menu. Shares the @-mention index cache for the active
- * workspace root (no extra walk), and exists only while `searchRoot` is set
- * — see FilesPanel. Escape closes; the input keeps focus, so the pointer and
- * the keyboard both work without a focus dance.
- */
-export function FileSearchOverlay({ searchRoot }: { searchRoot: string }) {
-  const { t } = useTranslation();
+function useFileSearchItems(searchRoot: string, query: string) {
   const root = useFilesStore((s) => s.root);
-  const closeSearch = useFilesStore((s) => s.closeSearch);
   const index = useMentionIndexStore((s) => (root ? s.byRoot[root] : undefined));
   useEffect(() => {
     if (root) useMentionIndexStore.getState().ensure(root);
   }, [root]);
 
-  const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
-
-  // The overlay mounts per open, so this focuses the input exactly then.
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
-
   const items = useMemo(
     () => searchEntries(index?.entries ?? [], root, searchRoot, query),
     [index, root, searchRoot, query],
   );
+  return { root, items };
+}
+
+function useFileSearchNavigation(root: string, items: MentionEntry[]) {
+  const closeSearch = useFilesStore((s) => s.closeSearch);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
 
   // The match list can shrink under the cursor; clamp the active row.
   const active = items.length > 0 ? Math.min(activeIndex, items.length - 1) : -1;
@@ -101,6 +89,68 @@ export function FileSearchOverlay({ searchRoot }: { searchRoot: string }) {
       ?.scrollIntoView({ block: "nearest" });
   }, [active, items]);
 
+  return { active, activate, setActiveIndex, listRef };
+}
+
+function FileSearchResult({ entry, active, onHover, activate }: {
+  entry: MentionEntry;
+  active: boolean;
+  onHover: () => void;
+  activate: (entry: MentionEntry) => void;
+}) {
+  // Containing folder ("" for workspace-root entries), same split
+  // the @-mention rows use.
+  const dir = entry.rel.slice(0, entry.rel.length - entry.name.length);
+  return (
+    <div
+      role="option"
+      aria-selected={active}
+      data-active={active || undefined}
+      tabIndex={-1}
+      title={entry.rel}
+      // Keep focus in the input so typing never stops: the click
+      // still activates the row below.
+      onMouseDown={(e) => e.preventDefault()}
+      onMouseMove={() => {
+        if (!active) onHover();
+      }}
+      onClick={() => activate(entry)}
+      className={cx(MENU_ITEM, "cursor-pointer", active && MENU_ITEM_ACTIVE)}
+    >
+      <span
+        aria-hidden
+        className="flex size-4 shrink-0 items-center justify-center text-foreground-icon-secondary [&>svg]:size-4"
+        dangerouslySetInnerHTML={{
+          __html: getFileTreeIconSvg(entry.name, entry.isDir),
+        }}
+      />
+      <span className="shrink-0 text-body-regular text-text-primary">{entry.name}</span>
+      {dir ? (
+        <span className="truncate text-body-regular text-text-tertiary">{dir}</span>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * Workspace file search scoped to one folder, opened from the tree's
+ * right-click menu. Shares the @-mention index cache for the active
+ * workspace root (no extra walk), and exists only while `searchRoot` is set
+ * — see FilesPanel. Escape closes; the input keeps focus, so the pointer and
+ * the keyboard both work without a focus dance.
+ */
+export function FileSearchOverlay({ searchRoot }: { searchRoot: string }) {
+  const { t } = useTranslation();
+  const [query, setQuery] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const { root, items } = useFileSearchItems(searchRoot, query);
+  const { active, activate, setActiveIndex, listRef } = useFileSearchNavigation(root, items);
+
+  // The overlay mounts per open, so this focuses the input exactly then.
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
+
   return (
     <div className="absolute inset-0 z-20 flex min-h-0 flex-col bg-background-primary-default">
       <div className="flex items-center gap-2 border-b border-separator-border px-3">
@@ -138,41 +188,15 @@ export function FileSearchOverlay({ searchRoot }: { searchRoot: string }) {
             </div>
           ) : null
         ) : (
-          items.map((entry, i) => {
-            // Containing folder ("" for workspace-root entries), same split
-            // the @-mention rows use.
-            const dir = entry.rel.slice(0, entry.rel.length - entry.name.length);
-            return (
-              <div
-                key={entry.rel}
-                role="option"
-                aria-selected={i === active}
-                data-active={i === active || undefined}
-                tabIndex={-1}
-                title={entry.rel}
-                // Keep focus in the input so typing never stops: the click
-                // still activates the row below.
-                onMouseDown={(e) => e.preventDefault()}
-                onMouseMove={() => {
-                  if (i !== active) setActiveIndex(i);
-                }}
-                onClick={() => activate(entry)}
-                className={cx(MENU_ITEM, "cursor-pointer", i === active && MENU_ITEM_ACTIVE)}
-              >
-                <span
-                  aria-hidden
-                  className="flex size-4 shrink-0 items-center justify-center text-foreground-icon-secondary [&>svg]:size-4"
-                  dangerouslySetInnerHTML={{
-                    __html: getFileTreeIconSvg(entry.name, entry.isDir),
-                  }}
-                />
-                <span className="shrink-0 text-body-regular text-text-primary">{entry.name}</span>
-                {dir ? (
-                  <span className="truncate text-body-regular text-text-tertiary">{dir}</span>
-                ) : null}
-              </div>
-            );
-          })
+          items.map((entry, i) => (
+            <FileSearchResult
+              key={entry.rel}
+              entry={entry}
+              active={i === active}
+              onHover={() => setActiveIndex(i)}
+              activate={activate}
+            />
+          ))
         )}
       </div>
     </div>

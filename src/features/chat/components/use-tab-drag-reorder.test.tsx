@@ -98,6 +98,21 @@ describe("useTabDragReorder", () => {
     expect(onReorder).toHaveBeenCalledWith("claude/a", "claude/b", true);
   });
 
+  it("clears a cancelled drag without committing it to the tab order", async () => {
+    const onReorder = vi.fn();
+    const [tabA, tabB] = await render({ onReorder });
+    document.elementFromPoint = () => tabB;
+    await down(tabA);
+    await act(async () => pointer("pointermove", 150, 16));
+    await act(async () => pointer("pointercancel", 150, 16));
+    await act(async () => pointer("pointerup", 150, 16));
+    expect(onReorder).not.toHaveBeenCalled();
+    await down(tabA);
+    await act(async () => pointer("pointermove", 150, 16));
+    await act(async () => pointer("pointerup", 150, 16));
+    expect(onReorder).toHaveBeenCalledTimes(1);
+  });
+
   it("hands a drag that leaves the strip downward to the split layer", async () => {
     const onReorder = vi.fn();
     const onDragOut = vi.fn().mockReturnValue(true);

@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
 import { check } from "@tauri-apps/plugin-updater";
 import type { DownloadEvent, Update } from "@tauri-apps/plugin-updater";
@@ -77,12 +77,25 @@ interface LatestReleaseInfo {
   pubDate?: string | null;
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  message: string,
+  onLate?: (value: T) => void,
+): Promise<T> {
+  let expired = false;
   const { promise: result, resolve, reject } = Promise.withResolvers<T>();
-  const timer = setTimeout(() => reject(new Error(message)), ms);
+  const timer = setTimeout(() => {
+    expired = true;
+    reject(new Error(message));
+  }, ms);
   promise.then(
     (value) => {
       clearTimeout(timer);
+      if (expired) {
+        onLate?.(value);
+        return;
+      }
       resolve(value);
     },
     (error) => {
@@ -106,112 +119,132 @@ async function closeUpdateHandle(update: Update | null) {
   }
 }
 
+type SetUpdate = StoreApi<UpdateStore>["setState"];
+
+function isUpdating(stage: UpdateStage) {
+  return stage === "downloading" || stage === "installing" || stage === "restarting";
+}
+
+async function applyNoUpdate(
+  set: SetUpdate,
+  isStale: () => boolean,
+  interactive: boolean,
+  sameVersion: Update | null,
+) {
+  const current = pendingUpdate;
+  pendingUpdate = null;
+  if (current !== sameVersion) await closeUpdateHandle(current);
+  if (isStale()) return;
+  if (!interactive) {
+    set({ stage: "idle", version: undefined });
+    return;
+  }
+
+  // The result stays visible until the next check — a "latest" message
+  // that vanishes after two seconds reads as "no feedback at all".
+  let latestVersion = sameVersion?.version.trim().replace(/^v/i, "");
+  let latestPubDate = sameVersion?.date ?? undefined;
+  if (!latestVersion) {
+    // check() hands back null when already current, so the manifest's
+    // version/date need a separate probe for the feedback line. Failing
+    // that, the bare "up to date" message still shows.
+    try {
+      const info = await withTimeout(
+        invoke<LatestReleaseInfo>("fetch_latest_release_info"),
+        CHECK_TIMEOUT_MS,
+        "latest release info timed out",
+      );
+      latestVersion = info.version.trim().replace(/^v/i, "");
+      latestPubDate = info.pubDate ?? undefined;
+    } catch (error) {
+      console.warn("[updater] latest release info fetch failed", error);
+    }
+  }
+  if (isStale()) return;
+  set({ stage: "latest", version: undefined, latestVersion, latestPubDate, error: undefined });
+}
+
+async function checkForUpdates(set: SetUpdate, interactive: boolean) {
+  // The LAN web-access frontend has no native shell to update; the desktop
+  // host serves it, so update checks are meaningless there.
+  if (isWeb) return;
+
+  const requestId = ++checkRequestId;
+  const isStale = () => checkRequestId !== requestId;
+
+  let update: Update | null = null;
+  let handedOff = false;
+  try {
+    set({ stage: "checking", error: undefined });
+    update = await withTimeout(check(), CHECK_TIMEOUT_MS, "update check timed out", closeUpdateHandle);
+    if (isStale()) return;
+
+    if (!update) {
+      await applyNoUpdate(set, isStale, interactive, null);
+      return;
+    }
+
+    // The endpoint can momentarily point at the running release right after
+    // publishing; don't nag the user to "update" to their own version.
+    // Both sides normalized: the endpoint tags versions "v1.0.0".
+    const currentVersion = (await getAppVersion())?.trim().replace(/^v/i, "") ?? null;
+    if (isStale()) return;
+    if (currentVersion && update.version.trim().replace(/^v/i, "") === currentVersion) {
+      await applyNoUpdate(set, isStale, interactive, update);
+      return;
+    }
+
+    const previous = pendingUpdate;
+    pendingUpdate = update;
+    handedOff = true;
+    if (previous && previous !== update) void closeUpdateHandle(previous);
+
+    set({
+      stage: "available",
+      version: update.version,
+      notesRelease: { version: update.version, date: update.date, body: update.body },
+      latestVersion: undefined,
+      latestPubDate: undefined,
+    });
+    // 发现新版本 → 把更新说明开成中心页签（浮层提示照旧；关掉提示只收起
+    // 提示本身，页签是用户可以自己关的面）。
+    if (!isStale()) useReleaseNotesTabStore.getState().openTab();
+  } catch (error) {
+    if (isStale()) return;
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn("[updater] check failed", message);
+    set(
+      interactive
+        ? { stage: "error", error: message }
+        : { stage: "idle" },
+    );
+  } finally {
+    if (!handedOff && update && update !== pendingUpdate) await closeUpdateHandle(update);
+  }
+}
+
 export const useUpdateStore = create<UpdateStore>((set, get) => ({
   stage: "idle",
   downloadedBytes: 0,
 
   checkForUpdates: async (options) => {
-    // The LAN web-access frontend has no native shell to update; the desktop
-    // host serves it, so update checks are meaningless there.
-    if (isWeb) return;
-
-    const requestId = ++checkRequestId;
-    const isStale = () => checkRequestId !== requestId;
-
-    const applyNoUpdate = async (sameVersion: Update | null) => {
-      const current = pendingUpdate;
-      pendingUpdate = null;
-      await closeUpdateHandle(current);
-
-      if (!options?.interactive) {
-        set({ stage: "idle" });
-        return;
-      }
-
-      // The result stays visible until the next check — a "latest" message
-      // that vanishes after two seconds reads as "no feedback at all".
-      let latestVersion = sameVersion?.version.trim().replace(/^v/i, "");
-      let latestPubDate = sameVersion?.date ?? undefined;
-      if (!latestVersion) {
-        // check() hands back null when already current, so the manifest's
-        // version/date need a separate probe for the feedback line. Failing
-        // that, the bare "up to date" message still shows.
-        try {
-          const info = await withTimeout(
-            invoke<LatestReleaseInfo>("fetch_latest_release_info"),
-            CHECK_TIMEOUT_MS,
-            "latest release info timed out",
-          );
-          latestVersion = info.version.trim().replace(/^v/i, "");
-          latestPubDate = info.pubDate ?? undefined;
-        } catch (error) {
-          console.warn("[updater] latest release info fetch failed", error);
-        }
-      }
-      if (isStale()) return;
-      set({ stage: "latest", latestVersion, latestPubDate, error: undefined });
-    };
-
-    let update: Update | null = null;
-    try {
-      set({ stage: "checking", error: undefined });
-      update = await withTimeout(check(), CHECK_TIMEOUT_MS, "update check timed out");
-      if (isStale()) return;
-
-      if (!update) {
-        await applyNoUpdate(null);
-        return;
-      }
-
-      // The endpoint can momentarily point at the running release right after
-      // publishing; don't nag the user to "update" to their own version.
-      // Both sides normalized: the endpoint tags versions "v1.0.0".
-      const currentVersion = (await getAppVersion())?.trim().replace(/^v/i, "") ?? null;
-      if (currentVersion && update.version.trim().replace(/^v/i, "") === currentVersion) {
-        await applyNoUpdate(update);
-        return;
-      }
-
-      const previous = pendingUpdate;
-      pendingUpdate = update;
-      if (previous && previous !== update) void closeUpdateHandle(previous);
-
-      set({
-        stage: "available",
-        version: update.version,
-        notesRelease: { version: update.version, date: update.date, body: update.body },
-        latestVersion: undefined,
-        latestPubDate: undefined,
-      });
-      // 发现新版本 → 把更新说明开成中心页签（浮层提示照旧；关掉提示只收起
-      // 提示本身，页签是用户可以自己关的面）。
-      useReleaseNotesTabStore.getState().openTab();
-    } catch (error) {
-      if (isStale()) return;
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn("[updater] check failed", message);
-      set(
-        options?.interactive
-          ? { stage: "error", error: message }
-          : { stage: "idle" },
-      );
-    } finally {
-      if (update && (isStale() || pendingUpdate !== update)) {
-        await closeUpdateHandle(update);
-      }
-    }
+    if (isUpdating(get().stage)) return;
+    await checkForUpdates(set, options?.interactive ?? false);
   },
 
   startUpdate: async () => {
+    if (isUpdating(get().stage) || get().stage === "checking") return;
     const update = pendingUpdate;
     if (!update) {
       await get().checkForUpdates({ interactive: true });
       return;
     }
+    const attempt = ++checkRequestId;
 
     set({ stage: "downloading", downloadedBytes: 0, totalBytes: undefined, error: undefined });
     try {
       await update.downloadAndInstall((event: DownloadEvent) => {
+        if (attempt !== checkRequestId || get().stage !== "downloading") return;
         if (event.event === "Started") {
           set({ totalBytes: event.data.contentLength, downloadedBytes: 0 });
         } else if (event.event === "Progress") {
@@ -233,6 +266,7 @@ export const useUpdateStore = create<UpdateStore>((set, get) => ({
   },
 
   dismiss: () => {
+    if (isUpdating(get().stage)) return;
     checkRequestId += 1;
     const current = pendingUpdate;
     pendingUpdate = null;

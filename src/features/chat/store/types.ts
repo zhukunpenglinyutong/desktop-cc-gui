@@ -2,6 +2,7 @@ import type { TurnAnchor } from "@/lib/ipc";
 import type { RevertPreview } from "./revert-actions";
 import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
+  CodexForkChannel,
   EngineInfo,
   PlanReview,
   PlanReviewDecision,
@@ -71,6 +72,8 @@ export interface SendOptions {
 export interface ChatStore {
   workspaces: Workspace[];
   sessions: SessionMeta[];
+  /** Sources for tabs that outlive their engine's visibility in the sidebar. */
+  hiddenRemoteSessions: SessionMeta[];
   /** Persisted archive identities mirrored from the backend. Engine events
    * consult this map so a late event cannot reinsert an archived row. */
   archivedSessionKeys: Record<string, true>;
@@ -209,6 +212,7 @@ export interface ChatStore {
     sessionId: string,
     workspacePath: string,
     anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
+    codexChannel?: CodexForkChannel,
   ) => Promise<void>;
   revertTurn: (
     engine: string, sessionId: string, workspacePath: string,
@@ -365,7 +369,7 @@ export interface ChatStore {
   /** Stop the running turn (default: the active session). */
   interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
-  deleteSession: (engine: string, sessionId: string) => Promise<void>;
+  deleteSession: (engine: string, sessionId: string, confirmed?: SessionMeta) => Promise<void>;
   pinSession: (
     engine: string,
     sessionId: string,

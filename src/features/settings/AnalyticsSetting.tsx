@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { queueSettingsEdit } from "./settings-write";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/base/switch/switch";
 import {
@@ -17,13 +18,15 @@ import { isWeb } from "@/lib/platform";
 export function AnalyticsSetting() {
   const { t } = useTranslation();
   const [enabled, setEnabled] = useState<boolean | null>(null);
+  const writing = useRef(false);
+  const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
 
   useEffect(() => {
     if (isWeb) return;
     let alive = true;
-    ipc
-      .analyticsEnabledGet()
+    // Reopening the page must observe the previous instance's pending save.
+    queueSettingsEdit(() => ipc.analyticsEnabledGet())
       .then((value) => {
         if (alive) setEnabled(value);
       })
@@ -38,14 +41,20 @@ export function AnalyticsSetting() {
   if (isWeb) return null;
 
   const change = async (next: boolean) => {
+    if (writing.current || enabled === null) return;
+    writing.current = true;
+    setSaving(true);
     const previous = enabled;
     setEnabled(next);
     setSaveFailed(false);
     try {
-      await ipc.analyticsEnabledSet(next);
+      await queueSettingsEdit(() => ipc.analyticsEnabledSet(next));
     } catch {
       setEnabled(previous);
       setSaveFailed(true);
+    } finally {
+      writing.current = false;
+      setSaving(false);
     }
   };
 
@@ -61,7 +70,7 @@ export function AnalyticsSetting() {
             size="sm"
             aria-label={t("settings.analyticsToggle")}
             isSelected={enabled ?? true}
-            isDisabled={enabled === null}
+            isDisabled={enabled === null || saving}
             onChange={(next) => void change(next)}
           />
         </SettingsRow>

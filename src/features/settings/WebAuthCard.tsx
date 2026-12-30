@@ -1,4 +1,3 @@
-import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import CircleAlert from "lucide-react/dist/esm/icons/circle-alert";
 import Check from "lucide-react/dist/esm/icons/check";
@@ -14,6 +13,49 @@ import {
 import { ipc } from "@/lib/ipc";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
+import { queueSettingsEdit } from "./settings-write";
+import { saveAccessSettings, useAccessSnapshot, useAccessTask } from "./useWebAccessTask";
+
+// The server also rotates after pairing or on a timer. Read the switch
+// and its code together so that newer events supersede outstanding reads.
+async function readAuth() {
+  const settings = await ipc.refreshAppSettings();
+  return {
+    enabled: settings.webAuthEnabled ?? false,
+    key: settings.webAuthKey ?? "",
+  };
+}
+
+function usePairing() {
+  const auth = useAccessSnapshot<Awaited<ReturnType<typeof readAuth>> | null>(null, readAuth);
+  const task = useAccessTask();
+  useTauriEvent(() => listenSettingsChanged(auth.refresh));
+
+  // The backend owns the one-time code, including its initial creation.
+  const setAuth = (enabled: boolean) => task.run(async () => {
+    const saved = await saveAccessSettings({
+      webAuthEnabled: enabled,
+    }, () => task.mounted.current);
+    if (!saved || !task.mounted.current) return;
+    auth.publish({ enabled, key: "" });
+    await auth.refresh();
+  });
+
+  const rotateKey = () => task.run(async () => {
+    await queueSettingsEdit(() => ipc.rotateWebPairKey());
+    // The key may have been rotated again or disabled during the command.
+    await auth.refresh();
+  });
+
+  return {
+    authEnabled: auth.value?.enabled ?? false,
+    authKey: auth.error || task.busy ? "" : auth.value?.key ?? "",
+    authBusy: task.busy || auth.value === null || Boolean(auth.error),
+    error: task.error ?? auth.error,
+    setAuth,
+    rotateKey,
+  };
+}
 
 /**
  * 授权开关 + pairing key. These are settings-level: they belong to the relay,
@@ -22,68 +64,9 @@ import { useTauriEvent } from "@/hooks/use-tauri-event";
  */
 export function WebAuthCard() {
   const { t } = useTranslation();
-  const [authEnabled, setAuthEnabled] = useState(false);
-  const [authKey, setAuthKey] = useState("");
-  const [authBusy, setAuthBusy] = useState(false);
   const { copied, copy } = useCopied();
 
-  /** Re-read the switch and the code from the backend: it rotates the key on
-   *  its own (after a pairing, and on a timer), so the cached copy is exactly
-   *  what must not be trusted here. */
-  const refreshAuth = useCallback(
-    () =>
-      ipc
-        .refreshAppSettings()
-        .then((s) => {
-          setAuthEnabled(s.webAuthEnabled ?? false);
-          setAuthKey(s.webAuthKey ?? "");
-        })
-        .catch(() => {}),
-    [],
-  );
-
-  // The pairing key rotates by itself (after a pairing, and on a timer), so
-  // this card re-reads settings whenever anything writes them.
-  useTauriEvent(() => listenSettingsChanged(refreshAuth));
-  useEffect(() => {
-    void refreshAuth();
-  }, [refreshAuth]);
-
-  /** Turning the switch on drops stored approvals and lets the backend mint
-   *  the key (web_auth_key: null); the code is read back afterwards, so the
-   *  screen always shows the one a phone has to type. */
-  const setAuth = useCallback(
-    async (enabled: boolean) => {
-      setAuthBusy(true);
-      try {
-        const latest = await ipc.getAppSettings();
-        await ipc.updateAppSettings({
-          ...latest,
-          webAuthEnabled: enabled,
-          webAuthKey: null,
-        });
-        await refreshAuth();
-      } finally {
-        setAuthBusy(false);
-      }
-    },
-    [refreshAuth],
-  );
-
-  /** Mint a new pairing key on demand — for the "that key has been seen by
-   *  someone else" moment. The backend rotates it after every pairing and on a
-   *  timer anyway; this just brings that forward. */
-  const rotateKey = useCallback(() => {
-    setAuthBusy(true);
-    void ipc
-      .rotateWebPairKey()
-      .then((key) => {
-        if (key) setAuthKey(key);
-      })
-      .catch(() => {})
-      .finally(() => setAuthBusy(false));
-  }, []);
-
+  const { authEnabled, authKey, authBusy, error, setAuth, rotateKey } = usePairing();
   // The box is always there — with the switch off it shows a dash
   // placeholder so the card keeps its shape and the reader sees that
   // a key exists only while authorization is on. The copy button is
@@ -143,6 +126,7 @@ export function WebAuthCard() {
           </button>
         </div>
       </div>
+      {error && <p role="alert" className="px-3 py-2 text-body-2-regular text-text-error-primary">{error}</p>}
     </SettingsCard>
   );
 }

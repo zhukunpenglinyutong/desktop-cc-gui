@@ -368,6 +368,24 @@ describe("General section rows", () => {
     container.remove();
   });
 
+  it("edits thread count locally, then saves one bounded value per Enter or blur", async () => {
+    const input = row("sidebarThreadLimit").querySelector("input")!;
+    act(() => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "5x1");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(input.value).toBe("51");
+    expect(updateAppSettings).not.toHaveBeenCalled();
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(updateAppSettings).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sidebarThreadLimit: 30 }));
+    await editSize("sidebarThreadLimit", "0");
+    expect(updateAppSettings).toHaveBeenCalledTimes(2);
+    expect(updateAppSettings).toHaveBeenLastCalledWith(expect.objectContaining({ sidebarThreadLimit: 1 }));
+  });
+
   it("independent px sizes and weight persist and restore before paint", async () => {
     await press(row("typographyAdvanced"));
     await editSize("uiFontSize", "18");

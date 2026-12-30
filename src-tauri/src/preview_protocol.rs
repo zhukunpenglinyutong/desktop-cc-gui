@@ -220,42 +220,52 @@ fn resolve_in_root(root: &Path, segments: &[String]) -> Result<PathBuf, StatusCo
     Ok(resolved)
 }
 
+const MIME_TYPES: &[(&str, &str)] = &[
+    ("html", "text/html"),
+    ("htm", "text/html"),
+    ("xhtml", "application/xhtml+xml"),
+    ("css", "text/css"),
+    ("js", "text/javascript"),
+    ("mjs", "text/javascript"),
+    ("cjs", "text/javascript"),
+    ("json", "application/json"),
+    ("map", "application/json"),
+    ("svg", "image/svg+xml"),
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("avif", "image/avif"),
+    ("bmp", "image/bmp"),
+    ("ico", "image/x-icon"),
+    ("woff", "font/woff"),
+    ("woff2", "font/woff2"),
+    ("ttf", "font/ttf"),
+    ("otf", "font/otf"),
+    ("mp4", "video/mp4"),
+    ("webm", "video/webm"),
+    ("mp3", "audio/mpeg"),
+    ("wav", "audio/wav"),
+    ("ogg", "audio/ogg"),
+    ("txt", "text/plain"),
+    ("md", "text/plain"),
+    ("csv", "text/csv"),
+    ("xml", "application/xml"),
+    ("wasm", "application/wasm"),
+];
+
 /// By extension only. Anything unlisted is `application/octet-stream`: a
 /// `.log` or extension-less file must never be served as `text/html`.
 fn mime_for(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
-        Some("html" | "htm") => "text/html",
-        Some("xhtml") => "application/xhtml+xml",
-        Some("css") => "text/css",
-        Some("js" | "mjs" | "cjs") => "text/javascript",
-        Some("json" | "map") => "application/json",
-        Some("svg") => "image/svg+xml",
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        Some("avif") => "image/avif",
-        Some("bmp") => "image/bmp",
-        Some("ico") => "image/x-icon",
-        Some("woff") => "font/woff",
-        Some("woff2") => "font/woff2",
-        Some("ttf") => "font/ttf",
-        Some("otf") => "font/otf",
-        Some("mp4") => "video/mp4",
-        Some("webm") => "video/webm",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("ogg") => "audio/ogg",
-        Some("txt" | "md") => "text/plain",
-        Some("csv") => "text/csv",
-        Some("xml") => "application/xml",
-        Some("wasm") => "application/wasm",
-        _ => "application/octet-stream",
-    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .and_then(|ext| {
+            MIME_TYPES
+                .iter()
+                .find_map(|(known, mime)| ext.eq_ignore_ascii_case(known).then_some(*mime))
+        })
+        .unwrap_or("application/octet-stream")
 }
 
 /// Single-range request (`bytes=0-99`, `bytes=100-`, `bytes=-50`). Multi-range
@@ -413,8 +423,7 @@ mod tests {
     fn encode_segment(segment: &str) -> String {
         let mut out = String::new();
         for byte in segment.bytes() {
-            let safe =
-                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+            let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
             if safe {
                 out.push(byte as char);
             } else {
@@ -438,12 +447,15 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let base = std::env::temp_dir()
-                .join(format!("ccgui preview {tag} {}", uuid::Uuid::new_v4()));
+            let base =
+                std::env::temp_dir().join(format!("ccgui preview {tag} {}", uuid::Uuid::new_v4()));
             let root = base.join("draft dir");
             std::fs::create_dir_all(root.join("assets")).unwrap();
-            std::fs::write(root.join("index.html"), "<link rel=stylesheet href=draft.css>")
-                .unwrap();
+            std::fs::write(
+                root.join("index.html"),
+                "<link rel=stylesheet href=draft.css>",
+            )
+            .unwrap();
             std::fs::write(root.join("draft.css"), ".x{color:red}").unwrap();
             std::fs::write(root.join("assets").join("logo.svg"), "<svg/>").unwrap();
             std::fs::write(root.join("notes.log"), "<script>alert(1)</script>").unwrap();
@@ -544,7 +556,10 @@ mod tests {
     fn never_serves_outside_the_root_or_without_a_known_token() {
         let scratch = Scratch::new("escape");
         // The old URL shape: any absolute path under $HOME.
-        for absolute in ["/Users/u/.codex/auth.json", "/C:/Users/u/.claude/.credentials.json"] {
+        for absolute in [
+            "/Users/u/.codex/auth.json",
+            "/C:/Users/u/.claude/.credentials.json",
+        ] {
             assert_eq!(
                 handle(&get(absolute), scratch.lookup()).status(),
                 StatusCode::BAD_REQUEST,
@@ -561,7 +576,11 @@ mod tests {
         );
         let other_token = "ffffffffffffffffffffffffffffffff";
         assert_eq!(
-            handle(&get(&format!("/{other_token}/index.html")), scratch.lookup()).status(),
+            handle(
+                &get(&format!("/{other_token}/index.html")),
+                scratch.lookup()
+            )
+            .status(),
             StatusCode::NOT_FOUND
         );
     }
@@ -570,8 +589,11 @@ mod tests {
     #[test]
     fn a_symlink_inside_the_root_cannot_lead_out() {
         let scratch = Scratch::new("symlink");
-        std::os::unix::fs::symlink(scratch.base.join("secret.json"), scratch.root.join("link.json"))
-            .unwrap();
+        std::os::unix::fs::symlink(
+            scratch.base.join("secret.json"),
+            scratch.root.join("link.json"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&scratch.base, scratch.root.join("up")).unwrap();
         for relative in [&["link.json"][..], &["up", "secret.json"][..]] {
             let response = handle(&get(&url(relative)), scratch.lookup());
@@ -593,7 +615,10 @@ mod tests {
             assert!(csp.contains("connect-src 'none'"), "{csp}");
             assert!(csp.contains("form-action 'none'"), "{csp}");
             assert!(csp.contains("frame-src 'none'"), "{csp}");
-            assert!(!csp.contains("https:"), "no remote origin may be allowed: {csp}");
+            assert!(
+                !csp.contains("https:"),
+                "no remote origin may be allowed: {csp}"
+            );
             assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             // An opaque-origin frame sends `Origin: null`; `ACAO: null` would
             // hand it every response as readable data.
@@ -617,6 +642,20 @@ mod tests {
         assert_eq!(mime_for(Path::new("a.mjs")), "text/javascript");
     }
 
+    #[test]
+    fn mime_aliases_are_case_insensitive_and_only_match_the_last_suffix() {
+        for (name, expected) in [
+            ("app.CjS", "text/javascript"),
+            ("source.MAp", "application/json"),
+            ("photo.jPeG", "image/jpeg"),
+            ("notes.MD", "text/plain"),
+            ("page.html.bak", "application/octet-stream"),
+            (".html", "application/octet-stream"),
+            ("unknown.", "application/octet-stream"),
+        ] {
+            assert_eq!(mime_for(Path::new(name)), expected, "{name}");
+        }
+    }
     #[test]
     fn opening_a_preview_scopes_it_to_the_file_directory() {
         let scratch = Scratch::new("open");

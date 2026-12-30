@@ -37,6 +37,12 @@ describe("splitShortcutForPlatform", () => {
 });
 
 describe("formatShortcutForPlatform", () => {
+  it.each([true, false])("keeps unset and invalid display values distinct (mac=%s)", (mac) => {
+    expect(formatShortcutForPlatform(null, mac)).toBe("Not set");
+    expect(formatShortcutForPlatform("", mac)).toBe("Not set");
+    expect(formatShortcutForPlatform("shift", mac)).toBe("shift");
+  });
+
   it("formats shortcuts with symbols on mac", () => {
     expect(formatShortcutForPlatform("cmd+o", true)).toBe("⌘O");
     expect(formatShortcutForPlatform("cmd+shift+arrowdown", true)).toBe("⌘⇧↓");

@@ -1,604 +1,30 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+//! Settings commands and serialized read/modify/write operations.
+mod atomic;
+mod legacy_groups;
+mod model;
+mod pairing;
+mod paths;
+
+pub(crate) use atomic::{
+    atomic_replace, atomic_write, atomic_write_document, atomic_write_document_with,
+    publish_staged,
+};
+pub use legacy_groups::import_legacy_groups_once;
+use model::normalize_pet_settings;
+pub use model::{AppSettings, PetPosition, WorkspaceGroup};
+pub use pairing::{consume_web_auth_key, generate_pair_key, rotate_web_auth_key};
+pub(crate) use paths::{apply_codex_home, validate_bin_override};
 use std::collections::HashMap;
-
-/// Sidebar workspace group (工作区二级分类): an ordered named bucket that
-/// workspaces are assigned into. Same shape as the legacy app's
-/// `settings.json` `workspaceGroups` so imported groups round-trip
-/// losslessly; the assignment itself lives on the workspace row (`group_id`
-/// column, mirroring the legacy per-workspace `settings.groupId`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceGroup {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub sort_order: Option<i64>,
-    /// Legacy "clone copies" target folder; the new app has no such feature,
-    /// but the field is kept so imported groups survive a round-trip.
-    #[serde(default)]
-    pub copies_folder: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AppSettings {
-    #[serde(default = "default_theme")]
-    pub theme: String,
-    /// Windows 标题栏样式："native"（系统原生）| "mac"（仿 mac 自绘标题栏 +
-    /// 三色按钮）。仅 Windows 生效；macOS 固定系统原生红绿灯（Overlay）。
-    /// 窗口在启动时按此值创建，改动需重启应用。
-    #[serde(default = "default_titlebar")]
-    pub titlebar: String,
-    /// Sidebar workspace groups, ordered by `sortOrder` (fallback: name).
-    #[serde(default)]
-    pub workspace_groups: Vec<WorkspaceGroup>,
-    /// Workspace id -> user-chosen alias shown in the sidebar instead of the
-    /// folder name; workspaces missing here display their directory name.
-    #[serde(default)]
-    pub workspace_aliases: HashMap<String, String>,
-    #[serde(default)]
-    pub workspace_default_engines: HashMap<String, String>,
-    /// Ids of workspaces hidden from the sidebar into the collapsible
-    /// 已归档 section; the record and its sessions stay intact.
-    #[serde(default)]
-    pub archived_workspaces: Vec<String>,
-    /// Enabled built-in catalog agents (设置 → 智能体 内置目录 tab + composer
-    /// `#` picker). Normalized by agent_catalog (sorted, deduped,
-    /// `agency-agents:`-prefixed); unknown ids are inert.
-    #[serde(default)]
-    pub enabled_builtin_agent_ids: Vec<String>,
-    #[serde(default = "default_language")]
-    pub language: String,
-    #[serde(default)]
-    pub default_models: HashMap<String, String>,
-    /// Per-engine user-added custom model ids, merged into the chat model
-    /// picker alongside the CLI's catalog (设置 → CLI → 自定义模型).
-    #[serde(default)]
-    pub custom_models: HashMap<String, Vec<String>>,
-    #[serde(default)]
-    pub default_efforts: HashMap<String, String>,
-    /// Per-app OMP OpenAI tier override; None preserves native CLI settings.
-    #[serde(default)]
-    pub omp_openai_service_tier: Option<String>,
-    /// Per-app Codex Fast override (`service_tier`); None preserves ~/.codex.
-    #[serde(default)]
-    pub codex_service_tier: Option<String>,
-    /// Codex config/session home (`CODEX_HOME`). None keeps ~/.codex, or a
-    /// CODEX_HOME already present in the process environment at launch.
-    #[serde(default)]
-    pub codex_home: Option<String>,
-    /// Require a pairing key before the bridge serves a browser (设置 → 远程
-    /// 访问 → 启用授权). Off by default: on the LAN the token URL is enough.
-    #[serde(default)]
-    pub web_auth_enabled: bool,
-    /// 8-character pairing key, generated when the switch is turned on.
-    #[serde(default)]
-    pub web_auth_key: Option<String>,
-    /// Worker base URL for the outbound relay (设置 → 远程访问 → 外网访问),
-    /// e.g. https://ccgui-relay.<account>.workers.dev.
-    #[serde(default)]
-    pub web_relay_url: Option<String>,
-    /// Shared key the relay worker checks.
-    #[serde(default)]
-    pub web_relay_key: Option<String>,
-    /// 无人值守 switch (设置 → 远程访问 → 外网访问). When on, the relay dials the
-    /// stored address at launch and keeps redialing — the machine stays
-    /// reachable with nobody at the desk. Off (the default) means the relay
-    /// switch itself is session-only: the user turns it on by hand after every
-    /// launch. Off/absent ⇒ false.
-    #[serde(default)]
-    pub web_relay_unattended: Option<bool>,
-    // The relay on/off position is deliberately NOT a setting: the switch is
-    // session-only, so every launch starts with the tunnel off and the user
-    // turns it on again unless 无人值守 asked for the autostart above. Redials
-    // while the tunnel is running are unconditional — they are not gated on
-    // 无人值守.
-
-    /// LAN web access auto-start switch (设置 → 远程访问 → 内网访问: 随应用自动开启).
-    /// Some(true) starts the LAN bridge at application launch.
-    #[serde(default)]
-    pub web_access_auto_start: Option<bool>,
-    /// LAN web access fixed port (设置 → 远程访问 → 内网访问: 服务端口).
-    /// None or Some(0) binds a random ephemeral port.
-    #[serde(default)]
-    pub web_access_port: Option<u16>,
-    /// LAN web access fixed auth token (设置 → 远程访问 → 内网访问: 访问凭证).
-    /// If None, a token is generated at first start and persisted.
-    #[serde(default)]
-    pub web_access_token: Option<String>,
-    /// 设置 → 关于 → 使用统计: the launch page-view beacon (baidu_tongji.rs).
-    /// None = on. Written only by `analytics_enabled_set`; a full-object
-    /// update that leaves it unset keeps the stored choice.
-    #[serde(default)]
-    pub analytics_enabled: Option<bool>,
-    /// Max sessions shown per workspace in the sidebar before collapsing
-    /// behind a "show more" row.
-    #[serde(default = "default_sidebar_thread_limit")]
-    pub sidebar_thread_limit: u32,
-    /// UI font: empty/system = bundled default, "custom" = uploaded font_file,
-    /// otherwise a CSS font-family list (resolved on the frontend).
-    #[serde(default)]
-    pub font_family: String,
-    /// Absolute path of the uploaded UI font file; only read while
-    /// `font_family == "custom"` (the frontend registers it as a FontFace).
-    #[serde(default)]
-    pub font_file: String,
-    #[serde(default = "default_ui_font_size")]
-    pub ui_font_size: u32,
-    #[serde(default = "default_content_font_size")]
-    pub content_font_size: u32,
-    #[serde(default = "default_code_font_size")]
-    pub code_font_size: u32,
-    #[serde(default = "default_ui_font_weight")]
-    pub ui_font_weight: String,
-    /// Code font for chat, editors, diffs and terminal; same semantics as font_family.
-    #[serde(default)]
-    pub code_font_family: String,
-    /// Absolute path of the uploaded code font file (same contract as
-    /// `font_file`, for the code row).
-    #[serde(default)]
-    pub code_font_file: String,
-    /// Composer send gesture: "enter" (Enter sends, Shift+Enter newline) or
-    /// "cmdEnter" (Cmd/Ctrl+Enter sends, Enter newline).
-    #[serde(default = "default_composer_send_shortcut")]
-    pub composer_send_shortcut: String,
-    /// Keyboard shortcuts (快捷键), format "cmd+ctrl+alt+shift+key" lowercase;
-    /// None = unbound. Defaults mirror src/features/shortcuts/actions.ts.
-    #[serde(default = "default_new_session_shortcut")]
-    pub new_session_shortcut: Option<String>,
-    /// None = platform default (mac ctrl+c, win ctrl+shift+c), resolved
-    /// frontend-side via getDefaultInterruptShortcut().
-    #[serde(default)]
-    pub interrupt_shortcut: Option<String>,
-    #[serde(default = "default_command_palette_shortcut")]
-    pub command_palette_shortcut: Option<String>,
-    #[serde(default = "default_sidebar_search_shortcut")]
-    pub sidebar_search_shortcut: Option<String>,
-    #[serde(default = "default_chat_search_shortcut")]
-    pub chat_search_shortcut: Option<String>,
-    #[serde(default = "default_close_tab_shortcut")]
-    pub close_tab_shortcut: Option<String>,
-    #[serde(default = "default_toggle_terminal_shortcut")]
-    pub toggle_terminal_shortcut: Option<String>,
-    #[serde(default = "default_toggle_sidebar_shortcut")]
-    pub toggle_sidebar_shortcut: Option<String>,
-    #[serde(default = "default_toggle_side_panel_shortcut")]
-    pub toggle_side_panel_shortcut: Option<String>,
-    #[serde(default = "default_save_file_shortcut")]
-    pub save_file_shortcut: Option<String>,
-    #[serde(default = "default_open_settings_shortcut")]
-    pub open_settings_shortcut: Option<String>,
-    #[serde(default = "default_increase_ui_scale_shortcut")]
-    pub increase_ui_scale_shortcut: Option<String>,
-    #[serde(default = "default_decrease_ui_scale_shortcut")]
-    pub decrease_ui_scale_shortcut: Option<String>,
-    #[serde(default = "default_reset_ui_scale_shortcut")]
-    pub reset_ui_scale_shortcut: Option<String>,
-    /// Thinking-process row behavior once its thinking stream settles:
-    /// None/Some(true) = auto-fold (default), Some(false) = stay expanded
-    /// until the user folds it (设置 → 通用 → 行为 → 思考过程).
-    #[serde(default)]
-    pub thinking_auto_collapse: Option<bool>,
-    /// Fold thinking from its first token, without hiding tools.
-    #[serde(default)]
-    pub thinking_default_collapsed: Option<bool>,
-    /// Always show per-reply metadata (time · duration · usage · model · effort)
-    /// under completed assistant replies (设置 → 通用 → 行为 → 始终显示回复明细):
-    /// None/Some(false) = hover to reveal (default), Some(true) = always visible.
-    #[serde(default)]
-    pub always_show_reply_details: Option<bool>,
-    /// Notifications master switch (设置 → 通用 → 行为 → 系统通知): None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notifications_enabled: Option<bool>,
-    /// Play the Windows system notification sound. Defaults to off.
-    #[serde(default)]
-    pub notification_sound_enabled: Option<bool>,
-    /// Notify on conversation turn complete: None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notify_on_completion: Option<bool>,
-    /// Notify on interactive questions/permission/plan review: None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notify_on_question: Option<bool>,
-    /// Notify when conversation is interrupted: None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notify_on_interrupted: Option<bool>,
-    /// Notify when conversation encounters an error: None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notify_on_error: Option<bool>,
-    /// Only notify when the window/session is in background: None/Some(true) = enabled (default).
-    #[serde(default)]
-    pub notify_when_unfocused_only: Option<bool>,
-    /// Chat content column width (设置 → 通用 → 外观 → 宽幕布): None/Some(false)
-    /// = the default centered column, Some(true) = the timeline, composer and
-    /// docks fill their pane (only the 16px gutter stays).
-    #[serde(default)]
-    pub chat_wide_layout: Option<bool>,
-    /// File tree entries Git ignores (设置 → 通用 → 行为): None/Some(false) =
-    /// listed, drawn faded; Some(true) = hidden from the tree.
-    #[serde(default)]
-    pub file_tree_hide_ignored: Option<bool>,
-    /// Beta entry points (设置 → 其他 → 内测功能): feature id -> enabled.
-    /// Empty/missing = the entry stays hidden; every id is off by default.
-    #[serde(default)]
-    pub beta_features: HashMap<String, bool>,
-    /// MCP 条目的启动方式（mcp/launch.rs）：键 = 条目 id（项目作用域再加
-    /// `<工作区>|` 前缀），值 = `"onDemand"`。缺省即随会话启动。
-    #[serde(default)]
-    pub mcp_launch_modes: HashMap<String, String>,
-    /// Terminal shell override; None/empty = auto-detect from $SHELL/COMSPEC.
-    /// Validated with the same spawn-target rules as bin overrides.
-    #[serde(default)]
-    pub terminal_shell_path: Option<String>,
-    /// DeepSeek Harness host address; None/empty = 127.0.0.1.
-    #[serde(default)]
-    pub dsh_host: Option<String>,
-    /// DeepSeek Harness host port; None/0 = 3080.
-    #[serde(default)]
-    pub dsh_port: Option<u16>,
-    /// Auto-start the DSH host at app launch; None = on (`!= Some(false)`).
-    #[serde(default)]
-    pub dsh_auto_start: Option<bool>,
-    /// Global network proxy switch; applied to this process's env so spawned
-    /// children (engine CLIs, terminals, dsh host) inherit it.
-    #[serde(default)]
-    pub system_proxy_enabled: bool,
-    /// Proxy URL (http/https/socks5); None/empty = unset.
-    #[serde(default)]
-    pub system_proxy_url: Option<String>,
-    /// Whether the always-on-top desktop pet is visible at startup.
-    #[serde(default)]
-    pub pet_enabled: bool,
-    /// Selected pet package id.
-    #[serde(default = "default_pet_id")]
-    pub pet_id: String,
-    /// Display scale of the pet overlay; changed by right-clicking the pet.
-    #[serde(default = "default_pet_scale")]
-    pub pet_scale: f64,
-    /// Last screen position of the pet overlay, in logical desktop pixels.
-    #[serde(default)]
-    pub pet_position: Option<PetPosition>,
-    /// Per-engine binary overrides. flatten keeps the legacy flat shape
-    /// (`"claudeBin": …`) the frontend depends on; keys stay camelCase and
-    /// unknown extra fields round-trip untouched.
-    #[serde(flatten)]
-    pub bin_overrides: HashMap<String, Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PetPosition {
-    pub x: f64,
-    pub y: f64,
-}
-
-fn default_theme() -> String {
-    "system".to_string()
-}
-fn default_titlebar() -> String {
-    "native".to_string()
-}
-fn default_ui_font_size() -> u32 {
-    16
-}
-
-fn default_content_font_size() -> u32 {
-    14
-}
-
-fn default_code_font_size() -> u32 {
-    13
-}
-
-fn default_ui_font_weight() -> String {
-    "standard".to_string()
-}
-
-fn default_sidebar_thread_limit() -> u32 {
-    5
-}
-
-fn default_composer_send_shortcut() -> String {
-    "enter".to_string()
-}
-
-fn default_new_session_shortcut() -> Option<String> {
-    Some("cmd+n".to_string())
-}
-fn default_command_palette_shortcut() -> Option<String> {
-    Some("cmd+k".to_string())
-}
-fn default_sidebar_search_shortcut() -> Option<String> {
-    Some("cmd+l".to_string())
-}
-fn default_chat_search_shortcut() -> Option<String> {
-    Some("cmd+f".to_string())
-}
-fn default_close_tab_shortcut() -> Option<String> {
-    Some("cmd+w".to_string())
-}
-fn default_toggle_terminal_shortcut() -> Option<String> {
-    Some("cmd+j".to_string())
-}
-fn default_toggle_sidebar_shortcut() -> Option<String> {
-    Some("cmd+b".to_string())
-}
-fn default_toggle_side_panel_shortcut() -> Option<String> {
-    Some("cmd+shift+e".to_string())
-}
-fn default_save_file_shortcut() -> Option<String> {
-    Some("cmd+s".to_string())
-}
-fn default_open_settings_shortcut() -> Option<String> {
-    Some("cmd+,".to_string())
-}
-fn default_increase_ui_scale_shortcut() -> Option<String> {
-    Some("cmd+=".to_string())
-}
-fn default_decrease_ui_scale_shortcut() -> Option<String> {
-    Some("cmd+-".to_string())
-}
-fn default_reset_ui_scale_shortcut() -> Option<String> {
-    Some("cmd+0".to_string())
-}
-
-fn default_language() -> String {
-    "zh".to_string()
-}
-
-fn default_pet_id() -> String {
-    String::new()
-}
-
-fn default_pet_scale() -> f64 {
-    1.0
-}
-
-/// Migrate settings written by the earlier built-in-pet implementation.
-/// Only packages under the user pet directory are valid now; a stale bundled
-/// id must not make startup create a transparent overlay that can never load.
-fn normalize_pet_settings(settings: &mut AppSettings) {
-    if !settings.pet_scale.is_finite() {
-        settings.pet_scale = default_pet_scale();
-    } else {
-        settings.pet_scale = settings.pet_scale.clamp(0.5, 1.5);
-    }
-    let id = settings.pet_id.trim().to_string();
-    if id.is_empty() {
-        settings.pet_id.clear();
-        settings.pet_enabled = false;
-        return;
-    }
-    // Validate the id with the same rule the pet loader enforces: a raw
-    // is_dir check would follow ".." segments in hand-edited settings and
-    // leave pet_enabled=true behind a window that can never load a package.
-    if !crate::pets::valid_id(&id) {
-        settings.pet_id.clear();
-        settings.pet_enabled = false;
-        return;
-    }
-    let imported = crate::paths::app_home().join("pets").join(&id);
-    if !imported.is_dir() {
-        settings.pet_id.clear();
-        settings.pet_enabled = false;
-    } else {
-        settings.pet_id = id;
-    }
-}
-
-/// Random 8-character pairing key: no vowels and no look-alikes, so it can
-/// be read out loud and typed on a phone without ambiguity.
-pub fn generate_pair_key() -> String {
-    const ALPHABET: &[u8] = b"23456789BCDFGHJKLMNPQRSTVWXZ";
-    let mut out = String::with_capacity(8);
-    for _ in 0..8 {
-        out.push(ALPHABET[uuid::Uuid::new_v4().as_bytes()[0] as usize % ALPHABET.len()] as char);
-    }
-    out
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        let mut default_efforts = HashMap::new();
-        // 为所有引擎设置默认推理强度为 "medium"
-        for engine in &[
-            "claude", "pi", "omp", "agy", "codex", "grok", "opencode", "kimi", "dsh", "qoder",
-            "qoder-cn", "minimax", "codebuddy",
-        ] {
-            default_efforts.insert(engine.to_string(), "medium".to_string());
-        }
-
-        Self {
-            theme: default_theme(),
-            titlebar: default_titlebar(),
-            workspace_groups: Vec::new(),
-            workspace_aliases: HashMap::new(),
-            workspace_default_engines: HashMap::new(),
-            archived_workspaces: Vec::new(),
-            enabled_builtin_agent_ids: Vec::new(),
-            web_auth_enabled: false,
-            web_auth_key: None,
-            web_relay_url: None,
-            web_relay_key: None,
-            web_relay_unattended: None,
-            web_access_auto_start: None,
-            web_access_port: None,
-            web_access_token: None,
-            analytics_enabled: None,
-            language: default_language(),
-            default_models: HashMap::new(),
-            custom_models: HashMap::new(),
-            default_efforts,
-            omp_openai_service_tier: None,
-            codex_service_tier: None,
-            codex_home: None,
-            sidebar_thread_limit: default_sidebar_thread_limit(),
-            font_family: String::new(),
-            font_file: String::new(),
-            ui_font_size: default_ui_font_size(),
-            content_font_size: default_content_font_size(),
-            code_font_size: default_code_font_size(),
-            ui_font_weight: default_ui_font_weight(),
-            code_font_family: String::new(),
-            code_font_file: String::new(),
-            composer_send_shortcut: default_composer_send_shortcut(),
-            new_session_shortcut: default_new_session_shortcut(),
-            interrupt_shortcut: None,
-            command_palette_shortcut: default_command_palette_shortcut(),
-            sidebar_search_shortcut: default_sidebar_search_shortcut(),
-            chat_search_shortcut: default_chat_search_shortcut(),
-            close_tab_shortcut: default_close_tab_shortcut(),
-            toggle_terminal_shortcut: default_toggle_terminal_shortcut(),
-            toggle_sidebar_shortcut: default_toggle_sidebar_shortcut(),
-            toggle_side_panel_shortcut: default_toggle_side_panel_shortcut(),
-            save_file_shortcut: default_save_file_shortcut(),
-            open_settings_shortcut: default_open_settings_shortcut(),
-            increase_ui_scale_shortcut: default_increase_ui_scale_shortcut(),
-            decrease_ui_scale_shortcut: default_decrease_ui_scale_shortcut(),
-            reset_ui_scale_shortcut: default_reset_ui_scale_shortcut(),
-            thinking_auto_collapse: None,
-            thinking_default_collapsed: None,
-            always_show_reply_details: None,
-            notifications_enabled: None,
-            notification_sound_enabled: None,
-            notify_on_completion: None,
-            notify_on_question: None,
-            notify_on_interrupted: None,
-            notify_on_error: None,
-            notify_when_unfocused_only: None,
-            chat_wide_layout: None,
-            file_tree_hide_ignored: None,
-            beta_features: HashMap::new(),
-            mcp_launch_modes: HashMap::new(),
-            terminal_shell_path: None,
-            dsh_host: None,
-            dsh_port: None,
-            dsh_auto_start: None,
-            system_proxy_enabled: false,
-            system_proxy_url: None,
-            pet_enabled: false,
-            pet_id: default_pet_id(),
-            pet_scale: default_pet_scale(),
-            pet_position: None,
-            bin_overrides: HashMap::new(),
-        }
-    }
-}
-
-impl AppSettings {
-    pub fn bin_override(&self, engine: &str) -> Option<&str> {
-        self.bin_overrides
-            .get(&bin_override_key(engine))
-            .and_then(Value::as_str)
-    }
-}
-
-/// Settings key for an engine's bin override: `{engine}Bin` in camelCase,
-/// so hyphenated engine ids read the key the frontend actually writes
-/// ("qoder-cn" → `qoderCnBin`, not `qoder-cnBin`).
-fn bin_override_key(engine: &str) -> String {
-    let mut key = String::with_capacity(engine.len() + 3);
-    let mut uppercase_next = false;
-    for ch in engine.chars() {
-        if ch == '-' {
-            uppercase_next = true;
-        } else if std::mem::take(&mut uppercase_next) {
-            key.extend(ch.to_uppercase());
-        } else {
-            key.push(ch);
-        }
-    }
-    key.push_str("Bin");
-    key
-}
-
-/// A bin override is a spawn target, so it must be a stable absolute path —
-/// canonicalizable and outside temp dirs (a redirected /tmp path is the
-/// classic local privilege-escalation plant).
-pub(crate) fn validate_bin_override(value: &str) -> Result<std::path::PathBuf, String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err("empty path".to_string());
-    }
-    let path = std::path::PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err(format!("{trimmed}: not an absolute path"));
-    }
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|e| format!("{}: cannot resolve ({e})", path.display()))?;
-    if !canonical.is_file() {
-        return Err(format!("{}: not a file", path.display()));
-    }
-    reject_temp_root(&canonical, "binaries")?;
-    Ok(canonical)
-}
-
-const TEMP_ROOTS: &[&str] = &[
-    "/tmp",
-    "/var/folders",
-    "/private/tmp",
-    "/private/var/folders",
-];
-
-fn reject_temp_root(path: &std::path::Path, kind: &str) -> Result<(), String> {
-    for root in TEMP_ROOTS {
-        if path.starts_with(root) {
-            return Err(format!(
-                "{}: {kind} under {root} are not allowed",
-                path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Codex home override: absolute directory (may not exist yet). `~` is
-/// expanded. Same temp-dir refusal as bin overrides.
-fn validate_home_override(value: &str) -> Result<std::path::PathBuf, String> {
-    let expanded = crate::open_app::expand_user_path(value.trim())?;
-    if !expanded.is_absolute() {
-        return Err(format!("{}: not an absolute path", expanded.display()));
-    }
-    if expanded.exists() && !expanded.is_dir() {
-        return Err(format!("{}: not a directory", expanded.display()));
-    }
-    let check = if expanded.exists() {
-        std::fs::canonicalize(&expanded).unwrap_or_else(|_| expanded.clone())
-    } else {
-        expanded.clone()
-    };
-    reject_temp_root(&check, "homes")?;
-    Ok(expanded)
-}
-
-/// Push `settings.codex_home` into this process's `CODEX_HOME` so every
-/// existing `engine_home(Some("CODEX_HOME"), ".codex")` call site — official
-/// config, history, skills, catalog probes, and spawned `codex` — sees the
-/// same directory. Clearing the setting only unsets an env we previously
-/// applied, so a launch-time `CODEX_HOME` survives.
-pub(crate) fn apply_codex_home(settings: &AppSettings) {
-    static APPLIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if let Some(home) = settings
-        .codex_home
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(expanded) = validate_home_override(home) {
-            std::env::set_var("CODEX_HOME", expanded);
-            APPLIED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return;
-        }
-    }
-    if APPLIED.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        std::env::remove_var("CODEX_HOME");
-    }
-}
+use tauri::Emitter;
 
 /// Older clients preserved arbitrary extra keys. None of these fields proves
 /// desktop consent, and forwarding them could re-enable them on downgrade.
 pub(crate) fn discard_legacy_extension_settings(settings: &mut AppSettings) {
-    for key in ["piWorkspaceExtensions", "piApprovedWorkspacePaths", "ompWorkspaceExtensions"] {
+    for key in [
+        "piWorkspaceExtensions",
+        "piApprovedWorkspacePaths",
+        "ompWorkspaceExtensions",
+    ] {
         settings.bin_overrides.remove(key);
     }
 }
@@ -620,301 +46,82 @@ pub fn read_settings() -> Result<AppSettings, String> {
     Ok(settings)
 }
 
-/// Write-then-rename so a crash mid-write never leaves a truncated file that
-/// the next read would reject as corrupt.
-///
-/// Callers rewrite other CLIs' credential files (`~/.codex/auth.json`,
-/// `~/.claude.json`) and our own secret-bearing files, so the result is
-/// always owner-only (0600; an owner execute bit is kept) — never the umask
-/// default, and a file an older build widened to 0644 is narrowed back. Every
-/// caller writes user-private config or state; none is meant to be shared.
-/// A symlink (dotfile managers) is written through instead of replaced with
-/// a plain file, and staging uses a unique name so neither a real
-/// `<stem>.tmp` sibling nor a concurrent writer is clobbered.
-pub(crate) fn atomic_write(path: &std::path::Path, content: &str) -> Result<(), String> {
-    let target = write_target(path)?;
-    atomic_replace(&target, content)
-}
-
-pub(crate) fn atomic_replace(target: &std::path::Path, content: &str) -> Result<(), String> {
-    let dir = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(std::path::Path::new("."));
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_staged(&tmp, target, content).and_then(|()| {
-        std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result
-}
-
-/// The file a write to `path` should land in: the symlink's target when
-/// `path` is a link (even a dangling one), else `path` itself.
-fn write_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let is_link = std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false);
-    if !is_link {
-        return Ok(path.to_path_buf());
-    }
-    if let Ok(resolved) = std::fs::canonicalize(path) {
-        return Ok(resolved);
-    }
-    let link = std::fs::read_link(path).map_err(|e| format!("read link {}: {e}", path.display()))?;
-    Ok(match path.parent() {
-        Some(parent) if link.is_relative() => parent.join(link),
-        _ => link,
-    })
-}
-
-fn write_staged(tmp: &std::path::Path, target: &std::path::Path, content: &str) -> Result<(), String> {
-    use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(tmp)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        // Set explicitly: a mode passed to open() is narrowed by the umask.
-        use std::os::unix::fs::PermissionsExt;
-        let owner_exec = std::fs::metadata(target)
-            .map(|meta| meta.permissions().mode() & 0o100)
-            .unwrap_or(0);
-        let mode = 0o600 | owner_exec;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
-    }
-    #[cfg(not(unix))]
-    let _ = target;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write {}: {e}", tmp.display()))
-}
-
-/// One-time import of the legacy app's sidebar groups. Group definitions
-/// merge into our settings.json (matched by name; unseen legacy groups keep
-/// their id and relative order, appended after existing entries), and each
-/// already-imported workspace row picks up its legacy `settings.groupId`.
-/// Assignments the user already made in the new app win (the `group_id IS
-/// NULL` guard); any `workspaceGroupAssignments` written by interim builds is
-/// absorbed into the workspaces table and the obsolete key stripped. Guarded
-/// by a db meta flag; a fresh machine just records the flag.
-pub fn import_legacy_groups_once(db: &crate::db::Db) -> Result<(), String> {
-    {
-        let conn = db.0.lock();
-        let done = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key='legacy_groups_import_v1'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .ok();
-        if done.is_some() {
-            return Ok(());
-        }
-    }
-    {
-        // Raw read-modify-write of settings.json: same write lock as every
-        // other writer, so a concurrent persist cannot be overwritten.
-        let _guard = settings_write_lock();
-        import_legacy_groups_from(
-            db,
-            &crate::paths::settings_path(),
-            &crate::paths::legacy_settings_path(),
-            &crate::paths::legacy_workspaces_path(),
-        )?;
-    }
-    let conn = db.0.lock();
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_groups_import_v1', '1')",
-        [],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn import_legacy_groups_from(
-    db: &crate::db::Db,
-    settings_path: &std::path::Path,
-    legacy_settings_path: &std::path::Path,
-    legacy_workspaces_path: &std::path::Path,
-) -> Result<(), String> {
-    let conn = db.0.lock();
-    // Raw JSON on our side: unrelated keys survive untouched and the obsolete
-    // assignments key can be stripped precisely.
-    let mut root: Value = match std::fs::read_to_string(settings_path) {
-        Ok(content) if !content.trim().is_empty() => serde_json::from_str(&content)
-            .map_err(|e| format!("parse {}: {e}", settings_path.display()))?,
-        _ => Value::Object(serde_json::Map::new()),
-    };
-    if !root.is_object() {
-        return Err(format!("{}: not a JSON object", settings_path.display()));
-    }
-
-    let legacy_groups: Vec<Value> = std::fs::read_to_string(legacy_settings_path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
-        .and_then(|v| v.get("workspaceGroups").and_then(Value::as_array).cloned())
-        .unwrap_or_default();
-
-    let mut groups: Vec<Value> = root
-        .get("workspaceGroups")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut next_sort = groups
-        .iter()
-        .filter_map(|g| g.get("sortOrder").and_then(Value::as_i64))
-        .max()
-        .map(|m| m + 1)
-        .unwrap_or(0);
-    // Legacy group id -> our group id; a name collision adopts the existing
-    // group's id so legacy assignments still resolve.
-    let mut id_map: HashMap<String, String> = HashMap::new();
-    let mut changed = false;
-    for legacy in &legacy_groups {
-        let Some(name) = legacy
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|n| !n.trim().is_empty())
-        else {
-            continue;
-        };
-        let legacy_id = legacy.get("id").and_then(Value::as_str).unwrap_or("");
-        if let Some(existing) = groups
-            .iter()
-            .find(|g| g.get("name").and_then(Value::as_str) == Some(name))
-        {
-            if !legacy_id.is_empty() {
-                if let Some(new_id) = existing.get("id").and_then(Value::as_str) {
-                    id_map.insert(legacy_id.to_string(), new_id.to_string());
-                }
-            }
-            continue;
-        }
-        let new_id = if legacy_id.is_empty() {
-            uuid::Uuid::new_v4().to_string()
-        } else {
-            legacy_id.to_string()
-        };
-        if !legacy_id.is_empty() {
-            id_map.insert(legacy_id.to_string(), new_id.clone());
-        }
-        groups.push(serde_json::json!({
-            "id": new_id,
-            "name": name,
-            "sortOrder": next_sort,
-            "copiesFolder": legacy.get("copiesFolder").cloned().unwrap_or(Value::Null),
-        }));
-        next_sort += 1;
-        changed = true;
-    }
-
-    let valid_ids: std::collections::HashSet<String> = groups
-        .iter()
-        .filter_map(|g| g.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    // Interim builds stored assignments in settings.json; move them onto the
-    // workspace rows (they reference workspace ids directly) and drop the key.
-    let stale: Vec<(String, String)> = root
-        .get("workspaceGroupAssignments")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter_map(|(ws_id, gid)| {
-                    gid.as_str()
-                        .filter(|g| valid_ids.contains(*g))
-                        .map(|g| (ws_id.clone(), g.to_string()))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    if root
-        .as_object_mut()
-        .and_then(|m| m.remove("workspaceGroupAssignments"))
-        .is_some()
-    {
-        changed = true;
-    }
-
-    // Legacy workspaces.json is a bare array; path is the join key because a
-    // path conflict during the workspace import keeps the new-app row id.
-    let legacy_assignments: Vec<(String, String)> = std::fs::read_to_string(legacy_workspaces_path)
-        .ok()
-        .and_then(|c| serde_json::from_str::<Value>(&c).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|w| {
-            let path = w.get("path").and_then(Value::as_str)?.trim();
-            let gid = w.pointer("/settings/groupId").and_then(Value::as_str)?;
-            let new_gid = id_map
-                .get(gid)
-                .cloned()
-                .or_else(|| valid_ids.contains(gid).then(|| gid.to_string()))?;
-            (!path.is_empty()).then(|| (path.to_string(), new_gid))
-        })
-        .collect();
-
-    if !groups.is_empty() || root.get("workspaceGroups").is_some() {
-        root["workspaceGroups"] = Value::Array(groups);
-    }
-    if changed {
-        let content = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-        atomic_write(settings_path, &content)?;
-    }
-
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    // New-app explicit assignments first; legacy only fills what is still
-    // ungrouped.
-    for (ws_id, gid) in &stale {
-        tx.execute(
-            "UPDATE workspaces SET group_id=?2 WHERE id=?1 AND group_id IS NULL",
-            rusqlite::params![ws_id, gid],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    for (path, gid) in &legacy_assignments {
-        tx.execute(
-            "UPDATE workspaces SET group_id=?2 WHERE path=?1 AND group_id IS NULL",
-            rusqlite::params![path, gid],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-use tauri::Emitter;
-
 #[tauri::command]
 pub fn get_app_settings() -> Result<AppSettings, String> {
     read_settings()
 }
 
-/// Fields owned by a dedicated command keep their stored value when a
-/// full-object write leaves them unset: `update_app_settings` replaces the
-/// whole file, and a surface that never loaded the field must not silently
-/// reset the user's choice (an "off" analytics switch turning back on).
-pub(crate) fn keep_unset_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+/// The pairing code can rotate between reading preferences and saving them.
+/// A whole-window snapshot has no authority over pairing or the relay.
+fn preserve_dedicated_fields(incoming: &mut AppSettings, current: &AppSettings) {
+    incoming.web_auth_enabled = current.web_auth_enabled;
+    incoming.web_auth_key.clone_from(&current.web_auth_key);
+    incoming.web_relay_url.clone_from(&current.web_relay_url);
+    incoming.web_relay_key.clone_from(&current.web_relay_key);
+    incoming.web_relay_unattended = current.web_relay_unattended;
+    incoming
+        .workspace_default_engines
+        .clone_from(&current.workspace_default_engines);
     if incoming.analytics_enabled.is_none() {
         incoming.analytics_enabled = current.analytics_enabled;
     }
 }
 
-#[tauri::command]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum AccessEdit {
+    Pairing,
+    RelayTarget,
+}
+
+impl AccessEdit {
+    fn apply(self, current: &mut AppSettings, incoming: AppSettings) {
+        match self {
+            Self::Pairing => {
+                if current.web_auth_enabled != incoming.web_auth_enabled {
+                    current.web_auth_enabled = incoming.web_auth_enabled;
+                    // The writer mints a fresh code on enable. Never import a client code.
+                    current.web_auth_key = None;
+                }
+            }
+            Self::RelayTarget => {
+                current.web_relay_url = incoming.web_relay_url;
+                current.web_relay_key = incoming.web_relay_key;
+            }
+        }
+    }
+}
+
 pub fn update_app_settings<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     settings: AppSettings,
 ) -> Result<(), String> {
     update_app_settings_merged(app, settings, None)
+}
+
+pub(crate) mod ipc {
+    use super::*;
+
+    #[tauri::command]
+    pub(crate) fn update_app_settings<R: tauri::Runtime>(
+        app: tauri::AppHandle<R>,
+        settings: AppSettings,
+        access_edit: Option<AccessEdit>,
+    ) -> Result<(), String> {
+        // Only the desktop command accepts a scoped access edit. The web bridge
+        // calls update_app_settings_merged directly and ignores this argument.
+        if let Some(edit) = access_edit {
+            let warning = {
+                let _guard = settings_write_lock();
+                let mut current = read_settings()?;
+                edit.apply(&mut current, settings);
+                persist_settings_committed(&mut current)?
+            };
+            let _ = app.emit("settings://changed", ());
+            return warning.map_or(Ok(()), Err);
+        }
+        super::update_app_settings(app, settings)
+    }
 }
 
 #[tauri::command]
@@ -929,7 +136,9 @@ pub fn set_workspace_default_engine<R: tauri::Runtime>(
         if engine.is_empty() {
             settings.workspace_default_engines.remove(&workspace_id);
         } else {
-            settings.workspace_default_engines.insert(workspace_id, engine);
+            settings
+                .workspace_default_engines
+                .insert(workspace_id, engine);
         }
         let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
         atomic_write(&crate::paths::settings_path(), &content)?;
@@ -952,25 +161,23 @@ pub(crate) fn update_app_settings_merged<R: tauri::Runtime>(
 ) -> Result<(), String> {
     let (prev_home, result) = {
         let _guard = settings_write_lock();
-        let current = read_settings();
+        let current = read_settings()?;
         if let Some(merge) = remote_merge {
-            let current = current.as_ref().map_err(|e| format!("read settings: {e}"))?;
-            settings = merge(settings, current);
+            settings = merge(settings, &current);
         }
-        let current = current.ok();
         // A typo in the executable picker must not commit a warning that
         // silently clears the previous override. Unchanged, stale paths can
         // still be discarded by the usual settings migration below.
-        if let Some(bin) = settings.bin_override("codex").filter(|s| !s.trim().is_empty()) {
-            if Some(bin) != current.as_ref().and_then(|s| s.bin_override("codex")) {
+        if let Some(bin) = settings
+            .bin_override("codex")
+            .filter(|s| !s.trim().is_empty())
+        {
+            if Some(bin) != current.bin_override("codex") {
                 validate_bin_override(bin)?;
             }
         }
-        let prev_home = current.as_ref().and_then(|s| s.codex_home.clone());
-        if let Some(current) = current.as_ref() {
-            keep_unset_dedicated_fields(&mut settings, current);
-            settings.workspace_default_engines = current.workspace_default_engines.clone();
-        }
+        let prev_home = current.codex_home.clone();
+        preserve_dedicated_fields(&mut settings, &current);
         let result = match persist_settings_committed(&mut settings) {
             Ok(Some(warning)) => Err(warning),
             Ok(None) => Ok(()),
@@ -1048,44 +255,7 @@ fn persist_settings_to(
     // session state.
     settings.bin_overrides.remove("webRelayOn");
     discard_legacy_extension_settings(settings);
-    // Reject only the offending bin-override fields: the rest of the settings
-    // still persist, and the warning names what was dropped.
-    let mut rejected = Vec::new();
-    settings.bin_overrides.retain(|key, value| {
-        let Some(text) = value.as_str() else {
-            return true; // non-string extras round-trip untouched
-        };
-        if !key.ends_with("Bin") || text.trim().is_empty() {
-            return true;
-        }
-        match validate_bin_override(text) {
-            Ok(_) => true,
-            Err(reason) => {
-                rejected.push(format!("{key}: {reason}"));
-                false
-            }
-        }
-    });
-    // Same spawn-target validation as bin overrides; an invalid shell path is
-    // dropped so a typo can never wedge every terminal spawn.
-    if let Some(shell) = settings.terminal_shell_path.take() {
-        let trimmed = shell.trim().to_string();
-        if !trimmed.is_empty() {
-            match validate_bin_override(&trimmed) {
-                Ok(_) => settings.terminal_shell_path = Some(trimmed),
-                Err(reason) => rejected.push(format!("terminalShellPath: {reason}")),
-            }
-        }
-    }
-    if let Some(home) = settings.codex_home.take() {
-        let trimmed = home.trim().to_string();
-        if !trimmed.is_empty() {
-            match validate_home_override(&trimmed) {
-                Ok(path) => settings.codex_home = Some(path.to_string_lossy().into_owned()),
-                Err(reason) => rejected.push(format!("codexHome: {reason}")),
-            }
-        }
-    }
+    let rejected = paths::reject_invalid_paths(settings);
     let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
     // Reject before persisting: an invalid proxy URL must not be saved (the
     // frontend rolls its drafts back on this error).
@@ -1107,14 +277,6 @@ fn persist_settings_to(
     Ok((!warnings.is_empty()).then(|| warnings.join("; ")))
 }
 
-/// A submitted pairing key is accepted only when one is configured and the two
-/// match, case-insensitively (the caller normalises the form field). The cases
-/// that must never pass — no key configured, an empty submission, the
-/// `--------` the UI shows while authorization is off — are pinned by a test.
-pub(crate) fn pairing_key_matches(expected: &str, submitted: &str) -> bool {
-    !expected.is_empty() && !submitted.is_empty() && submitted.eq_ignore_ascii_case(expected)
-}
-
 /// Serialises every read-modify-write of settings.json. Without it two
 /// writers — a timed key rotation and a relay start's address persist, say —
 /// can each read the other's pre-write snapshot and the later write silently
@@ -1128,60 +290,6 @@ pub(crate) fn settings_write_lock() -> parking_lot::MutexGuard<'static, ()> {
     SETTINGS_WRITE_LOCK.lock()
 }
 
-/// Spend the pairing key on one device: rotates `settings` in place and
-/// answers whether the browser may be admitted. Pure, so the property that
-/// matters — a code opens exactly one pairing — is pinned by a test without a
-/// running app; `consume_web_auth_key` adds the lock and the disk round-trip.
-fn spend_pair_key(settings: &mut AppSettings, submitted: &str) -> bool {
-    if !settings.web_auth_enabled {
-        return false;
-    }
-    if !pairing_key_matches(
-        settings.web_auth_key.as_deref().unwrap_or_default(),
-        submitted,
-    ) {
-        return false;
-    }
-    settings.web_auth_key = Some(generate_pair_key());
-    true
-}
-
-/// Spend the pairing key on one device: compare and rotate under a single
-/// lock, so a code is good for exactly one pairing. `false` means the browser
-/// must not be admitted — wrong key, or the switch is off and there is nothing
-/// to pair with.
-pub fn consume_web_auth_key(app: &tauri::AppHandle, submitted: &str) -> Result<bool, String> {
-    let _guard = settings_write_lock();
-    let mut settings = read_settings()?;
-    if !spend_pair_key(&mut settings, submitted) {
-        return Ok(false);
-    }
-    let warning = persist_settings_committed(&mut settings)?;
-    announce_settings(app);
-    if let Some(warning) = warning {
-        eprintln!("[settings] pairing key committed with warning: {warning}");
-    }
-    Ok(true)
-}
-
-/// Rotate the pairing key (only when the switch is on) and tell every surface
-/// that settings moved. Used on a timer and by the 换一个 button, so a code
-/// never lingers even when nobody pairs with it.
-pub fn rotate_web_auth_key(app: &tauri::AppHandle) -> Result<(), String> {
-    let _guard = settings_write_lock();
-    let mut settings = read_settings()?;
-    if !settings.web_auth_enabled {
-        return Ok(());
-    }
-    settings.web_auth_key = Some(generate_pair_key());
-    let warning = persist_settings_committed(&mut settings)?;
-    announce_settings(app);
-    if let Some(warning) = warning {
-        eprintln!("[settings] pairing key rotation committed with warning: {warning}");
-    }
-    Ok(())
-}
-
 /// Through the sink: the webview *and* every browser attached over the bridge
 /// must see the new code, or a phone would keep showing one that is spent.
 pub(crate) fn announce_settings(app: &tauri::AppHandle) {
@@ -1193,603 +301,7 @@ pub(crate) fn announce_settings(app: &tauri::AppHandle) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_scratch() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ccgui-atomic-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[cfg(unix)]
-    fn mode_of(path: &std::path::Path) -> u32 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-
-    #[test]
-    fn workspace_default_engines_round_trip_and_default_empty() {
-        let mut value = serde_json::to_value(AppSettings::default()).unwrap();
-        let object = value.as_object_mut().unwrap();
-        assert!(object.remove("workspaceDefaultEngines").is_some());
-        let mut settings: AppSettings = serde_json::from_value(value).unwrap();
-        assert!(settings.workspace_default_engines.is_empty());
-        settings.workspace_default_engines.insert("a".into(), "codex".into());
-        settings.workspace_default_engines.insert("b".into(), "claude".into());
-        let decoded: AppSettings =
-            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert_eq!(decoded.workspace_default_engines, settings.workspace_default_engines);
-    }
-
-    #[test]
-    fn workspace_extensions_ignore_legacy_keys_and_late_full_settings_writes() {
-        use crate::workspace_extensions::{omp_enabled, save_omp, save_pi, trusted_pi_root};
-        let scratch = Scratch::new();
-        let root = scratch.path("registered");
-        std::fs::create_dir(&root).unwrap();
-        let path = root.to_str().unwrap();
-        let db_path = scratch.path("app.db");
-        let db = crate::db::Db::open_at(&db_path).unwrap();
-        insert_workspace(&db, "w", path);
-        let settings_path = scratch.path("settings.json");
-        let old = serde_json::json!({
-            "piApprovedWorkspacePaths": [path], "piWorkspaceExtensions": true,
-            "ompWorkspaceExtensions": true, "claudeBin": scratch.path("missing-bin"),
-            "unrelatedExtra": true
-        });
-        std::fs::write(&settings_path, old.to_string()).unwrap();
-        let mut late: AppSettings = serde_json::from_value(old).unwrap();
-        assert!(!omp_enabled(&db).unwrap());
-        assert!(trusted_pi_root(&db, path, None).unwrap().is_none());
-        assert!(save_pi(&db, "w", path, true).unwrap());
-        assert!(save_omp(&db, true).unwrap());
-        assert!(trusted_pi_root(&db, path, None).unwrap().is_some());
-        assert!(omp_enabled(&db).unwrap());
-        assert!(!save_pi(&db, "w", path, false).unwrap());
-        assert!(!save_omp(&db, false).unwrap());
-        late.language = "en".into();
-        let warning = persist_settings_to(&mut late, &settings_path).unwrap().unwrap();
-        assert!(warning.contains("claudeBin"));
-        let disk: Value = serde_json::from_slice(&std::fs::read(settings_path).unwrap()).unwrap();
-        assert_eq!(disk["language"], "en");
-        assert_eq!(disk["unrelatedExtra"], true);
-        for key in ["piApprovedWorkspacePaths", "piWorkspaceExtensions", "ompWorkspaceExtensions"] {
-            assert!(disk.get(key).is_none());
-        }
-        drop(db);
-        let db = crate::db::Db::open_at(&db_path).unwrap();
-        assert!(!omp_enabled(&db).unwrap());
-        assert!(trusted_pi_root(&db, path, None).unwrap().is_none());
-    }
-
-    /// Rewriting another CLI's credential file (auth.json, ~/.claude.json)
-    /// must never widen it, and a file an older build already widened to
-    /// 0644 is narrowed back to owner-only on the next write.
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_keeps_files_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = write_scratch();
-        for (name, before) in [("auth.json", 0o600), ("widened.json", 0o644), ("group.json", 0o640)] {
-            let path = dir.join(name);
-            std::fs::write(&path, "{}").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
-            atomic_write(&path, r#"{"token":"x"}"#).unwrap();
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"token":"x"}"#);
-            assert_eq!(mode_of(&path), 0o600, "{name}");
-        }
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_creates_new_files_owner_only() {
-        let dir = write_scratch();
-        let path = dir.join("config.json");
-        atomic_write(&path, "{}").unwrap();
-        assert_eq!(mode_of(&path), 0o600);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// Dotfile managers (stow, chezmoi) keep configs as symlinks: write
-    /// through to the target instead of replacing the link with a file.
-    #[cfg(unix)]
-    #[test]
-    fn atomic_write_writes_through_a_symlink() {
-        let dir = write_scratch();
-        let real = dir.join("real.json");
-        let link = dir.join("link.json");
-        std::fs::write(&real, "old").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        atomic_write(&link, "new").unwrap();
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// The staging file must not collide with a real sibling: the old fixed
-    /// `<stem>.tmp` name clobbered e.g. `auth.tmp` and raced concurrent writers.
-    #[test]
-    fn atomic_write_leaves_siblings_and_no_staging_file() {
-        let dir = write_scratch();
-        let path = dir.join("auth.json");
-        let sibling = dir.join("auth.tmp");
-        std::fs::write(&sibling, "keep").unwrap();
-        atomic_write(&path, "{}").unwrap();
-        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "keep");
-        let mut names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, vec!["auth.json".to_string(), "auth.tmp".to_string()]);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn full_update_without_the_analytics_choice_keeps_the_stored_one() {
-        let mut stored = AppSettings::default();
-        stored.analytics_enabled = Some(false);
-        // A full-object write from a surface that never saw the field.
-        let mut incoming = AppSettings::default();
-        keep_unset_dedicated_fields(&mut incoming, &stored);
-        assert_eq!(incoming.analytics_enabled, Some(false));
-
-        // An explicit value is never overridden.
-        let mut explicit = AppSettings::default();
-        explicit.analytics_enabled = Some(true);
-        keep_unset_dedicated_fields(&mut explicit, &stored);
-        assert_eq!(explicit.analytics_enabled, Some(true));
-    }
-
-    #[test]
-    fn bin_override_key_camel_cases_hyphenated_engine_ids() {
-        assert_eq!(bin_override_key("claude"), "claudeBin");
-        assert_eq!(bin_override_key("qoder"), "qoderBin");
-        assert_eq!(bin_override_key("qoder-cn"), "qoderCnBin");
-    }
-
-    struct Scratch(std::path::PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("ccgui-next-settings-test-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-        fn path(&self, name: &str) -> std::path::PathBuf {
-            self.0.join(name)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn insert_workspace(db: &crate::db::Db, id: &str, path: &str) {
-        let conn = db.0.lock();
-        conn.execute(
-            "INSERT INTO workspaces(id, path, name) VALUES(?1, ?2, ?3)",
-            rusqlite::params![id, path, path.rsplit('/').next().unwrap_or(path)],
-        )
-        .unwrap();
-    }
-
-    fn group_of(db: &crate::db::Db, id: &str) -> Option<String> {
-        let conn = db.0.lock();
-        conn.query_row(
-            "SELECT group_id FROM workspaces WHERE id=?1",
-            rusqlite::params![id],
-            |r| r.get(0),
-        )
-        .unwrap()
-    }
-
-    /// Mirrors the real upgrade: the new app already has one user-made group
-    /// with a stale settings-map assignment, the legacy app has three groups
-    /// and per-workspace `settings.groupId` rows.
-    #[test]
-    fn legacy_group_import_merges_and_assigns() {
-        let scratch = Scratch::new();
-        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
-        insert_workspace(&db, "ws-new", "/repos/desktop-cc-gui");
-        insert_workspace(&db, "ws-jb", "/repos/jetbrains-cc-gui");
-        insert_workspace(&db, "ws-free", "/repos/sub2api");
-
-        std::fs::write(
-            scratch.path("settings.json"),
-            r#"{
-                "theme": "system",
-                "workspaceGroups": [{"id": "g-new", "name": "测试", "sortOrder": 0}],
-                "workspaceGroupAssignments": {"ws-new": "g-new"},
-                "claudeBin": null
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            scratch.path("legacy-settings.json"),
-            r#"{
-                "workspaceGroups": [
-                    {"id": "g-oss", "name": "开源项目", "sortOrder": 0, "copiesFolder": null},
-                    {"id": "g-relay", "name": "中转站项目", "sortOrder": 1, "copiesFolder": "/copies"},
-                    {"id": "g-knowledge", "name": "知识项目", "sortOrder": 2, "copiesFolder": null}
-                ]
-            }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            scratch.path("legacy-workspaces.json"),
-            r#"[
-                {"path": "/repos/desktop-cc-gui", "settings": {"groupId": "g-oss"}},
-                {"path": "/repos/jetbrains-cc-gui", "settings": {"groupId": "g-oss"}},
-                {"path": "/repos/sub2api", "settings": {"groupId": "g-relay"}},
-                {"path": "/repos/unknown", "settings": {"groupId": "g-dangling"}}
-            ]"#,
-        )
-        .unwrap();
-
-        import_legacy_groups_from(
-            &db,
-            &scratch.path("settings.json"),
-            &scratch.path("legacy-settings.json"),
-            &scratch.path("legacy-workspaces.json"),
-        )
-        .unwrap();
-
-        let merged: Value =
-            serde_json::from_str(&std::fs::read_to_string(scratch.path("settings.json")).unwrap())
-                .unwrap();
-        // Obsolete key stripped, unrelated keys preserved.
-        assert!(merged.get("workspaceGroupAssignments").is_none());
-        assert_eq!(merged.get("theme").and_then(Value::as_str), Some("system"));
-        assert!(merged.get("claudeBin").is_some());
-        let groups = merged
-            .get("workspaceGroups")
-            .and_then(Value::as_array)
-            .unwrap();
-        // Existing group untouched; legacy groups appended in legacy order,
-        // keeping their ids and copiesFolder.
-        assert_eq!(groups.len(), 4);
-        assert_eq!(groups[0]["id"], "g-new");
-        assert_eq!(groups[0]["sortOrder"], 0);
-        assert_eq!(groups[1]["id"], "g-oss");
-        assert_eq!(groups[1]["sortOrder"], 1);
-        assert_eq!(groups[2]["id"], "g-relay");
-        assert_eq!(groups[2]["copiesFolder"], "/copies");
-        assert_eq!(groups[3]["id"], "g-knowledge");
-
-        // The explicit new-app assignment wins over the legacy one; legacy
-        // fills the rest; dangling group ids are skipped.
-        assert_eq!(group_of(&db, "ws-new").as_deref(), Some("g-new"));
-        assert_eq!(group_of(&db, "ws-jb").as_deref(), Some("g-oss"));
-        assert_eq!(group_of(&db, "ws-free").as_deref(), Some("g-relay"));
-    }
-
-    /// A name collision adopts the existing group, and legacy assignments to
-    /// it still resolve.
-    #[test]
-    fn legacy_group_import_dedupes_by_name() {
-        let scratch = Scratch::new();
-        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
-        insert_workspace(&db, "ws-1", "/repos/a");
-        std::fs::write(
-            scratch.path("settings.json"),
-            r#"{"workspaceGroups": [{"id": "g-existing", "name": "开源项目", "sortOrder": 0}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            scratch.path("legacy-settings.json"),
-            r#"{"workspaceGroups": [{"id": "g-legacy", "name": "开源项目", "sortOrder": 0}]}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            scratch.path("legacy-workspaces.json"),
-            r#"[{"path": "/repos/a", "settings": {"groupId": "g-legacy"}}]"#,
-        )
-        .unwrap();
-
-        import_legacy_groups_from(
-            &db,
-            &scratch.path("settings.json"),
-            &scratch.path("legacy-settings.json"),
-            &scratch.path("legacy-workspaces.json"),
-        )
-        .unwrap();
-
-        let merged: Value =
-            serde_json::from_str(&std::fs::read_to_string(scratch.path("settings.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            merged
-                .get("workspaceGroups")
-                .and_then(Value::as_array)
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(group_of(&db, "ws-1").as_deref(), Some("g-existing"));
-    }
-
-    /// Fresh machine: no legacy files, no settings file — nothing is created.
-    #[test]
-    fn legacy_group_import_noop_without_legacy() {
-        let scratch = Scratch::new();
-        let db = crate::db::Db::open_at(&scratch.path("app.db")).unwrap();
-        import_legacy_groups_from(
-            &db,
-            &scratch.path("settings.json"),
-            &scratch.path("missing-settings.json"),
-            &scratch.path("missing-workspaces.json"),
-        )
-        .unwrap();
-        assert!(!scratch.path("settings.json").exists());
-    }
-
-    #[test]
-    fn legacy_relay_switch_is_discarded_when_settings_are_saved() {
-        let scratch = Scratch::new();
-        let path = scratch.path("settings.json");
-        for enabled in [true, false] {
-            let mut settings: AppSettings = serde_json::from_value(serde_json::json!({
-                "webRelayOn": enabled,
-                "webRelayUnattended": enabled,
-                "webRelayUrl": "https://relay.example",
-                "webRelayKey": "SAVED_KEY"
-            }))
-            .unwrap();
-
-            persist_settings_to(&mut settings, &path).unwrap();
-            let saved: Value =
-                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert!(saved.get("webRelayOn").is_none(), "the switch is session-only");
-            assert_eq!(
-                saved["webRelayUnattended"].as_bool(),
-                Some(enabled),
-                "无人值守 is a setting and round-trips"
-            );
-            assert_eq!(saved["webRelayUrl"], "https://relay.example");
-            assert_eq!(saved["webRelayKey"], "SAVED_KEY");
-        }
-    }
-
-    #[test]
-    fn committed_settings_warning_is_distinct_from_precommit_failure() {
-        let scratch = Scratch::new();
-        let path = scratch.path("settings.json");
-        let missing_bin = scratch.path("missing-claude");
-        let mut settings = AppSettings {
-            web_relay_url: Some("https://relay.example".to_string()),
-            web_relay_key: Some("SAVED_KEY".to_string()),
-            ..AppSettings::default()
-        };
-        settings.bin_overrides.insert(
-            "claudeBin".to_string(),
-            Value::String(missing_bin.to_string_lossy().into_owned()),
-        );
-
-        let warning = persist_settings_to(&mut settings, &path)
-            .expect("a rejected binary is a committed warning")
-            .expect("the rejected field is reported");
-        assert!(warning.contains("claudeBin"));
-        let saved: AppSettings =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert!(!saved.bin_overrides.contains_key("claudeBin"));
-        assert_eq!(
-            saved.web_relay_url.as_deref(),
-            Some("https://relay.example"),
-            "the committed relay address survives the warning"
-        );
-        assert_eq!(saved.web_relay_key.as_deref(), Some("SAVED_KEY"));
-    }
-
-    #[test]
-    fn titlebar_defaults_to_native_and_round_trips() {
-        assert_eq!(AppSettings::default().titlebar, "native");
-        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parsed.titlebar, "native",
-            "旧设置文件没有 titlebar 字段 → 视为 native，不能崩"
-        );
-        let mac: AppSettings = serde_json::from_str(r#"{"titlebar":"mac"}"#).unwrap();
-        assert_eq!(mac.titlebar, "mac");
-        assert!(serde_json::to_string(&mac)
-            .unwrap()
-            .contains("\"titlebar\":\"mac\""));
-    }
-
-    /// 宽幕布（设置 → 通用 → 外观）：缺字段 / false 都是默认列宽，true 才会占满窗格，
-    /// 且 camelCase 键名要能往返（前端 `AppSettings.chatWideLayout` 直接读写）。
-    #[test]
-    fn chat_wide_layout_defaults_to_narrow_and_round_trips() {
-        assert_eq!(AppSettings::default().chat_wide_layout, None);
-        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parsed.chat_wide_layout, None,
-            "旧设置文件没有 chatWideLayout → 保持默认列宽，不能崩"
-        );
-        let wide: AppSettings = serde_json::from_str(r#"{"chatWideLayout":true}"#).unwrap();
-        assert_eq!(wide.chat_wide_layout, Some(true));
-        assert!(serde_json::to_string(&wide)
-            .unwrap()
-            .contains("\"chatWideLayout\":true"));
-        let narrow: AppSettings = serde_json::from_str(r#"{"chatWideLayout":false}"#).unwrap();
-        assert_eq!(narrow.chat_wide_layout, Some(false));
-    }
-
-    /// 始终显示回复明细（设置 → 通用 → 行为）：缺字段 / false 都是悬停显示，
-    /// true 才常驻显示；camelCase 键名要能往返。
-    #[test]
-    fn always_show_reply_details_defaults_to_hover_and_round_trips() {
-        assert_eq!(AppSettings::default().always_show_reply_details, None);
-        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parsed.always_show_reply_details, None,
-            "旧设置文件没有 alwaysShowReplyDetails → 保持悬停显形，不能崩"
-        );
-        let always: AppSettings =
-            serde_json::from_str(r#"{"alwaysShowReplyDetails":true}"#).unwrap();
-        assert_eq!(always.always_show_reply_details, Some(true));
-        assert!(serde_json::to_string(&always)
-            .unwrap()
-            .contains("\"alwaysShowReplyDetails\":true"));
-        let hover: AppSettings =
-            serde_json::from_str(r#"{"alwaysShowReplyDetails":false}"#).unwrap();
-        assert_eq!(hover.always_show_reply_details, Some(false));
-    }
-    /// 文件树隐藏 Git 忽略项（设置 → 通用 → 行为）：缺字段 / false 都是照常列出
-    /// （浅色显示），true 才隐藏；camelCase 键名要能往返。
-    #[test]
-    fn file_tree_hide_ignored_defaults_to_shown_and_round_trips() {
-        assert_eq!(AppSettings::default().file_tree_hide_ignored, None);
-        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parsed.file_tree_hide_ignored, None,
-            "旧设置文件没有 fileTreeHideIgnored → 照常显示忽略项，不能崩"
-        );
-        let hide: AppSettings =
-            serde_json::from_str(r#"{"fileTreeHideIgnored":true}"#).unwrap();
-        assert_eq!(hide.file_tree_hide_ignored, Some(true));
-        assert!(serde_json::to_string(&hide)
-            .unwrap()
-            .contains("\"fileTreeHideIgnored\":true"));
-    }
-
-    #[test]
-    fn font_fields_default_to_bundled_and_round_trip_camel_case() {
-        let parsed: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(
-            parsed.font_family, "",
-            "旧设置文件没有 fontFamily 字段 → 视为内置字体，不能崩"
-        );
-        assert_eq!(parsed.font_file, "");
-        assert_eq!(parsed.ui_font_size, 16);
-        assert_eq!(parsed.content_font_size, 14);
-        assert_eq!(parsed.code_font_size, 13);
-        assert_eq!(parsed.ui_font_weight, "standard");
-        assert_eq!(parsed.code_font_family, "");
-        assert_eq!(parsed.code_font_file, "");
-        let custom: AppSettings = serde_json::from_str(
-            r#"{"fontFamily":"custom","fontFile":"/tmp/My Font.ttf","codeFontFamily":"system","uiFontSize":18,"contentFontSize":20,"codeFontSize":15,"uiFontWeight":"medium"}"#,
-        )
-        .unwrap();
-        assert_eq!(custom.font_family, "custom");
-        assert_eq!(custom.ui_font_size, 18);
-        assert_eq!(custom.content_font_size, 20);
-        assert_eq!(custom.code_font_size, 15);
-        assert_eq!(custom.ui_font_weight, "medium");
-        assert_eq!(custom.font_file, "/tmp/My Font.ttf");
-        assert_eq!(custom.code_font_family, "system");
-        let json = serde_json::to_string(&custom).unwrap();
-        assert!(json.contains("\"uiFontSize\":18"));
-        assert!(json.contains("\"uiFontWeight\":\"medium\""));
-        assert!(json.contains("\"fontFamily\":\"custom\""));
-        assert!(json.contains("\"fontFile\":\"/tmp/My Font.ttf\""));
-        assert!(json.contains("\"codeFontFamily\":\"system\""));
-    }
-
-    #[test]
-    fn invalid_proxy_is_reported_before_settings_are_committed() {
-        let scratch = Scratch::new();
-        let path = scratch.path("settings.json");
-        let mut settings = AppSettings {
-            system_proxy_enabled: true,
-            system_proxy_url: Some("file:///not-a-network-proxy".to_string()),
-            ..AppSettings::default()
-        };
-
-        let error = persist_settings_to(&mut settings, &path).unwrap_err();
-        assert!(error.contains("unsupported scheme"));
-        assert!(
-            !path.exists(),
-            "pre-commit validation must not write settings"
-        );
-    }
-
-    /// The key box shows `--------` while authorization is off; a placeholder
-    /// (or an empty field, or no configured key at all) must never pair.
-    #[test]
-    fn pairing_key_rejects_placeholders() {
-        assert!(pairing_key_matches("BCDF2345", "bcdf2345"));
-        assert!(!pairing_key_matches("BCDF2345", "--------"));
-        assert!(!pairing_key_matches("BCDF2345", ""));
-        assert!(!pairing_key_matches("", "--------"));
-        assert!(!pairing_key_matches("", ""));
-        assert!(!pairing_key_matches("BCDF2345", "BCDF2346"));
-    }
-
-    #[test]
-    fn home_override_expands_tilde_and_rejects_temp() {
-        // Tilde expansion is race-safe to assert directly: parallel scanner
-        // tests mutate HOME, so validating `~/...` here can spuriously hit
-        // the temp-root rejection.
-        let expanded = crate::open_app::expand_user_path("~/.codex-cli").unwrap();
-        assert!(expanded.is_absolute());
-        assert!(expanded.ends_with(".codex-cli"));
-
-        // A fixed absolute path outside any temp root validates as-is.
-        let ok = if cfg!(windows) {
-            r"C:\ccgui-codex-home-probe"
-        } else {
-            "/opt/ccgui-codex-home-probe"
-        };
-        assert_eq!(
-            validate_home_override(ok).unwrap(),
-            std::path::PathBuf::from(ok)
-        );
-        assert!(validate_home_override("/tmp/codex-home").is_err());
-        assert!(validate_home_override("relative/codex").is_err());
-    }
-
-    /// The property the relay's whole gate rests on: a code opens exactly one
-    /// pairing. The second device replaying the same string must be turned
-    /// away, and the switch being off must admit nobody at all.
-    #[test]
-    fn a_pairing_key_is_spent_by_the_first_device() {
-        let mut settings = AppSettings {
-            web_auth_enabled: true,
-            web_auth_key: Some("BCDF2345".to_string()),
-            ..AppSettings::default()
-        };
-
-        assert!(
-            spend_pair_key(&mut settings, "bcdf2345"),
-            "the first device pairs"
-        );
-        let fresh = settings.web_auth_key.clone().unwrap();
-        assert_ne!(fresh, "BCDF2345", "pairing mints a new code");
-        assert!(
-            !spend_pair_key(&mut settings, "BCDF2345"),
-            "the spent code never pairs a second device"
-        );
-        assert_eq!(
-            settings.web_auth_key.as_deref(),
-            Some(fresh.as_str()),
-            "a rejected attempt leaves the live code alone"
-        );
-
-        settings.web_auth_enabled = false;
-        assert!(
-            !spend_pair_key(&mut settings, &fresh),
-            "with the switch off there is nothing to pair with"
-        );
-    }
-
-    #[test]
-    fn system_theme_never_pins_the_native_window() {
-        // "system" must reach tao as None so the window keeps following the OS;
-        // pinning either scheme is what froze 跟随系统 to dark on Windows
-        // (issue #1553). Each explicit mode pins exactly itself.
-        assert_eq!(preferred_window_theme("system"), None);
-        assert_eq!(preferred_window_theme("dark"), Some(tauri::Theme::Dark));
-        assert_eq!(preferred_window_theme("light"), Some(tauri::Theme::Light));
-        // Unknown values follow the OS instead of freezing a scheme.
-        assert_eq!(preferred_window_theme(""), None);
-    }
-}
+mod tests;
 
 /// Native window theme request for a settings value: `None` means "follow the
 /// OS" — tao then keeps listening to system theme changes. An explicit

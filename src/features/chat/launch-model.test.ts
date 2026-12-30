@@ -1,35 +1,16 @@
+import { modelFixture, SID, WS } from "./model-memory-test-fixture";
 import * as fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type Message, type SessionMeta } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { useChatStore } from "./store";
 import { sessionKey } from "./store/persistence";
 import {
   EMPTY_SESSION,
   resolveLaunchModel,
   resolveSessionModel,
-  runRouting,
 } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    listPlanReviews: vi.fn(async () => []),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    listArchivedSessions: vi.fn(async () => []),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
-const WS = "S:\\AIWorker\\demo";
-const SID = "01a08ac1-a5b3-4a3f-9a4a-1ac1a08ac1a5";
+const { meta, reset } = modelFixture("claude", "");
 const KEY = sessionKey("claude", SID, WS);
 /** What the picker ran: the channel's own id (#1554). */
 const PICKED = "deepseek-v4-1-flash";
@@ -38,26 +19,6 @@ const SERVED = "deepseek-v4-1-flash-code";
 
 function row(model: string): Message {
   return { seq: 1, role: "assistant", text: "", ts: null, model };
-}
-
-function meta(model?: string): SessionMeta {
-  return {
-    engine: "claude",
-    sessionId: SID,
-    workspacePath: WS,
-    filePath: "s.jsonl",
-    fileSize: 1,
-    fileMtimeMs: 1,
-    title: "继续任务",
-    preview: "",
-    createdAt: 1,
-    updatedAt: 2,
-    messageCount: 2,
-    pinned: false,
-    customTitle: null,
-    model: model ?? null,
-    effort: null,
-  };
 }
 
 /** The reporter's state after a turn that came back renamed: no explicit tab
@@ -73,20 +34,7 @@ function renamedSession() {
 }
 
 describe("launch model comes from the request side, never from what the engine reported", () => {
-  beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
-      sessions: [],
-      models: { claude: "" },
-      bySession: {},
-      streamingByKey: {},
-    });
-  });
+  beforeEach(reset);
 
   it("does not relaunch the renamed id a session was reported to run", () => {
     // The old chain (display-oriented) walks into the served name — this is

@@ -134,13 +134,64 @@ function useWebviewSync(id: string, url: string, active: boolean, placeholderRef
   const setUrl = useBrowserStore((s) => s.setUrl);
   useEffect(() => {
     if (isWeb || !active) return;
+    let disposed = false;
+    let polling = false;
     const timer = setInterval(() => {
+      if (polling) return;
+      polling = true;
       void browserCurrentUrl(id).then((current) => {
+        polling = false;
+        if (disposed) return;
         if (current && current !== "about:blank") setUrl(id, current);
       });
     }, 1000);
-    return () => clearInterval(timer);
-  }, [id, active, setUrl]);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [id, active, url, setUrl]);
+}
+
+function NavigationButtons({ id }: { id: BrowserTab["id"] }) {
+  const { t } = useTranslation();
+  // Same spin → check feedback as the app's other refresh actions.
+  const reloadAction = useActionFeedback({ spin: true });
+  const reloading = reloadAction.feedback === "running";
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={t("browser.goBack")}
+        title={t("browser.goBack")}
+        onClick={() => void browserGoBack(id)}
+        className={TOOL_BUTTON}
+      >
+        <ArrowLeft className="size-4" aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={t("browser.goForward")}
+        title={t("browser.goForward")}
+        onClick={() => void browserGoForward(id)}
+        className={TOOL_BUTTON}
+      >
+        <ArrowRight className="size-4" aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={t("browser.reload")}
+        title={t("browser.reload")}
+        disabled={reloading}
+        onClick={() => {
+          if (reloading) return;
+          void reloadAction.start(() => browserReload(id));
+        }}
+        className={cx(TOOL_BUTTON, "disabled:cursor-default disabled:opacity-60")}
+      >
+        <ActionFeedbackIcon icon={RotateCw} feedback={reloadAction.feedback} spin />
+      </button>
+    </>
+  );
 }
 
 /** One browser tab: toolbar chrome + the placeholder rect the native
@@ -152,9 +203,6 @@ export function BrowserPane({ tab, active }: { tab: BrowserTab; active: boolean 
   const placeholderRef = useRef<HTMLDivElement>(null);
   const [address, setAddress] = useState(tab.url);
   const [addressFocused, setAddressFocused] = useState(false);
-  // Same spin → check feedback as the app's other refresh actions.
-  const reloadAction = useActionFeedback({ spin: true });
-  const reloading = reloadAction.feedback === "running";
 
   useWebviewSync(tab.id, tab.url, active, placeholderRef);
 
@@ -184,37 +232,7 @@ export function BrowserPane({ tab, active }: { tab: BrowserTab; active: boolean 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-1 border-b border-separator-border px-3">
-        <button
-          type="button"
-          aria-label={t("browser.goBack")}
-          title={t("browser.goBack")}
-          onClick={() => void browserGoBack(tab.id)}
-          className={TOOL_BUTTON}
-        >
-          <ArrowLeft className="size-4" aria-hidden />
-        </button>
-        <button
-          type="button"
-          aria-label={t("browser.goForward")}
-          title={t("browser.goForward")}
-          onClick={() => void browserGoForward(tab.id)}
-          className={TOOL_BUTTON}
-        >
-          <ArrowRight className="size-4" aria-hidden />
-        </button>
-        <button
-          type="button"
-          aria-label={t("browser.reload")}
-          title={t("browser.reload")}
-          disabled={reloading}
-          onClick={() => {
-            if (reloading) return;
-            void reloadAction.start(() => browserReload(tab.id));
-          }}
-          className={cx(TOOL_BUTTON, "disabled:cursor-default disabled:opacity-60")}
-        >
-          <ActionFeedbackIcon icon={RotateCw} feedback={reloadAction.feedback} spin />
-        </button>
+        <NavigationButtons id={tab.id} />
         <input
           type="text"
           aria-label={t("browser.addressPlaceholder")}

@@ -12,17 +12,23 @@
 //! an optional "verified" badge, not a gate.
 
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 
-use super::fs::MAX_FILE_BYTES;
 use super::manifest::semver_triple;
 use super::state::{PluginInfo, PluginRecord};
+
+mod cache;
+mod install;
+mod versions;
+
+use cache::{featured_rows, merge_featured, readme_cache_get, readme_cache_put};
+use install::install_from_marketplace_at;
+pub(crate) use versions::compute_updates;
+use versions::installed_updatable_versions;
 
 /// The central index repository (plan ADR-4, Obsidian-style). Plain raw
 /// file reads: no API rate limits, no self-hosted server.
@@ -43,11 +49,6 @@ const MAX_FEATURED_ROWS: usize = 8;
 const MAX_FEATURED_BYTES: u64 = 64 * 1024;
 
 const INDEX_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Assets run to the 16MB bundle cap; slow links need real headroom.
-const ASSET_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-/// Brand artwork is a square icon, not a screenshot gallery: 2MB bounds a
-/// hostile index row while leaving room for a 1024px PNG.
-const MAX_ARTWORK_BYTES: u64 = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One shared client: a pool per request would waste connections (same
@@ -177,25 +178,6 @@ struct IndexCache {
 
 static INDEX_CACHE: LazyLock<Mutex<Option<IndexCache>>> = LazyLock::new(|| Mutex::new(None));
 
-/// Raw featured.json rows, same 1h TTL as the index. Only the *parse* is
-/// cached: id validation and image resolution run per call against the
-/// (cached) index, so a plugin that leaves the index also leaves the carousel
-/// instead of pointing at a row that can no longer be installed.
-struct FeaturedCache {
-    fetched_at: std::time::Instant,
-    rows: Arc<Vec<FeaturedRow>>,
-}
-
-static FEATURED_CACHE: LazyLock<Mutex<Option<FeaturedCache>>> = LazyLock::new(|| Mutex::new(None));
-
-/// READMEs fetched on demand (detail page open), keyed by plugin id. Same
-/// 1h TTL as the index; the map is wiped wholesale past `README_CACHE_MAX`
-/// rows — readmes are lazily refetched, so a cheap hard bound beats LRU
-/// bookkeeping for a two-digit plugin registry.
-const README_CACHE_MAX: usize = 64;
-static README_CACHE: LazyLock<Mutex<HashMap<String, (std::time::Instant, String)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// repo slugs become URL path segments — keep them strictly `owner/name`.
 fn is_valid_repo_slug(repo: &str) -> bool {
     fn part(s: &str) -> bool {
@@ -249,17 +231,6 @@ fn resolve_asset_url(repo: &str, raw: &str) -> Option<String> {
     url.as_str()
         .starts_with(base.as_str())
         .then(|| url.to_string())
-}
-
-/// Asset file names land flat in the staging tree — no subdirectories, no
-/// traversal.
-fn is_valid_asset_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 async fn get_capped(url: &str, cap: u64, timeout: std::time::Duration) -> Result<Vec<u8>, String> {
@@ -407,78 +378,6 @@ pub async fn plugin_fetch_index(force: bool) -> Result<Vec<MarketPlugin>, String
         .collect())
 }
 
-/// Editorial copy is display text: trim it, drop empties, and never let a
-/// hostile row inject control characters into the carousel.
-fn clean_featured_text(raw: Option<String>) -> Option<String> {
-    let text = raw?.trim().to_string();
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return None;
-    }
-    Some(text)
-}
-
-/// Pull the raw spotlight rows out of featured.json (network + 1h cache).
-/// A missing or unparsable file is an error the caller swallows: the carousel
-/// is decoration, the market table must render without it.
-async fn featured_rows(force: bool) -> Result<Arc<Vec<FeaturedRow>>, String> {
-    if !force {
-        if let Some(cache) = &*FEATURED_CACHE.lock() {
-            if cache.fetched_at.elapsed() < INDEX_CACHE_TTL {
-                return Ok(Arc::clone(&cache.rows));
-            }
-        }
-    }
-    let raw = get_capped(
-        &format!("{INDEX_RAW_BASE}/featured.json"),
-        MAX_FEATURED_BYTES,
-        INDEX_REQUEST_TIMEOUT,
-    )
-    .await?;
-    let parsed: Vec<FeaturedRow> =
-        serde_json::from_slice(&raw).map_err(|e| format!("parse featured.json: {e}"))?;
-    let rows = Arc::new(parsed);
-    *FEATURED_CACHE.lock() = Some(FeaturedCache {
-        fetched_at: std::time::Instant::now(),
-        rows: Arc::clone(&rows),
-    });
-    Ok(rows)
-}
-
-/// Spotlight rows for the market carousel: raw rows filtered against the live
-/// index (unknown / duplicate ids dropped), capped, with the editorial cover
-/// resolved to an absolute URL. Drop order is stable — the file order is the
-/// editor's priority, so the first row is the one the carousel opens on.
-fn merge_featured(
-    rows: &[FeaturedRow],
-    entries: &[CachedEntry],
-) -> Vec<FeaturedPlugin> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for row in rows {
-        if out.len() >= MAX_FEATURED_ROWS {
-            eprintln!("[market] featured.json has more than {MAX_FEATURED_ROWS} rows — ignoring the rest");
-            break;
-        }
-        if !seen.insert(row.id.clone()) {
-            continue;
-        }
-        let Some(entry) = entries.iter().find(|entry| entry.info.id == row.id) else {
-            eprintln!("[market] featured row {:?} is not in the index — skipped", row.id);
-            continue;
-        };
-        out.push(FeaturedPlugin {
-            id: row.id.clone(),
-            tagline: clean_featured_text(row.tagline.clone()),
-            note: clean_featured_text(row.note.clone()),
-            image: row
-                .image
-                .as_deref()
-                .and_then(|raw| resolve_asset_url(&entry.info.repo, raw)),
-        });
-    }
-    out
-}
-
 /// 编辑精选（方案 A 轮播）。软依赖：file 缺失/坏掉都返回空列表，调用方
 /// （marketplace store）把空列表当作「没有精选」，市场表格照常渲染。
 ///
@@ -499,21 +398,6 @@ pub async fn plugin_fetch_featured(force: bool) -> Result<Vec<FeaturedPlugin>, S
     }
     let entries = index_entries(false).await?;
     Ok(merge_featured(&rows, &entries))
-}
-
-fn readme_cache_get(id: &str) -> Option<String> {
-    let cache = README_CACHE.lock();
-    let (fetched_at, text) = cache.get(id)?;
-    (fetched_at.elapsed() < INDEX_CACHE_TTL).then(|| text.clone())
-}
-
-fn readme_cache_put(id: &str, text: String) {
-    let mut cache = README_CACHE.lock();
-    cache.retain(|_, (fetched_at, _)| fetched_at.elapsed() < INDEX_CACHE_TTL);
-    if cache.len() >= README_CACHE_MAX && !cache.contains_key(id) {
-        cache.clear();
-    }
-    cache.insert(id.to_string(), (std::time::Instant::now(), text));
 }
 
 /// Long-form intro for the detail page: the plugin repo's README.md from the
@@ -565,57 +449,6 @@ pub struct PluginUpdate {
     pub latest_version: String,
 }
 
-/// Pure semver comparison: which `installed` (id → current version) rows
-/// have a newer version in the index. Unparseable versions never update.
-pub(crate) fn compute_updates<'a>(
-    entries: impl Iterator<Item = (&'a str, &'a str)>,
-    installed: impl Iterator<Item = (String, String)>,
-) -> Vec<PluginUpdate> {
-    let latest: HashMap<&str, &str> = entries.collect();
-    let mut updates = Vec::new();
-    for (id, current) in installed {
-        let Some(&latest_version) = latest.get(id.as_str()) else {
-            continue;
-        };
-        let (Some(current_triple), Some(latest_triple)) =
-            (semver_triple(&current), semver_triple(latest_version))
-        else {
-            continue;
-        };
-        if latest_triple > current_triple {
-            updates.push(PluginUpdate {
-                id,
-                current_version: current,
-                latest_version: latest_version.to_string(),
-            });
-        }
-    }
-    updates.sort_by(|a, b| a.id.cmp(&b.id));
-    updates
-}
-
-/// Installed plugins eligible for update hints, with their *on-disk*
-/// manifest versions (the record version lags until the first list merge —
-/// info_for is the honest read). Local installs join marketplace ones: a
-/// plugin cloned and side-loaded under an indexed id should still hear about
-/// updates, and accepting one replaces the bits through the same verified
-/// transaction. builtin/ai sources never join — they have no upstream.
-fn installed_updatable_versions(
-    plugins_dir: &Path,
-    records: &HashMap<String, PluginRecord>,
-) -> Vec<(String, String)> {
-    let mut versions: Vec<(String, String)> = records
-        .iter()
-        .filter(|(_, record)| record.source == "marketplace" || record.source == "local")
-        .map(|(id, record)| {
-            let info = super::fs::info_for(plugins_dir, id, record);
-            (id.clone(), info.version)
-        })
-        .collect();
-    versions.sort();
-    versions
-}
-
 #[tauri::command]
 pub async fn plugin_check_updates() -> Result<Vec<PluginUpdate>, String> {
     let entries = index_entries(false).await?;
@@ -626,54 +459,6 @@ pub async fn plugin_check_updates() -> Result<Vec<PluginUpdate>, String> {
             .map(|entry| (entry.info.id.as_str(), entry.info.version.as_str())),
         installed_updatable_versions(&super::state::plugins_dir(), &state.plugins).into_iter(),
     ))
-}
-
-/// Download one release asset and verify it against the index-pinned hash.
-/// The bytes never touch disk before the digest matches.
-async fn download_asset_verified(
-    repo: &str,
-    version: &str,
-    name: &str,
-    expected_sha256: &str,
-) -> Result<Vec<u8>, String> {
-    let url = format!("https://github.com/{repo}/releases/download/{version}/{name}");
-    let body = get_capped(&url, MAX_FILE_BYTES, ASSET_REQUEST_TIMEOUT).await?;
-    let digest = format!("{:x}", sha2::Sha256::digest(&body));
-    if !digest.eq_ignore_ascii_case(expected_sha256) {
-        return Err(format!(
-            "{name}: SHA-256 mismatch (index pins {expected_sha256}, got {digest}) — \
-             refusing to install"
-        ));
-    }
-    Ok(body)
-}
-
-/// Manifest-declared destination for the index artwork, when it is a
-/// repo-relative image path the staging tree can hold. Absolute https values
-/// are loaded by the webview directly (never materialized), and unsafe
-/// shapes are dropped here exactly like they are on the read side
-/// (`fs::safe_artwork_path`).
-fn materializable_artwork_path(raw: &str) -> Option<String> {
-    let path = super::fs::safe_artwork_path(raw)?;
-    let relative = !path.starts_with("https://") && !path.contains(['?', '#']);
-    relative.then_some(path)
-}
-
-fn local_artwork_path(manifest: &serde_json::Value) -> Option<String> {
-    materializable_artwork_path(manifest.get("icon")?.as_str()?)
-}
-
-/// Write fetched artwork bytes into the staging tree; `rel` is validated
-/// again here so the helper is safe on its own. Nested directories are
-/// created on demand.
-fn write_artwork(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
-    let rel = materializable_artwork_path(rel)
-        .ok_or_else(|| format!("{rel:?}: not a materializable artwork path"))?;
-    let dest = root.join(&rel);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    std::fs::write(&dest, bytes).map_err(|e| format!("write {}: {e}", dest.display()))
 }
 
 /// Core of plugin_install_from_marketplace, split from the Tauri command so
@@ -693,115 +478,6 @@ pub(crate) async fn install_from_marketplace(
     .await
 }
 
-/// install_from_marketplace with the plugins dir / state file injected, so
-/// the live smoke runs the full pipeline in a throwaway directory.
-async fn install_from_marketplace_at(
-    plugins_dir: &Path,
-    state_path: &Path,
-    sink: &Arc<crate::event_sink::EventSink>,
-    id: &str,
-) -> Result<PluginInfo, String> {
-    super::manifest::require_valid_id(id)?;
-    let entries = index_entries(false).await?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry.info.id == id)
-        .ok_or_else(|| format!("{id}: not in the marketplace index"))?;
-    let info = &entry.info;
-    if !is_valid_repo_slug(&info.repo) {
-        return Err(format!("{id}: invalid repo slug {:?}", info.repo));
-    }
-    if semver_triple(&info.version).is_none() {
-        return Err(format!(
-            "{id}: index version {:?} is not x.y.z",
-            info.version
-        ));
-    }
-    if !entry.sha256.contains_key("manifest.json") {
-        return Err(format!("{id}: index pins no manifest.json hash"));
-    }
-    for name in entry.sha256.keys() {
-        if !is_valid_asset_name(name) {
-            return Err(format!("{id}: invalid asset name {name:?} in index"));
-        }
-    }
-
-    // Download + verify into a private temp tree. install_from re-walks and
-    // re-validates (manifest schema, permissions, minAppVersion, size caps),
-    // so a verified-but-broken bundle still fails safely there.
-    let temp = std::env::temp_dir().join(format!("ccgui-market-{id}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&temp).map_err(|e| format!("mkdir {}: {e}", temp.display()))?;
-    let result = async {
-        let mut names: Vec<&String> = entry.sha256.keys().collect();
-        names.sort();
-        for name in names {
-            let bytes =
-                download_asset_verified(&info.repo, &info.version, name, &entry.sha256[name])
-                    .await?;
-            std::fs::write(temp.join(name), bytes)
-                .map_err(|e| format!("write {}: {e}", temp.join(name).display()))?;
-        }
-
-        // Cross-check: the index's id/version claims must match the manifest
-        // the hash actually pins, or the market UI would show one version
-        // while installing another.
-        let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(temp.join("manifest.json")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| format!("{id}: downloaded manifest.json does not parse: {e}"))?;
-        if manifest["id"].as_str() != Some(id) {
-            return Err(format!(
-                "{id}: downloaded manifest id {:?} disagrees with the index",
-                manifest["id"]
-            ));
-        }
-        if manifest["version"].as_str() != Some(info.version.as_str()) {
-            return Err(format!(
-                "{id}: downloaded manifest version {:?} != index version {:?}",
-                manifest["version"], info.version
-            ));
-        }
-
-        // Release bundles are the pinned files only — no docs/ tree — so the
-        // host's panel-tab fallback (`plugin_read_artwork`) would never find
-        // the manifest-declared artwork. Materialize the index icon at that
-        // path while the index data is at hand. Decorative: a missing icon
-        // or a failed fetch only logs, the install stays intact.
-        if let Some(rel) = local_artwork_path(&manifest) {
-            match info.icon.as_deref() {
-                Some(url) => {
-                    match get_capped(url, MAX_ARTWORK_BYTES, ASSET_REQUEST_TIMEOUT).await {
-                        Ok(bytes) => {
-                            if let Err(error) = write_artwork(&temp, &rel, &bytes) {
-                                eprintln!("[market] {id}: artwork not materialized: {error}");
-                            }
-                        }
-                        Err(error) => eprintln!("[market] {id}: artwork unavailable: {error}"),
-                    }
-                }
-                None => eprintln!(
-                    "[market] {id}: manifest declares {rel:?} but the index carries no artwork"
-                ),
-            }
-        }
-
-        let temp_clone = temp.clone();
-        let sink = Arc::clone(sink);
-        let plugins_dir = plugins_dir.to_path_buf();
-        let state_path = state_path.to_path_buf();
-        tauri::async_runtime::spawn_blocking(move || {
-            super::fs::install_from(&plugins_dir, &state_path, &temp_clone, "marketplace", |p| {
-                sink.emit_install_progress(p)
-            })
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    }
-    .await;
-    let _ = super::fs::remove_dir_if_exists(&temp);
-    result
-}
-
 #[tauri::command]
 pub async fn plugin_install_from_marketplace(
     state: tauri::State<'_, crate::AppState>,
@@ -812,374 +488,4 @@ pub async fn plugin_install_from_marketplace(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn repo_slug_shape_is_strict() {
-        assert!(is_valid_repo_slug("owner/repo"));
-        assert!(is_valid_repo_slug(
-            "zhukunpenglinyutong/ccgui-plugin-react-doctor"
-        ));
-        assert!(is_valid_repo_slug("a.b/c_d-e"));
-        assert!(!is_valid_repo_slug("owner"));
-        assert!(!is_valid_repo_slug("owner/repo/extra"));
-        assert!(!is_valid_repo_slug("/repo"));
-        assert!(!is_valid_repo_slug("owner/"));
-        assert!(!is_valid_repo_slug("owner/../evil"));
-        assert!(!is_valid_repo_slug("evil.com/owner/repo"));
-        assert!(!is_valid_repo_slug("owner/re po"));
-    }
-
-    #[test]
-    fn asset_name_rejects_traversal() {
-        assert!(is_valid_asset_name("main.js"));
-        assert!(is_valid_asset_name("styles.css"));
-        assert!(!is_valid_asset_name("../evil"));
-        assert!(!is_valid_asset_name("assets/logo.png"));
-        assert!(!is_valid_asset_name(".."));
-        assert!(!is_valid_asset_name(""));
-    }
-
-    #[test]
-    fn screenshot_urls_resolve_against_the_repo_or_pass_through_https() {
-        let repo = "owner/ccgui-plugin-demo";
-        assert_eq!(
-            resolve_asset_url(repo, "docs/screenshot-1.png").as_deref(),
-            Some("https://raw.githubusercontent.com/owner/ccgui-plugin-demo/HEAD/docs/screenshot-1.png")
-        );
-        assert_eq!(
-            resolve_asset_url(repo, "./docs/a b.png").as_deref(),
-            Some("https://raw.githubusercontent.com/owner/ccgui-plugin-demo/HEAD/docs/a%20b.png")
-        );
-        assert_eq!(
-            resolve_asset_url(repo, "https://example.com/shot.png?v=2").as_deref(),
-            Some("https://example.com/shot.png?v=2")
-        );
-        // Schemes other than https, protocol-relative URLs, absolute paths,
-        // traversal, backslashes and whitespace are all dropped.
-        assert_eq!(resolve_asset_url(repo, "http://example.com/shot.png"), None);
-        assert_eq!(resolve_asset_url(repo, "javascript:alert(1)"), None);
-        assert_eq!(resolve_asset_url(repo, "//evil.test/shot.png"), None);
-        assert_eq!(resolve_asset_url(repo, "/etc/passwd"), None);
-        assert_eq!(resolve_asset_url(repo, "../../outside.png"), None);
-        assert_eq!(resolve_asset_url(repo, "docs\\shot.png"), None);
-        assert_eq!(resolve_asset_url(repo, ""), None);
-        assert_eq!(resolve_asset_url("not-a-slug", "docs/shot.png"), None);
-    }
-
-    #[test]
-    fn index_detail_icon_is_optional_and_resolves_like_a_screenshot() {
-        let detail: IndexDetail = serde_json::from_str(
-            r#"{ "id": "demo", "version": "1.0.0", "icon": "docs/icon.png" }"#,
-        )
-        .expect("index detail with an icon parses");
-        assert_eq!(
-            detail
-                .icon
-                .as_deref()
-                .and_then(|raw| resolve_asset_url("owner/demo", raw))
-                .as_deref(),
-            Some("https://raw.githubusercontent.com/owner/demo/HEAD/docs/icon.png")
-        );
-
-        // Entries registered before the field existed must keep parsing — a
-        // missing icon just means the row falls back to the letter tile.
-        let detail: IndexDetail = serde_json::from_str(r#"{ "id": "demo", "version": "1.0.0" }"#)
-            .expect("index detail without an icon parses");
-        assert_eq!(detail.icon, None);
-
-        // Malformed paths are refused, not rendered.
-        assert_eq!(resolve_asset_url("owner/demo", "../icon.png"), None);
-    }
-
-    /// Minimal index row for the featured-merge cases: the merge only reads
-    /// id + repo (image paths resolve against the latter).
-    fn cached_entry(id: &str, repo: &str) -> CachedEntry {
-        CachedEntry {
-            info: MarketPlugin {
-                id: id.to_string(),
-                repo: repo.to_string(),
-                name: id.to_string(),
-                description: String::new(),
-                author: String::new(),
-                tier: "js".to_string(),
-                version: "1.0.0".to_string(),
-                updated_at: None,
-                min_app_version: None,
-                sdk_version: None,
-                permissions: Vec::new(),
-                downloads: None,
-                screenshots: Vec::new(),
-                icon: None,
-            },
-            sha256: HashMap::new(),
-        }
-    }
-
-    fn featured_row(id: &str, image: Option<&str>) -> FeaturedRow {
-        FeaturedRow {
-            id: id.to_string(),
-            tagline: Some(format!("{id} 的一句话")),
-            note: None,
-            image: image.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn featured_json_parses_camel_case_and_tolerates_missing_fields() {
-        let rows: Vec<FeaturedRow> = serde_json::from_str(
-            r#"[
-              { "id": "a", "tagline": "一句话", "note": "推荐语", "image": "docs/cover.png", "extra": 1 },
-              { "id": "b" }
-            ]"#,
-        )
-        .expect("featured.json parses");
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].image.as_deref(), Some("docs/cover.png"));
-        // Unknown keys are ignored, and a copy-less row still parses: the UI
-        // falls back to the index description and the plugin's own art.
-        assert_eq!(rows[1].tagline, None);
-        assert_eq!(rows[1].note, None);
-        assert_eq!(rows[1].image, None);
-    }
-
-    #[test]
-    fn featured_rows_drop_ids_the_index_does_not_carry() {
-        let entries = vec![cached_entry("known", "owner/known")];
-        let rows = vec![featured_row("known", None), featured_row("ghost", None)];
-        let merged = merge_featured(&rows, &entries);
-        assert_eq!(merged.len(), 1);
-        assert_eq!(merged[0].id, "known");
-    }
-
-    #[test]
-    fn featured_images_resolve_against_the_plugin_repo() {
-        let entries = vec![cached_entry("known", "owner/known")];
-        let rows = vec![
-            featured_row("known", Some("docs/cover.png")),
-            featured_row("known", Some("https://cdn.test/cover.png")),
-            featured_row("known", Some("http://cdn.test/cover.png")),
-        ];
-        let merged = merge_featured(&rows, &entries);
-        // 去重：同一 id 只留第一条，所以后面两条只用于断言解析规则本身
-        assert_eq!(merged.len(), 1);
-        assert_eq!(
-            merged[0].image.as_deref(),
-            Some("https://raw.githubusercontent.com/owner/known/HEAD/docs/cover.png")
-        );
-        assert_eq!(
-            resolve_asset_url("owner/known", "https://cdn.test/cover.png").as_deref(),
-            Some("https://cdn.test/cover.png")
-        );
-        assert_eq!(resolve_asset_url("owner/known", "http://cdn.test/cover.png"), None);
-    }
-
-    #[test]
-    fn featured_rows_are_deduplicated_and_capped() {
-        let ids: Vec<String> = (0..MAX_FEATURED_ROWS + 3).map(|i| format!("p{i}")).collect();
-        let entries: Vec<CachedEntry> = ids
-            .iter()
-            .map(|id| cached_entry(id, &format!("owner/{id}")))
-            .collect();
-        let mut rows: Vec<FeaturedRow> = ids.iter().map(|id| featured_row(id, None)).collect();
-        rows.insert(1, featured_row("p0", None)); // 重复项：只保留第一次出现的位置
-        let merged = merge_featured(&rows, &entries);
-        assert_eq!(merged.len(), MAX_FEATURED_ROWS);
-        assert_eq!(merged[0].id, "p0");
-        assert_eq!(merged[1].id, "p1");
-    }
-
-    #[test]
-    fn featured_copy_is_trimmed_and_control_characters_are_refused() {
-        let entries = vec![cached_entry("known", "owner/known")];
-        let mut row = featured_row("known", None);
-        row.tagline = Some("  一句话  ".to_string());
-        row.note = Some("   ".to_string());
-        let merged = merge_featured(&[row], &entries);
-        assert_eq!(merged[0].tagline.as_deref(), Some("一句话"));
-        // 纯空白与含控制字符的文案都当“没有”，不把噪声渲染进轮播
-        assert_eq!(merged[0].note, None);
-
-        let mut row = featured_row("known", None);
-        row.tagline = Some("bad\u{7}copy".to_string());
-        row.note = Some("ok".to_string());
-        let merged = merge_featured(&[row], &entries);
-        assert_eq!(merged[0].tagline, None);
-        assert_eq!(merged[0].note.as_deref(), Some("ok"));
-    }
-
-    #[test]
-    fn index_detail_update_time_is_optional() {
-        let detail: IndexDetail = serde_json::from_str(
-            r#"{ "id": "demo", "version": "1.0.0", "updatedAt": "2026-09-20T08:30:00Z" }"#,
-        )
-        .expect("index detail with a timestamp parses");
-        assert_eq!(detail.updated_at.as_deref(), Some("2026-09-20T08:30:00Z"));
-
-        // Entries registered before the field existed must keep parsing: the
-        // whole row is dropped otherwise, timestamp or not.
-        let detail: IndexDetail = serde_json::from_str(r#"{ "id": "demo", "version": "1.0.0" }"#)
-            .expect("index detail without a timestamp parses");
-        assert_eq!(detail.updated_at, None);
-    }
-
-    #[test]
-    fn compute_updates_compares_semver_triples() {
-        let entries = [("a", "1.3.0"), ("b", "1.2.0"), ("c", "1.2.0")];
-        let installed = [
-            ("a".to_string(), "1.2.3".to_string()),
-            ("b".to_string(), "1.2.0".to_string()),
-            // Uninstalled index rows and unparseable versions never update.
-            ("d".to_string(), "9.9.9".to_string()),
-            ("c".to_string(), "not-semver".to_string()),
-        ];
-        let updates = compute_updates(
-            entries.iter().map(|(id, v)| (*id, *v)),
-            installed.into_iter(),
-        );
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].id, "a");
-        assert_eq!(updates[0].current_version, "1.2.3");
-        assert_eq!(updates[0].latest_version, "1.3.0");
-    }
-
-    #[test]
-    fn installed_updatable_versions_filters_by_source() {
-        let scratch = crate::plugins::test_support::Scratch::new();
-        let plugins_dir = scratch.path("plugins");
-        crate::plugins::test_support::write_plugin(
-            &plugins_dir.join("mkt-plugin"),
-            &crate::plugins::test_support::valid_manifest("mkt-plugin"),
-        );
-        let mut records = HashMap::new();
-        let mut marketplace = PluginRecord::fresh("marketplace", 0);
-        marketplace.version = "0.0.1".to_string(); // stale record: disk wins
-        records.insert("mkt-plugin".to_string(), marketplace);
-        records.insert("local-plugin".to_string(), PluginRecord::fresh("local", 0));
-        let versions = installed_updatable_versions(&plugins_dir, &records);
-        // local joins marketplace; the on-disk manifest version (1.2.3)
-        // wins over the stale record, and the directory-less local row
-        // falls back to its empty record version. builtin/ai are out.
-        assert_eq!(
-            versions,
-            vec![
-                ("local-plugin".to_string(), String::new()),
-                ("mkt-plugin".to_string(), "1.2.3".to_string()),
-            ]
-        );
-    }
-
-    #[test]
-    fn marketplace_artwork_targets_a_safe_relative_manifest_path() {
-        let target =
-            |raw: &str| local_artwork_path(&serde_json::json!({ "icon": raw })).unwrap_or_default();
-        assert_eq!(target("docs/icon.png"), "docs/icon.png");
-        assert_eq!(target(" icon.png "), "icon.png");
-        // Remote artwork loads from the webview directly — never materialized.
-        assert_eq!(target("https://example.com/icon.png"), "");
-        // Traversal, non-image extensions and query/hash are refused.
-        assert_eq!(target("../evil.png"), "");
-        assert_eq!(target("/etc/passwd"), "");
-        assert_eq!(target("docs\\icon.png"), "");
-        assert_eq!(target("main.js"), "");
-        assert_eq!(target("docs/icon.png?v=2"), "");
-        assert_eq!(target(""), "");
-        // A manifest without a string icon declares no local target.
-        assert_eq!(local_artwork_path(&serde_json::json!({})), None);
-        assert_eq!(local_artwork_path(&serde_json::json!({ "icon": 7 })), None);
-    }
-
-    #[test]
-    fn write_artwork_creates_nested_directories_and_keeps_bytes() {
-        let scratch = crate::plugins::test_support::Scratch::new();
-        let root = scratch.path("plugin");
-        write_artwork(&root, "docs/icon.png", b"\x89PNG bytes").unwrap();
-        assert_eq!(
-            std::fs::read(root.join("docs/icon.png")).unwrap(),
-            b"\x89PNG bytes"
-        );
-        // The helper re-validates on its own: nothing escapes the root.
-        assert!(write_artwork(&root, "../escape.png", b"x").is_err());
-        assert!(write_artwork(&root, "docs/icon.svg", b"<svg/>").is_ok());
-        assert!(write_artwork(&root, "icon.png?x=1", b"x").is_err());
-    }
-
-    /// Live end-to-end smoke against the real index and release: fetch the
-    /// index, download react-doctor's pinned assets, verify the digests, and
-    /// run the full install transaction into a throwaway HOME. Network-dependent
-    /// and excluded from the default suite; run explicitly with
-    /// `cargo test plugins::market -- --ignored`.
-    #[tokio::test]
-    #[ignore = "hits the live GitHub index"]
-    async fn live_index_install_smoke() {
-        struct NoopEmit;
-        impl crate::event_sink::Emit for NoopEmit {
-            fn emit_json(&self, _name: &str, _raw_json: &str) {}
-        }
-        let sink = crate::event_sink::EventSink::new(Arc::new(NoopEmit));
-
-        let entries = fetch_index_entries().await.expect("index fetch");
-        assert!(
-            !entries.is_empty(),
-            "the live index should list at least one plugin"
-        );
-        // react-doctor is the reference row for artwork materialization: its
-        // release manifest declares docs/icon.png. Fall back to the first row
-        // so the smoke still covers plain installs if it ever disappears.
-        let entry = entries
-            .iter()
-            .find(|entry| entry.info.id == "react-doctor")
-            .unwrap_or(&entries[0]);
-        let id = entry.info.id.clone();
-
-        // Full pipeline: index lookup → asset download → SHA-256 verify →
-        // manifest cross-check → staging/backup transaction → state record.
-        let scratch = crate::plugins::test_support::Scratch::new();
-        let plugins_dir = scratch.path("plugins");
-        let state_path = scratch.path("plugins.json");
-        let info = install_from_marketplace_at(&plugins_dir, &state_path, &sink, &id)
-            .await
-            .expect("live marketplace install");
-        assert_eq!(info.id, id);
-        assert_eq!(info.source, "marketplace");
-        assert!(info.enabled);
-        assert!(plugins_dir.join(&id).join("manifest.json").is_file());
-
-        // Declared brand artwork lands where the panel-tab fallback reads it:
-        // release bundles carry no docs/ tree of their own, so the install
-        // mirrors the index image to the manifest-declared path.
-        let installed: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(plugins_dir.join(&id).join("manifest.json")).unwrap(),
-        )
-        .unwrap();
-        if let Some(rel) = local_artwork_path(&installed) {
-            assert!(
-                entry.info.icon.is_some(),
-                "{id} declares {rel:?} but the index carries no artwork to materialize"
-            );
-            let artwork = plugins_dir.join(&id).join(&rel);
-            assert!(artwork.is_file(), "{id}: {rel} should be materialized");
-            assert!(std::fs::metadata(&artwork).unwrap().len() > 0);
-        }
-
-        // The record carries the manifest version and permissions.
-        let state = crate::plugins::state::read_state(&state_path).unwrap();
-        let record = &state.plugins[&id];
-        assert_eq!(record.source, "marketplace");
-        assert_eq!(record.version, info.version);
-
-        // Update check against the same install: no update row right after
-        // installing the latest indexed version.
-        let updates = compute_updates(
-            entries
-                .iter()
-                .map(|entry| (entry.info.id.as_str(), entry.info.version.as_str())),
-            installed_updatable_versions(&plugins_dir, &state.plugins).into_iter(),
-        );
-        assert!(
-            updates.is_empty(),
-            "fresh install is up to date: {updates:?}"
-        );
-    }
-}
+mod tests;

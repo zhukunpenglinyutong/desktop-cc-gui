@@ -84,6 +84,30 @@ describe("shortcut runtime dispatch", () => {
     stop();
   });
 
+  it("indexes once per settings snapshot and keeps declaration order for conflicting keys", () => {
+    const stop = startShortcutRuntime();
+    let reads = 0;
+    useShortcutsStore.setState({ values: { get newSessionShortcut() { reads++; return "cmd+k"; } } });
+    const palette = vi.fn();
+    const session = vi.fn();
+    const removePalette = registerShortcutHandler("commandPalette", palette);
+    const removeSession = registerShortcutHandler("newSession", session);
+    try {
+      pressKey("k", { meta: true });
+      expect(session).toHaveBeenCalledOnce();
+      expect(palette).not.toHaveBeenCalled();
+      removeSession();
+      pressKey("k", { meta: true });
+      expect(palette).toHaveBeenCalledOnce();
+      pressKey("a");
+      expect(reads).toBe(1);
+    } finally {
+      removeSession();
+      removePalette();
+      stop();
+    }
+  });
+
   it("does not fire an explicitly unbound (cleared) action", () => {
     const stop = startShortcutRuntime();
     useShortcutsStore.setState({ values: { commandPaletteShortcut: "" } });

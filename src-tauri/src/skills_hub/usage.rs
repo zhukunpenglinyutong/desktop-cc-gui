@@ -128,6 +128,89 @@ pub(super) fn normalize_usage(usage: Option<&Value>) -> UsageTokens {
     }
 }
 
+fn new_skill_calls(content: &[Value], seen_block_ids: &mut HashSet<String>) -> Vec<String> {
+    // Only valid skill calls consume a block ID, even across files.
+    let mut blocks: Vec<String> = Vec::new();
+    for block in content {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        if block.get("name").and_then(Value::as_str) != Some("Skill") {
+            continue;
+        }
+        let id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            if seen_block_ids.contains(id) {
+                continue;
+            }
+        }
+        let skill_name = js_string(block.get("input").and_then(|input| input.get("skill")))
+            .trim()
+            .to_string();
+        if skill_name.is_empty() {
+            continue;
+        }
+        if let Some(id) = id {
+            seen_block_ids.insert(id.to_string());
+        }
+        blocks.push(skill_name);
+    }
+    blocks
+}
+
+fn record_turn(
+    obj: &Value,
+    blocks: Vec<String>,
+    skills: &mut Vec<UsageEntry>,
+    index: &mut HashMap<String, usize>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let ts = obj
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let turn_tokens = normalize_usage(obj.get("message").and_then(|m| m.get("usage")));
+    let share = 1.0 / blocks.len() as f64;
+    for skill_name in blocks {
+        let entry_index = match index.get(&skill_name) {
+            Some(&i) => i,
+            None => {
+                let i = skills.len();
+                skills.push(UsageEntry {
+                    skill: skill_name.clone(),
+                    invocations: 0,
+                    last_used_at: None,
+                    tokens: UsageTokens::default(),
+                });
+                index.insert(skill_name, i);
+                i
+            }
+        };
+        let entry = &mut skills[entry_index];
+        entry.invocations += 1; // invocations 不摊
+        if let Some(ts) = &ts {
+            if entry
+                .last_used_at
+                .as_deref()
+                .map(|current| ts.as_str() > current)
+                .unwrap_or(true)
+            {
+                entry.last_used_at = Some(ts.clone());
+            }
+        }
+        entry.tokens.input += turn_tokens.input * share;
+        entry.tokens.output += turn_tokens.output * share;
+        entry.tokens.cached_input += turn_tokens.cached_input * share;
+        entry.tokens.cache_creation += turn_tokens.cache_creation * share;
+        entry.tokens.reasoning += turn_tokens.reasoning * share;
+    }
+}
+
 /// upstream scanFile：行预筛 `"name":"Skill"` 子串，命中才 JSON 解析；
 /// tool_use/Skill/id 跨文件去重/input.skill 非空；turn token 按 block 数均摊。
 pub(super) fn scan_transcript_file(
@@ -158,77 +241,8 @@ pub(super) fn scan_transcript_file(
         else {
             continue;
         };
-        // 先收集本 turn 的 fresh Skill 调用，再均摊 usage。
-        let mut blocks: Vec<String> = Vec::new();
-        for block in content {
-            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                continue;
-            }
-            if block.get("name").and_then(Value::as_str) != Some("Skill") {
-                continue;
-            }
-            let id = block
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
-            if let Some(id) = id {
-                if seen_block_ids.contains(id) {
-                    continue;
-                }
-            }
-            let skill_name = js_string(block.get("input").and_then(|input| input.get("skill")))
-                .trim()
-                .to_string();
-            if skill_name.is_empty() {
-                continue;
-            }
-            if let Some(id) = id {
-                seen_block_ids.insert(id.to_string());
-            }
-            blocks.push(skill_name);
-        }
-        if blocks.is_empty() {
-            continue;
-        }
-        let ts = obj
-            .get("timestamp")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let turn_tokens = normalize_usage(obj.get("message").and_then(|m| m.get("usage")));
-        let share = 1.0 / blocks.len() as f64;
-        for skill_name in blocks {
-            let entry_index = match index.get(&skill_name) {
-                Some(&i) => i,
-                None => {
-                    let i = skills.len();
-                    skills.push(UsageEntry {
-                        skill: skill_name.clone(),
-                        invocations: 0,
-                        last_used_at: None,
-                        tokens: UsageTokens::default(),
-                    });
-                    index.insert(skill_name, i);
-                    i
-                }
-            };
-            let entry = &mut skills[entry_index];
-            entry.invocations += 1; // invocations 不摊
-            if let Some(ts) = &ts {
-                if entry
-                    .last_used_at
-                    .as_deref()
-                    .map(|current| ts.as_str() > current)
-                    .unwrap_or(true)
-                {
-                    entry.last_used_at = Some(ts.clone());
-                }
-            }
-            entry.tokens.input += turn_tokens.input * share;
-            entry.tokens.output += turn_tokens.output * share;
-            entry.tokens.cached_input += turn_tokens.cached_input * share;
-            entry.tokens.cache_creation += turn_tokens.cache_creation * share;
-            entry.tokens.reasoning += turn_tokens.reasoning * share;
-        }
+        let blocks = new_skill_calls(content, seen_block_ids);
+        record_turn(&obj, blocks, skills, index);
     }
 }
 
@@ -320,67 +334,65 @@ pub(super) fn scan_skill_usage_in(projects_dir: &Path, force: bool) -> Value {
     Value::Object(out)
 }
 
+fn directory_leaf(value: &str) -> String {
+    value
+        .replace('\\', "/")
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .last()
+        .map(|leaf| leaf.trim().to_lowercase())
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+struct InstalledIndex<'a> {
+    by_directory: HashMap<String, &'a Value>,
+    by_leaf: HashMap<String, Option<&'a Value>>,
+    by_name: HashMap<String, Option<&'a Value>>,
+}
+
+impl<'a> InstalledIndex<'a> {
+    fn new(installed: &'a [Value]) -> Self {
+        let mut index = Self::default();
+        for skill in installed {
+            let directory = js_string(skill.get("directory"));
+            let dir = directory.trim().to_lowercase();
+            if !dir.is_empty() {
+                index.by_directory.insert(dir, skill);
+            }
+            Self::index_unique(&mut index.by_leaf, directory_leaf(&directory), skill);
+            let name = js_string(skill.get("name")).trim().to_lowercase();
+            Self::index_unique(&mut index.by_name, name, skill);
+        }
+        index
+    }
+
+    // Empty aliases cannot match. A repeated alias stays ambiguous even for a third entry.
+    fn index_unique(map: &mut HashMap<String, Option<&'a Value>>, alias: String, skill: &'a Value) {
+        if !alias.is_empty() {
+            map.entry(alias)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(skill));
+        }
+    }
+
+    fn find(&self, value: &str) -> Option<&'a Value> {
+        let norm = value.trim().to_lowercase();
+        self.by_directory
+            .get(&norm)
+            .copied()
+            .or_else(|| self.by_leaf.get(&norm).copied().flatten())
+            .or_else(|| self.by_name.get(&norm).copied().flatten())
+    }
+}
+
 /// upstream local-api.js 的 skill_usage join：directory 精确 → directory leaf 唯一 →
 /// name 唯一；unusedInstalled = 未被匹配的 installed。不输出 cost 和 models。
 pub(super) fn skill_usage_query(force: bool) -> Value {
     let usage = scan_skill_usage(force);
     let installed = list_installed_skills();
 
-    fn directory_leaf(value: &str) -> String {
-        value
-            .replace('\\', "/")
-            .split('/')
-            .filter(|part| !part.is_empty())
-            .last()
-            .map(|leaf| leaf.trim().to_lowercase())
-            .unwrap_or_default()
-    }
-
-    let mut leaf_counts: HashMap<String, usize> = HashMap::new();
-    for skill in &installed {
-        let leaf = directory_leaf(&js_string(skill.get("directory")));
-        if !leaf.is_empty() {
-            *leaf_counts.entry(leaf).or_insert(0) += 1;
-        }
-    }
-    let mut by_directory: HashMap<String, &Value> = HashMap::new();
-    let mut by_leaf: HashMap<String, &Value> = HashMap::new();
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    let mut by_name: HashMap<String, &Value> = HashMap::new();
-    for skill in &installed {
-        let dir = js_string(skill.get("directory")).trim().to_lowercase();
-        if !dir.is_empty() {
-            by_directory.insert(dir, skill);
-        }
-        let leaf = directory_leaf(&js_string(skill.get("directory")));
-        if !leaf.is_empty() && leaf_counts.get(&leaf) == Some(&1) {
-            by_leaf.insert(leaf, skill);
-        }
-        let name = js_string(skill.get("name")).trim().to_lowercase();
-        if !name.is_empty() {
-            *name_counts.entry(name.clone()).or_insert(0) += 1;
-            by_name.entry(name).or_insert(skill);
-        }
-    }
-    let find_installed = |value: &str| -> Option<&Value> {
-        let norm = value.trim().to_lowercase();
-        if norm.is_empty() {
-            return None;
-        }
-        if let Some(skill) = by_directory.get(&norm) {
-            return Some(skill);
-        }
-        if let Some(skill) = by_leaf.get(&norm) {
-            return Some(skill);
-        }
-        if name_counts.get(&norm) == Some(&1) {
-            if let Some(skill) = by_name.get(&norm) {
-                return Some(skill);
-            }
-        }
-        None
-    };
-
+    let installed_index = InstalledIndex::new(&installed);
     let mut used_skill_ids: HashSet<String> = HashSet::new();
     let usage_skills = usage
         .get("skills")
@@ -389,7 +401,7 @@ pub(super) fn skill_usage_query(force: bool) -> Value {
         .unwrap_or_default();
     let mut joined: Vec<Value> = Vec::new();
     for entry in &usage_skills {
-        let matched = find_installed(&js_string(entry.get("skill")));
+        let matched = installed_index.find(&js_string(entry.get("skill")));
         if let Some(id) = matched.and_then(|m| m.get("id")).and_then(Value::as_str) {
             if !id.is_empty() {
                 used_skill_ids.insert(id.to_string());
@@ -433,3 +445,6 @@ pub(super) fn skill_usage_query(force: bool) -> Value {
         "unusedInstalled": unused_installed,
     })
 }
+
+#[cfg(test)]
+mod tests;

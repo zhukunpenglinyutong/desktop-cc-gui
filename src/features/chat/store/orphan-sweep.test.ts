@@ -1,3 +1,4 @@
+import "../chat-ipc-test-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "../store";
@@ -11,11 +12,6 @@ vi.mock("@/lib/ipc", () => ({
     liveRuns: vi.fn(),
     rescanSessions: vi.fn(async () => {}),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 const SILENT = sessionKey("codex", "s-silent", "/tmp/ws");

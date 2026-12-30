@@ -1,10 +1,12 @@
 mod agy;
+pub(crate) mod claude_sessions;
 pub(crate) mod codex_image_budget;
 pub(crate) mod codex_titles;
-pub(crate) mod claude_sessions;
 pub(crate) mod discovery;
 pub(crate) mod edit;
 mod extract;
+#[cfg(test)]
+mod fixtures;
 pub(crate) mod images;
 pub mod reader;
 pub mod scanner;
@@ -30,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub seq: i64,
@@ -202,7 +204,7 @@ fn chrono_like_rfc3339_ms(s: &str) -> Option<i64> {
     let minute: i64 = ti.next()?.parse().ok()?;
     let second: i64 = ti.next().unwrap_or("0").parse().ok()?;
 
-    let offset_minutes: i64 = if offset_part.starts_with('Z') || offset_part.is_empty() {
+    let offset_minutes: i128 = if offset_part.starts_with('Z') || offset_part.is_empty() {
         0
     } else {
         let sign = if offset_part.starts_with('-') { -1 } else { 1 };
@@ -210,14 +212,18 @@ fn chrono_like_rfc3339_ms(s: &str) -> Option<i64> {
         let mut oi = body.split(':');
         let oh: i64 = oi.next()?.parse().ok()?;
         let om: i64 = oi.next().unwrap_or("0").parse().ok()?;
-        sign * (oh * 60 + om)
+        sign * (i128::from(oh) * 60 + i128::from(om))
     };
 
-    Some(civil_to_epoch_ms(year, month, day, hour, minute, second) - offset_minutes * 60_000)
+    let local = civil_to_epoch_ms(year, month, day, hour, minute, second);
+    i64::try_from(local - offset_minutes * 60_000).ok()
 }
 
 /// Days-from-civil algorithm (Howard Hinnant), no external deps.
-fn civil_to_epoch_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+fn civil_to_epoch_ms(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i128 {
+    // Transcript fields can span the entire i64 range. Narrow only after applying the offset.
+    let [year, month, day, hour, minute, second] =
+        [year, month, day, hour, minute, second].map(i128::from);
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;

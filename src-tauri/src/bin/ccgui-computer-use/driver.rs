@@ -369,13 +369,20 @@ pub(crate) fn action_type(text: &str) -> Result<String, String> {
 }
 
 fn named_key(name: &str) -> Option<Key> {
-    let key = match name {
-        "enter" | "return" => Key::Return,
-        "tab" => Key::Tab,
-        "esc" | "escape" => Key::Escape,
-        "backspace" => Key::Backspace,
-        "delete" | "del" => Key::Delete,
-        "space" => Key::Space,
+    navigation_key(name)
+        .or_else(|| editing_key(name))
+        .or_else(|| function_key(name))
+        .or_else(|| {
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Some(Key::Unicode(c)),
+                _ => None,
+            }
+        })
+}
+
+fn navigation_key(name: &str) -> Option<Key> {
+    Some(match name {
         "up" => Key::UpArrow,
         "down" => Key::DownArrow,
         "left" => Key::LeftArrow,
@@ -384,11 +391,29 @@ fn named_key(name: &str) -> Option<Key> {
         "end" => Key::End,
         "pageup" => Key::PageUp,
         "pagedown" => Key::PageDown,
+        _ => return None,
+    })
+}
+
+fn editing_key(name: &str) -> Option<Key> {
+    Some(match name {
+        "enter" | "return" => Key::Return,
+        "tab" => Key::Tab,
+        "esc" | "escape" => Key::Escape,
+        "backspace" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "space" => Key::Space,
         "capslock" => Key::CapsLock,
         "cmd" | "command" | "meta" | "super" | "win" => Key::Meta,
         "ctrl" | "control" => Key::Control,
         "alt" | "option" => Key::Alt,
         "shift" => Key::Shift,
+        _ => return None,
+    })
+}
+
+fn function_key(name: &str) -> Option<Key> {
+    Some(match name {
         "f1" => Key::F1,
         "f2" => Key::F2,
         "f3" => Key::F3,
@@ -401,15 +426,8 @@ fn named_key(name: &str) -> Option<Key> {
         "f10" => Key::F10,
         "f11" => Key::F11,
         "f12" => Key::F12,
-        single => {
-            let mut chars = single.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Key::Unicode(c),
-                _ => return None,
-            }
-        }
-    };
-    Some(key)
+        _ => return None,
+    })
 }
 
 /// Parse "cmd+shift+t" into held modifiers + the final key. A lone modifier

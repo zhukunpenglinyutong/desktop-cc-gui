@@ -99,7 +99,10 @@ vi.mock("@/features/skills/api", async (importOriginal) => {
   };
 });
 
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
+import { selectSelectedBot, getSelectedBot, clearSelectedBot } from "@/features/bots/selected-bot";
+import { BotPromptPreview } from "./bot-prompt-preview";
+import { MemorySection } from "./memory-section";
 import { useBotStore } from "@/features/bots/bot-store";
 import { useMemoryStore } from "@/features/bots/memory";
 import { BotsPane } from "./BotsPane";
@@ -198,6 +201,7 @@ beforeEach(() => {
   ipcMock.listBots.mockClear();
   ipcMock.updateBot.mockClear();
   ipcMock.memoryAdd.mockClear();
+  ipcMock.memoryList.mockClear();
   memory.added = [];
   memory.view = {
     memory: emptyLedger("memory", "bot-1"),
@@ -527,5 +531,137 @@ describe("BotsPane", () => {
     expect(
       diagram!.querySelectorAll("input, textarea, button, [role='switch']"),
     ).toHaveLength(0);
+  });
+});
+
+describe("bot editor and memory ownership", () => {
+  const closeButton = () => findButton((el) => el.getAttribute("aria-label") === i18n.t("common.close"))!;
+
+  it("flushes an unsaved edit exactly once on close before debounce", async () => {
+    await render();
+    await openEditor();
+    const input = [...document.querySelectorAll("input")].find((item) => item.value === "太奶")!;
+    await typeInto(input, "draft");
+    await act(async () => closeButton().click());
+    expect(ipcMock.updateBot).toHaveBeenCalledExactlyOnceWith("bot-1", expect.objectContaining({ name: "draft" }));
+    expect(firstRow()).toBeTruthy();
+  });
+
+  it("does not report saved or destroy the draft when a close-triggered save fails", async () => {
+    await render();
+    await openEditor();
+    const input = [...document.querySelectorAll("input")].find((item) => item.value === "太奶")!;
+    await typeInto(input, "retry me");
+    ipcMock.updateBot.mockRejectedValueOnce(new Error("write denied"));
+    await act(async () => closeButton().click());
+    expect(input.isConnected).toBe(true);
+    expect(input.value).toBe("retry me");
+    expect(text()).toContain("write denied");
+    await act(async () => closeButton().click());
+    expect(ipcMock.updateBot).toHaveBeenCalledTimes(2);
+    expect(firstRow()).toBeTruthy();
+  });
+
+  it("can discard a rejected draft only after confirming, without replaying a failed save", async () => {
+    await render();
+    await openEditor();
+    const input = [...document.querySelectorAll("input")].find((item) => item.value === "太奶")!;
+    await typeInto(input, "discard me");
+    ipcMock.updateBot.mockRejectedValueOnce(new Error("no write access"));
+    await act(async () => closeButton().click());
+    const discard = () => [...document.querySelectorAll("button")].filter(
+      (el) => el.textContent === i18n.t("git.discard"),
+    ).at(-1)!;
+    await act(async () => discard().click());
+    await act(async () => findButton((el) => el.textContent === i18n.t("common.cancel"))!.click());
+    expect(input.value).toBe("discard me");
+    await act(async () => discard().click());
+    await act(async () => discard().click());
+    expect(ipcMock.updateBot).toHaveBeenCalledTimes(1);
+    expect(firstRow()).toBeTruthy();
+    expect(text()).not.toContain(i18n.t("settings.botSavedNotice"));
+  });
+
+  it("waits for an earlier autosave before writing a newer edit on close", async () => {
+    const pending = Promise.withResolvers<BotConfig>();
+    ipcMock.updateBot.mockReturnValueOnce(pending.promise);
+    await render();
+    await openEditor();
+    const input = [...document.querySelectorAll("input")].find((item) => item.value === "太奶")!;
+    await typeInto(input, "first");
+    await vi.waitFor(() => expect(ipcMock.updateBot).toHaveBeenCalledTimes(1));
+    await typeInto(input, "second");
+    await act(async () => closeButton().click());
+    expect(ipcMock.updateBot).toHaveBeenCalledTimes(1);
+    await act(async () => pending.resolve(makeBot({ name: "first" })));
+    expect(ipcMock.updateBot).toHaveBeenCalledTimes(2);
+    expect(ipcMock.updateBot).toHaveBeenLastCalledWith("bot-1", expect.objectContaining({ name: "second" }));
+    expect(firstRow()).toBeTruthy();
+  });
+
+  it("preserves a selected bot when deletion fails and clears it after a successful retry", async () => {
+    const { id, name, avatar } = makeBot();
+    selectSelectedBot("/fixture", null, { id, name, avatar });
+    const remove = async () => {
+      const button = findButton((el) => el.getAttribute("aria-label") === i18n.t("settings.agentDelete"))!;
+      await act(async () => button.click());
+      await act(async () => findButton((el) => el.textContent === i18n.t("common.confirm"))!.click());
+    };
+    try {
+      await render();
+      ipcMock.deleteBot.mockRejectedValueOnce(new Error("delete denied"));
+      await remove();
+      expect(text()).toContain("delete denied");
+      expect(getSelectedBot("/fixture", null)?.id).toBe(id);
+      await remove();
+      expect(getSelectedBot("/fixture", null)).toBeNull();
+    } finally {
+      clearSelectedBot("/fixture", null);
+    }
+  });
+
+  it("does not fetch or reveal cached ledgers in a memory-disabled preview", async () => {
+    const bot = makeBot();
+    const disabled = { ...bot, memory: { ...bot.memory, enabled: false } };
+    memory.view = {
+      memory: { ...emptyLedger("memory", bot.id), entries: [{ content: "private-memory" }] },
+      user: { ...emptyLedger("user", ""), entries: [{ content: "private-user" }] },
+    };
+    await useMemoryStore.getState().refresh(bot.id);
+    ipcMock.memoryList.mockClear();
+    await act(async () => root.render(<BotPromptPreview bot={disabled} onClose={() => {}} />));
+    expect(ipcMock.memoryList).not.toHaveBeenCalled();
+    expect(text()).not.toContain("private-memory");
+    expect(text()).not.toContain("private-user");
+  });
+
+  it("does not let a late old-bot write reclaim the active ledger", async () => {
+    const pending = Promise.withResolvers<{ id: string; content: string }>();
+    ipcMock.memoryAdd.mockReturnValueOnce(pending.promise);
+    const show = async (id: string) => {
+      await act(async () => root.render(<MemorySection bot={makeBot({ id })} engines={[]} onChange={() => {}} />));
+    };
+    await show("A");
+    await typeIntoTextarea(container.querySelector("textarea")!, "note");
+    await act(async () => findButton((el) => el.textContent === i18n.t("settings.memoryAdd"))!.click());
+    await show("B");
+    await act(async () => pending.resolve({ id: "A-note", content: "note" }));
+    expect(useMemoryStore.getState().botId).toBe("B");
+    expect(ipcMock.memoryList).toHaveBeenCalledTimes(2);
+  });
+
+  it("continues a rejected batch in order, reports first failure and never approves it", async () => {
+    const pending = ["one", "two"].map((id) => ({
+      id, op: "add", botId: "bot-1", target: "memory", origin: "agent", content: id,
+    }));
+    (memory.view as { pending: unknown[] }).pending = pending;
+    ipcMock.memoryPendingApprove.mockClear();
+    ipcMock.memoryPendingReject.mockClear().mockRejectedValueOnce(new Error("stale note"));
+    await act(async () => root.render(<MemorySection bot={makeBot()} engines={[]} onChange={() => {}} />));
+    await act(async () => findButton((el) => el.textContent === i18n.t("settings.memoryPendingRejectAll"))!.click());
+    expect(ipcMock.memoryPendingReject.mock.calls).toEqual([["one"], ["two"]]);
+    expect(ipcMock.memoryPendingApprove).not.toHaveBeenCalled();
+    expect(ipcMock.memoryList).toHaveBeenCalledTimes(2);
+    expect(text()).toContain("stale note");
   });
 });
