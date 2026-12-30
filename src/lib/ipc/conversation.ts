@@ -70,7 +70,21 @@ export interface QuestionSpec {
 
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
+/** Public bot identity captured from a verified history row.
+ *
+ * This is deliberately display-only. It carries no prompt body or generated
+ * instructions, so a reloaded timeline can keep the badge without exposing
+ * the private bot block that produced the turn. */
+export interface AgentBadge {
+  name: string;
+  icon?: string;
+  botId?: string;
+}
+
 export interface Message {
+  /** Live anchor after native paste recovery; reload already returns this text. */
+  forkText?: string;
+  hostAppendedBot?: boolean;
   seq: number;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
@@ -146,6 +160,11 @@ export interface Message {
   };
   /** Image attachments: data URLs render directly, absolute paths load via readFile. */
   images?: string[];
+  /** Verified public bot identity for a persisted user turn. */
+  agentBadge?: AgentBadge;
+  /** Export-only attachment count. It may be present when image bytes were not
+   * materialized, including for remote image-only turns. */
+  imageCount?: number;
 }
 
 export interface SessionPage {
@@ -166,6 +185,8 @@ export interface SessionFileDocument {
   version: string;
 }
 
+export type PastedTextAttachments = Record<string, { inserted: string; original: string }>;
+
 export interface EngineInfo {
   id: string;
   available: boolean;
@@ -173,6 +194,8 @@ export interface EngineInfo {
    * picker and history lists; running sessions are unaffected. */
   enabled: boolean;
   supportsImages: boolean;
+  /** Local modes that can read pasted text in the app data directory. */
+  pastedTextFilePermissions?: string[];
   supportsEffort?: boolean;
   /** Whether the engine can mount the app's computer-use driver (an MCP
    *  server it accepts at launch). The composer's `/ccgui-cua` refuses on
@@ -352,6 +375,9 @@ export interface RunActivitySnapshot {
 }
 
 export interface SendResult {
+  /** Effective prompt identity after native paste recovery, before engine annotations. */
+  agentPromptHash?: string;
+  forkText?: string;
   runId: string;
   sessionId: string | null;
 }

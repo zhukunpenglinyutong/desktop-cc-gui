@@ -1,6 +1,6 @@
-import type { EngineInfo } from "@/lib/ipc";
+import type { EngineInfo, Workspace } from "@/lib/ipc";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
-import { PERMISSION_PREF_KEY } from "./persistence";
+import { PERMISSION_PREF_KEY, type ActiveSession } from "./persistence";
 
 const PERMISSION_MODES: readonly ComposerPermission[] = [
   "auto",
@@ -30,4 +30,19 @@ export function effectivePermission(
   return supported.includes(selected)
     ? selected
     : (supported[0] as ComposerPermission);
+}
+
+export function canAttachPastedText(
+  engines: EngineInfo[],
+  active: ActiveSession | null,
+  selected: ComposerPermission,
+  workspaces: Pick<Workspace, "path" | "remote">[],
+): boolean {
+  if (!active?.workspacePath) return false;
+  const workspace = workspaces.find((w) => w.path === active.workspacePath);
+  if (!workspace || workspace.remote) return false;
+  const engineInfo = engines.find((engine) => engine.id === active.engine);
+  if (!engineInfo?.enabled || !engineInfo.available) return false;
+  const mode = effectivePermission(engines, active.engine, selected);
+  return engineInfo.pastedTextFilePermissions?.includes(mode) ?? false;
 }

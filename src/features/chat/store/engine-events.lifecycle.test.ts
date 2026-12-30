@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
+import { pendingRuns, runLifecycles } from "./engine-lifecycle";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -248,6 +249,30 @@ describe("incremental internal frame routing", () => {
     expect(owned).not.toHaveBeenCalledWith(expect.objectContaining({ payload: { ok: false } }));
     expect(owned).toHaveBeenCalledTimes(1);
     expect(owned).toHaveBeenCalledWith(expect.objectContaining({ payload: { ok: true } }));
+  });
+
+  it("retains host provenance registered before the session id arrives", async () => {
+    const frame = '<CCGUI_INTERNAL_agentpromptv1>{"ccguiAgentPromptHash":"' + "a".repeat(64) + '"}</CCGUI_INTERNAL_agentpromptv1>';
+    const settle = registerPendingRunLifecycle("host-pending", {
+      turnId: "host", engine: "claude", sessionId: null, workspace, captures: [], acceptedFrames: [frame],
+    });
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settle("host-session");
+    await vi.waitFor(() => expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledWith("claude", "host-session", [frame], workspace.path));
+  });
+
+  it("persists the effective prompt identity returned after early session and terminal events", async () => {
+    const frame = '<CCGUI_INTERNAL_agentpromptv1>{"ccguiAgentPromptHash":"' + "b".repeat(64) + '"}</CCGUI_INTERNAL_agentpromptv1>';
+    const settle = registerPendingRunLifecycle("late-prompt", {
+      turnId: "late", engine: "claude", sessionId: null, workspace, captures: [], acceptedFrames: [],
+    });
+    bindRunLifecycle("late-prompt", "late-run", "native-late");
+    finishRunLifecycle("late-run", "completed");
+    expect(ipc.recordAcceptedInternalFrames).not.toHaveBeenCalled();
+    settle("native-late", [frame]);
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledExactlyOnceWith("claude", "native-late", [frame], workspace.path);
+    settle("native-late", [frame]);
+    expect(ipc.recordAcceptedInternalFrames).toHaveBeenCalledTimes(1);
   });
 
   it("persists only a validator-accepted frame after the native session is known", async () => {
@@ -702,6 +727,51 @@ describe("subagent status refresh lifecycle", () => {
     expect(deps.refreshSubagentStatus).toHaveBeenCalledTimes(1);
     expect(deps.refreshSubagentStatus).toHaveBeenCalledWith(key);
     expect(deps.drainQueue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["done", "error"] as const)("releases only the matching disconnected launch on %s and ignores late output", async kind => {
+    const { key, state, deps } = statusDeps();
+    const runId = "lost-receipt-" + kind;
+    const sessionId = "status-session";
+    const afterTurn = vi.fn();
+    const unsubscribe = vi.fn();
+    fixtureDisposers.push(registerTurnHooks("test.lost-receipt", { afterTurn }));
+    fixtureDisposers.push(() => {
+      unregisterRunLifecycle(runId);
+      runRouting.delete(runId);
+      untrackRun(runId);
+      settledRuns.delete(runId);
+    });
+    const settle = registerPendingRunLifecycle(runId, {
+      engine: "omp", sessionId, workspace, turnId: runId, captures: [],
+    });
+    routeRun(runId, key);
+    state.bySession[key].messages = [{ seq: 1, role: "user", text: "检查😀", ts: null }];
+    const base = { runId, engine: "omp", sessionId };
+    const reply = { ...base, seq: 2, kind: "message" as const, data: { role: "assistant", text: "结果" } };
+    handleEngineEvents([{ ...base, seq: 1, kind: "launch", data: {} }, reply], deps as never);
+    const owner = runLifecycles.get(runId)!;
+    expect(owner.receivedOutput).toBe(true);
+    bindRunLifecycle(runId, runId);
+    settle();
+    owner.stopDeliveryCheck = unsubscribe;
+    Object.assign(state.bySession[key], { deliveryRunId: runId, deliveryUncertain: true });
+    expect(pendingRuns.has(runId)).toBe(false);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    const terminal = { ...base, seq: 3, kind, data: kind === "done" ? {} : "stopped" };
+    handleEngineEvents([terminal, reply, terminal], deps as never);
+    settle(sessionId);
+    await Promise.resolve();
+    expect(state.bySession[key].messages.map(m => m.text)).toEqual(["检查😀", "结果"]);
+    expect(state.bySession[key]).toMatchObject({ streaming: false, deliveryUncertain: false });
+    expect(state.bySession[key].deliveryRunId).toBeUndefined();
+    expect(runRouting.has(runId)).toBe(false);
+    expect(runLifecycles.has(runId)).toBe(false);
+    expect(unsubscribe).toHaveBeenCalledOnce();
+    expect(deps.drainQueue).toHaveBeenCalledOnce();
+    expect(afterTurn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      runId, status: kind === "done" ? "completed" : "failed",
+    }));
   });
 
   it("cancels pending status work as soon as an observed run starts", () => {

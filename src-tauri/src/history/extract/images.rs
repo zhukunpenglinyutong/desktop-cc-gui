@@ -8,24 +8,27 @@ use std::path::PathBuf;
 pub(super) struct RowImages {
     urls: Vec<String>,
     omitted: bool,
+    count: u32,
 }
 
 impl RowImages {
     pub(super) fn record(&mut self, mode: ImageMode, load: impl FnOnce() -> Option<String>) {
         match mode {
+            ImageMode::CountOnly => self.count += 1,
             ImageMode::SkipDataUrls => self.omitted = true,
             ImageMode::Collect => self.urls.extend(load()),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.omitted && self.urls.is_empty()
+        self.count == 0 && !self.omitted && self.urls.is_empty()
     }
 
     pub(super) fn into_row(self, role: &str, text: String, ts: Option<String>) -> LineRow {
         LineRow {
             images: self.urls,
-            images_omitted: self.omitted,
+            images_omitted: self.omitted || self.count > 0,
+            image_count: (self.count > 0).then_some(self.count),
             ..LineRow::new(role, text, ts)
         }
     }
@@ -34,7 +37,7 @@ impl RowImages {
 /// Paths embedded by `kimi_prompt_with_images`, `minimax_prompt_with_images`,
 /// or `agy_prompt_with_images` after the marker block, one `<image path="...">`
 /// tag per attachment.
-pub(crate) fn embedded_image_paths(block: &str) -> Vec<String> {
+fn embedded_image_paths(block: &str) -> Vec<String> {
     const TAG: &str = "<image path=\"";
     let mut out = Vec::new();
     let mut rest = block;
@@ -49,6 +52,29 @@ pub(crate) fn embedded_image_paths(block: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// The host appends one trailer. Earlier markers and tags can be literal
+/// examples in the user's question. Some writers trim image-only prompts.
+pub(in crate::history) fn split_image_trailer<'a>(
+    text: &'a str,
+    marker: &str,
+) -> (&'a str, Vec<String>) {
+    let Some((before, after)) = text.rsplit_once(marker.trim()) else {
+        return (text, Vec::new());
+    };
+    if !(before.trim().is_empty() || before.ends_with("\n\n") || before.ends_with("\r\n\r\n"))
+        || !(after.starts_with('\n') || after.starts_with("\r\n"))
+        || !after.trim_end().ends_with("</image>")
+    {
+        return (text, Vec::new());
+    }
+    let paths = embedded_image_paths(after);
+    if paths.is_empty() {
+        (text, paths)
+    } else {
+        (before.trim_end(), paths)
+    }
 }
 
 /// pi/omp image content part (`{type:"image", data, mimeType}`) -> data URL.
@@ -130,11 +156,8 @@ pub(super) fn image_field<'a>(part: &'a Value, key: &str) -> Option<&'a str> {
 
 /// Kimi and MiniMax append a private image-path block after the actual prompt.
 pub(super) fn marked_prompt(mut text: String, marker: &str, ts: Option<String>) -> super::LineRows {
-    let mut images = Vec::new();
-    if let Some(start) = text.find(marker) {
-        images = embedded_image_paths(&text[start..]);
-        text.truncate(text[..start].trim_end().len());
-    }
+    let (visible, images) = split_image_trailer(&text, marker);
+    text.truncate(visible.len());
     if super::user_row_is_visible(&text, !images.is_empty()) {
         vec![LineRow {
             images,

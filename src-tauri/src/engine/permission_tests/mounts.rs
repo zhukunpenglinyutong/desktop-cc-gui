@@ -125,6 +125,7 @@ fn engine_info_exposes_computer_use_support_under_its_camel_case_key() {
         enabled: true,
         plan: PlanApproval::Legacy,
         supports_images: true,
+        pasted_text_file_permissions: Vec::new(),
         supports_computer_use: true,
         supports_memory: true,
         supports_effort: true,

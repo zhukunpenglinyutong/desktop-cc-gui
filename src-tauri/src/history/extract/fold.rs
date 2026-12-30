@@ -22,6 +22,7 @@ pub(super) fn try_collect_session(
         walk_lines(reader, extract, accepted_internal_frames, |_, row| {
             emit(row)
         })
+        .map(|_| ())
     })
 }
 
@@ -207,7 +208,11 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         messages.push(Message {
             seq,
             compact_command_seq,
-            role: row.role,
+            role: crate::history::MessageRole {
+                role: row.role,
+                agent_badge: row.agent_badge,
+                image_count: row.image_count,
+            },
             text: row.text,
             ts: row.ts,
             path: row.path,

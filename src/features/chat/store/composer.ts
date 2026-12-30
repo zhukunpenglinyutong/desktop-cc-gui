@@ -1,5 +1,6 @@
 import { patchSession } from "./stream";
-import { isEmptyAttachments } from "./attachments";
+import { pasteForText } from "@/components/application/ai-chat/pasted-text-mention";
+import { isEmptyAttachments, updatePasteOwners } from "./attachments";
 import type { ChatStore } from "./types";
 import type { StoreSet } from "./context";
 
@@ -28,7 +29,26 @@ export function createComposerActions(
 
   return {
     setDraft: (key, text) => {
-      set((s) => ({ drafts: { ...s.drafts, [key]: text } }));
+      set((s) => {
+        const drafts = { ...s.drafts, [key]: text };
+        const composerAttachmentMoves = updatePasteOwners(s.composerAttachmentMoves, (owner, pending) =>
+          owner === key && !text.includes(pending) ? null : owner);
+        const current = s.composerAttachments[key];
+        if (!current?.pastedTexts) return { drafts, composerAttachmentMoves };
+        const entries = Object.entries(current.pastedTexts);
+        const retained = entries.filter(([mention]) => text.includes(mention))
+          .map(([mention, paste]) => [mention, pasteForText(text, mention, paste)] as const);
+        if (
+          entries.length === retained.length &&
+          retained.every(([mention, paste]) => current.pastedTexts?.[mention] === paste)
+        ) return { drafts, composerAttachmentMoves };
+
+        const next = { ...current, pastedTexts: retained.length ? Object.fromEntries(retained) : undefined };
+        const composerAttachments = { ...s.composerAttachments };
+        if (isEmptyAttachments(next)) delete composerAttachments[key];
+        else composerAttachments[key] = next;
+        return { drafts, composerAttachments, composerAttachmentMoves };
+      });
     },
     setComposerAttachments: (key, next) => {
       set((s) => {

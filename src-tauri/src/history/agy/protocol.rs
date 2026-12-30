@@ -1,82 +1,80 @@
-pub(super) struct ProtoText {
-    pub(super) depth: u8,
-    pub(super) field: u64,
-    pub(super) text: String,
-}
-
+use super::*;
 pub(super) fn is_clean_text(text: &str) -> bool {
     text.chars()
         .all(|c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
 }
 
-pub(super) fn proto_strings(buf: &[u8]) -> Vec<ProtoText> {
-    let mut out = Vec::new();
-    walk_proto(buf, 0, &mut out);
-    out
-}
+#[derive(Debug)]
+pub(super) struct MalformedProto;
 
-fn walk_proto(buf: &[u8], depth: u8, out: &mut Vec<ProtoText>) {
-    if depth > 8 {
-        return;
-    }
-    let mut i = 0;
-    while i < buf.len() {
-        let Some((tag, i2)) = read_varint(buf, i) else {
-            break;
+/// The outer message wraps the turn. Only depth 1 field 1 (assistant) or
+/// field 2 (user) is visible. Never interpret a string or an opaque tool
+/// payload as another protobuf message. Fields 3 and 8 are thinking and a
+/// duplicate reply respectively. A tool-only step can have no text at all.
+pub(super) fn decode_step(kind: i64, mut payload: &[u8]) -> Result<Step, MalformedProto> {
+    let mut texts = Vec::new();
+    while !payload.is_empty() {
+        let (_, body) = read_field(&mut payload)?;
+        let Some(mut body) = body else { continue };
+        let text_field = match kind {
+            STEP_USER => 2,
+            STEP_ASSISTANT => 1,
+            _ => continue,
         };
-        let field = tag >> 3;
-        match (tag & 7) as u32 {
-            0 => match read_varint(buf, i2) {
-                Some((_, n)) => i = n,
-                None => break,
-            },
-            1 if i2 + 8 <= buf.len() => i = i2 + 8,
-            5 if i2 + 4 <= buf.len() => i = i2 + 4,
-            2 => {
-                let Some((len, i3)) = read_varint(buf, i2) else {
-                    break;
-                };
-                let end = i3.saturating_add(len as usize);
-                if end > buf.len() {
-                    i += 1;
-                    continue;
+        while !body.is_empty() {
+            let (field, bytes) = read_field(&mut body)?;
+            if field == text_field {
+                let text = std::str::from_utf8(bytes.ok_or(MalformedProto)?)
+                    .map_err(|_| MalformedProto)?;
+                if !is_clean_text(text) {
+                    return Err(MalformedProto);
                 }
-                let chunk = &buf[i3..end];
-                if let Ok(s) = std::str::from_utf8(chunk) {
-                    if is_clean_text(s) && !s.trim().is_empty() {
-                        out.push(ProtoText {
-                            depth,
-                            field,
-                            text: s.to_string(),
-                        });
-                    }
+                if !text.trim().is_empty() {
+                    texts.push(text.to_owned());
                 }
-                // A one-letter prompt is a three-byte submessage (tag, length,
-                // text). Never skip the first nested level for short turns.
-                if depth == 0 || chunk.len() > 8 {
-                    walk_proto(chunk, depth + 1, out);
-                }
-                i = end;
             }
-            _ => i += 1,
         }
     }
+    Ok(Step { kind, texts })
 }
 
-fn read_varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
-    let mut x = 0u64;
-    let mut shift = 0;
-    while i < buf.len() {
-        let b = buf[i];
-        i += 1;
-        x |= u64::from(b & 0x7f) << shift;
-        if b < 0x80 {
-            return Some((x, i));
+/// Consume exactly one field, returning bytes only for length-delimited
+/// values. All reads are bounded by the current message, including skips.
+fn read_field<'a>(buf: &mut &'a [u8]) -> Result<(u64, Option<&'a [u8]>), MalformedProto> {
+    let tag = read_varint(buf)?;
+    let field = tag >> 3;
+    if field == 0 || field >= 1 << 29 {
+        return Err(MalformedProto);
+    }
+    let wire = tag & 7;
+    let len = match wire {
+        0 => {
+            read_varint(buf)?;
+            return Ok((field, None));
         }
-        shift += 7;
-        if shift > 63 {
-            return None;
+        1 => 8,
+        2 => usize::try_from(read_varint(buf)?).map_err(|_| MalformedProto)?,
+        5 => 4,
+        _ => return Err(MalformedProto),
+    };
+    let (bytes, rest) = buf.split_at_checked(len).ok_or(MalformedProto)?;
+    *buf = rest;
+    Ok((field, (wire == 2).then_some(bytes)))
+}
+
+fn read_varint(buf: &mut &[u8]) -> Result<u64, MalformedProto> {
+    let mut value = 0;
+    for shift in (0..=63).step_by(7) {
+        let (&byte, rest) = buf.split_first().ok_or(MalformedProto)?;
+        *buf = rest;
+        // A u64 has only one bit left in the tenth byte.
+        if shift == 63 && byte > 1 {
+            return Err(MalformedProto);
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Ok(value);
         }
     }
-    None
+    Err(MalformedProto)
 }

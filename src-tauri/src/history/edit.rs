@@ -2,6 +2,14 @@
 
 mod identity;
 mod opencode;
+pub(super) use opencode::{checked_path as checked_opencode_path, safe_id as safe_opencode_id};
+mod replacement;
+#[cfg(windows)]
+pub(crate) use permissions::preserve_backup_windows_dacl;
+#[cfg(target_os = "macos")]
+pub(crate) use permissions::{macos_acl_snapshot_fd, macos_acl_snapshot_path};
+pub(crate) use permissions::{preserve_source_permissions, replace_existing, secure_private_file};
+pub(crate) use replacement::*;
 mod permissions;
 mod storage;
 pub(in crate::history) use permissions::*;

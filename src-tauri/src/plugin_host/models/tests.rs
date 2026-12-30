@@ -28,6 +28,7 @@ fn model_catalog_wire_shape_keeps_authoritative_metadata_without_secrets() {
                 available: true,
                 enabled: true,
                 supports_images: true,
+                pasted_text_file_permissions: Vec::new(),
                 supports_computer_use: false,
                 supports_memory: false,
                 supports_effort: true,

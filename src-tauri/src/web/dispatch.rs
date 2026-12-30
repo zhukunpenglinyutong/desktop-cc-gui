@@ -400,7 +400,7 @@ pub(super) async fn dispatch(
         Route::Settings(action) => settings::invoke(action, app, raw).await,
         Route::Engine(action) => engine::invoke(action, app, raw).await,
         Route::PluginHost(action) => plugin_host::invoke(action, app, raw).await,
-        Route::Attachments(action) => attachments::invoke(action, raw),
+        Route::Attachments(action) => attachments::invoke(action, raw).await,
         Route::History(action) => history::invoke(action, app, raw).await,
         Route::SessionFiles(action) => session_files::invoke(action, app, raw).await,
         Route::Sessions(action) => sessions::invoke(action, app, raw).await,

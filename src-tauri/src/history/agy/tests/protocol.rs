@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn export_matrix_preserves_quoted_markers_but_omits_private_agy_fields() {
+    let marker = crate::engine::images::AGY_IMAGE_MARKER;
+    let text = format!("~~~html{marker}example\n~~~\nAfter");
+    let prompt = crate::engine::images::agy_prompt_with_images(
+        &text, &["a.png".into()], Path::new("/workspace"),
+    );
+    let question = user_message(1, &prompt, None);
+    assert_eq!(question.text, text);
+    assert_eq!(question.images.len(), 1);
+    let body = [encode_string_field(1, "visible answer"), encode_string_field(3, "thinking"),
+        encode_bytes_field(5, &encode_string_field(1, "tool result"))].concat();
+    let decoded = decode_step(STEP_ASSISTANT, &encode_bytes_field(20, &body)).unwrap();
+    assert_eq!(decoded.texts, ["visible answer"]);
+    assert!(crate::history::extract::parse_session_bytes_for_export("agy", b"", &HashSet::new()).is_err());
+}
+
+#[test]
 fn proto_walk_finds_nested_utf8() {
     // field 20 { field 1 = "你好世界 assistant reply here" }
     let inner = encode_string_field(1, "你好世界 assistant reply here");
@@ -11,35 +28,36 @@ fn proto_walk_finds_nested_utf8() {
         out.extend(inner);
         out
     };
-    let texts = proto_strings(&outer);
-    assert!(
-        texts.iter().any(|t| t.text.contains("你好世界")),
-        "{:?}",
-        texts.iter().map(|t| &t.text).collect::<Vec<_>>()
-    );
+    let texts = decode_step(STEP_ASSISTANT, &outer).unwrap().texts;
+    assert!(texts.iter().any(|t| t.contains("你好世界")), "{:?}", texts);
     assert_eq!(
         pick_assistant(&texts).as_deref(),
         Some("你好世界 assistant reply here")
     );
 }
 
-fn proto(depth: u8, field: u64, text: &str) -> ProtoText {
-    ProtoText {
-        depth,
-        field,
-        text: text.to_string(),
-    }
+fn assistant_from_body(body: &[u8]) -> Option<String> {
+    let step = decode_step(STEP_ASSISTANT, &encode_bytes_field(20, body)).unwrap();
+    pick_assistant(&step.texts)
 }
 
 #[test]
 fn assistant_prefers_depth1_field1_and_cjk() {
-    let texts = vec![
-        proto(1, 3, "The user asked about storage plans in general terms."),
-        proto(1, 1, "拥有 5TB 空间说明您使用的是高阶方案。"),
-        proto(3, 1, r#"ommandLine":"for f in /tmp/feishu_*.json; do jq"#),
-    ];
+    let body = [
+        encode_string_field(3, "The user asked about storage plans in general terms."),
+        encode_string_field(
+            1,
+            "An alternative answer that happens to be longer than the Chinese one.",
+        ),
+        encode_string_field(1, "拥有 5TB 空间说明您使用的是高阶方案。"),
+        encode_bytes_field(
+            5,
+            &encode_string_field(1, r#"ommandLine":"for f in /tmp/feishu_*.json; do jq"#),
+        ),
+    ]
+    .concat();
     assert_eq!(
-        pick_assistant(&texts).as_deref(),
+        assistant_from_body(&body).as_deref(),
         Some("拥有 5TB 空间说明您使用的是高阶方案。")
     );
 }
@@ -59,8 +77,8 @@ fn strips_wecom_font_and_mentions() {
 #[test]
 fn rejects_progress_status() {
     assert!(looks_like_status_ping(
-            "正在拉取相关仓库的最新提交记录以查找对应成员在周五（2026-09-11）的代码与 PR 记录，请稍候..."
-        ));
+        "正在拉取相关仓库的最新提交记录以查找对应成员在周五（2026-09-11）的代码与 PR 记录，请稍候..."
+    ));
     assert!(looks_like_status_ping(
         "I will wait for the background fetch to complete and analyze the commits."
     ));
@@ -72,12 +90,11 @@ fn rejects_progress_status() {
 
 #[test]
 fn ignores_thinking_field3() {
-    let texts = vec![proto(
-        1,
+    let body = encode_string_field(
         3,
         "Investigating Enterprise WeChat webhook markdown support for @mentions.",
-    )];
-    assert!(pick_assistant(&texts).is_none());
+    );
+    assert!(assistant_from_body(&body).is_none());
 }
 
 #[test]
@@ -114,11 +131,8 @@ fn tool_only_step_does_not_surface_nested_field1_as_reply() {
     write_varint(&mut payload, (20 << 3) | 2);
     write_varint(&mut payload, level1.len() as u64);
     payload.extend(level1);
-    let texts = proto_strings(&payload);
-    assert!(
-        texts.iter().all(|t| t.depth != 1 || t.field != 1),
-        "fixture must keep field 1 below depth 1"
-    );
+    let texts = decode_step(STEP_ASSISTANT, &payload).unwrap().texts;
+    assert!(texts.is_empty(), "the decoder must ignore deeper field 1");
     assert_eq!(pick_assistant(&texts), None);
 }
 
@@ -140,7 +154,7 @@ fn assistant_reply_with_markdown_table_survives() {
 #[test]
 fn tool_json_is_not_treated_as_assistant() {
     let json = r#"{"DirectoryPath":"/tmp","toolAction":"Checking","toolSummary":"Check config"}"#;
-    assert!(pick_assistant(&[proto(1, 1, json)]).is_none());
+    assert!(assistant_from_body(&encode_string_field(1, json)).is_none());
 }
 
 #[test]
@@ -175,4 +189,128 @@ fn prompt_history_precedes_step_text_and_keeps_the_original_timestamp() {
     let second = user_step(2, &mut users, &payload).unwrap();
     assert_eq!(second.text, "fallback prompt");
     assert_eq!(second.ts, None);
+}
+
+#[test]
+fn export_keeps_short_replies_and_skips_tool_only_steps() {
+    let scratch = crate::plugins::test_support::Scratch::new();
+    let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+    let path = scratch.path("short.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+        .unwrap();
+    let tool = encode_bytes_field(5, &encode_string_field(1, "工具输出。"));
+    let hidden = [
+        encode_string_field(3, "内部思考内容，不能导出。"),
+        encode_string_field(8, "重复副本，不能导出。"),
+        tool,
+    ]
+    .concat();
+    for (idx, body) in [
+        hidden.clone(),
+        [encode_string_field(1, "完成了。"), hidden].concat(),
+        encode_string_field(1, "好"),
+        encode_string_field(1, "OK"),
+        encode_string_field(1, "✅"),
+        encode_string_field(1, "🙂 done"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO steps VALUES(?1, ?2, ?3)",
+            rusqlite::params![idx as i64, STEP_ASSISTANT, encode_bytes_field(20, &body)],
+        )
+        .unwrap();
+    }
+    let parsed = parse_agy_session_for_export(&path, &HashSet::new()).unwrap();
+    let replies: Vec<_> = parsed.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(replies, ["完成了。", "好", "OK", "✅", "🙂 done"]);
+}
+
+#[test]
+fn export_rejects_malformed_steps_even_after_valid_text_or_with_a_prompt_log() {
+    let scratch = crate::plugins::test_support::Scratch::new();
+    let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+    let path = scratch.path("broken.db");
+    let home = crate::engine::agy::agy_home();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("history.jsonl"),
+        r#"{"conversationId":"broken","display":"logged prompt"}"#,
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+        .unwrap();
+    let valid = encode_string_field(1, "visible");
+    conn.execute(
+        "INSERT INTO steps VALUES(7, ?1, ?2)",
+        rusqlite::params![STEP_ASSISTANT, encode_bytes_field(20, &valid)],
+    )
+    .unwrap();
+    for (kind, payload) in [
+        (STEP_ASSISTANT, vec![0xa2, 0x01, 9, 0x0a]),
+        (STEP_ASSISTANT, encode_bytes_field(20, &[0x0a, 5, b'x'])),
+        (STEP_USER, encode_bytes_field(20, &[0x12, 0x80])),
+        (STEP_ASSISTANT, encode_bytes_field(20, &[0x0a, 1, 0xff])),
+        (
+            STEP_ASSISTANT,
+            encode_bytes_field(20, &[&valid[..], &[0x1a, 2, b'x']].concat()),
+        ),
+        (STEP_ASSISTANT, vec![0x80]),
+        (
+            STEP_ASSISTANT,
+            vec![
+                0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2,
+            ],
+        ),
+        (STEP_ASSISTANT, vec![0x09, 1]),
+        (STEP_ASSISTANT, vec![0x0d, 1]),
+        (STEP_ASSISTANT, vec![0x00, 0]),
+        (STEP_ASSISTANT, vec![0x0f]),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO steps(rowid,idx,step_type,step_payload) VALUES(2,41,?1,?2)",
+            rusqlite::params![kind, payload],
+        )
+        .unwrap();
+        let error = parse_agy_session_for_export(&path, &HashSet::new())
+            .err()
+            .expect("malformed step must abort export");
+        assert_eq!(
+            error,
+            format!(
+                "incomplete agy transcript {} step 41: malformed protobuf payload",
+                path.display()
+            )
+        );
+    }
+}
+
+fn assistant_step(seq: i64, payload: &[u8], frames: &HashSet<String>) -> Option<Message> {
+    let mut row = build_agy_session(
+        Some(vec![decode_step(STEP_ASSISTANT, payload).ok()?]),
+        vec![],
+        frames,
+    )
+    .messages
+    .pop()?;
+    row.seq = seq;
+    Some(row)
+}
+fn user_step(
+    seq: i64,
+    users: &mut impl Iterator<Item = UserTurn>,
+    payload: &[u8],
+) -> Option<Message> {
+    let mut row = build_agy_session(
+        Some(vec![decode_step(STEP_USER, payload).ok()?]),
+        users.next().into_iter().collect(),
+        &HashSet::new(),
+    )
+    .messages
+    .pop()?;
+    row.seq = seq;
+    Some(row)
 }

@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -42,6 +43,7 @@ import { getProxyQuickToggleAction, type ProxyQuickToggleState } from "@/compone
 import {
   FILE_TAG_CLASS,
   extractText,
+  getCaretOffset,
   htmlFromText,
   renderFileTags,
   sanitizeEditableHtml,
@@ -49,6 +51,11 @@ import {
 } from "@/components/application/ai-chat/file-tags";
 import { updateSettings } from "@/features/settings/settings-write";
 import { ipc } from "@/lib/ipc";
+import { useChatStore } from "@/features/chat/store";
+import { EMPTY_ATTACHMENTS } from "@/features/chat/store/attachments";
+import { getPromptPasteRecovery } from "@/features/chat/prompt-history";
+import { caretAfterPasteEdit, restorePastedDraft, restorePastedText, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
+import { hasPendingPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
@@ -121,6 +128,11 @@ export interface ComposerProps {
   onPastePaths?: (paths: string[]) => void;
   /** Active workspace root: enables the `@` file-mention picker. */
   workspacePath?: string;
+  /** Identifies the draft in which a long paste should settle. */
+  pastedTextDraftKey?: string;
+  /** Stable conversation identity, independent of local attachment eligibility. */
+  sessionIdentity?: string;
+  allowPastedTextFiles?: boolean;
   /** Active session's engine. The `/` picker only lists engine-advertised
    *  (`kind: "cli"`) rows for the engine that reported them. */
   engine?: string;
@@ -161,11 +173,11 @@ function useComposerField(onValueChange: ComposerProps["onValueChange"]) {
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
   // restore) and by history recall / Tab accept below.
-  const replaceEditableText = useCallback((text: string) => {
+  const replaceEditableText = useCallback((text: string, caret: number | null = text.length) => {
     const el = editableRef.current;
     if (!el) return;
     el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
-    setCaretOffset(el, text.length);
+    if (caret !== null) setCaretOffset(el, caret);
   }, []);
 
   // Replace the field's content and emit upward (history recall, Tab accept).
@@ -206,7 +218,13 @@ function useTagRemoval(field: ComposerField, isCollapsed: boolean) {
   }, [editableRef, emitChange, isCollapsed]);
 }
 
-function useDraftHistory(field: ComposerField, value: string | undefined, isCollapsed: boolean) {
+function useDraftHistory(
+  field: ComposerField,
+  value: string | undefined,
+  isCollapsed: boolean,
+  pastedTextDraftKey?: string,
+  sessionIdentity?: string,
+) {
   const {
     editableRef, isComposing, isComposingRef, setIsComposing,
     setEditableText, replaceEditableText, lastEmittedRef,
@@ -215,38 +233,80 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   // suffix is painted via data-completion-suffix and accepted with Tab.
   const completion = usePromptCompletion(isComposing ? "" : (value ?? ""));
 
-  // ArrowUp/ArrowDown recall of previously submitted prompts.
+  // ArrowUp/ArrowDown recall and Tab completion of submitted prompts. Bind any
+  // in-memory long-paste attachments directly onto the draft so subsequent
+  // edits around the chip keep the original text attached.
+  const recallEditableText = useCallback(
+    (text: string) => {
+      let editableText = text;
+      const recovered = getPromptPasteRecovery(text);
+      if (recovered && pastedTextDraftKey) {
+        useChatStore.setState((state) => {
+          const current = state.composerAttachments[pastedTextDraftKey] ?? EMPTY_ATTACHMENTS;
+          return {
+            composerAttachments: {
+              ...state.composerAttachments,
+              [pastedTextDraftKey]: {
+                ...current,
+                pastedTexts: { ...current.pastedTexts, ...recovered },
+              },
+            },
+          };
+        });
+      } else if (recovered) {
+        editableText = restorePastedDraft(editableText, recovered);
+      }
+      setEditableText(editableText);
+    },
+    [pastedTextDraftKey, setEditableText],
+  );
   const {
     handleKeyDown: handleHistoryKeyDown,
     resetNavigation: resetHistoryNavigation,
   } = usePromptHistoryNav({
     editableRef,
-    setText: setEditableText,
+    setText: recallEditableText,
   });
 
   // Own echoes already live in the editable DOM. Collapse unmounts it, so
   // expansion must rebuild even an unchanged draft, including its file tags.
-  const restoreOnExpand = useRef(false);
-  useEffect(() => {
+  const identity = sessionIdentity ?? pastedTextDraftKey ?? "";
+  const previousIdentity = useRef(identity);
+  const previousEditable = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
     if (isCollapsed) {
-      restoreOnExpand.current = true;
+      previousEditable.current = null;
       isComposingRef.current = false;
       setIsComposing(false);
       resetHistoryNavigation();
+      previousIdentity.current = identity;
       return;
     }
-    const text = value ?? "";
-    if (!restoreOnExpand.current && text === lastEmittedRef.current) return;
-    restoreOnExpand.current = false;
+    const sameDraft = previousIdentity.current === identity;
+    previousIdentity.current = identity;
+    if (!sameDraft) {
+      isComposingRef.current = false;
+      setIsComposing(false);
+    }
+    const el = editableRef.current;
+    const remounted = el !== previousEditable.current;
+    previousEditable.current = el;
+    if (!el) return;
+    const v = value ?? "";
+    const previous = lastEmittedRef.current;
+    if (sameDraft && v === previous && !remounted) return;
     resetHistoryNavigation();
-    lastEmittedRef.current = text;
-    replaceEditableText(text);
-  }, [
-    value, isCollapsed, lastEmittedRef, replaceEditableText,
-    isComposingRef, setIsComposing, resetHistoryNavigation,
-  ]);
+    lastEmittedRef.current = v;
+    if (sameDraft && !remounted && hasPendingPastedText(previous)) {
+      const caret = getCaretOffset(el, true);
+      replaceEditableText(v, caret < 0 ? null : caretAfterPasteEdit(previous, v, caret));
+    } else {
+      replaceEditableText(v);
+    }
+  }, [value, identity, isCollapsed, replaceEditableText, editableRef, lastEmittedRef, isComposingRef, setIsComposing, resetHistoryNavigation]);
 
   return {
+    setEditableText: recallEditableText,
     completionSuffix: completion.suffix,
     acceptCompletion: completion.accept,
     handleHistoryKeyDown,
@@ -254,7 +314,7 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   };
 }
 
-function useComposerInput({ value, onValueChange, inputRef, workspacePath }: ComposerProps) {
+function useComposerInput({ pastedTextDraftKey, sessionIdentity, value, onValueChange, inputRef, workspacePath }: ComposerProps) {
   const field = useComposerField(onValueChange);
   const { editableRef, isComposingRef, setIsComposing, emitChange, syncTags, lastEmittedRef } = field;
   const resize = useResizableComposer({ editableRef });
@@ -268,7 +328,7 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
     emitChange,
     syncTags,
   });
-  const history = useDraftHistory(field, value, resize.isCollapsed);
+  const history = useDraftHistory(field, value, resize.isCollapsed, pastedTextDraftKey, sessionIdentity);
   useTagRemoval(field, resize.isCollapsed);
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
@@ -280,6 +340,7 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
   });
 
   return {
+    setEditableText: field.setEditableText,
     wrapperRef,
     resize,
     pickers,
@@ -290,7 +351,6 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
       setIsComposing,
       emitChange,
       syncTags,
-      setEditableText: field.setEditableText,
       mentionOpen: pickers.mention !== null,
       slashOpen: pickers.slash !== null,
       botOpen: pickers.bot !== null,
@@ -310,9 +370,48 @@ export function Composer(props: ComposerProps = {}) {
     disabled = false, disabledReason, addMenu, cliMenu, permissionMenu, onPasteImages,
     onPastePaths, workspacePath, engine, placeholder,
   } = props;
-  const { wrapperRef, resize, pickers, editable } = useComposerInput(props);
+  const { wrapperRef, resize, pickers, editable, setEditableText } = useComposerInput(props);
   const { isCollapsed, getHandleProps, nudge, isResizing, manualHeightPx } = resize;
   const { selectedBot, clearSelectedBot } = pickers;
+  const { editableRef, isComposingRef, setIsComposing } = editable;
+  const { pastedTextDraftKey, allowPastedTextFiles = true } = props;
+  const { t } = useTranslation();
+  const pastedTexts = useChatStore((s) => pastedTextDraftKey
+    ? s.composerAttachments[pastedTextDraftKey]?.pastedTexts
+    : undefined);
+  const savingPastedText = hasPendingPastedText(value ?? "");
+  const deferredPasteEdits = useRef<(() => void)[]>([]);
+  const mountedPasteDraft = useRef<string | undefined>(undefined);
+  const flushPasteEdits = useCallback(() => {
+    for (const apply of deferredPasteEdits.current.splice(0)) apply();
+  }, []);
+  useLayoutEffect(() => {
+    mountedPasteDraft.current = isCollapsed ? undefined : pastedTextDraftKey;
+    return () => {
+      mountedPasteDraft.current = undefined;
+      flushPasteEdits();
+    };
+  }, [pastedTextDraftKey, isCollapsed, flushPasteEdits]);
+  const onPasteLongText = pastedTextDraftKey && allowPastedTextFiles
+    ? (pending: string, text: string) => {
+        void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
+          // A DOM rebuild during IME would discard the candidate. Let the
+          // composition commit first, then replace the chip in that draft.
+          const owner = useChatStore.getState().composerAttachmentMoves.pendingPastes?.get(pending);
+          if (isComposingRef.current && owner && mountedPasteDraft.current === owner.key) {
+            deferredPasteEdits.current.push(apply);
+          } else {
+            apply();
+          }
+        });
+      }
+    : undefined;
+  const handleComposition = (composing: boolean) => {
+    setIsComposing(composing);
+    if (!composing) flushPasteEdits();
+  };
+
+
 
   return (
     <div
@@ -347,14 +446,42 @@ export function Composer(props: ComposerProps = {}) {
       {!isCollapsed && (
         <ComposerEditable
           {...editable}
+          setIsComposing={handleComposition}
           sendShortcut={sendShortcut}
-          disabled={disabled}
+          disabled={disabled || savingPastedText}
           onSubmit={onSubmit}
           onPasteImages={onPasteImages}
           onPastePaths={onPastePaths}
+          onPasteLongText={onPasteLongText}
           manualHeightPx={manualHeightPx}
           placeholder={placeholder}
         />
+      )}
+
+      {!isCollapsed && pastedTexts && (
+        <div className="max-h-20 overflow-y-auto px-1.5 text-xs text-text-secondary">
+          {Object.entries(pastedTexts).map(([mention, paste]) => (
+            <div key={mention} className="flex flex-wrap items-baseline gap-x-2">
+              <span role="status">{t("chat.longPasteSaved")}</span>
+              <button
+                type="button"
+                className="rounded text-accent-500 hover:underline focus-visible:outline-2"
+                title={mention}
+                aria-description={mention}
+                onClick={() => {
+                  const el = editableRef.current;
+                  if (!el) return;
+                  const draft = extractText(el);
+                  if (!draft.includes(paste.inserted) && !draft.includes(mention)) return;
+                  el.focus();
+                  setEditableText(restorePastedText(draft, mention, paste));
+                }}
+              >
+                {t("chat.longPasteUndo")}
+              </button>
+            </div>
+          ))}
+        </div>
       )}
 
       {!isCollapsed && (
@@ -363,8 +490,8 @@ export function Composer(props: ComposerProps = {}) {
           cliMenu={cliMenu}
           permissionMenu={permissionMenu}
           streaming={streaming}
-          disabled={disabled}
-          disabledReason={disabledReason}
+          disabled={disabled || savingPastedText}
+          disabledReason={savingPastedText ? t("chat.longPasteSaving") : disabledReason}
           onStop={onStop}
           onSend={() => onSubmit?.(value ?? "")}
         />

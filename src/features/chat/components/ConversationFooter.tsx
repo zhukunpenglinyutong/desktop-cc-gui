@@ -18,6 +18,7 @@ import { QuestionDock, usePendingQuestion } from "./QuestionDock";
 import { PlanReviewDock, usePendingPlanReview } from "./PlanReviewDock";
 import { ErrorBanner } from "./ErrorBanner";
 import { sessionKey } from "../store";
+import { canAttachPastedText } from "../store/permissions";
 import { centerColumnClass } from "../chat-column";
 import { ComposerSlotExtras } from "@/features/plugins/boundary/composer-slot-extras";
 import { COMPOSER_DRAFT_TOPIC, pluginBus } from "@/features/plugins/runtime/events";
@@ -146,6 +147,9 @@ function ActiveRunStatus({ active }: { active: ActiveSession | null }) {
 /** Composer with its slot menus, disabled state, and image-paste wiring. */
 function FooterComposer({
   active,
+  sessionIdentity,
+  pastedTextDraftKey,
+  allowPastedTextFiles,
   draft,
   onDraftChange,
   onSubmit,
@@ -163,6 +167,9 @@ function FooterComposer({
   onPastePaths,
 }: {
   active: ActiveSession | null;
+  sessionIdentity?: string;
+  pastedTextDraftKey?: string;
+  allowPastedTextFiles: boolean;
   draft: string;
   onDraftChange: (value: string) => void;
   onSubmit: (value: string) => void;
@@ -211,6 +218,9 @@ function FooterComposer({
       onPasteImages={supportsImages ? onPasteImages : undefined}
       onPastePaths={onPastePaths}
       workspacePath={active?.workspacePath}
+      sessionIdentity={sessionIdentity}
+      pastedTextDraftKey={pastedTextDraftKey}
+      allowPastedTextFiles={allowPastedTextFiles}
       engine={active?.engine}
     />
   );
@@ -574,6 +584,7 @@ function QueuedMessagesAndErrors({
 }
 
 function ComposerOrRequest({
+  workspaces,
   active, draft, onDraftChange, onSubmit, sendShortcut, onStop, streaming, noEnabledEngines,
   images, composerInputRef, addMenu, cliMenu, permissionMenu, supportsImages, onPasteImages, onPastePaths,
 }: FooterProps) {
@@ -584,10 +595,19 @@ function ComposerOrRequest({
   // backend serializes native waiting points, so at most one is pending.
   const pendingPlan = usePendingPlanReview();
 
+  const workspace = workspaces.find((w) => w.path === active?.workspacePath);
+  const pastedTextDraftKey = active && workspace && !workspace.remote
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : undefined;
+  const sessionIdentity = active && JSON.stringify([active.workspacePath, active.engine, active.sessionId]);
+  const allowPastedTextFiles = useChatStore((s) => canAttachPastedText(s.engines, active, s.permission, workspaces));
   if (pendingPlan) return <PlanReviewDock />;
   if (pendingQuestion) return <QuestionDock onStop={onStop} />;
   return (
     <FooterComposer
+      pastedTextDraftKey={pastedTextDraftKey}
+      sessionIdentity={sessionIdentity ?? undefined}
+      allowPastedTextFiles={allowPastedTextFiles}
       active={active}
       draft={draft}
       onDraftChange={onDraftChange}

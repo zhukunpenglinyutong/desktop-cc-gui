@@ -1,4 +1,6 @@
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
+import { extractPasteMentions } from "../prompt-history";
+import { hasAgentBlock } from "../components/agent-block";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { sessionKey } from "./persistence";
@@ -7,6 +9,7 @@ import {
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
+  deliveryPending,
   cancelRefreshCheck,
   stoppingRuns,
   patchSession,
@@ -22,7 +25,7 @@ import { patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
 import type { EngineEventDeps } from "./engine-events";
-import { sendPrompt as launchPrompt, type SendContext, type SendPrompt } from "./message-send";
+import { sendPrompt as launchPrompt, type RetryEntry, type SendContext, type SendPrompt } from "./message-send";
 import { createDrainQueue, createQueueActions, keyOfTarget } from "./message-queue-actions";
 import { createCompactContext, createRefreshSessionUsage } from "./message-compaction";
 import * as engineEvents from "./engine-events";
@@ -228,6 +231,7 @@ function settleInterruptedSession(set: StoreSet, key: string) {
           messages: cancelPendingQuestions(messages),
           streaming: false,
           interrupted: true,
+          ...(cur.deliveryRunId && { deliveryRunId: undefined, deliveryUncertain: false, error: null }),
           turnStartedAt: null,
           retry: null,
         },
@@ -367,10 +371,42 @@ export function createMessagingActions(
   markUnseenIfBackground: (key: string) => void;
 } {
   const { set, get } = deps;
-  // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
-  const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
   const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  // Keep the last accepted turn retryable while a new send is in flight.
+  // Evicting a row also releases its originals.
+  const retryRows = new WeakMap<Message, RetryEntry>();
+
+  function acceptUserRow(key: string, row: Message, forkText?: string) {
+    // An early session event can move the row, and another turn can already
+    // have been accepted. A late ACK may retire only rows before its own.
+    const sessions = get().bySession;
+    const owner = sessions[key]?.messages.includes(row)
+      ? key
+      : Object.keys(sessions).find(candidate => sessions[candidate].messages.includes(row));
+    if (!owner) return;
+    const messages = sessions[owner].messages;
+    const entry = retryRows.get(row);
+    if (entry) {
+      entry.confirmed = true;
+      // ACK order need not match row order. Keep in-flight inputs and only
+      // the newest confirmed input, even if this receipt is the older one.
+      let newest = true;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const candidate = retryRows.get(messages[i]);
+        if (!candidate?.confirmed) continue;
+        if (!newest && candidate.input) candidate.input = undefined;
+        newest = false;
+      }
+    }
+    if (forkText === undefined) return;
+    const updated = { ...row, forkText };
+    if (entry) {
+      retryRows.delete(row);
+      retryRows.set(updated, entry);
+    }
+    patchSession(set, owner, { messages: messages.map(message => message === row ? updated : message) });
+  }
   const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
   const drainQueue = createDrainQueue(deps, sendPrompt);
   const replayDeps: EngineEventDeps = {
@@ -379,7 +415,7 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   const runtime: SendContext = {
-    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    get, set, loadHistoryPage: deps.loadHistoryPage, pendingSends, replayDeps, retryRows, acceptUserRow, events: engineEvents, drainQueue,
   };
   const stop = (key: string) => interruptByKey(runtime, key);
 
@@ -409,17 +445,27 @@ export function createMessagingActions(
 
     resendLastUser: async (key) => {
       const s = get();
-      if (s.streamingByKey[key]) return false; // a turn is already running
+      if (s.streamingByKey[key] || deliveryPending(s.bySession[key]) || s.bySession[key]?.deliveryUncertain) return false;
       const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
       if (!lastUser) return false;
+      const entry = retryRows.get(lastUser);
+      const input = entry?.input;
+      if (input === null) return false;
+      if ((entry && !input) || extractPasteMentions(input?.text ?? lastUser.text)
+          .some(mention => !input?.options.pastedTexts?.[mention])) {
+        patchSession(set, key, { error: i18n.t("chat.longPasteReattach") });
+        return false;
+      }
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
         ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
       if (!tab) return false;
-      return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-        computerUse: computerUseRows.has(lastUser),
-      });
+      if (input) return sendPrompt(tab, input.text, input.images, input.options);
+      // Historical plain messages can still be retried. They cannot grant
+      // computer use or supply a host-assembled prompt to the composer.
+      if (lastUser.hostAppendedBot || hasAgentBlock(lastUser.text)) return false;
+      return sendPrompt(tab, lastUser.text, lastUser.images ?? []);
     },
 
     interrupt: async (target, runId) => {

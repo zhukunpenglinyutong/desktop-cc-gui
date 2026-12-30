@@ -706,6 +706,7 @@ dependencies = [
  "reqwest 0.12.28",
  "rmcp",
  "rusqlite",
+ "rustix 1.1.4",
  "ryu-js",
  "serde",
  "serde_json",

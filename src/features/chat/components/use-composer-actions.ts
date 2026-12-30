@@ -3,13 +3,15 @@ import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
+import { hasPendingPastedText } from "@/components/application/ai-chat/pasted-text-mention";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { composerSourceChanged } from "../store/session-utils";
+import { deliveryPending } from "../store/stream";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
-import { recordPrompt } from "../prompt-history";
+import { extractPasteMentions, getPromptPasteRecovery, recordPrompt } from "../prompt-history";
 import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS, useAttachmentKey } from "./use-composer-images";
 
@@ -47,22 +49,38 @@ function useSubmit(
   { setDraft, send, queueMessage, startNewChat, compactContext, setSessionError }: ComposerActions,
 ) {
   const { t } = useTranslation();
-  const engines = useChatStore((s) => s.engines);
 
   return useCallback(
     (value: string) => {
-      if (!active || (!value.trim() && images.length === 0)) return;
+      if (!active || hasPendingPastedText(value) || (!value.trim() && images.length === 0)) return;
+      const current = useChatStore.getState().bySession[sessionKey];
+      if (deliveryPending(current) && (current.deliveryUncertain || !streaming)) return;
+      // Capture before clearing the draft. A queued send may run after the
+      // cached file expires, and still needs the original clipboard text.
+      const pastedTexts = useChatStore.getState().composerAttachments[sessionKey]?.pastedTexts;
+      const restoredPastes = getPromptPasteRecovery(value);
+      const recoveredPastes = pastedTexts
+        ? restoredPastes
+          ? { ...restoredPastes, ...pastedTexts }
+          : pastedTexts
+        : restoredPastes;
+      const pasteMentions = extractPasteMentions(value);
+      if (pasteMentions.some((mention) => !recoveredPastes?.[mention])) {
+        setSessionError(sessionKey, t("chat.longPasteReattach"));
+        return;
+      }
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
-      const appCommand =
-        images.length === 0
-          ? parseAppCommand(value, active.workspacePath)
-          : null;
+      const parsed = parseAppCommand(value, active.workspacePath);
+      // A task can include screenshots. Local navigation commands still
+      // must not consume a submission carrying images.
+      const appCommand = images.length === 0 || (parsed?.command === "cua" && parsed.arg)
+        ? parsed : null;
       if (appCommand?.command === "cua") {
         // A web-access client cannot drive this machine at all; say so even
         // for the bare form instead of opening a settings page it can't use.
-        const refusal = computerUseRefusalKey(engines, active.engine);
+        const refusal = computerUseRefusalKey(useChatStore.getState().engines, active.engine);
         if (refusal === "chat.cuaDesktopOnly") {
           setSessionError(sessionKey, t(refusal));
           return;
@@ -79,7 +97,7 @@ function useSubmit(
         }
       }
       const commitDraft = () => {
-        recordPrompt(value);
+        recordPrompt(value, recoveredPastes);
         setDraft(sessionKey, "");
         clearImages();
       };
@@ -103,7 +121,11 @@ function useSubmit(
       }
       const computerUse = appCommand?.command === "cua";
       const prompt = computerUse ? appCommand.arg : value;
-      const options = computerUse ? { computerUse: true } : undefined;
+      const options = {
+        draftText: value,
+        ...(computerUse ? { computerUse: true } : {}),
+        ...(recoveredPastes ? { pastedTexts: recoveredPastes } : {}),
+      };
       const resume = prepareFollow?.();
       if (streaming) {
         // Queue acceptance is synchronous. Automatic drain is not a second
@@ -116,7 +138,7 @@ function useSubmit(
         if (accepted) resume?.();
       });
     },
-    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
+    [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, setSessionError, t, prepareFollow],
   );
 }
 

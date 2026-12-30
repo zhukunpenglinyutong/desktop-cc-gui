@@ -394,11 +394,35 @@ fn export_rejects_broken_question_and_answer_blocks_without_losing_turn_boundari
                 "{engine}"
             );
         }
+        assert_eq!(
+            page_from_cached(
+                &local_markdown_snapshot(&db, engine, "A", "/ws", None).unwrap(),
+                None,
+                None
+            )
+            .messages
+            .len(),
+            4
+        );
         for (index, role) in [(3, "user"), (4, "assistant")] {
-            let original = std::mem::replace(&mut lines[index], record(role, json!(false)));
-            write(&lines);
-            for rows in [local(), remote()] {
-                assert_eq!(rows.unwrap_err(), "export_incomplete", "{engine} {role}");
+            let original = lines[index].clone();
+            for bad in [json!(false), json!(17), json!(null), json!("remove-field")] {
+                lines[index] = record(role, bad)
+                    .replace(r#""text":"remove-field","#, "")
+                    .replace(r#","text":"remove-field""#, "");
+                write(&lines);
+                for rows in [local(), remote()] {
+                    assert_eq!(rows.unwrap_err(), "export_incomplete", "{engine} {role}");
+                }
+                assert!(
+                    local_markdown_snapshot(&db, engine, "A", "/ws", None).is_err(),
+                    "{engine} {role}: {}",
+                    lines[index]
+                );
+                assert!(!parse_session_file(engine, &path, &HashSet::new())
+                    .unwrap()
+                    .messages
+                    .is_empty());
             }
             lines[index] = original;
         }

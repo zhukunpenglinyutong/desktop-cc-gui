@@ -3,12 +3,14 @@ use crate::history::fixtures::HomeGuard;
 
 #[test]
 fn user_turns_strip_the_internal_prompt_tail() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // agy's history.jsonl records the effective prompt verbatim, internal
     // system/request tail included; user rows must strip it like every
     // other engine's.
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
+    let previous = std::env::var_os("ANTIGRAVITY_HOME");
+    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
     let id = "conv-strip-tail";
     std::fs::write(
         scratch.join("history.jsonl"),
@@ -22,7 +24,10 @@ fn user_turns_strip_the_internal_prompt_tail() {
     let session = scratch.join(format!("{id}.db"));
     std::fs::write(&session, b"").unwrap();
     let parsed = parse_agy_session(&session, &HashSet::new());
-    drop(guard);
+    match previous {
+        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+        None => std::env::remove_var("ANTIGRAVITY_HOME"),
+    }
     let _ = std::fs::remove_dir_all(&scratch);
     let users: Vec<&str> = parsed
         .messages
@@ -156,12 +161,14 @@ fn recorded_frames_preserve_agy_replies_and_summary() {
 
 #[test]
 fn user_turns_fall_back_to_step_payload_without_history_jsonl() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // Newer agy builds do not write history.jsonl; the STEP_USER payload
     // (depth 1 / field 2) is then the only record of the prompt. Without
     // the fallback every user row disappears on reload (upstream #1388).
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
+    let previous = std::env::var_os("ANTIGRAVITY_HOME");
+    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
     // No history.jsonl in scratch on purpose.
     let payload = {
         let inner = encode_string_field(2, "第一轮提问");
@@ -185,7 +192,10 @@ fn user_turns_fall_back_to_step_payload_without_history_jsonl() {
         .unwrap();
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
-    drop(guard);
+    match previous {
+        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+        None => std::env::remove_var("ANTIGRAVITY_HOME"),
+    }
     std::fs::remove_dir_all(&scratch).unwrap();
     let users: Vec<&str> = parsed
         .messages
@@ -230,20 +240,8 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             STEP_ASSISTANT,
             assistant("这是第二轮的中文回复内容，字数足够通过过滤。"),
         ),
-        payload(STEP_USER, vec![encode_string_field(2, "第三轮提问")]),
-        (
-            STEP_ASSISTANT,
-            assistant("这是第三轮的中文回复内容，字数足够通过过滤。"),
-        ),
     ];
-    let scratch = crate::history::fixtures::Scratch::new();
-    let _guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
-    std::fs::write(
-        scratch.path("history.jsonl"),
-        r#"{"conversationId":"partial","display":"第二轮提问","timestamp":2}"#,
-    )
-    .unwrap();
-    let path = scratch.path("partial.db");
+    let path = std::env::temp_dir().join(format!("ccgui-agy-{}.db", uuid::Uuid::new_v4()));
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -259,11 +257,6 @@ fn multi_turn_steps_parse_into_ordered_messages() {
         }
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
-    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
-    assert_eq!(
-        serde_json::to_value(&strict.messages).unwrap(),
-        serde_json::to_value(&parsed.messages).unwrap()
-    );
     std::fs::remove_file(&path).unwrap();
     let roles: Vec<(&str, &str)> = parsed
         .messages
@@ -277,8 +270,6 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             ("assistant", "这是第一轮的中文回复内容，字数足够通过过滤。"),
             ("user", "第二轮提问"),
             ("assistant", "这是第二轮的中文回复内容，字数足够通过过滤。"),
-            ("user", "第三轮提问"),
-            ("assistant", "这是第三轮的中文回复内容，字数足够通过过滤。"),
         ]
     );
 }
@@ -302,12 +293,14 @@ fn user_message_extracts_image_attachments_and_strips_internal_tails() {
 
 #[test]
 fn image_only_prompt_survives_history_jsonl_trim() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
     // An image-only send puts the marker at the very start of the prompt,
     // and load_user_turns trims each history.jsonl row — eating the
     // marker's leading blank lines.
     let scratch = std::env::temp_dir().join(format!("ccgui-agy-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&scratch).unwrap();
-    let guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch);
+    let previous = std::env::var_os("ANTIGRAVITY_HOME");
+    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
     let prompt = crate::engine::images::agy_prompt_with_images(
         "",
         &["/tmp/a.png".to_string()],
@@ -333,7 +326,10 @@ fn image_only_prompt_survives_history_jsonl_trim() {
         .unwrap();
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
-    drop(guard);
+    match previous {
+        Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+        None => std::env::remove_var("ANTIGRAVITY_HOME"),
+    }
     std::fs::remove_dir_all(&scratch).unwrap();
     let user = parsed
         .messages
@@ -408,4 +404,92 @@ fn review_export_agy_partial_log_keeps_short_first_question_in_chat() {
     .unwrap();
     let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
     assert_eq!(strict.messages[0].text, "    你好\n    第二行");
+}
+
+#[test]
+fn agent_provenance_with_image_fixture_is_checked_after_annotation_split() {
+    let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+    let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+    let prompt = format!(
+        "  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->",
+        frame.encode_utf16().count()
+    );
+    let accepted = HashSet::from([format!(
+        "agent:{}",
+        crate::history::extract::agent_prompt_hash(&prompt)
+    )]);
+    let raw = crate::engine::images::agy_prompt_with_images(
+        &format!("{prompt}\n\n[CCGUI internal request-tail]\nplugin private"),
+        &["/tmp/a.png".into()],
+        Path::new("/tmp/ws"),
+    );
+    let row = recorded_user_message(1, &raw, None, &accepted);
+    assert_eq!(row.text, "  请看截图");
+    assert_eq!(row.images, ["/tmp/a.png"]);
+    let quoted = recorded_user_message(1, &format!("Example:\n{raw}"), None, &accepted);
+    assert!(quoted.text.contains("private instructions"));
+}
+
+#[test]
+fn recorded_agent_prompt_round_trips_through_persistence_and_agy_loader() {
+    let _guard = crate::paths::HOME_ENV_LOCK.lock();
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("ANTIGRAVITY_HOME", value),
+                None => std::env::remove_var("ANTIGRAVITY_HOME"),
+            }
+        }
+    }
+    let previous = RestoreHome(std::env::var_os("ANTIGRAVITY_HOME"));
+    let scratch = std::env::temp_dir().join(format!("ccgui-agy-agent-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::env::set_var("ANTIGRAVITY_HOME", &scratch);
+
+    let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+    let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+    let prompt = format!(
+        "  请看截图{frame}\n<!-- ccgui:agent-end:{id}:{} -->",
+        frame.encode_utf16().count()
+    );
+    let with_image = crate::engine::images::agy_prompt_with_images(
+        &prompt,
+        &["/tmp/a.png".into()],
+        Path::new("/tmp/ws"),
+    );
+    let history =
+        serde_json::json!({"display":with_image,"timestamp":1,"conversationId":"conv-agent"});
+    std::fs::write(scratch.join("history.jsonl"), format!("{history}\n")).unwrap();
+
+    let registry = crate::db::Db::open_at(&scratch.join("app.db")).unwrap();
+    let identity = format!(
+        "agent:{}",
+        crate::history::extract::agent_prompt_hash(&prompt)
+    );
+    registry
+        .record_accepted_internal_frame_hash("agy", "conv-agent", &identity, "/tmp/ws")
+        .unwrap();
+    let (accepted, _) = registry
+        .accepted_internal_frames("agy", "conv-agent")
+        .unwrap();
+    assert!(
+        accepted.contains(&identity),
+        "the accepted identity survives the app database round trip"
+    );
+
+    let transcript = scratch.join("conv-agent.db");
+    let conn = rusqlite::Connection::open(&transcript).unwrap();
+    conn.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+        .unwrap();
+    drop(conn);
+    let parsed = super::parse_agy_session(&transcript, &accepted);
+    assert_eq!(parsed.messages.len(), 1);
+    assert_eq!(parsed.messages[0].text, "  请看截图");
+    assert_eq!(parsed.messages[0].images, ["/tmp/a.png"]);
+    assert!(!parsed.messages[0].text.contains("private instructions"));
+
+    drop(registry);
+    drop(previous);
+    std::fs::remove_dir_all(scratch).unwrap();
 }

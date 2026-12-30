@@ -11,6 +11,7 @@ import {
   insertTextAtCaret,
 } from "@/components/application/ai-chat/file-tags";
 import { readClipboardFiles } from "@/components/application/ai-chat/clipboard-files";
+import { isLongTextPaste, pendingPastedTextMention } from "./pasted-text-mention";
 import { ipc } from "@/lib/ipc";
 import { isWeb } from "@/lib/transport";
 import { type FileMentionMenuHandle } from "@/components/application/ai-chat/file-mention-menu";
@@ -34,6 +35,7 @@ interface EditableProps {
   completionSuffix: string;
   /** Accept the ghost suggestion: returns the full text, or null. */
   acceptCompletion: () => string | null;
+  /** Restore the suggestion's history attachments before emitting its text. */
   setEditableText: (text: string) => void;
   handleHistoryKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => boolean;
   /** Editing a recalled prompt ends history navigation without changing text. */
@@ -55,6 +57,8 @@ interface EditableProps {
    *  (images become attachments, other files `@path` mentions at the caret).
    *  Absent = no active session: pasted files stay ignored. */
   onPastePaths?: (paths: string[]) => void;
+  /** Only present for drafts whose engine can read a host-local attachment. */
+  onPasteLongText?: (pending: string, text: string) => void;
   /** Explicit editable-area height; null = auto-grow layout. */
   manualHeightPx: number | null;
   /** 覆盖占位提示。发送被前置条件挡住时用它说明缺什么——默认文案写着
@@ -118,9 +122,13 @@ function handlePaste(event: ReactClipboardEvent<HTMLDivElement>, props: Editable
   }
   const el = editableRef.current;
   if (!el) return;
-  insertTextAtCaret(el, text);
+  const { onPasteLongText, resetHistoryNavigation } = props;
+  const pending = onPasteLongText && isLongTextPaste(text) ? pendingPastedTextMention() : null;
+  resetHistoryNavigation();
+  insertTextAtCaret(el, pending ?? text);
   emitChange();
   syncTags();
+  if (pending) onPasteLongText?.(pending, text);
 }
 
 function pickerHandled(key: string, props: EditableProps) {
@@ -149,7 +157,10 @@ function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>, props: Editabl
   if (event.key === "Tab" && completionSuffix) {
     event.preventDefault();
     const full = acceptCompletion();
-    if (full !== null) setEditableText(full);
+    if (full !== null) {
+      props.resetHistoryNavigation();
+      setEditableText(full);
+    }
     return;
   }
   // ArrowUp/ArrowDown recall submitted prompts from history.
@@ -213,9 +224,9 @@ export function ComposerEditable(props: EditableProps) {
       }}
       onCompositionEnd={() => {
         isComposingRef.current = false;
-        setIsComposing(false);
         // Composition commits text without an input event in WKWebView.
         emitChange();
+        setIsComposing(false);
         syncTags();
         updateTriggers();
       }}

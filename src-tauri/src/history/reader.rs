@@ -519,3 +519,153 @@ pub fn rescan_sessions(state: tauri::State<'_, crate::AppState>) {
 
 #[cfg(test)]
 mod tests;
+
+fn parse_export_snapshot(
+    engine: &str,
+    path: &Path,
+    session_id: &str,
+    accepted_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    super::extract::parse_session_file_for_export_with_session(
+        engine,
+        path,
+        Some(session_id),
+        accepted_frames,
+    )
+}
+
+/// Force one fresh strict parse and retain it for every page of a local export.
+pub(super) fn local_markdown_snapshot(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: &str,
+    expected_path: Option<&str>,
+) -> Result<Arc<CachedSession>, String> {
+    let path = local_export_path(db, engine, session_id, workspace, expected_path)?;
+    let (frames, _signature) = db.accepted_internal_frames(engine, session_id)?;
+    let parsed = parse_export_snapshot(engine, &path, session_id, &frames)?;
+    Ok(markdown_snapshot(parsed))
+}
+
+pub(super) fn has_markdown_body(snapshot: &CachedSession) -> bool {
+    snapshot.parsed.messages.iter().any(|message| {
+        matches!(message.role.as_str(), "user" | "assistant")
+            && (!message.text.trim().is_empty() || message.image_count.unwrap_or(0) > 0)
+    })
+}
+
+/// Quick export only consumes conversation turns. In particular, never put
+/// tool arguments, image paths or cache references on its pages.
+fn markdown_snapshot(mut parsed: ParsedSession) -> Arc<CachedSession> {
+    parsed.messages.retain(|message| {
+        matches!(message.role.as_str(), "user" | "assistant" | "error")
+            && (!message.text.trim().is_empty() || message.image_count.unwrap_or(0) > 0)
+    });
+    Arc::new(CachedSession {
+        parsed,
+        fold: Vec::new(),
+        footprint: 0,
+    })
+}
+
+async fn fetch_remote_transcript(
+    db: &crate::db::Db,
+    workspace_path: &str,
+    engine: &str,
+    remote_path: &str,
+) -> Result<String, String> {
+    if !is_plausible_remote_session_path(engine, remote_path) {
+        return Err(format!("远程会话路径不合法: {remote_path}"));
+    }
+    let transport = crate::engine::wsl_transport::transport_for_workspace(db, workspace_path)
+        .ok_or_else(|| format!("工作区 {workspace_path} 未登记远程传输"))?;
+    let script = remote_session_fetch_script(remote_path);
+    let receive_cap = remote_transfer_receive_cap(MAX_REMOTE_SESSION_BYTES);
+    crate::engine::wsl_transport::run_script_output_bounded(&transport, &script, receive_cap).await
+}
+
+fn decode_remote_transcript(raw: String) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("远程转录本解码失败: {e}"))
+}
+
+fn validate_remote_transcript(
+    engine: &str,
+    session_id: &str,
+    compressed: bool,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.len() as u64 > MAX_REMOTE_SESSION_BYTES {
+        return Err(format!("远程会话文件超过上限 {MAX_REMOTE_SESSION_BYTES}B"));
+    }
+    if engine == "codex" {
+        validate_remote_codex(bytes, compressed, session_id, MAX_REMOTE_SESSION_BYTES)?;
+    }
+    Ok(())
+}
+
+/// The export parser expects plain JSONL for Codex. Only expand the same
+/// immutable frames whose decoded size and identity have been verified.
+fn remote_export_bytes(
+    engine: &str,
+    session_id: &str,
+    compressed_codex: bool,
+    raw: String,
+) -> Result<Vec<u8>, String> {
+    let bytes = decode_remote_transcript(raw)?;
+    validate_remote_transcript(engine, session_id, compressed_codex, &bytes)?;
+    if compressed_codex {
+        zstd::stream::decode_all(bytes.as_slice()).map_err(|e| format!("远程转录本解压失败: {e}"))
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// Export pages share one immutable parse. A live history refresh can replace
+/// its own disk cache without changing the export's cursors or contents.
+pub(super) async fn remote_markdown_snapshot(
+    db: &Arc<crate::db::Db>,
+    workspace_path: &str,
+    engine: &str,
+    session_id: &str,
+    remote_path: &str,
+) -> Result<Arc<CachedSession>, String> {
+    let raw = fetch_remote_transcript(db, workspace_path, engine, remote_path).await?;
+    let compressed_codex = engine == "codex" && remote_path.ends_with(".jsonl.zst");
+    let db = Arc::clone(db);
+    let engine = engine.to_string();
+    let session_id = session_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = remote_export_bytes(&engine, &session_id, compressed_codex, raw)?;
+        let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
+        markdown_snapshot_from_source(&engine, Some(&session_id), &accepted_frames, &bytes)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub(super) fn markdown_snapshot_from_bytes(
+    engine: &str,
+    accepted_frames: &HashSet<String>,
+    bytes: &[u8],
+) -> Result<Arc<CachedSession>, String> {
+    markdown_snapshot_from_source(engine, None, accepted_frames, bytes)
+}
+
+fn markdown_snapshot_from_source(
+    engine: &str,
+    session_id: Option<&str>,
+    accepted_frames: &HashSet<String>,
+    bytes: &[u8],
+) -> Result<Arc<CachedSession>, String> {
+    super::extract::parse_session_bytes_for_export_with_session(
+        engine,
+        bytes,
+        session_id,
+        accepted_frames,
+    )
+    .map(markdown_snapshot)
+}

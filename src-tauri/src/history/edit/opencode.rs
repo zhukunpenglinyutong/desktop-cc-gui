@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod tree;
+pub(in crate::history) use tree::checked_path;
 use tree::{tree_snapshot, write_tree};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -56,7 +57,7 @@ fn check_session_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn safe_id(id: &str) -> bool {
+pub(in crate::history) fn safe_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()

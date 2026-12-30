@@ -1,7 +1,65 @@
 use super::*;
 
+/// Compare the access policy on the open file, including ACLs which are not
+/// represented by the mode (or the Windows read-only attribute).
+#[derive(PartialEq, Eq)]
+pub(super) struct ExportPermissions {
+    #[cfg(unix)]
+    owner: u32,
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(target_os = "linux")]
+    acl: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    acl: Option<String>,
+    #[cfg(windows)]
+    readonly: bool,
+    #[cfg(windows)]
+    descriptor: Vec<u8>,
+}
+
+impl ExportPermissions {
+    pub(super) fn read(file: &File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        return Err(std::io::Error::other(
+            "cannot verify export access controls",
+        ));
+        let metadata = file.metadata()?;
+        Ok(Self {
+            #[cfg(unix)]
+            owner: metadata.uid(),
+            #[cfg(unix)]
+            group: metadata.gid(),
+            #[cfg(unix)]
+            mode: metadata.mode() & 0o7777,
+            #[cfg(target_os = "linux")]
+            acl: linux_access_acl(file).map_err(std::io::Error::other)?,
+            #[cfg(target_os = "macos")]
+            acl: macos_acl_snapshot_fd(file)?,
+            #[cfg(windows)]
+            readonly: metadata.permissions().readonly(),
+            #[cfg(windows)]
+            // OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+            descriptor: windows_security_descriptor(file, 1 | 2 | 4)?,
+        })
+    }
+
+    pub(super) fn verify(&self, file: &File) -> std::io::Result<()> {
+        if *self != Self::read(file)? {
+            return Err(std::io::Error::other(
+                "export owner, group, permissions or ACL changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
-pub(super) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+fn windows_security_descriptor(source: &File, information: u32) -> std::io::Result<Vec<u8>> {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -12,48 +70,84 @@ pub(super) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Resu
             length: u32,
             needed: *mut u32,
         ) -> i32;
+    }
+    let mut needed = 0;
+    unsafe {
+        GetKernelObjectSecurity(
+            source.as_raw_handle(),
+            information,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if !(20..=128 * 1024).contains(&needed) {
+        return Err(std::io::Error::other(format!(
+            "read security descriptor size: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut descriptor = vec![0u8; needed as usize];
+    if unsafe {
+        GetKernelObjectSecurity(
+            source.as_raw_handle(),
+            information,
+            descriptor.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if needed < 20 || needed as usize > descriptor.len() {
+        return Err(std::io::Error::other("invalid security descriptor length"));
+    }
+    descriptor.truncate(needed as usize);
+    Ok(descriptor)
+}
+
+#[cfg(windows)]
+pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+    set_windows_dacl(source, staged, true)
+}
+
+#[cfg(windows)]
+pub(super) fn set_windows_dacl(source: &File, staged: &File, protect: bool) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
         fn SetKernelObjectSecurity(
             handle: *mut std::ffi::c_void,
             information: u32,
             descriptor: *mut std::ffi::c_void,
         ) -> i32;
     }
-    let mut needed = 0;
-    unsafe {
-        GetKernelObjectSecurity(
-            source.as_raw_handle(),
-            4,
-            std::ptr::null_mut(),
-            0,
-            &mut needed,
-        );
+    let mut descriptor =
+        windows_security_descriptor(source, 4).map_err(|e| format!("read native DACL: {e}"))?;
+    // The self-relative SECURITY_DESCRIPTOR header stores Control at offset 2.
+    // Backups are protected. An overwrite must retain the original inheritance policy.
+    const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
+    const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    let control = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+    let protected = protect || control & SE_DACL_PROTECTED != 0;
+    // SetKernelObjectSecurity drops AUTO_INHERITED unless the request bit
+    // accompanies it. Preserve the bit on disk, including for protected ACLs.
+    if !protect && control & SE_DACL_AUTO_INHERITED != 0 {
+        descriptor[2..4].copy_from_slice(&(control | SE_DACL_AUTO_INHERIT_REQ).to_le_bytes());
     }
-    if needed == 0 || needed > 64 * 1024 {
-        return Err(format!(
-            "read native backup DACL size: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut descriptor = vec![0u8; needed as usize];
+    let inheritance = if protected { 0x8000_0000 } else { 0x2000_0000 };
     if unsafe {
-        GetKernelObjectSecurity(
-            source.as_raw_handle(),
-            4,
+        SetKernelObjectSecurity(
+            staged.as_raw_handle(),
+            4 | inheritance,
             descriptor.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
         )
     } == 0
-        || unsafe {
-            SetKernelObjectSecurity(
-                staged.as_raw_handle(),
-                4 | 0x8000_0000,
-                descriptor.as_mut_ptr().cast(),
-            )
-        } == 0
     {
         return Err(format!(
-            "preserve native backup DACL: {}",
+            "preserve native DACL: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -61,7 +155,12 @@ pub(super) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Resu
 }
 
 #[cfg(unix)]
-pub(super) fn secure_private_backup(staged: &File) -> Result<(), String> {
+pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
+    secure_private_unix(staged, 0o600)
+}
+
+#[cfg(unix)]
+pub(super) fn secure_private_unix(staged: &File, mode: u32) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = staged
@@ -101,7 +200,7 @@ pub(super) fn secure_private_backup(staged: &File) -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return Err("private native backups are unsupported on this platform".into());
     staged
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(|e| format!("restrict private backup mode: {e}"))?;
     #[cfg(target_os = "linux")]
     if linux_access_acl(staged)?.is_some() {
@@ -122,7 +221,61 @@ unsafe extern "C" {
         entry_id: libc::c_int,
         entry: *mut *mut libc::c_void,
     ) -> libc::c_int;
+    fn acl_to_text(acl: *mut libc::c_void, len_p: *mut isize) -> *mut libc::c_char;
     fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+}
+
+/// Snapshot a file's macOS extended ACL for export conflict detection.
+/// Returns `Ok(None)` when the file has no extended ACL entries (`ENOENT` or
+/// Darwin's empty ACL `-1/EINVAL`).
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_acl_snapshot_fd(file: &File) -> std::io::Result<Option<String>> {
+    use std::os::fd::AsRawFd;
+    let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+    if acl.is_null() {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    let mut entry = std::ptr::null_mut();
+    let result = unsafe { acl_get_entry(acl, 0, &mut entry) };
+    let entry_err = std::io::Error::last_os_error();
+    if result == -1 && entry_err.raw_os_error() == Some(libc::EINVAL) {
+        unsafe {
+            acl_free(acl);
+        }
+        return Ok(None);
+    }
+    if result != 0 {
+        unsafe {
+            acl_free(acl);
+        }
+        return Err(entry_err);
+    }
+    let text = unsafe { acl_to_text(acl, std::ptr::null_mut()) };
+    let text_err = std::io::Error::last_os_error();
+    if text.is_null() {
+        unsafe {
+            acl_free(acl);
+        }
+        return Err(text_err);
+    }
+    let value = unsafe { std::ffi::CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
+    unsafe {
+        acl_free(text.cast::<libc::c_void>());
+        acl_free(acl);
+    }
+    Ok(Some(value))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_acl_snapshot_path(path: &Path) -> std::io::Result<Option<String>> {
+    let file = File::open(path)?;
+    macos_acl_snapshot_fd(&file)
 }
 
 #[cfg(target_os = "macos")]
@@ -153,7 +306,7 @@ pub(super) fn check_private_macos_acl(staged: &File) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub(super) fn secure_private_backup(staged: &File) -> Result<(), String> {
+pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
@@ -206,16 +359,13 @@ pub(super) fn secure_private_backup(staged: &File) -> Result<(), String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(super) fn secure_private_backup(_staged: &File) -> Result<(), String> {
+pub(crate) fn secure_private_file(_staged: &File) -> Result<(), String> {
     Err("private native backups are unsupported on this platform".into())
 }
 
 /// Preserve access-control semantics, not only mode bits (which can be an ACL
 /// mask). Failure aborts before replacing the source instead of broadening access.
-pub(in crate::history) fn preserve_source_permissions(
-    source: &File,
-    staged: &File,
-) -> Result<(), String> {
+pub(crate) fn preserve_source_permissions(source: &File, staged: &File) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -285,6 +435,45 @@ pub(in crate::history) fn preserve_source_permissions(
                     std::io::Error::last_os_error()
                 ));
             }
+            let source_acl = unsafe { acl_get_fd(source.as_raw_fd()) };
+            if source_acl.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(format!("inspect source native ACL: {err}"));
+                }
+                let staged_acl = unsafe { acl_get_fd(staged.as_raw_fd()) };
+                if staged_acl.is_null() {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(format!("inspect staged native ACL: {err}"));
+                    }
+                } else {
+                    unsafe {
+                        acl_free(staged_acl);
+                    }
+                    let empty = unsafe { acl_init(0) };
+                    if empty.is_null() {
+                        return Err(format!(
+                            "create empty native ACL: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    let result = unsafe { acl_set_fd(staged.as_raw_fd(), empty) };
+                    let error = std::io::Error::last_os_error();
+                    unsafe {
+                        acl_free(empty);
+                    }
+                    if result != 0 {
+                        return Err(format!("remove inherited native ACL: {error}"));
+                    }
+                }
+                check_private_macos_acl(staged)
+                    .map_err(|e| format!("verify staged native ACL removal: {e}"))?;
+            } else {
+                unsafe {
+                    acl_free(source_acl);
+                }
+            }
             return Ok(());
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -339,12 +528,12 @@ pub(super) fn linux_access_acl(source: &File) -> Result<Option<Vec<u8>>, String>
 }
 
 #[cfg(not(windows))]
-pub(in crate::history) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
     std::fs::rename(temp, path)
 }
 
 #[cfg(windows)]
-pub(in crate::history) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_existing(temp: &Path, path: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -436,4 +625,8 @@ pub(super) fn recover_windows_replacement_failure(
         failure.kind(),
         format!("Windows native replacement failed ({code:?}): {failure}{recovery}"),
     )
+}
+
+pub(super) fn secure_private_backup(staged: &File) -> Result<(), String> {
+    secure_private_file(staged)
 }

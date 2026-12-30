@@ -322,3 +322,64 @@ fn codex_function_results_follow_call_ids_in_reverse_completion_order() {
     assert_eq!(parsed.messages[0].result, Some(Value::from("A")));
     assert_eq!(parsed.messages[1].result, Some(Value::from("B")));
 }
+
+#[test]
+fn registered_codex_prompt_requires_the_exact_remainder_after_separate_context() {
+    use serde_json::json;
+    let scratch = crate::history::fixtures::Scratch::new();
+    let path = scratch.path("turns.jsonl");
+    let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+    let visible = "    你好 🐦\n\n  question";
+    let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bird\n\nAgent Icon: 🪶\n\nBot Id: bird-1\n\nprivate instructions\nAgent Icon: private");
+    let prompt = format!(
+        "{visible}{frame}\n<!-- ccgui:agent-end:{id}:{} -->",
+        frame.encode_utf16().count()
+    );
+    let accepted = HashSet::from([format!("agent:{}", agent_prompt_hash(&prompt))]);
+    let input = |text: &str| json!({"type":"input_text","text":text});
+    let record = |parts: Value| {
+        json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":parts
+        }})
+        .to_string()
+    };
+    let context = "<environment_context>\n  <cwd>/ws</cwd>\n</environment_context>";
+    let rows = [
+        record(json!([input(&prompt)])),
+        record(
+            json!([input(context), {"type":"input_image","image_url":"data:image/png;base64,AA=="}, input(&prompt.replace('\n', "\r\n"))]),
+        ),
+        record(json!([input("Quote: "), input(&prompt)])),
+        record(json!([input(context), input(&format!(" {prompt}"))])),
+        record(json!([input(&format!("{context}{prompt}"))])),
+        record(json!([input(&format!("{prompt}\nAfter"))])),
+    ];
+    std::fs::write(&path, rows.join("\n")).unwrap();
+    for parsed in [
+        parse_session_file("codex", &path, &accepted).unwrap(),
+        parse_session_file_for_export("codex", &path, &accepted).unwrap(),
+    ] {
+        assert_eq!(parsed.messages.len(), 6);
+        for (index, message) in parsed.messages.iter().enumerate() {
+            let wire = serde_json::to_value(message).unwrap();
+            if index < 2 {
+                assert_eq!(message.seq, index as i64 + 1);
+                assert_eq!(message.text, visible);
+                assert_eq!(
+                    wire["agentBadge"],
+                    json!({"name":"Bird","icon":"🪶","botId":"bird-1"})
+                );
+                assert!(!wire.to_string().contains("private"));
+                assert!(!wire.to_string().contains("agent-start"));
+            } else {
+                assert!(wire.get("agentBadge").is_none());
+                assert!(message.text.contains("private instructions"));
+            }
+        }
+        let image = &parsed.messages[1];
+        assert_eq!(image.image_count.unwrap_or(image.images.len() as u32), 1);
+    }
+    let unregistered = parse_session_file("codex", &path, &HashSet::new()).unwrap();
+    assert_eq!(unregistered.messages[0].text, prompt);
+    assert!(unregistered.messages[0].agent_badge.is_none());
+}

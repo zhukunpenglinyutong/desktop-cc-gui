@@ -71,7 +71,10 @@ pub(super) async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    pasted_texts: pasted_text::PastedTexts,
 ) -> Result<SendResult, String> {
+    // Long-paste preparation and Claude follow-up reuse both happen in
+    // `send_reserved`: reuse now depends on the prepared launch signature.
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -132,6 +135,7 @@ pub(super) async fn send_message_inner_with_sink(
         memory_bot,
         allowed_tools,
         no_tools,
+        pasted_texts,
     )
     .await
 }
@@ -253,6 +257,7 @@ async fn send_reserved(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    pasted_texts: pasted_text::PastedTexts,
 ) -> Result<SendResult, String> {
     // WSL 远程工作区:引擎进程经 ssh 在发行版内执行(见 wsl_transport)。
     // 工作区探测、路径解析、配置读取与临时文件落盘都是同步 I/O(Windows 上
@@ -266,7 +271,33 @@ async fn send_reserved(
 
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
-        // 授权目录通过启动参数传递。无工具轮次不挂载目录。
+        let (prompt, paste_leases) = if pasted_texts.is_empty() {
+            (prompt, Vec::new())
+        } else {
+            // A parked Claude process may have different filesystem
+            // visibility; its stdin can carry the original text directly.
+            // Inlining also keeps paste-file leases out of the reused
+            // process, whose reader outlives this send call.
+            let can_read_files = !parked_claude
+                && wsl_tp.is_none()
+                && !no_tools
+                && engine_by_id(&engine_for_launch).is_some_and(|engine| {
+                    engine
+                        .pasted_text_file_permissions()
+                        .contains(&engine.resolve_permission(permission.as_deref()))
+                });
+            pasted_text::prepare_prompt(
+                &crate::paths::app_home(),
+                prompt,
+                &pasted_texts,
+                can_read_files,
+                std::time::SystemTime::now(),
+            )
+        };
+        // Every user-granted directory rides along as a launch argument, so
+        // a grant approved mid-conversation takes effect on the next send
+        // (each send is a fresh process). Tool-less runs have no file tool
+        // to hand them to.
         let additional_dirs = if no_tools {
             Vec::new()
         } else if parked_claude {
@@ -311,6 +342,7 @@ async fn send_reserved(
         };
 
         Ok(PreparedSend {
+            paste_leases,
             wsl_tp,
             launch,
             artifacts,
@@ -353,6 +385,8 @@ async fn resume_or_dispatch(
 
         if deliver_to_idle_followup(&run.state.processes, &waiting, &run.run_id, payload).await? {
             return Ok(SendResult {
+                agent_prompt_hash: prepared.launch.agent_prompt_hash,
+                fork_text: prepared.launch.fork_text,
                 run_id: run.run_id,
                 session_id: prepared.launch.req.session_id,
             });
@@ -362,6 +396,7 @@ async fn resume_or_dispatch(
 }
 
 struct PreparedSend {
+    paste_leases: Vec<std::fs::File>,
     wsl_tp: Option<wsl_transport::WslTransport>,
     launch: Launch,
     artifacts: LaunchArtifacts,
@@ -397,7 +432,13 @@ async fn dispatch(
             Some(prepared.child_search_path),
         )?;
 
-        return send_host_stream(run, prepared.launch, prepared.artifacts, Some(spec));
+        return send_host_stream(
+            run,
+            prepared.launch,
+            prepared.artifacts,
+            Some(spec),
+            prepared.paste_leases,
+        );
     }
     // Non-daemon OMP send (including workspace extensions): close any idle
     // handle in the resident daemon so `--resume` never collides with the
@@ -446,7 +487,13 @@ async fn dispatch(
         }
 
         limit_codex_rollout_if_needed(engine, false, &launch.built.command, &launch.req).await?;
-        return send_host_stream(run, prepared.launch, prepared.artifacts, None);
+        return send_host_stream(
+            run,
+            prepared.launch,
+            prepared.artifacts,
+            None,
+            prepared.paste_leases,
+        );
     }
     send_child(run, prepared, workspace_path, followup, computer_use).await
 }

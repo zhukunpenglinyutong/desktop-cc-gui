@@ -7,6 +7,12 @@
  */
 
 import { readStoredBool, readStoredJson, writeStored } from "@/lib/storage";
+import type { PastedTextAttachments } from "@/lib/ipc";
+import {
+  isIssuedPastedTextMention,
+  pasteForText,
+  registerIssuedPastedTextMention,
+} from "@/components/application/ai-chat/pasted-text-mention";
 
 const ITEMS_KEY = "ccgui-next.promptHistory";
 const COUNTS_KEY = "ccgui-next.promptHistoryCounts";
@@ -18,6 +24,10 @@ const MAX_TEXT_LENGTH = 300;
 
 let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
+// Recovery payloads stay in memory only: prompt history must never persist the
+// potentially very large clipboard contents in localStorage.
+const MENTION_TOKEN_RE = /@(?:"[^"\r\n]+"|[^\s"@]+)/g;
+const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
   if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) return null;
@@ -28,6 +38,43 @@ function validateCounts(value: unknown): Record<string, number> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   if (!Object.values(value).every((v) => typeof v === "number")) return null;
   return value as Record<string, number>;
+}
+
+export function* pasteMentionMatches(text: string, recovered?: PastedTextAttachments) {
+  for (const match of text.matchAll(MENTION_TOKEN_RE)) {
+    if (recovered ? Object.hasOwn(recovered, match[0]) : isIssuedPastedTextMention(match[0])) yield match;
+  }
+}
+
+export function extractPasteMentions(text: string): string[] {
+  const mentions = new Set<string>();
+  for (const [mention] of pasteMentionMatches(text)) mentions.add(mention);
+  return [...mentions];
+}
+
+function truncatePromptEntry(text: string): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= MAX_TEXT_LENGTH) return trimmed;
+  let limit = MAX_TEXT_LENGTH;
+  for (const match of pasteMentionMatches(trimmed)) {
+    if (match.index >= limit) break;
+    limit = Math.max(limit, match.index + match[0].length);
+  }
+  if (limit < trimmed.length && /[\uD800-\uDBFF]/.test(trimmed[limit - 1])) limit--;
+  return trimmed.slice(0, limit).trimEnd();
+}
+
+function pasteSnapshot(text: string, attachments: PastedTextAttachments): PastedTextAttachments {
+  return Object.fromEntries(Object.entries(attachments)
+    .filter(([mention]) => text.includes(mention))
+    .map(([mention, paste]) => [mention, pasteForText(text, mention, paste, true)]));
+}
+
+function prunePasteRecovery(items: string[]): void {
+  const activeEntries = new Set(items);
+  for (const entry of pasteRecovery.keys()) {
+    if (!activeEntries.has(entry)) pasteRecovery.delete(entry);
+  }
 }
 
 /** All recorded prompts, oldest first (newest is the last element). */
@@ -42,26 +89,46 @@ export function getPromptCounts(): Record<string, number> {
   return cachedCounts;
 }
 
-export function recordPrompt(text: string): void {
-  const entry = text.trim().slice(0, MAX_TEXT_LENGTH);
+export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments): void {
+  // Explicit mappings can also arrive from a queued send. Register before
+  // truncation so the boundary cannot split a known attachment.
+  for (const mention of Object.keys(pastedTexts ?? {})) {
+    if (text.includes(mention)) registerIssuedPastedTextMention(mention);
+  }
+  const entry = truncatePromptEntry(text);
   if (!entry) return;
   const items = getPromptHistory();
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
-  while (items.length > MAX_ITEMS) items.shift();
+  const snapshot = pastedTexts && pasteSnapshot(entry, pastedTexts);
+  if (snapshot && Object.keys(snapshot).length) pasteRecovery.set(entry, snapshot);
+  else pasteRecovery.delete(entry);
+  while (items.length > MAX_ITEMS) {
+    items.shift();
+  }
+  prunePasteRecovery(items);
   const counts = getPromptCounts();
   counts[entry] = (counts[entry] ?? 0) + 1;
   writeStored(ITEMS_KEY, JSON.stringify(items));
   writeStored(COUNTS_KEY, JSON.stringify(counts));
   window.dispatchEvent(new CustomEvent(CHANGED_EVENT));
 }
+
+/** Runtime-only recovery for a recalled long-paste prompt. */
+export function getPromptPasteRecovery(text: string): PastedTextAttachments | undefined {
+  const entry = truncatePromptEntry(text);
+  const snapshot = pasteRecovery.get(entry);
+  return snapshot ? pasteSnapshot(entry, snapshot) : undefined;
+}
+
 /** Remove one entry (and its usage count). */
 export function deletePrompt(text: string): void {
   const items = getPromptHistory();
   const index = items.indexOf(text);
   if (index === -1) return;
   items.splice(index, 1);
+  prunePasteRecovery(items);
   const counts = getPromptCounts();
   delete counts[text];
   writeStored(ITEMS_KEY, JSON.stringify(items));
@@ -73,6 +140,7 @@ export function deletePrompt(text: string): void {
 export function clearPromptHistory(): void {
   cachedItems = [];
   cachedCounts = {};
+  pasteRecovery.clear();
   writeStored(ITEMS_KEY, "[]");
   writeStored(COUNTS_KEY, "{}");
   window.dispatchEvent(new CustomEvent(CHANGED_EVENT));

@@ -42,6 +42,7 @@ pub mod omp_daemon;
 pub mod opencode;
 pub mod opencode_server;
 mod opencode_session;
+pub mod pasted_text;
 pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
@@ -310,6 +311,11 @@ pub trait Engine: Send + Sync {
     }
     /// Whether this engine accepts image attachments.
     fn supports_images(&self) -> bool;
+    /// Modes that can read a pasted-text file in the local app data directory
+    /// without an additional directory grant. Unknown engines stay inline.
+    fn pasted_text_file_permissions(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Whether the engine can hand the agent the app's computer-use driver
     /// (requires an MCP-server launch flag the CLI honors).
     fn supports_computer_use(&self) -> bool {
@@ -380,6 +386,8 @@ pub trait Engine: Send + Sync {
 pub struct SendResult {
     pub run_id: String,
     pub session_id: Option<String>,
+    pub agent_prompt_hash: String,
+    pub fork_text: String,
 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -390,6 +398,7 @@ pub struct EngineInfo {
     /// from pickers and history lists rather than erroring on launch.
     pub enabled: bool,
     pub supports_images: bool,
+    pub pasted_text_file_permissions: Vec<String>,
     /// Drives the composer's computer-use toggle: engines without an
     /// MCP-config launch flag cannot receive the driver.
     pub supports_computer_use: bool,
@@ -439,9 +448,11 @@ pub async fn send_message(
     run_id: Option<String>,
     computer_use: Option<bool>,
     memory_bot: Option<String>,
+    pasted_texts: Option<pasted_text::PastedTexts>,
 ) -> Result<SendResult, String> {
-    send_message_inner(
+    send_message_inner_with_sink(
         &state,
+        Arc::clone(&state.sink),
         engine,
         workspace_path,
         session_id,
@@ -456,6 +467,9 @@ pub async fn send_message(
         run_id,
         computer_use,
         memory_bot,
+        None,
+        false,
+        pasted_texts.unwrap_or_default(),
     )
     .await
 }
@@ -500,6 +514,7 @@ pub async fn send_message_inner(
         memory_bot,
         None,
         false,
+        Default::default(),
     )
     .await
 }

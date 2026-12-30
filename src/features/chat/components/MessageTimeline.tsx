@@ -20,7 +20,7 @@ import { useTimelineSearch } from "./use-timeline-search";
 import { TimelineRowView } from "./TimelineRowView";
 import { TimelineTail } from "./TimelineTail";
 
-export { resolveForkAnchors, type ForkAnchorTarget } from "./timeline-fork-anchors";
+export { normalizeForkText, resolveForkAnchors, type ForkAnchorTarget } from "./timeline-fork-anchors";
 export { CompactionCurtain } from "./TimelineRowView";
 export { MessageRow } from "./TimelineMessage";
 

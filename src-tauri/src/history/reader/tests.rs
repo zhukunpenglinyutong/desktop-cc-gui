@@ -3,6 +3,7 @@ use crate::history::fixtures::Scratch;
 mod claude_titles;
 mod deletion;
 mod export;
+mod export_matrix;
 mod frames;
 mod pages;
 mod refresh;

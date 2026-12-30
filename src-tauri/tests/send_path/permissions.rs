@@ -50,6 +50,7 @@ echo '{"type":"result","subtype":"success","session_id":"fake-approval","permiss
         None,
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -438,6 +439,7 @@ echo '{"method":"turn/completed","params":{"threadId":"fake-codex","turn":{"id":
         None,
         None,
         Some("manual".into()),
+        None,
         None,
         None,
         None,

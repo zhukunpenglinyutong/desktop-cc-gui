@@ -165,8 +165,8 @@ fn omitted_desktop_capabilities_keep_the_unknown_command_error() {
     }
 }
 
-#[test]
-fn web_clipboard_commands_report_only_browser_state() {
+#[tokio::test]
+async fn web_clipboard_commands_report_only_browser_state() {
     use serde_json::json;
     for (cmd, expected) in [
         (
@@ -180,7 +180,9 @@ fn web_clipboard_commands_report_only_browser_state() {
         let Route::Attachments(action) = resolve(cmd).unwrap() else {
             panic!("unexpected clipboard route for {cmd}");
         };
-        let actual = attachments::invoke(action, json!({"paths":["example"]})).unwrap();
+        let actual = attachments::invoke(action, json!({"paths":["example"]}))
+            .await
+            .unwrap();
         assert_eq!(actual, expected, "{cmd}");
     }
 }
@@ -199,12 +201,14 @@ fn argument_decoding_reuses_owned_strings_and_rejects_wrong_types() {
     }
 }
 
-#[test]
-fn malformed_args_fail_before_attachment_io() {
+#[tokio::test]
+async fn malformed_args_fail_before_attachment_io() {
     let Route::Attachments(action) = resolve("import_attachments").unwrap() else {
         panic!("wrong attachment route");
     };
-    let error = attachments::invoke(action, serde_json::json!({})).unwrap_err();
+    let error = attachments::invoke(action, serde_json::json!({}))
+        .await
+        .unwrap_err();
     assert!(error.starts_with("invalid args: "), "{error}");
     assert!(error.contains("paths"), "{error}");
 }
@@ -235,8 +239,11 @@ fn export_filters_before_transport_and_counts_unicode_tool_truncation() {
         export_payload(vec![tool.clone(), thinking], &hidden).unwrap(),
         serde_json::json!([])
     );
-    let visible =
-        export_payload(vec![tool.clone()], &serde_json::json!({"includeTools":true})).unwrap();
+    let visible = export_payload(
+        vec![tool.clone()],
+        &serde_json::json!({"includeTools":true}),
+    )
+    .unwrap();
     assert_eq!(visible[0]["args"].as_str().unwrap().chars().count(), 10_000);
     assert!(visible[0]["argsOmitted"].as_u64().unwrap() > 10);
     assert_eq!(visible[0]["argsLang"], "json");
@@ -353,7 +360,8 @@ fn export_tool_truncation_matches_js_key_order_and_integral_floats() {
     );
     assert_eq!(visible[0]["resultLang"], "json");
     assert!(visible[0]["resultOmitted"].as_u64().unwrap() > 0);
-    assert!(truncated_result.starts_with("{\n  \"0\": \"first\",\n  \"2\": \"second\",\n  \"tail\": \"ok\","));
+    assert!(truncated_result
+        .starts_with("{\n  \"0\": \"first\",\n  \"2\": \"second\",\n  \"tail\": \"ok\","));
 
     // If normalizing `.0` floats brings the pretty output back under MAX_EXPORT_TOOL_PAYLOAD_CHARS,
     // the payload must stay un-truncated.

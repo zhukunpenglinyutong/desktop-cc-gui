@@ -255,6 +255,7 @@ fn install_services(app: &mut tauri::App, db: Arc<db::Db>) -> std::io::Result<()
     let scan_db = Arc::clone(&state.db);
     let scan_sink = Arc::clone(&state.sink);
     app.manage(state);
+    app.manage(history::markdown_export::MarkdownExports::default());
     // Provider commands inject State<'_, ConfigStore> directly (not
     // via AppState), so the store must be managed as its own type —
     // otherwise every provider mutation panics with "state() called

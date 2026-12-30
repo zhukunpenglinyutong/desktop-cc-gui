@@ -46,6 +46,7 @@ pub(super) fn send_host_stream(
     launch: Launch,
     mut artifacts: LaunchArtifacts,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
+    paste_leases: Vec<std::fs::File>,
 ) -> Result<SendResult, String> {
     let session_id = launch.req.session_id.clone();
     let pending = PendingHost::register(&run, session_id.as_deref())?;
@@ -57,6 +58,7 @@ pub(super) fn send_host_stream(
     let engine = run.engine;
     let killed = run.killed;
     let task = tokio::spawn(async move {
+        let _paste_leases = paste_leases;
         pending.handoff();
         // Only drivers accepting BuiltCommand take ownership of staged files.
         // For the other transports this task keeps the cleanup guard alive.
@@ -106,6 +108,8 @@ pub(super) fn send_host_stream(
     });
     let _ = run.reader_abort.set(task.abort_handle());
     Ok(SendResult {
+        agent_prompt_hash: launch.agent_prompt_hash,
+        fork_text: launch.fork_text,
         run_id: run.run_id,
         session_id,
     })

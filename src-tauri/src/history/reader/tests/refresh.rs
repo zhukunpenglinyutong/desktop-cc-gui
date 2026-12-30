@@ -214,6 +214,21 @@ fn force_reload_opencode_part_change_replaces_metadata_stat_cache() {
         ),
         "after!"
     );
+    let export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
+    assert_eq!(
+        assistant_text(&page_from_cached(&export, None, None)),
+        "after!"
+    );
+    std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
+    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
+    assert_eq!(
+        assistant_text(&page_from_cached(&next_export, None, None)),
+        "later!"
+    );
+    assert_eq!(
+        assistant_text(&page_from_cached(&export, None, None)),
+        "after!"
+    );
 }
 
 #[test]
@@ -224,6 +239,8 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
     let conn = rusqlite::Connection::open(&file).unwrap();
     conn.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE session(id TEXT PRIMARY KEY);
+             INSERT INTO session VALUES('ses_edit'),('ses_keep');
          CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
              time_created INTEGER NOT NULL, data TEXT NOT NULL);
          CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL,
@@ -272,6 +289,25 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
         assistant_text(
             &load_session_page_blocking(&db, "opencode", "ses_edit", None, None, true,).unwrap()
         ),
+        "after!"
+    );
+    let export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
+    assert_eq!(
+        assistant_text(&page_from_cached(&export, None, None)),
+        "after!"
+    );
+    conn.execute(
+        "UPDATE part SET data=?1 WHERE id='prt_a'",
+        [json!({"type":"text","text":"later!"}).to_string()],
+    )
+    .unwrap();
+    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
+    assert_eq!(
+        assistant_text(&page_from_cached(&next_export, None, None)),
+        "later!"
+    );
+    assert_eq!(
+        assistant_text(&page_from_cached(&export, None, None)),
         "after!"
     );
     assert!(Arc::ptr_eq(

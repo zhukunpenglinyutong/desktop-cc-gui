@@ -9,6 +9,7 @@ import { settledRuns, type EngineEventDeps } from "./store/engine-events";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     ...conversationIpc(),
+    recordAcceptedInternalFrames: vi.fn(async () => {}),
     answerQuestion: vi.fn(async () => {}),
     grantRoot: vi.fn(async () => {}),
     resolveEnabledBuiltInAgent: vi.fn(),

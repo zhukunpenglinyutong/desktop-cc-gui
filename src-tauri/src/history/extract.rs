@@ -1,7 +1,7 @@
-use super::{content_text, Message};
+use super::{content_text, AgentBadge, Message};
 use serde_json::Value;
 use std::collections::HashSet;
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 mod claude;
@@ -16,6 +16,9 @@ mod images;
 mod kimi;
 mod minimax;
 mod normalize;
+pub(crate) use normalize::{
+    agent_prompt_hash, normalize_text_line_endings, strip_recorded_agent_prompt,
+};
 mod opencode;
 mod pi;
 mod qoder;
@@ -30,15 +33,18 @@ pub(super) use export::export_line_messages;
 use fold::collect_session;
 use fold::{fold_rows, try_collect_session};
 use grok::extract_grok_line;
-pub(crate) use images::embedded_image_paths;
+pub(super) use images::split_image_trailer;
 use images::{image_field, RowImages};
 use kimi::extract_kimi_line;
 use minimax::extract_minimax_line;
 use normalize::normalize_extracted_row;
 pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
-pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
+pub(super) use normalize::{
+    strip_internal_prompt_tail, strip_recorded_agent_prompt_with_badge,
+    strip_recorded_internal_frames,
+};
 pub(super) use opencode::export_opencode_session;
-use opencode::{parse_opencode_session, scan_opencode_summary};
+use opencode::{parse_opencode_session, parse_opencode_session_strict, scan_opencode_summary};
 use pi::extract_pi_family_line;
 use qoder::extract_qoder_line;
 use summary::ScanAcc;
@@ -92,7 +98,7 @@ fn parse_with_images(
         ));
     }
     if engine == "opencode" {
-        return Ok(parse_opencode_session(path, accepted_internal_frames));
+        return parse_opencode_session(path, accepted_internal_frames);
     }
     let _guard = (engine == "codex")
         .then(|| super::codex_image_budget::read_guard(path))
@@ -104,6 +110,253 @@ fn parse_with_images(
         accepted_internal_frames,
     )
     .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EXPORT_AFTER_FIRST_LINE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn export_engine_label(engine: &str) -> &str {
+    match engine {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        _ => engine,
+    }
+}
+
+/// Read one bounded snapshot. Count raw bytes below buffering and zstd so a
+/// short read ending exactly at a record or frame boundary cannot look complete.
+pub(crate) fn parse_session_file_for_export(
+    engine: &str,
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    parse_session_file_for_export_with_session(engine, path, None, accepted_internal_frames)
+}
+
+pub(super) fn parse_session_file_for_export_with_session(
+    engine: &str,
+    path: &Path,
+    session_id: Option<&str>,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    if engine == "agy" {
+        return super::agy::parse_agy_session_for_export(path, accepted_internal_frames);
+    }
+    if engine == "opencode" {
+        return parse_opencode_session_strict(path, accepted_internal_frames);
+    }
+    let _guard = (engine == "codex")
+        .then(|| super::codex_image_budget::read_guard(path))
+        .transpose()?;
+    let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let source = path.display().to_string();
+    let label = export_engine_label(engine);
+    let inspect_error = |e| format!("incomplete {label} transcript {source}: inspect source: {e}");
+    let before = file.metadata().map_err(inspect_error)?;
+    let mut raw = (&file).take(before.len());
+    let parsed = parse_export_stream(
+        engine,
+        Some(path),
+        &mut raw,
+        session_id,
+        accepted_internal_frames,
+    );
+    // A parse error can stop early even on a stable file. Preserve that line
+    // error unless the source itself changed while we were reading it.
+    let unchanged = match export_source_unchanged(&file, &before, path) {
+        Ok(same) => same,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(inspect_error(e)),
+    };
+    if !unchanged || (parsed.is_ok() && raw.limit() != 0) {
+        return Err(format!(
+            "incomplete {label} transcript {source}: source changed during read; retry export"
+        ));
+    }
+    parsed
+}
+
+fn export_source_unchanged(
+    file: &std::fs::File,
+    before: &std::fs::Metadata,
+    path: &Path,
+) -> io::Result<bool> {
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    // A rename can leave the original handle and even the path's length and
+    // timestamp unchanged. Compare the path's identity while it is still open.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = std::fs::metadata(path)?;
+        Ok(before.dev() == current.dev()
+            && before.ino() == current.ino()
+            && before.ctime() == current.ctime()
+            && before.ctime_nsec() == current.ctime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        use super::edit::windows_file_identity;
+        use std::os::windows::fs::OpenOptionsExt;
+        let current = std::fs::File::options().access_mode(0).open(path)?;
+        Ok(windows_file_identity(file)? == windows_file_identity(&current)?)
+    }
+}
+
+/// Remote Codex bytes have already been decompressed. DSH always uses zstd.
+pub(super) fn parse_session_bytes_for_export(
+    engine: &str,
+    bytes: &[u8],
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    parse_session_bytes_for_export_with_session(engine, bytes, None, accepted_internal_frames)
+}
+
+pub(super) fn parse_session_bytes_for_export_with_session(
+    engine: &str,
+    bytes: &[u8],
+    session_id: Option<&str>,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    if matches!(engine, "agy" | "opencode") {
+        return Err(format!("{engine} export requires a local session path"));
+    }
+    parse_export_stream(engine, None, bytes, session_id, accepted_internal_frames)
+}
+
+/// Validate visible message structure before the tolerant history extractors
+/// can turn a malformed record into a silently missing turn. Tool payloads
+/// have their own schemas and are not recursively interpreted as messages.
+fn validate_export_message(engine: &str, value: &Value) -> Result<(), String> {
+    let message = match (engine, type_str(value)) {
+        ("pi" | "omp", "message") => &value["message"],
+        ("claude", "user" | "assistant") if value["isMeta"] != true => &value["message"],
+        ("codex", "response_item") => match value["payload"]["type"].as_str() {
+            Some("message") => &value["payload"],
+            Some(_) => return Ok(()),
+            None => return Err("invalid response item".into()),
+        },
+        _ => return Ok(()),
+    };
+    match message.get("role") {
+        None if engine == "claude" => {} // Claude may use the outer role.
+        Some(Value::String(role)) if !role.is_empty() => {
+            if !matches!(role.as_str(), "user" | "assistant") {
+                return Ok(());
+            }
+        }
+        _ => return Err("missing or invalid message role".into()),
+    }
+    let parts = match &message["content"] {
+        Value::String(_) => return Ok(()),
+        Value::Array(parts) => parts,
+        _ => return Err("missing or invalid message content".into()),
+    };
+    for part in parts {
+        let kind = type_str(part);
+        if kind.is_empty() {
+            return Err("missing or invalid content block type".into());
+        }
+        if (kind == "text" || (engine == "codex" && matches!(kind, "input_text" | "output_text")))
+            && !part["text"].is_string()
+        {
+            return Err(format!("{kind} block requires a string text payload"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_export_stream(
+    engine: &str,
+    path: Option<&Path>,
+    raw: impl Read,
+    session_id: Option<&str>,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    let label = export_engine_label(engine);
+    let source = path.map_or_else(|| "remote".to_string(), |path| path.display().to_string());
+    let reader = line_reader(engine, path, raw).map_err(|e| format!("zstd {source}: {e}"))?;
+    let extract = extractor_for(engine, ImageMode::CountOnly);
+    let mut rows = Vec::new();
+    let mut emit = |value: &Value| -> Result<(), String> {
+        for row in export::extract_export_rows(engine, value, &extract)? {
+            if let Some(row) = export::normalize_export_row(row, accepted_internal_frames) {
+                rows.push(row);
+            }
+        }
+        Ok(())
+    };
+    for (line, text) in reader.lines().enumerate() {
+        let text = text.map_err(|error| {
+            format!(
+                "incomplete {label} transcript {source} line {}: {error}",
+                line + 1
+            )
+        })?;
+        #[cfg(test)]
+        if line == 0 {
+            if let Some(hook) = EXPORT_AFTER_FIRST_LINE_HOOK.with(|h| h.borrow_mut().take()) {
+                hook();
+            }
+        }
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value = serde_json::from_str::<Value>(trimmed).map_err(|error| {
+            format!(
+                "incomplete {label} transcript {source} line {}: {error}",
+                line + 1
+            )
+        })?;
+        validate_export_session_identity(engine, session_id, &value).map_err(|error| {
+            format!(
+                "incomplete {label} transcript {source} line {}: {error}",
+                line + 1
+            )
+        })?;
+        export::validate_record(engine, &value)
+            .and_then(|()| emit(&value))
+            .map_err(|error| {
+                format!(
+                    "incomplete {label} transcript {source} line {}: {error}",
+                    line + 1
+                )
+            })?;
+    }
+    // Flush any deferred extractor state (e.g. Codex's pending assistant row).
+    emit(&Value::Null)?;
+    Ok(fold_rows(rows))
+}
+
+fn validate_export_session_identity(
+    engine: &str,
+    session_id: Option<&str>,
+    value: &Value,
+) -> Result<(), String> {
+    let Some(expected) = session_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(());
+    };
+    let id = match (engine, type_str(value)) {
+        ("codex", "session_meta") => {
+            // Older Codex records did not persist a session id.
+            let Some(id) = value["payload"].get("id") else { return Ok(()) };
+            id
+        }
+        ("pi" | "omp" | "dsh", "session") => &value["id"],
+        _ => return export::validate_owner(engine, expected, value),
+    };
+    let Some(actual) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err("export_source_mismatch".into());
+    };
+    (actual == expected.trim())
+        .then_some(())
+        .ok_or_else(|| "export_source_mismatch".into())
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -131,7 +384,7 @@ pub fn scan_summary_file(
         return Ok(super::agy::scan_agy_summary(path, accepted_internal_frames));
     }
     if engine == "opencode" {
-        return Ok(scan_opencode_summary(path, accepted_internal_frames));
+        return scan_opencode_summary(path, accepted_internal_frames);
     }
     let _guard = (engine == "codex")
         .then(|| super::codex_image_budget::read_guard(path))
@@ -175,14 +428,21 @@ pub fn scan_summary_file(
 /// 可见性暴露出去——两处各包一层 zstd 解码必然漂移。
 pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufRead>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    line_reader(engine, Some(path), file).map_err(|e| format!("zstd {}: {e}", path.display()))
+}
+
+fn line_reader<'a>(
+    engine: &str,
+    path: Option<&Path>,
+    raw: impl Read + 'a,
+) -> io::Result<Box<dyn BufRead + 'a>> {
     if engine == "dsh"
-        || (engine == "codex" && crate::engine::codex_usage::compressed_rollout(path))
+        || (engine == "codex" && path.is_some_and(crate::engine::codex_usage::compressed_rollout))
     {
-        let decoder = zstd::stream::read::Decoder::new(file)
-            .map_err(|e| format!("zstd {}: {e}", path.display()))?;
-        Ok(Box::new(std::io::BufReader::new(decoder)))
+        let decoder = zstd::stream::read::Decoder::new(raw)?;
+        Ok(Box::new(io::BufReader::new(decoder)))
     } else {
-        Ok(Box::new(std::io::BufReader::new(file)))
+        Ok(Box::new(io::BufReader::new(raw)))
     }
 }
 
@@ -190,6 +450,8 @@ pub(crate) fn open_line_reader(engine: &str, path: &Path) -> Result<Box<dyn BufR
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageMode {
     Collect,
+    // Preserve tool receipts for the configurable export without loading pixels.
+    CountOnly,
     SkipDataUrls,
 }
 
@@ -233,6 +495,8 @@ fn wrapped_tag_only(text: &str, tag: &str) -> bool {
 
 /// Line-loop skeleton shared by the full parse and the scan summary: decode
 /// one NDJSON line, extract rows, normalize, hand each to `consume`.
+/// Returns `true` when an incomplete/truncated Codex `response_item` line was
+/// skipped. Browsing may ignore the signal; export callers must fail closed.
 ///
 /// `line` 是该行在文件里的行号（0 起），随每条 row 一起交给 `consume`：会话
 /// 分叉要按"锚点轮结束在第几行"复制前缀，行号只有在这一层拿得到（row 一旦
@@ -242,7 +506,8 @@ fn walk_lines(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
     mut consume: impl FnMut(usize, LineRow),
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
+    let mut incomplete_response_item = false;
     let mut emit = |line, value: &Value| {
         for row in extract(value) {
             if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
@@ -270,6 +535,9 @@ fn walk_lines(
             continue;
         }
         let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            if trimmed.contains("\"response_item") {
+                incomplete_response_item = true;
+            }
             continue;
         };
         emit(line, &value);
@@ -278,7 +546,160 @@ fn walk_lines(
     // the Codex extractor's one pending assistant message, including when
     // reading a still-open rollout. Fork anchors are never deferred.
     emit(usize::MAX, &Value::Null);
-    Ok(())
+    Ok(incomplete_response_item)
+}
+
+#[cfg(test)]
+mod walk_lines_signal_tests {
+    use super::*;
+
+    const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+    const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+    const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+    fn walk_codex(input: &str) -> (bool, ParsedSession) {
+        let extract = extractor_for("codex", ImageMode::Collect);
+        let mut rows = Vec::new();
+        let incomplete = walk_lines(
+            std::io::Cursor::new(input),
+            &extract,
+            &HashSet::new(),
+            |_, row| rows.push(row),
+        )
+        .unwrap();
+        (incomplete, fold_rows(rows))
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_alone_signals_and_stays_tolerant() {
+        let (incomplete, parsed) = walk_codex(CODEX_TRUNCATED_ASSISTANT_RECORD);
+        assert!(incomplete);
+        assert!(parsed.messages.is_empty());
+    }
+
+    #[test]
+    fn incomplete_codex_response_item_after_user_still_signals() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(incomplete);
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].role, "user");
+        assert_eq!(parsed.messages[0].text, "hello");
+    }
+
+    #[test]
+    fn complete_codex_records_do_not_signal_incomplete() {
+        let input = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}");
+        let (incomplete, parsed) = walk_codex(&input);
+        assert!(!incomplete);
+        assert_eq!(parsed.messages.len(), 2);
+    }
+
+    fn assert_export_detects_change(name: &str, data: &[u8], change: impl FnOnce(&Path) + 'static) {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path(name);
+        std::fs::write(&path, data).unwrap();
+        let target = path.clone();
+        EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || change(&target)));
+        });
+        let error = parse_session_file_for_export("codex", &path, &HashSet::new())
+            .err()
+            .expect("a changing source must not produce a snapshot");
+        assert_eq!(
+            error,
+            format!(
+                "incomplete Codex transcript {}: source changed during read; retry export",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_truncation_at_a_complete_8192_byte_record() {
+        let first = format!("{CODEX_USER_RECORD:<8191}\n");
+        assert_eq!(first.len(), 8192);
+        let input = format!("{first}{CODEX_COMPLETE_ASSISTANT_RECORD}\n");
+        assert_export_detects_change("truncated.jsonl", input.as_bytes(), |path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(8192)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_replacement_even_with_same_extent_and_mtime() {
+        assert_export_detects_change("replaced.jsonl", CODEX_USER_RECORD.as_bytes(), |path| {
+            let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+            let replacement = path.with_extension("new");
+            std::fs::write(&replacement, CODEX_USER_RECORD.replace("hello", "other")).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&replacement)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            std::fs::rename(path, path.with_extension("old")).unwrap();
+            std::fs::rename(replacement, path).unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_rejects_append_after_the_last_buffered_line() {
+        use std::io::Write;
+        assert_export_detects_change("appended.jsonl", CODEX_USER_RECORD.as_bytes(), |path| {
+            let mut writer = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            writeln!(writer, "\n{CODEX_COMPLETE_ASSISTANT_RECORD}").unwrap();
+        });
+    }
+
+    #[test]
+    fn codex_export_snapshot_checks_compressed_extent_even_if_already_buffered() {
+        let mut frames =
+            zstd::stream::encode_all(format!("{CODEX_USER_RECORD}\n").as_bytes(), 1).unwrap();
+        let first_len = frames.len() as u64;
+        frames.extend(
+            zstd::stream::encode_all(CODEX_COMPLETE_ASSISTANT_RECORD.as_bytes(), 1).unwrap(),
+        );
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let path = scratch.path("stable.jsonl.zst");
+        std::fs::write(&path, &frames).unwrap();
+        let parsed = parse_session_file_for_export("codex", &path, &HashSet::new()).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text, "complete");
+        assert_export_detects_change("short.jsonl.zst", &frames, move |path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_len(first_len)
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn remote_export_flushes_pending_codex_text_and_decodes_all_dsh_frames() {
+        let frame = r#"<CCGUI_INTERNAL_n-1>{"ok":true}</CCGUI_INTERNAL_n-1>"#;
+        let accepted = HashSet::from([internal_frame_hash(frame)]);
+        let assistant = serde_json::json!({"type":"response_item", "payload":{
+            "type":"message", "role":"assistant",
+            "content":[{"type":"output_text", "text":format!("complete {frame}")}]
+        }});
+        let input = format!("{CODEX_USER_RECORD}\n{assistant}");
+        let parsed = parse_session_bytes_for_export("codex", input.as_bytes(), &accepted).unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[1].text.trim(), "complete");
+
+        let mut frames = zstd::stream::encode_all(&b"{\"type\":\"header\"}\n"[..], 1).unwrap();
+        let prompt = br#"{"type":"user/message","data":{"content":"DSH prompt"}}"#;
+        frames.extend(zstd::stream::encode_all(&prompt[..], 1).unwrap());
+        let parsed = parse_session_bytes_for_export("dsh", &frames, &accepted).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        assert_eq!(parsed.messages[0].text, "DSH prompt");
+    }
 }
 
 /// 分叉切点用的**用户消息源行号**，按出现顺序排列；最后一个元素是 `usize::MAX`
@@ -414,11 +835,16 @@ struct LineRow {
     duration_ms: Option<i64>,
     images: Vec<String>,
     images_omitted: bool,
+    agent_badge: Option<AgentBadge>,
+    image_count: Option<u32>,
 }
 
 impl LineRow {
     fn has_content(&self) -> bool {
-        user_row_is_visible(&self.text, self.images_omitted || !self.images.is_empty())
+        user_row_is_visible(
+            &self.text,
+            self.images_omitted || self.image_count.unwrap_or(0) > 0 || !self.images.is_empty(),
+        )
     }
 
     /// A plain row without usage/model metadata.
@@ -445,6 +871,22 @@ impl LineRow {
 }
 
 type LineRows = Vec<LineRow>;
+
+/// Grok tool messages and Kimi result parts both name a specific call.
+/// An anonymous receipt must never resolve an unrelated pending tool.
+fn identified_tool_result(value: &Value, ts: Option<String>) -> LineRows {
+    let Some(id) = crate::engine::tool_call_identity(value["tool_call_id"].as_str()) else {
+        return Vec::new();
+    };
+    let Some(content) = value.get("content").filter(|v| !v.is_null()) else {
+        return Vec::new();
+    };
+    vec![LineRow {
+        tool_call_id: Some(id),
+        result: Some(content.clone()),
+        ..LineRow::new("__tool_result__", String::new(), ts)
+    }]
+}
 
 #[cfg(test)]
 fn extract_line_messages(engine: &str, value: &Value, images: ImageMode) -> LineRows {

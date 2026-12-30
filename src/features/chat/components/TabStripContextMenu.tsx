@@ -1,3 +1,6 @@
+import FileDown from "lucide-react/dist/esm/icons/file-down";
+import { isWeb } from "@/lib/platform";
+import { exportSessionMarkdown } from "../export-session-markdown";
 import { useMemo } from "react";
 import X from "lucide-react/dist/esm/icons/x";
 import CircleX from "lucide-react/dist/esm/icons/circle-x";
@@ -232,6 +235,19 @@ export function TabStripContextMenu(props: TabMenuProps) {
   if (!menu) return null;
 
   const targetTab = menu.tab;
+  const session = targetTab.session;
+  const sessionId = session?.sessionId;
+  const exportEntry: ContextMenuEntry | null = !isWeb && session && sessionId ? {
+    id: "quick-export-markdown",
+    label: t("chat.quickExportMarkdown"),
+    icon: <FileDown className="size-4" aria-hidden />,
+    onSelect: () => {
+      const meta = useChatStore.getState().sessions.find((item) =>
+        item.engine === session.engine && item.sessionId === sessionId && item.workspacePath === session.workspacePath);
+      void exportSessionMarkdown(meta ?? { ...session, sessionId, title: targetTab.label });
+    },
+  } : null;
+
   const groups = [
     closeActions(props, targetTab, t),
     sessionActions(targetTab, source, props.onExportSession, t),
@@ -244,6 +260,11 @@ export function TabStripContextMenu(props: TabMenuProps) {
     if (entries.length) entries.push("separator");
     entries.push(...group);
   }
+  if (exportEntry) {
+    if (entries.length > 0) entries.push("separator");
+    entries.push(exportEntry);
+  }
+
 
   if (entries.length === 0) return null;
 

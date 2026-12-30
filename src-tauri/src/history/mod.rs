@@ -9,6 +9,7 @@ mod extract;
 mod fixtures;
 pub(crate) mod images;
 pub mod reader;
+pub mod markdown_export;
 pub mod scanner;
 pub mod search;
 
@@ -24,11 +25,23 @@ pub(crate) use extract::{codex_fork_lines, user_row_lines};
 // `open_line_reader` 同样只给 crate 内部用：分叉复制 dsh 转录本前缀时必须走
 // **同一条**解码路径（多帧 zstd），不能自己再包一层。
 pub(crate) use extract::open_line_reader;
+pub(crate) use extract::strip_recorded_agent_prompt;
+pub(crate) use extract::{agent_prompt_hash, normalize_text_line_endings};
 
 use crate::engine::TodosPayload;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBadge {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,7 +50,8 @@ pub struct Message {
     /// Only present on a summary paired with a command in the same native turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_command_seq: Option<i64>,
-    pub role: String,
+    #[serde(flatten)]
+    pub role: MessageRole,
     pub text: String,
     pub ts: Option<String>,
     /// Target file of a tool call (read/edit/write/...); drives the file
@@ -73,6 +87,83 @@ pub struct Message {
     /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+}
+
+/// Role-specific presentation data. Existing fork and Web callers construct
+/// plain roles with .into(). Keep that shorthand and the flat IPC shape.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRole {
+    role: String,
+    /// Public identity recovered only from an accepted host-sent agent frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_badge: Option<AgentBadge>,
+    /// Attachment count used by export-only rows when image bytes were not
+    /// materialized. Ordinary timeline rows keep using `images`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<u32>,
+}
+
+impl MessageRole {
+    pub fn as_str(&self) -> &str {
+        &self.role
+    }
+}
+
+impl From<&str> for MessageRole {
+    fn from(role: &str) -> Self {
+        Self {
+            role: role.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for MessageRole {
+    fn from(role: String) -> Self {
+        Self {
+            role,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for MessageRole {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.role
+    }
+}
+
+impl PartialEq for MessageRole {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role
+    }
+}
+
+impl PartialEq<&str> for MessageRole {
+    fn eq(&self, other: &&str) -> bool {
+        self.role == *other
+    }
+}
+
+impl std::fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.role.fmt(f)
+    }
+}
+
+impl rusqlite::ToSql for MessageRole {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        self.role.to_sql()
+    }
+}
+
+impl std::ops::Deref for Message {
+    type Target = MessageRole;
+    fn deref(&self) -> &Self::Target {
+        &self.role
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -311,11 +402,7 @@ pub(crate) fn unwrap_user_turn(text: &str) -> String {
     } else {
         text.trim_start()
     };
-    if let Some(inner) = source.strip_prefix(OPEN) {
-        let body = match inner.find(CLOSE) {
-            Some(end) => &inner[..end],
-            None => inner,
-        };
+    if let Some(body) = source.trim_end().strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)) {
         return body.trim().to_string();
     }
     source.trim().to_string()
@@ -456,7 +543,12 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
         }
     }
     // Command examples inside instructions are not typed commands.
-    slash_command_display(rest).unwrap_or_else(|| unwrap_user_turn(rest))
+    if slash_command_envelope_only(rest) {
+        if let Some(command) = slash_command_display(rest) {
+            return command;
+        }
+    }
+    unwrap_user_turn(rest)
 }
 
 fn strip_title_noise(text: &str) -> String {

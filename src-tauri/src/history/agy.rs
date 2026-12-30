@@ -2,16 +2,13 @@
 //!
 //! User text is taken from `~/.gemini/antigravity-cli/history.jsonl` (the
 //! CLI's own prompt log), falling back to the STEP_USER payload when that log
-//! has no entry. Assistant / tool text is pulled out of length-delimited
-//! UTF-8 strings in each `steps.step_payload` blob.
+//! has no entry. Only the visible text field in a step's protobuf wrapper
+//! contributes to history. Tool payloads and thinking stay private.
 
 use super::{Message, ParsedSession, ScanSummary};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
-
-mod protocol;
-use protocol::{is_clean_text, proto_strings, ProtoText};
 
 /// `steps.step_type` values observed on agy 1.2.x.
 const STEP_USER: i64 = 14;
@@ -30,101 +27,139 @@ struct UserTurn {
     ts_ms: Option<i64>,
 }
 
-pub(super) fn parse_agy_session(
+struct Step {
+    kind: i64,
+    texts: Vec<String>,
+}
+
+pub(super) fn parse_agy_session(path: &Path, accepted: &HashSet<String>) -> ParsedSession {
+    read_agy_session(path, accepted, false).expect("tolerant AGY reader")
+}
+
+pub(super) fn parse_agy_session_for_export(
     path: &Path,
-    accepted_internal_frames: &HashSet<String>,
-) -> ParsedSession {
-    read_agy_session(path, accepted_internal_frames, false).expect("tolerant AGY reader")
+    accepted: &HashSet<String>,
+) -> Result<ParsedSession, String> {
+    read_agy_session(path, accepted, true)
 }
 
 pub(super) fn read_agy_session(
     path: &Path,
-    accepted_internal_frames: &HashSet<String>,
+    accepted: &HashSet<String>,
     strict: bool,
 ) -> Result<ParsedSession, String> {
     let id = conversation_id(path);
-    let steps = match load_steps(path, strict) {
-        Some(steps) => steps,
-        None if strict => return Err("export_incomplete".into()),
-        None => Vec::new(),
+    let mut users = if strict {
+        load_user_turns_strict(id.as_deref())?
+    } else {
+        load_user_turns(id.as_deref())
     };
-    let mut turns = load_user_turns(id.as_deref(), strict);
-    let user_count = steps.iter().filter(|(kind, _)| *kind == STEP_USER).count();
-    // 日志缺轮时无法按下标对应，直接用每轮自己的 STEP_USER。
-    if strict && turns.len() > user_count {
-        return Err("export_incomplete".into());
+    let steps = if strict {
+        Some(load_steps_strict(path)?)
+    } else {
+        load_steps(path)
+    };
+    if let Some(ref steps) = steps {
+        let count = steps.iter().filter(|step| step.kind == STEP_USER).count();
+        if strict && users.len() > count {
+            return Err("export_incomplete".into());
+        }
+        if users.len() < count {
+            users.clear();
+        }
+        if strict
+            && users.is_empty()
+            && steps
+                .iter()
+                .any(|step| step.kind == STEP_USER && step.texts.is_empty())
+        {
+            return Err("export_incomplete".into());
+        }
     }
-    if turns.len() < user_count {
-        turns.clear();
-    }
-    let mut users = turns.into_iter();
-    let mut messages = Vec::new();
-    for (step_type, payload) in steps {
-        let seq = messages.len() as i64 + 1;
-        let message = match step_type {
-            STEP_USER => {
-                let user = user_step(seq, &mut users, &payload);
-                if strict && user.is_none() {
-                    return Err("export_incomplete".into());
-                }
-                user
+    let mut parsed = build_agy_session(steps, users, accepted);
+    if strict {
+        for msg in &mut parsed.messages {
+            if !msg.images.is_empty() {
+                msg.role.image_count = Some(msg.images.len() as u32);
+                msg.images.clear();
             }
-            STEP_ASSISTANT => assistant_step(seq, &payload, accepted_internal_frames),
-            _ => None,
-        };
-        if let Some(message) = message {
-            messages.push(message);
+        }
+    }
+    Ok(parsed)
+}
+
+fn build_agy_session(
+    steps: Option<Vec<Step>>,
+    mut users: Vec<UserTurn>,
+    accepted_internal_frames: &HashSet<String>,
+) -> ParsedSession {
+    let mut user_iter = users.drain(..);
+    let mut messages = Vec::new();
+    let mut seq = 0i64;
+
+    if let Some(steps) = steps {
+        for Step { kind, mut texts } in steps {
+            match kind {
+                STEP_USER => {
+                    // Prefer the CLI's own prompt log (history.jsonl); fall
+                    // back to the user text recorded in the step payload
+                    // itself — newer agy builds may not write history.jsonl
+                    // at all, and without this fallback every user row
+                    // vanishes from reloaded history (upstream #1388).
+                    let turn = user_iter.next().or_else(|| {
+                        longest_prose(texts.iter().map(String::as_str))
+                            .map(|text| UserTurn { text, ts_ms: None })
+                    });
+                    if let Some(turn) = turn {
+                        seq += 1;
+                        messages.push(recorded_user_message(
+                            seq,
+                            &turn.text,
+                            turn.ts_ms,
+                            accepted_internal_frames,
+                        ));
+                    }
+                }
+                STEP_ASSISTANT => {
+                    // The decoder selected visible field 1. Never classify
+                    // literal JSON or code as a tool based on its content.
+                    if !accepted_internal_frames.is_empty() {
+                        for text in &mut texts {
+                            *text = super::extract::strip_recorded_internal_frames(
+                                std::mem::take(text),
+                                accepted_internal_frames,
+                            );
+                        }
+                    }
+                    for text in texts {
+                        if !text.trim().is_empty() {
+                            seq += 1;
+                            messages.push(plain_message(
+                                seq,
+                                "assistant",
+                                sanitize_assistant(&text),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
     // Conversation db unreadable / older than the prompt log: still show users.
-    for turn in users {
-        let seq = messages.len() as i64 + 1;
-        messages.push(user_message(seq, &turn.text, turn.ts_ms));
+    for turn in user_iter {
+        seq += 1;
+        messages.push(recorded_user_message(
+            seq,
+            &turn.text,
+            turn.ts_ms,
+            accepted_internal_frames,
+        ));
     }
-    Ok(ParsedSession { messages })
-}
 
-fn user_step(
-    seq: i64,
-    users: &mut impl Iterator<Item = UserTurn>,
-    payload: &[u8],
-) -> Option<Message> {
-    // Prefer the CLI's own prompt log (history.jsonl); fall
-    // back to the user text recorded in the step payload
-    // itself — newer agy builds may not write history.jsonl
-    // at all, and without this fallback every user row
-    // vanishes from reloaded history (upstream #1388).
-    let turn = users
-        .next()
-        .or_else(|| user_text_from_step(payload).map(|text| UserTurn { text, ts_ms: None }))?;
-    Some(user_message(seq, &turn.text, turn.ts_ms))
-}
-
-fn assistant_step(
-    seq: i64,
-    payload: &[u8],
-    accepted_internal_frames: &HashSet<String>,
-) -> Option<Message> {
-    // Tool payloads live in the same sqlite blobs as replies;
-    // reconstructing them yields protobuf/JSON fragments
-    // ("ommandLine", "WaitMsBeforeAsync"). History only keeps
-    // the visible assistant reply.
-    let mut texts = proto_strings(payload);
-    if !accepted_internal_frames.is_empty() {
-        for candidate in texts
-            .iter_mut()
-            .filter(|item| item.depth == 1 && item.field == 1)
-        {
-            // Strip before the prose filter: the frame's JSON
-            // would otherwise discard the surrounding reply.
-            candidate.text = super::extract::strip_recorded_internal_frames(
-                std::mem::take(&mut candidate.text),
-                accepted_internal_frames,
-            );
-        }
-    }
-    pick_assistant(&texts).map(|text| plain_message(seq, "assistant", text, None))
+    ParsedSession { messages }
 }
 
 pub(super) fn scan_agy_summary(
@@ -189,7 +224,7 @@ fn conversation_id(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn load_user_turns(conversation_id: Option<&str>, preserve_indent: bool) -> Vec<UserTurn> {
+fn load_user_turns(conversation_id: Option<&str>) -> Vec<UserTurn> {
     let Some(id) = conversation_id else {
         return Vec::new();
     };
@@ -208,15 +243,8 @@ fn load_user_turns(conversation_id: Option<&str>, preserve_indent: bool) -> Vec<
         let Some(display) = row
             .display
             .as_deref()
+            .map(crate::history::normalize_text_line_endings)
             .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                if preserve_indent {
-                    s.trim_end()
-                } else {
-                    s.trim()
-                }
-            })
-            .map(str::to_string)
         else {
             continue;
         };
@@ -248,7 +276,84 @@ fn summary_row(path: &Path) -> Option<(String, String, i64)> {
     .ok()
 }
 
-fn load_steps(path: &Path, strict: bool) -> Option<Vec<(i64, Vec<u8>)>> {
+fn load_user_turns_strict(conversation_id: Option<&str>) -> Result<Vec<UserTurn>, String> {
+    let Some(id) = conversation_id else {
+        return Ok(Vec::new());
+    };
+    let path = crate::engine::agy::agy_home().join("history.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(format!(
+                "incomplete agy history {}: {error}",
+                path.display()
+            ))
+        }
+    };
+    let mut out = Vec::new();
+    for (line, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let row = serde_json::from_str::<HistoryLine>(trimmed).map_err(|error| {
+            format!(
+                "incomplete agy history {} line {}: {error}",
+                path.display(),
+                line + 1
+            )
+        })?;
+        if row.conversation_id.as_deref() != Some(id) {
+            continue;
+        }
+        let Some(display) = row
+            .display
+            .as_deref()
+            .map(crate::history::normalize_text_line_endings)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        out.push(UserTurn {
+            text: display,
+            ts_ms: row.timestamp,
+        });
+    }
+    Ok(out)
+}
+
+fn load_steps_strict(path: &Path) -> Result<Vec<Step>, String> {
+    let db_error = |error| format!("incomplete agy transcript {}: {error}", path.display());
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+    let mut stmt = conn
+        .prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx")
+        .map_err(db_error)?;
+    let mut rows = stmt.query([]).map_err(db_error)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let idx: i64 = row.get(0).map_err(db_error)?;
+        let kind = row.get(1).map_err(db_error)?;
+        let malformed = || {
+            format!(
+                "incomplete agy transcript {} step {idx}: malformed protobuf payload",
+                path.display()
+            )
+        };
+        let payload = row
+            .get_ref(2)
+            .map_err(db_error)?
+            .as_blob()
+            .map_err(|_| malformed())?;
+        // Validate every step, even when history.jsonl supplies the prompt.
+        out.push(decode_step(kind, payload).map_err(|_| malformed())?);
+    }
+    Ok(out)
+}
+
+fn load_steps(path: &Path) -> Option<Vec<Step>> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
@@ -258,69 +363,75 @@ fn load_steps(path: &Path, strict: bool) -> Option<Vec<(i64, Vec<u8>)>> {
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
         .ok()?;
-    if strict {
-        rows.collect::<Result<Vec<_>, _>>().ok()
-    } else {
-        Some(rows.flatten().collect())
-    }
+    // Browsing is best effort. Keep the position of a damaged user step so
+    // that its prompt log entry cannot shift to the next turn.
+    Some(
+        rows.flatten()
+            .map(|(kind, payload)| {
+                decode_step(kind, &payload).unwrap_or_else(|_| Step {
+                    kind,
+                    texts: Vec::new(),
+                })
+            })
+            .collect(),
+    )
 }
 
 fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Message {
     Message {
         seq,
-        role: role.to_string(),
+        role: role.into(),
         text,
         ts: ts_ms.map(|n| n.to_string()),
-        ..Message::default()
+        path: None,
+        compact_command_seq: None,
+        tool_call_id: None,
+        args: None,
+        result: None,
+        todos: None,
+        usage: None,
+        model: None,
+        effort: None,
+        duration_ms: None,
+        images: Vec::new(),
     }
 }
 
+#[cfg(test)]
 fn user_message(seq: i64, raw_text: &str, ts_ms: Option<i64>) -> Message {
-    // Match without the marker's leading blank lines: history.jsonl rows are
-    // trimmed on load, so an image-only prompt starts directly at the marker.
-    let marker = crate::engine::images::AGY_IMAGE_MARKER.trim_start();
-    let (visible_text, images) = match raw_text.find(marker) {
-        Some(idx) => (
-            raw_text[..idx].trim_end(),
-            super::extract::embedded_image_paths(&raw_text[idx..]),
-        ),
-        None => (raw_text, Vec::new()),
-    };
-    let visible = super::extract::strip_internal_prompt_tail(visible_text);
+    recorded_user_message(seq, raw_text, ts_ms, &HashSet::new())
+}
+
+fn recorded_user_message(
+    seq: i64,
+    raw_text: &str,
+    ts_ms: Option<i64>,
+    accepted: &HashSet<String>,
+) -> Message {
+    let (visible_text, images) =
+        super::extract::split_image_trailer(raw_text, crate::engine::images::AGY_IMAGE_MARKER);
+    // The image annotation belongs to the engine, outside the host-sent prompt.
+    let (visible, badge) =
+        super::extract::strip_recorded_agent_prompt_with_badge(visible_text, accepted);
+    let visible = super::extract::strip_internal_prompt_tail(&visible);
     let mut msg = plain_message(seq, "user", visible.to_string(), ts_ms);
+    msg.role.agent_badge = badge;
     msg.images = images;
     msg
 }
 
-fn pick_assistant(texts: &[ProtoText]) -> Option<String> {
-    // Visible reply is depth 1 / field 1 (field 8 is a copy).
-    // Field 3 is hidden thinking ("The user wants…", "Investigating…").
-    let primary: Vec<&str> = texts
+// Legacy unstructured-candidate helpers remain for the protocol unit tests.
+// Decoded visible fields do not need that heuristic classification.
+#[cfg(test)]
+fn pick_assistant(texts: &[String]) -> Option<String> {
+    let primary = texts
         .iter()
-        .filter(|t| t.depth == 1 && t.field == 1)
-        .map(|t| t.text.as_str())
-        .filter(|t| looks_like_assistant(t))
-        .collect();
-    // Deliberately no fallback to deeper field 1: in tool-only steps it holds
-    // tool payloads (file contents, command output), not the reply.
-    longest_prose(&primary).map(|s| sanitize_assistant(&s))
+        .map(String::as_str)
+        .filter(|t| looks_like_assistant(t));
+    longest_prose(primary).map(|s| sanitize_assistant(&s))
 }
 
-/// User text in a STEP_USER payload lives at depth 1 / field 2. When
-/// history.jsonl is absent (newer agy builds) this payload is the only
-/// record of the prompt.
-fn user_text_from_step(payload: &[u8]) -> Option<String> {
-    let texts = proto_strings(payload);
-    let candidates: Vec<&str> = texts
-        .iter()
-        .filter(|t| t.depth == 1 && t.field == 2)
-        .map(|t| t.text.as_str())
-        .filter(|t| is_clean_text(t) && !t.trim().is_empty())
-        .collect();
-    longest_prose(&candidates)
-}
-
-fn longest_prose(texts: &[&str]) -> Option<String> {
+fn longest_prose<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<&str> = None;
     for text in texts {
         best = Some(match best {
@@ -341,20 +452,20 @@ fn longest_prose(texts: &[&str]) -> Option<String> {
     best.map(str::to_string)
 }
 
+#[cfg(test)]
 fn looks_like_assistant(text: &str) -> bool {
     let t = text.trim();
-    if t.len() < 20 || t.starts_with('{') || t.starts_with("bot-") || t.starts_with("file://") {
+    if t.is_empty() || t.starts_with('{') || t.starts_with("bot-") || t.starts_with("file://") {
         return false;
     }
     if looks_like_tool_fragment(t) || looks_like_status_ping(t) {
         return false;
     }
-    if looks_like_uuid(t) || !is_clean_text(t) || !starts_like_prose(t) {
-        return false;
-    }
-    has_cjk(t) || (t.contains(' ') && t.len() > 40)
+    // The visible field can be a single emoji or punctuation-only reply.
+    !looks_like_uuid(t) && is_clean_text(t)
 }
 
+#[cfg(test)]
 fn looks_like_tool_fragment(text: &str) -> bool {
     const MARKERS: &[&str] = &[
         "CommandLine",
@@ -377,6 +488,7 @@ fn looks_like_tool_fragment(text: &str) -> bool {
     MARKERS.iter().any(|m| text.contains(m)) || pipe_dump
 }
 
+#[cfg(test)]
 fn looks_like_status_ping(text: &str) -> bool {
     let t = text.trim();
     let lower = t.to_ascii_lowercase();
@@ -448,14 +560,7 @@ fn normalize_wecom_mentions(text: &str) -> String {
     out
 }
 
-fn starts_like_prose(text: &str) -> bool {
-    text.trim().chars().next().is_some_and(|c| {
-        c.is_alphanumeric()
-            || has_cjk_char(c)
-            || matches!(c, '#' | '*' | '`' | '-' | '>' | '(' | '「' | '【')
-    })
-}
-
+#[cfg(test)]
 fn looks_like_uuid(text: &str) -> bool {
     let t = text.trim();
     t.len() == 36
@@ -471,5 +576,9 @@ fn has_cjk_char(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
+mod protocol;
+use protocol::decode_step;
+#[cfg(test)]
+use protocol::is_clean_text;
 #[cfg(test)]
 mod tests;

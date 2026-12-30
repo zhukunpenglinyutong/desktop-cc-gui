@@ -2,6 +2,7 @@ import type { OmpServiceTier } from "@/lib/omp-service-tier";
 import type {
   CodexForkChannel,
   EngineInfo,
+  PastedTextAttachments,
   PlanReview,
   PlanReviewDecision,
   SessionMeta,
@@ -29,6 +30,11 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** Exact local input before command parsing or bot assembly. Never sent over IPC. */
+  draftText?: string;
+  /** This launch appended a bot block. */
+  hostAppendedBot?: boolean;
+  pastedTexts?: PastedTextAttachments;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */

@@ -4,7 +4,7 @@ use super::*;
 /// so paging cuts the fold at the page start instead of refolding the whole
 /// prefix on every turn of the page. The fold derives from `parsed.messages`
 /// alone, so it invalidates with the same stat key.
-pub(super) struct CachedSession {
+pub(in crate::history) struct CachedSession {
     pub(super) parsed: ParsedSession,
     pub(super) fold: SubagentFold,
     /// Computed once on a miss, never by an ordinary paging cache hit.
@@ -85,6 +85,11 @@ fn todo_footprint(todos: &crate::engine::TodosPayload) -> usize {
 
 pub(super) fn message_footprint(m: &Message) -> usize {
     m.text.len()
+        + m.agent_badge.as_ref().map_or(0, |badge| {
+            badge.name.len()
+                + badge.icon.as_deref().map_or(0, str::len)
+                + badge.bot_id.as_deref().map_or(0, str::len)
+        })
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)
@@ -401,7 +406,7 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
 /// `__agent_status__` rows the timeline hides, and they often arrive in runs
 /// far longer than a page; slicing the raw array would hand back a page of
 /// nothing but hidden rows and leave the conversation looking empty.
-pub(super) fn page_from_cached(
+pub(in crate::history) fn page_from_cached(
     cached: &CachedSession,
     limit: Option<usize>,
     before_seq: Option<i64>,
@@ -529,14 +534,15 @@ pub(super) fn remote_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
-/// Sync body of `load_all_session_messages` for a local transcript.
-pub(super) fn load_all_session_messages_blocking(
+/// Both export flows must still point at the selected catalog entry after
+/// a save dialog or a catalog refresh. Some new tabs have no indexed path yet.
+pub(super) fn local_export_path(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
     workspace: &str,
-    expected_path: &str,
-) -> Result<Vec<Message>, String> {
+    expected_path: Option<&str>,
+) -> Result<PathBuf, String> {
     let path = db
         .read()
         .query_row(
@@ -546,16 +552,30 @@ pub(super) fn load_all_session_messages_blocking(
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .filter(|path| path.to_str() == Some(expected_path) && !expected_path.is_empty())
+        .filter(|path| !path.as_os_str().is_empty() && expected_path.is_none_or(|p| path.to_str() == Some(p)))
         .ok_or_else(|| "export_source_mismatch".to_string())?;
-    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
-    if engine == "opencode" {
+    if matches!(engine, "opencode" | "agy") {
         let actual = crate::history::split_opencode_db_path(&path)
             .map(|(_, id)| id)
             .or_else(|| path.file_stem()?.to_str().map(str::to_owned));
         if actual.as_deref() != Some(session_id) {
             return Err("export_source_mismatch".into());
         }
+    }
+    Ok(path)
+}
+
+/// Sync body of `load_all_session_messages` for a local transcript.
+pub(super) fn load_all_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: &str,
+    expected_path: &str,
+) -> Result<Vec<Message>, String> {
+    let path = local_export_path(db, engine, session_id, workspace, Some(expected_path))?;
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    if engine == "opencode" {
         let mut messages =
             crate::history::extract::export_opencode_session(&path, &accepted_frames)?;
         crate::history::images::externalize_messages(&mut messages);

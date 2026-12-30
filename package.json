@@ -50,6 +50,7 @@
     "katex": "^0.16.47",
     "lowlight": "3.3.0",
     "lucide-react": "^0.562.0",
+    "micromark": "^4.0.2",
     "motion": "^12.43.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",

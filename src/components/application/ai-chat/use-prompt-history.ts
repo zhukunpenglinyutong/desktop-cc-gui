@@ -51,8 +51,11 @@ export function usePromptCompletion(text: string, debounceMs = 100): PromptCompl
   }, [text, debounceMs, enabled]);
 
   const clean = text.replace(INVISIBLE_CHARS_RE, "").trim();
-  const suffix =
-    suggestion !== null && suggestion.length > clean.length ? suggestion.slice(clean.length) : "";
+  // A different draft can render before the debounce expires. Never accept
+  // the previous editor's suggestion against an unrelated prefix.
+  const suffix = enabled && clean.length >= 2 && suggestion?.toLowerCase().startsWith(clean.toLowerCase())
+    ? suggestion.slice(clean.length)
+    : "";
 
   const accept = useCallback((): string | null => {
     setSuggestion(null);

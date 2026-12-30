@@ -7,7 +7,7 @@ import { Composer, StatusBar } from "./ai-chat-composer";
 import { getProxyQuickToggleAction } from "./proxy-toggle";
 import { ipc, type AppSettings } from "@/lib/ipc";
 import { extractText, getCaretOffset } from "./file-tags";
-import { clearPromptHistory, recordPrompt } from "@/features/chat/prompt-history";
+import { clearPromptHistory, getPromptPasteRecovery, recordPrompt } from "@/features/chat/prompt-history";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -263,6 +263,73 @@ describe("Composer 中文编辑与历史召回", () => {
     });
     await key("Enter", { keyCode: 13 });
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith("下一次输入");
+  });
+});
+
+describe("Composer 会话身份导航", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    clearPromptHistory();
+    recordPrompt("共享历史");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    clearPromptHistory();
+  });
+
+  async function show(identity: string, value: string) {
+    await act(async () => root.render(
+      <HashRouter><Composer value={value} sessionIdentity={identity} /></HashRouter>,
+    ));
+    return container.querySelector<HTMLElement>(".composer-editable")!;
+  }
+
+  it("retains the saved pre-navigation draft across a controlled input echo", async () => {
+    const field = await show("A", " ");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    await show("A", "共享历史");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(extractText(field)).toBe(" ");
+  });
+
+  it("resets the saved draft and cursor across equal remote drafts and rapid A/B/A switches", async () => {
+    const field = await show("A", "");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    expect(extractText(field)).toBe("共享历史");
+    await show("A", "共享历史");
+    await show("B", "共享历史");
+    await show("A", "共享历史");
+    const event = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+    await act(async () => field.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(false);
+    expect(extractText(field)).toBe("共享历史");
+  });
+});
+
+describe("long paste prompt history recovery", () => {
+  afterEach(() => clearPromptHistory());
+
+  it("keeps queued long-paste recovery in memory when history recalls its mention", () => {
+    const mention = '@"/home/user/.ccgui/pasted-texts/paste-example.txt"';
+    const original = "长粘贴😀".repeat(1500);
+    recordPrompt(`请检查 ${mention}`, { [mention]: { inserted: mention, original } });
+
+    expect(getPromptPasteRecovery(`请检查 ${mention}`)?.[mention]).toEqual({ inserted: mention, original });
+    expect(localStorage.getItem("ccgui-next.promptHistory")).not.toContain(original);
+  });
+
+  it("has no recovery payload for old persisted history and requires reattachment", () => {
+    const mention = '@"/home/user/.ccgui/pasted-texts/paste-expired.txt"';
+    recordPrompt(`请检查 ${mention}`);
+
+    expect(getPromptPasteRecovery(`请检查 ${mention}`)).toBeUndefined();
   });
 });
 

@@ -177,6 +177,40 @@ describe("stripUserEnvelopes & fencedCodeBlock", () => {
 });
 
 describe("formatSessionMarkdown", () => {
+  it.each([
+    "    const indented = true;",
+    "~~~md\n\n[CCGUI internal request-tail]\nexample\n~~~\n\nAfter",
+    "~~~md\n\n## Agent Role and Instructions\n\nAgent Name: Sample\n~~~\n\nAfter",
+    '{"type":"user","text":"[CCGUI internal system-tail]"}',
+    "\uFEFFIntro\n\n~~~js\nconst a = 1;",
+    "~~~md" + buildBotBlock({ name: "Sample", body: "example" }) + "\n~~~\n\nAfter",
+  ])("preserves literal user content and the following speaker %#", (text) => {
+    const { markdown } = formatSessionMarkdown(makeSession(), [
+      msg({ seq: 1, role: "user", text }),
+      msg({ seq: 2, role: "assistant", text: "Next reply" }),
+    ], DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS);
+    expect(markdown).toContain(text);
+    const html = renderToStaticMarkup(createElement(Markdown, null, markdown));
+    expect(html).toMatch(/<h2>Assistant<\/h2>\s*<p>Next reply<\/p>/);
+  });
+
+  it("enforces the UTF-8 limit after adding headings and metadata", () => {
+    const text = "😀".repeat(8 * 1024 * 1024);
+    expect(() => formatSessionMarkdown(makeSession(), [msg({ seq: 1, role: "assistant", text })],
+      DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS)).toThrow(/32 MiB/);
+  });
+
+  it("preserves image position in merged replies and omits legacy image sources", () => {
+    const { markdown } = formatSessionMarkdown(makeSession(), [
+      msg({ seq: 1, role: "user", text: "", images: ["C:/private/pic.png"] }),
+      msg({ seq: 2, role: "assistant", text: "Before", images: ["data:image/png;base64,payload"] }),
+      msg({ seq: 3, role: "assistant", text: "After", imageCount: 0, images: ["unused"] }),
+    ], DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS);
+    expect(markdown.match(/\[1 attached image\(s\)\]/g)).toHaveLength(2);
+    expect(markdown).toContain("Before\n\n*[1 attached image(s)]*\n\nAfter");
+    expect(markdown).not.toMatch(/C:\/private|base64|payload|unused/);
+  });
+
   const fixedNow = new Date(2026, 11, 22, 18, 30, 0);
 
   it("exports clean user/assistant conversation by default and excludes thinking, tools, and ephemeral rows", () => {
@@ -279,6 +313,39 @@ describe("formatSessionMarkdown", () => {
     expect(result.markdown).toContain("Avoid raw &lt;/details&gt; and &lt;/details&gt; closing early");
     expect(result.markdown.match(/<\/details>/g)).toHaveLength(2);
     expect(result.markdown).toContain("<details>\n<summary>Tool: noop_tool</summary>\n</details>");
+  });
+
+  it("uses verified badges and count-only image rows without serializing image references", () => {
+    const prompt = `Question${buildBotBlock({
+      name: "Reviewer",
+      icon: "🔍",
+      botId: "bot-placeholder",
+      body: "private instructions",
+    })}`;
+    const result = formatSessionMarkdown(
+      makeSession(),
+      [
+        msg({
+          seq: 1,
+          role: "user",
+          text: prompt,
+          agentBadge: { name: "Reviewer", icon: "🔍", botId: "bot-placeholder" },
+          imageCount: 0,
+          images: ["data:image/png;base64,test-placeholder"],
+        }),
+        msg({ seq: 2, role: "assistant", text: "", imageCount: 2 }),
+      ],
+      DEFAULT_EXPORT_MARKDOWN_OPTIONS,
+      LABELS,
+      fixedNow,
+    );
+
+    expect(result.exportedCount).toBe(2);
+    expect(result.markdown).toContain("## User · *@Reviewer*");
+    expect(result.markdown).toContain("Question");
+    expect(result.markdown).toContain("*[2 attached image(s)]*");
+    expect(result.markdown).not.toContain("private instructions");
+    expect(result.markdown).not.toMatch(/base64|test-placeholder|data:image/);
   });
 
   it("returns exportedCount 0 when only non-exportable internal rows exist", () => {
@@ -468,13 +535,17 @@ describe("resolveSessionMessagesForExport & saveSessionMarkdownFile", () => {
     Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrl, configurable: true, writable: true });
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
+    vi.useFakeTimers();
     try {
       const result = await saveSessionMarkdownFile("# Web\n", "web.md", "Export");
       expect(result).toEqual({ status: "downloaded", filename: "web.md" });
       expect(createUrl).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
       expect(saveSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(revokeUrl).toHaveBeenCalledExactlyOnceWith("blob:test-md");
     } finally {
+      vi.useRealTimers();
       Object.defineProperty(URL, "createObjectURL", { value: origCreate, configurable: true, writable: true });
       Object.defineProperty(URL, "revokeObjectURL", { value: origRevoke, configurable: true, writable: true });
     }
@@ -1085,6 +1156,22 @@ it("never shares live memory owned by another workspace or remote path", async (
 });
 
 describe("export fidelity across messages and transports", () => {
+  it("does not join a live result to conflicting arguments or paths under a reused call ID", async () => {
+    const session = makeSession();
+    const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+    const prompt = msg({ seq: 1, role: "user", text: "Inspect" });
+    const call = msg({ seq: 2, role: "tool", text: "read", toolCallId: "one", path: "a", args: { file: "a" } });
+    const saved = [prompt, call];
+    vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(saved);
+    for (const conflict of [{ path: "b" }, { args: { file: "b" } }]) {
+      const messages = [prompt, { ...call, ...conflict, result: "unrelated" }];
+      useChatStore.setState({ sessions: [session], bySession: {
+        [key]: makeSessionState({ historySource: session, messages, streaming: true }),
+      } });
+      expect(await resolveSessionMessagesForExport(session)).toEqual(saved);
+    }
+  });
+
   afterEach(() => {
     platformState.isWeb = false;
     vi.restoreAllMocks();

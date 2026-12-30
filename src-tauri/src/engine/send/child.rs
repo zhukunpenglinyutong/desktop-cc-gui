@@ -15,16 +15,26 @@ pub(super) async fn send_child(
         // marker. The remote script has cd'd into the workspace, so "." works
         // for both the local ssh process and the remote JSON-RPC cwd.
         prepared.launch.req.workspace = wsl_transport::fallback_cwd().to_path_buf();
-        return send_host_stream(run, prepared.launch, prepared.artifacts, None);
+        return send_host_stream(
+            run,
+            prepared.launch,
+            prepared.artifacts,
+            None,
+            prepared.paste_leases,
+        );
     }
     if run.engine == "codebuddy" && resume_codebuddy(&run, &prepared.launch, signature).await? {
         return Ok(SendResult {
+            agent_prompt_hash: prepared.launch.agent_prompt_hash,
+            fork_text: prepared.launch.fork_text,
             run_id: run.run_id,
             session_id: prepared.launch.req.session_id,
         });
     }
     let spawned = spawn_registered(&run, &mut prepared.launch)?;
     let session_id = prepared.launch.built.preassigned_session_id.clone();
+    let agent_prompt_hash = std::mem::take(&mut prepared.launch.agent_prompt_hash);
+    let fork_text = std::mem::take(&mut prepared.launch.fork_text);
     read_child(
         &run,
         prepared,
@@ -33,6 +43,8 @@ pub(super) async fn send_child(
         signature.map(|value| (value, workspace_path)),
     );
     Ok(SendResult {
+        agent_prompt_hash,
+        fork_text,
         run_id: run.run_id,
         session_id,
     })
@@ -301,7 +313,7 @@ fn read_child(
         #[cfg(windows)]
         _tree_guard: tree_guard,
     };
-    let reader = tokio::spawn(run_process_reader(
+    let reader_task = run_process_reader(
         stdout,
         ctx,
         signature,
@@ -309,7 +321,11 @@ fn read_child(
         slash_catalog,
         #[cfg(windows)]
         agy::creation_workspace(engine, &launch.req, prepared.wsl_tp.is_some()),
-    ));
+    );
+    let reader = tokio::spawn(async move {
+        let _paste_leases = prepared.paste_leases;
+        reader_task.await;
+    });
     // Registration order is unchanged (entries land before the task can
     // settle); the OnceLock just hands kill()/kill_all() the handle.
     let _ = run.reader_abort.set(reader.abort_handle());

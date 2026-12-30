@@ -40,6 +40,7 @@ async fn codebuddy_reuses_idle_process_and_restarts_after_close_or_timeout() {
                 Some(run.into()),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -200,6 +201,7 @@ sleep 0.3
                 Some(run.into()),
                 None,
                 None,
+                None,
             )
             .await
             .map(|result| result.run_id)
@@ -289,6 +291,7 @@ async fn codebuddy_question_round(
         Some("auto".into()),
         None,
         Some(run_id.clone()),
+        None,
         None,
         None,
     )

@@ -30,25 +30,9 @@ pub(super) fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
             .map(|block| super::claude::tool_result(block, ts.clone()))
             .collect();
     }
-    let mut rows = extract_claude_line(value, images);
-    if line_type == "assistant" {
-        // Stamp tool rows with their tool_use block ids (emitted in block
-        // order by the claude walk) so qoder's id-keyed toolUseResult
-        // envelopes pair by id, not arrival order.
-        let mut call_ids = value
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
-            .filter_map(|b| b.get("id").and_then(Value::as_str));
-        for row in rows.iter_mut() {
-            if row.role == "tool" {
-                row.tool_call_id = call_ids.next().map(str::to_string);
-            }
-        }
-    }
+    // Claude already takes each ID from its own block. Re-zipping only
+    // nonempty IDs would shift later receipts onto earlier anonymous calls.
+    let rows = extract_claude_line(value, images);
     if !rows.is_empty() || line_type != "user" {
         return rows;
     }

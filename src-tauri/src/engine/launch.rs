@@ -66,6 +66,8 @@ pub(super) fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 pub(super) struct Launch {
+    pub(super) agent_prompt_hash: String,
+    pub(super) fork_text: String,
     pub(super) claude_signature: Option<[u8; 32]>,
     pub(super) comparison_model: Option<Option<String>>,
     pub(super) req: SendRequest,
@@ -231,11 +233,14 @@ pub(super) fn prepare_launch(
     no_tools: bool,
     wsl: bool,
 ) -> Result<Launch, String> {
+    let agent_prompt_hash = agent_prompt_hash(&prompt);
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
+    // Unsupported plan requests are invalid for this adapter regardless of
+    // the selected provider or whether the local engine is currently enabled.
+    ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
     // 停用 still gates sending. Channel settings apply to this child below;
     // native CLI files remain the official configuration.
     crate::config::ensure_engine_enabled(engine)?;
-    ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
 
     let allowed_tools = checked_tools(
         engine,
@@ -305,7 +310,19 @@ pub(super) fn prepare_launch(
         engine_bin(&settings, engine)
     };
 
-    build_launch(engine, engine_impl, req, bin, channel)
+    build_launch(
+        engine,
+        engine_impl,
+        req,
+        bin,
+        channel,
+        prompt,
+        agent_prompt_hash,
+    )
+}
+
+fn agent_prompt_hash(prompt: &str) -> String {
+    crate::history::agent_prompt_hash(prompt)
 }
 
 fn build_launch(
@@ -314,6 +331,8 @@ fn build_launch(
     req: SendRequest,
     bin: String,
     channel: LaunchChannel,
+    prompt: String,
+    agent_prompt_hash: String,
 ) -> Result<Launch, String> {
     let wsl = req.wsl;
     // Host-transport engines spawn through their driver instead: codex/grok
@@ -379,6 +398,8 @@ fn build_launch(
         None
     };
     Ok(Launch {
+        fork_text: prompt,
+        agent_prompt_hash,
         claude_signature,
         comparison_model,
         req,
@@ -386,4 +407,51 @@ fn build_launch(
         built,
         engine_impl,
     })
+}
+
+#[cfg(test)]
+mod paste_tests {
+    use super::*;
+    #[test]
+    fn agent_provenance_uses_claude_4001_character_paste_recovery_fixture() {
+        let scratch = crate::plugins::test_support::Scratch::new();
+        let original = "中".repeat(4001);
+        let mention = format!(
+            "@{}/pasted-texts/paste-00000000-0000-0000-0000-000000000001.txt",
+            scratch.0.display()
+        );
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nprivate instructions");
+        let prompt = format!(
+            "{mention} {frame}\n<!-- ccgui:agent-end:{id}:{} -->",
+            frame.encode_utf16().count()
+        );
+        let pastes = serde_json::from_value(serde_json::json!({
+            (mention.clone()): { "inserted": format!("{mention} "), "original": original }
+        }))
+        .unwrap();
+        // With no file tools (or a failed/pruned file recovery), Claude gets
+        // the original clipboard text rather than an unusable path.
+        let (effective, leases) = pasted_text::prepare_prompt(
+            &scratch.0,
+            prompt.clone(),
+            &pastes,
+            false,
+            std::time::SystemTime::now(),
+        );
+        assert!(leases.is_empty());
+        assert!(effective.starts_with(&original));
+        assert_ne!(agent_prompt_hash(&effective), agent_prompt_hash(&prompt));
+        let accepted =
+            std::collections::HashSet::from([format!("agent:{}", agent_prompt_hash(&effective))]);
+        let transcript = scratch.path("paste.jsonl");
+        std::fs::write(&transcript, serde_json::json!({"type":"user", "message":{"role":"user", "content":[{"type":"text", "text":effective}]}}).to_string()).unwrap();
+        let parsed = crate::history::parse_session_file("claude", &transcript, &accepted).unwrap();
+        assert_eq!(parsed.messages[0].text, original);
+        let quoted = format!("Example:\n{effective}");
+        assert_eq!(
+            crate::history::strip_recorded_agent_prompt(&quoted, &accepted),
+            quoted
+        );
+    }
 }

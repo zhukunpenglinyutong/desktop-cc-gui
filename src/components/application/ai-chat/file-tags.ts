@@ -1,6 +1,7 @@
 import DOMPurify from "dompurify";
 import { getFileTreeIconSvg } from "@/features/files/fileIcons";
 import i18n from "@/lib/i18n";
+import { isPendingPastedTextPath, plainPastedText } from "./pasted-text-mention";
 /** An active `@` autocomplete trigger at the caret: `start` is the offset
  * of the `@` itself, `query` is the text typed after it. */
 export interface MentionTrigger {
@@ -54,19 +55,14 @@ export const FILE_TAG_CLASS = "composer-file-tag";
  */
 export const COMPOSER_INSERTING_ATTR = "data-composer-inserting";
 
-/** Absolute-path mention: `@/plain/path` or `@"quoted/path with spaces"`. */
-const MENTION_RE = /@(?:"(\/[^"]+)"|(\/[^\s@]+))/g;
+/** Absolute paths include both direct Windows drives and legacy /C:/ paths. */
+const MENTION_RE = /@(?:"((?:\/|[a-z]:\/)[^"]+)"|((?:\/|[a-z]:\/)[^\s@]+))/gi;
 
 /**
  * Mention token for a path: quoted when it contains whitespace.
  *
- * The mention grammar (MENTION_RE) and `resolveFilePath` speak one canonical
- * form: a `/`-rooted, forward-slash absolute path — Windows `C:\Users\x`
- * becomes `/C:/Users/x` (the MSYS-style prefix `resolveFilePath` strips on
- * the way back to the filesystem). Without the leading `/` the token is not
- * a mention at all: it never renders as a chip and never round-trips through
- * extractText — which is exactly what happened to tree-inserted
- * `@S:\…\path` tokens on Windows.
+ * Keep the existing `/C:/` spelling for tree and dropped files. Chip parsing
+ * also accepts `C:/` and round-trips the original token unchanged.
  */
 export function mentionToken(path: string): string {
   const slashed = path.trim().replace(/\\/g, "/");
@@ -135,9 +131,14 @@ function flatten(root: Node): string {
  * Caret position as a character offset into extractText(el). Chip spans
  * count as their mention text (`@path`), so offsets survive re-renders.
  */
-export function getCaretOffset(el: HTMLElement): number {
+export function getCaretOffset(el: HTMLElement, ownedOnly = false): number {
   const selection = window.getSelection();
-  if (!selection || selection.rangeCount === 0) return -1;
+  if (
+    !selection ||
+    selection.rangeCount === 0 ||
+    !selection.isCollapsed ||
+    (ownedOnly && document.activeElement !== el)
+  ) return -1;
   const range = selection.getRangeAt(0);
   if (!el.contains(range.startContainer)) return -1;
   // Everything before the caret, flattened with the chip rules. Cloning the
@@ -169,6 +170,11 @@ export function caretLeftPx(wrapper: HTMLElement | null, menuWidth: number): num
 export function setCaretOffset(el: HTMLElement, target: number) {
   const selection = window.getSelection();
   if (!selection) return;
+  // Initial draft prefill may position the caret before focus. A background
+  // render must never replace an existing selection in a different pane.
+  if (document.activeElement !== el && document.activeElement !== document.body) return;
+  if (selection.rangeCount && !selection.isCollapsed &&
+      (!el.contains(selection.anchorNode) || !el.contains(selection.focusNode))) return;
   let offset = 0;
   let placed = false;
   const place = (node: Node, offsetInNode: number) => {
@@ -223,13 +229,13 @@ export function setCaretOffset(el: HTMLElement, target: number) {
   }
 }
 
-function chipHtml(path: string): string {
-  const name = baseName(path);
+function chipHtml(path: string, mention: string): string {
+  const name = isPendingPastedTextPath(path) ? i18n.t("chat.longPasteSaving") : baseName(path);
   // Same heuristic as desktop-cc-gui: an extension-less name is a folder.
   const isDir = !name.includes(".");
   const icon = getFileTreeIconSvg(name, isDir);
   const escapedPath = escapeHtmlText(path);
-  const escapedMention = escapeHtmlText(mentionToken(path));
+  const escapedMention = escapeHtmlText(mention);
   return (
     `<span class="${FILE_TAG_CLASS}" contenteditable="false" data-file-path="${escapedPath}" data-mention="${escapedMention}" title="${escapedPath}">` +
     `<span class="${FILE_TAG_CLASS}-icon">${icon}</span>` +
@@ -248,7 +254,7 @@ export function htmlFromText(text: string): string {
   while ((match = MENTION_RE.exec(text)) !== null) {
     const before = text.slice(lastIndex, match.index);
     parts.push(escapeHtmlText(before).replace(/\n/g, "<br>"));
-    parts.push(chipHtml(match[1] ?? match[2]));
+    parts.push(chipHtml(match[1] ?? match[2], match[0]));
     lastIndex = match.index + match[0].length;
   }
   parts.push(escapeHtmlText(text.slice(lastIndex)).replace(/\n/g, "<br>"));
@@ -290,7 +296,7 @@ export function renderFileTags(el: HTMLElement): void {
   el.childNodes.forEach(walk);
   if (!hasUnrendered) return;
 
-  const caret = getCaretOffset(el);
+  const caret = getCaretOffset(el, true);
   const text = extractText(el);
   el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
   if (caret >= 0) setCaretOffset(el, caret);
@@ -365,7 +371,7 @@ export function insertTextAtCaret(el: HTMLElement, text: string) {
   }
   range.deleteContents();
 
-  const lines = text.split("\n");
+  const lines = plainPastedText(text).split("\n");
   const fragment = document.createDocumentFragment();
   let lastNode: Node | null = null;
   lines.forEach((line, i) => {

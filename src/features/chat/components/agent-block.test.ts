@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildBotBlock, hasAgentBlock, stripAgentBlock } from "./agent-block";
+import { buildBotBlock, frameLegacyAgentBlock, hasAgentBlock, stripAgentBlock } from "./agent-block";
 
 /** The v1 shape of the block, minus the bot id line. */
 const buildAgentBlock = (input: { name: string; icon?: string; prompt: string }) =>
@@ -21,6 +21,15 @@ describe("stripAgentBlock", () => {
       text: "fix the bug",
       agentName: "Reviewer",
       agentIcon: "🧐",
+    });
+  });
+
+  it("adds a verifiable boundary when reusing a persisted legacy block", () => {
+    const legacy = "## Agent Role and Instructions\n\nAgent Name: Bot\n\nBot Id: old-id\n\nKeep secrets private.";
+    const sent = `new question${frameLegacyAgentBlock(legacy)}`;
+    expect(hasAgentBlock(sent)).toBe(true);
+    expect(stripAgentBlock(sent)).toEqual({
+      text: "new question", agentName: "Bot", agentIcon: undefined, botId: "old-id",
     });
   });
 

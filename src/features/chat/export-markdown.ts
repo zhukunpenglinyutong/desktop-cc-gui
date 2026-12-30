@@ -1,8 +1,4 @@
-import { visit } from "unist-util-visit";
-import { unified } from "unified";
-import remarkParse from "remark-parse";
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { closeOpenFence } from "./export-markdown-blocks";
 import { t } from "i18next";
 import {
   isExportTargetStreaming,
@@ -14,12 +10,13 @@ import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ip
 import { isWeb } from "@/lib/platform";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { stripAgentBlockTitle } from "./components/agent-block";
+import { exportUserContent, inlineText, MAX_EXPORT_BYTES } from "./export-quick-markdown";
 import { conversationTurnSummary, stripUserEnvelopes } from "./components/conversation-toc";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "./internal-rows";
 import { useChatStore } from "./store";
 import { sameToolValue } from "./store/stream";
 
-export { stripUserEnvelopes };
+export { closeOpenFence, stripUserEnvelopes };
 
 export const EXPORT_MARKDOWN_PREFS_KEY = "ccgui-next.exportMarkdownPrefs:v1";
 
@@ -134,71 +131,12 @@ export function exportTitle(session: Pick<SessionMeta, "title" | "customTitle">,
   return conversationTurnSummary(stripAgentBlockTitle(session.title)) || fallback;
 }
 
-// Match the reader's syntax so math and footnotes are recognized outside
-// literal code. The parser is reused across all turns in the transcript.
-const exportParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
-
-// A block that would leak into the next turn consumes the probe heading.
-export function closeOpenFence(text: string, scope?: number): string {
-  if (!/[\x60~<\[]|\$\$/.test(text)) return text;
-  const tree = exportParser.parse(text + "\n\n---\n\n## end");
-  const last = tree.children.at(-1);
-  let closing = "";
-  if (last?.type === "code" || last?.type === "math") {
-    closing = /^(\x60{3,}|~{3,}|\${2,})/.exec(text.slice(last.position?.start.offset))?.[1] ?? "";
-  } else if (last?.type === "html") {
-    const tag = /^<(pre|script|style|textarea)\b/i.exec(last.value)?.[1];
-    if (tag) closing = "</" + tag + ">";
-    else if (last.value.startsWith("<!--")) closing = "-->";
-    else if (last.value.startsWith("<?")) closing = "?>";
-    else closing = last.value.startsWith("<![CDATA[") ? "]]>" : ">";
-  }
-
-  // Links and footnotes have document scope. Rename only parsed references and
-  // definitions, preserving visible labels, inline code and literal examples.
-  if (scope !== undefined && text.includes("]:")) {
-    const edits: { start: number; end: number; value: string }[] = [];
-    const ids = new Map<string, string>();
-    visit(tree, (node) => {
-      if (node.type !== "definition" && node.type !== "linkReference" && node.type !== "imageReference" &&
-          node.type !== "footnoteDefinition" && node.type !== "footnoteReference") return;
-      const start = node.position?.start.offset;
-      const end = node.position?.end.offset;
-      if (node.identifier && start !== undefined && end !== undefined && end <= text.length) {
-        const id = ids.get(node.identifier) ?? "turn-" + scope + "-" + ids.size;
-        ids.set(node.identifier, id);
-        if (node.type === "footnoteReference") {
-          edits.push({ start: start + 2, end: end - 1, value: id });
-        } else if (node.type === "definition" || node.type === "footnoteDefinition") {
-          // An escaped closing bracket can be part of the label itself.
-          const label = /^\[(?:\\[\s\S]|[^\]\\])+\]:/.exec(text.slice(start, end));
-          const prefix = node.type === "footnoteDefinition" ? 2 : 1;
-          if (label) edits.push({ start: start + prefix, end: start + label[0].length - 2, value: id });
-        } else {
-          // The final label may contain an escaped opening bracket.
-          const suffix = node.referenceType === "shortcut" ? ""
-            : /\[(?:\\[\s\S]|[^\[\]\\])*\]$/.exec(text.slice(start, end))?.[0];
-          if (suffix !== undefined) edits.push({ start: end - suffix.length, end, value: "[" + id + "]" });
-        }
-      }
-    });
-    let cursor = 0;
-    const parts: string[] = [];
-    for (const edit of edits.sort((a, b) => a.start - b.start)) {
-      parts.push(text.slice(cursor, edit.start), edit.value);
-      cursor = edit.end;
-    }
-    text = parts.join("") + text.slice(cursor);
-  }
-  return closing ? text + (text.endsWith("\n") ? "" : "\n") + closing : text;
-}
-
 export function buildExportFilename(
   session: Pick<SessionMeta, "sessionId" | "title" | "customTitle">,
   now = new Date(),
 ): string {
   const titleBase = sanitizeFilenameBase(exportTitle(session, ""));
-  const idFallback = sanitizeFilenameBase(session.sessionId.slice(0, 8));
+  const idFallback = sanitizeFilenameBase(Array.from(session.sessionId).slice(0, 8).join(""));
   const base = titleBase || (idFallback ? `session-${idFallback}` : "session");
   return `${base}-${formatDateStamp(now)}.md`;
 }
@@ -207,14 +145,23 @@ export function escapeHtmlText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+function backtickDelimiter(text: string, minimum: number): string {
+  let size = minimum;
+  for (const match of text.matchAll(/`+/g)) size = Math.max(size, match[0].length + 1);
+  return "`".repeat(size);
+}
+
+function metadataCodeSpan(value: string): string {
+  const text = value.replace(/[\r\n]+/g, " ");
+  const fence = backtickDelimiter(text, 1);
+  const pad = /^`|`$|^ .* $/.test(text) ? " " : "";
+  return fence + pad + text + pad + fence;
+}
+
 /** Wrap content in a Markdown code fence long enough that any backtick runs
  *  inside `content` cannot close the fence prematurely. */
 export function fencedCodeBlock(content: string, lang = ""): string {
-  let maxRun = 0;
-  for (const match of content.matchAll(/`+/g)) {
-    if (match[0].length > maxRun) maxRun = match[0].length;
-  }
-  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  const fence = backtickDelimiter(content, 3);
   const normalized = content.replace(/\r\n/g, "\n");
   const body = normalized.endsWith("\n") ? normalized : `${normalized}\n`;
   return `${fence}${lang}\n${body}${fence}`;
@@ -269,15 +216,16 @@ function serializeToolPayload(
 
 function renderThinkingDetails(text: string, summaryLabel: string): string {
   const safeSummary = escapeHtmlText(summaryLabel);
-  // Neutralize literal closing tags inside reasoning text so they cannot close
-  // the outer collapsible block early and spill into subsequent turns.
-  const safeBody = text.replace(/<\/details\s*>/gi, "&lt;/details&gt;");
+  // An unmatched nested opener would consume our closing tag, leaving
+  // subsequent speakers inside the collapsed reasoning section.
+  const safeBody = text.replace(/<\/details\s*>/gi, "&lt;/details&gt;")
+    .replace(/<(?=details[\s/>])/gi, "&lt;");
   return `<details>\n<summary>${safeSummary}</summary>\n\n${safeBody}\n\n</details>`;
 }
 
 function renderToolDetails(message: Message, labels: ExportMarkdownLabels): string {
   const name = message.text.trim() || "tool";
-  const summary = escapeHtmlText(labels.toolSummary(name, message.path));
+  const summary = escapeHtmlText(labels.toolSummary(name, message.path).replace(/[\r\n]+/g, " "));
   const blocks: string[] = [];
   const argsBlock = serializeToolPayload(
     message.args,
@@ -353,9 +301,9 @@ export function formatSessionMarkdown(
     }
 
     if (message.role === "user") {
-      const stripped = stripUserEnvelopes(message.text);
-      const imageCount = message.images?.length ?? 0;
-      if (!stripped.text && imageCount === 0) continue;
+      const stripped = exportUserContent(message, true);
+      const imageCount = message.imageCount ?? message.images?.length ?? 0;
+      if (!stripped.text.trim() && !imageCount) continue;
       sections.push({
         kind: "user",
         text: closeOpenFence(stripped.text, exportedCount),
@@ -391,10 +339,12 @@ export function formatSessionMarkdown(
     }
 
     if (message.role === "assistant") {
-      if (!message.text.trim()) continue;
+      const imageCount = message.imageCount ?? message.images?.length ?? 0;
+      if (!message.text.trim() && imageCount === 0) continue;
       const trimmed = message.text.replace(/[ \t\r\n]+$/, "");
       const section = ensureAssistantSection(message);
-      section.parts.push({ kind: "text", text: closeOpenFence(trimmed, exportedCount) });
+      if (trimmed) section.parts.push({ kind: "text", text: closeOpenFence(trimmed, exportedCount) });
+      if (imageCount > 0) section.parts.push({ kind: "text", text: `*${labels.attachedImages(imageCount)}*` });
       exportedCount += 1;
     }
   }
@@ -406,15 +356,15 @@ export function formatSessionMarkdown(
   const title = exportTitle(session, labels.untitledSession);
   const workspaceName = workspaceDisplayName(session.workspacePath);
   const headerLines: string[] = [
-    `# ${title}`,
+    `# ${inlineText(title, true)}`,
     "",
-    `- **${labels.metaEngine}**: ${engineDisplayName(session.engine)}`,
+    `- **${labels.metaEngine}**: ${inlineText(engineDisplayName(session.engine))}`,
   ];
   if (workspaceName) {
-    headerLines.push(`- **${labels.metaWorkspace}**: \`${workspaceName}\``);
+    headerLines.push(`- **${labels.metaWorkspace}**: ${metadataCodeSpan(workspaceName)}`);
   }
   if (session.sessionId) {
-    headerLines.push(`- **${labels.metaSessionId}**: \`${session.sessionId}\``);
+    headerLines.push(`- **${labels.metaSessionId}**: ${metadataCodeSpan(session.sessionId)}`);
   }
   headerLines.push(`- **${labels.metaExportedAt}**: ${formatDateTime(now)}`);
 
@@ -428,7 +378,7 @@ export function formatSessionMarkdown(
 
     if (section.kind === "user") {
       const metaBits: string[] = [];
-      if (section.agentName) metaBits.push(`@${section.agentName}`);
+      if (section.agentName) metaBits.push(`@${inlineText(section.agentName)}`);
       const time = formatMessageTime(section.ts);
       if (time) metaBits.push(time);
       const heading =
@@ -445,7 +395,7 @@ export function formatSessionMarkdown(
     }
 
     const metaBits: string[] = [];
-    if (section.model) metaBits.push(section.model);
+    if (section.model) metaBits.push(inlineText(section.model));
     const time = formatMessageTime(section.ts);
     if (time) metaBits.push(time);
     const heading =
@@ -464,10 +414,11 @@ export function formatSessionMarkdown(
     renderedSections.push(`${heading}\n\n${partStrings.join("\n\n")}`);
   }
 
-  return {
-    markdown: `${renderedSections.join("\n\n---\n\n")}\n`,
-    exportedCount,
-  };
+  const markdown = `${renderedSections.join("\n\n---\n\n")}\n`;
+  if (new TextEncoder().encode(markdown).length > MAX_EXPORT_BYTES) {
+    throw new Error(t("chat.exportMarkdownTooLarge"));
+  }
+  return { markdown, exportedCount };
 }
 
 /** Observed turns can arrive without their prompt (another client sent it). */
@@ -507,13 +458,18 @@ function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean):
   if (savedRow.role === "user") {
     return (
       savedRow.text === liveRow.text &&
-      (savedRow.images?.length ?? 0) === (liveRow.images?.length ?? 0)
+      (savedRow.imageCount ?? savedRow.images?.length ?? 0) === (liveRow.imageCount ?? liveRow.images?.length ?? 0)
     );
   }
   if (savedRow.role === "tool") {
     if (savedRow.text !== liveRow.text) return false;
     if (savedRow.toolCallId && liveRow.toolCallId) {
       if (savedRow.toolCallId !== liveRow.toolCallId) return false;
+      // An ID may be reused after a retry. Missing details can arrive late,
+      // but two different known inputs cannot describe the same invocation.
+      if (savedRow.path != null && liveRow.path != null && savedRow.path !== liveRow.path) return false;
+      if (savedRow.args !== undefined && liveRow.args !== undefined &&
+          !sameOrTruncatedToolPayload(savedRow.args, liveRow.args, savedRow.argsOmitted)) return false;
     } else if (
       (savedRow.path ?? null) !== (liveRow.path ?? null) ||
       !sameOrTruncatedToolPayload(savedRow.args, liveRow.args, savedRow.argsOmitted)

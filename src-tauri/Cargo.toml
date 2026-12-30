@@ -95,6 +95,10 @@ serde_yaml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "multipart", "json", "blocking"] }
 ryu-js = "1"
 
+[target.'cfg(unix)'.dependencies]
+# Handle-relative filesystem operations for pasted-text storage.
+rustix = { version = "1", features = ["fs", "process"] }
+
 [target.'cfg(windows)'.dependencies]
 # Live User/Machine PATH for CLI discovery: a GUI process inherits the PATH
 # snapshot of its launcher, so engine::resolve re-reads the registry at

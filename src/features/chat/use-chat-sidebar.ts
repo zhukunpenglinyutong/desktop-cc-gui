@@ -12,6 +12,7 @@ import { copyText } from "@/lib/clipboard";
 import { errorText } from "@/lib/errors";
 import { isCompressedCodexSession } from "@/lib/session-file";
 import { ipc, type SessionMeta } from "@/lib/ipc";
+import { exportSessionMarkdown } from "./export-session-markdown";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { matchesHistorySource, sessionsByKey } from "./store/session-utils";
@@ -203,6 +204,8 @@ function useThreadActions(
           revealSession(session, t);
         } else if (action === "edit") {
           openSessionFile(session, t);
+        } else if (action === "quickExportMarkdown") {
+          void exportSessionMarkdown(session);
         } else if (action === "exportMarkdown") {
           const resolved = resolveExportTarget(session, useChatStore.getState());
           if (resolved.status === "invalid") {

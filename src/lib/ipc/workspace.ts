@@ -12,6 +12,8 @@ export interface Workspace {
   kind?: "worktree";
   /** Parent workspace id; only set when kind="worktree". */
   parentId?: string;
+  /** The selected engine runs off-host and cannot read local attachments. */
+  remote?: boolean;
   /** Opaque per-workspace metadata written by host-capability callers
    *  (e.g. { wsl: { hostId, distro } } from the wsl plugin); absent for
    *  ordinary directories. */

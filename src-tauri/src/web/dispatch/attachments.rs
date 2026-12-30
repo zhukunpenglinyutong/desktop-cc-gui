@@ -7,8 +7,16 @@ struct SavePastedImageArgs {
     extension: String,
 }
 
+#[derive(Deserialize)]
+struct SavePastedTextArgs {
+    text: String,
+}
+
 routes! {
-    Attachments();
+    Attachments() async;
+
+    save_pasted_text(a: SavePastedTextArgs) =>
+        ser(crate::engine::pasted_text::save_pasted_text(a.text).await),
 
     save_pasted_image(a: SavePastedImageArgs) =>
         ser(crate::engine::images::save_pasted_image(a.data_base64, a.extension)),

@@ -46,7 +46,6 @@ async fn send_message_streams_events_end_to_end() {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -72,6 +71,7 @@ async fn send_message_streams_events_end_to_end() {
         None,
         "hi".to_string(),
         Vec::new(),
+        None,
         None,
         None,
         None,
@@ -174,14 +174,7 @@ read -r line
 echo '{"type":"system","subtype":"init","session_id":"fake-hang-1"}'
 sleep 60
 "#;
-    let path = bin_dir.join("claude");
-    std::fs::write(&path, script).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
+    install_fake_claude(&bin_dir, script);
 
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -195,6 +188,7 @@ sleep 60
         None,
         "hi".to_string(),
         Vec::new(),
+        None,
         None,
         None,
         None,
@@ -263,7 +257,6 @@ fn ipc_send_message_accepts_camel_case_args() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     write_fake_claude(&bin_dir);
     std::env::set_var("HOME", &home);
-    std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()));
     let workspace = home.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
 
@@ -311,7 +304,13 @@ fn ipc_send_message_accepts_camel_case_args() {
             cmd: "send_message".into(),
             callback: tauri::ipc::CallbackFn(0),
             error: tauri::ipc::CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
+            url: if cfg!(windows) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
             body: tauri::ipc::InvokeBody::Json(serde_json::json!({
                 "engine": "claude",
                 "workspacePath": workspace.to_string_lossy(),

@@ -6,8 +6,8 @@ mod pairing;
 mod paths;
 
 pub(crate) use atomic::{
-    atomic_replace, atomic_write, atomic_write_document, atomic_write_document_with,
-    publish_staged,
+    atomic_export_checked, atomic_replace, atomic_write, atomic_write_document,
+    atomic_write_document_with, publish_staged,
 };
 pub use legacy_groups::import_legacy_groups_once;
 use model::normalize_pet_settings;

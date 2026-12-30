@@ -132,6 +132,11 @@ pub(super) fn list_engines_blocking() -> Vec<EngineInfo> {
                 enabled: config.section(id).and_then(|s| s.current.as_deref())
                     != Some(crate::config::DISABLED_PROVIDER_ID),
                 supports_images: engine.supports_images(),
+                pasted_text_file_permissions: engine
+                    .pasted_text_file_permissions()
+                    .iter()
+                    .map(|mode| mode.to_string())
+                    .collect(),
                 supports_computer_use: engine.supports_computer_use(),
                 supports_memory: engine.supports_memory(),
                 supports_effort: engine.supports_effort(),

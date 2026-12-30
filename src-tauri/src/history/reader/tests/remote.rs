@@ -475,3 +475,242 @@ fn load_all_remote_codex_zst_session_returns_full_transcript() {
         ]
     );
 }
+
+const CODEX_USER_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+const CODEX_COMPLETE_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"complete"}]}}"#;
+const CODEX_TRUNCATED_ASSISTANT_RECORD: &str = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"truncated"}]}"#;
+
+fn truncated_codex_transcripts() -> [String; 2] {
+    [
+        CODEX_TRUNCATED_ASSISTANT_RECORD.to_string(),
+        format!("{CODEX_USER_RECORD}\n{CODEX_TRUNCATED_ASSISTANT_RECORD}"),
+    ]
+}
+
+#[test]
+fn codex_local_markdown_export_snapshot_rejects_truncated_assistant_records() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    for (index, transcript) in truncated_codex_transcripts().into_iter().enumerate() {
+        let id = format!("codex-truncated-local-{index}");
+        let file = scratch.0.join(format!("{id}.jsonl"));
+        std::fs::write(&file, transcript).unwrap();
+        register_history_source(&db, "codex", &id, &file);
+        let error = local_markdown_snapshot(&db, "codex", &id, "/ws", None)
+            .err()
+            .expect("truncated Codex export snapshot must fail closed");
+        assert!(error.contains("incomplete Codex transcript"), "{error}");
+        let page = load_session_page_blocking(&db, "codex", &id, None, None, true).unwrap();
+        assert_eq!(page.messages.len(), index);
+    }
+}
+
+#[test]
+fn codex_export_snapshot_reads_one_file_across_replacement() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let id = "codex-swap-during-export";
+    let file = scratch.0.join(format!("{id}.jsonl"));
+    let replacement = scratch.0.join(format!("{id}-new.jsonl"));
+    let original = format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n");
+    let swapped = format!(
+        "{}\n{}",
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"swapped question"}]}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"half""#
+    );
+    std::fs::write(&file, &original).unwrap();
+    std::fs::write(&replacement, &swapped).unwrap();
+    register_history_source(&db, "codex", id, &file);
+
+    let target = file.clone();
+    crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            let _ = std::fs::rename(&replacement, &target);
+        }));
+    });
+
+    match local_markdown_snapshot(&db, "codex", id, "/ws", None) {
+        Ok(snapshot) => {
+            let page = page_from_cached(&snapshot, None, None);
+            assert_eq!(page.messages.len(), 2);
+            assert_eq!(page.messages[0].text, "hello");
+            assert_eq!(page.messages[1].text, "complete");
+            assert!(page.messages.iter().all(|m| !m.text.contains("swapped")));
+        }
+        Err(error) => assert!(error.contains("incomplete Codex transcript"), "{error}"),
+    }
+}
+
+#[test]
+fn pi_and_omp_export_snapshots_reject_corrupt_and_partial_transcripts() {
+    let scratch = Scratch::new();
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    let user = r#"{"type":"message","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}}"#;
+    let partial_assistant = r#"{"type":"message","timestamp":"2026-01-01T00:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"truncated"}]"#;
+    for engine in ["pi", "omp"] {
+        for (kind, content, expected_browse_rows) in [
+            ("whole", partial_assistant.to_string(), 0usize),
+            ("partial", format!("{user}\n{partial_assistant}"), 1usize),
+        ] {
+            let id = format!("{engine}-corrupt-{kind}");
+            let file = scratch.0.join(format!("{id}.jsonl"));
+            std::fs::write(&file, &content).unwrap();
+            register_history_source(&db, engine, &id, &file);
+            let error = local_markdown_snapshot(&db, engine, &id, "/ws", None)
+                .err()
+                .expect("corrupt/partial transcript export must fail closed");
+            assert!(
+                error.contains(&format!("incomplete {engine} transcript")),
+                "{error}"
+            );
+            let remote_error =
+                markdown_snapshot_from_bytes(engine, &HashSet::new(), content.as_bytes())
+                    .err()
+                    .expect("remote corrupt/partial transcript export must fail closed");
+            assert!(
+                remote_error.contains(&format!("incomplete {engine} transcript")),
+                "{remote_error}"
+            );
+            // History browsing stays tolerant.
+            let page = load_session_page_blocking(&db, engine, &id, None, None, true).unwrap();
+            assert_eq!(page.messages.len(), expected_browse_rows);
+        }
+        let empty = markdown_snapshot_from_bytes(engine, &HashSet::new(), b"")
+            .expect("genuinely empty snapshot stays exportable");
+        assert!(page_from_cached(&empty, None, None).messages.is_empty());
+    }
+}
+
+#[test]
+fn remote_export_snapshot_never_stages_a_transcript_during_parsing() {
+    use crate::history::extract::EXPORT_AFTER_FIRST_LINE_HOOK;
+
+    let scratch = Scratch::new();
+    let _home = crate::history::scanner::tests::HomeGuard::set(&scratch.0);
+    let dir = crate::paths::app_home().join("remote-sessions");
+    assert!(dir.starts_with(&scratch.0));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (tail, valid) in [
+        (CODEX_COMPLETE_ASSISTANT_RECORD, true),
+        (CODEX_TRUNCATED_ASSISTANT_RECORD, false),
+    ] {
+        let during_parse = dir.clone();
+        EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(std::fs::read_dir(during_parse).unwrap().count(), 0);
+            }));
+        });
+        let transcript = format!("{CODEX_USER_RECORD}\n{tail}\n");
+        let result = markdown_snapshot_from_bytes("codex", &HashSet::new(), transcript.as_bytes());
+        EXPORT_AFTER_FIRST_LINE_HOOK.with(|hook| {
+            assert!(
+                hook.borrow_mut().take().is_none(),
+                "first line hook did not run"
+            );
+        });
+        assert_eq!(result.is_ok(), valid);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn codex_remote_markdown_export_snapshot_rejects_truncated_assistant_records() {
+    for transcript in truncated_codex_transcripts() {
+        let error = markdown_snapshot_from_bytes("codex", &HashSet::new(), transcript.as_bytes())
+            .err()
+            .expect("truncated remote Codex export snapshot must fail closed");
+        assert!(error.contains("incomplete Codex transcript"), "{error}");
+    }
+    let complete = markdown_snapshot_from_bytes(
+        "codex",
+        &HashSet::new(),
+        format!("{CODEX_USER_RECORD}\n{CODEX_COMPLETE_ASSISTANT_RECORD}\n").as_bytes(),
+    )
+    .expect("a complete Codex snapshot stays exportable");
+    assert_eq!(page_from_cached(&complete, None, None).messages.len(), 2);
+    let empty = markdown_snapshot_from_bytes("codex", &HashSet::new(), b"")
+        .expect("a genuinely empty Codex snapshot stays exportable");
+    assert!(page_from_cached(&empty, None, None).messages.is_empty());
+}
+
+#[test]
+fn remote_codex_markdown_export_validates_and_expands_the_requested_rollout() {
+    use base64::Engine as _;
+    let plain = codex_rollout(SESSION_A, CODEX_USER_RECORD);
+    for compressed in [false, true] {
+        let bytes = if compressed {
+            zstd_rollout(&plain)
+        } else {
+            plain.clone()
+        };
+        let read = |id| {
+            let raw = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            remote_export_bytes("codex", id, compressed, raw)
+        };
+        assert!(read("other").unwrap_err().contains("身份不匹配"));
+        let decoded = read(SESSION_A).unwrap();
+        assert_eq!(decoded, plain);
+        let snapshot = markdown_snapshot_from_bytes("codex", &HashSet::new(), &decoded).unwrap();
+        assert_eq!(
+            page_from_cached(&snapshot, None, None).messages[0].text,
+            "hello"
+        );
+    }
+}
+
+#[test]
+fn selected_codex_id_is_checked_through_the_last_decoded_header() {
+    use base64::Engine as _;
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    for compressed in [false, true] {
+        let id = if compressed { "A-zstd" } else { "A" };
+        let path = scratch
+            .0
+            .join(if compressed { "a.jsonl.zst" } else { "a.jsonl" });
+        let encode = |data: &[u8]| {
+            if compressed {
+                zstd_rollout(data)
+            } else {
+                data.to_vec()
+            }
+        };
+        let good = codex_rollout(id, CODEX_USER_RECORD);
+        let wrong = codex_rollout("B", CODEX_USER_RECORD);
+        std::fs::write(&path, encode(&good)).unwrap();
+        register_history_source(&db, "codex", id, &path);
+        let read = || local_markdown_snapshot(&db, "codex", id, "/ws", None);
+        assert_eq!(
+            page_from_cached(&read().unwrap(), None, None).messages[0].text,
+            "hello"
+        );
+        for bytes in [
+            CODEX_USER_RECORD.to_owned(),
+            format!(
+                "{}\n{CODEX_USER_RECORD}",
+                r#"{"type":"session_meta","payload":{}}"#
+            ),
+        ] {
+            std::fs::write(&path, encode(bytes.as_bytes())).unwrap();
+            assert_eq!(
+                page_from_cached(&read().unwrap(), None, None)
+                    .messages
+                    .len(),
+                1
+            );
+        }
+        let conflict = [good.as_slice(), b"\n", wrong.as_slice()].concat();
+        for data in [&wrong, &conflict] {
+            std::fs::write(&path, encode(data)).unwrap();
+            assert!(read().err().unwrap().contains("export_source_mismatch"));
+        }
+        let raw = base64::engine::general_purpose::STANDARD.encode(encode(&conflict));
+        let decoded = remote_export_bytes("codex", id, compressed, raw).unwrap();
+        assert!(
+            markdown_snapshot_from_source("codex", Some(id), &HashSet::new(), &decoded)
+                .err()
+                .unwrap()
+                .contains("export_source_mismatch")
+        );
+    }
+}
