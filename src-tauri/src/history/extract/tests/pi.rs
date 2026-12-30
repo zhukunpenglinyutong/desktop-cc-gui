@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn metrics_pi_response_revisions_and_missing_tool_usage_survive_reload() {
+    use serde_json::json;
+    let log = [
+        json!({"type":"message","message":{"role":"user","content":"prompt"}}),
+        json!({"type":"message","message":{"role":"assistant","responseId":"tool",
+            "content":[{"type":"toolCall","name":"read","id":"call"}]}}),
+        json!({"type":"message","id":"a","message":{"role":"assistant","responseId":"same",
+            "content":"first","usage":{"input":5,"output":4,"cacheRead":10}}}),
+        json!({"type":"message","id":"b","message":{"role":"assistant","responseId":"same",
+            "content":"final","usage":{"input":6,"output":7,"cacheRead":10}}}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    for engine in ["pi", "omp"] {
+        let rows = collect_session(log.as_bytes(), &extractor_for(engine, ImageMode::Collect),
+            &HashSet::new()).messages;
+        let usage = rows.last().unwrap().usage.as_ref().unwrap();
+        assert_eq!(usage["output_tokens"], 7);
+        assert_eq!(usage["total_tokens"], 23);
+        assert!(usage.get("cache_read_input_tokens").is_none());
+        assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+    }
+}
+
+#[test]
+fn pi_and_omp_count_interleaved_blocks_and_repeated_source_ids_only_once() {
+    use serde_json::json;
+    let a = json!({"input":10,"cacheRead":90,"output":10,"totalTokens":110});
+    let b = json!({"input":90,"cacheRead":10,"output":20,"totalTokens":120});
+    let log = [
+        json!({"type":"message","message":{"role":"user","content":"question"}}),
+        json!({"type":"message","id":"A","message":{"role":"assistant","usage":a,"content":[
+            {"type":"toolCall","name":"read","id":"x"},
+            {"type":"toolCall","name":"read","id":"y"}]}}),
+        json!({"type":"message","message":{"role":"toolResult","toolCallId":"y","content":"second"}}),
+        json!({"type":"message","message":{"role":"toolResult","toolCallId":"x","content":"first"}}),
+        json!({"type":"message","id":"B","message":{"role":"assistant","usage":b,"content":[
+            {"type":"text","text":"working"},{"type":"toolCall","name":"list","id":"z"},
+            {"type":"text","text":"almost"}]}}),
+        json!({"type":"message","id":"B","message":{"role":"assistant","usage":b,"content":"done"}}),
+        json!({"type":"message","message":{"role":"user","content":[]}}),
+        json!({"type":"message","id":"C","message":{"role":"assistant","usage":a,"content":[
+            {"type":"toolCall","name":"read","id":"another"}]}}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    for engine in ["pi", "omp"] {
+        let rows = collect_session(
+            log.as_bytes(),
+            &extractor_for(engine, ImageMode::Collect),
+            &HashSet::new(),
+        )
+        .messages;
+        assert_eq!(
+            user_row_lines(engine, log.as_bytes(), &HashSet::new()),
+            [0, usize::MAX]
+        );
+        assert_eq!(rows[1].result, Some(json!("first")));
+        assert_eq!(rows[2].result, Some(json!("second")));
+        assert_eq!(rows[6].text, "done");
+        assert!(rows
+            .iter()
+            .filter(|row| row.text != "done")
+            .all(|row| row.usage.is_none()));
+        let usage = rows[6].usage.as_ref().unwrap();
+        assert_eq!(usage["input_tokens"], 100, "{engine}");
+        assert_eq!(usage["cache_read_input_tokens"], 100);
+        assert_eq!(usage["output_tokens"], 30);
+        assert_eq!(usage["total_tokens"], 230);
+        assert_eq!(usage["context_usage"]["total_tokens"], 120);
+        assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+    }
+}
+
+#[test]
 fn pi_family_line_extracts_thinking_in_order() {
     let line: Value = serde_json::json!({
         "type": "message",

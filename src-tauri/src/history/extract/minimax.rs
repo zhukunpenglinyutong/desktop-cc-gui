@@ -40,28 +40,29 @@ fn assistant_rows(message: &Value, ts: Option<String>) -> LineRows {
     flush_text(&mut out, &mut text, &ts, "assistant");
     if let Some(row) = out.iter_mut().rev().find(|row| row.role == "assistant") {
         row.model = message["model"].as_str().map(str::to_owned);
-    }
-    if let Some(usage) = minimax_usage(message.get("usage")) {
-        out.push(LineRow {
-            usage: Some(usage),
-            ..LineRow::new("__usage__", String::new(), ts)
-        });
+        // Usage belongs to this source message. A tool-only message
+        // has no reply badge and must not rewrite an earlier reply.
+        row.usage = minimax_usage(message.get("usage"));
     }
     out
 }
 
 /// minimax usage `{input, output, totalTokens, cacheRead…}` → the snake_case
 /// keys the history ledger stores.
-fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
-    let usage = usage?.as_object()?;
-    let get = |key: &str| usage.get(key).and_then(Value::as_u64);
-    let input = get("input")?;
-    let output = get("output")?;
-    let total = usage.get("totalTokens").and_then(Value::as_u64)?;
-    Some(serde_json::json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "total_tokens": total,
-        "cache_read": get("cacheRead"),
-    }))
+pub(super) fn minimax_usage(usage: Option<&Value>) -> Option<Value> {
+    let source = crate::engine::minimax::normalize_exec_usage(usage)?;
+    let mut normalized = serde_json::Map::new();
+    for (from, to) in [
+        ("inputTokens", "input_tokens"),
+        ("outputTokens", "output_tokens"),
+        ("totalTokens", "total_tokens"),
+        ("cacheRead", "cache_read"),
+        ("cacheWrite", "cache_creation_input_tokens"),
+        ("reasoningTokens", "reasoning_tokens"),
+    ] {
+        if let Some(value) = source.get(from) {
+            normalized.insert(to.into(), value.clone());
+        }
+    }
+    Some(Value::Object(normalized))
 }

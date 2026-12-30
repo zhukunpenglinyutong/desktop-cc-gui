@@ -1,6 +1,6 @@
 use super::{content_text, Message};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::path::Path;
 
@@ -21,6 +21,330 @@ mod pi;
 mod qoder;
 mod summary;
 
+/// Source reports can precede or follow the visible reply. Keep each step
+/// until the request ends so an updated Codex reading can replace its own
+/// counters and cache evidence without moving it past a later response.
+#[derive(Default)]
+struct TurnUsage {
+    steps: Vec<Option<Value>>,
+    responses: HashMap<String, usize>,
+    incomplete: bool,
+    occupancy: Option<Value>,
+    window: Option<Value>,
+    keep_request_occupancy: bool,
+}
+
+impl TurnUsage {
+    fn source_step(&mut self, id: Option<String>, usage: Option<Value>) {
+        let next = self.steps.len();
+        let index = id.map_or(next, |id| *self.responses.entry(id).or_insert(next));
+        self.update_step(index, usage);
+    }
+
+    fn codex_reading(&mut self, key: CodexUsageKey, usage: Option<Value>) {
+        match key {
+            CodexUsageKey::Response(id) => self.source_step(Some(id), usage),
+            CodexUsageKey::NamedSnapshot(id) => {
+                // The same cumulative baseline can acquire an ID later.
+                // Never coalesce two explicitly distinct response IDs.
+                if self.steps.len() > self.responses.len() {
+                    let latest = self.steps.len() - 1;
+                    if !self.responses.values().any(|index| *index == latest) {
+                        self.responses.entry(id.clone()).or_insert(latest);
+                    }
+                }
+                self.source_step(Some(id), usage);
+            }
+            CodexUsageKey::NewStep => self.source_step(None, usage),
+            CodexUsageKey::Snapshot | CodexUsageKey::Ambiguous => {
+                self.incomplete |= key == CodexUsageKey::Ambiguous;
+                self.update_step(self.steps.len().saturating_sub(1), usage);
+            }
+        }
+    }
+
+    fn update_step(&mut self, index: usize, usage: Option<Value>) {
+        if index + 1 >= self.steps.len() && usage.is_some() {
+            self.occupancy = None;
+            if usage.as_ref().and_then(valid_context_window).is_some() {
+                self.window = None;
+            }
+        }
+        if index == self.steps.len() {
+            self.steps.push(usage);
+        } else if let Some(mut reading) = usage {
+            let previous = &mut self.steps[index];
+            if let Some(previous) = previous {
+                merge_reading(previous, &mut reading);
+            }
+            *previous = Some(reading);
+        }
+    }
+
+    fn finish(&mut self, messages: &mut [Message], target: Option<usize>, request: Option<usize>) {
+        let mut turn = std::mem::take(self);
+        let Some(index) = target.or(request) else {
+            return;
+        };
+        if target.is_none() {
+            if turn.keep_request_occupancy && turn.occupancy.is_none() {
+                turn.occupancy = latest_occupancy(None, turn.steps.iter().rev().flatten().next());
+            }
+            turn.steps.clear();
+        }
+        let mut incomplete = turn.incomplete;
+        let mut aggregate = None;
+        for step in turn.steps {
+            let Some(step) = step else {
+                incomplete = true;
+                continue;
+            };
+            incomplete |= !step["input_tokens"].is_u64()
+                || !(step["cache_read_input_tokens"].is_u64()
+                    || step["cached_input_tokens"].is_u64());
+            if let (Some(input), Some(cached)) = (
+                step["input_tokens"].as_u64(),
+                step["cached_input_tokens"].as_u64(),
+            ) {
+                incomplete |=
+                    cached + step["cache_write_input_tokens"].as_u64().unwrap_or(0) > input;
+            }
+            aggregate = combine_turn_usage(aggregate, Some(step));
+        }
+        if let Some(mut usage) = aggregate {
+            if let Some(object) = usage.as_object_mut() {
+                object.retain(|_, value| !value.is_number() || usage_counter(value).is_some());
+            }
+            // Keep the actual last step intact for the context meter. Only
+            // the whole-turn percentage requires evidence from every step.
+            if let Some(object) = usage.as_object_mut().filter(|_| incomplete) {
+                // OpenCode reads are outside fresh input. Keep their known
+                // contribution to the prompt even when the rate is unknown.
+                if let Some(read) = object.remove("cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                    let fresh = object.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    object.insert("input_tokens".into(), Value::from(fresh.saturating_add(read)));
+                }
+                object.remove("cached_input_tokens");
+            }
+            messages[index].usage = Some(usage);
+        }
+        // A request may have only a post-compaction snapshot. Keep this
+        // evidence off the billed counters, including when no reply exists.
+        if turn.occupancy.is_some() || turn.window.is_some() {
+            let usage = messages[index]
+                .usage
+                .get_or_insert_with(|| serde_json::json!({}));
+            if let Some(occupancy) = turn.occupancy {
+                usage["context_usage"] = occupancy;
+            }
+            if let Some(window) = turn.window {
+                usage["model_context_window"] = window.clone();
+                if usage["context_usage"].is_object() {
+                    usage["context_usage"]["model_context_window"] = window;
+                }
+            }
+        }
+    }
+}
+
+const MAX_SAFE_COUNTER: u64 = 9_007_199_254_740_991;
+
+fn usage_counter(value: &Value) -> Option<u64> {
+    let n = value.as_f64()?;
+    (n.fract() == 0.0 && (0.0..=MAX_SAFE_COUNTER as f64).contains(&n)).then_some(n as u64)
+}
+
+/// Revisions can report just a total. Retain previously measured fields
+/// when both samples describe the same total, never across distinct steps.
+fn merge_reading(previous: &Value, next: &mut Value) {
+    let compatible = previous["total_tokens"]
+        .as_u64()
+        .zip(next["total_tokens"].as_u64())
+        .is_none_or(|(old, new)| old == new);
+    if let (Some(old), Some(new)) = (previous.as_object(), next.as_object_mut()) {
+        for (name, value) in old {
+            if compatible || name == "model_context_window" {
+                new.entry(name).or_insert_with(|| value.clone());
+            }
+        }
+    }
+}
+
+/// Claude and Pi/OMP use exclusive prompt buckets. Emit one contribution
+/// for the source message, regardless of how many text/tool rows it makes.
+fn append_response_usage(rows: &mut LineRows, id: Option<&str>, message: &Value) {
+    let raw = &message["usage"];
+    let mut usage = serde_json::json!({});
+    for (name, aliases) in [
+        ("input_tokens", &["input", "inputTokens"][..]),
+        ("output_tokens", &["output", "outputTokens"][..]),
+        (
+            "cache_read_input_tokens",
+            &["cacheRead", "cacheReadTokens", "cachedReadTokens", "cache_read"][..],
+        ),
+        (
+            "cache_creation_input_tokens",
+            &["cacheWrite", "cacheWriteTokens", "cachedWriteTokens", "cache_write"][..],
+        ),
+        ("total_tokens", &["totalTokens"][..]),
+        ("reasoning_tokens", &["reasoningTokens", "reasoningOutputTokens", "reasoning_output_tokens"][..]),
+    ] {
+        if let Some(n) = usage_counter(&raw[name])
+            .or_else(|| aliases.iter().find_map(|key| usage_counter(&raw[*key])))
+        {
+            usage[name] = Value::from(n);
+        }
+    }
+    if usage["total_tokens"].is_null() {
+        if let (Some(input), Some(output)) = (
+            usage["input_tokens"].as_u64(),
+            usage["output_tokens"].as_u64(),
+        ) {
+            let total = input
+                + output
+                + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            if total <= MAX_SAFE_COUNTER {
+                usage["total_tokens"] = Value::from(total);
+            }
+        }
+    }
+    let billed = usage.as_object().is_some_and(|fields| !fields.is_empty());
+    if !billed {
+        // An independent response without counters makes the turn's
+        // cache ratio unknown. A later reading for the same id repairs it.
+        if !raw["context_usage"].is_object() && valid_context_window(raw).is_none() {
+            if let Some(row) = rows.iter_mut().rev().find(|row| {
+                row.role == "tool" || (row.role == "assistant" && fold::visible_reply(&row.text))
+            }) {
+                row.missing_response_usage = true;
+                row.response_id = id.filter(|id| !id.trim().is_empty()).map(str::to_owned);
+            }
+        }
+        if let Some(context) = raw.get("context_usage").filter(|value| value.is_object()) {
+            rows.push(LineRow {
+                occupancy_only: true,
+                usage: Some(context.clone()),
+                ..LineRow::new("__usage__", String::new(), None)
+            });
+        }
+        if let Some(window) = valid_context_window(raw) {
+            rows.push(LineRow {
+                usage: Some(serde_json::json!({"model_context_window":window})),
+                ..LineRow::new("__window__", String::new(), None)
+            });
+        }
+        return;
+    }
+    if let Some(window) = valid_context_window(raw) {
+        usage["model_context_window"] = window;
+    }
+    if raw["context_usage"].is_object() {
+        usage["context_usage"] = raw["context_usage"].clone();
+    }
+    rows.push(LineRow {
+        response_id: id.filter(|id| !id.trim().is_empty()).map(str::to_owned),
+        usage: Some(usage),
+        ..LineRow::new("__response_step__", String::new(), None)
+    });
+}
+
+const USAGE_METADATA_KEYS: [&str; 2] = ["context_usage", "model_context_window"];
+
+/// Combine counters from separate source steps in one user turn. Only additive
+/// token counts are summed; the context window and latest occupancy snapshot
+/// are metadata and must never be summed.
+fn add_historical_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let (previous, next) = match (previous, next) {
+        (Some(previous), Some(next)) => (previous, next),
+        (previous, next) => return previous.or(next),
+    };
+    let (Some(mut previous), Some(next)) = (previous.as_object().cloned(), next.as_object()) else {
+        return Some(next.clone());
+    };
+    for (key, value) in next {
+        if USAGE_METADATA_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(count) = value.as_i64() else {
+            previous.insert(key.clone(), value.clone());
+            continue;
+        };
+        match previous.get(key).and_then(Value::as_i64) {
+            Some(total) => {
+                previous.insert(key.clone(), Value::from(total.saturating_add(count)));
+            }
+            None => {
+                previous.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Some(Value::Object(previous))
+}
+
+/// Combine one step with the whole-turn aggregate. The top-level counters stay
+/// additive for the message row, while `context_usage` keeps the latest valid
+/// single-step snapshot for the context meter. The window is retained from the
+/// latest report that actually supplied one.
+fn combine_turn_usage(previous: Option<Value>, next: Option<Value>) -> Option<Value> {
+    let occupancy = latest_occupancy(previous.as_ref(), next.as_ref());
+    let window = next
+        .as_ref()
+        .and_then(valid_context_window)
+        .or_else(|| occupancy.as_ref().and_then(valid_context_window))
+        .or_else(|| previous.as_ref().and_then(valid_context_window));
+    let mut combined = add_historical_usage(previous, next);
+    let Some(object) = combined.as_mut().and_then(Value::as_object_mut) else {
+        return combined;
+    };
+    if let Some(window) = window {
+        object.insert("model_context_window".to_string(), window);
+    }
+    if let Some(occupancy) = occupancy {
+        object.insert("context_usage".to_string(), occupancy);
+    }
+    combined
+}
+
+/// Latest non-empty single-step snapshot, ignoring an aggregate that already
+/// carries its own nested occupancy.
+fn latest_occupancy(previous: Option<&Value>, next: Option<&Value>) -> Option<Value> {
+    next.filter(|value| value.is_object())
+        .map(|value| {
+            value
+                .get("context_usage")
+                .filter(|nested| nested.is_object())
+                .unwrap_or(value)
+                .clone()
+        })
+        .or_else(|| {
+            previous.filter(|value| value.is_object()).map(|value| {
+                value
+                    .get("context_usage")
+                    .filter(|nested| nested.is_object())
+                    .unwrap_or(value)
+                    .clone()
+            })
+        })
+}
+
+pub(super) fn valid_context_window(value: &Value) -> Option<Value> {
+    let window = value.get("model_context_window")?;
+    if let Some(number) = usage_counter(window) {
+        return (number > 0).then(|| Value::from(number));
+    }
+    let text = window.as_str()?.trim();
+    let digits = text.strip_suffix(['k', 'K']).or_else(|| text.strip_suffix(['m', 'M']));
+    let (number, multiplier) = match digits {
+        Some(number) => (number.trim().parse::<i64>().ok()?, text.ends_with(['k', 'K']).then_some(1000).unwrap_or(1_000_000)),
+        None => (text.parse::<i64>().ok()?, 1),
+    };
+    let capacity = number.checked_mul(multiplier)?;
+    (1..=MAX_SAFE_COUNTER as i64)
+        .contains(&capacity)
+        .then(|| Value::from(capacity))
+}
+
 use claude::extract_claude_line;
 use codebuddy::extract_codebuddy_line;
 use codex::extract_codex_line;
@@ -39,6 +363,7 @@ pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
 pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
 pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, scan_opencode_summary};
+#[cfg(test)]
 use pi::extract_pi_family_line;
 use qoder::extract_qoder_line;
 use summary::ScanAcc;
@@ -203,7 +528,7 @@ fn extractor_for(engine: &str, images: ImageMode) -> LineExtractor<'_> {
         "codebuddy" => Box::new(move |value| extract_codebuddy_line(value, images)),
         "kimi" => Box::new(extract_kimi_line),
         "grok" => Box::new(extract_grok_line),
-        "pi" | "omp" => Box::new(move |value| extract_pi_family_line(engine, value, images)),
+        "pi" | "omp" => pi::extractor(engine, images),
         "qoder" | "qoder-cn" => Box::new(move |value| extract_qoder_line(value, images)),
         "minimax" => Box::new(extract_minimax_line),
         _ => Box::new(|_| Vec::new()),
@@ -392,12 +717,24 @@ enum CodexTool {
 }
 
 /// One extracted row from a native session line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CodexUsageKey {
+    Response(String),
+    NamedSnapshot(String),
+    NewStep,
+    Snapshot,
+    Ambiguous,
+}
+
 #[derive(Default)]
 struct LineRow {
     role: String,
-    /// The Codex adapter separates requests before normalization hides boundaries.
-    /// Other formats retain their existing transcript-wide usage association.
+    /// Assigned before normalization can hide a prompt or split a response.
     request_scope: usize,
+    response_id: Option<String>,
+    missing_response_usage: bool,
+    codex_usage_key: Option<CodexUsageKey>,
+    occupancy_only: bool,
     /// The native turn identity agrees with this command or compaction marker.
     confirmed_compact: bool,
     text: String,
@@ -426,6 +763,8 @@ impl LineRow {
         Self {
             role: role.to_string(),
             text,
+            codex_usage_key: None,
+            occupancy_only: false,
             ts,
             ..Self::default()
         }

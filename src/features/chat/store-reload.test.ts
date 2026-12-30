@@ -1,3 +1,6 @@
+import { usageBreakdown } from "./components/usage-breakdown";
+import { turnPerformance } from "./components/turn-performance";
+import { parseUsage } from "./usage";
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type SessionPage, type SessionMeta } from "@/lib/ipc";
@@ -23,6 +26,115 @@ describe("reloadSession renders the edited native history", () => {
     vi.mocked(ipc.loadSessionPage).mockReset();
     vi.mocked(ipc.listPlanReviews).mockResolvedValue([]);
     useChatStore.setState({ sessions: [target], actionError: null });
+  });
+
+  const billed = {
+    input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30, total_tokens: 230,
+    model_context_window: 1_000,
+    context_usage: { input_tokens: 90, cache_read_input_tokens: 10, output_tokens: 20, total_tokens: 120 },
+  };
+  const latest = { ...row(2, "Answer"), usage: billed };
+  const page = { messages: [latest], nextBefore: null, subagentHistory: [] };
+
+  it.each(["initial", "reload", "refresh"] as const)(
+    "keeps 230 billed tokens separate from 120 occupied on %s", async (action) => {
+      const load = vi.mocked(ipc.loadSessionPage);
+      if (action === "initial") {
+        load.mockResolvedValueOnce(page);
+        await useChatStore.getState().selectSession(target.engine, target.sessionId, WS);
+      } else if (action === "reload") {
+        load.mockResolvedValueOnce({ ...page, nextBefore: 2 }).mockResolvedValueOnce({
+          ...page, messages: [{ ...row(1, "Earlier"), usage: { total_tokens: 110 } }],
+        });
+        await useChatStore.getState().reloadSession(target);
+        expect(load).toHaveBeenCalledTimes(2);
+      } else {
+        useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [latest] } } });
+        load.mockResolvedValueOnce({ ...page, messages: [], latestUsage: billed });
+        await useChatStore.getState().refreshSessionUsage(key);
+      }
+      const session = useChatStore.getState().bySession[key];
+      const reply = session.messages.at(-1)?.usage;
+      expect(reply).toEqual(billed);
+      expect(parseUsage(reply)).toMatchObject({ input: 100, cacheRead: 100, output: 30, total: 230 });
+      expect(turnPerformance(reply, null).cacheHitPercent).toBe(50);
+      expect(parseUsage(session.usage)).toMatchObject({ total: 120, contextWindow: 1_000 });
+      expect(usageBreakdown(session.usage, 1_000)?.pct).toBe(12);
+    },
+  );
+
+  it.each(["same", "edited prompt", "edited reply", "recount", "reasoning changed"] as const)(
+    "retains measured speed only for an unchanged turn on reload (%s)", async change => {
+      const prompt = { ...row(1, "Question"), role: "user" };
+      const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
+      useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [prompt, measured] } } });
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+        ...page,
+        messages: [
+          change === "edited prompt" ? { ...prompt, text: "Another question" } : prompt,
+          { ...latest, ...(change === "edited reply" && { text: "Edited" }),
+            ...(change === "reasoning changed" && { usage: { ...billed, reasoning_output_tokens: 4 } }),
+            ...(change === "recount" && { usage: { ...billed, output_tokens: 20 } }) },
+        ],
+      });
+      await useChatStore.getState().reloadSession(target);
+      const reply = useChatStore.getState().bySession[key].messages.at(-1)!;
+      expect(reply.generationMs).toBe(change === "same" ? 300 : undefined);
+      expect(reply.generationOutputTokens).toBe(change === "same" ? 30 : undefined);
+    },
+  );
+
+  it.each(["old", "saved"])("drops timing if the %s transcript has duplicate reply ordinals", async side => {
+    const prompt = { ...row(1, "Question"), role: "user" };
+    const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
+    useChatStore.setState({ bySession: { [key]: {
+      ...EMPTY_SESSION, messages: [prompt, ...(side === "old" ? [latest] : []), measured],
+    } } });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      ...page, messages: [prompt, latest, ...(side === "saved" ? [{ ...latest }] : [])],
+    });
+    await useChatStore.getState().reloadSession(target);
+    expect(useChatStore.getState().bySession[key].messages.every(row => row.generationMs == null)).toBe(true);
+  });
+
+  it.each(["removed", "reused", "published"])("rejects an in-flight occupancy refresh after the session is %s", async mode => {
+    const pending = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION } } });
+    const read = useChatStore.getState().refreshSessionUsage(key);
+    const replacement = { ...EMPTY_SESSION, usage: mode === "published" ? { total_tokens: 555 } : null };
+    useChatStore.setState({ bySession: mode === "removed" ? {} : { [key]: replacement } });
+    pending.resolve(page);
+    await read;
+    expect(useChatStore.getState().bySession[key]).toBe(mode === "removed" ? undefined : replacement);
+  });
+
+  it("keeps measured speed when native history omits the launch provider prefix", async () => {
+    const prompt = { ...row(1, "Question"), role: "user" };
+    const measured = { ...latest, model: "channel/model-x", generationMs: 300, generationOutputTokens: 30 };
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, messages: [prompt, measured] } } });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      ...page, messages: [prompt, { ...latest, model: "model-x" }],
+    });
+    await useChatStore.getState().reloadSession(target);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)).toMatchObject({
+      generationMs: 300, generationOutputTokens: 30,
+    });
+  });
+
+  it.each(["initial", "reload"] as const)("preserves newer occupancy during the %s read", async (action) => {
+    const pending = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);
+    const loading = action === "initial"
+      ? useChatStore.getState().selectSession(target.engine, target.sessionId, WS)
+      : useChatStore.getState().reloadSession(target);
+    const current = useChatStore.getState().bySession[key];
+    const usage = { total_tokens: 145, model_context_window: 2_000 };
+    useChatStore.setState({ bySession: { [key]: { ...current, usage } } });
+    pending.resolve(page);
+    await loading;
+    expect(useChatStore.getState().bySession[key].usage).toBe(usage);
+    expect(useChatStore.getState().bySession[key].messages.at(-1)?.usage).toEqual(billed);
   });
 
   it("replaces edited and deleted rows across all already-visible pages without disturbing another session", async () => {

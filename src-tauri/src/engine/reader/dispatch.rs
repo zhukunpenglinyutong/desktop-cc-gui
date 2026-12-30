@@ -227,15 +227,18 @@ impl TurnCore {
     fn status_event(&self, state: &mut TurnState, event: EngineEvent) {
         match event {
             EngineEvent::Error(error) => {
-                state.gen_end();
+                // An unfinished response after the last bill must invalidate
+                // a partial turn's speed, just like a trailing span on done.
+                let gen_ms = state.take_gen_ms();
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
-                state.push(
+                state.push_with_gen_ms(
                     &self.sink,
                     &self.run_id,
                     &self.engine_id,
                     "error",
                     Value::String(error),
+                    gen_ms,
                 );
                 if self.followup.is_some() {
                     state.followup_rx = None;

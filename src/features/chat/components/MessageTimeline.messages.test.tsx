@@ -4,12 +4,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDuration } from "./format-duration";
+import * as clipboard from "@/lib/clipboard";
+import { TimelineTail } from "./TimelineTail";
+import { usageBreakdown } from "./usage-breakdown";
 import { MessageRow, MessageTimeline, resolveForkAnchors } from "./MessageTimeline";
 import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, runRouting, untrackRun } from "../store/stream";
+import { applyStreamParts, EMPTY_SESSION, runRouting, settleLiveRows, untrackRun } from "../store/stream";
 import { handleEngineEvents, settledRuns } from "../store/engine-events";
 
 describe("formatDuration", () => {
@@ -177,9 +180,168 @@ describe("assistant message actions", () => {
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
 
+  it.each([true, false])("copies one intact interleaved Markdown document (separate flushes: %s)", async separate => {
+    const chunks = [
+      { kind: "delta", runId: "A", text: "**你好" },
+      { kind: "delta", runId: "B", text: "answer B" },
+      { kind: "delta", runId: "A", text: "🙂**" },
+    ] as const;
+    const messages = settleLiveRows(separate
+      ? chunks.reduce<Message[]>((rows, part) => applyStreamParts(rows, [part], null), [])
+      : applyStreamParts([], [...chunks], null));
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    try {
+      await act(async () => root.render(
+        <MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={false} onLoadEarlier={() => {}} workspacePath="/ws" />,
+      ));
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".message-copy-btn");
+      expect(buttons).toHaveLength(2);
+      expect(container.querySelector("strong")?.textContent).toBe("你好🙂");
+      await act(async () => buttons[0].click());
+      expect(copy).toHaveBeenCalledExactlyOnceWith("**你好🙂**");
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
+  it("shows only this turn's spend in the tail while keeping the occupancy gauge", async () => {
+    const usage = { input_tokens: 100, output_tokens: 20, model_context_window: 1000 };
+    const render = (turnUsage: unknown) => act(async () => root.render(
+      <TimelineTail session={{ ...EMPTY_SESSION, streaming: true, usage, turnUsage }}
+        items={[]} activeSessionKey={null} visible />,
+    ));
+    await render({ input_tokens: 80, output_tokens: 10 });
+    expect(container.textContent).toContain("↑80 ↓10");
+    await render({ input_tokens: 0, output_tokens: 0 });
+    expect(container.textContent).toContain("↑0 ↓0");
+    await render(null);
+    expect(container.textContent).not.toMatch(/[↑↓]/);
+    expect(usageBreakdown(usage, 1000)?.pct).toBe(12);
+  });
+
+  it("renders a confirmed zero cache hit and hides missing or contradictory history readings", async () => {
+    for (const [usage, expected] of [
+      [{ input_tokens: 100, cached_input_tokens: 0 }, true],
+      [{ input_tokens: 100 }, false],
+      [{ input_tokens: 0, cached_input_tokens: 40 }, false],
+    ] as const) {
+      await act(async () => root.render(
+        <MessageRow message={{ ...reply, usage: { ...usage, output_tokens: 20 } }} workspacePath="/ws" turnFinal />,
+      ));
+      expect(container.textContent).toContain("↓20");
+      if (expected) expect(container.textContent).toContain("缓存 0% · 0");
+      else expect(container.textContent).not.toContain("缓存");
+    }
+  });
+
+  it("shows per-turn generation speed and cache hit metrics in the reply footer", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).toContain("生成 200 tok/s");
+    expect(container.textContent).toContain("缓存 60% · 600");
+  });
+
+  it("keeps a settled historical reply's metrics visible when the next turn starts", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            // A prior live marker can remain on a historical row while the
+            // session is already streaming a later turn.
+            live: true,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+          turnLive
+          turnStartSeq={3}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("生成 200 tok/s");
+    expect(container.textContent).toContain("缓存 60% · 600");
+  });
+
+  it("hides metrics for the unsettled reply in the current turn", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{
+            ...reply,
+            usage: { input_tokens: 400, output_tokens: 300, cache_read_input_tokens: 600 },
+            generationMs: 1500,
+            cacheReadReported: true,
+          }}
+          workspacePath="/ws"
+          turnFinal
+          turnLive
+          turnStartSeq={2}
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("生成 200 tok/s");
+    expect(container.textContent).not.toContain("缓存 60% · 600");
+  });
+
+  it("omits an epoch outside the Date range without losing valid metrics", async () => {
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, ts: "9223372036854775807", usage: { output_tokens: 30 }, generationMs: 300,
+      }} workspacePath="/ws" turnFinal />);
+    });
+    expect(container.textContent).toContain("100 tok/s");
+    expect(container.textContent).not.toMatch(/NaN|Infinity/);
+  });
+
+  it("keeps a long provider/model identifier wrap-safe alongside both badges", async () => {
+    const model = "tenant/" + "x".repeat(180);
+    await act(async () => {
+      root.render(<MessageRow message={{
+        ...reply, model, generationMs: 300,
+        usage: { input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30 },
+      }} workspacePath="/ws" turnFinal />);
+    });
+    const footer = container.querySelector('[class*="overflow-wrap:anywhere"]');
+    expect(footer?.classList.contains("max-w-full")).toBe(true);
+    expect(footer?.textContent).toContain("↑200 ↓30");
+    expect(footer?.textContent).toContain("100 tok/s");
+    expect(footer?.textContent).toContain("50%");
+    expect(footer?.textContent).toContain("x".repeat(180));
+  });
+
+  it("hides unsupported metrics instead of presenting fabricated zeros", async () => {
+    await act(async () => {
+      root.render(
+        <MessageRow
+          message={{ ...reply, usage: { input_tokens: 400, output_tokens: 300 }, cacheReadReported: false }}
+          workspacePath="/ws"
+          turnFinal
+        />,
+      );
+    });
+    expect(container.textContent).not.toContain("tok/s");
+    expect(container.textContent).not.toContain("缓存");
+  });
+
   it.each([false, true])("keeps observed tool pauses separate from history (history=%s)", async (history) => {
     const key = "codex/observer";
-    const event = { engine: "codex", sessionId: "observer", runId: "remote-turn" };
+    // Terminal tombstones outlive routing cleanup; each case is a distinct run.
+    const event = { engine: "codex", sessionId: "observer", runId: `remote-turn-${history}` };
     const previous = useChatStore.getState();
     const messages = history ? [
       { seq: 1, role: "user", text: "问题", ts: null },

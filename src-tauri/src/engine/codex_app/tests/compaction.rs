@@ -1,4 +1,121 @@
+use super::ordering::{ack, started, usage_frame, usage_replay};
 use super::*;
+
+fn compact_estimate() -> Value {
+    json!({"method":"thread/tokenUsage/updated","params":{
+        "threadId":"thread-123","turnId":"current",
+        "tokenUsage":{"total":{"totalTokens":110},"last":{"inputTokens":40,"totalTokens":40}}
+    }})
+}
+
+#[tokio::test]
+async fn compaction_reestimates_occupancy_without_adding_a_step() {
+    let a = usage_frame("current", 110, 90, 10);
+    let b = usage_frame("current", 230, 10, 20);
+    let item = json!({"threadId":"thread-123","turnId":"current",
+        "item":{"type":"contextCompaction","id":"compact"}});
+    let frames = vec![
+        ack(),
+        a.clone(),
+        json!({"method":"item/started","params":item}),
+        json!({"method":"item/completed","params":item}),
+        compact_estimate(),
+        compact_estimate(),
+        a,
+        b,
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    let reports = &events[..3];
+    let occupancy: Vec<_> = reports
+        .iter()
+        .map(|e| {
+            let data = &e["data"];
+            data.get("context_usage").unwrap_or(data)["total_tokens"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(occupancy, [110, 40, 120]);
+    assert_eq!(
+        reports[1]["data"],
+        json!({"context_usage":{"input_tokens":40,"total_tokens":40}})
+    );
+    let sum = |key: &str| {
+        reports
+            .iter()
+            .filter_map(|e| e["data"][key].as_u64())
+            .sum::<u64>()
+    };
+    assert_eq!(sum("total_tokens"), 230);
+    assert_eq!(sum("input_tokens"), 200);
+    assert_eq!(sum("cached_input_tokens"), 100);
+    assert_eq!(sum("output_tokens"), 30);
+    assert_eq!(events[3]["kind"], "done");
+    assert_eq!(events[3]["data"]["usage"], events[2]["data"]);
+}
+
+#[tokio::test]
+async fn native_compact_has_no_turn_start_reply_and_can_only_update_occupancy() {
+    for start in [vec![], vec![started()]] {
+        let mut frames = vec![json!({"result":{}})];
+        frames.extend(start);
+        frames.push(compact_estimate());
+        let events = usage_replay(vec![], frames, true).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(
+            events[0]["data"],
+            json!({"context_usage":{"input_tokens":40,"total_tokens":40}})
+        );
+        assert_eq!(events[1]["kind"], "done");
+        assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+    }
+}
+
+#[tokio::test]
+async fn two_window_only_updates_across_an_agent_message_never_bill_a_step() {
+    let window = |size: u64| {
+        json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread-123","turnId":"current","tokenUsage":{"modelContextWindow":size}
+        }})
+    };
+    let frames = vec![
+        window(1000),
+        ack(),
+        json!({"method":"item/completed","params":{"threadId":"thread-123","turnId":"current",
+            "item":{"type":"agentMessage","id":"answer","text":"B"}}}),
+        window(2000),
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kind"], "done");
+    assert_eq!(
+        events[0]["data"]["usage"],
+        json!({"model_context_window":2000})
+    );
+}
+
+#[tokio::test]
+async fn capacity_only_after_agent_message_preserves_the_120_token_snapshot() {
+    let mut b = usage_frame("current", 230, 10, 20);
+    b["params"]["tokenUsage"]["modelContextWindow"] = json!(1000);
+    let frames = vec![
+        ack(),
+        b,
+        json!({"method":"item/completed","params":{"threadId":"thread-123","turnId":"current",
+            "item":{"type":"agentMessage","id":"answer","text":"B"}}}),
+        json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":"thread-123","turnId":"current","modelContextWindow":2000}}),
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["data"]["model_context_window"], 1000);
+    assert_eq!(events[1]["kind"], "done");
+    let mut expected = events[0]["data"].clone();
+    expected["model_context_window"] = json!(2000);
+    assert_eq!(events[1]["data"]["usage"], expected);
+    assert_eq!(expected["total_tokens"], 120);
+}
 
 #[tokio::test]
 async fn native_compact_sends_the_thread_command_not_a_chat_message() {

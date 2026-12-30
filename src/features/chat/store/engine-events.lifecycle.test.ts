@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
-import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
+import { EMPTY_SESSION, bufferStreamPart, routeRun, runRouting, untrackRun } from "./stream";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
   filterInternalFrameDelta,
   flushInternalFrameDelta,
   handleEngineEvents,
+  isRunSettled,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
   settleOrphanedRuns,
@@ -329,7 +330,7 @@ describe("assistant message snapshots", () => {
       bySession: {
         [key]: {
           messages: [
-            { seq: 1, role: "assistant", text: "prior delta", ts: null, live: true },
+            { seq: 1, role: "assistant", text: "prior delta", ts: null, live: true, runId: "run-1" },
           ],
           turnStartedAt: null,
         },
@@ -420,24 +421,50 @@ describe("binding a run that outran the send result", () => {
   }
 
   afterEach(() => {
-    unregisterRunLifecycle("run-early");
-    unregisterRunLifecycle("run-late");
-    unregisterRunLifecycle("run-x");
-    unregisterRunLifecycle("run-y");
-    unregisterRunLifecycle("placeholder-1");
-    unregisterRunLifecycle("placeholder-2");
-    unregisterRunLifecycle("placeholder-a");
-    unregisterRunLifecycle("placeholder-b");
+    for (const id of [
+      "run-early",
+      "run-late",
+      "run-x",
+      "run-y",
+      "placeholder-1",
+      "placeholder-2",
+      "placeholder-a",
+      "placeholder-b",
+    ]) {
+      unregisterRunLifecycle(id);
+      runRouting.delete(id);
+      settledRuns.delete(id);
+      untrackRun(id);
+    }
   });
 
   it("rekeys a pre-registered lifecycle onto the send result's run id", async () => {
     await pending("placeholder-1");
+    routeRun("placeholder-1", "claude/sess-1");
     bindRunLifecycle("placeholder-1", "run-early", "sess-1");
+    expect(runRouting.get("placeholder-1")).toBe("claude/sess-1");
+    expect(runRouting.has("run-early")).toBe(false);
     // The capture buffer moved with the lifecycle.
     expect(filterInternalFrameDelta("run-early", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
     // The store's later bind is a no-op.
     bindRunLifecycle("placeholder-1", "run-early");
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
+  });
+
+  it("aliases an early terminal without creating a route or replacing a confirmed owner", () => {
+    const deps = fakeDeps();
+    settledRuns.set("placeholder-1", { kind: "error", sessionId: "sess-1" });
+    bindRunLifecycle("placeholder-1", "run-early");
+    expect(isRunSettled("run-early", deps)).toBe(true);
+    expect(settledRuns.get("run-early")).toBe(settledRuns.get("placeholder-1"));
+    expect(runRouting.has("run-early")).toBe(false);
+
+    routeRun("placeholder-2", "claude/sess-2");
+    routeRun("run-late", "claude/other");
+    bindRunLifecycle("placeholder-2", "run-late");
+    expect(runRouting.get("placeholder-2")).toBe("claude/sess-2");
+    expect(runRouting.get("run-late")).toBe("claude/other");
+    expect(isRunSettled("run-late", deps)).toBe(false);
   });
 
   it("waits for the ACK before binding a different id even with one candidate", async () => {
@@ -569,6 +596,82 @@ describe("binding a run that outran the send result", () => {
     // The lifecycle is gone: a late internal frame is no longer filtered.
     const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
     expect(filterInternalFrameDelta("run-x", frame)).toBe(frame);
+  });
+
+  it("settles orphaned run live rows and buffers even while a replacement run owns the session", async () => {
+    const key = "claude/shared-session";
+    const settleA = await pending("orphan-a");
+    bindRunLifecycle("orphan-a", "run-a");
+    settleA();
+    const settleB = await pending("active-b");
+    bindRunLifecycle("active-b", "run-b");
+    settleB();
+    routeRun("run-a", key);
+    routeRun("run-b", key);
+    bufferStreamPart(key, "delta", "tail-a", null, null, "run-a");
+    bufferStreamPart(key, "delta", "tail-b", null, null, "run-b");
+
+    const state = {
+      bySession: {
+        [key]: {
+          ...EMPTY_SESSION,
+          messages: [
+            { role: "assistant", text: "from-a ", live: true, runId: "run-a" },
+            { role: "assistant", text: "from-b ", live: true, runId: "run-b" },
+          ],
+          streaming: true,
+          turnStartedAt: 123,
+        },
+      },
+      openTabs: [{ engine: "claude", sessionId: "shared-session", workspacePath: workspace.path }],
+      active: { engine: "claude", sessionId: "shared-session", workspacePath: workspace.path },
+      models: {},
+      efforts: {},
+      streamingByKey: { [key]: true },
+      retryingByKey: {},
+    };
+    const deps = {
+      set: (update: (current: typeof state) => Partial<typeof state>) =>
+        Object.assign(state, update(state)),
+      get: () => state,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+
+    try {
+      settleOrphanedRuns(deps.set as never, [["run-a", key]]);
+      await Promise.resolve();
+
+      const rowsA = state.bySession[key].messages.filter((m) => m.runId === "run-a");
+      const rowB = state.bySession[key].messages.find((m) => m.runId === "run-b");
+      expect(rowsA.length).toBeGreaterThan(0);
+      expect(rowsA.every((m) => !m.live)).toBe(true);
+      expect(rowsA.map((m) => m.text).join("")).toBe("from-a tail-a");
+      expect(rowB).toMatchObject({ text: "from-b ", live: true });
+      expect(state.bySession[key].settledRunIds).toContain("run-a");
+      expect(state.bySession[key].streaming).toBe(true);
+      expect(state.streamingByKey[key]).toBe(true);
+
+      handleEngineEvents(
+        [{ runId: "run-b", sessionId: "shared-session", engine: "claude", seq: 2, kind: "done", data: { usage: null } }],
+        deps as never,
+      );
+      await Promise.resolve();
+
+      expect(state.bySession[key].messages.some((m) => m.live)).toBe(false);
+      expect(
+        state.bySession[key].messages
+          .filter((m) => m.runId === "run-b")
+          .map((m) => m.text)
+          .join(""),
+      ).toBe("from-b tail-b");
+      expect(state.bySession[key].streaming).toBe(false);
+    } finally {
+      runRouting.delete("run-b");
+      untrackRun("run-b");
+      unregisterRunLifecycle("run-b");
+    }
   });
 
   it("drains the entire buffered prefix only when the ACK confirms ownership", async () => {

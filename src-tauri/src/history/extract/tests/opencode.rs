@@ -1,8 +1,106 @@
 use super::*;
+use crate::history::extract::opencode::opencode_message_rows;
+
+#[test]
+fn opencode_tree_and_sqlite_stop_at_pdf_only_questions_or_changed_parents() {
+    use serde_json::json;
+    for sqlite in [false, true] {
+        for (pdf, parent) in [(true, Some("q2")), (true, None), (false, Some("q2"))] {
+            let scratch = crate::history::fixtures::Scratch::new();
+            let storage = scratch.0.join("storage");
+            let db = scratch.0.join("opencode.db");
+            let meta = storage.join("session/project/ses.json");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);"
+            ).unwrap();
+            let write = |path: PathBuf, data: Value| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, data.to_string()).unwrap();
+            };
+            let save = |id: &str, order: i64, mut message: Value, parts: &[Value]| {
+                message["time"] = json!({"created": order});
+                if sqlite {
+                    conn.execute(
+                        "INSERT INTO message VALUES(?1,'ses',?2,?3)",
+                        rusqlite::params![id, order, message.to_string()],
+                    )
+                    .unwrap();
+                } else {
+                    message["id"] = json!(id);
+                    write(storage.join(format!("message/ses/{id}.json")), message);
+                }
+                for (i, part) in parts.iter().enumerate() {
+                    let key = format!("{id}_{i}");
+                    if sqlite {
+                        conn.execute(
+                            "INSERT INTO part VALUES(?1,?2,?3,?4)",
+                            rusqlite::params![key, id, i, part.to_string()],
+                        )
+                        .unwrap();
+                    } else {
+                        write(storage.join(format!("part/{id}/{key}.json")), part.clone());
+                    }
+                }
+            };
+            save(
+                "q1",
+                1,
+                json!({"role":"user"}),
+                &[json!({"type":"text","text":"one"})],
+            );
+            save(
+                "A",
+                2,
+                json!({"role":"assistant","parentID":"q1"}),
+                &[
+                    json!({"type":"text","text":"first"}),
+                    json!({"type":"step-finish","tokens":{"input":10,"output":10,"cache":{"read":90}}}),
+                ],
+            );
+            if pdf {
+                save(
+                    "q2",
+                    3,
+                    json!({"role":"user"}),
+                    &[json!({"type":"file","mime":"application/pdf","url":"file:///document.pdf"})],
+                );
+            }
+            save(
+                "B",
+                4,
+                json!({"role":"assistant","parentID":parent}),
+                &[
+                    json!({"type":"tool","tool":"read","callID":"tool-b","state":{"output":"ok"}}),
+                    json!({"type":"step-finish","tokens":{"input":90,"output":20,"cache":{"read":10}}}),
+                ],
+            );
+            let path = if sqlite {
+                crate::history::opencode_db_session_path(&db, "ses")
+            } else {
+                write(meta.clone(), json!({"id":"ses"}));
+                meta
+            };
+            let rows = parse_session_file("opencode", &path, &HashSet::new())
+                .unwrap()
+                .messages;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[2].role, "tool");
+            assert_eq!(rows[2].result, Some(json!("ok")));
+            assert!(rows[2].usage.is_none());
+            let usage = rows[1].usage.as_ref().unwrap();
+            assert_eq!(usage["output_tokens"], 10, "{sqlite} {pdf} {parent:?}");
+            assert_eq!(usage["input_tokens"], 10);
+            assert_eq!(usage["cache_read_input_tokens"], 90);
+            assert_eq!(usage["total_tokens"], 110);
+            assert_eq!(usage["context_usage"]["total_tokens"], 110);
+        }
+    }
+}
 
 #[test]
 fn opencode_duration_preserves_rows_with_extreme_or_reversed_clock_values() {
-    use crate::history::extract::opencode::opencode_message_rows;
     use serde_json::json;
 
     for (created, completed, expected) in [
@@ -198,6 +296,38 @@ fn opencode_db_fixture() -> (PathBuf, PathBuf) {
 }
 
 #[test]
+fn opencode_sqlite_preserves_integer_floats_and_context_window() {
+    let (dir, db) = opencode_db_fixture();
+    let address = crate::history::opencode_db_session_path(&db, "ses_db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let first = serde_json::json!({"type":"step-finish","tokens":{
+        "input":10.0,"output":10.0,"cache":{"read":90.0},"model_context_window":1000
+    }});
+    conn.execute("INSERT INTO part VALUES('prt_035','msg_2000',3,?1)", [first.to_string()]).unwrap();
+    drop(conn);
+    let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    let usage = parsed.messages.last().unwrap().usage.as_ref().unwrap();
+    assert_eq!(usage["total_tokens"], 128);
+    assert_eq!(usage["context_usage"]["total_tokens"], 18);
+    assert_eq!(usage["model_context_window"], 1000);
+    assert_eq!(usage["cache_read_input_tokens"], 91);
+}
+
+#[test]
+fn opencode_bad_timestamps_cannot_panic_or_create_a_negative_duration() {
+    use serde_json::json;
+    for (created, completed) in [(10, 5), (i64::MIN, i64::MAX), (i64::MAX, -2)] {
+        let rows = opencode_message_rows(
+            &json!({"role":"assistant","time":{"created":created,"completed":completed}}),
+            &[json!({"type":"text","text":"answer"})],
+            ImageMode::Collect,
+        );
+        assert_eq!(fold_rows(rows).messages[0].duration_ms, None);
+    }
+}
+
+#[test]
 fn opencode_db_parse_reads_sqlite_rows() {
     let (dir, db) = opencode_db_fixture();
     let address = crate::history::opencode_db_session_path(&db, "ses_db");
@@ -229,6 +359,209 @@ fn opencode_db_parse_reads_sqlite_rows() {
     assert_eq!(summary.last_ts, Some(1_700_000_001_000));
     assert_eq!(summary.message_count, 4);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn combine_turn_usage_keeps_window_and_latest_occupancy_while_adding_counters() {
+    let usage = combine_turn_usage(
+        Some(serde_json::json!({"input_tokens": 110, "model_context_window": 128000, "context_usage": {"occupancy": 110}})),
+        Some(serde_json::json!({"input_tokens": 120, "model_context_window": 128000, "context_usage": {"occupancy": 120}})),
+    )
+    .unwrap();
+    assert_eq!(usage["model_context_window"], 128000);
+    assert_eq!(usage["context_usage"]["occupancy"], 120);
+    assert_eq!(usage["input_tokens"], 230);
+}
+
+#[test]
+fn pending_usage_precedes_usage_attached_to_the_reply() {
+    let rows = [("__usage__", 110), ("assistant", 120)]
+        .into_iter()
+        .map(|(role, total)| LineRow {
+            usage: Some(serde_json::json!({"total_tokens": total})),
+            ..LineRow::new(role, "answer".into(), None)
+        })
+        .collect();
+    let parsed = fold_rows(rows);
+    let usage = parsed.messages[0].usage.as_ref().unwrap();
+    assert_eq!(usage["total_tokens"], 230);
+    assert_eq!(usage["context_usage"]["total_tokens"], 120);
+}
+
+fn codex_reading(scope: usize, key: CodexUsageKey, output: i64, cached: i64) -> LineRow {
+    LineRow {
+        request_scope: scope,
+        codex_usage_key: Some(key),
+        usage: Some(serde_json::json!({
+            "input_tokens": 100, "cached_input_tokens": cached,
+            "output_tokens": output, "total_tokens": 100 + output
+        })),
+        ..LineRow::new("__usage__", String::new(), None)
+    }
+}
+
+#[test]
+fn codex_replaces_each_response_in_place_and_isolates_scopes() {
+    use CodexUsageKey::Response;
+    let mut a = codex_reading(1, Response("a".into()), 9, 88);
+    a.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+    let mut b = codex_reading(1, Response("b".into()), 20, 10);
+    b.role = "assistant".into();
+    b.text = "done".into();
+    b.usage.as_mut().unwrap()["model_context_window"] = Value::from(128_000);
+    let messages = fold_rows(vec![
+        a,
+        b,
+        codex_reading(1, Response("b".into()), 20, 10),
+        codex_reading(1, Response("a".into()), 10, 90),
+        codex_reading(2, Response("a".into()), 5, 0),
+        LineRow {
+            request_scope: 2,
+            ..LineRow::new("assistant", "next".into(), None)
+        },
+    ]).messages;
+    let first = messages[0].usage.as_ref().unwrap();
+    assert_eq!(first["input_tokens"], 200);
+    assert_eq!(first["cached_input_tokens"], 100);
+    assert_eq!(first["output_tokens"], 30);
+    assert_eq!(first["context_usage"]["total_tokens"], 120);
+    assert_eq!(first["model_context_window"], 128_000);
+    let next = messages[1].usage.as_ref().unwrap();
+    assert_eq!(next["total_tokens"], 105);
+    assert_eq!(next["cached_input_tokens"], 0);
+    assert!(next.get("model_context_window").is_none());
+}
+
+#[test]
+fn codex_legacy_snapshots_replace_and_ambiguous_usage_cannot_claim_cache() {
+    use CodexUsageKey::{Ambiguous, Snapshot};
+    for (key, expected) in [(Snapshot, Some(10)), (Ambiguous, None)] {
+        let mut first = codex_reading(0, Snapshot, 10, 90);
+        first.usage.as_mut().unwrap()["model_context_window"] = Value::from(64_000);
+        let messages = fold_rows(vec![
+            first,
+            LineRow::new("assistant", "done".into(), None),
+            codex_reading(0, key, 20, 10),
+        ]).messages;
+        let usage = messages[0].usage.as_ref().unwrap();
+        assert_eq!(usage["total_tokens"], 120);
+        assert_eq!(usage["model_context_window"], 64_000);
+        assert_eq!(usage.get("cached_input_tokens").and_then(Value::as_i64), expected);
+    }
+}
+
+#[test]
+fn codex_session_totals_are_never_a_response() {
+    let rows = extract_codex_line(
+        &serde_json::json!({"type":"event_msg","payload":{"type":"token_count","info":{
+            "total_token_usage":{"input_tokens":9000,"output_tokens":8000}
+        }}}),
+        ImageMode::Collect,
+    );
+    assert!(rows.is_empty());
+}
+
+fn opencode_test_rows(role: &str, parts: &[Value]) -> LineRows {
+    opencode_message_rows(
+        &serde_json::json!({"role": role}),
+        parts,
+        ImageMode::Collect,
+    )
+}
+
+fn opencode_tool_turn(first: Value, split_messages: bool) -> Value {
+    use serde_json::json;
+    let mut rows = opencode_test_rows("user", &[json!({"type":"text","text":"question"})]);
+    let mut parts = vec![
+        json!({"type":"reasoning","text":"check"}),
+        json!({"type":"tool","tool":"read"}),
+        first,
+    ];
+    if split_messages {
+        rows.extend(opencode_test_rows("assistant", &parts));
+        parts.clear();
+    }
+    parts.extend([
+        json!({"type":"text","text":"answer"}),
+        json!({"type":"step-finish","tokens":{"input":90,"cache":{"read":10},"output":20}}),
+    ]);
+    rows.extend(opencode_test_rows("assistant", &parts));
+    let mut messages = fold_rows(rows).messages;
+    let answer = messages.pop().unwrap();
+    assert_eq!(answer.role, "assistant");
+    assert_eq!(answer.text, "answer");
+    assert_eq!(messages.len(), 3);
+    assert!(messages.iter().all(|row| row.usage.is_none()));
+    answer.usage.unwrap()
+}
+
+#[test]
+fn opencode_tool_step_usage_is_included_in_final_reply_cache_rate() {
+    use serde_json::json;
+    for split in [true, false] {
+        let usage = opencode_tool_turn(
+            json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":90},"output":10}}),
+            split,
+        );
+        assert_eq!(usage["input_tokens"], 100);
+        assert_eq!(usage["cache_read_input_tokens"], 100);
+        assert_eq!(usage["output_tokens"], 30);
+        assert_eq!(usage["total_tokens"], 230);
+        assert_eq!(usage["context_usage"]["total_tokens"], 120);
+        let read = usage["cache_read_input_tokens"].as_u64().unwrap();
+        let prompt = usage["input_tokens"].as_u64().unwrap()
+            + read
+            + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+        assert_eq!(100 * read / prompt, 50);
+    }
+}
+
+#[test]
+fn opencode_incomplete_steps_suppress_only_the_aggregate_cache_reading() {
+    use serde_json::json;
+    for first in [
+        json!({"type":"step-finish","tokens":{"cache":{"read":90},"output":10}}),
+        json!({"type":"step-finish","tokens":{"input":10,"output":10}}),
+        json!({"type":"step-finish"}),
+    ] {
+        for split in [true, false] {
+            let usage = opencode_tool_turn(first.clone(), split);
+            assert!(usage.get("cache_read_input_tokens").is_none(), "{first}");
+            let known_prompt = match first.pointer("/tokens/cache/read") {
+                Some(_) => 190,
+                None if first.get("tokens").is_some() => 110,
+                None => 100,
+            };
+            assert_eq!(usage["input_tokens"], known_prompt);
+            assert_eq!(usage["context_usage"]["total_tokens"], 120);
+            assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+            assert_eq!(usage["output_tokens"], if first.get("tokens").is_some() { 30 } else { 20 });
+        }
+    }
+}
+
+#[test]
+fn opencode_usage_follows_the_last_visible_reply_and_stops_at_a_new_user() {
+    use serde_json::json;
+    let mut rows = opencode_test_rows("assistant", &[json!({"type":"text","text":"starting"})]);
+    rows.extend(opencode_test_rows("assistant", &[
+        json!({"type":"tool","tool":"read"}),
+        json!({"type":"step-finish","tokens":{"input":10,"cache":{"read":0},"output":10}}),
+    ]));
+    rows.extend(opencode_test_rows("assistant", &[json!({"type":"text","text":"done"})]));
+    rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"next"})]));
+    rows.extend(opencode_test_rows("assistant", &[json!({"type":"step-finish"})]));
+    rows.extend(opencode_test_rows("user", &[json!({"type":"text","text":"retry"})]));
+    rows.extend(opencode_test_rows("assistant", &[
+        json!({"type":"text","text":"retry done"}),
+        json!({"type":"step-finish","tokens":{"input":4,"cache":{"read":1},"output":2}}),
+    ]));
+    let messages = fold_rows(rows).messages;
+    assert_eq!(messages.len(), 6);
+    assert!(messages[0].usage.is_none());
+    assert!(messages[1].usage.is_none());
+    assert_eq!(messages[2].usage.as_ref().unwrap()["cache_read_input_tokens"], 0);
+    assert_eq!(messages[5].usage.as_ref().unwrap()["cache_read_input_tokens"], 1);
 }
 
 #[test]

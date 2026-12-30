@@ -103,11 +103,23 @@ fn step_update(
             }
         }
         "session.step.ended" => {
-            if let Some(tokens) = data.get("tokens").filter(|tokens| !tokens.is_null()) {
-                let usage = attach_v2_context(v2_usage(tokens), view, &view.context_windows);
-                view.last_usage = Some(usage.clone());
-                core.dispatch_event(state, EngineEvent::Usage(usage));
+            // Preserve each finished step as a usage boundary, even when
+            // OpenCode omits its token report. The consumer uses the empty
+            // report to mark timing/output pairs incomplete for this turn.
+            let mut usage = data
+                .get("tokens")
+                .filter(|tokens| !tokens.is_null())
+                .map(|tokens| attach_v2_context(normalize_usage(tokens), view, &view.context_windows))
+                .unwrap_or_else(|| json!({}));
+            if let Some(step) = data["stepID"].as_str().or_else(|| data["stepId"].as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                usage["usage_step_id"] = step.into();
             }
+            if usage.get("total_tokens").is_some() {
+                view.last_usage = Some(usage.clone());
+            }
+            core.dispatch_event(state, EngineEvent::Usage(usage));
         }
         "session.step.failed" => {
             if let Some(message) = extract_error_message(data) {
@@ -150,32 +162,6 @@ fn tool_update(
         crate::engine::tool_result_patch_with_id(name, Some(&result), Some(id))
     };
     core.dispatch_event(state, event);
-}
-
-pub(super) fn v2_usage(tokens: &Value) -> Value {
-    // The schema types token counts as `number`; accept integer-valued floats.
-    fn count(value: Option<&Value>) -> u64 {
-        value
-            .and_then(|value| {
-                value
-                    .as_u64()
-                    .or_else(|| value.as_f64().map(|number| number.max(0.0) as u64))
-            })
-            .unwrap_or(0)
-    }
-    let input = count(tokens.get("input"));
-    let output = count(tokens.get("output"));
-    let reasoning = count(tokens.get("reasoning"));
-    let cache_read = count(tokens.pointer("/cache/read"));
-    let cache_write = count(tokens.pointer("/cache/write"));
-    json!({
-        "input_tokens": input,
-        "output_tokens": output,
-        "reasoning_tokens": reasoning,
-        "cache_read_input_tokens": cache_read,
-        "cache_creation_input_tokens": cache_write,
-        "total_tokens": input + output + reasoning + cache_read + cache_write,
-    })
 }
 
 fn attach_v2_context(usage: Value, view: &TurnView, windows: &HashMap<String, u64>) -> Value {

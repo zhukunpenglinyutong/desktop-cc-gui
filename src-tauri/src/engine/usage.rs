@@ -1,5 +1,48 @@
 use serde_json::Value;
 
+const MAX_SAFE_TOKENS: u64 = (1_u64 << 53) - 1;
+
+pub(crate) fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&count| count <= MAX_SAFE_TOKENS)
+}
+
+/// ACP prompt bills and MiniMax exec use separate fresh/cache buckets.
+/// Preserve independent counters even when the total or one bucket is absent.
+pub(crate) fn disjoint_usage(raw: &Value) -> Option<Value> {
+    let mut usage = serde_json::Map::new();
+    for (name, aliases) in [
+        ("totalTokens", &["totalTokens"][..]),
+        ("inputTokens", &["inputTokens"][..]),
+        ("outputTokens", &["outputTokens"][..]),
+        ("cacheRead", &["cacheRead", "cacheReadTokens", "cachedReadTokens", "cache_read"][..]),
+        ("cacheWrite", &["cacheWrite", "cacheWriteTokens", "cachedWriteTokens", "cache_write"][..]),
+        ("reasoningTokens", &["reasoningTokens", "reasoningOutputTokens", "reasoning_tokens"][..]),
+    ] {
+        if let Some(n) = aliases.iter().find_map(|key| token_count(&raw[*key])) {
+            usage.insert(name.into(), n.into());
+        }
+    }
+    (!usage.is_empty()).then_some(Value::Object(usage))
+}
+
+/// Some ACP versions omit the aggregate. Never add reasoning to output
+/// again or replace an explicit (including zero) provider total.
+pub(crate) fn with_prompt_total(mut usage: Value) -> Value {
+    if let (None, Some(input), Some(output)) = (
+        usage.get("totalTokens"),
+        usage["inputTokens"].as_u64(),
+        usage["outputTokens"].as_u64(),
+    ) {
+        let total = input + output
+            + usage["cacheRead"].as_u64().unwrap_or(0)
+            + usage["cacheWrite"].as_u64().unwrap_or(0);
+        if total <= MAX_SAFE_TOKENS {
+            usage["totalTokens"] = total.into();
+        }
+    }
+    usage
+}
+
 /// Standard usage fields are positive integers, sometimes sent as strings.
 /// DSH also announces a fallback window separately via request/context.
 pub(super) fn attach_context_window(usage: Value, fallback: Option<i64>) -> Value {

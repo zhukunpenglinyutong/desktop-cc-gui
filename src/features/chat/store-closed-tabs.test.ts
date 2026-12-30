@@ -25,10 +25,12 @@ describe("closing a CodeBuddy tab", () => {
 describe("closed history budget after asynchronous updates", () => {
   const engine = "codex";
   const sessionId = "cache-native";
-  const runId = "cache-run";
   const key = sessionKey(engine, sessionId, WS);
-  const event = { engine, sessionId, runId };
-  const done = { ...event, seq: 1, kind: "done" as const, data: { usage: null } };
+  // The listener retains terminal tombstones even after the detailed cache
+  // is cleared. Independent launches need independent ids, as on the host.
+  let runId: string;
+  let event: { engine: string; sessionId: string; runId: string };
+  let done: typeof event & { seq: number; kind: "done"; data: { usage: null } };
   // One tool result exceeds the entire closed-tab budget.
   const largeRow = { seq: 1, role: "tool", text: "", result: "x".repeat(8_000_000), ts: null };
   let emit: Parameters<typeof listenEngineEvents>[0];
@@ -38,7 +40,12 @@ describe("closed history budget after asynchronous updates", () => {
     await useChatStore.getState().init();
     emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
   });
-  beforeEach(resetStore);
+  beforeEach(({ task }) => {
+    resetStore();
+    runId = `cache-run-${task.id}`;
+    event = { engine, sessionId, runId };
+    done = { ...event, seq: 1, kind: "done", data: { usage: null } };
+  });
   afterEach(() => {
     runRouting.delete(runId);
     untrackRun(runId);

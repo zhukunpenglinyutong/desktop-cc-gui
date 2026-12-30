@@ -1,6 +1,8 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
 
 export interface ToolMessageInput {
+  runId?: string;
+  runPhase?: number;
   text: string;
   path?: string | null;
   todos?: TodosPayload | null;
@@ -12,6 +14,12 @@ export interface ToolMessageInput {
    *  rather than on the tool name, which collides across parallel calls of
    *  the same tool (four `TaskCreate` in one batch all share a name). */
   toolCallId?: string | null;
+}
+
+// A transcript can supply a call id without a runtime run id. The original
+// phase may match it, but a reopen must never patch an earlier phase.
+export function matchesToolOwner(row: Message, runId?: string, runPhase = 0): boolean {
+  return (!runId || !row.runId || row.runId === runId) && (row.runPhase ?? 0) === runPhase;
 }
 
 /** One batch only. Keep positions, never the array itself: the caller can
@@ -26,7 +34,10 @@ export class ToolPatchIndex {
   private hasResults = false;
   private unscanned: number;
 
-  constructor(tools: readonly ToolMessageInput[], messages: readonly Message[], ordered: number) {
+  constructor(
+    tools: readonly ToolMessageInput[], messages: readonly Message[], ordered: number,
+    private readonly runId?: string, private readonly runPhase = 0,
+  ) {
     for (const tool of tools) {
       if (!tool.patch) continue;
       if (tool.toolCallId) this.callRows.set(tool.toolCallId, -1);
@@ -64,10 +75,12 @@ export class ToolPatchIndex {
       this.indexSeq(seq, index);
     }
     this.lastSeq = seq;
-    if (message.role !== "tool") return;
+    if (message.role !== "tool" || !matchesToolOwner(message, this.runId, this.runPhase)) return;
     if (this.hasResults) this.toolIndices.push(index);
-    if (message.toolCallId && this.callRows.has(message.toolCallId)) this.callRows.set(message.toolCallId, index);
-    if (message.args == null) this.emptyTools.get(message.text)?.indices.push(index);
+    if (this.callRows.size && message.toolCallId && this.callRows.has(message.toolCallId)) {
+      this.callRows.set(message.toolCallId, index);
+    }
+    if (this.emptyTools.size && message.args == null) this.emptyTools.get(message.text)?.indices.push(index);
   }
 
   targets(messages: readonly Message[], tool: ToolMessageInput): readonly number[] | undefined {
@@ -85,7 +98,8 @@ export class ToolPatchIndex {
       while (this.unscanned && this.callRows.get(tool.toolCallId) === -1) {
         const index = --this.unscanned;
         const row = messages[index];
-        if (row.role === "tool" && row.toolCallId && this.callRows.get(row.toolCallId) === -1) {
+        if (row.role === "tool" && row.toolCallId && this.callRows.get(row.toolCallId) === -1 &&
+            matchesToolOwner(row, this.runId, this.runPhase)) {
           this.callRows.set(row.toolCallId, index);
         }
       }

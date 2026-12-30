@@ -72,13 +72,16 @@ fn part_delta(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, prope
     if delta.is_empty() {
         return;
     }
-    view.saw_content = true;
-    match view.part_types.get(&key).map(String::as_str) {
-        Some("reasoning") => core.dispatch_event(state, EngineEvent::Thinking(delta.to_string())),
+    let event = match view.part_types.get(&key).map(String::as_str) {
+        // Tool state is projected by handle_tool_part, never as reply text.
+        Some("tool") => return,
+        Some("reasoning") => EngineEvent::Thinking(delta.to_string()),
         // Unknown parts default to text: part.updated normally lands
         // before the first delta, and text is the common case.
-        _ => core.dispatch_event(state, EngineEvent::Delta(delta.to_string())),
-    }
+        _ => EngineEvent::Delta(delta.to_string()),
+    };
+    view.saw_content = true;
+    core.dispatch_event(state, event);
 }
 
 fn assistant_message(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, info: &Value) {
@@ -86,10 +89,35 @@ fn assistant_message(core: &TurnCore, state: &mut TurnState, view: &mut TurnView
         return;
     }
     // Finished assistant messages carry the authoritative token usage.
-    if let Some(tokens) = info.get("tokens").filter(|t| !t.is_null()) {
-        let usage = attach_context_window(tokens.clone(), info, &view.context_windows);
-        view.last_usage = Some(usage.clone());
-        core.dispatch_event(state, EngineEvent::Usage(usage));
+    // A finished v1 step may lack counters. Emit that boundary once
+    // unless we already received the message's measured snapshot.
+    let message_id = info.get("id").and_then(Value::as_str).filter(|id| !id.is_empty());
+    let finished = info["time"]["completed"].is_number() || info["finish"].is_string();
+    let known = message_id.is_some_and(|id| view.usage_message_snapshots.contains_key(id));
+    let tokens = &info["tokens"];
+    if tokens.is_object() || (finished && !known) {
+        let mut usage =
+            attach_context_window(normalize_usage(tokens), info, &view.context_windows);
+        if let Some(id) = message_id {
+            if let Some(object) = usage.as_object_mut() {
+                object.insert("usage_step_id".to_string(), Value::from(id));
+            }
+        }
+        let should_emit = message_id.is_none_or(|id| {
+            if view.usage_message_snapshots.get(id) == Some(&usage) {
+                false
+            } else {
+                view.usage_message_snapshots
+                    .insert(id.to_string(), usage.clone());
+                true
+            }
+        });
+        if should_emit {
+            if usage.get("total_tokens").is_some() {
+                view.last_usage = Some(usage.clone());
+            }
+            core.dispatch_event(state, EngineEvent::Usage(usage));
+        }
     }
     // A model/API error embedded in the assistant message fails the
     // turn when nothing else recovers it.

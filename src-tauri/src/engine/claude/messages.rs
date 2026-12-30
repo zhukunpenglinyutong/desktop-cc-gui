@@ -36,14 +36,15 @@ impl ClaudeEngine {
                 .get("compactMetadata")
                 .and_then(|m| m.get("postTokens").or_else(|| m.get("post_tokens")))
                 .and_then(Value::as_i64)
+                .filter(|n| *n >= 0)
             {
                 if let Ok(mut lock) = self.compact_post_tokens.lock() {
                     *lock = Some(post_tokens);
                 }
-                let usage_obj = serde_json::json!({
+                let usage_obj = serde_json::json!({ "context_usage": {
                     "input_tokens": post_tokens,
                     "total_tokens": post_tokens,
-                });
+                }});
                 out.push(EngineEvent::Usage(usage_obj));
             }
         }
@@ -216,6 +217,11 @@ impl ClaudeEngine {
             .map(str::trim)
             .filter(|text| !text.is_empty());
         if is_error || subtype.starts_with("error") {
+            // Error carries only a diagnostic. Publish the bill first while
+            // the reader still owns this response's generation window.
+            if let Some(usage) = usage.filter(Value::is_object) {
+                out.push(EngineEvent::Usage(usage));
+            }
             out.push(EngineEvent::Error(
                 localized_result.unwrap_or("claude turn failed").to_string(),
             ));

@@ -127,7 +127,9 @@ fn project_event(
     match event_type {
         // Response stream opens: reader.rs starts the genMs window here so
         // TTFT and tool-argument decoding are counted, not just text deltas.
-        "message_start" => out.push(EngineEvent::Generation { active: true }),
+        "message_start" if value["message"]["role"].as_str().is_none_or(|role| role == "assistant") => {
+            out.push(EngineEvent::Generation { active: true });
+        }
         "session" => {
             push_session_id(value, "id", out);
         }
@@ -313,15 +315,20 @@ fn message_end(value: &Value, out: &mut Vec<EngineEvent>, sidecar: Option<&std::
             effort: reported_effort,
         });
     }
-    if let Some(usage) = value
-        .get("message")
-        .and_then(|m| m.get("usage"))
-        .filter(|u| !u.is_null())
-    {
-        out.push(EngineEvent::Usage(attach_context_window(
-            usage.clone(),
-            None,
-        )));
+    let role = value["message"]["role"].as_str();
+    let raw = &value["message"]["usage"];
+    if role == Some("assistant") || (role.is_none() && raw.is_object()) {
+        // A missing bill still ends the response before any tool wait.
+        // The empty boundary prevents a later step from inheriting its span.
+        let mut usage = if raw.is_object() {
+            attach_context_window(raw.clone(), None)
+        } else {
+            serde_json::json!({})
+        };
+        if let Some(id) = response_id.filter(|id| !id.trim().is_empty()) {
+            usage["usage_step_id"] = id.into();
+        }
+        out.push(EngineEvent::Usage(usage));
     }
     // A failed model call can still retry. Only a terminal agent_end
     // (or process EOF) decides the run's outcome.

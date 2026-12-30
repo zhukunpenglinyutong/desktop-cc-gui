@@ -5,6 +5,8 @@ fn stream_message_boundaries_open_and_close_the_generation_window() {
     let engine = ClaudeEngine::new();
     let start = serde_json::json!({
         "type": "stream_event",
+        // The CLI's pre-stream wait is not part of the decode window.
+        "ttft_ms": 5000,
         "event": { "type": "message_start", "message": { "id": "msg_1" } }
     })
     .to_string();

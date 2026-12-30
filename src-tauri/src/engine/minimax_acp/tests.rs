@@ -1,6 +1,9 @@
 use super::config::{mode_id, permission_config_value, resolve_model_value, rpc_code, rpc_error};
 use super::*;
-use crate::engine::acp_turn::tests::{self as acp_tests, test_core};
+use crate::engine::acp_turn::{
+    tests::{self as acp_tests, test_core},
+    usage_update,
+};
 fn modes_result(modes: Value) -> Value {
     json!({ "sessionId": "mvs_a", "modes": { "availableModes": modes } })
 }
@@ -223,6 +226,47 @@ fn rpc_error_recovery_keeps_code_and_message() {
     assert_eq!(error.message, "Method not found");
     assert_eq!(rpc_code(raw), Some(-32601));
     assert_eq!(rpc_code("rpc timed out"), None);
+}
+
+#[test]
+fn invalid_cache_and_unsafe_totals_do_not_mask_measured_output() {
+    let usage = prompt_usage(&json!({"_meta":{
+        "outputTokens":30, "cacheRead":u64::MAX, "totalTokens":1_u64 << 53
+    }}))
+    .unwrap();
+    assert_eq!(usage, json!({"outputTokens":30}));
+    let usage = prompt_usage(&json!({"_meta":{
+        "inputTokens":(1_u64 << 53) - 1, "outputTokens":30
+    }}))
+    .unwrap();
+    assert!(usage.get("totalTokens").is_none());
+    assert_eq!(usage["outputTokens"], 30);
+}
+
+#[test]
+fn usage_and_updates_project_onto_frontend_keys() {
+    let usage =
+        prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } })).unwrap();
+    assert_eq!(usage["totalTokens"], json!(15));
+    assert_eq!(
+        usage_update(
+            &json!({"update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}})
+        )
+        .unwrap()["model_context_window"],
+        json!(200000)
+    );
+    assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
+    assert!(prompt_usage(&json!({})).is_none());
+    let partial = prompt_usage(&json!({"_meta":{"outputTokens": 7}})).unwrap();
+    assert_eq!(partial["outputTokens"], 7);
+    assert!(partial.get("totalTokens").is_none());
+    let cached = prompt_usage(&json!({"_meta":{
+        "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
+    }}))
+    .unwrap();
+    assert_eq!(cached["totalTokens"], 120);
+    assert_eq!(cached["cacheRead"], 50);
+    assert_eq!(cached["cacheWrite"], 10);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 import { sessionKey, type ActiveSession } from "./persistence";
 import { patchSession } from "./stream";
-import { mergeUsage, parseUsage } from "../usage";
+import { historyOccupancy, parseUsage } from "../usage";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { SendPrompt } from "./message-send";
@@ -98,11 +98,14 @@ export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt
     await completionPromise;
     // After compaction turn finishes, wait briefly for engine to persist session file,
     // then refresh session usage snapshot.
+    const settled = get().bySession[targetKey];
     await new Promise((r) => setTimeout(r, 400));
     // The originating tab may now be closed. Never switch the target
     // to the foreground or clear a newer turn's indicator.
     try {
-      await get().refreshSessionUsage(targetKey);
+      if (settled && !settled.streaming && get().bySession[targetKey] === settled) {
+        await get().refreshSessionUsage(targetKey);
+      }
     } finally {
       clearOwnMarker();
     }
@@ -123,7 +126,10 @@ export function createRefreshSessionUsage({ get, set, loadHistoryPage }: Messagi
     const sessionId = targetTab?.sessionId ?? targetKey.slice(slashIdx + 1);
     if (targetKey.startsWith("new:") || slashIdx < 1 || !engine || !sessionId) return;
     const before = get().bySession[targetKey];
-    if (!before) return;
+    if (!before || get().archivedSessionKeys[targetKey]) return;
+    // A replacement entry can have exactly the same reading (including
+    // null). Recheck ownership before retries and after each awaited load.
+    const ownsRead = () => get().bySession[targetKey] === before && !get().archivedSessionKeys[targetKey];
     const beforeTotal = parseUsage(before.usage)?.total ?? null;
 
     try {
@@ -135,27 +141,16 @@ export function createRefreshSessionUsage({ get, set, loadHistoryPage }: Messagi
       // refresh; patching it back would resurrect the stale totals and drop
       // the live context window.
       //
-      // "Newer" is decided by object identity, not by comparing totals: a
-      // claude result line carries the turn's *summed* billing (every
-      // request of the turn added up), so the settled value is always
-      // larger than the file's occupancy snapshot. A magnitude test would
-      // therefore read every claude re-read as stale and leave the meter
-      // parked on the sum, far past the window it is measured against.
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let attempt = 0; attempt < 3 && ownsRead(); attempt += 1) {
         const page = await loadHistoryPage(
           engine,
           sessionId,
-          targetTab?.workspacePath ?? "",
+          targetTab?.workspacePath ?? before.historySource?.workspacePath ?? "",
           100,
         );
-        const latestUsage =
-          page.messages.findLast((m) => m.usage)?.usage ?? page.latestUsage ?? null;
+        if (!ownsRead()) return;
+        const latestUsage = historyOccupancy(page.messages, page.latestUsage, before.usage);
         if (!latestUsage) return;
-        const current = get().bySession[targetKey]?.usage;
-        // A report that landed while this read was in flight replaced the
-        // usage object; anything else left it untouched (patches spread the
-        // session and pass `usage` through by reference).
-        if (current !== before.usage) return;
         const latestTotal = parseUsage(latestUsage)?.total ?? null;
         if (beforeTotal !== null && latestTotal === beforeTotal && attempt < 2) {
           const wait = Promise.withResolvers<void>();
@@ -163,12 +158,7 @@ export function createRefreshSessionUsage({ get, set, loadHistoryPage }: Messagi
           await wait.promise;
           continue;
         }
-        // The transcript carries the API's per-message usage and no window;
-        // only the live result line reports one. Keep the window already
-        // known for this session so the gauge holds its scale.
-        patchSession(set, targetKey, {
-          usage: mergeUsage(latestUsage, current),
-        });
+        patchSession(set, targetKey, { usage: latestUsage });
         return;
       }
     } catch (error) {

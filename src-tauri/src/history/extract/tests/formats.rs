@@ -133,13 +133,13 @@ fn minimax_lines_project_roles_parts_usage_and_images() {
     );
     assert_eq!(
         rows.iter().map(|r| r.role.as_str()).collect::<Vec<_>>(),
-        ["thinking", "assistant", "tool", "__usage__"]
+        ["thinking", "assistant", "tool"]
     );
     assert_eq!(rows[1].text, "答案是 42");
     assert_eq!(rows[1].model.as_deref(), Some("minimax/MiniMax-M2.7"));
     assert_eq!(rows[2].text, "read_file");
     assert_eq!(rows[2].tool_call_id.as_deref(), Some("call-9"));
-    assert_eq!(rows[3].usage.as_ref().unwrap()["total_tokens"], 15);
+    assert_eq!(rows[1].usage.as_ref().unwrap()["total_tokens"], 15);
 
     let rows = extract_line_messages(
         "minimax",

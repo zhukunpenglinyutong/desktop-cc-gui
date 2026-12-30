@@ -3,19 +3,54 @@ use super::{
     ImageMode, LineRow, LineRows, RowImages, Value,
 };
 
-/// Codex token_count `info` → occupancy + the window the CLI actually used.
-/// last_token_usage is this request; total_token_usage is session-billed
-/// cumulative and must not fill the context bar.
+/// Codex prompt input includes cached tokens, and reasoning is included
+/// in output. Use the same buckets for records and token_count echoes.
+pub(super) fn response_usage(raw: &Value) -> Option<Value> {
+    let mut usage = serde_json::Map::new();
+    for field in [
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+    ] {
+        if let Some(n) = super::usage_counter(&raw[field]) {
+            usage.insert(field.into(), Value::from(n));
+        }
+    }
+    let mut usage = Value::Object(usage);
+    // Rollout records and token_count echoes can use different spellings.
+    // Fold one counter per response before summing separate responses.
+    if let Some(n) = super::usage_counter(&raw["reasoning_output_tokens"])
+        .or_else(|| super::usage_counter(&raw["reasoning_tokens"]))
+    {
+        usage["reasoning_output_tokens"] = n.into();
+    }
+    if !crate::engine::codex_usage::has_response_counters(&usage) {
+        return None;
+    }
+    if usage["total_tokens"].is_null() {
+        if let (Some(input), Some(output)) = (
+            usage["input_tokens"].as_u64(),
+            usage["output_tokens"].as_u64(),
+        ) {
+            if input + output <= super::MAX_SAFE_COUNTER {
+                usage["total_tokens"] = Value::from(input + output);
+            }
+        }
+    }
+    if let Some(window) = super::valid_context_window(raw) {
+        usage["model_context_window"] = window;
+    }
+    Some(usage)
+}
+
+/// Cumulative totals are replay evidence only; never fill the context bar.
 fn usage_from_codex_token_info(info: Option<&Value>) -> Option<Value> {
     let info = info?;
-    let mut usage = info
-        .get("last_token_usage")
-        .or_else(|| info.get("total_token_usage"))?
-        .clone();
-    if let Some(window) = info.get("model_context_window") {
-        if let Some(obj) = usage.as_object_mut() {
-            obj.insert("model_context_window".to_string(), window.clone());
-        }
+    let mut usage = response_usage(info.get("last_token_usage")?)?;
+    if let Some(window) = super::valid_context_window(info) {
+        usage["model_context_window"] = window;
     }
     Some(usage)
 }

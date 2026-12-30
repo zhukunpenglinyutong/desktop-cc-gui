@@ -11,8 +11,8 @@ use super::pi_family::omp_acp;
 use super::qoder_session::{
     acp_terminal_message, answer_agent_request, finish_acp_turn, initialize_params,
     jsonrpc_result_response, project_session_update, prompt_blocks, spawn_piped_acp, teardown,
-    usage_update, AcpLine, AcpProcess, AcpTurnView, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
-    SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
+    AcpLine, AcpProcess, AcpTurnView, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT, SESSION_NEW_TIMEOUT,
+    SESSION_RESUME_TIMEOUT,
 };
 use super::{
     grok_acp, kimi_acp, minimax_acp, BuiltCommand, EngineEvent, SendRequest, TurnCore, TurnState,
@@ -146,6 +146,18 @@ enum ChatDriver {
     MiniMax,
 }
 
+/// Both Kimi and MiniMax report current occupancy, never cumulative spend,
+/// in ACP usage_update. Keep the window visible to older gauge consumers.
+pub(super) fn usage_update(params: &Value) -> Option<Value> {
+    let context = super::qoder_session::usage_update(params)?;
+    super::usage::token_count(&context["input_tokens"])?;
+    let size = super::usage::token_count(&context["model_context_window"]).filter(|&n| n > 0)?;
+    Some(json!({
+        "model_context_window": size,
+        "context_usage": context
+    }))
+}
+
 impl ChatDriver {
     async fn attach(
         self,
@@ -258,13 +270,7 @@ impl ChatDriver {
         let mut view = AcpTurnView::default();
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
-                if self != Self::Grok {
-                    if let Some(usage) = usage_update(params) {
-                        view.last_usage = Some(usage.clone());
-                        core.dispatch_event(state, EngineEvent::Usage(usage));
-                    }
-                }
-                project_session_update(core, state, &mut view, params);
+                self.session_update(core, state, &mut view, params);
                 None
             }
             // Returning None parks the question. Only its registry answer
@@ -296,36 +302,53 @@ impl ChatDriver {
                 &mut router,
             )
             .await?;
-        if let Some(usage) = self.prompt_usage(&result) {
-            core.dispatch_event(state, EngineEvent::Usage(usage.clone()));
-            view.last_usage = Some(usage);
-        }
-        Ok(view.last_usage)
+        Ok(self.prompt_result(core, state, view, &result))
     }
 
-    /// MiniMax may report only usage_update. Grok/Kimi also include cache
-    /// reads in _meta; the frontend names those tokens cacheRead.
-    fn prompt_usage(self, result: &Value) -> Option<Value> {
-        let meta = result.get("_meta")?;
-        let input = meta["inputTokens"].as_u64();
-        let output = meta["outputTokens"].as_u64();
-        let total = match meta["totalTokens"].as_u64() {
-            Some(n) => n,
-            None => input? + output?,
-        };
-        let mut usage = json!({ "totalTokens": total });
-        if let Some(n) = input {
-            usage["inputTokens"] = json!(n);
-        }
-        if let Some(n) = output {
-            usage["outputTokens"] = json!(n);
-        }
-        if self != Self::MiniMax {
-            if let Some(n) = meta["cachedReadTokens"].as_u64() {
-                usage["cacheRead"] = json!(n);
+    fn session_update(
+        self,
+        core: &TurnCore,
+        state: &mut TurnState,
+        view: &mut AcpTurnView,
+        params: &Value,
+    ) {
+        if matches!(self, Self::Kimi | Self::MiniMax) {
+            if let Some(usage) = usage_update(params) {
+                // Dispatch immediately: this report can carry the measured
+                // generation span even if the output count arrives in _meta.
+                view.last_usage = Some(usage.clone());
+                core.dispatch_event(state, EngineEvent::Usage(usage));
+                return;
             }
         }
-        Some(usage)
+        project_session_update(core, state, view, params);
+    }
+
+    fn prompt_result(
+        self,
+        core: &TurnCore,
+        state: &mut TurnState,
+        view: AcpTurnView,
+        result: &Value,
+    ) -> Option<Value> {
+        let Some(mut bill) = self.prompt_usage(result) else {
+            return view.last_usage;
+        };
+        if let Some(context) = view.last_usage {
+            bill["context_usage"] = context["context_usage"].clone();
+            bill["model_context_window"] = context["model_context_window"].clone();
+        }
+        // Emit the bill once. finish_acp_turn echoes the same report in done.
+        core.dispatch_event(state, EngineEvent::Usage(bill.clone()));
+        Some(bill)
+    }
+
+    fn prompt_usage(self, result: &Value) -> Option<Value> {
+        // Only MiniMax also uses the bare exec names (input/output/total).
+        if self == Self::MiniMax {
+            return minimax_acp::prompt_usage(result);
+        }
+        super::usage::disjoint_usage(result.get("_meta")?).map(super::usage::with_prompt_total)
     }
 }
 

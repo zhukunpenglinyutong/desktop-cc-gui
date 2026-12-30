@@ -116,6 +116,9 @@ async function setupComputerUse() {
 
 it.each(["press", "finish", "orphan"])("keeps Esc operational when refreshEngines observes an archive - %s", async (mode) => {
   const { esc, item } = await setupComputerUse();
+  // Terminal tombstones outlive a test's session. Give each launch its own id.
+  const archiveRunId = `run-1-${mode}`;
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: archiveRunId, sessionId: "r1" });
   const slow = Promise.withResolvers<EngineInfo[]>();
   vi.mocked(ipc.listSessions).mockResolvedValueOnce([]);
   vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([item]);
@@ -124,30 +127,31 @@ it.each(["press", "finish", "orphan"])("keeps Esc operational when refreshEngine
 
   await get().send("fake task", [], { computerUse: true });
   expect(ipc.computerUseSetActive).toHaveBeenCalledWith(true);
-  expect(runRouting.get("run-1")).toBe("omp/r1");
+  expect(runRouting.get(archiveRunId)).toBe("omp/r1");
   slow.resolve(get().engines);
   await scan;
-  expect(runRouting.get("run-1")).toBe("omp/r1");
+  expect(runRouting.get(archiveRunId)).toBe("omp/r1");
 
   expect(get().bySession["omp/r1"]).toBeUndefined();
   if (mode === "orphan") {
-    settleOrphanedRuns(set, [["run-1", "omp/r1"]]);
+    settleOrphanedRuns(set, [[archiveRunId, "omp/r1"]]);
     expect(ipc.computerUseSetActive).toHaveBeenLastCalledWith(false);
     return;
   }
   if (mode === "finish") {
     const receive = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
-    receive([{ runId: "run-1", engine: "omp", sessionId: "r1", seq: 1, kind: "done", data: { usage: null } }]);
+    receive([{ runId: archiveRunId, engine: "omp", sessionId: "r1", seq: 1, kind: "done", data: { usage: null } }]);
     expect(ipc.computerUseSetActive).toHaveBeenLastCalledWith(false);
+    expect(get().bySession["omp/r1"]).toBeUndefined();
     return;
   }
 
   esc();
   await Promise.resolve();
-  expect(ipc.interruptSession).toHaveBeenCalledWith("run-1");
+  expect(ipc.interruptSession).toHaveBeenCalledWith(archiveRunId);
 });
 
-it("retains the actual id if an archive arrives before a legacy send acknowledgement", async () => {
+it.each(["requested", "changed"])("retains the %s id on Esc after archive before ACK", async mode => {
   const { esc, item } = await setupComputerUse();
   const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
   vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
@@ -155,12 +159,15 @@ it("retains the actual id if an archive arrives before a legacy send acknowledge
   await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
   vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([item]);
   await get().refreshSessions();
-  launch.resolve({ runId: "legacy", sessionId: null });
+  const runId = mode === "requested" ? vi.mocked(ipc.sendMessage).mock.calls[0][0].runId! : "archive-legacy";
+  launch.resolve({ runId, sessionId: null });
   await sending;
-  expect(runRouting.get("legacy")).toBe("omp/r1");
+  expect(runRouting.get(runId)).toBe("omp/r1");
   esc();
   await vi.waitFor(() => expect(ipc.computerUseSetActive).toHaveBeenLastCalledWith(false));
-  expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith("legacy");
+  expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(runId);
+  expect(runRouting.has(runId)).toBe(false);
+  expect(get().bySession["omp/r1"]).toBeUndefined();
 });
 
 it("keeps Esc for a second local run and never interrupts another client's run", async () => {

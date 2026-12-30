@@ -1,3 +1,4 @@
+import { codexProviderError } from "@/lib/errors";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
@@ -10,7 +11,10 @@ import {
   recordTerminal,
   runRouting,
   settledRuns,
-  untrackRun,
+  retireRunRoute,
+  setSessionFlag,
+  settleLiveRowsForRun,
+  drainPendingRun,
 } from "./stream";
 import { moveComposerState } from "./attachments";
 import { movePendingPlanReviews } from "./plan-review";
@@ -24,6 +28,18 @@ import type { ChatStore } from "./types";
 import type { SendResult } from "@/lib/ipc";
 import type { PreparedTurn, RegisteredLaunch } from "./message-send";
 import { adoptPendingTab, adoptPendingTabs, matchesPendingTab, migrateSessionDraft } from "./session-adoption";
+import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
+
+/** No terminal event remains under a failed or already settled provisional id. */
+export function settleProvisionalOutput({ context: { get, set, events } }: PreparedTurn, key: string, runId: string) {
+  const owner = get().bySession[key];
+  if (owner) {
+    const phase = events.runDisplayPhase(runId);
+    const messages = settleLiveRowsForRun(drainPendingRun(owner, key, runId, phase), runId, phase);
+    if (messages !== owner.messages) patchSession(set, key, { messages });
+  }
+  events.dropRunUsage(runId);
+}
 
 function bindAcknowledgement(
   turn: PreparedTurn,
@@ -43,40 +59,58 @@ function bindAcknowledgement(
   }
   // Rekey the pre-registered lifecycle to the real run id (a no-op when an
   // early event already bound it) and adopt the native session id.
+  const { replayDeps } = turn.context;
+  const ownerKey = runRouting.get(hookRunId);
+  const confirmedKey = runRouting.get(result.runId);
+  const changedId = result.runId !== hookRunId;
+  const computerUse = changedId && ownerKey && ownsComputerUse(get().bySession[ownerKey], hookRunId);
+  if (changedId && confirmedKey !== undefined && confirmedKey !== ownerKey) {
+    throw new Error("CCGUI_FOLLOWUP_CHANGED");
+  }
   events.bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
-  settleLaunch(result.sessionId ?? tab.sessionId);
-  // Older backends choose their own id. Retire the provisional route.
-  if (result.runId !== hookRunId) {
-    const ownerKey = runRouting.get(hookRunId);
-    if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
+  const settled = events.isRunSettled(result.runId, replayDeps);
+  pendingSend.runId = result.runId;
+  if (changedId) {
+    if (ownerKey && !settled && !pendingSend.cancelled) {
+      events.migrateRunOutput(hookRunId, result.runId, ownerKey, replayDeps);
+    } else if (ownerKey) {
+      settleProvisionalOutput(turn, ownerKey, hookRunId);
+    }
+    events.rememberSettledRunTombstone(hookRunId, replayDeps);
+    retireRunRoute(hookRunId);
+  }
+  if (ownerKey && !settled && !pendingSend.cancelled) {
+    const destination = ownerKey === turn.key && result.sessionId && !tab.sessionId
+      ? sessionKey(turn.engine, result.sessionId, tab.workspacePath) : ownerKey;
+    events.beginRunIdentity(result.runId, destination);
+    if (destination !== confirmedKey) {
+      void events.reapOrphanedRuns(set, routeRun(result.runId, destination));
+    }
+  }
+  if (computerUse && ownerKey) {
+    if (settled) releaseComputerUseIfIdle(get());
+    else if (get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
       patchSession(set, ownerKey, { computerUseRunId: result.runId });
     }
-    runRouting.delete(hookRunId);
-    untrackRun(hookRunId);
   }
-  // 宿主能力（插件轮次）靠这个钩子在 spawn 成功后拿到轮次身份；
-  // 聊天发送不传，行为不变。
-  pendingSend.runId = result.runId;
+  settleLaunch(result.sessionId ?? tab.sessionId);
   options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
+  return { ownerKey, confirmedKey, settled, changedId };
 }
 
-function resolveReceipt(turn: PreparedTurn, result: SendResult) {
+function resolveReceipt(turn: PreparedTurn, result: SendResult, { confirmedKey, settled }: ReturnType<typeof bindAcknowledgement>) {
   const { context: { get, pendingSends }, tab, key, engine, pendingSend } = turn;
   // A whole turn can finish while invoke is still pending. Its session
   // event has then moved the state and done has removed the routing entry.
   const terminal = settledRuns.get(result.runId);
-  const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
+  const knownKey = confirmedKey ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
     (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
   );
-  const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
-  // A closed first turn can settle and be evicted before invoke returns.
-  // Its pending key is reusable. Retarget the old follow-up route, but
-  // never move a replacement tab, its draft or its running turn.
   const evictedPending = terminal?.evictedKey === key && !tab.sessionId;
   if (evictedPending && result.sessionId) {
     terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
   }
-  if (terminal && pendingSends.get(key) !== pendingSend) return null;
+  if (settled && !pendingSend.cancelled && pendingSends.get(key) !== pendingSend) return null;
   if (evictedPending && get().openTabs.some(t =>
     sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return null;
@@ -200,11 +234,11 @@ function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string)
   const { context: { events, set, get } } = turn;
   events.finishRunLifecycle(runId, "cancelled");
   if (!settledRuns.has(runId)) recordTerminal(runId, "error");
-  if (liveKey !== undefined) {
+  if (liveKey !== undefined && get().bySession[liveKey]?.interrupted) {
     patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], runId) });
   }
-  runRouting.delete(runId);
-  untrackRun(runId);
+  events.rememberSettledRunTombstone(runId, turn.context.replayDeps);
+  retireRunRoute(runId);
   events.dropRunUsage(runId);
   // A replacement may already own the same native session. Only the
   // immutable run id belongs to this late acknowledgement.
@@ -228,8 +262,8 @@ export function acceptLaunch(
   pendingSwitch: ChatStore["pendingRuntimeSwitch"],
   switchEvent: RuntimeSwitchEvent | null,
 ): boolean | "interrupt" {
-  bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
-  const ownership = resolveReceipt(turn, result);
+  const binding = bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
+  const ownership = resolveReceipt(turn, result, binding);
   if (!ownership) return false;
   if (lostPendingTab(turn)) return retireCancelledRun(turn, result.runId);
 
@@ -240,17 +274,15 @@ export function acceptLaunch(
   // was announced, the pending key is free for a new tab, draft and send.
   const alreadyAdopted = knownKey && knownKey !== key && get().createdSessionKeys[knownKey];
   if (result.sessionId && !tab.sessionId && !alreadyAdopted
+      && (!binding.ownerKey || binding.ownerKey === key)
+      && (!pendingSend.cancelled || get().bySession[key]?.interrupted)
       && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
     adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending);
-  } else if (!runRouting.has(result.runId) && !settled &&
-      (get().bySession[key] || (tab.sessionId && turn.options?.computerUse && !pendingSend.cancelled))) {
-    // The engine can announce its session id while the invoke is in
-    // flight; onSession rekeys the run to the native key then, and
-    // routing it back to the pre-send key would strand the live turn
-    // there while the tab renders the native key. Only an existing native
-    // session can lose its tab to an archive and still need the new id for
-    // Esc. Never resurrect a missing pending key after migration.
-    void events.reapOrphanedRuns(set, routeRun(result.runId, key));
+  }
+  // A cancelled launch must be marked terminal before replay can reopen it.
+  if (pendingSend.cancelled) {
+    events.rememberSettledRunTombstone(result.runId, replayDeps);
+    if (!settledRuns.has(result.runId)) recordTerminal(result.runId, "error");
   }
   events.replayBufferedEngineEvents(result.runId, replayDeps);
   // Stop can precede native spawn while invoke is still in flight; retry
@@ -262,6 +294,27 @@ export function acceptLaunch(
       : key);
   if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
     return retireCancelledRun(turn, result.runId, liveKey);
+  }
+  // A terminal received before a legacy ACK saw the provisional route as
+  // concurrent. Release the queue only after the final real owner has left.
+  const settledKey = get().bySession[liveKey] ? liveKey : binding.ownerKey;
+  if (binding.changedId && settled && !runRouting.has(result.runId) &&
+      settledKey && pendingSends.get(key) === pendingSend && !get().bySession[settledKey]?.interrupted) {
+    const terminal = settledRuns.get(result.runId);
+    events.finishRunLifecycle(result.runId, terminal?.kind === "error" ? "failed" : "completed", terminal?.error);
+    const session = get().bySession[settledKey];
+    if (session && !events.hasOtherActiveRun(settledKey, result.runId)) {
+      set(s => ({
+        bySession: { ...s.bySession, [settledKey]: { ...session, streaming: false, turnStartedAt: null, turnUsage: null } },
+        streamingByKey: setSessionFlag(s.streamingByKey, settledKey, false),
+      }));
+      const failure = terminal?.error;
+      const conflict = engine === "codex" && failure && codexProviderError(failure);
+      const uncertain = engine === "opencode" && (failure === "CCGUI_OPENCODE_STOP_UNCONFIRMED" ||
+        failure?.startsWith("CCGUI_OPENCODE_RECEIPT_LOST: "));
+      if (!session.deliveryUncertain && !session.codexProviderConflict && !conflict && !uncertain &&
+          failure !== "CCGUI_OPENCODE_SESSION_BUSY") context.drainQueue(settledKey);
+    }
   }
   return pendingSends.get(key) === pendingSend;
 }

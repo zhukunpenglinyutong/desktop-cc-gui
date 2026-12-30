@@ -4,7 +4,7 @@ import { applyPlanDraft, applyPlanReview, patchPlanReview, updatePendingPlanRevi
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { planRevisionStatus } from "./turn-notice";
-import { EMPTY_SESSION, applyPendingStream, drainPending, patchSession, settleLiveRows } from "./stream";
+import { EMPTY_SESSION, applyPendingStream, drainPending, patchSession, settleLiveRowsForRun } from "./stream";
 import type { ChatStore } from "../store";
 import {
   ASK_OTHER_OPTION,
@@ -334,7 +334,7 @@ function updateLiveMessages(
       ? { ...EMPTY_SESSION, historyEvicted: true }
       : EMPTY_SESSION);
     const base = applyPendingStream(cur, pending, s.models[event.engine]);
-    const next = transform(settleLiveRows(base));
+    const next = transform(settleLiveRowsForRun(base, event.runId));
     if (!next && !pending) return s;
     return {
       bySession: { ...s.bySession, [key]: { ...cur, messages: next ?? base } },

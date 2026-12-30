@@ -1,3 +1,4 @@
+import { settledRuns } from "./stream";
 import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
@@ -180,6 +181,14 @@ export function bindRunLifecycle(
   sessionId?: string | null,
 ): void {
   const pending = pendingRuns.get(placeholderId);
+  if (placeholderId !== runId) {
+    // The send ACK owns route and activity migration. Preserve any early
+    // terminal under the returned id before it decides whether to route it.
+    const provisionalTerminal = settledRuns.get(placeholderId);
+    if (provisionalTerminal && !settledRuns.has(runId)) {
+      settledRuns.set(runId, provisionalTerminal);
+    }
+  }
   if (!pending) {
     // An early event already bound it (or the lifecycle is gone). Still record
     // the native session so later internal-message events carry it.

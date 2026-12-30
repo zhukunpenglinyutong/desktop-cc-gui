@@ -1,5 +1,6 @@
-import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc/conversation";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "../internal-rows";
+import { isVisibleAssistantReply } from "../visible-reply";
 
 export type ProcessItem = {
   type: "tool" | "thinking";
@@ -21,16 +22,6 @@ export type TimelineRow =
    *  `done` switches the line to the past-tense text a reloaded transcript's
    *  compaction summary (issue #1603) needs — that compaction already ended. */
   | { kind: "curtain"; seq: number; done?: boolean };
-
-/** Letters, digits, or emoji make a segment real content. Harnesses emit
- * bare placeholder segments ("·", ".") between tool batches; rendered as a
- * bubble they read as an empty box with a lone dot, and each one splits what
- * should be a single folded tool run into alternating chips. */
-const CONTENT_RE = /[\p{L}\p{N}\p{Extended_Pictographic}]/u;
-
-function isPlaceholderMessage(message: Message): boolean {
-  return message.role === "assistant" && !CONTENT_RE.test(message.text);
-}
 
 /** Row wrapper caches keyed by message reference. The store grows rows
  * immutably (spread-copy on change), so a message whose reference survived a
@@ -121,7 +112,7 @@ function getProcessRow(first: Message, lastSeq: number, items: ProcessItem[]): T
 function isHiddenRow(message: Message): boolean {
   return (
     message.role === AGENT_STATUS_ROLE ||
-    isPlaceholderMessage(message) ||
+    (message.role === "assistant" && !isVisibleAssistantReply(message)) ||
     isResumeNudgeRow(message)
   );
 }
@@ -207,11 +198,12 @@ function updateStreamRow(
   // These fields also feed row keys and the tail indicator's model fallback.
   if (
     before.role !== after.role || before.seq !== after.seq || before.observedTurn !== after.observedTurn ||
+    before.runId !== after.runId || (before.runPhase ?? 0) !== (after.runPhase ?? 0) ||
     before.model !== after.model || before.effort !== after.effort
   ) return null;
 
   if (after.role === "assistant" && row?.kind === "msg" && row.message === before) {
-    return isPlaceholderMessage(after) ? null : getMsgRow(after, row.turnFinal);
+    return isVisibleAssistantReply(after) ? getMsgRow(after, row.turnFinal) : null;
   }
   if (after.role === "thinking" && row?.kind === "process" && row.items.at(-1) === getProcessItem(before)) {
     if (before === after) return row;
@@ -262,53 +254,48 @@ export function createTimelineRowsBuilder() {
   };
 }
 
-/** The last real assistant message before a user row or a new observed turn.
- *  A compaction summary is a record inside a turn and never
- *  splits it; a `user` row opens a request even when it never renders (the
- *  hidden resume nudge), because that is the row the fork anchors key on. */
-function turnFinalSeqs(messages: readonly Message[]): Set<number> {
-  const finalSeqs = new Set<number>();
-  let lastReply: Message | undefined;
+/** Unowned transcript rows use the observer's turn number (or just the
+ * enclosing user request). Runtime owners can interleave in that request. */
+function replyOwner(message: Message) {
+  return message.runId ? `${message.runPhase ?? 0}:${message.runId}` : message.observedTurn;
+}
+
+/** Scan the raw requests so a hidden resume nudge is still a boundary,
+ * while a compaction summary and placeholder dots never count as replies. */
+function replySeqs(messages: readonly Message[], select: "final" | "answered"): Set<number> {
+  const seqs = new Set<number>();
+  const replies = new Set<ReturnType<typeof replyOwner>>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role === "user") {
-      lastReply = undefined;
-    } else if (
-      message.role === "assistant" &&
-      !isPlaceholderMessage(message) &&
-      (!lastReply || lastReply.observedTurn !== message.observedTurn)
-    ) {
-      finalSeqs.add(message.seq);
-      lastReply = message;
+      replies.clear();
+    } else if (isVisibleAssistantReply(message)) {
+      const owner = replyOwner(message);
+      if (select === "final" && !replies.has(owner)) seqs.add(message.seq);
+      replies.add(owner);
+    } else if (select === "answered" &&
+      (message.role === "tool" || message.role === "thinking") && replies.has(replyOwner(message))) {
+      seqs.add(message.seq);
     }
   }
-  return finalSeqs;
+  return seqs;
+}
+
+function turnFinalSeqs(messages: readonly Message[]): Set<number> {
+  return replySeqs(messages, "final");
 }
 
 /** Tool and thinking steps followed by an answer in their own request.
  *  A hidden resume nudge starts a request, a compaction marker does not.
  *  A single visual group can span requests, so check its last actual step. */
 export function answeredRunSeqs(messages: readonly Message[]): Set<number> {
-  const answered = new Set<number>();
-  let reply: Message | undefined;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role === "user") {
-      reply = undefined;
-    } else if (message.role === "assistant") {
-      if (!isPlaceholderMessage(message)) reply = message;
-    } else if (
-      (message.role === "tool" || message.role === "thinking") &&
-      reply && reply.observedTurn === message.observedTurn
-    ) {
-      answered.add(message.seq);
-    }
-  }
-  return answered;
+  return replySeqs(messages, "answered");
 }
 
 export function rowKey(row: TimelineRow): string | number {
-  if (row.kind === "msg") return row.message.seq;
+  if (row.kind === "msg") {
+    return row.message.runId ? `msg-${replyOwner(row.message)}:${row.message.seq}` : row.message.seq;
+  }
   return row.kind === "curtain" ? `curtain-${row.seq}` : `process-${row.firstSeq}`;
 }
 

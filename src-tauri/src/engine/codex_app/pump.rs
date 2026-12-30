@@ -140,6 +140,7 @@ impl AppServer {
                 // Stop accepting decisions immediately, even while waiting for
                 // the interrupt acknowledgement. Settle expires the cards.
                 view.approvals.take();
+                view.end_usage();
 
                 wait_until = Some(
                     stop.poll_deadline(self, deadline, interrupt.as_deref())
@@ -163,6 +164,14 @@ impl AppServer {
             else {
                 continue;
             };
+            // Stop can race a frame already being read, including the start
+            // acknowledgement. Do not release queued reports after cancellation.
+            if killed.load(Ordering::SeqCst) {
+                view.end_usage();
+                if interrupt.is_none() {
+                    return Err(CANCELLED.into());
+                }
+            }
             let id = value.get("id").filter(|id| !id.is_null());
             if value.get("method").is_none() {
                 // 当前 pump 可能在等待另一个请求或回合结束，因此也要转发未匹配的
@@ -179,24 +188,24 @@ impl AppServer {
 
                 return rpc_result(label, &value).map(Some);
             }
-            if id.is_none() && value["method"] == "turn/started" {
-                if let Some(target) = interrupt.as_deref_mut() {
-                    // A compact turn can publish its id on either side of
-                    // the empty ack. Use the same id to filter late frames.
-                    observe_start(
-                        Some(&target.thread_id),
-                        &mut target.turn_id,
-                        &value["params"],
-                    );
-                    view.turn_id.clone_from(&target.turn_id);
-                } else if matches!(expect, Expect::StartReply(_)) {
-                    // Filter late frames during startup too. A normal Stop
-                    // still cancels this handshake without sending an RPC.
-                    observe_start(
-                        view.thread_id.as_deref(),
-                        &mut view.turn_id,
-                        &value["params"],
-                    );
+            if id.is_none()
+                && value["method"] == "turn/started"
+                && (interrupt.is_some() || matches!(expect, Expect::StartReply(_)))
+                && !super::notifications::is_foreign_thread(view, &value["params"])
+                && !super::notifications::conflicting_turn_ids(&value["params"])
+                && view
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|id| value["params"]["threadId"] == id)
+                && view.turn_id.is_none()
+            {
+                if let Some(turn) = non_blank(value.pointer("/params/turn/id")) {
+                    // Compact may learn its id on either side of the empty
+                    // ack. Stop still needs the id even after usage is closed.
+                    view.confirm_usage(core, state, Some(turn));
+                    if let Some(target) = interrupt.as_deref_mut() {
+                        target.turn_id.clone_from(&view.turn_id);
+                    }
                 }
             }
             match route(core, state, view, &value) {
@@ -277,12 +286,6 @@ impl AppServer {
         };
 
         Ok(Some(value))
-    }
-}
-
-fn observe_start(thread: Option<&str>, turn: &mut Option<String>, params: &Value) {
-    if turn.is_none() && thread.is_some_and(|id| params["threadId"] == id) {
-        *turn = non_blank(params.pointer("/turn/id")).map(str::to_owned);
     }
 }
 

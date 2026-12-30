@@ -1,3 +1,6 @@
+import { historyOccupancy, parseUsage } from "../usage";
+import { isVisibleAssistantReply } from "../visible-reply";
+import { modelDisplayName } from "../model-display-name";
 import { dropComposerState } from "./attachments";
 import { historyRoute, matchesHistorySource, sourceConflict } from "./session-utils";
 import { joinCodexPatches } from "../codex-patches";
@@ -72,12 +75,55 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
     (saved.role === "user" && sameToolValue(saved.images, incoming.images));
 }
 
+/** Native transcripts lack host generation spans. During a same-session
+ * reload keep a measured pair only for an unchanged prompt and reply at the
+ * same positions with matching billing. Never infer a speed from wall time. */
+function retainMeasuredSpans(history: Message[], prior: Message[]): Message[] {
+  if (!prior.some(row => row.generationMs != null)) return history;
+  // A duplicated ordinal on either side cannot identify a unique pair.
+  const bySeq = new Map<number, Message>();
+  const ambiguous = new Set<number>();
+  for (const row of prior) {
+    if (bySeq.has(row.seq)) ambiguous.add(row.seq);
+    bySeq.set(row.seq, row);
+  }
+  const seen = new Set<number>();
+  for (const row of history) {
+    if (seen.has(row.seq)) ambiguous.add(row.seq);
+    seen.add(row.seq);
+  }
+  let samePrompt = false;
+  return history.map(row => {
+    const old = ambiguous.has(row.seq) ? undefined : bySeq.get(row.seq);
+    if (row.role === "user") samePrompt = !!old && matchesTranscriptRow(row, old);
+    else if (!old || !matchesTranscriptRow(row, old)) samePrompt = false;
+    if (!samePrompt || !isVisibleAssistantReply(row) || !old || old.live ||
+        old.generationMs == null || !Number.isFinite(old.generationMs) || old.generationMs <= 0 ||
+        old.generationOutputTokens == null || old.generationOutputTokens <= 0 ||
+        row.generationMs != null || row.generationOutputTokens != null ||
+        (row.runId != null && (row.runId !== old.runId || (row.runPhase ?? 0) !== (old.runPhase ?? 0)))) return row;
+    // The native transcript may omit the launch provider. Two different
+    // qualified ids still identify different models, even with the same slug.
+    if (row.model && old.model && row.model !== old.model && row.model !== modelDisplayName(old.model)) return row;
+    const saved = parseUsage(row.usage);
+    const measured = parseUsage(old.usage);
+    if (!saved || !measured || saved.output !== old.generationOutputTokens || measured.output !== saved.output ||
+        saved.total !== measured.total || saved.input !== measured.input ||
+        saved.cacheRead !== measured.cacheRead || saved.cacheWrite !== measured.cacheWrite ||
+        saved.reasoning !== measured.reasoning) return row;
+    const restored = { ...row, generationMs: old.generationMs, generationOutputTokens: old.generationOutputTokens };
+    markTranscriptRows([restored]);
+    return restored;
+  });
+}
+
 /** The transcript may already include the beginning of a turn observed while
  * its first page was in flight. Compare only a contiguous suffix/prefix, never
  * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
 function mergeFirstPage(history: Message[], live: Message[], priorCount: number): Message[] {
   // An evicted window can still contain the tail of a completed run. Only
   // controls and plans survive from that window; preserve all new arrivals.
+  if (priorCount) history = retainMeasuredSpans(history, live.slice(0, priorCount));
   const arrivals = live.filter((m, i) => i >= priorCount || m.planReview || pendingControl(m));
   const joined = joinCodexPatches(history, arrivals, matchesTranscriptRow);
   if (joined) history = joined.messages;
@@ -374,9 +420,10 @@ export class SessionHistory {
         nextBefore: page.nextBefore,
         loading: false,
         // A late snapshot must not replace a newer live error or usage report.
-        usage: current.usage !== (existing?.usage ?? null)
+        usage: current.usage !== (existing?.usage ?? null) ||
+          current.settledRunIds !== existing?.settledRunIds
           ? current.usage
-          : page.messages.findLast((m) => m.usage)?.usage ?? page.latestUsage ?? null,
+          : historyOccupancy(page.messages, page.latestUsage, current.usage),
       });
       this.status.armStatusRetry(key);
       // 历史页应用后再并入计划卡片(按 planId+revision 去重;活跃等待点
@@ -396,7 +443,7 @@ export class SessionHistory {
     const current = get().bySession[key];
     return current && current.historyReloadId === snapshot.historyReloadId && !get().archivedSessionKeys[key] &&
       !get().streamingByKey[key] && !current.streaming &&
-      current.messages === snapshot.messages &&
+      current.historySource === snapshot.historySource && current.messages === snapshot.messages &&
       current.settledRunIds === snapshot.settledRunIds;
   }
 
@@ -416,15 +463,12 @@ export class SessionHistory {
       mergePlanReviewHistory(history, reviews) ?? history,
       snapshot.messages.filter(pendingControl),
     );
-    let usage: unknown = latestUsage;
-    for (let index = messages.length - 1; index >= 0; index--) {
-      if (messages[index].usage) {
-        usage = messages[index].usage;
-        break;
-      }
-    }
     set((s) => {
       const cur = s.bySession[key];
+      // A newer occupancy report can arrive without a message change.
+      const usage = cur.usage !== snapshot.usage
+        ? cur.usage
+        : historyOccupancy(messages, latestUsage, snapshot.usage);
       return {
         bySession: {
           ...s.bySession,
@@ -529,7 +573,7 @@ export class SessionHistory {
         subagentHistory = page.subagentHistory;
         if (page.messages.length === 0) break;
       } while (remaining > 0 && before !== null);
-      const messages = pages.reverse().flat();
+      const messages = retainMeasuredSpans(pages.reverse().flat(), snapshot.messages);
       const plans = await plansPromise;
       if (!unchanged()) return;
       this.commitReload(key, session, snapshot, messages, plans, latestUsage, before, subagentHistory);

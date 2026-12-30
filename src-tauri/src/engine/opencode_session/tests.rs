@@ -12,6 +12,222 @@ impl crate::event_sink::Emit for CollectingEmitter {
     }
 }
 
+#[tokio::test]
+async fn v1_message_updated_normalizes_nested_cache_and_preserves_missing_output() {
+    use crate::event_sink::{Emit, EventSink};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Value>>);
+    impl Emit for Sink {
+        fn emit_json(&self, _: &str, raw: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    let core = TurnCore {
+        sink: EventSink::new(sink.clone()),
+        registry: Arc::default(),
+        engine_id: "opencode".into(),
+        run_id: "test".into(),
+        db: None,
+        followup: None,
+    };
+    let server = ServerHandle::from_json(&json!({
+        "origin":"http://127.0.0.1:1", "api":"v1"
+    }))
+    .unwrap();
+    let mut state = TurnState::new(Some("ses_1".into()));
+    let mut view = TurnView::default();
+    for (index, tokens) in [
+        json!({"input":40,"output":20,"cache":{"read":50,"write":10}}),
+        json!({"input":40}),
+        json!({"input":40,"output":0,"cache":{"read":0}}),
+        json!({"output":20,"cache":{"read":50}}),
+    ].into_iter().enumerate() {
+        handle_server_event(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type":"message.updated","properties":{"info":{
+                "id":format!("msg_{index}"),"role":"assistant","tokens":tokens
+            }}}),
+            &server,
+            "",
+            "once",
+        )
+        .await;
+    }
+    for _ in 0..2 {
+        handle_server_event(
+            &core, &mut state, &mut view,
+            &json!({"type":"message.updated","properties":{"info":{
+                "id":"missing","role":"assistant","time":{"completed":123}
+            }}}),
+            &server, "", "once",
+        ).await;
+    }
+    core.sink.flush();
+    let events = sink.0.lock().unwrap();
+    let usages = events
+        .iter()
+        .filter(|event| event["kind"] == "usage")
+        .map(|event| &event["data"])
+        .collect::<Vec<_>>();
+    assert_eq!(usages.len(), 5);
+    assert_eq!(usages[4], &json!({"usage_step_id":"missing"}));
+    assert_eq!(usages[0]["input_tokens"], 40);
+    assert_eq!(usages[0]["cache_read_input_tokens"], 50);
+    assert_eq!(usages[0]["cache_creation_input_tokens"], 10);
+    assert_eq!(usages[0]["total_tokens"], 120);
+    assert!(usages[1].get("cache_read_input_tokens").is_none());
+    assert!(usages[1].get("output_tokens").is_none());
+    assert_eq!(usages[2]["cache_read_input_tokens"], 0);
+    assert_eq!(usages[2]["output_tokens"], 0);
+    assert!(usages[3].get("input_tokens").is_none());
+    assert_eq!(view.last_usage.as_ref(), Some(usages[3]));
+}
+
+#[tokio::test]
+async fn v2_step_ended_without_tokens_emits_boundary_without_replacing_last_usage() {
+    use crate::event_sink::{Emit, EventSink};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Value>>);
+    impl Emit for Sink {
+        fn emit_json(&self, _: &str, raw: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    let core = TurnCore {
+        sink: EventSink::new(sink.clone()),
+        registry: Arc::default(),
+        engine_id: "opencode".into(),
+        run_id: "test".into(),
+        db: None,
+        followup: None,
+    };
+    let server =
+        ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v2"})).unwrap();
+    let mut state = TurnState::new(Some("ses_1".into()));
+    let mut view = TurnView::default();
+    handle_server_event(
+        &core,
+        &mut state,
+        &mut view,
+        &json!({"type":"session.step.ended"}),
+        &server,
+        "",
+        "once",
+    )
+    .await;
+    handle_server_event(&core, &mut state, &mut view, &json!({"type":"session.step.ended","data":{"stepID":"a","tokens":{"input":100,"output":30,"cache":{"read":10}}}}), &server, "", "once").await;
+    core.sink.flush();
+    let events = sink.0.lock().unwrap();
+    let usages = events
+        .iter()
+        .filter(|event| event["kind"] == "usage")
+        .collect::<Vec<_>>();
+    assert_eq!(usages.len(), 2);
+    assert_eq!(usages[0]["data"], json!({}));
+    assert_eq!(usages[1]["data"]["usage_step_id"], "a");
+    assert_eq!(usages[1]["data"]["output_tokens"], 30);
+    assert_eq!(usages[1]["data"]["cache_read_input_tokens"], 10);
+    assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
+}
+
+#[tokio::test]
+async fn v1_replayed_message_usage_is_deduplicated_by_message_id() {
+    use crate::event_sink::{Emit, EventSink};
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Value>>);
+    impl Emit for Sink {
+        fn emit_json(&self, _: &str, raw: &str) {
+            self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+        engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+    let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+    let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+    for (id, input) in [("msg_a", 50), ("msg_a", 50), ("msg_b", 63)] {
+        handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+    }
+    core.sink.flush();
+    let events = sink.0.lock().unwrap();
+    let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+    assert_eq!(usages.len(), 2);
+    assert_eq!(usages[0]["data"]["input_tokens"], 50);
+    assert_eq!(usages[1]["data"]["input_tokens"], 63);
+}
+
+#[tokio::test]
+async fn v1_updated_message_usage_replaces_earlier_snapshot() {
+    use crate::event_sink::{Emit, EventSink};
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Value>>);
+    impl Emit for Sink {
+        fn emit_json(&self, _: &str, raw: &str) {
+            self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+        engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+    let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+    let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+    for input in [50, 63] {
+        handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":"msg_a","role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+    }
+    core.sink.flush();
+    let events = sink.0.lock().unwrap();
+    let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+    assert_eq!(usages.len(), 2);
+    assert_eq!(usages[0]["data"]["input_tokens"], 50);
+    assert_eq!(usages[1]["data"]["input_tokens"], 63);
+    assert_eq!(view.last_usage.as_ref(), Some(&usages[1]["data"]));
+}
+
+#[tokio::test]
+async fn v1_usage_reports_carry_the_assistant_message_id_as_usage_step_id() {
+    use crate::event_sink::{Emit, EventSink};
+    use std::sync::Mutex;
+    #[derive(Default)]
+    struct Sink(Mutex<Vec<Value>>);
+    impl Emit for Sink {
+        fn emit_json(&self, _: &str, raw: &str) {
+            self.0.lock().unwrap().extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
+        }
+    }
+    let sink = Arc::new(Sink::default());
+    let core = TurnCore { sink: EventSink::new(sink.clone()), registry: Arc::default(),
+        engine_id: "opencode".into(), run_id: "test".into(), db: None, followup: None };
+    let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:1","api":"v1"})).unwrap();
+    let (mut state, mut view) = (TurnState::new(Some("ses_1".into())), TurnView::default());
+    for (id, input) in [("msg_a", 50), ("msg_a", 63), ("msg_b", 70)] {
+        handle_server_event(&core, &mut state, &mut view, &json!({"type":"message.updated","properties":{"info":{"id":id,"role":"assistant","tokens":{"input":input}}}}), &server, "", "once").await;
+    }
+    core.sink.flush();
+    let events = sink.0.lock().unwrap();
+    let usages = events.iter().filter(|event| event["kind"] == "usage").collect::<Vec<_>>();
+    assert_eq!(usages.len(), 3);
+    assert_eq!(usages[0]["data"]["usage_step_id"], "msg_a");
+    assert_eq!(usages[1]["data"]["usage_step_id"], "msg_a");
+    assert_eq!(usages[1]["data"]["input_tokens"], 63);
+    assert_eq!(usages[2]["data"]["usage_step_id"], "msg_b");
+}
+
 fn asked() -> Value {
     json!({
         "id": "que_1",
@@ -558,8 +774,38 @@ fn event_session_id_reads_v2_frames() {
 }
 
 #[test]
+fn scoped_frames_require_their_own_session_id_and_no_conflicts() {
+    for frame in [
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{}}}),
+        json!({"type":"message.part.updated","properties":{"sessionID":"s1","part":{}}}),
+        json!({"type":"message.part.delta","properties":{"part":{"sessionID":"s1"}}}),
+        json!({"type":"message.part.delta","data":{"sessionID":"s1"}}),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{"sessionID":"s2"}}}),
+        json!({"type":"message.part.updated","properties":{"sessionID":"s2","part":{"sessionID":"s1"}}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1"},"data":{"sessionID":"s2"}}),
+        json!({"type":"form.created","data":{"sessionID":"s1","form":{"sessionID":"s2"}}}),
+    ] {
+        assert_eq!(event_session_id(&frame), None, "{frame}");
+    }
+    for bad in [
+        Value::Null,
+        json!(""),
+        json!("   "),
+        json!(1),
+        json!(["s1"]),
+    ] {
+        let frame = json!({"type":"message.updated","properties":{"info":{"sessionID":bad}}});
+        assert_eq!(event_session_id(&frame), None, "{frame}");
+    }
+    let duplicate = json!({"type":"message.updated","properties":{
+        "sessionID":"s1","info":{"sessionID":"s1"}
+    }});
+    assert_eq!(event_session_id(&duplicate), Some("s1"));
+}
+
+#[test]
 fn v2_usage_sums_token_buckets() {
-    let usage = v2_usage(&json!({
+    let usage = normalize_usage(&json!({
         "input": 10, "output": 5, "reasoning": 2,
         "cache": { "read": 3, "write": 1 }
     }));
@@ -569,6 +815,27 @@ fn v2_usage_sums_token_buckets() {
     assert_eq!(usage["cache_read_input_tokens"], 3);
     assert_eq!(usage["cache_creation_input_tokens"], 1);
     assert_eq!(usage["total_tokens"], 21);
+}
+
+#[test]
+fn malformed_token_buckets_cannot_fabricate_zero_or_overflow() {
+    let usage = normalize_usage(&json!({"input": 1, "output": 10, "cache":{"read": -1}}));
+    assert!(usage.get("cache_read_input_tokens").is_none());
+    let usage = normalize_usage(&json!({"input": u64::MAX, "output": 10}));
+    assert_eq!(usage["total_tokens"], 10);
+    assert_eq!(normalize_usage(&json!({})), json!({}));
+}
+
+#[test]
+fn v2_usage_preserves_absent_and_explicit_zero_cache_counters() {
+    let absent = normalize_usage(&json!({ "input": 10, "output": 5 }));
+    assert!(absent.get("cache_read_input_tokens").is_none());
+
+    let reported_zero = normalize_usage(&json!({
+        "input": 10, "output": 5, "cache": { "read": 0 }
+    }));
+    assert_eq!(reported_zero["cache_read_input_tokens"], 0);
+    assert!(reported_zero.get("cache_creation_input_tokens").is_none());
 }
 
 #[test]
@@ -632,14 +899,34 @@ fn v2_session_agent_returns_to_build_after_plan() {
 }
 
 async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
+    use tokio::io::AsyncWriteExt;
+
+    // Exercise the actual global SSE subscription before projecting to the sink.
+    let (listener, port) = bind_mock().await;
+    let server = ServerHandle::from_json(&json!({
+        "origin": format!("http://127.0.0.1:{port}"), "api": api.as_str()
+    }))
+    .unwrap();
+    let (mut rx, ready) = spawn_event_stream(&server, "/test", "s1".into());
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("SSE subscription timed out")
+        .unwrap();
+    request(&mut socket).await;
+    open_stream(&mut socket).await;
+    assert!(ready.await.unwrap());
+    for frame in frames {
+        let data = format!("data: {frame}\n\n");
+        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+        socket.write_all(chunk.as_bytes()).await.unwrap();
+    }
+    socket.write_all(b"0\r\n\r\n").await.unwrap();
+
     let (core, _, emitter) = fixture("oc-project");
     let mut state = TurnState::new(Some("s1".into()));
-    let server =
-        ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:0","api":api.as_str()}))
-            .unwrap();
     let mut view = TurnView::default();
     view.context_windows.insert("fixture/model".into(), 32000);
-    for event in frames {
+    while let Some(event) = rx.recv().await {
         handle_server_event(&core, &mut state, &mut view, &event, &server, "", "once").await;
     }
     assert!(view.turn_ended);
@@ -652,18 +939,20 @@ async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn v1_and_v2_preserve_text_reasoning_and_model_usage() {
     let v1=project(ApiFlavor::V1,vec![
-        json!({"type":"message.part.updated","properties":{"part":{"id":"p1","messageID":"m1","type":"reasoning"}}}),
-        json!({"type":"message.part.delta","properties":{"messageID":"m1","partID":"p1","delta":"思考"}}),
-        json!({"type":"message.part.delta","properties":{"messageID":"m2","partID":"p1","delta":"正文😀"}}),
-        json!({"type":"message.updated","properties":{"info":{"role":"assistant","providerID":"fixture","modelID":"model","tokens":{"input_tokens":7}}}}),
-        json!({"type":"session.status","properties":{"status":{"type":"idle"}}}),
+        json!({"type":"message.part.updated","properties":{"part":{"sessionID":"s1","id":"p1","messageID":"m1","type":"reasoning"}}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p1","delta":"思考"}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m2","partID":"p1","delta":"正文😀"}}),
+        json!({"type":"message.updated","properties":{"info":{"sessionID":"s1","role":"assistant","providerID":"fixture","modelID":"model","tokens":{"input_tokens":7}}}}),
+        json!({"type":"session.status","properties":{"sessionID":"s1","status":{"type":"idle"}}}),
     ]).await;
     let v2=project(ApiFlavor::V2,vec![
-        json!({"type":"session.step.started","data":{"model":{"id":"model","providerID":"fixture"}}}),
-        json!({"type":"session.reasoning.delta","data":{"delta":"思考"}}),
-        json!({"type":"session.text.delta","data":{"delta":"正文😀"}}),
-        json!({"type":"session.step.ended","data":{"tokens":{"input":7}}}),
-        json!({"type":"session.execution.succeeded"}),
+        json!({"type":"session.step.started","data":{"sessionID":"s1","model":{"id":"model","providerID":"fixture"}}}),
+        json!({"type":"session.reasoning.delta","data":{"sessionID":"s1","delta":"思考"}}),
+        json!({"type":"session.text.delta","data":{"sessionID":"s2","delta":"foreign"}}),
+        json!({"type":"session.text.delta","data":{"sessionID":"s1","delta":"正文😀"}}),
+        json!({"type":"session.step.ended","data":{"sessionID":"s2","tokens":{"input":99}}}),
+        json!({"type":"session.step.ended","data":{"sessionID":"s1","tokens":{"input":7}}}),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"s1"}}),
     ]).await;
 
     for stream in [v1, v2] {
@@ -673,5 +962,64 @@ async fn v1_and_v2_preserve_text_reasoning_and_model_usage() {
         assert_eq!(stream[2].0, "usage");
         assert_eq!(stream[2].1["input_tokens"], 7);
         assert_eq!(stream[2].1["model_context_window"], 32000);
+    }
+}
+
+#[tokio::test]
+async fn v1_raw_sse_isolates_interleaved_parts_and_message_revisions() {
+    let message = |session: &str, id: &str, tokens: Value| {
+        json!({"type":"message.updated","properties":{"info":{
+            "sessionID":session, "id":id, "role":"assistant",
+            "providerID":"fixture","modelID":"model","tokens":tokens
+        }}})
+    };
+    let tokens = json!({"input":90,"cache":{"read":10},"output":20,"reasoning":10,"total":120});
+    let stream = project(ApiFlavor::V1, vec![
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s1","messageID":"m1","id":"p1","type":"reasoning"
+        }}}),
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s2","messageID":"m1","id":"p1","type":"text"
+        }}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s2","messageID":"m1","partID":"p1","delta":"foreign"}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p1","delta":"plan"}}),
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s1","messageID":"m1","id":"p2","type":"tool","tool":"read","state":{"status":"running"}
+        }}}),
+        json!({"type":"message.part.delta","properties":{
+            "sessionID":"s1","messageID":"m1","partID":"p2","field":"state.input","delta":"tool argument"
+        }}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p3","delta":"reply"}}),
+        message("s1", "m1", json!({"output":1})),
+        message("s2", "m1", json!({"output":99})),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{
+            "sessionID":"s2","role":"assistant","id":"m1","tokens":{"output":88}
+        }}}),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{
+            "role":"assistant","id":"m1","tokens":{"output":77}
+        }}}),
+        message("s1", "m1", tokens.clone()),
+        message("s1", "m1", tokens.clone()),
+        message("s1", "m2", tokens),
+        json!({"type":"session.status","properties":{"sessionID":"s1","status":{"type":"idle"}}}),
+    ]).await;
+
+    assert_eq!(stream.len(), 6, "{stream:?}");
+    assert_eq!(stream[0], ("thinking".into(), json!("plan")));
+    assert_eq!(
+        stream[1],
+        ("message".into(), json!({"role":"tool","text":"read"}))
+    );
+    assert_eq!(stream[2], ("delta".into(), json!("reply")));
+    let first = json!({
+        "usage_step_id":"m1","output_tokens":1,"total_tokens":1,"model_context_window":32000
+    });
+    assert_eq!(stream[3], ("usage".into(), first));
+    for (event, id) in stream[4..].iter().zip(["m1", "m2"]) {
+        let expected = json!({
+            "usage_step_id":id,"input_tokens":90,"output_tokens":20,"reasoning_tokens":10,
+            "cache_read_input_tokens":10,"total_tokens":120,"model_context_window":32000
+        });
+        assert_eq!(event, &("usage".into(), expected));
     }
 }

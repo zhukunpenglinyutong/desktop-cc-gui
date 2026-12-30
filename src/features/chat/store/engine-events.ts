@@ -5,6 +5,9 @@ import { sessionKey } from "./persistence";
 import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
+  drainPendingRun,
+  EMPTY_SESSION,
+  retireRunRoute,
   stoppingRuns,
   noteSessionActivity,
   patchSession,
@@ -33,7 +36,7 @@ import {
   unregisterRunLifecycle,
 } from "./engine-lifecycle";
 import {
-  stampedModel,
+  readRunDisplay,
   applyModelDisplay,
   applyEffortDisplay,
   onLaunch,
@@ -63,6 +66,9 @@ import {
   onWarn,
   onError,
   uncertainOpenCodeResult,
+  beginRunIdentity,
+  hasOtherActiveRun,
+  runDisplayPhase,
   reapOrphanedRuns,
   settleOrphanedRuns,
   dropRunUsage,
@@ -128,6 +134,7 @@ export {
   firstLineTitle, optimisticMeta, upsertSessionMetaInto,
   dropRunUsage, reapOrphanedRuns, settleOrphanedRuns, interruptingRunTerminals,
   patchGrantBySeq, patchQuestionByRequestId, patchQuestionBySeq,
+  beginRunIdentity, runDisplayPhase, hasOtherActiveRun, onWarn, uncertainOpenCodeResult,
 };
 
 // Retain terminal run identities after routing is removed. A delayed retry
@@ -165,7 +172,8 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
   for (const key of drains) {
     const session = deps.get().bySession[key];
-    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain &&
+        !session.codexProviderConflict && !hasOtherActiveRun(key, "")) {
       deps.drainQueue(key);
     }
   }
@@ -182,22 +190,31 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
  *  forget the terminal fact and re-adopt it as running — the follow-up's
  *  events then flow like any live turn and its own `done` settles it again. */
 function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
+  // The first resume installs live routing. Replayed resume notifications for
+  // that same run must not clear rows or metrics produced since then.
+  if (runRouting.has(event.runId)) return;
   const state = deps.get();
-  const evictedKey = settledRuns.get(event.runId)?.evictedKey;
+  const terminal = settledRuns.get(event.runId);
+  const evictedKey = terminal?.evictedKey;
   const key =
-    runRouting.get(event.runId) ??
     Object.keys(state.bySession).find((candidate) =>
-      state.bySession[candidate]?.settledRunIds?.includes(event.runId),
-    ) ?? evictedKey;
-  if (key) noteSessionActivity(key);
+      state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+      state.bySession[candidate]?.messages.some((message) => message.runId === event.runId),
+    ) ?? evictedKey ?? (event.sessionId ? sessionKey(event.engine, event.sessionId, "") : undefined);
   if (!key || state.archivedSessionKeys?.[key]) return;
+  // A closed session retains its route on eviction. Deleting it explicitly
+  // forgets that route. Only an unseen run may create a new observer here.
+  if (terminal && !evictedKey && !state.bySession[key]) return;
+  noteSessionActivity(key);
+  dropRunUsage(event.runId);
+  beginRunIdentity(event.runId, key, true);
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
+    if (!cur) return {};
     // Only the follow-up will be in memory. A later tab selection must
     // still read the missing transcript, even after new messages arrive.
-    const partial = key === evictedKey && cur?.loading;
-    if (!partial && !cur?.settledRunIds?.includes(event.runId)) return {};
+    const partial = key === evictedKey && cur.loading;
     return {
       bySession: {
         ...s.bySession,
@@ -205,7 +222,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
           ...cur,
           ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
           resumedRunId: event.runId,
-          settledRunIds: cur?.settledRunIds?.filter((id) => id !== event.runId),
+          settledRunIds: (cur.settledRunIds ?? []).filter((id) => id !== event.runId),
         },
       },
     };
@@ -226,14 +243,21 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
-  if (!runRouting.has(event.runId)) {
+  const newOwner = !runRouting.has(event.runId);
+  beginRunIdentity(event.runId, key);
+  if (newOwner) {
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
+  if (newOwner && cur?.streaming) {
+    patchSession(deps.set, key, { responseCheck: null, turnUsage: null });
+  }
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
       ...(cur ? {} : { historyEvicted: true }),
+      ...(event.kind === "turn_resumed" && { resumedRunId: event.runId }),
       streaming: true,
+      interrupted: false,
       observedTurn: ++nextObservedTurn,
       responseCheck: null,
       turnUsage: null,
@@ -253,9 +277,11 @@ function deferEvent(
   isPlanEvent: boolean,
   isCardSettlement: boolean,
 ) {
-  // User Stop has already settled the visible turn. In particular, its
-  // late done/error must not finish or drain a newer send on this key.
+  // Stop owns settlement while the host replies. Its late terminal must
+  // never finish or drain a newer send on the same key.
   if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) {
+    const captured = interruptingRunTerminals.get(event.runId);
+    if (captured && !captured.length && (event.kind === "done" || event.kind === "error")) captured.push(event);
     // The local stop may finish before the server confirms interruption.
     // Keep that diagnostic without settling a replacement turn on the key.
     const key = runRouting.get(event.runId);
@@ -314,7 +340,9 @@ function handleTrailingEvent(
   // retries briefly for exactly that.
   if (!state.bySession[key]) return;
   if (event.kind === "usage") {
-    void deps.refreshSessionUsage?.(key)?.catch(() => {});
+    if (!state.bySession[key].streaming) {
+      void deps.refreshSessionUsage?.(key)?.catch(() => {});
+    }
   } else if (
     (event.kind === "warn" || event.kind === "error") &&
     !state.bySession[key]?.streaming
@@ -325,8 +353,61 @@ function handleTrailingEvent(
   }
 }
 
-function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatStore) {
+// Keep a fixed-size, no-false-negative history after the detailed terminal
+// registries evict old runs. A Bloom filter bounds memory for the process
+// lifetime; its rare false positives can only suppress an event whose opaque
+// run id collides, while an explicit turn_resumed installs live routing and
+// takes precedence over the tombstone.
+const SETTLED_TOMBSTONE_BITS = 1 << 23;
+const SETTLED_TOMBSTONE_MASK = SETTLED_TOMBSTONE_BITS - 1;
+const settledRunTombstones = new WeakMap<EngineEventDeps["set"], Uint8Array>();
+const SETTLED_TOMBSTONE_HASHES = 7;
+
+function settledTombstoneIndexes(runId: string): number[] {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < runId.length; index++) {
+    const code = runId.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193);
+    second = Math.imul(second ^ (code + index), 0x85ebca6b);
+  }
+  first ^= first >>> 16;
+  second ^= second >>> 13;
+  return Array.from({ length: SETTLED_TOMBSTONE_HASHES }, (_, index) =>
+    (first + Math.imul(index, second | 1)) & SETTLED_TOMBSTONE_MASK,
+  );
+}
+
+export function rememberSettledRunTombstone(runId: string, deps: EngineEventDeps): void {
+  let tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) {
+    tombstones = new Uint8Array(SETTLED_TOMBSTONE_BITS >>> 3);
+    settledRunTombstones.set(deps.set, tombstones);
+  }
+  for (const bit of settledTombstoneIndexes(runId)) {
+    tombstones[bit >>> 3] |= 1 << (bit & 7);
+  }
+}
+
+function hasSettledRunTombstone(runId: string, deps: EngineEventDeps): boolean {
+  const tombstones = settledRunTombstones.get(deps.set);
+  if (!tombstones) return false;
+  return settledTombstoneIndexes(runId).every((bit) =>
+    (tombstones[bit >>> 3] & (1 << (bit & 7))) !== 0,
+  );
+}
+
+/** Shared by event dispatch and late send ACKs. An explicit resume clears
+ * the terminal and installs a live route over the retained tombstone. */
+export function isRunSettled(runId: string, deps: EngineEventDeps): boolean {
+  if (settledRuns.has(runId)) return true;
+  if (runRouting.has(runId)) return false;
+  return hasSettledRunTombstone(runId, deps) ||
+    Object.values(deps.get().bySession).some(session => session.settledRunIds?.includes(runId));
+}
+function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatStore, deps: EngineEventDeps) {
   if (event.kind !== "done" && event.kind !== "error") return;
+  rememberSettledRunTombstone(event.runId, deps);
   recordTerminal(event.runId, event.kind);
   const recorded = settledRuns.get(event.runId)!;
   if (event.sessionId) recorded.sessionId = event.sessionId;
@@ -348,8 +429,11 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
     event.kind === "question_settled" || event.kind === "plan_review_settled";
   if (deferEvent(event, deps, isPlanEvent, isCardSettlement)) return;
   const terminal = settledRuns.get(event.runId);
-  const settled = terminal?.kind;
+  const settled = isRunSettled(event.runId, deps) ? terminal?.kind ?? "done" : undefined;
   if (settled && !acceptAfterTerminal(event, settled, isCardSettlement)) return;
+  // A usage event may refresh the session's persisted context occupancy
+  // after settlement, but it must not re-enter onUsage and recreate the
+  // run's in-memory billing/generation tracking.
   if (!settled && !isCardSettlement && awaitingOwner(event) &&
       !(event.sessionId && deps.get().bySession[
         sessionKey(event.engine, event.sessionId, "")
@@ -359,7 +443,8 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   }
   const state = deps.get();
   let key = runRouting.get(event.runId) ?? terminal?.evictedKey ?? Object.keys(state.bySession).find(
-    (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
+    (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId) ||
+      Boolean(settled && state.bySession[candidate]?.messages.some((message) => message.runId === event.runId)),
   );
   if (key) touchRun(event.runId);
   if (!key && event.sessionId) {
@@ -374,15 +459,32 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   }
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
+  if (state.archivedSessionKeys?.[key] && !state.bySession[key]) {
+    // Archiving removes the transcript, not a running lifecycle or Esc.
+    // Retire on the real terminal without reconstructing the closed tab.
+    if (!settled && runRouting.has(event.runId) && (event.kind === "done" || event.kind === "error")) {
+      recordFirstTerminal(event, key, state, deps);
+      drainPendingRun(EMPTY_SESSION, key, event.runId, runDisplayPhase(event.runId));
+      retireRunRoute(event.runId);
+      dropRunUsage(event.runId);
+      dispatchNormalized(event);
+      finishRunLifecycle(event.runId, event.kind === "done" ? "completed" : "failed",
+        typeof event.data === "string" ? event.data : undefined, event.sessionId);
+    }
+    return;
+  }
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
-  if (!settled) recordFirstTerminal(event, key, state);
+  if (!settled && (event.kind === "done" || event.kind === "error")) {
+    beginRunIdentity(event.runId, key);
+    recordFirstTerminal(event, key, state, deps);
+  }
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
     handleTrailingEvent(event, key, deps, state);
     return;
   }
 
-  if (event.kind !== "done" && event.kind !== "error") {
+  if (event.kind !== "done" && event.kind !== "error" && !(settled && event.kind === "usage")) {
     dispatchNormalized(event);
   }
   // Engine events reach every attached client, but the running flag is set
@@ -434,6 +536,7 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
       break;
     case "session":
       onSession(event, key, deps);
+      beginRunIdentity(event.runId, runRouting.get(event.runId) ?? key);
       break;
     case "usage":
       onUsage(event, key, deps);
@@ -458,7 +561,7 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
       const reported = typeof event.data === "string" ? event.data.trim() : "";
       if (!reported) break;
       const apply = event.kind === "model" ? applyModelDisplay : applyEffortDisplay;
-      apply(reported, key, deps);
+      apply(reported, key, deps, event.runId);
       break;
     }
     case "launch":
@@ -478,31 +581,40 @@ export function handleEngineEvents(
   events: ChatEngineEvent[],
   deps: EngineEventDeps,
 ) {
-  let toolBatch: { event: ChatEngineEvent; key: string; tools: ToolMessageInput[] } | undefined;
+  let toolBatch: { event: ChatEngineEvent; key: string; phase: number; tools: ToolMessageInput[] } | undefined;
   const flushTools = () => {
     if (!toolBatch) return;
-    const { event, key, tools } = toolBatch;
+    const { event, key, phase, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    appendToolMessages(
+      deps.set,
+      key,
+      tools,
+      readRunDisplay(event.runId)?.model ?? null,
+      event.runId,
+      phase,
+    );
   };
   for (const event of events) {
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
     const isTool = data?.role === "tool" || data?.role === "tool_result";
+    const key = resolveEventKey(event, deps);
+    if (!key) continue;
+    const phase = runDisplayPhase(event.runId);
     if (toolBatch && (
       !isTool ||
       event.runId !== toolBatch.event.runId ||
       event.engine !== toolBatch.event.engine ||
-      event.sessionId !== toolBatch.event.sessionId
+      event.sessionId !== toolBatch.event.sessionId ||
+      phase !== toolBatch.phase
     )) {
       flushTools();
     }
-    const key = resolveEventKey(event, deps);
-    if (!key) continue;
     if (isTool && data) {
       if (retryingKeys.has(key)) clearRetry(key, deps);
-      toolBatch ??= { event, key, tools: [] };
+      toolBatch ??= { event, key, phase, tools: [] };
       toolBatch.tools.push({ ...data, patch: data.patch === true });
     } else {
       dispatchEvent(event, key, deps);
@@ -510,3 +622,5 @@ export function handleEngineEvents(
   }
   flushTools();
 }
+
+export { hasRunGenerationMetrics, migrateRunOutput } from "./engine-terminal";

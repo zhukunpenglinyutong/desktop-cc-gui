@@ -17,7 +17,7 @@ import {
   settledRuns,
   setSessionFlag,
   trackUnackedSend,
-  untrackRun,
+  retireRunRoute,
 } from "./stream";
 import { EMPTY_ATTACHMENTS, mergeAttachments } from "./attachments";
 import { releaseComputerUseIfIdle, setComputerUseShortcut } from "./computer-use";
@@ -43,7 +43,7 @@ import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
-import { acceptLaunch } from "./message-ack";
+import { acceptLaunch, settleProvisionalOutput } from "./message-ack";
 import { isResumeNudgeRow } from "../internal-rows";
 
 export type SendPrompt = (
@@ -144,6 +144,7 @@ function beginTurn(
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
   const hookRunId = newId();
+  context.events.beginRunIdentity(hookRunId, key);
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
   const pendingSend = { cancelled: false, runId: hookRunId };
@@ -243,6 +244,7 @@ function abandonedDuringPreparation(turn: PreparedTurn) {
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
   releaseUnacked();
+  turn.context.events.dropRunUsage(turn.hookRunId);
   withdrawUnsent(turn, key);
   if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
   return true;
@@ -375,7 +377,7 @@ function rejectTurn(
   error: unknown,
 ): false {
   const { context, pendingSend, hookRunId, key, priorRoutes, options } = turn;
-  const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle, dropRunUsage } } = context;
+  const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle } } = context;
   if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
   else finishRunLifecycle(hookRunId, "failed", String(error));
   settleLaunch();
@@ -383,7 +385,7 @@ function rejectTurn(
   // late transport error must not fail another turn using the same key.
   if (settledRuns.has(hookRunId)) return false;
   const failedKey = runRouting.get(hookRunId) ?? key;
-  runRouting.delete(hookRunId);
+  retireRunRoute(hookRunId);
   const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
   const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
   const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
@@ -400,8 +402,7 @@ function rejectTurn(
   if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
     withdrawUnsent(turn, failedKey);
   }
-  untrackRun(hookRunId);
-  dropRunUsage(hookRunId);
+  settleProvisionalOutput(turn, failedKey, hookRunId);
   if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
   if (ownsSend) {
     if (!resumed) {

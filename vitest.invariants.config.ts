@@ -73,6 +73,7 @@ const include = [
   "src/features/chat/store/tabs.test.ts",
   "src/features/chat/store/tool-batching.test.ts",
   "src/features/chat/usage-accounting.test.ts",
+  "src/features/chat/usage-cross-engine.test.ts",
   "src/features/chat/usage-refresh-after-turn.test.ts",
   "src/features/chat/use-chat-sidebar.test.tsx",
   "src/features/chat/use-chat-sidebar-navigation.test.tsx",

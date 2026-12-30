@@ -1,4 +1,5 @@
 import { sessionKey } from "./persistence";
+import type { Message } from "@/lib/ipc";
 import {
   EMPTY_SESSION,
   applyPendingStream,
@@ -8,22 +9,102 @@ import {
   retryingKeys,
   resolveSessionEffort,
   resolveSessionModel,
+  routedRunsFor,
   scheduleDeltaFlush,
   setSessionFlag,
-  settleLiveRows,
-  updatePendingStreamModel,
+  settleLiveRowsForRun,
+  updatePendingStreamDisplay,
 } from "./stream";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
 
-/** Rows and the ledger describe this turn, not the next picker selection.
- * activeModel is seeded on send and updated by engine reports; it may be a
- * concrete custom model while the tab deliberately keeps a family alias. */
+export type RunDisplay = {
+  phase: number;
+  startedAt: number;
+  model: string | null;
+  effort: string | null;
+  responseCheck: Message["responseCheck"];
+};
+
+const streamDisplayContexts = new Map<string, { key: string; display: RunDisplay; started?: boolean }>();
+// A fresh local phase id distinguishes even repeated reopens after the prior
+// display has been released, without retaining a map of completed runs.
+let nextResumePhase = 0;
+
+export function beginRunPhase(runId: string, key: string, resumed: boolean): number {
+  const current = streamDisplayContexts.get(runId);
+  if (current) {
+    current.key = key;
+    return current.display.phase;
+  }
+  const phase = resumed ? ++nextResumePhase : 0;
+  streamDisplayContexts.set(runId, {
+    key, display: { phase, startedAt: Date.now(), model: null, effort: null, responseCheck: null },
+  });
+  return phase;
+}
+
+export function readRunDisplay(runId: string): Readonly<RunDisplay> | undefined {
+  return streamDisplayContexts.get(runId)?.display;
+}
+
+function streamDisplayContext(runId: string, key: string) {
+  let context = streamDisplayContexts.get(runId);
+  if (context?.key !== key) {
+    beginRunPhase(runId, key, false);
+    context = streamDisplayContexts.get(runId)!;
+  }
+  return context;
+}
+
+/** An observed run can start with content alone. Don't keep showing a
+ * sibling's badge on its tail. Check once per phase, never per token. */
+function contentDisplay(
+  runId: string,
+  key: string,
+  engine: string,
+  deps: EngineEventDeps,
+): RunDisplay {
+  const context = streamDisplayContext(runId, key);
+  if (!context.started) {
+    context.started = true;
+    // Observed legacy events may have no launch/served metadata. Resolve the
+    // session selection once for a sole owner, while leaving concurrent runs
+    // without borrowed sibling evidence.
+    // A resumed phase can outlive every sibling, including the one that
+    // last set the session selection. Only its own events can identify it.
+    if (context.display.phase === 0) {
+      context.display.model ??= stampedModel(deps, engine, key);
+      context.display.effort ??= stampedEffort(deps, engine, key);
+    }
+    if (!context.display.responseCheck && deps.get().bySession[key]?.responseCheck &&
+        routedRunsFor(key).at(-1) === runId) {
+      patchSession(deps.set, key, { responseCheck: null });
+    }
+  }
+  return context.display;
+}
+
+export function migrateStreamDisplayContext(from: string, to: string): void {
+  const display = streamDisplayContexts.get(from);
+  if (display) {
+    streamDisplayContexts.delete(from);
+    streamDisplayContexts.set(to, display);
+  }
+}
+
+export function dropStreamDisplayContext(runId: string): void {
+  streamDisplayContexts.delete(runId);
+}
+
+/** A session selection can resolve a legacy single-run stamp. Under
+ * concurrency only the individual run's display can identify its model. */
 export function stampedModel(
   deps: EngineEventDeps,
   engine: string,
   key: string,
 ): string | null {
+  if (routedRunsFor(key).length > 1) return null;
   const s = deps.get();
   const session = s.bySession[key];
   if (session?.activeModel) return session.activeModel;
@@ -40,6 +121,7 @@ export function stampedEffort(
   engine: string,
   key: string,
 ): string | null {
+  if (routedRunsFor(key).length > 1) return null;
   const s = deps.get();
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
@@ -47,39 +129,52 @@ export function stampedEffort(
   return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine]) || null;
 }
 
-/** Apply an engine-reported model to the display (activeModel + live row). */
-export function applyModelDisplay(
-  reported: string,
+/** Keep the session controls up to date, but stamp only rows belonging to
+ * the reporting phase. A sibling may still have text queued in this frame. */
+function applyDisplay(
   key: string,
   deps: EngineEventDeps,
+  runId: string,
+  change: Partial<Omit<RunDisplay, "phase" | "startedAt">>,
 ) {
-  // The engine reports the bare model name; our own record spells it
-  // "provider/model" (see ipc.rememberSessionModel). Same model, more
-  // context — keep the qualified one instead of dropping the provider.
-  const current = deps.get().bySession[key]?.activeModel ?? "";
-  const model =
-    current === reported || current.endsWith(`/${reported}`) ? current : reported;
-  updateStreamDisplayModel(key, model);
-  updatePendingStreamModel(key, model);
+  const { display } = streamDisplayContext(runId, key);
+  const { model, effort, responseCheck } = change;
+  Object.assign(display, change);
+  if (model || effort) updatePendingStreamDisplay(key, runId, display.phase, model, effort);
+  // The newest routed launch owns the session controls. A late report for
+  // an older run still belongs on its own rows and in its own check.
+  const current = routedRunsFor(key).at(-1);
+  const controls = !current || current === runId;
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur) return {};
     let messages = cur.messages;
-    if (messages.some((m) => m.role === "assistant" && m.live)) {
-      messages = messages.map((m) =>
-        m.role === "assistant" && m.live ? { ...m, model } : m,
-      );
+    if (model || effort) {
+      for (let i = 0; i < messages.length; i++) {
+        const row = messages[i];
+        if (!row.live || row.role !== "assistant" || row.runId !== runId ||
+            (row.runPhase ?? 0) !== display.phase) continue;
+        if ((!model || row.model === model) && (!effort || row.effort === effort)) continue;
+        if (messages === cur.messages) messages = messages.slice();
+        messages[i] = { ...row, ...(model && { model }), ...(effort && { effort }) };
+      }
     }
+    // Keep a provider-qualified selection on the session control if the
+    // engine echoed its bare id. It isn't evidence for a sibling's rows.
+    const sessionModel = model && cur.activeModel?.endsWith(`/${model}`) ? cur.activeModel : model;
+    if (messages === cur.messages && (!controls || (
+      !responseCheck && (!effort || effort === cur.activeEffort) &&
+      (!sessionModel || (sessionModel === cur.activeModel && sessionModel === cur.reportedModel))
+    ))) return s;
     return {
       bySession: {
         ...s.bySession,
         [key]: {
           ...cur,
-          activeModel: model,
-          // What the engine says it runs is response-side evidence; the launch
-          // resolver must never start a turn with the name recorded here
-          // (#1554). `model` is the value the rows were just stamped with.
-          reportedModel: model,
+          // Response-side evidence must never seed a later launch (#1554).
+          ...(controls && sessionModel && { activeModel: sessionModel, reportedModel: sessionModel }),
+          ...(controls && effort && { activeEffort: effort }),
+          ...(controls && responseCheck && { responseCheck }),
           messages,
         },
       },
@@ -87,23 +182,26 @@ export function applyModelDisplay(
   });
 }
 
+/** Keep a qualified launch model when this same run echoes the bare id. */
+export function applyModelDisplay(
+  reported: string,
+  key: string,
+  deps: EngineEventDeps,
+  runId: string,
+) {
+  const current = readRunDisplay(runId)?.model;
+  const model = current?.endsWith(`/${reported}`) ? current : reported;
+  applyDisplay(key, deps, runId, { model });
+}
+
 /** Apply an engine-reported effort to the display. */
 export function applyEffortDisplay(
   reported: string,
   key: string,
   deps: EngineEventDeps,
+  runId: string,
 ) {
-  updateStreamDisplayEffort(key, reported);
-  deps.set((s) => {
-    const cur = s.bySession[key];
-    if (!cur || cur.activeEffort === reported) return {};
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: { ...cur, activeEffort: reported },
-      },
-    };
-  });
+  applyDisplay(key, deps, runId, { effort: reported });
 }
 
 /** `{model?, effort?}` payload of a launch/served selection event. */
@@ -137,24 +235,14 @@ export function onLaunch(event: ChatEngineEvent, key: string, deps: EngineEventD
   // Only an explicit true: older hosts never send the flag, and their
   // request-only check stays hidden as it always was.
   const reportsServed = data.reportsServed === true ? { reportsServed: true } : {};
-  if (model) applyModelDisplay(model, key, deps);
-  if (effort) applyEffortDisplay(effort, key, deps);
-  deps.set((s) => {
-    const cur = s.bySession[key];
-    if (!cur) return {};
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          responseCheck: {
-            requested: { model, effort, ...comparison },
-            served: { model: null, effort: null },
-            ...reportsServed,
-          },
-        },
-      },
-    };
+  applyDisplay(key, deps, event.runId, {
+    ...(model && { model }),
+    ...(effort && { effort }),
+    responseCheck: {
+      requested: { model, effort, ...comparison },
+      served: { model: null, effort: null },
+      ...reportsServed,
+    },
   });
 }
 
@@ -167,73 +255,17 @@ export function onServed(
 ) {
   const { model, effort } = selectionFields(event);
   if (!model && !effort) return;
-  deps.set((s) => {
-    const cur = s.bySession[key];
-    if (!cur) return {};
-    const prev = cur.responseCheck ?? {
-      requested: { model: null, effort: null },
-      served: { model: null, effort: null },
-    };
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          responseCheck: {
-            ...prev,
-            served: {
-              model: model ?? prev.served.model,
-              effort: effort ?? prev.served.effort,
-            },
-          },
-        },
+  const prev = readRunDisplay(event.runId)?.responseCheck;
+  applyDisplay(key, deps, event.runId, {
+    responseCheck: {
+      requested: prev?.requested ?? { model: null, effort: null },
+      ...(prev?.reportsServed && { reportsServed: true }),
+      served: {
+        model: model ?? prev?.served.model ?? null,
+        effort: effort ?? prev?.served.effort ?? null,
       },
-    };
+    },
   });
-}
-
-/** Values needed by every streamed chunk. Resolve them once per run instead
- * of reading the store and scanning open tabs for every delta. The cache is
- * updated when display metadata changes and dropped when the run settles. */
-interface StreamDisplayContext {
-  key: string;
-  model: string | null;
-  effort: string | null;
-}
-
-const streamDisplayContexts = new Map<string, StreamDisplayContext>();
-
-function streamDisplayContext(
-  runId: string,
-  key: string,
-  engine: string,
-  deps: EngineEventDeps,
-): StreamDisplayContext {
-  const cached = streamDisplayContexts.get(runId);
-  if (cached?.key === key) return cached;
-  const context = {
-    key,
-    model: stampedModel(deps, engine, key),
-    effort: stampedEffort(deps, engine, key),
-  };
-  streamDisplayContexts.set(runId, context);
-  return context;
-}
-
-function updateStreamDisplayModel(key: string, model: string) {
-  for (const context of streamDisplayContexts.values()) {
-    if (context.key === key) context.model = model;
-  }
-}
-
-function updateStreamDisplayEffort(key: string, effort: string) {
-  for (const context of streamDisplayContexts.values()) {
-    if (context.key === key) context.effort = effort;
-  }
-}
-
-export function dropStreamDisplayContext(runId: string) {
-  streamDisplayContexts.delete(runId);
 }
 
 export function onDelta(
@@ -247,13 +279,15 @@ export function onDelta(
   if (retryingKeys.has(key)) clearRetry(key, deps);
   const text = filterInternalFrameDelta(event.runId, event.data as string);
   if (!text) return;
-  const display = streamDisplayContext(event.runId, key, event.engine, deps);
+  const display = contentDisplay(event.runId, key, event.engine, deps);
   bufferStreamPart(
     key,
     "delta",
     text,
     display.model,
     display.effort,
+    event.runId,
+    display.phase,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -265,13 +299,15 @@ export function onThinking(
 ) {
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
-  const display = streamDisplayContext(event.runId, key, event.engine, deps);
+  const display = contentDisplay(event.runId, key, event.engine, deps);
   bufferStreamPart(
     key,
     "thinking",
     event.data as string,
     display.model,
     display.effort,
+    event.runId,
+    display.phase,
   );
   scheduleDeltaFlush(deps.set);
 }
@@ -298,9 +334,10 @@ export function onMessage(
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
   const pending = drainPending(key);
+  const display = contentDisplay(event.runId, key, event.engine, deps);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
-    const settled = settleLiveRows(applyPendingStream(prev, pending));
+    const settled = settleLiveRowsForRun(applyPendingStream(prev, pending), event.runId, display.phase);
     if (!text) {
       return {
         bySession: {
@@ -310,9 +347,7 @@ export function onMessage(
       };
     }
     const seq = settled.length ? settled[settled.length - 1].seq + 1 : 1;
-    const durationMs = prev.turnStartedAt
-      ? Math.max(0, Date.now() - prev.turnStartedAt)
-      : null;
+    const durationMs = Math.max(0, Date.now() - display.startedAt);
     return {
       bySession: {
         ...s.bySession,
@@ -322,11 +357,13 @@ export function onMessage(
             ...settled,
             {
               role: "assistant",
+              runId: event.runId,
+              runPhase: display.phase,
               ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
               text,
               ts: new Date().toISOString(),
-              model: stampedModel(deps, event.engine, key),
-              effort: stampedEffort(deps, event.engine, key),
+              ...(display.model && { model: display.model }),
+              ...(display.effort && { effort: display.effort }),
               durationMs,
               seq,
             },

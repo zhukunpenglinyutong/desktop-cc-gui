@@ -16,6 +16,7 @@
 //!   same net outcome; config denies never reach us.
 //! - Interrupt sends `POST /session/:id/abort`.
 
+use super::opencode::normalize_usage;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,8 +38,6 @@ mod v2;
 use questions::{form_questions, render_questions};
 pub(crate) use questions::{form_reply_body, reply_answers};
 use questions::{park_form, park_question};
-#[cfg(test)]
-use v2::v2_usage;
 
 /// The killed-flag poll cadence inside the select loop.
 const KILL_POLL: Duration = Duration::from_millis(150);
@@ -52,6 +51,9 @@ struct TurnView {
     part_types: HashMap<(String, String), String>,
     /// Usage from the latest finished assistant message (Done snapshot).
     last_usage: Option<Value>,
+    /// Latest emitted usage snapshot per assistant message. OpenCode can replay
+    /// `message.updated`, and may also update token counts for the same message.
+    usage_message_snapshots: HashMap<String, Value>,
     /// `"provider/model"` → effective context window, read once per turn from
     /// the server's merged config. opencode's usage payload carries only token
     /// counts, so the window has to be attached from here or the gauge falls
@@ -581,11 +583,32 @@ fn sse_frame_complete(buffer: &[u8]) -> bool {
 }
 
 fn event_session_id(value: &Value) -> Option<&str> {
-    value
-        .pointer("/properties/sessionID")
-        .or_else(|| value.pointer("/data/sessionID"))
-        .or_else(|| value.pointer("/data/form/sessionID"))
-        .and_then(Value::as_str)
+    let properties = &value["properties"];
+    let data = &value["data"];
+    let direct = properties.get("sessionID");
+    let info = properties["info"].get("sessionID");
+    let part = properties["part"].get("sessionID");
+    let session = data.get("sessionID");
+    let form = data["form"].get("sessionID");
+
+    // The v1 message kinds each have one required location. Another field
+    // cannot substitute for a missing ID on a global, multi-session stream.
+    let id = match value["type"].as_str() {
+        Some("message.updated") => info,
+        Some("message.part.updated") => part,
+        Some("message.part.delta") => direct,
+        _ => direct.or(session).or(form),
+    }?
+    .as_str()?;
+    if id.trim().is_empty()
+        || [direct, info, part, session, form]
+            .into_iter()
+            .flatten()
+            .any(|other| other.as_str() != Some(id))
+    {
+        return None;
+    }
+    Some(id)
 }
 
 /// On v1, bypass remembers approvals within the session. On v2, even bypass

@@ -2,6 +2,30 @@ use super::*;
 
 use super::super::follow::{handle_assistant_stream, handle_session_event};
 #[tokio::test]
+async fn metrics_dsh_groups_snapshots_within_each_started_attempt() {
+    let (core, _, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = TurnView::default();
+    let start = json!({"type":"start"});
+    let end = json!({"type":"end"});
+    let chunk = |n| json!({"type":"chunk","chunk":{"type":"usage","usage":{"outputTokens":n}}});
+    for frame in [
+        start.clone(), chunk(2), chunk(5), end.clone(),
+        start.clone(), end.clone(), start, chunk(5), end,
+    ] {
+        handle_assistant_stream(&core, &mut state, &mut view, &json!({"frame":frame}));
+    }
+    core.sink.flush();
+    let events = collect_kinds(&emitter.0.lock().unwrap());
+    assert_eq!(events.len(), 4);
+    assert!(events.iter().all(|(kind, _)| kind == "usage"));
+    assert_eq!(events[0].1["usage_step_id"], events[1].1["usage_step_id"]);
+    assert_ne!(events[1].1["usage_step_id"], events[3].1["usage_step_id"]);
+    assert_eq!(events[2].1, json!({}));
+    assert_eq!(view.last_usage.as_ref(), Some(&events[3].1));
+}
+
+#[tokio::test]
 async fn tool_messages_preserve_call_id_in_emitted_payloads() {
     let emitter = Arc::new(CollectingEmitter(StdMutex::new(Vec::new())));
     let core = TurnCore {

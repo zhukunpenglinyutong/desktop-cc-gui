@@ -1,6 +1,160 @@
 use super::*;
 
 #[test]
+fn metrics_claude_history_ignores_nested_assistant_usage() {
+    use serde_json::json;
+    let log = [
+        claude_user("question", false),
+        json!({"type":"assistant","message":{"content":"parent","usage":{
+            "input_tokens":10,"output_tokens":8,"cache_read_input_tokens":0
+        }}}),
+        json!({"type":"assistant","parent_tool_use_id":"child","message":{
+            "content":"nested","usage":{"input_tokens":50,"output_tokens":99}
+        }}),
+    ].iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    let rows = collect_session(log.as_bytes(), &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new()).messages;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].text, "parent");
+    assert_eq!(rows[1].usage.as_ref().unwrap()["output_tokens"], 8);
+}
+
+#[test]
+fn claude_anonymous_equal_responses_bill_once_each_on_the_last_visible_text() {
+    use serde_json::json;
+    let response = json!({"type":"assistant","message":{"content":"相同🙂","usage":{
+        "input_tokens":10,"cache_read_input_tokens":90,"output_tokens":10
+    }}});
+    let log = [
+        claude_user("question", false),
+        response.clone(),
+        response,
+        json!({"type":"assistant","message":{"content":"·"}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let rows = collect_session(
+        log.as_bytes(),
+        &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new(),
+    )
+    .messages;
+    assert!(rows[1].usage.is_none());
+    assert!(rows[3].usage.is_none());
+    let usage = rows[2].usage.as_ref().unwrap();
+    assert_eq!(usage["input_tokens"], 20);
+    assert_eq!(usage["cache_read_input_tokens"], 180);
+    assert_eq!(usage["output_tokens"], 20);
+    assert_eq!(usage["total_tokens"], 220);
+    assert_eq!(usage["context_usage"]["total_tokens"], 110);
+}
+
+#[test]
+fn claude_counts_each_source_response_once_including_tool_only_blocks() {
+    use serde_json::json;
+    let a = json!({"input_tokens":10,"cache_read_input_tokens":90,"output_tokens":10});
+    let b = json!({"input_tokens":90,"cache_read_input_tokens":10,"output_tokens":20});
+    let lines = [
+        claude_user("question", false),
+        json!({"type":"assistant","message":{"id":"A","content":[
+            {"type":"tool_use","id":"x","name":"read"},
+            {"type":"tool_use","id":"y","name":"read"}],"usage":a}}),
+        json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"y","content":"second"},
+            {"type":"tool_result","tool_use_id":"x","content":"first"}]}}),
+        json!({"type":"assistant","message":{"id":"B","content":[
+            {"type":"text","text":"working"},{"type":"tool_use","id":"z","name":"list"},
+            {"type":"text","text":"almost"}],"usage":b}}),
+        json!({"type":"assistant","message":{"id":"B","content":"done","usage":b}}),
+        json!({"type":"user","message":{"content":[{"type":"document"}]}}),
+        json!({"type":"assistant","message":{"id":"C","content":[
+            {"type":"tool_use","id":"d","name":"read"}],"usage":a}}),
+    ];
+    let log = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rows = collect_session(
+        log.as_bytes(),
+        &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new(),
+    )
+    .messages;
+    assert_eq!(
+        user_row_lines("claude", log.as_bytes(), &HashSet::new()),
+        [0, usize::MAX]
+    );
+    assert_eq!(rows[1].result, Some(json!("first")));
+    assert_eq!(rows[2].result, Some(json!("second")));
+    assert_eq!(rows[6].text, "done");
+    assert!(rows
+        .iter()
+        .filter(|row| row.text != "done")
+        .all(|row| row.usage.is_none()));
+    let usage = rows[6].usage.as_ref().unwrap();
+    assert_eq!(usage["output_tokens"], 30);
+    assert_eq!(usage["input_tokens"], 100);
+    assert_eq!(usage["cache_read_input_tokens"], 100);
+    assert_eq!(usage["total_tokens"], 230);
+    assert_eq!(usage["context_usage"]["total_tokens"], 120);
+    assert_eq!(usage["context_usage"]["cache_read_input_tokens"], 10);
+}
+
+#[test]
+fn claude_replyless_request_owns_its_post_compaction_occupancy() {
+    use serde_json::json;
+    let log = [
+        claude_user("one", false),
+        json!({"type":"assistant","message":{"content":"done","usage":{
+            "input_tokens":10,"cache_read_input_tokens":90,"output_tokens":10
+        }}}),
+        claude_user("two", false),
+        json!({"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":8}}),
+    ]
+    .iter()
+    .map(Value::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let rows = collect_session(
+        log.as_bytes(),
+        &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new(),
+    )
+    .messages;
+    assert_eq!(rows.len(), 3);
+    let previous = rows[1].usage.as_ref().unwrap();
+    assert_eq!(previous["output_tokens"], 10);
+    assert_eq!(previous["context_usage"]["total_tokens"], 110);
+    assert_eq!(rows[2].role, "user");
+    assert_eq!(
+        rows[2].usage,
+        Some(json!({"context_usage":{"input_tokens":8,"total_tokens":8}}))
+    );
+}
+
+#[test]
+fn claude_tool_only_request_keeps_context_but_has_no_billed_reply() {
+    use serde_json::json;
+    let prompt = claude_user("new question", false);
+    let tool = json!({"type":"assistant","message":{"id":"A","content":[
+        {"type":"tool_use","name":"read","id":"x"}
+    ],"usage":{"input_tokens":5,"output_tokens":3,"cache_read_input_tokens":0}}});
+    let log = format!("{prompt}\n{tool}");
+    let rows = collect_session(
+        log.as_bytes(),
+        &extractor_for("claude", ImageMode::Collect),
+        &HashSet::new(),
+    ).messages;
+    let usage = rows[0].usage.as_ref().unwrap();
+    assert_eq!(usage["context_usage"]["total_tokens"], 8);
+    assert!(usage.get("output_tokens").is_none());
+    assert!(rows[1].usage.is_none());
+}
+
+#[test]
 fn adjacent_commands_in_other_transcripts_do_not_imply_a_pair() {
     for engine in ["claude", "pi", "omp"] {
         let (user, marker) = if engine == "claude" {
@@ -415,6 +569,28 @@ fn claude_clear_without_stdout_does_not_become_the_title() {
         claude_user("你好", false),
     ];
     assert_eq!(claude_texts(&lines), ["你好"]);
+}
+
+#[test]
+fn claude_compaction_does_not_inflate_the_billed_prompt_or_change_cache_rate() {
+    use serde_json::json;
+    let boundary = || extract_claude_line(&json!({
+        "type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens": 8}
+    }), ImageMode::Collect);
+    let answer = || LineRow {
+        usage: Some(json!({"input_tokens":10, "cache_read_input_tokens":10, "output_tokens":2})),
+        ..LineRow::new("assistant", "reply".into(), None)
+    };
+    let mut rows = boundary();
+    rows.push(answer());
+    rows.extend(boundary());
+    rows.push(answer());
+    let messages = fold_rows(rows).messages;
+    let first = messages[0].usage.as_ref().unwrap();
+    assert_eq!(first["input_tokens"], 10);
+    assert_eq!(first["cache_read_input_tokens"], 10);
+    assert_eq!(first["context_usage"]["total_tokens"], 8);
+    assert_eq!(messages[1].usage.as_ref().unwrap()["input_tokens"], 10);
 }
 
 #[test]

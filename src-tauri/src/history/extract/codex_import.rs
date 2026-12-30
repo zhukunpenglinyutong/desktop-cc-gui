@@ -3,8 +3,8 @@
 //! literal user/model text. Never infer an import from the message body.
 
 use super::{
-    extract_codex_line, type_str, wrapped_tag_only, ImageMode, LineExtractor, LineRow, LineRows,
-    COMPACT_SUMMARY_ROLE,
+    extract_codex_line, type_str, valid_context_window, wrapped_tag_only, CodexUsageKey, ImageMode,
+    LineExtractor, LineRow, LineRows, COMPACT_SUMMARY_ROLE,
 };
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
@@ -63,7 +63,7 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
             "session_meta" | "turn_context" => turn.set(Turn::Native),
             "response_item" if turn.get() != Turn::Native => {
                 if let Some(row) = imported_row(payload, value["timestamp"].as_str(), &turn) {
-                    return vec![row];
+                    return compact.borrow_mut().observe(value, vec![row], turn.get());
                 }
             }
             _ => {}

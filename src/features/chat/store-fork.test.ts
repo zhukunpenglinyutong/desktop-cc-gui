@@ -365,9 +365,11 @@ describe("插件续接原生会话", () => {
 
   it.each([true, false])("待发键共享时只停止插件轮次（终态早于回执：%s）", async (early) => {
     const pendingKey = `new:${target.engine}:${WS}`;
+    const userRun = `user-pending-run-${early}`;
+    const pluginRun = `plugin-pending-run-${early}`;
     vi.mocked(ipc.sendMessage)
-      .mockResolvedValueOnce({ runId: "user-pending-run", sessionId: null })
-      .mockResolvedValueOnce({ runId: "plugin-pending-run", sessionId: null });
+      .mockResolvedValueOnce({ runId: userRun, sessionId: null })
+      .mockResolvedValueOnce({ runId: pluginRun, sessionId: null });
     useChatStore.getState().startNewChat(WS);
     await useChatStore.getState().send("用户的新聊天", []);
     const scope = { engine: target.engine, workspacePath: WS };
@@ -376,9 +378,9 @@ describe("插件续接原生会话", () => {
     const ack = Promise.withResolvers<boolean>();
     vi.mocked(ipc.interruptSession).mockReturnValueOnce(ack.promise);
     const stop = interruptPluginChatRun("pending-owner", scope);
-    await vi.waitFor(() => expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([["plugin-pending-run"]]));
+    await vi.waitFor(() => expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[pluginRun]]));
     const deliverTerminal = () => handleEngineEvents([{
-      engine: target.engine, runId: "plugin-pending-run", kind: "done", sessionId: null, seq: 1, data: {},
+      engine: target.engine, runId: pluginRun, kind: "done", sessionId: null, seq: 1, data: {},
     }], engineDeps());
     if (early) {
       deliverTerminal();
@@ -390,7 +392,7 @@ describe("插件续接原生会话", () => {
     expect(useChatStore.getState().streamingByKey[pendingKey]).toBe(true);
     expect(useChatStore.getState().bySession[pendingKey].interrupted).toBeFalsy();
     await useChatStore.getState().interrupt({ ...scope, sessionId: null });
-    expect(ipc.interruptSession).toHaveBeenLastCalledWith("user-pending-run");
+    expect(ipc.interruptSession).toHaveBeenLastCalledWith(userRun);
   });
 
   it("Bot 解析期间开始刷新历史时拒绝续接，不追加消息", async () => {

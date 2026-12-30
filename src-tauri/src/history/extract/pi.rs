@@ -244,6 +244,20 @@ fn pi_async_result_rows(value: &Value) -> LineRows {
     }]
 }
 
+pub(super) fn extractor(engine: &str, images: ImageMode) -> super::LineExtractor<'_> {
+    let scope = std::cell::Cell::new(0);
+    Box::new(move |value| {
+        if type_str(value) == "message" && value["message"]["role"] == "user" {
+            scope.set(scope.get() + 1);
+        }
+        let mut rows = extract_pi_family_line(engine, value, images);
+        for row in &mut rows {
+            row.request_scope = scope.get();
+        }
+        rows
+    })
+}
+
 /// pi/omp session lines: {type:"message", timestamp, message:{role, content, usage?}}
 pub(super) fn extract_pi_family_line(engine: &str, value: &Value, images: ImageMode) -> LineRows {
     if value.get("type").and_then(Value::as_str) == Some("custom_message")
@@ -312,7 +326,7 @@ fn user_rows(engine: &str, message: &Value, images: ImageMode, ts: Option<String
 // order so the timeline shows tool calls where they actually happened.
 fn assistant_rows(value: &Value, message: &Value, ts: Option<String>) -> LineRows {
     let (mut rows, text) = assistant_parts(message, &ts, crate::engine::pi_family::tool_label);
-    // Pi only attaches metadata to a trailing text segment, unlike MiniMax.
+    // Pi attaches display metadata to a trailing text segment.
     let text = if message["content"].is_array() {
         text
     } else {
@@ -320,7 +334,6 @@ fn assistant_rows(value: &Value, message: &Value, ts: Option<String>) -> LineRow
     };
     if !text.trim().is_empty() {
         rows.push(LineRow {
-            usage: message.get("usage").cloned(),
             model: message["model"].as_str().map(str::to_owned),
             effort: value
                 .get("effort")
@@ -331,6 +344,11 @@ fn assistant_rows(value: &Value, message: &Value, ts: Option<String>) -> LineRow
             ..LineRow::new("assistant", text, ts)
         });
     }
+    let id = message["responseId"].as_str()
+        .or_else(|| message["response_id"].as_str())
+        .or_else(|| message["id"].as_str())
+        .or_else(|| value["id"].as_str());
+    super::append_response_usage(&mut rows, id, message);
     rows
 }
 

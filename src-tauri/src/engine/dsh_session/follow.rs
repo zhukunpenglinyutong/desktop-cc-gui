@@ -159,7 +159,18 @@ pub(super) fn handle_assistant_stream(
 ) {
     let frame = value.get("frame").cloned().unwrap_or(Value::Null);
     match frame.get("type").and_then(Value::as_str) {
-        Some("start") => view.attempt_streamed_text = false,
+        Some("start") => {
+            view.attempt_streamed_text = false;
+            view.attempt_number += 1;
+            view.attempt_has_usage = Some(false);
+        }
+        Some("end") => {
+            if view.attempt_has_usage.take() == Some(false) {
+                // Don't let an unreported attempt donate its stream time to
+                // the next model request, or leave a partial cache ratio.
+                core.dispatch_event(state, EngineEvent::Usage(json!({})));
+            }
+        }
         Some("chunk") => {
             let chunk = frame.get("chunk").cloned().unwrap_or(Value::Null);
             match chunk.get("type").and_then(Value::as_str) {
@@ -177,8 +188,12 @@ pub(super) fn handle_assistant_stream(
                     }
                 }
                 Some("usage") => {
-                    if let Some(usage) = chunk.get("usage") {
-                        let usage = attach_context_window(usage.clone(), view.context_window);
+                    if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
+                        let mut usage = attach_context_window(usage.clone(), view.context_window);
+                        if let Some(reported) = &mut view.attempt_has_usage {
+                            *reported = true;
+                            usage["usage_step_id"] = json!(format!("attempt-{}", view.attempt_number));
+                        }
                         view.last_usage = Some(usage.clone());
                         core.dispatch_event(state, EngineEvent::Usage(usage));
                     }
@@ -186,7 +201,7 @@ pub(super) fn handle_assistant_stream(
                 _ => {} // block-start / block-end / tool-call-delta / finish
             }
         }
-        _ => {} // end frames: the durable events settle the turn
+        _ => {} // The durable events settle the turn.
     }
 }
 

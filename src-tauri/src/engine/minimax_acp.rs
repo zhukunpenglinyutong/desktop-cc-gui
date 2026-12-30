@@ -13,8 +13,8 @@
 //! - `session/prompt` streams `session/update` notifications
 //!   (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 //!   `tool_call_update`, `usage_update` {used, size}) and resolves
-//!   `{stopReason}` with no `_meta` — end-of-turn usage comes from
-//!   `usage_update`, not the prompt result.
+//!   `{stopReason}` with no `_meta`. The shared ACP driver reports occupancy
+//!   from `usage_update` and handles versions that also return a bill.
 //! - `promptCapabilities.image` is false: images travel as absolute paths
 //!   inside the text block for the agent's own file tools.
 //! - Interactive permission asks are standard ACP
@@ -72,6 +72,10 @@ use config::parse_model_option_value;
 pub(super) fn prompt_blocks(text: &str, images: &[String], workspace: &Path) -> Vec<Value> {
     let prompt = super::images::minimax_prompt_with_images(text, images, workspace);
     vec![json!({ "type": "text", "text": prompt })]
+}
+
+pub(super) fn prompt_usage(result: &Value) -> Option<Value> {
+    super::minimax::normalize_exec_usage(result.get("_meta")).map(super::usage::with_prompt_total)
 }
 
 /// Live model catalog via a throwaway `mcode acp` handshake in the temp

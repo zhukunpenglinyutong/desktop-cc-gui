@@ -17,7 +17,19 @@ fn compact_result_line() -> String {
 }
 
 #[test]
-fn compact_boundary_emits_usage_and_overrides_turn_result_once() {
+fn compacted_reply_keeps_its_billed_cache_and_separate_occupancy() {
+    let raw = serde_json::json!({
+        "input_tokens":100,"cache_read_input_tokens":100,"output_tokens":30,"total_tokens":230
+    });
+    let usage = compact_usage(90, Some(&raw));
+    assert_eq!(usage["cache_read_input_tokens"], 100);
+    assert_eq!(usage["input_tokens"], 100);
+    assert_eq!(usage["total_tokens"], 230);
+    assert_eq!(usage["context_usage"]["total_tokens"], 120);
+}
+
+#[test]
+fn compact_boundary_emits_occupancy_and_preserves_billing_once() {
     let engine = ClaudeEngine::new();
     let boundary = serde_json::json!({
         "type": "system",
@@ -30,22 +42,24 @@ fn compact_boundary_emits_usage_and_overrides_turn_result_once() {
     assert_eq!(out.len(), 1);
     match &out[0] {
         EngineEvent::Usage(usage) => {
-            assert_eq!(usage["input_tokens"], 8038);
-            assert_eq!(usage["total_tokens"], 8038);
+            assert!(usage.get("input_tokens").is_none());
+            assert_eq!(usage["context_usage"]["input_tokens"], 8038);
+            assert_eq!(usage["context_usage"]["total_tokens"], 8038);
         }
         _ => panic!("expected usage event"),
     }
 
-    // The following result's billing usage is replaced by the
-    // post-compaction occupancy, keeping output and the context window.
+    // The following result carries both billing and post-compaction occupancy.
     let mut out = Vec::new();
     engine.parse_line(&compact_result_line(), &mut out);
     match &out[0] {
         EngineEvent::Done { usage, .. } => {
             let usage = usage.as_ref().expect("usage");
-            assert_eq!(usage["input_tokens"], 8038);
+            assert_eq!(usage["input_tokens"], 30190);
             assert_eq!(usage["output_tokens"], 1200);
-            assert_eq!(usage["total_tokens"], 8038 + 1200);
+            assert_eq!(usage["total_tokens"], 31390);
+            assert_eq!(usage["context_usage"]["input_tokens"], 8038);
+            assert_eq!(usage["context_usage"]["total_tokens"], 8038 + 1200);
             assert_eq!(usage["model_context_window"], 200000);
         }
         _ => panic!("expected done event"),
@@ -56,9 +70,29 @@ fn compact_boundary_emits_usage_and_overrides_turn_result_once() {
     engine.parse_line(&compact_result_line(), &mut out);
     match &out[0] {
         EngineEvent::Done { usage, .. } => {
-            assert_eq!(usage.as_ref().expect("usage")["input_tokens"], 30190);
+            let usage = usage.as_ref().expect("usage");
+            assert_eq!(usage["input_tokens"], 30190);
+            assert!(usage.get("context_usage").is_none());
         }
         _ => panic!("expected done event"),
+    }
+}
+
+#[test]
+fn metrics_claude_child_result_cannot_settle_parent_and_errors_keep_usage() {
+    let engine = ClaudeEngine::new();
+    for filter in [true, false] {
+        let mut out = Vec::new();
+        let mut frame = serde_json::json!({
+            "type":"result","is_error":true,"parent_tool_use_id":"child",
+            "result":"failed","usage":{"input_tokens":30,"output_tokens":7}
+        });
+        engine.parse_line_with(&frame.to_string(), &mut out, filter);
+        assert!(out.is_empty(), "{out:?}");
+        frame["parent_tool_use_id"] = Value::Null;
+        engine.parse_line_with(&frame.to_string(), &mut out, filter);
+        assert!(matches!(&out[..], [EngineEvent::Usage(usage), EngineEvent::Error(_)]
+            if usage["output_tokens"] == 7), "{out:?}");
     }
 }
 
@@ -92,6 +126,16 @@ fn compact_boundary_without_metadata_stays_silent() {
 /// read the window the CLI reports per model. The result line carries it
 /// under `modelUsage`; the model that did the work is the busiest one, so
 /// a cheap subagent's window must not win a mixed turn.
+#[test]
+fn metrics_claude_invalid_model_counters_do_not_overflow_window_selection() {
+    let result = serde_json::json!({"modelUsage":{
+        "invalid":{"contextWindow":100,"inputTokens":i64::MAX,"outputTokens":10},
+        "main":{"contextWindow":200,"inputTokens":50}
+    }});
+    let usage = attach_reported_context_window(serde_json::json!({}), &result);
+    assert_eq!(usage["model_context_window"], 200);
+}
+
 #[test]
 fn result_reports_the_window_of_the_model_that_did_the_work() {
     let line = serde_json::json!({
@@ -188,8 +232,7 @@ fn explicit_context_window_beats_the_model_map() {
     }
 }
 
-/// A compacted turn's usage is rebuilt from the boundary, so the window
-/// has to be re-attached there too — that path dropped it before.
+/// A compacted turn still needs the reported window for its occupancy.
 #[test]
 fn compacted_turn_keeps_the_reported_window() {
     let engine = ClaudeEngine::new();
@@ -216,7 +259,9 @@ fn compacted_turn_keeps_the_reported_window() {
     match &out[0] {
         EngineEvent::Done { usage, .. } => {
             let usage = usage.as_ref().expect("usage");
-            assert_eq!(usage["input_tokens"], 40000);
+            assert_eq!(usage["input_tokens"], 900000);
+            assert_eq!(usage["context_usage"]["input_tokens"], 40000);
+            assert_eq!(usage["context_usage"]["total_tokens"], 40050);
             assert_eq!(usage["model_context_window"], 1_000_000);
         }
         _ => panic!("expected done event"),

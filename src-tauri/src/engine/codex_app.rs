@@ -153,6 +153,9 @@ struct TurnView {
     /// Last `thread/tokenUsage/updated` payload, folded into this turn's Done:
     /// the terminal notification itself carries no usage.
     last_usage: Option<Value>,
+    /// A resume can publish the previous turn's counters before the new
+    /// turn identifies itself. Only confirmed steps go to the reader.
+    usage: notifications::TurnUsage,
     exit_unconfirmed: bool,
     isolated_home: Option<std::path::PathBuf>,
     /// This run is a human-approved planning turn (`permission == "plan"`):
@@ -317,7 +320,7 @@ async fn settle(
             view.last_usage.clone()
         };
         let session_id = state.native_session_id.clone();
-        core.dispatch_event(state, EngineEvent::Done { session_id, usage });
+        view.dispatch_done(core, state, EngineEvent::Done { session_id, usage });
     }
     core.registry.remove_if_pid(&core.run_id, virtual_pid);
     // Clean up both the native session id (if the CLI reported one) and the
@@ -454,7 +457,7 @@ async fn pump_turn_to_end(
     // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
     let mut interrupt = started.clone();
-    server
+    let result = server
         .pump(
             "turn",
             Expect::Turn,
@@ -463,8 +466,9 @@ async fn pump_turn_to_end(
             Some(&mut interrupt),
             (core, state, view),
         )
-        .await?;
-    Ok(())
+        .await;
+    view.end_usage();
+    result.map(|_| ())
 }
 
 /// Verification handle for a plan-decision turn.

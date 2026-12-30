@@ -335,8 +335,10 @@ impl ClaudeEngine {
             return;
         };
         let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
-        if drop_subagent_lines
-            && matches!(event_type, "assistant" | "user" | "stream_event")
+        // A nested result can never settle the parent. CodeBuddy still
+        // surfaces the foreground child's content and file operations.
+        if (event_type == "result"
+            || (drop_subagent_lines && matches!(event_type, "assistant" | "user" | "stream_event")))
             && value
                 .get("parent_tool_use_id")
                 .and_then(Value::as_str)
@@ -390,18 +392,18 @@ fn attach_reported_context_window(mut usage: Value, source: &Value) -> Value {
     let busiest = models
         .values()
         .filter_map(|model| {
-            let window = model.get("contextWindow").and_then(Value::as_i64)?;
+            let window = super::usage::token_count(&model["contextWindow"])?;
             if window <= 0 {
                 return None;
             }
-            let tokens: i64 = [
+            let tokens: u64 = [
                 "inputTokens",
                 "outputTokens",
                 "cacheReadInputTokens",
                 "cacheCreationInputTokens",
             ]
             .iter()
-            .filter_map(|key| model.get(*key).and_then(Value::as_i64))
+            .filter_map(|key| super::usage::token_count(&model[*key]))
             .sum();
             Some((tokens, window))
         })
@@ -421,20 +423,13 @@ fn attach_reported_context_window(mut usage: Value, source: &Value) -> Value {
 /// window is carried over so the breakdown keeps its segments and scale
 /// (total = post_tokens + output_tokens).
 fn compact_usage(post_tokens: i64, raw: Option<&Value>) -> Value {
-    let output = raw
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let mut usage = serde_json::json!({
+    let mut usage = raw.filter(|value| value.is_object()).cloned().unwrap_or_else(|| serde_json::json!({}));
+    let output = usage["output_tokens"].as_u64().unwrap_or(0);
+    usage["context_usage"] = serde_json::json!({
         "input_tokens": post_tokens,
         "output_tokens": output,
-        "total_tokens": post_tokens + output,
+        "total_tokens": (post_tokens as u64).saturating_add(output),
     });
-    if let (Some(raw), Some(obj)) = (raw, usage.as_object_mut()) {
-        if let Some(window) = raw.get("model_context_window") {
-            obj.insert("model_context_window".to_string(), window.clone());
-        }
-    }
     usage
 }
 

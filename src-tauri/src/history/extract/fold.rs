@@ -1,5 +1,5 @@
 use super::{
-    walk_lines, BufRead, HashSet, LineExtractor, LineRow, Message, ParsedSession, Value,
+    combine_turn_usage, walk_lines, BufRead, CodexUsageKey, TurnUsage, HashSet, LineExtractor, LineRow, Message, ParsedSession, Value,
     COMPACT_SUMMARY_ROLE,
 };
 use std::collections::HashMap;
@@ -91,21 +91,6 @@ pub(super) fn collect_session(
     try_collect_session(reader, extract, accepted_internal_frames).unwrap()
 }
 
-fn merge_usage(last: &mut Message, mut usage: Option<Value>) {
-    let previous_window = last
-        .usage
-        .as_ref()
-        .and_then(|prev| prev.get("model_context_window"));
-    if let (Some(window), Some(next)) = (
-        previous_window,
-        usage.as_mut().and_then(Value::as_object_mut),
-    ) {
-        next.entry("model_context_window")
-            .or_insert_with(|| window.clone());
-    }
-    last.usage = usage;
-}
-
 // Tool result marker: fold onto its named call when the transcript
 // carries toolCallId, else retain the legacy latest-unresolved
 // fallback used by Claude transcripts.
@@ -141,6 +126,15 @@ fn inferred_duration(row: &LineRow, user_ts: Option<i64>) -> Option<i64> {
         .then_some(duration)
 }
 
+/// Match the live reply predicate. Keep punctuation-only rows for sequence
+/// numbers and command pairing without making them the owner of turn spend.
+pub(super) fn visible_reply(text: &str) -> bool {
+    static VISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{L}\p{N}\p{Extended_Pictographic}]").unwrap()
+    });
+    VISIBLE.is_match(text)
+}
+
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
 /// durations, seq numbering) — opencode feeds it from its storage-tree walk
 /// instead of an NDJSON line reader.
@@ -148,22 +142,88 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
-    let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
+    let mut request_scope = 0;
+    let mut request_row = None;
+    let mut usage_target: Option<usize> = None;
+    let mut turn_usage = TurnUsage::default();
+    let mut pending_usage = None;
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
     // so pairing them back up by the latest row still missing one mislabels
     // parallel calls; the id is what actually names the call.
     let mut call_rows: HashMap<String, usize> = HashMap::new();
-    for row in rows {
-        // A request with no output can still report usage. An older turn's
-        // reply must never receive that report, even after filtering a row.
-        if row.role == "__usage__" {
-            if let Some((_, index)) = usage_target.filter(|(scope, _)| *scope == row.request_scope)
+    for mut row in rows {
+        // A compaction owns its own readings, even within a native task. With
+        // no prior answer, pre-marker readings belong to the marker itself.
+        let is_reply = row.role == COMPACT_SUMMARY_ROLE
+            || (row.role == "assistant" && visible_reply(&row.text));
+        let separate_compaction = is_reply
+            && usage_target.is_some_and(|index| {
+                row.role == COMPACT_SUMMARY_ROLE || messages[index].role == COMPACT_SUMMARY_ROLE
+            });
+        if row.request_scope != request_scope
+            || (row.role == "user" && row.has_content())
+            || separate_compaction
+        {
+            turn_usage.finish(&mut messages, usage_target.take(), request_row.take());
+            if request_scope != row.request_scope {
+                last_user_ts = None;
+            }
+            pending_usage = None;
+            request_scope = row.request_scope;
+        }
+        // A Claude post-compaction reading is occupancy, never another
+        // prompt. It cannot be added to the last or the following reply.
+        if row.occupancy_only {
+            if !turn_usage.steps.is_empty() {
+                // The turn aggregate is written at finish, after this row.
+                turn_usage.occupancy = row.usage;
+            } else if let (Some(index), Some(snapshot)) = (usage_target.or(request_row), row.usage)
             {
-                merge_usage(&mut messages[index], row.usage);
+                let usage = messages[index]
+                    .usage
+                    .get_or_insert_with(|| serde_json::json!({}));
+                usage["context_usage"] = snapshot;
             }
             continue;
         }
+        if row.role == "__window__" {
+            turn_usage.window = row.usage.as_ref().and_then(super::valid_context_window);
+            continue;
+        }
+        if row.missing_response_usage {
+            turn_usage.source_step(row.response_id.take(), None);
+        }
+        if row.role == "__response_step__" {
+            turn_usage.keep_request_occupancy = true;
+            turn_usage.source_step(row.response_id, row.usage);
+            continue;
+        }
+        // A confirmed local summary carries its own usage, detached from the
+        // response it replaced. A later post-compaction snapshot supersedes it.
+        let usage_key = if row.confirmed_compact && row.role == COMPACT_SUMMARY_ROLE {
+            Some(CodexUsageKey::Snapshot)
+        } else {
+            row.codex_usage_key.take()
+        };
+        if let Some(key) = usage_key {
+            turn_usage.codex_reading(key, row.usage.take());
+        } else if row.role == "__usage__" {
+            // Other engines' standalone markers still belong to the nearest
+            // reply, not to the last assistant message in the whole turn.
+            if let Some(index) = usage_target {
+                let last = &mut messages[index];
+                last.usage = combine_turn_usage(last.usage.take(), row.usage.take());
+            } else {
+                pending_usage = combine_turn_usage(pending_usage, row.usage.take());
+            }
+        }
+        if row.role == "__usage__" {
+            continue;
+        }
+        // Tool result marker: fold onto its named call when the transcript
+        // carries toolCallId, else retain the legacy latest-unresolved
+        // fallback used by Claude transcripts.
         if row.role == "__tool_result__" {
             pair_tool_result(row, &call_rows, &mut messages);
             continue;
@@ -178,14 +238,18 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             continue;
         }
         if row.role == "user" {
+            request_row = Some(messages.len());
             last_user_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         }
         let duration_ms = row
             .duration_ms
             .or_else(|| inferred_duration(&row, last_user_ts));
         seq += 1;
-        if matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE) {
-            usage_target = Some((row.request_scope, messages.len()));
+        if is_reply {
+            usage_target = Some(messages.len());
+            if pending_usage.is_some() {
+                row.usage = combine_turn_usage(pending_usage.take(), row.usage);
+            }
         }
         // Keep both records for forks and pagination. Only the immediately
         // preceding, identified command can own this marker.
@@ -222,5 +286,6 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             images: row.images,
         });
     }
+    turn_usage.finish(&mut messages, usage_target, request_row);
     ParsedSession { messages }
 }

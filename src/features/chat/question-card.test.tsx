@@ -23,7 +23,7 @@ import { SessionScope } from "./split/session-scope";
 import { useChatStore } from "./store";
 import { handleEngineEvents } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { EMPTY_SESSION, retireRunRoute, runRouting } from "./store/stream";
 import { ASK_OTHER_OPTION, askLoops } from "./store/ask-loop";
 
 const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -84,6 +84,7 @@ describe("QuestionCard free-form Other", () => {
 
   afterEach(() => {
     act(() => root.unmount());
+    retireRunRoute("run-1");
     container.remove();
   });
 
@@ -138,13 +139,16 @@ function approvalDecisions() {
   });
 
   it("clears approval details when Stop finishes before the settle event", async () => {
+    // Stop permanently retires its run ID, including late question events.
+    const runId = "stopped-approval";
     handleEngineEvents([{
       ...questionEvent(),
+      runId,
       data: { requestId: "stop-1", permission: { toolName: "Bash", input: { command: "pwd" } } },
     }], deps());
     act(() => root.render(<QuestionDock onStop={() => void useChatStore.getState().interrupt()} />));
     await act(async () => buttonByText("停止")!.click());
-    handleEngineEvents([settledEvent("stop-1")], deps());
+    handleEngineEvents([{ ...settledEvent("stop-1"), runId }], deps());
     expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
     expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
     expect(container.textContent).not.toContain("pwd");

@@ -62,6 +62,24 @@ fn append(path: &Path, text: &str) {
 }
 
 #[test]
+fn response_ids_reach_the_live_step_reducer() {
+    let dir = scratch("responses");
+    let (mut tail, path) = tail_over(&dir, T1);
+    for (id, output) in [("a", 9), ("b", 20), ("a", 10)] {
+        let mut record: Value = serde_json::from_str(&record_line(1000, output, 1000 + output)).unwrap();
+        record["payload"]["response_id"] = Value::from(id);
+        append(&path, &format!("{record}\n"));
+    }
+    let reports = tail.poll();
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports[0]["usage_step_id"], "a");
+    assert_eq!(reports[1]["usage_step_id"], "b");
+    assert_eq!(reports[2]["usage_step_id"], "a");
+    drop(tail);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn each_response_record_is_reported_once() {
     let dir = scratch("records");
     let (mut tail, path) = tail_over(&dir, T1);
@@ -110,6 +128,39 @@ fn history_already_in_the_rollout_is_not_reported() {
     assert_eq!(polled.len(), 1, "only what was appended after open");
     assert_eq!(polled[0]["input_tokens"], 1_000);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn adjacent_counts_repair_only_their_own_unmeasured_response() {
+    let dir = scratch("missing-response");
+    let (mut tail, path) = tail_over(&dir, T1);
+    let record = |id| format!("{}\n", serde_json::json!({
+        "type":"token_usage_record","payload":{"response_id":id,"turn_id":"t"}
+    }));
+    append(&path, &record("a"));
+    append(&path, &token_count_line(100, 10, 110, 1000));
+    append(&path, &token_count_line(100, 10, 110, 1000));
+    append(&path, &record("b"));
+    let reports = tail.poll();
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0]["usage_step_id"], "a");
+    assert_eq!(reports[0]["output_tokens"], 10);
+    assert_eq!(reports[1]["usage_step_id"], "b");
+    assert!(!has_response_counters(&reports[1]));
+    append(&path, &token_count_line(100, 20, 120, 0));
+    let reports = tail.poll();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["usage_step_id"], "b");
+    assert_eq!(reports[0]["output_tokens"], 20);
+    assert_eq!(reports[0]["model_context_window"], 1000);
+    append(&path, &record("c"));
+    append(&path, "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n");
+    append(&path, &token_count_line(100, 30, 130, 1000));
+    let reports = tail.poll();
+    assert_eq!(reports.len(), 1);
+    assert!(!has_response_counters(&reports[0]));
+    drop(tail);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

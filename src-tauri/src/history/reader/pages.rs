@@ -395,6 +395,50 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
     row
 }
 
+/// Page cuts can separate the newest counters from a capacity-only update.
+/// Supply only the missing occupancy evidence, never the whole billed turn.
+fn usage_before_page(messages: &[Message], start: usize) -> Option<serde_json::Value> {
+    use crate::history::extract::valid_context_window;
+    if start == 0 {
+        return None;
+    }
+    let mut counters = None;
+    let mut window = None;
+    let mut missing = false;
+    for (index, row) in messages.iter().enumerate().rev() {
+        let Some(usage) = &row.usage else { continue };
+        let snapshot = usage
+            .get("context_usage")
+            .filter(|v| v.is_object())
+            .unwrap_or(usage);
+        if window.is_none() {
+            window = valid_context_window(snapshot).or_else(|| valid_context_window(usage));
+            missing |= index < start && window.is_some();
+        }
+        if counters.is_none()
+            && snapshot
+                .as_object()
+                .is_some_and(|fields| fields.keys().any(|key| key != "model_context_window"))
+        {
+            counters = Some((index, snapshot));
+            missing |= index < start;
+        }
+        if counters.is_some() && window.is_some() {
+            break;
+        }
+    }
+    if !missing {
+        return None;
+    }
+    let mut fallback = counters
+        .filter(|(index, _)| *index < start)
+        .map_or_else(|| serde_json::json!({}), |(_, value)| value.clone());
+    if let Some(window) = window {
+        fallback["model_context_window"] = window;
+    }
+    Some(fallback)
+}
+
 /// Slice a cached parse into a page (shared by local and remote loaders).
 ///
 /// `limit` counts visible rows. Async status notifications are folded into
@@ -464,14 +508,7 @@ pub(super) fn page_from_cached(
         None
     };
     let page = &messages[start..end];
-    let latest_usage = if page.iter().any(|message| message.usage.is_some()) {
-        None
-    } else {
-        messages[..start]
-            .iter()
-            .rev()
-            .find_map(|message| message.usage.clone())
-    };
+    let latest_usage = usage_before_page(&messages[..end], start);
     SessionPage {
         messages: page.to_vec(),
         next_before,

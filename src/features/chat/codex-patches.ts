@@ -39,7 +39,7 @@ export function codexPatchPaths(message: Message): string[] | undefined {
   });
 }
 
-type FileEvent = Pick<Message, "text" | "result"> & { role?: string; toolCallId?: string | null };
+type FileEvent = Pick<Message, "text" | "result" | "runId"> & { role?: string; toolCallId?: string | null };
 
 function parentId(event: FileEvent): string | undefined {
   if ((event.role && event.role !== "tool") || event.text !== "apply_patch") return;
@@ -82,6 +82,7 @@ export function joinCodexPatches<T extends FileEvent>(
   history: Message[],
   incoming: T[],
   samePrompt?: (saved: Message, incoming: T) => boolean,
+  runId?: string,
 ) {
   if (!incoming.some(parentId)) return null;
   const parents = new Map<string, number>();
@@ -108,6 +109,9 @@ export function joinCodexPatches<T extends FileEvent>(
     const id = parentId(event);
     const index = id ? parents.get(id) : undefined;
     if (index === undefined || index < 0) return true;
+    const owner = history[index].runId;
+    const incomingRun = runId ?? event.runId;
+    if (owner && incomingRun && owner !== incomingRun) return true;
     const group = groups.get(index);
     if (group) group.push(event);
     else groups.set(index, [event]);
@@ -125,7 +129,8 @@ export function joinCodexPatches<T extends FileEvent>(
       text: "apply_patch",
       result: saved.result == null ? saved.result : { output: saved.result, details: { perFileResults: [] } },
     } : saved;
-    const row = withReceipts(patch, group);
+    const owner = runId ?? group.find(event => event.runId)?.runId;
+    const row = withReceipts(owner && !patch.runId ? { ...patch, runId: owner } : patch, group);
     if (row !== history[index]) {
       if (messages === history) messages = history.slice();
       messages[index] = row;
