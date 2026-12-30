@@ -3,6 +3,8 @@ import { carryPendingInteractions } from "../pending-interactions";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
+import type { ChatStore } from "../store";
+import { isEmptyAttachments } from "./attachments";
 
 export { sameToolValue, type ToolMessageInput } from "./tool-patches";
 
@@ -105,6 +107,9 @@ export interface SessionState {
   turnUsage: unknown;
   /** Bounded terminal-run history; late events must not revive a finished turn. */
   settledRunIds?: string[];
+  /** Only this turn may still report shutdown diagnostics. A delayed
+   * Stop receipt can append an older run to settledRunIds afterwards. */
+  lastCompletedRunId?: string;
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
@@ -272,10 +277,7 @@ export const runRouting = new Map<string, string>();
 /** A reusable new-chat key cannot keep owning an old launch after its tab
  * closes, changes channel, or retries an interrupted first turn. Keep the run
  * and its rows until native adoption. */
-interface LaunchRoutingState extends BySessionSlice {
-  streamingByKey: Record<string, true>; retryingByKey: Record<string, true>;
-}
-export function detachPendingLaunch(state: LaunchRoutingState, key: string): Partial<LaunchRoutingState> {
+export function detachPendingLaunch(state: ChatStore, key: string): Partial<ChatStore> {
   const session = state.bySession[key];
   if (!session?.pendingRunId) return {};
   const detachedKey = `launch:${session.pendingRunId}:${key}`;
@@ -285,11 +287,61 @@ export function detachPendingLaunch(state: LaunchRoutingState, key: string): Par
     if (route === key) runRouting.set(runId, detachedKey);
   }
   migratePendingStream(key, detachedKey);
-  return { bySession,
+  const detached = {
+    bySession,
     streamingByKey: moveSessionFlag(state.streamingByKey, key, detachedKey),
     retryingByKey: moveSessionFlag(state.retryingByKey, key, detachedKey),
   };
+  // A tab closed after Stop may never send again. Check the original
+  // composer before the caller moves its draft and files to the new key.
+  if (!session.interrupted || state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key])) {
+    return detached;
+  }
+  return {
+    ...detached,
+    ...releaseDetachedLaunch({ ...state, ...detached }, detachedKey, session.pendingRunId),
+  };
 }
+
+/** Remove a single retired launch. The request id names its detached key
+ * even when a legacy host returned another id for the run. The ACK can
+ * still deliver a native id after Stop has already removed the route. */
+export function releaseDetachedLaunch(
+  state: ChatStore,
+  key: string,
+  ownerRunId: string,
+): Partial<ChatStore> {
+  const session = state.bySession[key];
+  if (!key.startsWith("launch:") || !session) return {};
+  const requestId = session.pendingRunId ?? ownerRunId;
+  const settled = session.settledRunIds?.at(-1);
+  if (!key.startsWith(`launch:${requestId}:new:`) ||
+      (requestId !== ownerRunId && settled !== ownerRunId)) return {};
+  if (session.streaming || session.activeRunId || session.resumedRunId || session.loading ||
+      (session.pendingRunId && !(session.interrupted && settled)) ||
+      pendingStreams.has(key) || runRouting.has(requestId) || runRouting.has(ownerRunId) ||
+      (settled && runRouting.has(settled)) ||
+      routedRunsFor(key).length || hasUnackedSend(key)) return {};
+  for (const send of unackedSends) {
+    if (send.runId === requestId || send.runId === ownerRunId || send.runId === settled) return {};
+  }
+  if (session.queue.length || state.drafts[key] || !isEmptyAttachments(state.composerAttachments[key]) ||
+      session.deliveryUncertain || session.codexProviderConflict || session.retry ||
+      (session.error && session.messages.some(row => row.role === "user")) ||
+      state.pendingPlanReviewsByKey[key]?.length ||
+      session.messages.some(row => row.question?.status === "pending" || row.grant?.status === "pending")) return {};
+
+  const bySession = { ...state.bySession };
+  delete bySession[key];
+  const unseen = { ...state.unseen };
+  delete unseen[key];
+  return {
+    bySession, unseen,
+    streamingByKey: setSessionFlag(state.streamingByKey, key, false),
+    retryingByKey: setSessionFlag(state.retryingByKey, key, false),
+  };
+}
+
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
 export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();

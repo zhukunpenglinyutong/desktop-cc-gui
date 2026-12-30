@@ -313,12 +313,23 @@ fn upsert_provider_inner(
     store: &ConfigStore,
     engine: String,
     id: String,
-    json: Value,
+    mut json: Value,
 ) -> Result<(), String> {
+    if engine == "codex" {
+        normalize_codex_provider(&mut json)?;
+    }
     mutate_section(&store, &engine, |section| {
         section.providers.insert(id.clone(), json);
         Ok(())
     })
+}
+
+fn normalize_codex_provider(provider: &mut Value) -> Result<(), String> {
+    let config = crate::engine::codex::channel_document(provider)?;
+    if let Some(url) = crate::engine::codex::codex_config_base_url(&config)? {
+        provider["baseUrl"] = Value::String(url);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -441,6 +452,31 @@ mod tests {
     use serde_json::json;
 
     use crate::paths::HOME_ENV_LOCK;
+
+    #[test]
+    fn codex_upsert_normalizes_the_mirror_and_rejects_unresolved_endpoints() {
+        let text = "model_providers.endpoint-a.base_url = 'http://127.0.0.1:4100/v1'";
+        let mut provider = json!({
+            "baseUrl": "http://127.0.0.1:4200/v1",
+            "settingsConfig": {"config": text}
+        });
+        normalize_codex_provider(&mut provider).unwrap();
+        assert_eq!(provider["baseUrl"], "http://127.0.0.1:4100/v1");
+        assert_eq!(provider["settingsConfig"]["config"], text);
+        for text in [
+            "model_provider = 'missing'",
+            concat!(
+                "model_providers.endpoint-a.base_url = 'http://127.0.0.1:4100/v1'\n",
+                "model_providers.endpoint-b.base_url = 'http://127.0.0.1:4200/v1'",
+            ),
+        ] {
+            let mut provider = json!({"settingsConfig": {"config": text}});
+            assert_eq!(
+                normalize_codex_provider(&mut provider).err().as_deref(),
+                Some("CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED")
+            );
+        }
+    }
 
     struct Scratch {
         dir: std::path::PathBuf,

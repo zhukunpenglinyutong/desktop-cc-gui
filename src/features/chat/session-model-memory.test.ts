@@ -39,6 +39,23 @@ describe("a session's provider and model memory", () => {
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ providerId: "B", model: null }));
   });
 
+  it("rejects the old A selector across A → B → A but accepts a later A write", async () => {
+    const get = useChatStore.getState;
+    await chooseModel();
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const reading = get().refreshSessions();
+    await get().setProvider("omp", "B");
+    await get().setProvider("omp", "A");
+    list.resolve([{ ...baseline, modelStamp: "9007199254740993", title: "renamed" }]);
+    await reading;
+    expect(get().sessions[0]).toMatchObject({ provider: "A", model: "", modelStamp: null, title: "renamed" });
+    expect(sessionLaunchModel(get(), get().active!)).toBe("");
+    await refresh({ ...baseline, model: "later-A", modelStamp: "9007199254740994" });
+    await get().send("next", []);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "A", model: "later-A" }));
+  });
+
   it("treats absent and null provider fields as the same unbound snapshot during a switch", async () => {
     await chooseModel("chosen", { ...baseline, provider: undefined });
     const list = Promise.withResolvers<SessionMeta[]>();
@@ -77,6 +94,93 @@ describe("a session's provider and model memory", () => {
     await useChatStore.getState().refreshSessions();
     return useChatStore.getState();
   }
+
+  it.each((["refreshSessions", "refreshEngines"] as const).flatMap(method =>
+    [true, false].map(streaming => ({ method, streaming })),
+  ))("keeps m2 over an older $method read (picked while streaming: $streaming)", async ({ method, streaming }) => {
+    const get = useChatStore.getState;
+    const saved = { ...baseline, model: "m1" };
+    await chooseModel("m1", saved);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "first", sessionId: SID });
+    await get().send("first", []);
+    const finish = () => handleEngineEvents([{
+      runId: "first", sessionId: SID, engine: "omp", seq: 1, kind: "done", data: { usage: null },
+    }], deps());
+    if (!streaming) finish();
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const read = get()[method]();
+    expect(get().bySession[KEY].streaming).toBe(streaming);
+    await get().setModel("omp", "m2");
+    const stale = { ...saved, modelStamp: "9007199254740993", title: "new title", messageCount: 4 };
+    const other = { ...stale, sessionId: "neighbor", model: "independent" };
+    list.resolve([stale, other]);
+    await read;
+    expect(get().sessions[0]).toMatchObject({ ...saved, title: stale.title, messageCount: 4 });
+    expect(get().sessions[1]).toEqual(other);
+    expect(get().bySession[KEY].localModelPick).toEqual({
+      provider: "A", model: "m2", baseStamp: saved.modelStamp, baseModel: "m1",
+    });
+    expect(get().openTabs[0].model).toBe("m2");
+    if (streaming) finish();
+    expect(sessionLaunchModel(get(), get().active!)).toBe("m2");
+    await get().send("second", []);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([request]) => request.model)).toEqual(["m1", "m2"]);
+    expect(ipc.rememberSessionModel).toHaveBeenLastCalledWith("omp", SID, "m2", "A");
+    const next = await refresh({ ...stale, model: "m2", modelStamp: "9007199254740994" });
+    expect(next.bySession[KEY].localModelPick).toBeUndefined();
+    expect(next.sessions[0].model).toBe("m2");
+  });
+
+  it.each(["receipt", "session event"])("persists m2 before the first binding reaches the list (%s first)", async first => {
+    const get = useChatStore.getState;
+    const tab = { engine: "omp", sessionId: null, workspacePath: WS, provider: "A", model: "m1" };
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    let saved: SessionMeta | undefined;
+    const bind = vi.mocked(ipc.bindSessionProviderIfAbsent);
+    bind.mockImplementationOnce(async (_engine, _session, provider, model) => {
+      saved = { ...baseline, provider, model, modelStamp: "1" };
+      return true;
+    });
+    vi.mocked(ipc.rememberSessionModel).mockImplementationOnce(async (_engine, _session, model, provider) => {
+      if (saved && provider === saved.provider) saved = { ...saved, model, modelStamp: "2" };
+    });
+    const response = Promise.withResolvers<void>();
+    const send = vi.mocked(ipc.sendMessage);
+    send.mockImplementationOnce(async ({ runId }) => {
+      await response.promise;
+      return { runId: runId!, sessionId: SID };
+    });
+    const pending = get().send("first", []);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+    const runId = send.mock.calls[0][0].runId!;
+    const event = { runId, sessionId: null, engine: "omp", seq: 1, kind: "session" as const, data: SID };
+    if (first === "session event") handleEngineEvents([event, event], deps());
+    response.resolve();
+    await pending;
+    if (first === "receipt") handleEngineEvents([event, event], deps());
+    const finish = (runId: string) => handleEngineEvents([{
+      runId, sessionId: SID, engine: "omp", seq: 2, kind: "done", data: { usage: null },
+    }], deps());
+    finish(runId);
+    expect(bind).toHaveBeenCalledExactlyOnceWith("omp", SID, "A", "m1");
+    expect(saved).toMatchObject({ provider: "A", model: "m1" });
+    expect(get().sessions.find(row => row.sessionId === SID)?.provider == null).toBe(true);
+    await get().setModel("omp", "m2");
+    send.mockResolvedValueOnce({ runId: "second", sessionId: SID });
+    await get().send("second", []);
+    finish("second");
+    expect(saved).toMatchObject({ provider: "A", model: "m2" });
+    expect(bind).toHaveBeenCalledTimes(1);
+    await refresh(saved!);
+    expect(get().sessions[0].model).toBe("m2");
+    get().closeTab("omp", SID, WS);
+    await get().selectSession("omp", SID, WS);
+    expect(sessionLaunchModel(get(), get().active!)).toBe("m2");
+    await get().send("third", []);
+    expect(send.mock.calls.map(([request]) => request.model)).toEqual(["m1", "m2", "m2"]);
+    expect(send.mock.calls.map(([request]) => request.providerId)).toEqual(["A", "A", "A"]);
+  });
 
   it("keeps a pick for consecutive sends through stale refreshes and retires it on confirmation", async () => {
     await chooseModel();

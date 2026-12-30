@@ -610,7 +610,10 @@ export function CliMenu(props: CliMenuProps) {
   const current = options.find((o) => o.id === value);
 
   const selectedModelId = models[value] ?? "";
-  const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
+  // Distinct DSH provider/model pairs can spell the same selector. Keep
+  // the selector visible until it identifies a single catalog row.
+  const matches = (modelsByEngine[value] ?? []).filter((m) => m.id === selectedModelId);
+  const selectedModel = matches.length === 1 ? matches[0] : undefined;
   const channelId = selectedChannels?.[value] ?? "";
   const channelName = isOfficialProvider(channelId)
     ? undefined

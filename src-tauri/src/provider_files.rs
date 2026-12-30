@@ -23,10 +23,26 @@ mod channel;
 mod migration;
 mod render;
 
-pub(crate) use channel::channel_env;
 use channel::{channel_field, codex_api_key, non_empty_str};
 pub(crate) use migration::migrate_legacy;
 pub(crate) use render::render_grok;
+
+pub(crate) fn channel_env(
+    engine: &str,
+    provider: &Value,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut env = channel::channel_env(engine, provider)?;
+    if engine == "codex" {
+        let config = crate::engine::codex::channel_document(provider)?;
+        if config.contains_key("model_provider") || config.contains_key("model_providers") {
+            if let Some((_, url)) = crate::engine::codex::channel_endpoint(&config, Some(&env))? {
+                env.retain(|key, _| !key.eq_ignore_ascii_case("OPENAI_BASE_URL"));
+                env.insert("OPENAI_BASE_URL".into(), url);
+            }
+        }
+    }
+    Ok(env)
+}
 
 // ── File targets & backups ──────────────────────────────────────────────────
 
@@ -300,7 +316,14 @@ pub(crate) fn safe_provider_probe_config(
     });
     SafeProviderProbeConfig {
         name,
-        base_url: channel_field(engine, provider, "baseUrl"),
+        base_url: if engine == "codex" {
+            // Invalid or ambiguous documents have no safe probe destination.
+            channel_env(engine, provider)
+                .ok()
+                .and_then(|mut env| env.remove("OPENAI_BASE_URL"))
+        } else {
+            channel_field(engine, provider, "baseUrl")
+        },
         api_key: if engine == "codex" {
             codex_api_key(provider)
         } else {

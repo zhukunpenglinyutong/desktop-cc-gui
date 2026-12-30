@@ -22,10 +22,6 @@ pub(super) async fn select_route(
             return Ok(None);
         }
         let (provider, model) = resolved?;
-        let (provider, model) = (provider.trim(), model.trim());
-        if provider.is_empty() || model.is_empty() {
-            return Ok(None);
-        }
         let mut args =
             json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
         if let Some(effort) = req
@@ -37,12 +33,16 @@ pub(super) async fn select_route(
             args["request"]["effort"] = json!(effort);
             args["request"]["reasoningEffort"] = json!(effort);
         }
-        match host_call(origin, "session/selectModel", args).await {
+        let receipt = host_call(origin, "session/selectModel", args).await;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match receipt {
             Ok(receipt) => {
                 // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
                 // 图片要修改供应商设置，必须得到明确的选模回执。
                 selected = Some(if !has_images && receipt["selected"].is_null() {
-                    (provider.to_owned(), model.to_owned())
+                    (provider, model)
                 } else {
                     dsh_images::confirmed_route(&receipt["selected"])?
                 });

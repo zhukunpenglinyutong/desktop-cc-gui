@@ -1649,6 +1649,11 @@ export function settingsMessages(text: Localize) {
       "본인의 OPENAI_API_KEY를 사용하여 https://api.openai.com/v1에 직접 연결합니다.",
     ),
     cliConfigToml: "config.toml",
+    cliConfigTomlError: text(
+      "请检查 Codex 渠道配置的 TOML 语法。",
+      "Check the TOML syntax in the Codex channel settings.",
+      "Codex 채널 설정의 TOML 구문을 확인하세요.",
+    ),
     cliConfigTomlHint: text("配置 Codex CLI 连接参数", "Codex CLI connection parameters", "Codex CLI 연결 매개변수"),
     cliAuthJson: "auth.json",
     cliAuthJsonHint: text("认证密钥的 JSON 格式配置", "Credential JSON config", "인증 정보 JSON 설정"),

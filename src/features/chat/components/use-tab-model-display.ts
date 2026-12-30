@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { EFFORT_LEVELS, type EffortLevel } from "@/components/application/ai-chat/effort-levels";
 import { useChatStore, type ActiveSession } from "../store";
 import { memoizeMessageHistory } from "./memoize-message-history";
-import { isRemoteWorkspace, sessionLaunchModel, sessionProvider, sessionSelection } from "../store/selection";
+import { isRemoteWorkspace, sessionModelInput, sessionProvider } from "../store/selection";
 
 /** Session records and history rows carry plain strings; anything that is not
  *  one of the picker's stops (a hand-edited settings file, an engine that
@@ -42,12 +42,10 @@ export function useTabModelDisplay({
   const tabProvider = useChatStore((s) =>
     active?.engine === activeEngine ? sessionProvider(s, active) : undefined,
   );
-  const tabModel = useChatStore((s) => active?.engine === activeEngine
-    ? sessionSelection(s, activeEngine, active.sessionId, active.workspacePath).model ?? ""
-    : undefined);
   const requestModel = useChatStore((s) => active?.engine === activeEngine
-    ? sessionLaunchModel(s, active) ?? ""
+    ? sessionModelInput(s, active)
     : undefined);
+  const tabModel = active?.engine === activeEngine ? requestModel ?? "" : undefined;
   const explicitRequestModel = useChatStore((s) => sessionKey
     ? s.bySession[sessionKey]?.requestedModel || ""
     : "");
@@ -121,8 +119,8 @@ export function useTabModelDisplay({
     [tabProvider, providers, activeEngine, remoteWorkspace],
   );
   const requestModels = useMemo(
-    () => requestModel !== undefined ? { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: requestModel } : models,
-    [requestModel, remoteWorkspace, workspaceModels, models, activeEngine],
+    () => tabModel !== undefined ? { ...(remoteWorkspace ? workspaceModels : models), [activeEngine]: tabModel } : models,
+    [tabModel, remoteWorkspace, workspaceModels, models, activeEngine],
   );
-  return { displayModels, requestModels, displayEfforts, displayProviders, contextModel };
+  return { displayModels, requestModels, requestModel, tabProvider, displayEfforts, displayProviders, contextModel };
 }

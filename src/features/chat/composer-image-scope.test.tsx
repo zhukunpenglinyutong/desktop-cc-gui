@@ -16,7 +16,7 @@ vi.mock("@/features/chat/components/use-branch-switcher", () => ({
 const remote = vi.hoisted(() => ({ enabled: false }));
 vi.mock("@/features/chat/components/use-engine-models", () => ({
   useEngineModels: () => ({
-    catalogs: remote.enabled ? { claude: { remote: true, models: [{ id: "remote-choice" }] } } : {}, selectedChannels: {}, selectedModels: remote.enabled ? { claude: "remote-choice" } : {}, modelResets: {},
+    catalogs: remote.enabled ? { claude: { remote: true, authoritative: true, models: [{ id: "remote-choice" }] } } : {}, selectedChannels: {}, selectedModels: remote.enabled ? { claude: "remote-choice" } : {}, modelResets: {},
     modelsByEngine: {},
     channelsByEngine: {},
     pendingEngines: {},
@@ -151,8 +151,11 @@ describe("composer attachments are scoped to their session", () => {
     useChatStore.setState({ active: A, models: { claude: "local-choice" }, providers: {}, refreshSessionUsage: vi.fn(async () => {}) });
     render(A);
     expect(container.textContent).toContain("remote-choice");
+    expect(useChatStore.getState().openTabs.find((tab) => tab.sessionId === A.sessionId)?.model).toBe("remote-choice");
     await act(async () => footerState.onSubmit?.("remote question"));
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: "remote-choice" }));
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().models.claude).toBe("local-choice");
   });
 
   afterEach(() => {

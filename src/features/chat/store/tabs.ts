@@ -21,9 +21,10 @@ import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { isEmptyAttachments, moveComposerState, resolveAttachmentKey } from "./attachments";
-import { hasUnsentInput } from "./session-utils";
+import { hasUnsentInput, historyRoute } from "./session-utils";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionProvider, sessionSelection, sessionLaunchModel } from "./selection";
+import { forgetBinding, recordModelPick } from "./selection-persistence";
 import { dispatchSessionClosed } from "@/features/plugins/runtime/hooks";
 import { clearScopedContributions, sessionLifecycleBase } from "./lifecycle";
 import { getConversationModeState } from "@/features/plugins/conversation/state";
@@ -50,7 +51,7 @@ export interface TabDeps {
 export function nativeModelPick(state: ChatStore, tab: ActiveSession, model: string) {
   const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
   const current = state.bySession[key] ?? EMPTY_SESSION;
-  const meta = state.sessions.find(row => row.engine === tab.engine && row.sessionId === tab.sessionId);
+  const meta = tab.sessionId ? historyRoute(state, tab.engine, tab.sessionId, tab.workspacePath) : undefined;
   return {
     sessions: state.sessions,
     bySession: {
@@ -58,12 +59,12 @@ export function nativeModelPick(state: ChatStore, tab: ActiveSession, model: str
       [key]: {
         ...current,
         ...(!current.streaming ? { requestedModel: model } : {}),
-        localModelPick: {
+        localModelPick: recordModelPick({
           provider: sessionProvider(state, tab) ?? null,
           model,
           baseModel: meta?.model ?? null,
           baseStamp: meta?.modelStamp ?? null,
-        },
+        }),
       },
     },
   };
@@ -316,7 +317,10 @@ function createClosedTabCache(deps: TabDeps) {
     if (tabsChanged) {
       for (const tab of prev.openTabs) {
         const key = tabKey(tab);
-        if (!open?.has(key)) state.cancelSubagentStatusRefresh?.(key);
+        if (!open?.has(key)) {
+          forgetBinding(key);
+          state.cancelSubagentStatusRefresh?.(key);
+        }
       }
     }
     // An observed or explicitly resumed turn can outlive its cache entry.
@@ -361,6 +365,7 @@ function createClosedTabCache(deps: TabDeps) {
 
   /** Drop reopen-cache entries for a removed workspace's dead keys. */
   function forgetClosedTabs(keys: Set<string>) {
+    for (const key of keys) forgetBinding(key);
     for (const terminal of settledRuns.values()) {
       if (terminal.evictedKey && keys.has(terminal.evictedKey)) delete terminal.evictedKey;
     }

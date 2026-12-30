@@ -1,4 +1,4 @@
-import { nextCatalogRevision } from "./selection-persistence";
+import { forgetBinding, nextCatalogRevision } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
@@ -6,6 +6,7 @@ import {
   PERMISSION_PREF_KEY,
   WORKSPACE_MODELS_KEY,
   persistTabs,
+  sameTab,
   sessionKey,
   type ActiveSession,
 } from "./persistence";
@@ -190,28 +191,45 @@ export function createPreferenceActions(
       };
       const switchNative = async (tab: ActiveSession, sessionId: string) => {
         const requested = nextCatalogRevision();
-        await ipc.rememberSessionProvider(engine, sessionId, id, changed);
         const key = sessionKey(engine, sessionId, tab.workspacePath);
+        const superseded = () => {
+          const current = get();
+          return (current.bySession[key]?.providerChoice?.requested ?? 0) > requested ||
+            current.archivedSessionKeys[key] ||
+            !current.openTabs.some(item => sameTab(item, engine, sessionId, tab.workspacePath));
+        };
+        try {
+          await ipc.rememberSessionProvider(engine, sessionId, id, changed);
+        } catch (error) {
+          if (superseded()) return false;
+          throw error;
+        }
+        if (superseded()) return false;
+        forgetBinding(key);
         const { bySession, sessions } = get();
-        if ((bySession[key]?.providerChoice?.requested ?? 0) > requested) return;
-        stampTab(tab, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
+        // Even reselecting A can have switched B → A in the database.
+        // Until a post-write scan verifies ownership, use the channel
+        // default instead of sending the old window's cached selector.
+        stampTab(tab, { provider: undefined, model: undefined }, {
           bySession: {
             ...bySession,
             [key]: {
               ...(bySession[key] ?? EMPTY_SESSION),
               activeProvider: id,
               providerChoice: { requested, committed: nextCatalogRevision() },
-              ...(changed ? resetModel : {}),
+              ...resetModel,
             },
           },
-          sessions: sessions.map((meta) => meta.engine === engine && meta.sessionId === sessionId
-            ? { ...meta, provider: id, ...(changed ? { model: "", modelStamp: null } : {}) }
+          sessions: sessions.map((meta) => sameTab(tab, meta.engine, meta.sessionId, meta.workspacePath)
+            ? { ...meta, provider: id, model: "", modelStamp: null }
             : meta),
         });
+        if (!changed) await get().refreshSessions();
+        return !superseded();
       };
       try {
         if (active?.sessionId) {
-          await switchNative(active, active.sessionId);
+          if (!await switchNative(active, active.sessionId)) return;
         } else {
           await ipc.setCurrentProvider(engine, id);
           // Its session event may have won the race with the config write.

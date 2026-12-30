@@ -33,6 +33,7 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     activeEngine: "omp",
     workspaces: [],
     sessions: [],
+    hiddenRemoteSessions: [],
     engines: [],
     bySession,
     pendingPlanReviewsByKey: {},

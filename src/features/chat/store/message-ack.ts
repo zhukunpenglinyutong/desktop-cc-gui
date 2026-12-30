@@ -82,7 +82,7 @@ function resolveReceipt(turn: PreparedTurn, result: SendResult, launchKey: strin
   if (evictedPending && result.sessionId) {
     terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
   }
-  if (terminal && pendingSends.get(key) !== pendingSend) return null;
+  if (terminal && pendingSends.get(hookRunId) !== pendingSend) return null;
   if (evictedPending && get().openTabs.some(t =>
     sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return null;
@@ -154,7 +154,7 @@ function adoptNativeSession(
   ownsPendingTab: boolean,
   ownsComposer: boolean,
 ) {
-  const { context: { get, set, events }, tab, engine, model, effort, provider, hookRunId, storedProvider, bindFirstProvider } = turn;
+  const { context: { get, set, events }, tab, engine, selector, effort, provider, hookRunId, storedProvider, bindFirstProvider } = turn;
   if (ownsPendingTab) migrateSelectedBot(tab.workspacePath, sessionId);
   const newKey = sessionKey(
     engine,
@@ -167,9 +167,9 @@ function adoptNativeSession(
   if (ownsPendingTab) adoptNativeContributions(set, engine, tab.workspacePath, sessionId);
   if (provider) {
     if (storedProvider(sessionId) == null) void bindFirstProvider(sessionId, provider);
-  } else if (model) {
+  } else if (selector !== undefined) {
     void ipc
-      .rememberSessionModel?.(engine, sessionId, model)
+      .rememberSessionModel?.(engine, sessionId, selector)
       ?.catch(() => {});
   }
   if (effort) {
@@ -260,7 +260,7 @@ export function acceptLaunch(
   const { context, key, engine, tab, pendingSend, provider, storedProvider, storedProviderBefore, bindFirstProvider, hookRunId } = turn;
   const { set, get, replayDeps, pendingSends, events } = context;
   const launchKey = runRouting.get(hookRunId) ?? turn.pendingLaunchKey();
-  if (tab.sessionId) {
+  if (tab.sessionId && !pendingSend.cancelled) {
     const storedProviderNow = storedProvider(tab.sessionId);
     if (provider && storedProviderBefore == null && storedProviderNow == null &&
         sessionProvider(get(), tab) === provider) {
@@ -301,5 +301,5 @@ export function acceptLaunch(
   if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
     return retireCancelledRun(turn, result.runId, liveKey);
   }
-  return pendingSends.get(key) === pendingSend;
+  return pendingSends.get(hookRunId) === pendingSend;
 }

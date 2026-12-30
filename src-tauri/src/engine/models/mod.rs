@@ -150,40 +150,10 @@ struct ProbedCatalog {
 }
 
 fn chat_catalog(mut catalog: EngineCatalog) -> EngineCatalog {
-    catalog.models.retain(|model| crate::provider_models::is_chat_model_id(&model.id));
     catalog
-}
-
-/// Resolve saved bare IDs from older sessions using the host's provider groups.
-pub(super) async fn dsh_model_selector(
-    origin: &str,
-    id: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    if id.contains('/') {
-        return Ok(id.to_string());
-    }
-    let catalog = chat_catalog(dsh::dsh_catalog_at(origin).await?);
-    resolve_dsh_model_selector(&catalog, id, provider)
-}
-
-fn resolve_dsh_model_selector(
-    catalog: &EngineCatalog,
-    id: &str,
-    provider: Option<&str>,
-) -> Result<String, String> {
-    let mut matches = catalog.models.iter().filter(|model| {
-        model.id.split_once('/').is_some_and(|(_, name)| name == id)
-    });
-    let first = matches.next().ok_or_else(|| format!("model {id} not found in the DSH catalog"))?;
-    if matches.clone().next().is_none() {
-        return Ok(first.id.clone());
-    }
-    std::iter::once(first)
-        .chain(matches)
-        .find(|model| Some(model.provider.as_str()) == provider)
-        .map(|model| model.id.clone())
-        .ok_or_else(|| format!("model {id} matches multiple DSH providers; choose a provider/model"))
+        .models
+        .retain(|model| crate::provider_models::is_chat_model_id(&model.id));
+    catalog
 }
 
 #[tauri::command]

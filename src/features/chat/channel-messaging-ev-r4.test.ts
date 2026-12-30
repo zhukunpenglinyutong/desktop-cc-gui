@@ -34,11 +34,13 @@ if (!globalThis.localStorage) {
 }
 
 const { ipc } = await import("@/lib/ipc");
+const { registerTurnHooks } = await import("@/features/plugins/runtime/hooks");
+const { bufferedEarlyEvents } = await import("./store/engine-lifecycle");
 const { useChatStore } = await import("./store");
 const { handleEngineEvents, interruptingRunTerminals, settledRuns } = await import("./store/engine-events");
 type EngineEventDeps = import("./store/engine-events").EngineEventDeps;
 const { sessionKey } = await import("./store/persistence");
-const { EMPTY_SESSION, flushPendingStreams, runRouting, stoppingRuns } = await import("./store/stream");
+const { EMPTY_SESSION, detachPendingLaunch, flushPendingStreams, runRouting, stoppingRuns } = await import("./store/stream");
 
 function deps(): EngineEventDeps {
   return {
@@ -103,6 +105,191 @@ async function sendWithEarlyEvents(sessionId: string | null, emit: (runId: strin
 
 describe("engine events ownership regressions", () => {
   beforeEach(resetStore);
+
+  it.each(["reject", "cancel"])("replays the phone prefix once after desktop preparation (%s)", async outcome => {
+    const tab = { engine: "claude", sessionId: "shared", workspacePath: "/tmp/shared" };
+    const key = "claude/shared";
+    useChatStore.setState({
+      active: tab, activeEngine: tab.engine, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } },
+    });
+    const old = "stopped-" + outcome;
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: old, sessionId: tab.sessionId });
+    await useChatStore.getState().send("first", []);
+    await useChatStore.getState().interrupt();
+    const gate = Promise.withResolvers<void>();
+    const beforeTurn = vi.fn(() => gate.promise);
+    const dispose = registerTurnHooks("test.phone-handoff", { beforeTurn });
+    const runId = "phone-" + outcome;
+    const phone = { engine: tab.engine, sessionId: tab.sessionId, runId };
+    const hello = { ...phone, seq: 3, kind: "delta" as const, data: "Hello" };
+    const handlers = { ...deps(), drainQueue: vi.fn(), turnSettled: vi.fn() };
+    if (outcome === "reject") vi.mocked(ipc.sendMessage).mockRejectedValueOnce(Error("CCGUI_FOLLOWUP_CHANGED"));
+    const sending = useChatStore.getState().send("desktop", []);
+    try {
+      await vi.waitFor(() => expect(beforeTurn).toHaveBeenCalledOnce());
+      handleEngineEvents([
+        { ...phone, seq: 1, kind: "launch", data: { model: "phone-model" } },
+        { ...phone, seq: 2, kind: "session", data: tab.sessionId },
+        hello, hello,
+        { ...phone, runId: old, seq: 4, kind: "delta", data: "OLD" },
+      ], handlers);
+      expect(bufferedEarlyEvents.has(old)).toBe(false);
+      expect(runRouting.has(runId)).toBe(false);
+      if (outcome === "cancel") await useChatStore.getState().interrupt();
+      gate.resolve();
+      expect(await sending).toBe(false);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(outcome === "reject" ? 2 : 1);
+      expect(runRouting.get(runId)).toBe(key);
+      expect(bufferedEarlyEvents.has(runId)).toBe(false);
+      const done = { ...phone, seq: 5, kind: "done" as const, data: { usage: null } };
+      const world = { ...phone, seq: 4, kind: "delta" as const, data: "World" };
+      handleEngineEvents([hello, world, world, done, done], handlers);
+      flushPendingStreams(useChatStore.setState);
+      const state = useChatStore.getState();
+      expect(state.bySession[key].messages.filter(m => m.role === "assistant")).toMatchObject([
+        { text: "HelloWorld", model: "phone-model", live: false },
+      ]);
+      expect(state.bySession[key]).toMatchObject({ streaming: false, error: null, interrupted: false });
+      expect(state.bySession[key].activeRunId).toBeUndefined();
+      expect(state.streamingByKey[key]).toBeUndefined();
+      expect(runRouting.has(runId)).toBe(false);
+      expect(handlers.turnSettled).toHaveBeenCalledExactlyOnceWith(key);
+      expect(handlers.drainQueue).toHaveBeenCalledExactlyOnceWith(key, runId);
+    } finally {
+      gate.resolve();
+      await sending;
+      dispose();
+    }
+  });
+
+  it("ignores the stopped turn's late error after a successful retry, keeping the retry's diagnostics", async () => {
+    const tab = { engine: "codex", sessionId: "late", workspacePath: "/tmp/late" };
+    const key = "codex/late";
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+    const handlers = { ...deps(), refreshSessionUsage: vi.fn(async () => {}), drainQueue: vi.fn() };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "stopped", sessionId: tab.sessionId });
+    await useChatStore.getState().send("first", []);
+    await useChatStore.getState().interrupt();
+    handleEngineEvents([ev("stopped", "done", 1, { usage: null }, "late")], handlers);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "success", sessionId: tab.sessionId });
+    await useChatStore.getState().send("retry", []);
+    handleEngineEvents([
+      ev("success", "delta", 1, "ok", "late"),
+      ev("success", "done", 2, { usage: null }, "late"),
+      ev("stopped", "warn", 2, "stale warning", "late"),
+      ev("stopped", "error", 3, "stale error", "late"),
+    ], handlers);
+    expect(useChatStore.getState().bySession[key]).toMatchObject({ error: null, streaming: false });
+    handleEngineEvents([
+      ev("success", "warn", 3, "shutdown warning", "late"),
+      ev("success", "usage", 4, { output_tokens: 3 }, "late"),
+    ], handlers);
+    expect(useChatStore.getState().bySession[key].error).toBe("shutdown warning");
+    expect(handlers.refreshSessionUsage).toHaveBeenCalledExactlyOnceWith(key);
+    expect(handlers.drainQueue).toHaveBeenCalledExactlyOnceWith(key, "success");
+  });
+
+  it("adopts a late identity after Stop and done without reopening the turn", async () => {
+    const ws = "/tmp/late-native";
+    useChatStore.getState().startNewChat(ws, "codex");
+    const run = "stopped-late-native";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: run, sessionId: null });
+    await useChatStore.getState().send("original", []);
+    await useChatStore.getState().interrupt();
+    const handlers = { ...deps(), drainQueue: vi.fn() };
+    handleEngineEvents([
+      ev(run, "done", 1, { usage: null }, null),
+      ev(run, "session", 2, "late-native", null),
+      ev(run, "delta", 3, "late", "late-native"),
+    ], handlers);
+    const state = useChatStore.getState();
+    expect(state.active?.sessionId).toBe("late-native");
+    expect(state.bySession["codex/late-native"]).toMatchObject({
+      streaming: false, interrupted: true, messages: [{ text: "original" }],
+    });
+    expect(state.bySession[sessionKey("codex", null, ws)]).toBeUndefined();
+    expect(runRouting.has(run)).toBe(false);
+    expect(handlers.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("does not revive a stopped run when its detached rows retired before done", async () => {
+    const ws = "/tmp/reused-draft";
+    useChatStore.getState().startNewChat(ws, "codex");
+    const old = "old-without-done";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: old, sessionId: null });
+    await useChatStore.getState().send("original", []);
+    await useChatStore.getState().interrupt();
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "replacement", sessionId: "current" });
+    await useChatStore.getState().send("new", []);
+    const handlers = { ...deps(), drainQueue: vi.fn() };
+    handleEngineEvents([ev("replacement", "done", 1, { usage: null }, "current")], handlers);
+    const before = useChatStore.getState().bySession;
+    expect(Object.keys(before)).toEqual(["codex/current"]);
+    handleEngineEvents([
+      ev(old, "session", 1, "retired", null),
+      ev(old, "delta", 2, "stale", "retired"),
+      ev(old, "done", 3, { usage: null }, "retired"),
+    ], handlers);
+    expect(useChatStore.getState().bySession).toBe(before);
+    expect(runRouting.size).toBe(0);
+    expect(handlers.drainQueue).toHaveBeenCalledExactlyOnceWith("codex/current", "replacement");
+  });
+
+  it("retires 40 stopped run-only launches without retaining hidden transcripts", async () => {
+    const ws = "/tmp/repeated";
+    useChatStore.getState().startNewChat(ws, "codex");
+    for (let i = 0; i < 40; i++) {
+      const runId = "run-only-" + i;
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+      await useChatStore.getState().send("stopped " + i, []);
+      await useChatStore.getState().interrupt();
+      handleEngineEvents([ev(runId, "done", 1, { usage: null }, null)], deps());
+    }
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "final-run", sessionId: "final" });
+    await useChatStore.getState().send("final", []);
+    handleEngineEvents([ev("final-run", "done", 1, { usage: null }, "final")], deps());
+    const state = useChatStore.getState();
+    expect(state.openTabs).toEqual([expect.objectContaining({ sessionId: "final" })]);
+    expect(runRouting.size).toBe(0);
+    expect(Object.keys(state.bySession).filter(key => key.startsWith("launch:") && state.bySession[key].messages.length)).toEqual([]);
+    expect(state.bySession["codex/final"].messages.map(m => m.text)).toEqual(["final"]);
+    expect(state.streamingByKey).toEqual({});
+  });
+
+  it("keeps a detached failure reachable for retry with images and a newer draft", async () => {
+    const ws = "/tmp/retry";
+    const key = sessionKey("codex", null, ws);
+    const tab = { engine: "codex", workspacePath: ws, sessionId: null, provider: "A" };
+    useChatStore.setState({ active: tab, openTabs: [tab], providers: { codex: "A" } });
+    const ack = Promise.withResolvers<never>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
+    const sending = useChatStore.getState().send("retry text", ["original.png"]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const request = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+    const detached = `launch:${request.runId}:${key}`;
+    const replacement = { ...tab, provider: "B" };
+    useChatStore.setState(s => {
+      const split = detachPendingLaunch(s, key);
+      return {
+        ...split, active: replacement, openTabs: [replacement], providers: { codex: "B" },
+        bySession: { ...split.bySession, [key]: { ...EMPTY_SESSION, activeProvider: "B" } },
+        drafts: { [key]: "newer draft" },
+      };
+    });
+    expect(useChatStore.getState().bySession[detached].messages[0].text).toBe("retry text");
+    ack.reject(Error("CCGUI_PROVIDER_NOT_FOUND"));
+    expect(await sending).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(useChatStore.getState().drafts[key]).toBe("newer draft");
+    expect(useChatStore.getState().bySession[detached]).toBeUndefined();
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry-B", sessionId: "retry-native" });
+    expect(await useChatStore.getState().resendLastUser(key)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[1][0]).toMatchObject({
+      providerId: "B", prompt: "retry text", imagePaths: ["original.png"],
+    });
+    handleEngineEvents([ev("retry-B", "done", 1, { usage: null }, "retry-native")], deps());
+  });
 
   it.each([false, true])("adopts only the stopped launch's identity after a null ACK (backend chose run id: %s)", async (remapped) => {
     const ws = "/tmp/ws-stop-id";

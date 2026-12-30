@@ -343,37 +343,28 @@ fn add_env_fields(out: &mut ProviderFields, engine: &str, env: &Value) {
     }
 }
 
-fn codex_config_base_url(config: &Value) -> Option<&str> {
-    let providers = config.get("model_providers")?.as_object()?;
-    let provider = match config.get("model_provider") {
-        Some(selected) => providers.get(selected.as_str()?)?,
-        None if providers.len() == 1 => providers.values().next()?,
-        _ => return None,
-    };
-    provider.get("base_url")?.as_str().map(str::trim).filter(|url| !url.is_empty())
-}
-
 fn add_codex_fields(out: &mut ProviderFields, sc: &Value) {
     if let Some(v) = env_str(&sc["auth"], "OPENAI_API_KEY") {
         out.insert("apiKey".into(), Value::String(v));
     }
     let Some(config) = sc["config"]
         .as_str()
-        .and_then(|raw| toml::from_str::<Value>(raw).ok())
+        .and_then(|raw| toml::from_str::<toml::Table>(raw).ok())
     else {
         return;
     };
-    if let Some(model) = config["model"].as_str() {
+    if let Some(model) = config.get("model").and_then(toml::Value::as_str) {
         out.insert("model".into(), Value::String(model.to_string()));
     }
-    if let Some(url) = codex_config_base_url(&config) {
-        out.insert("baseUrl".into(), Value::String(url.to_string()));
+    // Import remains editable even when selection needs repair.
+    if let Ok(Some(url)) = crate::engine::codex::codex_config_base_url(&config) {
+        out.insert("baseUrl".into(), Value::String(url));
     }
 }
 
 /// Convert one cc-switch provider into our channel value. Preserve the original
 /// `settingsConfig` so custom fields survive channel overrides and migration.
-fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
+pub(crate) fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
     let mut out = provider_metadata(id, p);
     let config = &p["settingsConfig"];
     match engine {

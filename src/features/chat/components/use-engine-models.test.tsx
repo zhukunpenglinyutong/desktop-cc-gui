@@ -318,7 +318,7 @@ describe("useEngineModels channel models", () => {
     expect(latest.modelResets).toEqual({});
     expect(pinModels).not.toHaveBeenCalled();
 
-    await act(async () => latest.refresh());
+    await act(async () => { await expect(latest.refresh()).rejects.toThrow("relay offline"); });
     await act(async () => latest.refresh());
     expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(2);
     expect(latest.pendingEngines.claude).toBeUndefined();
@@ -1006,7 +1006,10 @@ describe("useEngineModels concurrent catalog requests", () => {
     let refreshB!: Promise<void>;
     await act(async () => { refreshA = latest.refresh(); });
     await act(async () => { refreshB = latest.refresh(); });
-    await act(async () => { newer.reject(new Error("latest failed")); await refreshB; });
+    await act(async () => {
+      newer.reject(new Error("latest failed"));
+      await expect(refreshB).rejects.toThrow("latest failed");
+    });
     expect(latest.pendingEngines.omp).toBeUndefined();
     await act(async () => { older.resolve(catalog("older")); await refreshA; });
     expect(latest.catalogs.omp.models[0].id).toBe("initial");
@@ -1056,6 +1059,108 @@ describe("useEngineModels concurrent catalog requests", () => {
 });
 
 describe("useEngineModels channel probe safety", () => {
+  const relay = { baseUrl: "https://relay.example" };
+  async function openRelay() {
+    engines = [engineInfo("claude", true)];
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(cliConfigWith({ current: "relay", providers: { relay } }));
+    await render({ models: { claude: "last" }, pinModels: noopPin });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+  }
+
+  it("does not contact a previously selected channel after the config read finishes", async () => {
+    await openRelay();
+    const config = Promise.withResolvers<CliConfig>();
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    await render({ models: {}, providers: { claude: PSEUDO_LOCAL }, pinModels: noopPin });
+    await act(async () => {
+      config.resolve(cliConfigWith({ current: "relay", providers: { relay } }));
+      await expect(refresh).resolves.toBeUndefined();
+    });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+    expect(latest.pendingEngines).toEqual({});
+  });
+
+  it("rejects a current config failure without probing a stale endpoint", async () => {
+    await openRelay();
+    vi.mocked(ipc.getCliConfig).mockRejectedValueOnce(new Error("config unavailable"));
+    await act(async () => {
+      await expect(latest.refresh()).rejects.toThrow("config unavailable");
+    });
+    expect(ipc.fetchProviderModels).not.toHaveBeenCalled();
+    expect(latest.pendingEngines).toEqual({});
+  });
+
+  it("keeps the last list on manual failure, clears pending, and retries successfully", async () => {
+    await openRelay();
+    const offline = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    vi.mocked(ipc.fetchProviderModels)
+      .mockResolvedValueOnce({ models: ["last"], endpoint: relay.baseUrl })
+      .mockReturnValueOnce(offline.promise)
+      .mockResolvedValueOnce({ models: ["current"], endpoint: relay.baseUrl });
+    await act(async () => latest.refresh());
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    expect(latest.pendingEngines).toEqual({ claude: true });
+    await act(async () => {
+      offline.reject(new Error("offline"));
+      await expect(refresh).rejects.toThrow("offline");
+    });
+    expect(latest.pendingEngines).toEqual({});
+    expect(latest.modelsByEngine.claude.map(({ id }) => id)).toEqual(["last"]);
+    await act(async () => latest.refresh());
+    expect(latest.modelsByEngine.claude.map(({ id }) => id)).toEqual(["current"]);
+    expect(latest.pendingEngines).toEqual({});
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([true, false])("ignores an older relay failure (old settles first=%s)", async (oldFirst) => {
+    await openRelay();
+    const old = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    const fresh = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => { first = latest.refresh(); });
+    await act(async () => { second = latest.refresh(); });
+    const failOld = () => act(async () => {
+      old.reject(new Error("obsolete"));
+      await expect(first).resolves.toBeUndefined();
+    });
+    if (oldFirst) await failOld();
+    expect(latest.pendingEngines).toEqual({ claude: true });
+    await act(async () => {
+      fresh.resolve({ models: ["fresh"], endpoint: relay.baseUrl });
+      await second;
+    });
+    if (!oldFirst) await failOld();
+    expect(latest.pendingEngines).toEqual({});
+    expect(latest.modelsByEngine.claude.map(({ id }) => id)).toEqual(["fresh"]);
+  });
+
+  it.each(["disable", "unmount"])("invalidates an in-flight relay request on %s", async (action) => {
+    await openRelay();
+    const old = Promise.withResolvers<{ models: string[]; endpoint: string }>();
+    vi.mocked(ipc.fetchProviderModels).mockReturnValueOnce(old.promise);
+    let refresh!: Promise<void>;
+    await act(async () => { refresh = latest.refresh(); });
+    expect(latest.pendingEngines.claude).toBe(true);
+    if (action === "disable") {
+      engines = [engineInfo("claude", true, false)];
+      await render({ models: {}, pinModels: noopPin });
+      await act(async () => latest.refresh());
+      expect(latest.pendingEngines).toEqual({});
+    } else {
+      await act(async () => root.render(null));
+    }
+    await act(async () => {
+      old.reject(new Error("obsolete"));
+      await expect(refresh).resolves.toBeUndefined();
+    });
+    expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])("starting a newer config read immediately invalidates a channel probe (changedEndpoint=%s)", async (changedEndpoint) => {
     engines = [engineInfo("claude", true)];
     const config = (baseUrl: string) => cliConfigWith({ current: "relay", providers: { relay: { baseUrl } } });
@@ -1136,7 +1241,7 @@ describe("useEngineModels channel probe safety", () => {
     );
     vi.mocked(ipc.fetchProviderModels).mockRejectedValueOnce(new Error("down"));
     await show([engineInfo("claude", true)], undefined, { claude: "relay1" });
-    await act(async () => latest.refresh());
+    await act(async () => { await expect(latest.refresh()).rejects.toThrow("down"); });
     expect(ipc.fetchProviderModels).toHaveBeenCalledTimes(1);
 
     // 真实后端每次应答都是新反序列化出来的对象，不会是同一个引用；这里重新
@@ -1361,7 +1466,7 @@ describe("DSH 宿主切换", () => {
     expect(pinModels).not.toHaveBeenCalled();
   });
 
-  it("手动刷新先返回空目录时，迟到的旧列表和已下架选择都不能回填", async () => {
+  it("空目录保留原选择，迟到的旧列表不能回填，完整目录恢复后才纠正", async () => {
     engines = [engineInfo("dsh", true)];
     const stale = Promise.withResolvers<EngineCatalog>();
     const pinModels = vi.fn(noopPin);
@@ -1372,7 +1477,10 @@ describe("DSH 宿主切换", () => {
     await render({ models: { dsh: "removed/gone" }, pinModels });
     await act(async () => latest.refresh());
     await act(async () => stale.resolve(catalog(["removed/gone"])));
-    expect(latest.modelsByEngine.dsh).toEqual([]);
+    expect(latest.catalogs.dsh.models).toEqual([]);
+    expect(latest.selectedModels.dsh).toBe("removed/gone");
+    expect(latest.modelsByEngine.dsh.map((model) => model.id)).toEqual(["removed/gone"]);
+    expect(latest.modelResets).toEqual({});
     expect(pinModels).not.toHaveBeenCalled();
     await act(async () => latest.refresh());
     expect(latest.modelsByEngine.dsh.map((model) => model.id)).toEqual(["A/one"]);
@@ -1409,7 +1517,8 @@ describe("DSH 宿主切换", () => {
     await render({ models: { dsh: "claude" }, pinModels });
     expect(latest.modelsByEngine.dsh.map((m) => m.id)).toEqual(["openrouter/anthropic/claude", "claude"]);
     await act(async () => latest.refresh());
-    expect(latest.modelsByEngine.dsh.map((m) => m.id)).toEqual(["openrouter/anthropic/claude", "B/claude"]);
+    expect(latest.modelsByEngine.dsh.map((m) => m.id)).toEqual(["openrouter/anthropic/claude", "B/claude", "claude"]);
+    expect(latest.selectedModels.dsh).toBe("claude");
     expect(pinModels).not.toHaveBeenCalled();
   });
 

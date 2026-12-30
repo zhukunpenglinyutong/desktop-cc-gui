@@ -428,12 +428,95 @@ fn session_provider_first_bind_without_a_model_retires_the_unbound_selector() {
     assert_eq!(model, None);
 }
 
+fn memory_preferences() -> Db {
+    let uri = format!("file:{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
+    let writer = Connection::open(&uri).unwrap();
+    migrate(&writer).unwrap();
+    Db(Mutex::new(writer), Mutex::new(Connection::open(uri).unwrap()))
+}
+
+#[test]
+fn session_provider_checks_the_persisted_owner_even_when_the_client_reselects_a() {
+    let db = memory_preferences();
+    let saved = || -> (String, i64, String, i64) {
+        db.read()
+            .query_row(
+                "SELECT p.provider_id, p.updated_at, m.model, m.updated_at
+                 FROM session_providers p JOIN session_models m USING(engine, session_id)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    };
+    // A fork copies its model before recording its first provider.
+    db.remember_session_model("omp", "s", "B-only", 10).unwrap();
+    db.remember_session_provider("omp", "s", "B", 10, false)
+        .unwrap();
+    db.remember_session_provider("omp", "s", "B", 20, false)
+        .unwrap();
+    assert_eq!(saved(), ("B".into(), 20, "B-only".into(), 10));
+    for reset in [false, true] {
+        db.remember_session_provider("omp", "s", "A", 15, reset)
+            .unwrap();
+        assert_eq!(saved(), ("B".into(), 20, "B-only".into(), 10));
+    }
+    db.remember_session_provider("omp", "s", "A", 30, false)
+        .unwrap();
+    assert_eq!(saved(), ("A".into(), 30, "".into(), 30));
+    assert!(db
+        .remember_model_for_provider("omp", "s", Some("A"), "A-only", 40)
+        .unwrap());
+    db.remember_session_provider("omp", "s", "A", 35, true)
+        .unwrap();
+    assert_eq!(saved(), ("A".into(), 35, "A-only".into(), 40));
+    db.remember_session_provider("omp", "s", "A", 50, true)
+        .unwrap();
+    assert_eq!(saved(), ("A".into(), 50, "".into(), 50));
+}
+
+#[test]
+fn session_provider_implicit_reset_failure_rolls_back_the_switch() {
+    let db = memory_preferences();
+    db.bind_session_provider_if_absent("omp", "s", "B", Some("B-only"), 10)
+        .unwrap();
+    db.0.lock()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_reset BEFORE UPDATE ON session_models
+             BEGIN SELECT RAISE(ABORT, 'reset rejected'); END;",
+        )
+        .unwrap();
+    let error = db
+        .remember_session_provider("omp", "s", "A", 20, false)
+        .unwrap_err();
+    assert!(error.contains("reset rejected"));
+    let saved: (String, String) = db
+        .read()
+        .query_row(
+            "SELECT provider_id, model FROM session_providers
+             JOIN session_models USING(engine, session_id)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved, ("B".into(), "B-only".into()));
+}
+
 #[test]
 fn session_provider_concurrent_first_bind_has_one_owner_and_one_matching_model() {
     let scratch = Scratch::new();
     let path = scratch.path("app.db");
     let a = Db::open_at(&path).unwrap();
     let b = Db::open_at(&path).unwrap();
+    assert_single_binding(&a, &b);
+}
+
+#[test]
+fn session_provider_concurrent_first_bind_in_memory() {
+    let db = memory_preferences();
+    assert_single_binding(&db, &db);
+}
+
+fn assert_single_binding(a: &Db, b: &Db) {
     let barrier = std::sync::Barrier::new(2);
     let bind = |db: &Db, channel: &str| {
         barrier.wait();
@@ -441,8 +524,8 @@ fn session_provider_concurrent_first_bind_has_one_owner_and_one_matching_model()
             .unwrap()
     };
     let (won_a, won_b) = std::thread::scope(|s| {
-        let first = s.spawn(|| bind(&a, "A"));
-        let second = bind(&b, "B");
+        let first = s.spawn(|| bind(a, "A"));
+        let second = bind(b, "B");
         (first.join().unwrap(), second)
     });
     assert_ne!(won_a, won_b);

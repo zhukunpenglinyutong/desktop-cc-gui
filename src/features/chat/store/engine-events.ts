@@ -6,9 +6,11 @@ import { sessionKey } from "./persistence";
 import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
+  hasUnackedSend,
   stoppingRuns,
   noteSessionActivity,
   patchSession,
+  releaseDetachedLaunch,
   routeRun,
   runRouting,
   settledRuns,
@@ -20,11 +22,12 @@ import {
 } from "./stream";
 import type { ChatStore } from "../store";
 import {
-  pendingRuns,
+  eventSessionId,
   bufferedEarlyEvents,
   scheduleIncompleteHistoryReload,
   bufferEarlyEvent,
   awaitingOwner,
+  wasCancelled,
   bindUnboundRun,
   runLifecycles,
   dispatchNormalized,
@@ -47,6 +50,8 @@ import {
   onRetry,
   clearRetry,
   onCompaction,
+  rememberReplayedPrefix,
+  duplicateAfterReplay,
 } from "./engine-display";
 import {
   onPermissionDenied,
@@ -141,39 +146,41 @@ export {
 export { settledRuns };
 
 export function replayUnclaimedEvents(deps: EngineEventDeps): void {
-  for (const [id, { events }] of [...bufferedEarlyEvents]) {
-    if (events.some(e => e.sessionId) && !events.some(awaitingOwner)) {
+  for (const [id, { engine, sessionId }] of [...bufferedEarlyEvents]) {
+    if (runRouting.has(id) || (sessionId && !awaitingOwner({ runId: id, engine, sessionId }))) {
       replayBufferedEngineEvents(id, deps);
     }
   }
 }
 
-/** Replay in arrival order once the ACK identifies the owner or rules out a local send. */
+/** The reader numbers events before IPC batching. Restore its order when
+ * overlapping deliveries reached the preparation gate out of order. */
 export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps): void {
   const batch = bufferedEarlyEvents.get(runId);
   if (!batch) return;
   bufferedEarlyEvents.delete(runId);
   const originalKey = runRouting.get(runId);
-  const native = batch.events.find(e => e.sessionId);
+  batch.events.sort((a, b) => a.seq - b.seq);
   // A foreign launch can precede its session id. Resolve that prefix before
   // replay so an unrelated pending send cannot buffer the same prefix again.
-  if (!originalKey && native) {
+  if (!originalKey && batch.sessionId) {
     for (let i = 0; i < batch.events.length && !batch.events[i].sessionId; i++) {
-      batch.events[i] = { ...batch.events[i], sessionId: native.sessionId };
+      batch.events[i] = { ...batch.events[i], sessionId: batch.sessionId };
     }
   }
   // A provisional done and a resumption may both be in this one replay.
   // Let the last event decide whether the session is ready for more input.
-  const drains = new Set<string>();
-  handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
-  for (const key of drains) {
+  const drains = new Map<string, string | undefined>();
+  handleEngineEvents(batch.events, { ...deps, drainQueue: (key, id) => { drains.set(key, id); } });
+  if (runRouting.has(runId)) rememberReplayedPrefix(runId, batch.seen);
+  for (const [key, completedRunId] of drains) {
     const session = deps.get().bySession[key];
     if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
-      deps.drainQueue(key);
+      deps.drainQueue(key, completedRunId);
     }
   }
   if (!batch.incomplete) return;
-  const key = runRouting.get(runId) ?? (native ? sessionKey(native.engine, native.sessionId, "") : originalKey);
+  const key = runRouting.get(runId) ?? (batch.sessionId ? sessionKey(batch.engine, batch.sessionId, "") : originalKey);
   if (key && deps.get().bySession[key]) {
     patchSession(deps.set, key, { historyEvicted: true, recoverEarlyHistory: true });
     scheduleIncompleteHistoryReload(key, deps);
@@ -238,6 +245,7 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       activeRunId: event.runId,
+      interrupted: false,
       observedTurn: ++nextObservedTurn,
       responseCheck: null,
       turnUsage: null,
@@ -258,10 +266,9 @@ function activeRunOwnsEvent(session: SessionState | undefined, runId: string): b
   return runLifecycles.get(runId)?.turnId === activeRunId;
 }
 
-function adoptStoppedSession(event: ChatEngineEvent, deps: EngineEventDeps) {
-  const key = runRouting.get(event.runId);
+function adoptStoppedSession(event: ChatEngineEvent, deps: EngineEventDeps, key = runRouting.get(event.runId)) {
   const lifecycle = runLifecycles.get(event.runId);
-  if (!key || !lifecycle || lifecycle.engine !== event.engine || lifecycle.sessionId !== null) return;
+  if (!key || (lifecycle && (lifecycle.engine !== event.engine || lifecycle.sessionId !== null))) return;
   const nativeId = event.data;
   // Match the native id restrictions in history/edit.rs and the binding IPC.
   if (typeof nativeId !== "string" || !nativeId || nativeId !== nativeId.trim() ||
@@ -271,13 +278,19 @@ function adoptStoppedSession(event: ChatEngineEvent, deps: EngineEventDeps) {
 
   // A backend-chosen run id routes the events, but the original turn id
   // still owns pendingRunId and the detached launch key.
-  const pendingKey = sessionKey(event.engine, null, lifecycle.workspace.path);
-  if (key !== pendingKey && key !== `launch:${lifecycle.turnId}:${pendingKey}`) return;
   const state = deps.get();
   const owner = state.bySession[key];
-  if (!owner?.interrupted || owner.streaming || owner.pendingRunId !== lifecycle.turnId ||
-      (owner.activeRunId && owner.activeRunId !== event.runId && owner.activeRunId !== lifecycle.turnId)) return;
-  const nativeKey = sessionKey(event.engine, nativeId, lifecycle.workspace.path);
+  const workspace = lifecycle?.workspace.path ?? owner?.historySource?.workspacePath;
+  const turnId = lifecycle?.turnId ?? owner?.pendingRunId;
+  if (!workspace || !turnId || (!lifecycle && owner?.settledRunIds?.at(-1) !== event.runId)) return;
+  const pendingKey = sessionKey(event.engine, null, workspace);
+  if (key !== pendingKey && key !== `launch:${turnId}:${pendingKey}`) return;
+  // Once Stop has retired the route, the outstanding send receipt still
+  // owns the visible draft. A late session event cannot move it first.
+  if (!lifecycle && key === pendingKey && hasUnackedSend(key)) return;
+  if (!owner?.interrupted || owner.streaming || owner.pendingRunId !== turnId ||
+      (owner.activeRunId && owner.activeRunId !== event.runId && owner.activeRunId !== turnId)) return;
+  const nativeKey = sessionKey(event.engine, nativeId, workspace);
   const target = state.bySession[nativeKey];
   if (target?.activeRunId || target?.streaming || state.streamingByKey[nativeKey]) return;
   onSession(event, key, deps, true);
@@ -310,16 +323,26 @@ function deferEvent(
     stopping.push(event);
     return true;
   }
+  // After Stop, only the original transcript can still adopt a late id.
+  // Once it is released, sessionId fallback must never recreate the run.
+  if (!runRouting.has(event.runId) && wasCancelled(event.runId) && !isPlanEvent && !isCardSettlement) {
+    if (event.kind !== "session" && event.kind !== "usage" && event.kind !== "done" && event.kind !== "error") return true;
+    const state = deps.get();
+    const key = Object.keys(state.bySession).find(k => state.bySession[k].settledRunIds?.includes(event.runId));
+    if (key) handleTrailingEvent(event, key, deps, state);
+    return true;
+  }
   // A resumption or card settlement must never overtake its buffered
   // done/question. Replay removes the buffer before dispatching the batch.
   const early = bufferedEarlyEvents.get(event.runId);
   if (early) {
     bufferEarlyEvent(event);
-    if (event.sessionId && !awaitingOwner(event) && !early.events.some(awaitingOwner)) {
+    if (early.sessionId && !awaitingOwner({ runId: event.runId, engine: early.engine, sessionId: early.sessionId })) {
       replayBufferedEngineEvents(event.runId, deps);
     }
     return true;
   }
+  if (duplicateAfterReplay(event)) return true;
   if (event.kind === "turn_resumed") {
     reopenSettledRun(event, deps);
     return true;
@@ -352,12 +375,24 @@ function handleTrailingEvent(
   // occupancy. Re-read it from the transcript instead of patching the
   // settled state — the file can lag the event, and refreshSessionUsage
   // retries briefly for exactly that.
-  if (!state.bySession[key]) return;
+  const session = state.bySession[key];
+  if (!session) return;
+  if (session.interrupted && session.pendingRunId && event.kind === "session") {
+    adoptStoppedSession(event, deps, key);
+    return;
+  }
+  if (session.interrupted && key.startsWith("launch:") && (event.kind === "done" || event.kind === "error")) {
+    deps.set(s => releaseDetachedLaunch(s, key, event.runId));
+    return;
+  }
   if (event.kind === "usage") {
     void deps.refreshSessionUsage?.(key)?.catch(() => {});
   } else if (
     (event.kind === "warn" || event.kind === "error") &&
-    !state.bySession[key]?.streaming
+    !session.streaming && !session.activeRunId &&
+    (session.interrupted
+      ? uncertainOpenCodeResult(event) && session.settledRunIds?.at(-1) === event.runId
+      : session.lastCompletedRunId === event.runId)
   ) {
     // Shutdown diagnostics remain visible, but cannot restart a turn or
     // overwrite a newer turn's state.
@@ -390,16 +425,14 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   const terminal = settledRuns.get(event.runId);
   const settled = terminal?.kind;
   if (settled && !acceptAfterTerminal(event, settled, isCardSettlement)) return;
-  if (!settled && !isCardSettlement && awaitingOwner(event) &&
-      !(event.sessionId && deps.get().bySession[
-        sessionKey(event.engine, event.sessionId, "")
-      ]?.settledRunIds?.includes(event.runId))) {
+  const alreadySettledInSession = !runRouting.has(event.runId) && Object.values(deps.get().bySession).some(
+    (session) => session.settledRunIds?.includes(event.runId),
+  );
+  if (!settled && !isCardSettlement && !alreadySettledInSession &&
+      awaitingOwner(event.kind === "session" ? { ...event, sessionId: eventSessionId(event) } : event)) {
     bufferEarlyEvent(event);
     return;
   }
-  const alreadySettledInSession = Object.values(deps.get().bySession).some(
-    (session) => session.settledRunIds?.includes(event.runId),
-  );
   if (!settled && !isCardSettlement && !alreadySettledInSession && bindUnboundRun(event)) {
     const lifecycle = runLifecycles.get(event.runId);
     if (lifecycle) {
@@ -428,21 +461,25 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
     (candidate) => state.bySession[candidate]?.settledRunIds?.includes(event.runId),
   );
   if (key) touchRun(event.runId);
-  if (!key && event.sessionId) {
-    key = sessionKey(event.engine, event.sessionId, "");
+  const nativeId = eventSessionId(event);
+  if (!key && nativeId) {
+    key = sessionKey(event.engine, nativeId, "");
     if (ambiguousEventSource(state, key)) return;
   }
-  if (!key) {
-    if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
-      bufferEarlyEvent(event);
-    }
-    return;
-  }
+  if (!key) return;
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
-  if (!isPlanEvent && !isCardSettlement && !activeRunOwnsEvent(state.bySession[key], event.runId) &&
-      ["delta", "thinking", "message", "session", "error", "warn", "retry", "done"].includes(event.kind)) return;
+  const session = state.bySession[key];
+  if (!isPlanEvent && !isCardSettlement && !activeRunOwnsEvent(session, event.runId)) {
+    // An observer can miss the previous terminal while disconnected. Only
+    // a fresh launch may take over, and never from a local send or Stop.
+    const previous = session?.activeRunId;
+    if (event.kind !== "launch" || settled || alreadySettledInSession || runRouting.has(event.runId) ||
+        !previous || session.observedTurn == null || runRouting.get(previous) !== key ||
+        stoppingRuns.has(previous) || interruptingRunTerminals.has(previous) || runLifecycles.has(previous)) return;
+    settleOrphanedRuns(deps.set, [[previous, key]]);
+  }
   if (!settled) recordFirstTerminal(event, key, state);
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {

@@ -1,7 +1,7 @@
 import { newId } from "@/lib/id";
 import { sessionKey, type ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type QueuedMessage } from "./stream";
-import { composerSourceChanged, historyRoute } from "./session-utils";
+import { composerSourceChanged, historyRoute, matchesHistorySource } from "./session-utils";
 import i18n from "@/lib/i18n";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
@@ -46,7 +46,7 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
     const tab = queueTab(deps, key);
     if (!tab) return false;
     // beginTurn removes this item only once it accepts the optimistic row.
-    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item);
+    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse, sendNow: !!selected }, item);
   };
 }
 
@@ -115,9 +115,10 @@ function createQueueEdits({ get, set }: MessagingDeps): Pick<
 export function createQueueActions(
   deps: MessagingDeps,
   drainQueue: ReturnType<typeof createDrainQueue>,
-  interruptByKey: (key: string) => Promise<void>,
+  stopForQueue: (key: string) => Promise<boolean> | undefined,
 ): Pick<ChatStore, "queueMessage" | "removeQueued" | "moveQueued" | "clearQueue" | "sendQueuedNow"> {
   const { get, set } = deps;
+  const sending = new Set<string>();
   return {
     queueMessage: (text, images, options, target) => {
       const session = target === undefined ? get().active : target;
@@ -159,13 +160,39 @@ export function createQueueActions(
      * original position intact if either the stop or send is refused. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
-      if (!targetKey) return false;
+      if (!targetKey || sending.has(id)) return false;
       const session = get().bySession[targetKey];
-      if (!session) return false;
-      const index = session.queue.findIndex(entry => entry.id === id);
-      if (index < 0 || !queueTab(deps, targetKey)) return false;
-      if (session.streaming) await interruptByKey(targetKey);
-      return drainQueue(targetKey, undefined, session.queue[index], index);
+      if (!session?.queue.some(item => item.id === id)) return false;
+      const original = queueTab(deps, targetKey);
+      if (!original) return false;
+      sending.add(id);
+      try {
+        const stopping = stopForQueue(targetKey);
+        if (stopping && !await stopping) return false;
+        // A session announcement can move the queue during Stop. Only the
+        // original tab (including its launch id) may inherit the click.
+        const state = get();
+        const tab = state.openTabs.find(candidate => {
+          if (candidate.engine !== original.engine || candidate.workspacePath !== original.workspacePath) return false;
+          if (original.sessionId !== null) return candidate.sessionId === original.sessionId;
+          return candidate.launchId === original.launchId && (!!original.launchId || candidate.sessionId === null);
+        });
+        if (!tab) return false;
+        const owner = keyOfTarget(tab, null);
+        const current = state.bySession[owner];
+        if (!current || (stopping && !current.interrupted)) return false;
+        const source = current.historySource;
+        if (session.historySource && (!source ||
+            !matchesHistorySource({ ...source, filePath: source.filePath ?? "" }, session.historySource))) {
+          set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
+          return false;
+        }
+        const index = current.queue.findIndex(item => item.id === id);
+        if (index < 0) return false;
+        return await drainQueue(owner, undefined, current.queue[index], index);
+      } finally {
+        sending.delete(id);
+      }
     },
   };
 }

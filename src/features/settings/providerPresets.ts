@@ -145,27 +145,45 @@ export const OFFICIAL_CODEX_CONFIG_TOML = buildCodexConfigToml(
   "openai",
 );
 
-/** The selected provider's endpoint. Imported single-provider configs can
- *  also specify a single URL without a model_provider key. */
-export function tomlBaseUrl(toml: string): string {
-  // Parse the same document as the importer, including inline/dotted tables.
+type CodexEndpoint =
+  | { kind: "selected"; baseUrl: string }
+  | { kind: "absent" | "selection-required" | "invalid-toml"; baseUrl: "" };
+
+function isTable(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
+}
+
+/** Mirror channel_endpoint in the Codex adapter. An unresolved selection must
+ * never be interpreted as a legacy channel with a usable flat address. */
+export function codexEndpoint(toml: string): CodexEndpoint {
   let config: Record<string, unknown>;
   try {
     config = parse(toml);
   } catch {
-    // Invalid input has no authoritative endpoint. Never send credentials.
-    return "";
+    return { kind: "invalid-toml", baseUrl: "" };
   }
+  const required = { kind: "selection-required", baseUrl: "" } as const;
   const providers = config.model_providers;
-  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return "";
-  const entries = providers as Record<string, unknown>;
-  const selected = config.model_provider;
-  const provider = selected !== undefined
-    ? typeof selected === "string" ? entries[selected] : undefined
-    : Object.keys(entries).length === 1 ? Object.values(entries)[0] : undefined;
-  if (!provider || typeof provider !== "object" || Array.isArray(provider)) return "";
-  const url = (provider as Record<string, unknown>).base_url;
-  return typeof url === "string" ? url.trim() : "";
+  if (providers !== undefined && !isTable(providers)) return required;
+  let selected = config.model_provider;
+  if (selected === undefined) {
+    if (!providers) return { kind: "absent", baseUrl: "" };
+    const ids = Object.keys(providers);
+    if (ids.length !== 1) return required;
+    selected = ids[0];
+  }
+  if (typeof selected !== "string" || !selected.trim() || /\p{Cc}/u.test(selected)) return required;
+  if (!providers || !Object.hasOwn(providers, selected)) {
+    return selected === "openai" ? { kind: "selected", baseUrl: OFFICIAL_CODEX_BASE_URL } : required;
+  }
+  const entry = providers[selected];
+  if (!isTable(entry) || typeof entry.base_url !== "string") return required;
+  const baseUrl = entry.base_url.trim();
+  return baseUrl ? { kind: "selected", baseUrl } : required;
+}
+
+export function tomlBaseUrl(toml: string): string {
+  return codexEndpoint(toml).baseUrl;
 }
 
 /** Skip a TOML string, including multiline strings and quoted keys. The

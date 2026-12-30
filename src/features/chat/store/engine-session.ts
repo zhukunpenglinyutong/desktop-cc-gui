@@ -11,7 +11,8 @@ import type { ChatStore } from "../store";
 import { dispatchSessionCreated } from "@/features/plugins/runtime/hooks";
 import { workspaceMetadata } from "./lifecycle";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection } from "./selection";
+import { noteFirstBinding } from "./selection-persistence";
 import { scannedHistorySource } from "./session-utils";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
@@ -108,6 +109,7 @@ function resolveAnnouncement(
     lifecycle?.workspace.path ||
     owner?.workspacePath ||
     routedWorkspace ||
+    state.bySession[key]?.historySource?.workspacePath ||
     state.sessions?.find(meta => meta.engine === event.engine && meta.sessionId === nativeId)?.workspacePath ||
     state.active?.workspacePath ||
     "";
@@ -301,14 +303,34 @@ export function onSession(
   const { fromKey, newKey, launchId } = announcement;
   const state = deps.get();
   const launch = launchId && fromKey !== newKey ? state.bySession[fromKey] : undefined;
-  const sentModel = launch?.requestedModel || null;
+  const sentModel = launch?.requestedModel ?? null;
   if (launch?.activeProvider) {
     // A different client may already have bound this id. Its model and
     // channel must win together, including when the launch used a default.
     const provider = launch.activeProvider;
     void (async () => {
-      const inserted = await ipc.bindSessionProviderIfAbsent(event.engine, nativeId, provider, sentModel);
-      if (!inserted) await deps.get().refreshSessions();
+      let inserted: boolean;
+      try {
+        inserted = await ipc.bindSessionProviderIfAbsent(event.engine, nativeId, provider, sentModel);
+      } catch (error) {
+        // A failed write invalidates local confirmation. Only a false
+        // receipt establishes that there is a winner to refresh.
+        noteFirstBinding(newKey, provider, false);
+        throw error;
+      }
+      if (!inserted) {
+        noteFirstBinding(newKey, provider, false);
+        await deps.get().refreshSessions();
+        return;
+      }
+      const current = deps.get();
+      const tab = current.openTabs.find(t => t.engine === event.engine && t.sessionId === nativeId &&
+        t.workspacePath === announcement.native.workspacePath && t.launchId === launchId);
+      const listed = current.sessions.some(meta => meta.engine === event.engine && meta.sessionId === nativeId &&
+        meta.workspacePath === announcement.native.workspacePath && meta.provider != null);
+      if (tab && !listed && !current.archivedSessionKeys[newKey] && sessionProvider(current, tab) === provider) {
+        noteFirstBinding(newKey, provider, true);
+      }
     })().catch(error => deps.set(() => ({ actionError: errorText(error) })));
   } else if (sentModel) {
     void ipc
@@ -321,7 +343,9 @@ export function onSession(
       .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
       ?.catch(() => {});
   }
-  void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
+  if (!identityOnly || runRouting.has(event.runId)) {
+    void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
+  }
   if (fromKey !== newKey) migrateTranscript(announcement, deps, identityOnly, event.runId);
   if (announcement.ownsPending) adoptSessionTabs(announcement, deps);
   publishSession(announcement, deps);

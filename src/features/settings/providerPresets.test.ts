@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { parse } from "smol-toml";
 import {
   PRESETS,
+  codexEndpoint,
+  OFFICIAL_CODEX_BASE_URL,
   tomlBaseUrl,
   tomlModel,
   setTomlModel,
@@ -46,6 +48,27 @@ it("resolves inline provider tables by the selected key regardless of order, and
     expect(tomlBaseUrl(`model_providers = { ${entries} }`)).toBe("");
     expect(tomlBaseUrl(`model_provider = "missing"\nmodel_providers = { ${entries} }`)).toBe("");
   }
+});
+
+it("distinguishes absent Codex endpoints, invalid selections and syntax errors", () => {
+  expect(codexEndpoint("model = 'test-placeholder'").kind).toBe("absent");
+  expect(codexEndpoint("[test-placeholder").kind).toBe("invalid-toml");
+  for (const text of [
+    "model_provider = ''",
+    "model_provider = '   '",
+    "model_provider = 1",
+    "model_providers = []",
+    "model_providers = {}",
+    "model_providers.endpoint-a.name = 'endpoint-a'",
+    "model_providers.endpoint-a.base_url = 1",
+    "model_providers.endpoint-a.base_url = '  '",
+    "model_provider = 'openai'\nmodel_providers.openai.base_url = ''",
+  ]) {
+    expect(codexEndpoint(text)).toEqual({ kind: "selection-required", baseUrl: "" });
+  }
+  expect(tomlBaseUrl("model_provider = 'openai'")).toBe(OFFICIAL_CODEX_BASE_URL);
+  const endpoint = "http://127.0.0.1:4100/v1";
+  expect(tomlBaseUrl("model_providers.endpoint-a.base_url = '" + endpoint + "'")).toBe(endpoint);
 });
 
 it("updates only the Codex top-level model while preserving valid TOML and its comments", () => {

@@ -10,6 +10,9 @@ import {
   type QueueMoveDirection,
 } from "../store";
 import type { SessionState } from "../store/stream";
+import { publishModelDecision } from "../store/model-resolution";
+import { sessionModelInput, sessionProvider } from "../store/selection";
+import { nextCatalogRevision } from "../store/selection-persistence";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
@@ -345,7 +348,7 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     pinModels, resetTabModel, permission, setPermission,
   } = useEngineSettings();
   const activeEngine = active?.engine ?? enginePreference;
-  const { displayModels, requestModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
+  const { requestModels, requestModel, tabProvider, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
     active,
     activeEngine,
     sessionKey: key,
@@ -366,22 +369,29 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
   } = useEngineModels(
     engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, requestModels, providers,
   );
-  const resetModel = modelResets[activeEngine];
-  const provider = displayProviders[activeEngine];
+  const engineInfo = engines.find((e) => e.id === activeEngine);
+  const catalog = catalogs[activeEngine];
+  const selected = selectedModels[activeEngine];
+  const reset = modelResets[activeEngine];
   useLayoutEffect(() => {
-    if (active && resetModel !== undefined) resetTabModel(active, resetModel, provider);
-  }, [active, resetModel, provider, resetTabModel]);
+    if (!active || !engineInfo?.enabled || selected === undefined) return;
+    const state = useChatStore.getState();
+    if (sessionProvider(state, active) !== tabProvider ||
+        sessionModelInput(state, active, tabProvider) !== requestModel) return;
+    const output = reset ?? (selected || requestModel);
+    // Stamp before publishing: resetTabModel compares against the current
+    // launch selector. The corrected tab also serves queues after unmount.
+    if (output !== undefined && output !== requestModel) resetTabModel(active, output, tabProvider);
+    return publishModelDecision({
+      key, workspacePath: active.workspacePath, engine: active.engine, provider: tabProvider ?? null,
+      input: requestModel, output, revision: nextCatalogRevision(),
+    });
+  }, [active, key, engineInfo?.enabled, tabProvider, requestModel, selected, reset, catalog, resetTabModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],
   );
 
-  const displayModel = selectedModels[activeEngine];
-  const composerTarget = useMemo(() => {
-    if (!active || displayModel === undefined ||
-        displayModel === displayModels[activeEngine]) return active;
-    return { ...active, model: displayModel };
-  }, [active, activeEngine, catalogs, displayModel, displayModels]);
   // Conversation-reported window (Codex token_count, Claude's modelUsage)
   // wins; a fresh session starts from the last window this engine+model was
   // seen reporting; the model catalog is the fallback for engines that never
@@ -401,7 +411,6 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     }
   }, [observedWindow, activeEngine, contextModel]);
 
-  const engineInfo = engines.find((e) => e.id === activeEngine);
   const supportsImages = engineInfo?.supportsImages ?? false;
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
@@ -416,7 +425,7 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     [setModel, catalogs],
   );
   return {
-    supportsImages, contextMax, composerTarget,
+    supportsImages, contextMax,
     menu: {
       engines,
       engineInfo,
@@ -461,7 +470,7 @@ function useConversation(
   const { streaming, dismissSessionError, sessionUsage } = session;
   const actions = useTimelineActions(key, prepareFollow);
   const branch = useBranchSwitcher(active);
-  const { contextMax, supportsImages, menu, composerTarget } = useEngineControls(active, engines, key, sessionUsage);
+  const { contextMax, supportsImages, menu } = useEngineControls(active, engines, key, sessionUsage);
   // Session-scoped, exactly like the draft below: this component instance
   // outlives tab switches (SplitLayout swaps `active` on the same instance),
   // so attachments cannot live in its local state. With no tab open `key` is
@@ -473,7 +482,7 @@ function useConversation(
     [dismissSessionError, key],
   );
   const composer = useComposerActions({
-    active: composerTarget,
+    active,
     sessionKey: key,
     streaming,
     images,

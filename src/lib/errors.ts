@@ -4,6 +4,12 @@ import type { CodexForkChannel } from "./ipc";
 /** Only a structured conflict from the Codex adapter can offer a branch.
  *  Plain text and missing-provider errors have no verified destination. */
 export function codexProviderError(text: string): { message: string; channel?: CodexForkChannel } | null {
+  if (text === "CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED") {
+    return { message: i18n.t("chat.codexProviderSelectionRequired") };
+  }
+  if (text === "Invalid Codex channel config.toml") {
+    return { message: i18n.t("settings.cliConfigTomlError") };
+  }
   if (text === "CCGUI_CODEX_PROVIDER_CHECK_FAILED") {
     return { message: i18n.t("chat.codexProviderCheckFailed") };
   }

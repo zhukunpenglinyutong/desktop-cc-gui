@@ -24,6 +24,7 @@ import { mergePlanReviewHistory, planReviewsIn, updatePendingPlanReviews } from 
 import i18n from "@/lib/i18n";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
+import { forgetBinding } from "./selection-persistence";
 import { dispatchSessionRestored } from "@/features/plugins/runtime/hooks";
 import { sessionLifecycleBase } from "./lifecycle";
 import type { ChatStore } from "./types";
@@ -303,6 +304,8 @@ export class SessionHistory {
     }
     const cached = state.bySession[key];
     if (cached && !matchesHistorySource(source, cached.historySource)) {
+      // A different transcript can reuse the same engine/session key.
+      forgetBinding(key);
       this.status.cancelStatusRefresh(key);
       set(s => ({
         bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: source } },

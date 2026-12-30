@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
+import { beginPreparation, bufferedEarlyEvents, finishPreparation } from "./engine-lifecycle";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -10,6 +11,7 @@ import {
   handleEngineEvents,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
+  replayUnclaimedEvents,
   settleOrphanedRuns,
   settledRuns,
   unregisterRunLifecycle,
@@ -743,7 +745,7 @@ describe("terminal turn lifecycle", () => {
   });
 });
 
-describe("subagent status refresh lifecycle", () => {
+describe("observed run lifecycle", () => {
   function statusDeps(streaming = true) {
     const key = "omp/status-session";
     const state = {
@@ -774,6 +776,70 @@ describe("subagent status refresh lifecycle", () => {
       },
     };
   }
+
+  it("waits for matching preparations, orders the replay and settles a duplicate terminal once", () => {
+    const { key, state, deps } = statusDeps(false);
+    const runId = "foreign-ordered";
+    const e = { engine: "omp", runId, sessionId: "status-session" };
+    beginPreparation(key, "older");
+    beginPreparation(key, "replacement");
+    beginPreparation("omp/another", "unrelated");
+    const replay = () => replayUnclaimedEvents(deps as never);
+    const end = (id: string) => finishPreparation(key, id, "cancelled", replay);
+    try {
+      const prefix = { ...e, sessionId: null, seq: 1, kind: "delta" as const, data: "前" };
+      const done = { ...e, seq: 3, kind: "done" as const, data: { usage: null } };
+      handleEngineEvents([prefix, done, { ...e, seq: 2, kind: "delta", data: "后🙂" }, prefix, done], deps as never);
+      end("replacement");
+      end("replacement");
+      expect(state.bySession[key].messages).toEqual([]);
+      expect(bufferedEarlyEvents.has(runId)).toBe(true);
+      end("older");
+      end("older");
+      expect(state.bySession[key].messages.map(m => m.text)).toEqual(["前后🙂"]);
+      expect(state.bySession[key].streaming).toBe(false);
+      expect(runRouting.has(runId)).toBe(false);
+      expect(bufferedEarlyEvents.has(runId)).toBe(false);
+      expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(key, runId);
+      expect(deps.refreshSubagentStatus).toHaveBeenCalledOnce();
+    } finally {
+      end("older");
+      end("replacement");
+      finishPreparation("omp/another", "unrelated", "cancelled", replay);
+      settledRuns.delete(runId);
+    }
+  });
+
+  it.each(["bytes", "count"])("recovers an overflowing preparation buffer from idle history (%s)", async limit => {
+    const { key, state, deps } = statusDeps(false);
+    const runId = "overflow-" + limit;
+    const e = { engine: "omp", runId, sessionId: "status-session" };
+    const meta = { ...e, workspacePath: workspace.path, title: "local", updatedAt: 1, messageCount: 1 };
+    const reloadSession = vi.fn(async () => {});
+    Object.assign(state, { sessions: [meta], reloadSession });
+    beginPreparation(key, "desktop");
+    try {
+      const deltas = Array.from({ length: limit === "bytes" ? 1 : 5000 }, (_, index) => ({
+        ...e, kind: "delta" as const, seq: index + 1, data: limit === "bytes" ? "大".repeat(1024 * 1024) : "字",
+      }));
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "launch", data: {} }, ...deltas,
+        { ...e, seq: 5001, kind: "done", data: { usage: null } },
+      ], deps as never);
+      expect(bufferedEarlyEvents.get(runId)?.incomplete).toBe(true);
+      expect(bufferedEarlyEvents.get(runId)!.events.length).toBeLessThan(5000);
+      expect(reloadSession).not.toHaveBeenCalled();
+      finishPreparation(key, "desktop", "rejected", () => replayUnclaimedEvents(deps as never));
+      await Promise.resolve();
+      expect(state.bySession[key]).toMatchObject({ streaming: false, historyEvicted: true, recoverEarlyHistory: true });
+      expect(reloadSession).toHaveBeenCalledExactlyOnceWith(meta);
+      expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(key, runId);
+      expect(bufferedEarlyEvents.has(runId)).toBe(false);
+    } finally {
+      finishPreparation(key, "desktop", "rejected", () => replayUnclaimedEvents(deps as never));
+      settledRuns.delete(runId);
+    }
+  });
 
   it.each(["done", "error"] as const)("refreshes after %s settles streaming, but not for duplicate terminal events", (kind) => {
     const { key, state, deps } = statusDeps();

@@ -14,7 +14,7 @@ import {
   updatePendingStreamModel,
 } from "./stream";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
-import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
+import { eventIdentity, filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
 
 /** Rows and the ledger describe this turn, not the next picker selection.
  * activeModel is seeded on send and updated by engine reports; it may be a
@@ -203,6 +203,27 @@ interface StreamDisplayContext {
 
 const streamDisplayContexts = new Map<string, StreamDisplayContext>();
 
+// A transport retry can straddle the handoff. Keep only sequence/kind
+// identities, never text, and only for runs that replayed a prefix.
+const replayedPrefixes = new Map<string, { prefix: ReadonlySet<string>; recent: Set<string> }>();
+const RECENT_EVENT_LIMIT = 256;
+
+export function rememberReplayedPrefix(runId: string, seen: ReadonlySet<string>) {
+  replayedPrefixes.set(runId, { prefix: seen, recent: new Set() });
+}
+
+export function duplicateAfterReplay(event: ChatEngineEvent) {
+  const replay = replayedPrefixes.get(event.runId);
+  if (!replay) return false;
+  const id = eventIdentity(event);
+  if (replay.prefix.has(id) || replay.recent.has(id)) return true;
+  // Overlapping live batches can also redeliver the first chunks after
+  // the replay. Keep a bounded window for that side of the handoff.
+  replay.recent.add(id);
+  if (replay.recent.size > RECENT_EVENT_LIMIT) replay.recent.delete(replay.recent.values().next().value!);
+  return false;
+}
+
 function streamDisplayContext(
   runId: string,
   key: string,
@@ -234,6 +255,7 @@ function updateStreamDisplayEffort(key: string, effort: string) {
 
 export function dropStreamDisplayContext(runId: string) {
   streamDisplayContexts.delete(runId);
+  replayedPrefixes.delete(runId);
 }
 
 export function onDelta(

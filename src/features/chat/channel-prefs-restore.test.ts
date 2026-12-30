@@ -15,6 +15,7 @@ vi.mock("@/lib/ipc", () => ({
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
     listPlanReviews: vi.fn(async () => []),
+    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     getCliConfig: vi.fn(async () => null),
@@ -51,6 +52,7 @@ function reset() {
   vi.mocked(ipc.listSessions).mockResolvedValue([]);
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
   useChatStore.setState({
+    initialized: false,
     active: null,
     openTabs: [],
     activeEngine: "omp",
@@ -269,6 +271,30 @@ describe("channel preference restore regressions", () => {
     expect(JSON.parse(localStorage.getItem(OPEN_TABS_KEY)!)).toEqual([
       { engine: "omp", sessionId: null, workspacePath: WS }, remote, bound,
     ]);
+  });
+
+  it("keeps a pick made during startup while restoring transcript updates", async () => {
+    const tab = { engine: "omp", sessionId: "restoring", workspacePath: WS };
+    const key = sessionKey(tab.engine, tab.sessionId, WS);
+    const saved = { ...meta(tab.sessionId, "A", "m1"), modelStamp: "9007199254740992" };
+    useChatStore.setState({
+      sessions: [saved], active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, activeProvider: "A", requestedModel: "m1" } },
+    });
+    vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([{ path: WS } as never]);
+    const list = Promise.withResolvers<SessionMeta[]>();
+    vi.mocked(ipc.listSessions).mockReturnValueOnce(list.promise);
+    const restoring = useChatStore.getState().init();
+    await useChatStore.getState().setModel("omp", "m2");
+    list.resolve([{ ...saved, title: "updated", modelStamp: "9007199254740993" }]);
+    await restoring;
+    const state = useChatStore.getState();
+    expect(state.sessions[0]).toMatchObject({ title: "updated", model: "m1", modelStamp: saved.modelStamp });
+    expect(state.bySession[key].localModelPick).toMatchObject({ model: "m2", baseStamp: saved.modelStamp });
+    expect(state.openTabs[0].model).toBe("m2");
+    expect(JSON.parse(localStorage.getItem(OPEN_TABS_KEY)!)[0].model).toBe("m2");
+    await state.send("after restore", []);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "A", model: "m2" }));
   });
 
   it("drops a stale tab selector on an offline restore", async () => {

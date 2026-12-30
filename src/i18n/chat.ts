@@ -525,6 +525,11 @@ export function chatMessages(text: Localize) {
       "This chat is tied to “{{requiredProvider}}”. The selected channel uses “{{modelProvider}}”. Nothing was sent. Switch back to the original channel to continue in this chat.",
       "이 대화의 공급자는 ‘{{requiredProvider}}’이며 선택한 채널은 ‘{{modelProvider}}’을 사용합니다. 메시지를 보내지 않았습니다. 이 대화에서 계속하려면 기존 채널로 전환하세요.",
     ),
+    codexProviderSelectionRequired: text(
+      "请在 Codex 渠道配置中用 model_provider 选择有效的供应商。",
+      "Set model_provider to a valid provider in the Codex channel settings.",
+      "Codex 채널 설정에서 model_provider에 유효한 공급자를 지정하세요.",
+    ),
     codexProviderCheckFailed: text(
       "无法确认当前 Codex 渠道的供应商，本次未发送。请检查渠道配置后重试。",
       "Codex could not verify the provider for this channel. Nothing was sent. Check the channel settings and retry.",

@@ -5,9 +5,10 @@ import { clearSelectedBot, getSelectedBot, selectSelectedBot } from "@/features/
 import { getAutoCompactSettings, setAutoCompactThreshold } from "../auto-compact-context";
 import { sessionKey, useChatStore } from "../store";
 import { EMPTY_ATTACHMENTS, NO_ATTACHMENT_MOVES } from "./attachments";
-import { handleEngineEvents } from "./engine-events";
+import { handleEngineEvents, optimisticMeta } from "./engine-events";
 import { sessionContributionScope } from "./session-contributions";
-import { EMPTY_SESSION, routeRun, runRouting } from "./stream";
+import { EMPTY_SESSION, releaseDetachedLaunch, routeRun, runRouting, trackUnackedSend, untrackRun } from "./stream";
+import { confirmedBinding, forgetBinding } from "./selection-persistence";
 
 const pending = { engine: "grok", sessionId: null, workspacePath: WS, provider: "custom", effort: "high" } as const;
 const native = { engine: "grok", sessionId: "first", workspacePath: WS };
@@ -35,6 +36,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  forgetBinding(nativeKey);
   clearSelectedBot(WS, null);
   clearSelectedBot(WS, "first");
   for (const runId of runRouting.keys()) {
@@ -42,6 +44,110 @@ afterEach(() => {
       runId, engine: "grok", sessionId: "first", seq: 9, kind: "done", data: { usage: null },
     }], engineDeps());
   }
+});
+
+it.each(["inserted", "conflict", "failure", "closed", "switched", "archived", "listed"])("confirms only an owned event-first binding (%s)", async outcome => {
+  const runId = "binding-" + outcome;
+  const tab = { ...pending, launchId: runId };
+  const result = Promise.withResolvers<boolean>();
+  const refreshSessions = vi.spyOn(useChatStore.getState(), "refreshSessions").mockResolvedValue(undefined);
+  vi.mocked(ipc.bindSessionProviderIfAbsent).mockClear().mockReturnValueOnce(result.promise);
+  useChatStore.setState({
+    active: tab, openTabs: [tab],
+    bySession: { [pendingKey]: {
+      ...EMPTY_SESSION, activeRunId: runId, pendingRunId: runId, streaming: true,
+      activeProvider: "custom", requestedModel: "",
+    } },
+  });
+  routeRun(runId, pendingKey);
+  try {
+    announce(runId, 1);
+    expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledExactlyOnceWith("grok", "first", "custom", "");
+    expect(confirmedBinding(nativeKey, "custom")).toBe(false);
+    if (outcome === "closed") useChatStore.setState({ active: null, openTabs: [] });
+    if (outcome === "switched") useChatStore.setState(s => ({
+      bySession: { ...s.bySession, [nativeKey]: { ...s.bySession[nativeKey], activeProvider: "other" } },
+    }));
+    if (outcome === "archived") useChatStore.setState({ archivedSessionKeys: { [nativeKey]: true } });
+    if (outcome === "listed") useChatStore.setState({ sessions: [{
+      ...optimisticMeta(native.engine, native.sessionId, WS, "Listed"), provider: "custom",
+    }] });
+    if (outcome === "failure") result.reject(Error("binding unavailable"));
+    else result.resolve(outcome !== "conflict");
+    await Promise.resolve();
+    expect(confirmedBinding(nativeKey, "custom")).toBe(outcome === "inserted");
+    if (outcome === "failure") {
+      await vi.waitFor(() => expect(useChatStore.getState().actionError).toBe("binding unavailable"));
+    }
+    expect(refreshSessions).toHaveBeenCalledTimes(outcome === "conflict" ? 1 : 0);
+  } finally {
+    result.resolve(false);
+    refreshSessions.mockRestore();
+  }
+});
+
+it.each([false, true])("releases a stopped launch at tab close unless it still owns input (draft %s)", hasDraft => {
+  const owner = "stopped-at-close";
+  const detached = `launch:${owner}:${pendingKey}`;
+  useChatStore.setState({
+    bySession: { [pendingKey]: {
+      ...EMPTY_SESSION, pendingRunId: owner, interrupted: true, settledRunIds: [owner],
+      messages: [{ role: "user", seq: 1, ts: null, text: "stopped" }],
+    } },
+    drafts: hasDraft ? { [pendingKey]: "unsent" } : {},
+  });
+  useChatStore.getState().closeTab(pending.engine, null, WS);
+  const state = useChatStore.getState();
+  expect(state.bySession[pendingKey]).toBeUndefined();
+  expect(state.drafts[pendingKey]).toBeUndefined();
+  if (hasDraft) {
+    expect(state.drafts[detached]).toBe("unsent");
+    expect(state.bySession[detached]?.messages.map(m => m.text)).toEqual(["stopped"]);
+  } else {
+    expect(state.bySession[detached]).toBeUndefined();
+  }
+});
+
+it("keeps detached input, aliases and outstanding receipts until their owner can be released", () => {
+  const owner = "detached-request";
+  const alias = "detached-receipt";
+  const key = `launch:${owner}:${pendingKey}`;
+  const session = {
+    ...EMPTY_SESSION, pendingRunId: owner, interrupted: true, settledRunIds: [alias],
+    messages: [{ role: "user", seq: 1, ts: null, text: "retry me", images: ["retry.png"] }],
+  };
+  const state = { ...useChatStore.getState(), bySession: { [key]: session, [pendingKey]: EMPTY_SESSION } };
+  expect(releaseDetachedLaunch(state, pendingKey, owner)).toEqual({});
+  expect(releaseDetachedLaunch(state, key, "unrelated")).toEqual({});
+  const acknowledged = trackUnackedSend(pendingKey, owner);
+  try {
+    expect(releaseDetachedLaunch(state, key, alias)).toEqual({});
+  } finally {
+    acknowledged();
+  }
+  routeRun(alias, key);
+  expect(releaseDetachedLaunch(state, key, owner)).toEqual({});
+  runRouting.delete(alias);
+  untrackRun(alias);
+  routeRun(alias, nativeKey);
+  try {
+    expect(releaseDetachedLaunch(state, key, owner)).toEqual({});
+  } finally {
+    runRouting.delete(alias);
+    untrackRun(alias);
+  }
+  for (const keep of [
+    { error: "retryable" }, { activeRunId: alias }, { deliveryUncertain: true },
+    { queue: [{ id: "q", text: "unsent", queuedAt: 1, images: [] }] },
+  ]) {
+    expect(releaseDetachedLaunch({ ...state, bySession: { [key]: { ...session, ...keep } } }, key, alias)).toEqual({});
+  }
+  expect(releaseDetachedLaunch({ ...state, drafts: { [key]: "draft" } }, key, owner)).toEqual({});
+  expect(releaseDetachedLaunch({ ...state, composerAttachments: {
+    [key]: { ...EMPTY_ATTACHMENTS, images: ["draft.png"] },
+  } }, key, owner)).toEqual({});
+  expect(releaseDetachedLaunch(state, key, alias).bySession).toEqual({ [pendingKey]: EMPTY_SESSION });
+  expect(state.bySession[key]).toBe(session);
 });
 
 it.each(["repeat", "resumed", "observed"])("a %s native announcement cannot claim another draft", mode => {

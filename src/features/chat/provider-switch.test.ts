@@ -4,6 +4,7 @@ import i18n from "@/lib/i18n";
 import { PSEUDO_LOCAL } from "@/features/settings/providers";
 import { useChatStore } from "./store";
 import { sessionProvider, sessionSelection } from "./store/selection";
+import { confirmedBinding } from "./store/selection-persistence";
 import { EMPTY_SESSION, flushPendingStreams } from "./store/stream";
 import { handleEngineEvents, optimisticMeta, settledRuns } from "./store/engine-events";
 import { runRouting } from "./store/stream";
@@ -356,6 +357,22 @@ it.each(["conflict", "failure", "synchronous failure"])("keeps provider and mode
   expect(ipc.rememberSessionProvider).not.toHaveBeenCalled();
   expect(ipc.rememberSessionModel).not.toHaveBeenCalled();
   handleEngineEvents([{ ...event, kind: "done", seq: 2, data: {} }], eventDeps());
+});
+
+it.each(["close", "switch"])("ignores a first binding that finishes after a native tab %s", async action => {
+  const id = "late-binding";
+  const binding = Promise.withResolvers<boolean>();
+  vi.mocked(ipc.bindSessionProviderIfAbsent).mockReturnValueOnce(binding.promise);
+  vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: id }));
+  await useChatStore.getState().send("on old", []);
+  expect(ipc.bindSessionProviderIfAbsent).toHaveBeenCalledTimes(1);
+  if (action === "close") useChatStore.getState().closeTab("codex", id, "/ws");
+  else await useChatStore.getState().setProvider("codex", "B");
+  binding.resolve(true);
+  await binding.promise;
+  expect(confirmedBinding("codex/" + id, "old")).toBe(false);
+  if (action === "close") expect(useChatStore.getState().openTabs).toHaveLength(0);
+  else expect(useChatStore.getState().bySession["codex/" + id].activeProvider).toBe("B");
 });
 
 it.each([false, true])("keeps consecutive request channels A,A unless the session explicitly switches to B (%s)", async (explicit) => {

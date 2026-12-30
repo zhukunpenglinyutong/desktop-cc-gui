@@ -11,6 +11,7 @@ import {
 } from "@/features/plugins/runtime/events";
 import { isOfficialProvider, PSEUDO_LOCAL } from "@/features/settings/providers";
 import { sameTab, sessionKey, type ActiveSession } from "./persistence";
+import { effectiveModel } from "./model-resolution";
 import {
   resolveLaunchModel,
   resolveSessionProvider,
@@ -23,7 +24,7 @@ export interface SelectionState {
   openTabs: ActiveSession[];
   bySession: Record<
     string,
-    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel" | "localModelPick"> & { streaming?: boolean }
+    Pick<SessionState, "activeProvider" | "activeModel" | "messages" | "requestedModel" | "localModelPick" | "historySource"> & { streaming?: boolean }
   >;
   providers: Record<string, string>;
   models: Record<string, string>;
@@ -73,11 +74,32 @@ export function outstandingModelPick(
 }
 
 export function sessionLaunchModel(state: SelectionState, tab: ActiveSession): string | undefined {
-  const session = state.bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)];
-  const meta = tab.sessionId ? state.sessions.find((item) =>
-    item.engine === tab.engine && item.sessionId === tab.sessionId,
-  ) : undefined;
   const provider = sessionProvider(state, tab);
+  return effectiveModel(
+    sessionKey(tab.engine, tab.sessionId, tab.workspacePath), tab.workspacePath,
+    tab.engine, provider ?? null, sessionModelInput(state, tab, provider),
+  );
+}
+
+// Native session keys omit the workspace. A tab can share an id with a
+// different source while history and the session list are being replaced.
+function selectionSource(state: Pick<SelectionState, "bySession" | "sessions">, tab: ActiveSession) {
+  const { engine, sessionId, workspacePath } = tab;
+  const cached = state.bySession[sessionKey(engine, sessionId, workspacePath)];
+  const source = cached?.historySource?.workspacePath;
+  const session = source && source !== workspacePath ? undefined : cached;
+  const meta = sessionId ? state.sessions.find((row) =>
+    row.engine === engine && row.sessionId === sessionId &&
+    (!row.workspacePath || row.workspacePath === workspacePath),
+  ) : undefined;
+  return { session, meta };
+}
+
+/** The picker must evaluate the original request, never its own last output. */
+export function sessionModelInput(
+  state: SelectionState, tab: ActiveSession, provider = sessionProvider(state, tab),
+): string | undefined {
+  const { session, meta } = selectionSource(state, tab);
   const changed = session?.activeProvider != null &&
     canonicalProvider(session.activeProvider) !== canonicalProvider(provider);
   if (tab.sessionId === null) {
@@ -111,11 +133,8 @@ export function sessionProvider(
   state: Pick<SelectionState, "bySession" | "providers" | "sessions" | "workspaces">,
   tab: ActiveSession,
 ): string | undefined {
-  const { engine, sessionId, workspacePath } = tab;
-  const session = state.bySession[sessionKey(engine, sessionId, workspacePath)];
-  const meta = sessionId
-    ? state.sessions.find((item) => item.engine === engine && item.sessionId === sessionId)
-    : undefined;
+  const { engine, workspacePath } = tab;
+  const { session, meta } = selectionSource(state, tab);
   // During a turn activeProvider is the request that is actually in flight.
   // After it settles, refreshed persistence is the next-turn source of truth.
   if (session?.streaming && session.activeProvider) return session.activeProvider;
@@ -207,6 +226,7 @@ export function watchSessionSelection(
       session?.requestedModel,
       session?.localModelPick,
       session?.streaming,
+      session?.historySource,
       session?.messages,
       state.providers,
       state.models,

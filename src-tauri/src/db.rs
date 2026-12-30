@@ -506,7 +506,21 @@ impl Db {
         reset_model: bool,
     ) -> Result<(), String> {
         let mut conn = self.0.lock();
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        // An older window can reselect A with reset_model=false after another
+        // client saved B. A fork, however, copies the model before its first
+        // provider assignment, so an absent owner is not a switch.
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT provider_id FROM session_providers WHERE engine=?1 AND session_id=?2",
+                rusqlite::params![engine, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let changed = previous.as_deref().is_some_and(|id| id != provider_id);
         let written = tx.execute(
             "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -516,8 +530,8 @@ impl Db {
             rusqlite::params![engine, session_id, provider_id, now],
         )
         .map_err(|e| e.to_string())?;
-        if reset_model && written != 0 {
-            Self::write_session_model(&tx, engine, session_id, "", now, true)?;
+        if written != 0 && (changed || reset_model) {
+            Self::write_session_model(&tx, engine, session_id, "", now, changed)?;
         }
         tx.commit().map_err(|e| e.to_string())
     }

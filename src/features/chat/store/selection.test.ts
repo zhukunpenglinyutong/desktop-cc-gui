@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import { sessionKey, type ActiveSession } from "./persistence";
-import { sessionLaunchModel, sessionSelection, type SelectionState } from "./selection";
+import { sessionLaunchModel, sessionModelInput, sessionSelection, type SelectionState } from "./selection";
+import { effectiveModel, publishModelDecision } from "./model-resolution";
 import type { SessionState } from "./stream";
 
 const WORKSPACE = "D:\\work";
@@ -36,6 +37,51 @@ function session(
 }
 
 describe("sessionSelection", () => {
+  it("scopes committed decisions to the original input, workspace, engine, provider and revision", () => {
+    const target = tab({ model: "" });
+    const current = state({ active: target, providers: { pi: "B" } });
+    const key = sessionKey("pi", "s-1", WORKSPACE);
+    const decision = { key, workspacePath: WORKSPACE, engine: "pi", provider: "B", input: "" };
+    const older = publishModelDecision({ ...decision, revision: 1, output: "older" });
+    const newer = publishModelDecision({ ...decision, revision: 2, output: "chosen-one" });
+    try {
+      older();
+      publishModelDecision({ ...decision, revision: 1, output: "late" })();
+      expect(sessionModelInput(current, target)).toBe("");
+      expect(sessionLaunchModel(current, target)).toBe("chosen-one");
+      expect(sessionSelection(current, "pi", "s-1", WORKSPACE)).toEqual({ provider: "B", model: "chosen-one" });
+      expect(sessionLaunchModel(current, { ...target, workspacePath: "/remote" })).toBe("");
+      expect(sessionLaunchModel(current, { ...target, sessionId: "s-2" })).toBe("");
+      expect(sessionLaunchModel({ ...current, providers: { pi: "C" } }, target)).toBe("");
+      expect(sessionLaunchModel(current, { ...target, model: "manual" })).toBe("manual");
+      expect(effectiveModel(key, WORKSPACE, "pi", "B", undefined)).toBeUndefined();
+      expect(effectiveModel(key, WORKSPACE, "omp", "B", "")).toBe("");
+    } finally {
+      newer();
+    }
+    expect(sessionLaunchModel(current, target)).toBe("");
+  });
+
+  it("ignores metadata and in-flight history for an identical id from another workspace", () => {
+    const remote = tab({ workspacePath: "/remote" });
+    const current = state({
+      active: remote, openTabs: [remote],
+      providers: { pi: "desktop" }, models: { pi: "desktop-model" },
+      sessions: [
+        { ...tab(), sessionId: "s-1", provider: "local", model: "local-model" },
+        { ...remote, sessionId: "s-1", remote: true, provider: "remote", model: "remote-model" },
+      ],
+      bySession: { "pi/s-1": {
+        ...session({ activeProvider: "local", requestedModel: "in-flight" }),
+        historySource: { workspacePath: WORKSPACE }, streaming: true,
+      } },
+    });
+    expect(sessionSelection(current, "pi", "s-1", "/remote"))
+      .toEqual({ provider: "remote", model: "remote-model" });
+    expect(sessionSelection(current, "pi", "s-1", WORKSPACE))
+      .toEqual({ provider: "local", model: "in-flight" });
+  });
+
   it("rejects a pending model from the last provider even without a preference action or a banner", () => {
     const pending = tab({ sessionId: null, model: "a-model" });
     const key = sessionKey("pi", null, WORKSPACE);

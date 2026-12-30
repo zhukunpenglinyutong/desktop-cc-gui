@@ -225,6 +225,152 @@ fn flat_channels_select_independent_providers_and_models() {
     }
 }
 
+const ENDPOINT_A: &str = "http://127.0.0.1:4100/v1";
+const ENDPOINT_B: &str = "http://127.0.0.1:4200/v1";
+
+fn imported_channel(text: &str) -> Value {
+    crate::cc_switch::convert_provider(
+        "codex",
+        "test-placeholder",
+        &serde_json::json!({"settingsConfig": {
+            "config": text,
+            "auth": {"OPENAI_API_KEY": "test-placeholder"}
+        }}),
+    )
+}
+
+fn check_destination(text: &str, selected: &str, endpoint: &str) {
+    let mut provider = imported_channel(text);
+    assert_eq!(provider["settingsConfig"]["config"], text);
+    assert_eq!(provider["baseUrl"].as_str(), Some(endpoint));
+    // Simulate an older import with stale mirrors, including the raw override.
+    provider["baseUrl"] = "http://127.0.0.1:4300/v1".into();
+    provider["env"] = serde_json::json!({"OPENAI_BASE_URL": "http://127.0.0.1:4400/v1"});
+    let probe = crate::provider_files::safe_provider_probe_config("codex", &provider);
+    assert_eq!(probe.base_url.as_deref(), Some(endpoint));
+    let env = crate::provider_files::channel_env("codex", &provider).unwrap();
+    assert_eq!(
+        env.get("OPENAI_BASE_URL").map(String::as_str),
+        Some(endpoint)
+    );
+    let mut command = tokio::process::Command::new("test-placeholder");
+    apply_channel(&mut command, &provider, &env, &base_req()).unwrap();
+    for config in [
+        channel_config(&provider, &env).unwrap(),
+        overrides(&command),
+    ] {
+        assert_eq!(config["model_provider"].as_str(), Some(selected));
+        assert_eq!(
+            config["model_providers"][selected]["base_url"].as_str(),
+            Some(endpoint)
+        );
+    }
+}
+
+fn check_blocked(text: &str, expected: &str) {
+    let mut provider = imported_channel(text);
+    assert_eq!(provider["settingsConfig"]["config"], text);
+    assert!(provider.get("baseUrl").is_none());
+    provider["baseUrl"] = ENDPOINT_A.into();
+    let probe = crate::provider_files::safe_provider_probe_config("codex", &provider);
+    assert!(probe.base_url.is_none());
+    assert_eq!(
+        crate::provider_files::channel_env("codex", &provider)
+            .err()
+            .as_deref(),
+        Some(expected)
+    );
+    let env = std::collections::HashMap::from([
+        ("OPENAI_BASE_URL".into(), ENDPOINT_A.into()),
+        ("OPENAI_API_KEY".into(), "test-placeholder".into()),
+    ]);
+    assert_eq!(
+        channel_config(&provider, &env).err().as_deref(),
+        Some(expected)
+    );
+    let mut command = tokio::process::Command::new("test-placeholder");
+    assert_eq!(
+        apply_channel(&mut command, &provider, &env, &base_req())
+            .err()
+            .as_deref(),
+        Some(expected)
+    );
+    assert_eq!(command.as_std().get_args().count(), 0);
+}
+
+#[test]
+fn imported_channel_uses_only_the_selected_endpoint_in_either_order() {
+    let a = format!("endpoint-a = {{ base_url = ' {ENDPOINT_A} ' }}");
+    let b = format!("endpoint-b = {{ base_url = '{ENDPOINT_B}' }}");
+    for entries in [format!("{a}, {b}"), format!("{b}, {a}")] {
+        let tables = format!("model_providers = {{ {entries} }}");
+        for (id, url) in [("endpoint-a", ENDPOINT_A), ("endpoint-b", ENDPOINT_B)] {
+            check_destination(&format!("model_provider = '{id}'\n{tables}"), id, url);
+        }
+        check_blocked(&tables, "CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED");
+    }
+}
+
+#[test]
+fn imported_channel_accepts_a_single_table_and_explicit_official() {
+    let single = format!("[model_providers.endpoint-a]\nbase_url = '{ENDPOINT_A}'");
+    check_destination(&single, "endpoint-a", ENDPOINT_A);
+    let flat = imported_channel("");
+    let env = crate::provider_files::channel_env("codex", &flat).unwrap();
+    let config = channel_config(&flat, &env).unwrap();
+    let official = config["model_providers"]["ccgui"]["base_url"]
+        .as_str()
+        .unwrap();
+    check_destination(
+        &format!("model_provider = 'openai'\n{single}"),
+        "openai",
+        official,
+    );
+    check_destination("model_provider = 'openai'", "openai", official);
+}
+
+#[test]
+fn imported_channel_rejects_unresolved_selections_and_bad_toml() {
+    let single = format!("model_providers.endpoint-a.base_url = '{ENDPOINT_A}'");
+    for selection in ["'missing'", "''", "'  '", "42"] {
+        check_blocked(
+            &format!("model_provider = {selection}\n{single}"),
+            "CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED",
+        );
+    }
+    for text in [
+        "model_provider = 'missing'",
+        "model_providers = []",
+        "model_providers.endpoint-a.base_url = 1",
+        "model_provider = 'endpoint-a'\nmodel_providers.endpoint-a.name = 'endpoint-a'",
+        "model_providers.endpoint-a.base_url = '  '",
+    ] {
+        check_blocked(text, "CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED");
+    }
+    check_blocked("[test-placeholder", "Invalid Codex channel config.toml");
+}
+
+#[test]
+fn native_identity_alone_cannot_launch_or_probe_a_channel() {
+    let provider =
+        serde_json::json!({"settingsConfig": {"config": "model_provider = 'endpoint-a'"}});
+    let env = crate::provider_files::channel_env("codex", &provider).unwrap();
+    let config = channel_config(&provider, &env).unwrap();
+    assert_eq!(config["model_provider"].as_str(), Some("endpoint-a"));
+    assert!(
+        crate::provider_files::safe_provider_probe_config("codex", &provider)
+            .base_url
+            .is_none()
+    );
+    let mut command = tokio::process::Command::new("test-placeholder");
+    assert_eq!(
+        apply_channel(&mut command, &provider, &env, &base_req())
+            .err()
+            .as_deref(),
+        Some(SELECTION_REQUIRED)
+    );
+}
+
 #[test]
 fn channel_context_limits_are_process_overrides() {
     let provider = serde_json::json!({"settingsConfig": {"config":

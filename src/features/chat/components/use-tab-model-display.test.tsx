@@ -5,6 +5,7 @@ import { useChatStore, sessionKey } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
 import { useTabModelDisplay } from "./use-tab-model-display";
 import { useEngineModels } from "./use-engine-models";
+import { publishModelDecision } from "../store/model-resolution";
 import { ipc, type CliConfig, type EngineInfo, type SessionMeta } from "@/lib/ipc";
 import { handleEngineEvents } from "../store/engine-events";
 import { CliMenu } from "@/components/application/ai-chat/cli-menu";
@@ -200,6 +201,21 @@ it("shows the active tab request in CliMenu and sends that model despite an olde
     await useChatStore.getState().send("hello", []);
   });
   expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: "new-active-model" }));
+});
+
+it("evaluates the original model on catalog changes even after a decision was published", async () => {
+  const tab = { engine: "omp", sessionId: SID, workspacePath: WS, model: "original" };
+  useChatStore.setState({ active: tab, openTabs: [tab], activeEngine: "omp" });
+  const cleanup = publishModelDecision({
+    key: KEY, workspacePath: WS, engine: "omp", provider: null,
+    input: "original", output: "previous-result", revision: 1,
+  });
+  try {
+    await act(async () => root.render(<ModelProbe />));
+    expect(container.querySelector("[data-testid='model']")?.textContent).toBe("original|original|");
+  } finally {
+    cleanup();
+  }
 });
 
 it("shows remote workspace choices without desktop channel or model defaults", async () => {

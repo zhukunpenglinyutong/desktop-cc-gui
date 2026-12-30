@@ -8,6 +8,7 @@ import { scheduleIncompleteHistoryReload } from "./engine-lifecycle";
 import { handleEngineEvents, settleOrphanedRuns, upsertSessionMetaInto } from "./engine-events";
 import { listenComputerUseEscape, listenEngineEvents } from "@/lib/events";
 import { composerSourceChanged } from "./session-utils";
+import { confirmedBinding, noteFirstBinding } from "./selection-persistence";
 
 vi.mock("@/lib/platform", async (original) => ({
   ...(await original<typeof import("@/lib/platform")>()),
@@ -65,6 +66,101 @@ it("sends to the newly saved provider even if an older engine scan resolves firs
   expect.soft(vi.mocked(ipc.sendMessage).mock.calls.at(-1)?.[0].providerId).toBe("b");
   expect(vi.mocked(ipc.rememberSessionProvider).mock.calls.at(-1)?.[2]).toBe("b");
 });
+
+it.each(["success", "failure"])("keeps C when B's earlier write reports %s last", async result => {
+  const active = { ...tab, engine: "omp" };
+  const key = "omp/r1";
+  let saved = { ...meta, ...active, provider: "A", model: "A-only" };
+  set({ active, activeEngine: "omp", openTabs: [active], engines: [], sessions: [saved],
+    bySession: { [key]: { ...EMPTY_SESSION, activeProvider: "A" } } });
+  const before = Promise.withResolvers<SessionMeta[]>();
+  vi.mocked(ipc.listSessions).mockReturnValueOnce(before.promise);
+  const oldRead = get().refreshSessions();
+  const receipt = Promise.withResolvers<void>();
+  const write = (_engine: string, _id: string, provider: string) => {
+    saved = { ...saved, provider, model: "" };
+    return provider === "B" ? receipt.promise : Promise.resolve();
+  };
+  vi.mocked(ipc.rememberSessionProvider).mockImplementationOnce(write).mockImplementationOnce(write);
+  const first = get().setProvider("omp", "B");
+  const b = saved;
+  await get().setProvider("omp", "C");
+  expect([b.provider, saved.provider]).toEqual(["B", "C"]);
+  if (result === "success") receipt.resolve();
+  else receipt.reject(new Error("late B failure"));
+  await first;
+  before.resolve([{ ...b, title: "new title" }]);
+  await oldRead;
+  expect(get().actionError).toBeNull();
+  expect(get().bySession[key]).toMatchObject({ activeProvider: "C", requestedModel: "" });
+  expect(get().sessions[0]).toMatchObject({ title: "new title", provider: "C", model: "" });
+  const runId = "to-c";
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+  await get().send("to C", []);
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "C", model: null }));
+  handleEngineEvents([{ engine: "omp", runId, sessionId: tab.sessionId, seq: 1, kind: "done", data: {} }], engineDeps());
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...saved, provider: "D", model: "D-only" }]);
+  await get().refreshSessions();
+  expect(get().bySession[key].activeProvider).toBe("D");
+  await get().send("to D", []);
+  expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "D", model: "D-only" }));
+});
+
+it.each(["A", "B"])("rechecks the saved selector when A is reselected over database owner %s", async owner => {
+  const old = { ...meta, provider: "A", model: "old-A", modelStamp: "10" };
+  const key = "codex/r1";
+  const active = { ...tab, model: old.model };
+  set({ active, openTabs: [active], sessions: [old], bySession: {
+    [key]: { ...EMPTY_SESSION, activeProvider: "A", requestedModel: old.model },
+  } });
+  let saved = { ...old, provider: owner, model: owner + "-only", modelStamp: "20" };
+  vi.mocked(ipc.rememberSessionProvider).mockImplementationOnce(async (_engine, _sessionId, provider, reset) => {
+    if (reset || saved.provider !== provider) saved = { ...saved, provider, model: "", modelStamp: "30" };
+  });
+  vi.mocked(ipc.listSessions).mockImplementationOnce(async () => [saved]);
+  await get().setProvider("codex", "A");
+  expect(ipc.rememberSessionProvider).toHaveBeenCalledExactlyOnceWith("codex", "r1", "A", false);
+  const model = owner === "A" ? "A-only" : "";
+  expect(saved).toMatchObject({ provider: "A", model });
+  expect(get().sessions[0]).toEqual(saved);
+  expect(get().bySession[key]).toMatchObject({ activeProvider: "A", requestedModel: model });
+  await get().send("after reselect", []);
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "A", model: model || null }));
+});
+
+it("uses the channel default if reselecting A cannot verify the saved model", async () => {
+  const active = { ...tab, model: "cached" };
+  set({ active, openTabs: [active], sessions: [{ ...meta, provider: "A", model: "cached" }],
+    bySession: { "codex/r1": { ...EMPTY_SESSION, activeProvider: "A", requestedModel: "cached" } } });
+  vi.mocked(ipc.listSessions).mockRejectedValueOnce(new Error("unavailable"));
+  await get().setProvider("codex", "A");
+  expect(get().sessions[0]).toMatchObject({ provider: "A", model: "", modelStamp: null });
+  await get().send("no stale selector", []);
+  expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "A", model: null }));
+});
+
+it.each(["failure", "switch", "close", "archive", "confirmed", "replaced"])(
+  "expires the first binding after %s without losing it on an unbound scan", async reason => {
+    const key = "codex/r1";
+    set({ bySession: { [key]: { ...EMPTY_SESSION, activeProvider: "A" } } });
+    noteFirstBinding(key, "A", true);
+    noteFirstBinding(key, "A", true);
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([meta]);
+    await get().refreshSessions();
+    expect(confirmedBinding(key, "A")).toBe(true);
+    expect(confirmedBinding(key, "B")).toBe(false);
+    if (reason === "failure") noteFirstBinding(key, "A", false);
+    else if (reason === "switch") await get().setProvider("codex", "B");
+    else if (reason === "close") get().closeTab(tab.engine, tab.sessionId, WS);
+    else {
+      if (reason === "archive") vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([meta]);
+      else vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...meta, provider: reason === "confirmed" ? "A" : "B" }]);
+      await get().refreshSessions();
+    }
+    expect(confirmedBinding(key, "A")).toBe(false);
+    expect(confirmedBinding(key, "B")).toBe(false);
+  },
+);
 
 it("never loads local history if a disabled remote tab's plugin misses one scan", async () => {
   const source = vi.spyOn(sessionSources, "listExternalSessionMetas");

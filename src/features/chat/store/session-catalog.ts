@@ -14,7 +14,7 @@ import {
   type ActiveSession,
 } from "./persistence";
 import { cancelRefreshCheck } from "./stream";
-import { nextCatalogRevision } from "./selection-persistence";
+import { forgetBinding, nextCatalogRevision, pickedAfter } from "./selection-persistence";
 import { updatePendingPlanReviews, withoutPendingPlanReviews } from "./plan-review";
 import { dropComposerState } from "./attachments";
 import { listExternalSessionMetas, setSessionSourcesChangedCallback } from "@/features/plugins/runtime/session-source";
@@ -155,6 +155,8 @@ function restoreTabs(
   workspaces: Workspace[],
   sessions: SessionMeta[],
   allSessions: SessionMeta[],
+  bySession: ChatStore["bySession"],
+  request: number,
 ) {
   // Restore persisted tabs; drop ones whose workspace/session is gone.
   const savedTabs = readPersistedTabs();
@@ -169,8 +171,11 @@ function restoreTabs(
   ).map((tab) => {
     if (tab.sessionId === null || tab.model === undefined) return tab;
     const meta = allSessions.find((item) =>
-      item.engine === tab.engine && item.sessionId === tab.sessionId,
+      sameTab(tab, item.engine, item.sessionId, item.workspacePath),
     );
+    const pick = bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)]?.localModelPick;
+    if (pick?.model === tab.model && pickedAfter(pick, request) &&
+        (meta?.provider == null || canonicalProvider(meta.provider) === canonicalProvider(pick.provider))) return tab;
     // A restored model is safe only when it belongs to the persisted
     // provider; null means the new provider has no explicit model.
     if (meta?.provider != null && (meta.model == null ||
@@ -348,7 +353,7 @@ export class SessionCatalog {
     const { set, get, activateTab } = this.deps;
     if (get().initialized) return;
     this.restoring = {};
-    const { thinkingAutoRevision, thinkingDefaultRevision } = get();
+    const { thinkingAutoRevision, thinkingDefaultRevision, sessions: atStart } = get();
     set({ initialized: true });
     // Remember revisions changed live until the startup database snapshot is applied.
     const changedPlans = new Set<string>();
@@ -373,7 +378,10 @@ export class SessionCatalog {
     const sessions = this.restoring.sessions ?? initialSessions;
     const archivedSessionKeys = stale ? get().archivedSessionKeys : archivedKeyMap(archivedSessions);
     if (!stale) this.appliedList = request;
-    const merged = mergeExternalSessions(sessions, external, workspaces.map((w) => w.path));
+    const merged = preserveNewerSelections(
+      mergeExternalSessions(sessions, external, workspaces.map((w) => w.path)), get(), atStart, this.appliedList,
+    );
+    for (const key of Object.keys(archivedSessionKeys)) forgetBinding(key);
     const allSessions = withoutArchived(
       stale ? preserveUnscannedSessions(merged, get().sessions, get().bySession) : merged,
       archivedSessionKeys,
@@ -388,7 +396,7 @@ export class SessionCatalog {
     applyPendingPlans(this.deps, pendingPlans, changedPlans);
     finishTracking();
     ensureUsableEngine(get, engines);
-    const activeTab = restoreTabs(set, workspaces, sessions, allSessions);
+    const activeTab = restoreTabs(set, workspaces, sessions, allSessions, get().bySession, this.appliedList);
     this.restoring = null;
     applySettings(this.deps, settings, thinkingAutoRevision, thinkingDefaultRevision);
     const { providerRevisions } = get();
@@ -431,17 +439,9 @@ export class SessionCatalog {
     const sources = this.acceptExternal(request, external);
     const archivedSessionKeys = archivedKeyMap(archivedSessions);
     const merged = withoutArchived(
-      preserveNewerSelections(mergeExternalSessions(sessions, sources, get().workspaces.map((w) => w.path)), get().sessions, atStart),
+      preserveNewerSelections(mergeExternalSessions(sessions, sources, get().workspaces.map((w) => w.path)), get(), atStart, request),
       archivedSessionKeys,
     );
-    for (const [index, row] of merged.entries()) {
-      const key = sessionKey(row.engine, row.sessionId, row.workspacePath);
-      const current = get().bySession[key];
-      if ((current?.providerChoice?.committed ?? 0) > request) {
-        const saved = get().sessions.find(item => item.engine === row.engine && item.sessionId === row.sessionId);
-        merged[index] = { ...row, provider: current.activeProvider, model: saved?.model ?? current.requestedModel, modelStamp: saved?.modelStamp };
-      }
-    }
     for (const session of archivedSessions) {
       const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
       cancelRefreshCheck(key);
@@ -508,15 +508,30 @@ function refreshedProviders(
   return providers;
 }
 
-/** A read started before a channel switch can return the previous binding
- * after the switch succeeded. Keep newer selectors, still accept transcript edits. */
-function preserveNewerSelections(rows: SessionMeta[], previous: SessionMeta[], atStart: SessionMeta[]) {
+/** A scan can observe a write for the previous turn before a newer local
+ * pick. Keep its transcript edits, but don't advance that pick's baseline. */
+function preserveNewerSelections(rows: SessionMeta[], state: ChatStore, atStart: SessionMeta[], request: number) {
+  const previous = state.sessions;
   const keyOf = (row: SessionMeta) => sessionKey(row.engine, row.sessionId, row.workspacePath);
   const saved = new Map(previous.map(row => [keyOf(row), row]));
   const initial = previous === atStart ? undefined : new Map(atStart.map(row => [keyOf(row), row.provider ?? null]));
   return rows.map(row => {
     const key = keyOf(row);
     const prior = saved.get(key);
+    const current = state.bySession[key];
+    // Native keys can be reused across history sources. Never copy a
+    // selector or its clock from the other workspace into this row.
+    if ((prior && prior.workspacePath !== row.workspacePath) ||
+        (current?.historySource && current.historySource.workspacePath !== row.workspacePath)) return row;
+    if ((current?.providerChoice?.committed ?? 0) > request) {
+      return { ...row, provider: current.activeProvider, model: prior?.model ?? current.requestedModel, modelStamp: prior?.modelStamp };
+    }
+    if (row.provider != null) forgetBinding(key);
+    const pick = current?.localModelPick;
+    if (pick && pickedAfter(pick, request) &&
+        (row.provider == null || canonicalProvider(row.provider) === canonicalProvider(pick.provider))) {
+      return { ...row, provider: row.provider ?? prior?.provider, model: pick.baseModel, modelStamp: pick.baseStamp };
+    }
     if (initial && prior?.provider != null && prior.provider !== row.provider &&
         initial.get(key) === (row.provider ?? null)) {
       return { ...row, provider: prior.provider, model: prior.model, modelStamp: prior.modelStamp };

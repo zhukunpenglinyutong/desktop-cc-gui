@@ -1,7 +1,7 @@
 /** Shared provider model for the CLI config section. */
 
 import type { ProviderSection } from "@/lib/ipc";
-import { authJsonApiKey, tomlBaseUrl, tomlModel } from "./providerPresets";
+import { authJsonApiKey, codexEndpoint, tomlModel } from "./providerPresets";
 
 export const ENGINE_IDS = [
   "claude",
@@ -190,12 +190,15 @@ export function claudeSettingsJson(raw: unknown): string {
   return "";
 }
 
-/** codex edit-dialog seed: the channel's verbatim config.toml
- *  (settingsConfig.config), "" for flat channels. */
-export function codexConfigToml(raw: unknown): string {
+function codexConfigValue(raw: unknown): unknown {
   const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const sc = o.settingsConfig as Record<string, unknown> | undefined;
-  return asString(sc?.config);
+  return sc?.config;
+}
+
+/** Keep the imported text intact, including invalid documents awaiting repair. */
+export function codexConfigToml(raw: unknown): string {
+  return asString(codexConfigValue(raw));
 }
 
 /** codex edit-dialog seed: the channel's auth.json text
@@ -252,10 +255,12 @@ export function providerModelConnection(engine: EngineId, entry: ProviderEntry) 
   const env = channelEnv(entry.raw);
   const [urlKey, apiKeyKey] = ENV_CONVENTION_KEYS[engine] ?? [];
   if (engine === "codex") {
+    const config = codexConfigValue(entry.raw);
+    const flat = config === undefined || (typeof config === "string" && !config.trim());
     return {
-      baseUrl: codexConfigToml(entry.raw).trim()
-        ? tomlBaseUrl(codexConfigToml(entry.raw))
-        : asString(env[urlKey]).trim() || entry.baseUrl.trim(),
+      baseUrl: flat
+        ? asString(env[urlKey]).trim() || entry.baseUrl.trim()
+        : typeof config === "string" ? codexEndpoint(config).baseUrl : "",
       apiKey: asString(env[apiKeyKey]).trim() || entry.apiKey.trim() || authJsonApiKey(codexAuthJson(entry.raw)),
     };
   }
