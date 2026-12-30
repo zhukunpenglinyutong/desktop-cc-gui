@@ -31,6 +31,7 @@ export function codexProviderError(text: string): { message: string; channel?: C
 const ERROR_PREFIXES_WITH_DETAIL: [prefix: string, key: string][] = [
   ["GIT_UNSAFE_REPO:", "git.unsafeRepo"],
   ["GIT_OPEN_FAILED:", "git.openFailed"],
+  ["GIT_COMMIT_INDEX_FAILED:", "git.commitIndexFailed"],
   ["CCGUI_CODEX_RENAME_FAILED:", "chat.codexRenameFailed"],
   ["CCGUI_CODEX_TITLE_INDEX_FAILED:", "chat.codexTitleIndexFailed"],
 ];
@@ -54,6 +55,7 @@ export function errorText(err: unknown): string {
   const text = typeof err === "string" ? err : err instanceof Error ? err.message : null;
   if (text !== null) {
     if (text === "GIT_COMMIT_CHANGED") return i18n.t("git.commitChanged") || text;
+    if (text === "GIT_DISCARD_UNSAFE") return i18n.t("git.discardUnsafe") || text;
     if (text === "GIT_WRITE_BUSY") return i18n.t("git.writeBusy") || text;
     if (text === "GIT_STATUS_TIMEOUT") return i18n.t("git.statusTimeout") || text;
     if (text === "CCGUI_SESSION_DELETE_REFUSED") {

@@ -42,6 +42,8 @@ export function worktreeMetaOf(workspace: Workspace): WorktreeMeta | null {
 
 export interface WorktreeInfo {
   path: string;
+  /** Registered local aliases of this checkout. Keep their original session keys. */
+  registeredPaths?: string[];
   branch: string | null;
   head: string;
   isMain: boolean;
@@ -238,12 +240,16 @@ export interface GitFileEntry {
   status: string;
   additions?: number;
   deletions?: number;
+  discardable?: boolean;
 }
 
 /** The selected files and branch the user reviewed before committing. */
 export interface GitCommitExpectation {
   branch: string;
   files: string[];
+  toStage?: string[];
+  toUnstage?: string[];
+  deletions?: string[];
 }
 
 export interface GitStatus {

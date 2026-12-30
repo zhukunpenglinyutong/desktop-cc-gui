@@ -8,7 +8,7 @@ import { useGitStore } from "@/features/git/store";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { dirNameOf } from "@/features/worktree/pr-input";
 import { useWorktreeStore, type PendingCreation } from "@/features/worktree/store";
-import { useWorktreeList, worktreePathKey } from "@/features/worktree/use-worktree-list";
+import { checkoutPaths, useWorktreeList, worktreePathKey } from "@/features/worktree/use-worktree-list";
 import { errorText } from "@/lib/errors";
 import { ipc, type WorktreeInfo } from "@/lib/ipc";
 import type { AiChatRepo } from "./sidebar-types";
@@ -27,11 +27,17 @@ export function useSidebarWorktrees(parent: AiChatRepo, open: boolean, pending: 
   const branch = useGitStore((s) => parent.path ? s.statusByWorkspace[parent.path]?.branch : undefined);
   const paths = parent.worktrees?.map((child) => child.path).join("\0") ?? "";
   const list = useWorktreeList(parent.id, parent.path, open ? `${branch ?? ""}\0${paths}` : null)?.entries;
-  const byPath = useMemo(() => new Map(list?.map((w) => [worktreePathKey(w.path), w])), [list]);
+  const byPath = useMemo(() => {
+    const entries = new Map<string, WorktreeInfo>();
+    for (const w of list ?? []) {
+      for (const key of checkoutPaths(w)) entries.set(key, w);
+    }
+    return entries;
+  }, [list]);
   const main = list?.find((w) => w.isMain);
   // A linked checkout can itself have been added as a top-level workspace.
   // Never offer its siblings as children of that checkout, or offer itself.
-  const isRoot = !!parent.path && !!main && worktreePathKey(parent.path) === worktreePathKey(main.path);
+  const isRoot = !!parent.path && !!main && byPath.get(worktreePathKey(parent.path)) === main;
   const external = useMemo(() => {
     if (!isRoot) return [];
     // Include archived and standalone workspaces, not just visible children.
@@ -40,8 +46,11 @@ export function useSidebarWorktrees(parent: AiChatRepo, open: boolean, pending: 
       if (child.path) known.add(worktreePathKey(child.path));
     }
     for (const creation of pending) known.add(worktreePathKey(creation.args.worktreePath));
-    return [...byPath.values()].filter((w) => !w.isMain && !w.prunable && !known.has(worktreePathKey(w.path)));
-  }, [isRoot, workspaces, parent.worktrees, pending, byPath]);
+    // Reconcile aliases against live registrations. Removing a standalone
+    // workspace does not change the parent's list of children.
+    return (list ?? []).filter((w) => !w.isMain && !w.prunable &&
+      !checkoutPaths(w).some(path => known.has(path)));
+  }, [isRoot, workspaces, parent.worktrees, pending, list]);
   return { isRoot, byPath, external };
 }
 

@@ -155,6 +155,28 @@ describe("ChangesPanel virtual rows", () => {
     expect(vi.mocked(useGitStore.getState().stage).mock.lastCall?.[1]).toHaveLength(2000);
   });
 
+  it("never offers row, folder or group discard for a nested repository", () => {
+    act(() => useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: {
+        "/repo": {
+          ...statusByWorkspace["/repo"]!,
+          untracked: [
+            { path: "src/embedded/", status: "added" },
+            { path: "src/submodule", status: "added", discardable: false },
+            { path: "src/ordinary.ts", status: "added", discardable: true },
+          ],
+        },
+      },
+    })));
+    const section = container.querySelectorAll("section")[2];
+    expect(section.textContent).toContain("embedded");
+    expect(section.textContent).toContain("submodule");
+    expect(section.textContent).not.toContain("git.discardAll");
+    const buttons = section.querySelectorAll('[aria-label="git.discard"]');
+    expect(buttons).toHaveLength(1);
+    expect(buttons[0].closest("li")?.textContent).toContain("ordinary.ts");
+  });
+
   it("unmounts a collapsed group's rows and restores them on expand", () => {
     const section = container.querySelectorAll("section")[1];
     const toggle = section.querySelector<HTMLButtonElement>("button[aria-expanded]")!;

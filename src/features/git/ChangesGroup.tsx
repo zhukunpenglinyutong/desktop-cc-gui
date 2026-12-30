@@ -42,6 +42,11 @@ interface GroupSectionProps {
   isNew?: boolean;
 }
 
+function canDiscard(entry: GitFileEntry) {
+  // Older status responses have only Git's trailing slash for a directory.
+  return entry.discardable !== false && !entry.path.endsWith("/");
+}
+
 function useGroupTree({ entries, viewMode }: GroupSectionProps) {
   const [collapsedDirIds, setCollapsedDirIds] = useState<Set<string>>(new Set());
   const toggleDirOpen = useCallback((id: string) => {
@@ -66,7 +71,11 @@ function useGroupTree({ entries, viewMode }: GroupSectionProps) {
     return flattenGitTree(tree, collapsedDirIds);
   }, [tree, collapsedDirIds, viewMode]);
 
-  return { visibleTreeItems, collapsedDirIds, toggleDirOpen };
+  const protectedPaths = useMemo(
+    () => new Set(entries.filter(f => !canDiscard(f)).map(f => f.path)),
+    [entries],
+  );
+  return { visibleTreeItems, collapsedDirIds, toggleDirOpen, protectedPaths };
 }
 
 type GroupTree = ReturnType<typeof useGroupTree>;
@@ -197,7 +206,7 @@ function GroupHeader({ group, open, onToggle }: {
         <span className="text-xs text-text-tertiary">{entries.length}</span>
       </button>
 
-      {groupDiscardLabel !== undefined && onGroupDiscard !== undefined && (
+      {groupDiscardLabel !== undefined && onGroupDiscard !== undefined && entries.every(canDiscard) && (
         <button
           type="button"
           disabled={actionBusy}
@@ -256,7 +265,7 @@ function renderFile(
       actionKind={rowActionKind}
       onAction={onRowAction}
       discardLabel={rowDiscardLabel}
-      onDiscard={onRowDiscard}
+      onDiscard={canDiscard(entry) ? onRowDiscard : undefined}
       onOpen={onOpen}
       onContextMenu={onRowContextMenu}
       actionBusy={actionBusy}
@@ -295,7 +304,7 @@ function renderTreeRow(group: GroupSectionProps, tree: GroupTree, position: RowP
       actionKind={rowActionKind}
       onAction={onGroupAction}
       discardLabel={rowDiscardLabel}
-      onDiscard={onGroupDiscard}
+      onDiscard={tree.protectedPaths.size && item.allPaths.some(p => tree.protectedPaths.has(p)) ? undefined : onGroupDiscard}
       actionBusy={actionBusy}
     />
   );

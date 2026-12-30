@@ -7,11 +7,11 @@ const PEER: &str = r#"
 const assert = require('node:assert/strict');
 const mode = process.argv[1];
 const methods = ['initialize'];
-if (!['fresh', 'no-channel'].includes(mode)) methods.push('config/read');
+if (mode !== 'fresh') methods.push('config/read');
 if (!['config-error', 'missing-field', 'empty-field', 'invalid-field'].includes(mode)) {
   methods.push(mode === 'fresh' ? 'thread/start' : 'thread/resume');
 }
-if (['fresh', 'same', 'legacy'].includes(mode)) methods.push('turn/start');
+if (['fresh', 'same', 'legacy', 'implicit-same'].includes(mode)) methods.push('turn/start');
 const send = frame => process.stdout.write(JSON.stringify(frame) + '\n');
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
@@ -39,7 +39,7 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   if (mode === 'nested' || mode === 'contradictory') thread.modelProvider = 'custom';
   const result = {thread};
   if (!['nested', 'unreported'].includes(mode)) {
-    result.modelProvider = ['same', 'contradictory'].includes(mode) ? 'relay' : 'custom';
+    result.modelProvider = ['same', 'contradictory', 'implicit-same'].includes(mode) ? 'relay' : 'custom';
   }
   send({id,result});
 }).on('close', () => assert.deepEqual(methods, []));
@@ -57,7 +57,8 @@ async fn replay(mode: &str) -> Result<(), String> {
     let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
     let req = SendRequest {
         session_id: (mode != "fresh").then(|| "thread-123".into()),
-        provider_id: (mode != "no-channel").then(|| crate::config::LOCAL_PROVIDER_ID.into()),
+        provider_id: (!mode.starts_with("implicit-") && mode != "no-channel")
+            .then(|| crate::config::LOCAL_PROVIDER_ID.into()),
         workspace: "test-workspace".into(),
         native_compact: mode == "nested",
         prompt: "unsent".into(),
@@ -142,4 +143,15 @@ async fn provider_check_never_invents_a_migration_target() {
             "CCGUI_CODEX_PROVIDER_CHECK_FAILED"
         );
     }
+}
+
+#[tokio::test]
+async fn implicit_channel_checks_the_actual_provider_before_submitting_input() {
+    // Plugins may omit providerId. Never suggest a branch on an unknown GUI
+    // channel, or submit the prompt if the CLI pinned the original provider.
+    replay("implicit-same").await.unwrap();
+    assert_eq!(
+        replay("implicit-mismatch").await.unwrap_err(),
+        "CCGUI_CODEX_PROVIDER_CHECK_FAILED"
+    );
 }

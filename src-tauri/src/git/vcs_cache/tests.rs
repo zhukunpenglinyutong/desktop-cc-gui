@@ -1574,6 +1574,11 @@ async fn discard_invalidates_global_workspace_vcs_cache_end_to_end() {
 async fn partial_discard_failure_still_invalidates_global_workspace_vcs_cache() {
     let scratch = Scratch::new();
     let repo = Repository::init(&scratch.0).unwrap();
+    // The checkout assertion below compares exact bytes even on Windows.
+    repo.config()
+        .unwrap()
+        .set_bool("core.autocrlf", false)
+        .unwrap();
     commit_file(&repo, "a.txt", "clean-a\n");
     commit_file(&repo, "b.txt", "clean-b\n");
     std::fs::write(scratch.0.join("a.txt"), "dirty-a\n").unwrap();

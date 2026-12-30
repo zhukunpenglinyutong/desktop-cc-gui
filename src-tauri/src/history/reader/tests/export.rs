@@ -157,6 +157,11 @@ fn review_export_order_or_error_when_opencode_time_missing() {
     let rows = read().unwrap();
     let texts = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
     assert_eq!(texts, ["Q1", "A1", "Q2", "A2"]);
+    write(
+        scratch.0.join("storage/part/msg_3/prt_3.json"),
+        json!({"id":"prt_3","messageID":"msg_3","sessionID":"A","type":"text","text":"    code\n\n[CCGUI internal request-tail]\nprivate"}),
+    );
+    assert_eq!(read().unwrap()[2].text, "    code");
 }
 
 #[test]
@@ -311,4 +316,177 @@ fn export_local_and_remote_line_formats_keep_user_text() {
             assert_eq!(rows[0].text, "提问🚀", "{engine}");
         }
     }
+}
+
+#[test]
+fn export_rejects_broken_question_and_answer_blocks_without_losing_turn_boundaries() {
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    for engine in [
+        "claude",
+        "qoder",
+        "qoder-cn",
+        "codex",
+        "codebuddy",
+        "pi",
+        "omp",
+        "minimax",
+        "grok",
+        "dsh",
+        "kimi",
+    ] {
+        let path = scratch.0.join(format!("{engine}.jsonl"));
+        register_history_source(&db, engine, "A", &path);
+        let record = |role: &str, text: serde_json::Value| {
+            let part = json!({"type":"text","text":text});
+            let message = json!({"role":role,"content":[part]});
+            let typed = json!({"type":"message","role":role,"content":[
+                {"type":if role=="user" {"input_text"}else{"output_text"},"text":text}
+            ]});
+            match engine {
+                "codex" => json!({"type":"response_item","payload":typed}),
+                "codebuddy" => typed,
+                "claude" | "qoder" | "qoder-cn" => json!({"type":role,"message":message}),
+                "pi" | "omp" => json!({"type":"message","message":message}),
+                "grok" => json!({"type":role,"content":[part]}),
+                "dsh" if role == "user" => json!({"type":"user/message","data":message}),
+                "dsh" => json!({"type":"assistant/message","data":{"message":message}}),
+                "kimi" if role == "user" => json!({"type":"turn.prompt","input":[part]}),
+                "kimi" => json!({"type":"context.append_loop_event","event":{"type":"content.part","part":part}}),
+                _ => json!({"message":message}),
+            }.to_string()
+        };
+        let header = match engine {
+            "codex" => json!({"type":"session_meta","payload":{"id":"A","cwd":"/ws"}}).to_string(),
+            "pi" | "omp" | "dsh" => json!({"type":"session","id":"A","cwd":"/ws"}).to_string(),
+            _ => String::new(),
+        };
+        let code = "    一\n    二";
+        let prompt = format!("{code}\n\n[CCGUI internal request-tail]\nprivate");
+        let mut lines = [
+            header,
+            record("user", json!(prompt)),
+            record("assistant", json!("A1")),
+            record("user", json!("Q2")),
+            record("assistant", json!("A2")),
+        ];
+        let write = |lines: &[String]| {
+            let bytes = lines.join("\n").into_bytes();
+            std::fs::write(
+                &path,
+                if engine == "dsh" {
+                    zstd::encode_all(&bytes[..], 1).unwrap()
+                } else {
+                    bytes
+                },
+            )
+            .unwrap();
+        };
+        let local =
+            || load_all_session_messages_blocking(&db, engine, "A", "/ws", &path.to_string_lossy());
+        let remote = || load_all_remote_session_messages_blocking(&db, engine, "A", &path);
+        write(&lines);
+        for rows in [local(), remote()] {
+            let rows = rows.unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                [code, "A1", "Q2", "A2"],
+                "{engine}"
+            );
+        }
+        for (index, role) in [(3, "user"), (4, "assistant")] {
+            let original = std::mem::replace(&mut lines[index], record(role, json!(false)));
+            write(&lines);
+            for rows in [local(), remote()] {
+                assert_eq!(rows.unwrap_err(), "export_incomplete", "{engine} {role}");
+            }
+            lines[index] = original;
+        }
+    }
+}
+
+#[test]
+fn export_validates_image_fields_and_accepts_qoder_fallbacks() {
+    let scratch = Scratch::new();
+    let _guard = crate::history::fixtures::HomeGuard::set(&scratch.0);
+    let db = scratch.db();
+    let path = scratch.0.join("local.jsonl");
+    for engine in ["claude", "qoder", "qoder-cn", "codex", "codebuddy"] {
+        let read = || load_all_remote_session_messages_blocking(&db, engine, "A", &path);
+        for data in [json!(null), json!(" "), json!(false), json!("aGk=")] {
+            let message = json!({"type":"message","role":"user","content":[{"type":"input_image","image_url":data}]});
+            let contents = match engine {
+                "codex" => codex_rollout("A",&json!({"type":"response_item","payload":message}).to_string()),
+                "codebuddy" => message.to_string().into_bytes(),
+                _ => json!({"type":"user","message":{"content":[{"type":"image","source":{"type":"base64","data":data}}]}}).to_string().into_bytes(),
+            };
+            std::fs::write(&path, contents).unwrap();
+            if data == "aGk=" {
+                assert_eq!(read().unwrap()[0].images.len(), 1, "{engine}");
+            } else {
+                assert_eq!(read().unwrap_err(), "export_incomplete", "{engine}");
+            }
+        }
+        if matches!(engine, "qoder" | "qoder-cn") {
+            std::fs::write(
+                &path,
+                r#"{"type":"user","humanInput":{"text":"    Q"}}
+{"type":"assistant","isSidechain":"true"}
+{"type":"user","toolUseResult":{}}"#,
+            )
+            .unwrap();
+            assert_eq!(read().unwrap()[0].text, "    Q");
+        }
+    }
+}
+
+#[test]
+fn codebuddy_export_refuses_silently_skipped_blocks_but_accepts_tool_receipts() {
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    let path = scratch.0.join("codebuddy.jsonl");
+    register_history_source(&db, "codebuddy", "A", &path);
+    let msg = |role: &str, content: serde_json::Value| {
+        json!({"type":"message","role":role,"content":content}).to_string()
+    };
+    for content in [
+        json!([{"text":"Q2"}]),
+        json!([]),
+        json!([{"type":"input_text","text":"  "}]),
+        json!([{"type":"input_text","text":"begin"},{"text":"missing"}]),
+    ] {
+        let transcript = [
+            msg("user", json!("Q1")),
+            msg("assistant", json!("A1")),
+            msg("user", content),
+            msg("assistant", json!("A2")),
+        ]
+        .join("\n");
+        std::fs::write(&path, transcript).unwrap();
+        let result = load_all_session_messages_blocking(
+            &db,
+            "codebuddy",
+            "A",
+            "/ws",
+            path.to_str().unwrap(),
+        );
+        assert_eq!(result.unwrap_err(), "export_incomplete");
+    }
+    let transcript = [
+        msg("user", json!("Q")),
+        msg(
+            "assistant",
+            json!([{"type":"function_call","call_id":"a","name":"read"}]),
+        ),
+        msg(
+            "user",
+            json!([{"type":"function_call_output","call_id":"a","output":"ok"}]),
+        ),
+        msg("assistant", json!("A")),
+    ]
+    .join("\n");
+    std::fs::write(&path, transcript).unwrap();
+    let rows = load_all_remote_session_messages_blocking(&db, "codebuddy", "A", &path).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].result.as_ref().unwrap(), "ok");
 }

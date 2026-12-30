@@ -11,7 +11,7 @@ import { useTerminalStore } from "@/features/terminal/store";
 import { ipc, worktreeMetaOf, type Workspace, type WorktreeInfo } from "@/lib/ipc";
 import { dirNameOf } from "./pr-input";
 import { useWorktreeStore } from "./store";
-import { refreshWorktreeList, worktreePathKey } from "./use-worktree-list";
+import { checkoutPaths, refreshWorktreeList, worktreePathKey } from "./use-worktree-list";
 
 /** 预检结果：null = 还在加载。 */
 interface Preflight {
@@ -52,11 +52,11 @@ function useDeletePreflight(
       const files = status ? [...status.staged, ...status.unstaged, ...status.untracked] : [];
       const entry =
         listRes.status === "fulfilled" && listRes.value
-          ? listRes.value.find((w) => worktreePathKey(w.path) === worktreePathKey(workspacePath))
+          ? listRes.value.find((w) => checkoutPaths(w).includes(worktreePathKey(workspacePath)))
           : undefined;
       const verified = status?.revision && entry?.head && !entry.isMain && !entry.prunable &&
         entry.branch === branch && status.head === entry.head && status.branch === (branch ?? "HEAD") &&
-        (expectedHead === undefined || expectedHead === entry.head);
+        (expectedHead === undefined || (!entry.registeredPaths?.length && expectedHead === entry.head));
       setPreflight({
         revision: status?.revision,
         detached: branch == null,

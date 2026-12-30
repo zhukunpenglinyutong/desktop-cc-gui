@@ -153,6 +153,7 @@ interface CommitRequest {
   message: string;
   branch: string;
   selected: Set<string>;
+  deleted: Set<string>;
   revision: number;
 }
 
@@ -160,18 +161,30 @@ interface PendingCommit extends CommitRequest {
   toUnstage: string[];
 }
 
+function commitDeletions(status: GitStatus) {
+  return new Set([...status.staged, ...status.unstaged].filter(f => f.status === "deleted").map(f => f.path));
+}
+
 function planCommit(status: GitStatus, request: CommitRequest) {
   const { selected, branch } = request;
   const staged = new Set(status.staged.map(f => f.path));
-  const worktree = new Set([...status.unstaged, ...status.untracked].map(f => f.path));
+  const deleted = commitDeletions(status);
+  const worktree = new Set(status.unstaged.map(f => f.path));
+  // git rm --cached leaves an untracked copy. Preserve the staged deletion
+  // unless the user explicitly stages the copy.
+  for (const { path } of status.untracked) {
+    if (!staged.has(path)) worktree.add(path);
+  }
   const files = [...selected];
-  if (branch !== status.branch || files.some(path => !staged.has(path) && !worktree.has(path))) {
+  if (branch !== status.branch || files.some(path =>
+    (!staged.has(path) && !worktree.has(path)) || request.deleted.has(path) !== deleted.has(path)
+  )) {
     throw new Error("GIT_COMMIT_CHANGED");
   }
   // A checked file commits in full, including edits after a partial stage.
   const toStage = files.filter(path => worktree.has(path));
   const toUnstage = [...staged].filter(path => !selected.has(path));
-  return { files, branch, toStage, toUnstage };
+  return { files, branch, toStage, toUnstage, deletions: files.filter(path => deleted.has(path)) };
 }
 
 function useCommit(
@@ -215,7 +228,10 @@ function useCommit(
 
   const handleCommitSelected = async () => {
     if (!commitMsg.trim() || !selectedFiles.size || !status) return;
-    checkAndCommit({ message: commitMsg, branch: status.branch, selected: selectedFiles, revision: revision.current });
+    checkAndCommit({
+      message: commitMsg, branch: status.branch, selected: selectedFiles,
+      deleted: commitDeletions(status), revision: revision.current,
+    });
   };
 
   return { pendingCommitPlan, setPendingCommitPlan, confirmCommitPlan, handleCommitSelected };

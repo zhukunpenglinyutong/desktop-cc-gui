@@ -225,18 +225,25 @@ describe("ExportSessionDialog", () => {
     expect(findButton(/复制 Markdown|Copy Markdown/).disabled).toBe(false);
   });
 
-  it("discloses remote caching and retained sensitive options before copying", async () => {
+  it("discloses remote caching and retained options, and never writes an incomplete export", async () => {
     const remote = makeSession({ remote: true, remotePath: "/remote/session.jsonl" });
     const load = vi.spyOn(ipc, "loadAllSessionMessages").mockRejectedValue(new Error("export_incomplete"));
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    const save = vi.spyOn(ipc, "saveMarkdownExport").mockResolvedValue(null);
     renderDialog(remote);
     expect(document.body.textContent).toMatch(/缓存到本机|cached locally/);
     act(() => { for (const box of dialogCheckboxes()) box.click(); });
     expect(document.body.textContent).toMatch(/包含思考内容|Includes reasoning/);
     expect(document.body.textContent).toMatch(/折叠不会隐藏|even when collapsed/);
     expect(load).not.toHaveBeenCalled();
-    act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
-    await flushMicrotasks();
-    expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/不完整|incomplete/);
+    for (const action of [/复制 Markdown|Copy Markdown/, /导出文件|Export file/]) {
+      act(() => { findButton(action).click(); });
+      await flushMicrotasks();
+      expect(document.querySelector('[role="alert"]')?.textContent).toMatch(/不完整|incomplete/);
+    }
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(copy).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("passes the selected options to a single Web snapshot read", async () => {

@@ -188,7 +188,7 @@ const removeWorktree: WorktreeStore["remove"] = ({
       if (!silent && workspaceId === null) useChatStore.setState({ actionError: null });
       const result = await ipc.gitWorktreeRemove(
         repoPath, worktreePath, branch, deleteBranch,
-        ...(reviewedRevision ? [reviewedRevision] : []),
+        reviewedRevision, workspaceId === null,
       );
       useTerminalStore.getState().removeWorkspace(worktreePath);
       if (workspaceId !== null) await useChatStore.getState().removeWorkspace(workspaceId);

@@ -3,7 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useFilesStore } from "@/features/files/store";
 import { errorText } from "@/lib/errors";
-import { ipc, type GitStatus } from "@/lib/ipc";
+import { ipc, type GitCommitExpectation, type GitStatus } from "@/lib/ipc";
 import { ChangesPanel } from "./ChangesPanel";
 import { useGitStore } from "./store";
 
@@ -40,6 +40,17 @@ function status(): GitStatus {
   };
 }
 
+function applyPlan(plan?: GitCommitExpectation) {
+  for (const file of plan?.toUnstage ?? []) {
+    index.delete(file);
+    unstaged.add(file);
+  }
+  for (const file of plan?.toStage ?? []) {
+    index.add(file);
+    unstaged.delete(file);
+  }
+}
+
 function commitIndex() {
   commits.push([...index]);
   index.clear();
@@ -66,7 +77,10 @@ function mockRepository() {
       unstaged.add(file);
     }
   });
-  vi.spyOn(ipc, "gitCommit").mockImplementation(async () => commitIndex());
+  vi.spyOn(ipc, "gitCommit").mockImplementation(async (_, _message, plan) => {
+    applyPlan(plan);
+    return commitIndex();
+  });
 }
 
 let host: HTMLDivElement, root: Root;
@@ -133,7 +147,10 @@ async function stageAThenSelectOnlyB() {
 it("ignores a manual refresh issued after auto-stage but before the commit finished", async () => {
   const gate = Promise.withResolvers<void>();
   releasePending.add(gate.resolve);
-  vi.mocked(ipc.gitCommit).mockImplementationOnce(() => gate.promise.then(commitIndex));
+  vi.mocked(ipc.gitCommit).mockImplementationOnce((_, _message, plan) => {
+    applyPlan(plan);
+    return gate.promise.then(commitIndex);
+  });
   await click(checkbox(A));
   await click(button("Commit (1)"));
   const staged = status();
@@ -159,8 +176,10 @@ it("keeps A unchecked after a delayed stage refresh, including subsequent edits 
   await click(button("Commit (1)"));
   expect(commits).toEqual([]);
   await click(button("confirm"));
-  expect(ipc.gitStage).toHaveBeenLastCalledWith("/repo", [B]);
-  expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "demo", { branch: "main", files: [B] });
+  expect(ipc.gitStage).toHaveBeenCalledTimes(1); // manual staging of A only
+  expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "demo", {
+    branch: "main", files: [B], toStage: [B], toUnstage: [A], deletions: [],
+  });
   expect(commits).toEqual([[B]]);
   expect([...unstaged]).toEqual([A]);
 });
@@ -245,4 +264,20 @@ it("stops before changing the index if the commit status check fails", async () 
   await click(button("git.retryStatus"));
   expect(host.querySelector("textarea")!.value).toBe("demo");
   expect(checkbox(B).checked).toBe(true);
+});
+
+it.each(["worktree", "index"])("stops if a staged file disappears from the %s during preflight and keeps the draft", async source => {
+  await click(action("git.stage"));
+  await click(checkbox(B));
+  const deleted = { path: A, status: "deleted" };
+  vi.mocked(ipc.gitStatus).mockResolvedValueOnce(source === "worktree"
+    ? { ...status(), unstaged: [deleted, ...status().unstaged] }
+    : { ...status(), staged: [deleted], untracked: [{ path: A, status: "added" }] },
+  );
+  await click(button("Commit (2)"));
+  expect(ipc.gitCommit).not.toHaveBeenCalled();
+  expect(ipc.gitStage).toHaveBeenCalledTimes(1);
+  expect([...index]).toEqual([A]);
+  expect(host.textContent).toContain(errorText("GIT_COMMIT_CHANGED"));
+  expect(host.querySelector("textarea")!.value).toBe("demo");
 });

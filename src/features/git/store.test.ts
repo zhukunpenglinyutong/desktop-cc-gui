@@ -246,19 +246,19 @@ describe("git store mutations", () => {
   });
 
   it("excludes same-repo writes during auto-stage and releases the guard after commit", async () => {
-    const staging = Promise.withResolvers<void>();
-    ipcMock.gitStage.mockReturnValueOnce(staging.promise).mockResolvedValue(undefined);
-    ipcMock.gitCommit.mockResolvedValue("sha");
+    const staging = Promise.withResolvers<string>();
+    ipcMock.gitStage.mockResolvedValue(undefined);
+    ipcMock.gitCommit.mockReturnValueOnce(staging.promise);
     ipcMock.gitStatus.mockResolvedValue(freshStatus);
     const { commit, stage } = useGitStore.getState();
-    const selected = { branch: "main", files: ["a.ts"] };
-    const committing = commit("/one", "message", { ...selected, toStage: selected.files, toUnstage: [] });
-    expect(ipcMock.gitStage).toHaveBeenCalledWith("/one", ["a.ts"]);
+    const selected = { branch: "main", files: ["a.ts"], toStage: ["a.ts"], toUnstage: [] };
+    const committing = commit("/one", "message", selected);
+    expect(ipcMock.gitStage).not.toHaveBeenCalled();
     await expect(stage("/one", ["b.ts"])).rejects.toThrow("GIT_WRITE_BUSY");
     await stage("/two", ["c.ts"]);
-    expect(ipcMock.gitStage.mock.calls).toEqual([["/one", ["a.ts"]], ["/two", ["c.ts"]]]);
-    expect(ipcMock.gitCommit).not.toHaveBeenCalled();
-    staging.resolve();
+    expect(ipcMock.gitStage.mock.calls).toEqual([["/two", ["c.ts"]]]);
+    expect(ipcMock.gitCommit).toHaveBeenCalledTimes(1);
+    staging.resolve("sha");
     await expect(committing).resolves.toBe("sha");
     expect(ipcMock.gitCommit).toHaveBeenCalledWith("/one", "message", selected);
     await stage("/one", ["b.ts"]);

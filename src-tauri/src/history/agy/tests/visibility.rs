@@ -398,4 +398,14 @@ fn review_export_agy_partial_log_keeps_short_first_question_in_chat() {
     assert_eq!(strict.messages.len(), 4);
     assert_eq!(strict.messages[0].text, "你好");
     assert_eq!(strict.messages[2].text, "第二轮提问");
+
+    // With a complete log the original prompt wins, including code indentation.
+    std::fs::write(
+        scratch.path("history.jsonl"),
+        r#"{"conversationId":"partial","display":"    你好\n    第二行","timestamp":1}
+{"conversationId":"partial","display":"第二轮提问","timestamp":2}"#,
+    )
+    .unwrap();
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(strict.messages[0].text, "    你好\n    第二行");
 }

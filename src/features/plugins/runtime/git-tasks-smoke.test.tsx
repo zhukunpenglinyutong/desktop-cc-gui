@@ -727,7 +727,7 @@ describe.skipIf(!PLUGIN_AVAILABLE)("git-tasks smoke", () => {
     await act(async () => { branchCheck.click(); });
     await act(async () => { buttonByText("删除 worktree 并关闭", dialog)!.click(); });
     await waitFor(() => gitWorktreeRemove.mock.calls.length === 1, "worktree removed");
-    expect(gitWorktreeRemove).toHaveBeenCalledWith("/tmp/app", "/tmp/app-worktrees/pr-7-fix-bound", "pr-7-fix-bound", true);
+    expect(gitWorktreeRemove).toHaveBeenCalledWith("/tmp/app", "/tmp/app-worktrees/pr-7-fix-bound", "pr-7-fix-bound", true, undefined, false);
     await waitFor(() => container.querySelectorAll(".gt-rv-item").length === 0, "record closed");
     expect(container.textContent).toContain("已关闭结果并删除 worktree");
 

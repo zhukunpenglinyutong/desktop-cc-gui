@@ -120,6 +120,10 @@ function beginTurn(
   // Bot resolution may have awaited IPC after the user clicked "send now".
   if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
   const existingSource = cached?.historySource;
+  if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+    return null;
+  }
   if (listedSource && cached && !matchesHistorySource(listedSource, existingSource)) {
     if (hasUnsentInput(get(), key)) {
       set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
@@ -131,7 +135,8 @@ function beginTurn(
     }
     set((s) => ({ bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: listedSource, historyEvicted: true } } }));
   }
-  if (!listedSource && existingSource && (existingSource.remote || existingSource.workspacePath !== tab.workspacePath)) {
+  if (!listedSource && existingSource && (existingSource.remote || existingSource.workspacePath !== tab.workspacePath ||
+      get().sessions.some(row => row.engine === engine && row.sessionId === tab.sessionId))) {
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
     return null;
   }
@@ -151,16 +156,20 @@ function beginTurn(
   set((s) => ({
     streamingByKey: setSessionFlag(s.streamingByKey, key, true),
   }));
-  const historySource = listedSource
-    ? {
-        workspacePath: listedSource.workspacePath,
-        remote: listedSource.remote,
-        remotePath: listedSource.remotePath,
-        filePath: listedSource.filePath,
-      }
-    : existingSource?.workspacePath === tab.workspacePath
-      ? existingSource
-      : { workspacePath: tab.workspacePath };
+  // A second turn can start before the scanner replaces the optimistic row.
+  // Keep the original registration until we see a real transcript.
+  const historySource = !tab.sessionId
+    ? { workspacePath: workspace.path, pendingWorkspaceId: workspace.id }
+    : listedSource && (listedSource.filePath || listedSource.remote)
+      ? {
+          workspacePath: listedSource.workspacePath,
+          remote: listedSource.remote,
+          remotePath: listedSource.remotePath,
+          filePath: listedSource.filePath,
+        }
+      : existingSource?.workspacePath === tab.workspacePath
+        ? existingSource
+        : { workspacePath: tab.workspacePath };
   appendCommittedRows(
     set,
     key,

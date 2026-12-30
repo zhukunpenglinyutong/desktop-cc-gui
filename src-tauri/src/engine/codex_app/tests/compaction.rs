@@ -23,7 +23,7 @@ const mode = process.argv[2];
 const previous = tier === 'priority' ? null : 'priority';
 let updated = false;
 let pending;
-const methods = ['initialize', 'thread/resume'];
+const methods = ['initialize', 'config/read', 'thread/resume'];
 if (tier) methods.push('thread/settings/update');
 if (mode === 'cancel') methods.push('test/release', 'thread/settings/update');
 else if (mode !== 'reject-update') methods.push('thread/compact/start');
@@ -31,11 +31,11 @@ if (mode === 'reject-start') methods.push('thread/settings/update');
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   assert.equal(method, methods.shift(), `unexpected method ${method}`);
-  let result = {};
+  let result = method === 'config/read' ? {config:{model_provider:null}} : {};
   if (method === 'thread/resume') {
     assert.equal(params.threadId, 'thread-123');
     assert.equal(params.serviceTier, undefined);
-    result = {thread: {id: 'thread-123'}, model: 'test-model', serviceTier: previous};
+    result = {thread: {id: 'thread-123'}, modelProvider: 'openai', model: 'test-model', serviceTier: previous};
   } else if (method === 'thread/settings/update') {
     assert.deepEqual(params, {threadId: 'thread-123', serviceTier: updated ? previous : tier});
     updated = true;
@@ -151,7 +151,8 @@ const started = (threadId, id) => send({method: 'turn/started', params: {threadI
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (method === 'initialize') return send({id, result: {}});
-  if (method === 'thread/resume') return send({id, result: {thread: {id: threadId}}});
+  if (method === 'config/read') return send({id, result: {config: {model_provider: null}}});
+  if (method === 'thread/resume') return send({id, result: {modelProvider: 'openai', thread: {id: threadId}}});
   if (method === 'thread/compact/start') {
     ack = {id, result: {}};
     if (timing === 'first' || timing === 'early-after-ack') send(ack);

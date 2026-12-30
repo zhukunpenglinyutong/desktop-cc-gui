@@ -16,7 +16,6 @@ fn opencode_duration_preserves_rows_with_extreme_or_reversed_clock_values() {
             &json!({"role": "assistant", "time": {"created": created, "completed": completed}}),
             &[json!({"type": "text", "text": "保留正文"})],
             ImageMode::SkipDataUrls,
-            &HashSet::new(),
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "保留正文");

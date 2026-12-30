@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { errorText } from "@/lib/errors";
-import { ipc } from "@/lib/ipc";
+import { ipc, type WorktreeInfo } from "@/lib/ipc";
 import { useWorktreeStore } from "./store";
 
 /** Git for Windows uses forward slashes even for a backslash workspace path.
@@ -10,6 +10,10 @@ export function worktreePathKey(path: string): string {
     return path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
   }
   return path.replace(/\/+$/, "") || "/";
+}
+
+export function checkoutPaths(entry: WorktreeInfo) {
+  return [entry.path, ...(entry.registeredPaths ?? [])].map(worktreePathKey);
 }
 
 // The sidebar and dialog can open and close independently. Only the newest

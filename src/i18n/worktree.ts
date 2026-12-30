@@ -271,9 +271,9 @@ export function worktreeMessages(text: Localize) {
     ),
     deleteBranchOption: text("同时删除本地分支 {{branch}}", "Also delete local branch {{branch}}", "로컬 브랜치 {{branch}}도 삭제"),
     deleteBranchHint: text(
-      "未合入 {{base}} 的分支删除后不可恢复；不勾选则分支保留在仓库里",
-      "A branch not merged into {{base}} cannot be recovered once deleted; unchecked keeps the branch in the repository",
-      "{{base}}에 병합되지 않은 브랜치는 삭제하면 복구할 수 없습니다. 선택하지 않으면 저장소에 브랜치가 유지됩니다",
+      "请先确认分支已合入 {{base}}。如果 Git 拒绝删除，将保留分支。",
+      "Check that the branch is merged into {{base}}. If Git refuses deletion, the branch will be kept.",
+      "브랜치가 {{base}}에 병합되었는지 확인하세요. Git에서 삭제를 거부하면 브랜치를 유지합니다.",
     ),
     deleteSessionsKept: text(
       "会话历史保存在引擎侧，删目录不丢；日后重新注册该目录时会重新出现。",

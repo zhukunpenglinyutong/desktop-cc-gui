@@ -134,7 +134,7 @@ const HANDSHAKE_PEER: &str = r#"
 const assert = require('node:assert/strict');
 const steps = JSON.parse(process.argv[1]).flatMap(([mode, tier, saved]) => {
   const resumed = mode !== 'new';
-  const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
+  const methods = resumed ? ['initialize', 'config/read', 'thread/resume'] : ['initialize', 'thread/start'];
   if (mode === 'decision' || mode === 'stale') methods.push('thread/turns/list');
   if (mode !== 'stale') methods.push('turn/start');
   return methods.map(method => ({method, resumed, mode, tier, saved}));
@@ -152,13 +152,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
   if (method === 'initialize') {
     assert.equal(params.capabilities.experimentalApi, resumed);
     result = {};
+  } else if (method === 'config/read') {
+    result = {config: {model_provider: null}};
   } else if (method === 'thread/resume' || method === 'thread/start') {
     assert.equal(params.approvalPolicy, 'never');
     assert.equal(params.sandbox, 'workspace-write');
     assert.equal(params.excludeTurns, resumed ? true : undefined);
     assert.equal(params.threadId, resumed ? 'thread-123' : undefined);
     assert.equal(params.history, undefined);
-    result = {thread: {id: 'thread-123', turns: []}, serviceTier: savedTier, model: 'test-model', reasoningEffort: 'high'};
+    result = {thread: {id: 'thread-123', turns: []}, modelProvider: 'openai', serviceTier: savedTier, model: 'test-model', reasoningEffort: 'high'};
   } else if (method === 'thread/turns/list') {
     assert.equal(params.threadId, 'thread-123');
     assert.equal(params.itemsView, 'full');

@@ -2,6 +2,7 @@ import type {
   EngineInfo,
   Message,
   SessionMeta,
+  Workspace,
   WorkspaceGroup,
 } from "@/lib/ipc";
 import { EMPTY_SESSION, type SessionState } from "./stream";
@@ -84,6 +85,7 @@ export function hasUnsentInput(s: ChatStore, key: string): boolean {
 /** Selection, reload and split drop share a single live key. The previous
  * owner must release it before another workspace can safely take it over. */
 export function sourceConflict(s: ChatStore, key: string, source: SessionMeta) {
+  if (source.remotePathConflict) return "chat.exportMarkdown.sourceError";
   const cached = s.bySession[key];
   const changed = cached && !matchesHistorySource(source, cached.historySource);
   if (changed && hasUnsentInput(s, key)) return "chat.sessionUnsentSourceChanged";
@@ -151,9 +153,10 @@ export function composerSourceChanged(s: ChatStore, tab: ActiveSession): boolean
 
 /** Verify whether a cached session's recorded source matches a catalog entry. */
 export function matchesHistorySource(
-  session: Pick<SessionMeta, "workspacePath" | "remote" | "remotePath" | "filePath">,
+  session: Pick<SessionMeta, "workspacePath" | "remote" | "remotePath" | "filePath" | "remotePathConflict">,
   source?: SessionState["historySource"],
 ): boolean {
+  if (session.remotePathConflict) return false;
   if (!source) return !session.remote;
   return (
     source.workspacePath === session.workspacePath &&
@@ -162,6 +165,46 @@ export function matchesHistorySource(
       ? source.remotePath === session.remotePath
       : !source.filePath || source.filePath === session.filePath)
   );
+}
+
+/** Only the accepted catalog can update an existing binding. Keep strict
+ * comparisons for callers holding old reads, exports or user input. */
+export function scannedHistorySource(
+  source: SessionState["historySource"],
+  row: SessionMeta,
+  rows: SessionMeta[],
+  workspaces: Workspace[],
+): SessionState["historySource"] {
+  if (!source || row.remotePathConflict) return source;
+  const sameWorkspace = source.workspacePath === row.workspacePath;
+  if (source.remote) return source;
+  if (row.remote) {
+    if (!source.pendingWorkspaceId || !sameWorkspace ||
+        !workspaces.some(w => w.path === row.workspacePath && w.id === source.pendingWorkspaceId)) {
+      return source;
+    }
+  } else if (!row.filePath) {
+    return source;
+  } else if (!source.filePath) {
+    // Blank local paths are placeholders. Pin the first actual file so
+    // later replacements cannot continue matching an empty path.
+    if (!sameWorkspace) return source;
+  } else {
+    // The local scanner replaces a Codex rollout with its exact compressed
+    // sibling on close and expands it on resume (alternate_rollout in Rust).
+    const compression = row.engine === "codex" && sameWorkspace && (
+      (row.filePath.endsWith(".jsonl") && source.filePath === row.filePath + ".zst") ||
+      (source.filePath.endsWith(".jsonl") && row.filePath === source.filePath + ".zst")
+    );
+    const reattributed = row.engine === "agy" && !sameWorkspace && source.filePath === row.filePath &&
+      /^[a-z]:[\\/]/i.test(source.workspacePath) && /^[a-z]:[\\/]/i.test(row.workspacePath);
+    if (!compression && !reattributed) return source;
+  }
+  // Never choose a candidate by list order when the native ID is ambiguous.
+  if (rows.some(other => other !== row && other.engine === row.engine && other.sessionId === row.sessionId)) {
+    return source;
+  }
+  return row;
 }
 
 /** Merge plugin-sourced external sessions under the local scan: local wins
@@ -203,6 +246,10 @@ export function preserveUnscannedSessions(
     if (scanned.has(sessionCatalogKey(s))) return false;
     const state = bySession[sessionKey(s.engine, s.sessionId, s.workspacePath)];
     if (!state) return false;
+    // A new local index entry for this ID supersedes the old one. Keeping
+    // both would let a stale tab send to a file now owned by another project.
+    if (!s.remote && s.filePath && refreshed.some(row => !row.remote &&
+      row.engine === s.engine && row.sessionId === s.sessionId)) return false;
     return matchesHistorySource(s, state.historySource);
   });
   return missing.length === 0 ? refreshed : [...refreshed, ...missing];

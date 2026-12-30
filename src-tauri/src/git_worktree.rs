@@ -20,7 +20,7 @@ use cli::{run_git, summarize_stderr};
 use create::run_create;
 use discovery::list_worktrees_cli;
 pub use discovery::parse_worktree_porcelain;
-pub(crate) use discovery::validate_linked_checkout;
+pub(crate) use discovery::{ensure_unregistered, validate_linked_checkout};
 pub use pull_request::{github_owner_repo, parse_pr_input};
 use removal::git_worktree_removal_status;
 use target::{is_plain_dir, TargetLease};
@@ -44,6 +44,9 @@ pub const CREATE_PROGRESS_EVENT: &str = "worktree://create-progress";
 #[serde(rename_all = "camelCase")]
 pub struct WorktreeInfo {
     pub path: String,
+    /// Original local workspace keys for this checkout, including symlink aliases.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub registered_paths: Vec<String>,
     /// Local branch checked out there; None when detached.
     pub branch: Option<String>,
     pub head: String,
@@ -220,14 +223,34 @@ fn emit_progress(
     );
 }
 
+/// Serialize sidebar registration with creation and removal, including aliases.
+pub(crate) fn registration_lease(path: &Path) -> Result<impl Drop, String> {
+    TargetLease::acquire(path).map_err(|_| "WORKTREE_CHANGED".to_owned())
+}
+
 // ---------------------------------------------------------------------------
 // Commands
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-pub async fn git_worktree_list(repo_path: String) -> Result<Vec<WorktreeInfo>, String> {
+pub async fn git_worktree_list(
+    state: tauri::State<'_, crate::AppState>,
+    repo_path: String,
+) -> Result<Vec<WorktreeInfo>, String> {
     crate::git::open_repo(&repo_path)?;
-    list_worktrees_cli(&PathBuf::from(repo_path)).await
+    let mut entries = list_worktrees_cli(Path::new(&repo_path)).await?;
+    // Most repositories only have the main checkout. Avoid probing every
+    // registered directory per sidebar row when there is no linked checkout.
+    if entries.len() <= 1 {
+        return Ok(entries);
+    }
+    let db = state.db.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        discovery::mark_registered(&db, &mut entries)?;
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -280,6 +303,29 @@ pub fn git_worktree_create_cancel(
 
 #[tauri::command]
 pub async fn git_worktree_remove(
+    state: tauri::State<'_, crate::AppState>,
+    repo_path: String,
+    worktree_path: String,
+    branch: Option<String>,
+    delete_branch: bool,
+    reviewed_revision: Option<String>,
+    expect_unregistered: Option<bool>,
+) -> Result<WorktreeRemoveResult, String> {
+    remove_worktree(
+        expect_unregistered
+            .unwrap_or(false)
+            .then(|| state.db.clone()),
+        repo_path,
+        worktree_path,
+        branch,
+        delete_branch,
+        reviewed_revision,
+    )
+    .await
+}
+
+async fn remove_worktree(
+    external_db: Option<Arc<crate::db::Db>>,
     repo_path: String,
     worktree_path: String,
     branch: Option<String>,
@@ -303,6 +349,14 @@ pub async fn git_worktree_remove(
         || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
     {
         return Err("WORKTREE_CHANGED".into());
+    }
+    // A different window may have registered the checkout since discovery.
+    // Hold the same target lease as add_workspace until Git finishes.
+    if let Some(db) = external_db {
+        let path = worktree_path.clone();
+        tauri::async_runtime::spawn_blocking(move || ensure_unregistered(&db, &path))
+            .await
+            .map_err(|e| e.to_string())??;
     }
     // Legacy callers and plugins cannot consent to discarding unseen edits.
     // Clean checkouts also keep Git's last-moment dirty-tree guard.
@@ -335,37 +389,26 @@ pub async fn git_worktree_remove(
 }
 
 /// Only delete the reviewed tip. A branch that moved while Git was removing
-/// the checkout (or after a soft deletion failed) must survive.
+/// the checkout must survive.
 async fn delete_reviewed_branch(
     repo_path: &str,
     branch: &str,
     reviewed_head: &str,
 ) -> Result<Option<&'static str>, String> {
     let repo = Path::new(repo_path);
-    let still_reviewed = || {
-        crate::git::open_repo(repo_path)
-            .ok()
-            .and_then(|repo| repo.refname_to_id(&format!("refs/heads/{branch}")).ok())
-            .is_some_and(|oid| oid.to_string() == reviewed_head)
-    };
-    if !still_reviewed() {
+    let still_reviewed = crate::git::open_repo(repo_path)
+        .ok()
+        .and_then(|repo| repo.refname_to_id(&format!("refs/heads/{branch}")).ok())
+        .is_some_and(|oid| oid.to_string() == reviewed_head);
+    if !still_reviewed {
         return Ok(Some("unknown"));
     }
-    // Conservative first: -d refuses unmerged branches. The user
-    // explicitly opted into deletion after seeing the merged check,
-    // so a refusal is followed by -D.
-    let (soft, _) = run_git(repo, &["branch", "-d", "--", branch], None).await?;
-    if soft.status.success() {
-        return Ok(None);
-    }
-    if !still_reviewed() {
-        return Ok(Some("unknown"));
-    }
-
-    let (hard, _) = run_git(repo, &["branch", "-D", "--", branch], None).await?;
-    if hard.status.success() {
+    // Consent to removing the checkout never escalates to force-deleting
+    // its branch. Leave the reference intact when Git refuses -d.
+    let (out, _) = run_git(repo, &["branch", "-d", "--", branch], None).await?;
+    if out.status.success() {
         Ok(None)
-    } else if hard.stderr.contains("checked out") {
+    } else if out.stderr.contains("checked out") || out.stderr.contains("used by worktree") {
         Ok(Some("checked_out_elsewhere"))
     } else {
         Ok(Some("unknown"))
@@ -394,7 +437,7 @@ pub async fn git_branch_merged(
         // descendant); a fresh branch sitting on the base tip IS merged.
         Ok(branch_tip.id() == base_tip.id()
             || repo
-                .graph_descendant_of(branch_tip.id(), base_tip.id())
+                .graph_descendant_of(base_tip.id(), branch_tip.id())
                 .map_err(|e| e.to_string())?)
     })
     .await

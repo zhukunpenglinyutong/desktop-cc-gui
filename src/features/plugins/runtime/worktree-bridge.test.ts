@@ -129,7 +129,7 @@ describe("plugin worktree bridge", () => {
       branch: "pr-7-x",
       deleteBranch: true,
     });
-    expect(removeMock).toHaveBeenCalledWith("/repo/app", "/repo/app-worktrees/pr-7-x", "pr-7-x", true);
+    expect(removeMock).toHaveBeenCalledWith("/repo/app", "/repo/app-worktrees/pr-7-x", "pr-7-x", true, undefined, false);
     expect(removeWorkspaceMock).toHaveBeenCalledWith("ws-wt");
     expect(terminalRemoveMock).toHaveBeenCalledWith("/repo/app-worktrees/pr-7-x");
     expect(result).toEqual({ orphanDirectory: true, branchKeptReason: "unknown" });
@@ -153,7 +153,7 @@ describe("plugin worktree bridge", () => {
     await expect(removePluginWorktree("git-tasks", target)).rejects.toThrow("WORKTREE_CHANGED");
     pending.resolve({ orphanDirectory: false, branchDeleted: false });
     await expect(first).resolves.toEqual({ orphanDirectory: false, branchKeptReason: null });
-    expect(removeMock).toHaveBeenCalledExactlyOnceWith(target.repoPath, target.worktreePath, null, false);
+    expect(removeMock).toHaveBeenCalledExactlyOnceWith(target.repoPath, target.worktreePath, null, false, undefined, true);
     expect(removeWorkspaceMock).not.toHaveBeenCalled();
     expect(useWorktreeStore.getState().removingPaths.size).toBe(0);
   });

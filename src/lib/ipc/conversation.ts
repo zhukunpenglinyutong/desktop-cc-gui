@@ -25,6 +25,8 @@ export interface SessionMeta {
   remote?: boolean;
   /** Absolute path of the transcript inside the distro (remote rows only). */
   remotePath?: string;
+  /** Frontend only. Two plugin sources gave different paths for the same row. */
+  remotePathConflict?: true;
   /** In-app channel this session last ran. Spawn injects that channel's env;
    * native CLI files stay official. Absent until a send remembers one. */
   provider?: string | null;

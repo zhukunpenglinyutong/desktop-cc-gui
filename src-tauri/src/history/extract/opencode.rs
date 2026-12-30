@@ -154,6 +154,11 @@ fn opencode_rows(
         None => opencode_tree_messages(session_path, mode)?,
     };
     let mut out = Vec::new();
+    let normalize = if mode.strict {
+        super::export::normalize_export_row
+    } else {
+        normalize_extracted_row
+    };
     for (message, parts) in messages {
         if mode.strict
             && (!matches!(message["role"].as_str(), Some("user" | "assistant"))
@@ -165,7 +170,10 @@ fn opencode_rows(
         {
             return Err("export_incomplete".into());
         }
-        let rows = opencode_message_rows(&message, &parts, mode.images, accepted_internal_frames);
+        let rows: LineRows = opencode_message_rows(&message, &parts, mode.images)
+            .into_iter()
+            .filter_map(|row| normalize(row, accepted_internal_frames))
+            .collect();
         if mode.strict && message["role"] == "user" && !rows.iter().any(|row| row.role == "user") {
             return Err("export_incomplete".into());
         }
@@ -476,7 +484,6 @@ pub(super) fn opencode_message_rows(
     message: &Value,
     parts: &[Value],
     images: ImageMode,
-    accepted_internal_frames: &HashSet<String>,
 ) -> LineRows {
     let role = message.get("role").and_then(Value::as_str).unwrap_or("");
     if role != "user" && role != "assistant" {
@@ -557,9 +564,6 @@ pub(super) fn opencode_message_rows(
         attach_usage(&mut message_rows, role, usage);
     }
     message_rows
-        .into_iter()
-        .filter_map(|row| normalize_extracted_row(row, accepted_internal_frames))
-        .collect()
 }
 
 pub(in crate::history) fn export_opencode_session(

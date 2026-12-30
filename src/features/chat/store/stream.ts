@@ -29,7 +29,14 @@ export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
   /** The session key alone cannot distinguish identical IDs from different workspaces. */
-  historySource?: { workspacePath: string; remote?: boolean; remotePath?: string; filePath?: string };
+  historySource?: {
+    workspacePath: string;
+    remote?: boolean;
+    remotePath?: string;
+    filePath?: string;
+    /** Only a new turn launched here may acquire its first remote route. */
+    pendingWorkspaceId?: string;
+  };
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];

@@ -229,11 +229,11 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       commitBtn.click();
     });
 
-    // It should have auto-staged the selected unstaged file
-    expect(ipc.gitStage).toHaveBeenCalledWith("/repo", ["src/features/git/ChangesPanel.tsx"]);
-    // And called commit with message
+    // Only the native commit may change the index.
+    expect(ipc.gitStage).not.toHaveBeenCalled();
     expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: new tree view", {
       branch: "main", files: ["staged-root.ts", "src/features/git/ChangesPanel.tsx"],
+      toStage: ["src/features/git/ChangesPanel.tsx"], toUnstage: [], deletions: [],
     });
   });
 
@@ -301,7 +301,7 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     typeCommitMessage("  first commit");
     await clickCommitButton();
     expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "first commit", {
-      branch: "main", files: ["staged-root.ts"],
+      branch: "main", files: ["staged-root.ts"], toStage: [], toUnstage: [], deletions: [],
     });
     typeCommitMessage(draft);
     await act(async () => finish("123"));
@@ -337,12 +337,11 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       confirmBtn.click();
     });
 
-    expect(ipc.gitUnstage).toHaveBeenCalledWith("/repo", ["staged-root.ts"]);
-    expect(ipc.gitStage).toHaveBeenCalledWith("/repo", [
-      "src/features/git/ChangesPanel.tsx",
-    ]);
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitStage).not.toHaveBeenCalled();
     expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: only the checked file", {
       branch: "main", files: ["src/features/git/ChangesPanel.tsx"],
+      toStage: ["src/features/git/ChangesPanel.tsx"], toUnstage: ["staged-root.ts"], deletions: [],
     });
   });
 
@@ -376,6 +375,41 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     expect(commitDialogButtons().length).toBe(0);
   });
 
+  it.each(["keep", "cancel", "confirm"])("preserves cached-removal intent on %s", async decision => {
+    useGitStore.setState({ statusByWorkspace: {
+      "/repo": {
+        branch: "main",
+        staged: [{ path: "README.md", status: "deleted" }],
+        unstaged: [],
+        untracked: [{ path: "README.md", status: "added" }, { path: "B", status: "added" }],
+      },
+    } });
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    expect(container.querySelectorAll('input[aria-label="README.md"]')).toHaveLength(2);
+    if (decision !== "keep") {
+      act(() => container.querySelector<HTMLInputElement>('input[aria-label="README.md"]')!.click());
+    }
+    act(() => container.querySelector<HTMLInputElement>('input[aria-label="B"]')!.click());
+    typeCommitMessage("selected");
+    await clickCommitButton();
+    if (decision !== "keep") {
+      expect(ipc.gitCommit).not.toHaveBeenCalled();
+      await act(async () => commitDialogButtons().find(b => b.textContent === decision)!.click());
+    }
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    if (decision === "cancel") {
+      expect(ipc.gitCommit).not.toHaveBeenCalled();
+      expect(container.querySelector("textarea")!.value).toBe("selected");
+    } else {
+      expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "selected", {
+        branch: "main", files: decision === "keep" ? ["README.md", "B"] : ["B"],
+        toStage: ["B"], toUnstage: decision === "keep" ? [] : ["README.md"],
+        deletions: decision === "keep" ? ["README.md"] : [],
+      });
+    }
+  });
+
   it("stages a partially staged file in full so it commits whole", async () => {
     // Same path in both groups: indexed half + further worktree edits.
     useGitStore.setState({
@@ -398,10 +432,10 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     typeCommitMessage("feat: whole file");
     await clickCommitButton();
 
-    expect(ipc.gitStage).toHaveBeenCalledWith("/repo", ["partial.ts"]);
+    expect(ipc.gitStage).not.toHaveBeenCalled();
     expect(ipc.gitUnstage).not.toHaveBeenCalled();
     expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: whole file", {
-      branch: "main", files: ["partial.ts"],
+      branch: "main", files: ["partial.ts"], toStage: ["partial.ts"], toUnstage: [], deletions: [],
     });
   });
 });

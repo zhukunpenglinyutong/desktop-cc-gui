@@ -193,10 +193,20 @@ export function messages(text: Localize) {
         "Another Git operation is in progress. Try again shortly.",
         "다른 Git 작업이 진행 중입니다. 잠시 후 다시 시도하세요.",
       ),
+      discardUnsafe: text(
+        "文件已变化或无法安全撤销。请刷新后核对。",
+        "The file changed or cannot be safely discarded. Refresh and check the changes.",
+        "파일이 변경되었거나 안전하게 되돌릴 수 없습니다. 새로 고친 후 확인하세요.",
+      ),
+      commitIndexFailed: text(
+        "提交已创建，但暂存区更新失败。请核对 Git 状态，勿重复提交。{{message}}",
+        "The commit was created, but the index update failed. Check Git status before committing again. {{message}}",
+        "커밋은 생성되었지만 인덱스 업데이트에 실패했습니다. 다시 커밋하기 전에 Git 상태를 확인하세요. {{message}}",
+      ),
       commitUnstageConfirm: text(
-        "提交所选变更前，需要先将 {{count}} 个已暂存但未勾选的文件移出暂存区（改动本身不会丢失）。继续提交吗？",
-        "Committing the selected files will first unstage {{count}} staged file(s) that are not selected (their changes stay in the worktree). Continue?",
-        "선택한 파일을 커밋하려면 먼저 선택하지 않은 스테이징된 파일 {{count}}개의 스테이징을 해제합니다 (변경 사항은 워크트리에 유지됩니다). 계속할까요?",
+        "提交所选变更会取消暂存 {{count}} 个未勾选的文件，工作区文件保持原样。继续提交吗？",
+        "Committing your selection will unstage {{count}} unselected file(s) without changing the working tree. Continue?",
+        "선택 항목을 커밋하면 선택하지 않은 파일 {{count}}개의 스테이징이 해제됩니다. 작업 폴더의 파일은 변경되지 않습니다. 계속할까요?",
       ),
       stageAll: text("全部暂存", "Stage all", "모두 스테이징"),
       unstageAll: text("全部取消暂存", "Unstage all", "모두 스테이징 해제"),

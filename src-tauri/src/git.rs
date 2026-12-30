@@ -36,6 +36,7 @@ pub struct GitFileEntry {
     pub additions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<usize>,
+    pub discardable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -54,10 +55,17 @@ pub struct GitStatus {
 }
 
 /// The changes panel's reviewed commit scope. Older clients omit it.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GitCommitExpectation {
     pub branch: String,
     pub files: Vec<String>,
+    #[serde(default)]
+    pub to_stage: Vec<String>,
+    #[serde(default)]
+    pub to_unstage: Vec<String>,
+    /// Older clients reviewed paths only. An explicit empty list permits no deletion.
+    pub deletions: Option<Vec<String>>,
 }
 
 /// Compact status for a directory that is itself a Git worktree root,

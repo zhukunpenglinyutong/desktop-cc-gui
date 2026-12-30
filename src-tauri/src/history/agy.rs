@@ -48,7 +48,7 @@ pub(super) fn read_agy_session(
         None if strict => return Err("export_incomplete".into()),
         None => Vec::new(),
     };
-    let mut turns = load_user_turns(id.as_deref());
+    let mut turns = load_user_turns(id.as_deref(), strict);
     let user_count = steps.iter().filter(|(kind, _)| *kind == STEP_USER).count();
     // 日志缺轮时无法按下标对应，直接用每轮自己的 STEP_USER。
     if strict && turns.len() > user_count {
@@ -189,7 +189,7 @@ fn conversation_id(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-fn load_user_turns(conversation_id: Option<&str>) -> Vec<UserTurn> {
+fn load_user_turns(conversation_id: Option<&str>, preserve_indent: bool) -> Vec<UserTurn> {
     let Some(id) = conversation_id else {
         return Vec::new();
     };
@@ -208,8 +208,14 @@ fn load_user_turns(conversation_id: Option<&str>) -> Vec<UserTurn> {
         let Some(display) = row
             .display
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                if preserve_indent {
+                    s.trim_end()
+                } else {
+                    s.trim()
+                }
+            })
             .map(str::to_string)
         else {
             continue;

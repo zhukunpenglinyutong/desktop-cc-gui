@@ -12,11 +12,13 @@ case "$*" in
 esac
 read -r init
 echo '{"id":1,"result":{}}'
+read -r config
+echo '{"id":2,"result":{"config":{"model_provider":null}}}'
 read -r resume
-echo '{"id":2,"result":{"thread":{"id":"remote-thread"},"model":"gpt-5.5","sandbox":{"type":"readOnly"},"approvalPolicy":"never"}}'
+echo '{"id":3,"result":{"modelProvider":"openai","thread":{"id":"remote-thread"},"model":"gpt-5.5","sandbox":{"type":"readOnly"},"approvalPolicy":"never"}}'
 read -r turn
-printf '%s\n' "$init" "$resume" "$turn" > "$HOME/requests"
-echo '{"id":3,"result":{"turn":{"id":"turn"}}}'
+printf '%s\n' "$init" "$config" "$resume" "$turn" > "$HOME/requests"
+echo '{"id":4,"result":{"turn":{"id":"turn"}}}'
 echo '{"method":"turn/completed","params":{"threadId":"remote-thread","turn":{"id":"turn","status":"completed"}}}'
 "#;
 
@@ -97,15 +99,17 @@ async fn codex_wsl_manual_resume_sets_fast_on_the_remote_turn() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(frames[0]["method"], "initialize");
-    assert_eq!(frames[1]["method"], "thread/resume");
-    let resume = &frames[1]["params"];
+    assert_eq!(frames[1]["method"], "config/read");
+    assert_eq!(frames[1]["params"]["cwd"], ".");
+    assert_eq!(frames[2]["method"], "thread/resume");
+    let resume = &frames[2]["params"];
     assert_eq!(resume["threadId"], "remote-thread");
     assert_eq!(resume["cwd"], ".");
     assert_eq!(resume["sandbox"], "read-only");
     assert_eq!(resume["approvalPolicy"], "never");
     assert!(resume.get("serviceTier").is_none());
-    assert_eq!(frames[2]["method"], "turn/start");
-    let turn = &frames[2]["params"];
+    assert_eq!(frames[3]["method"], "turn/start");
+    let turn = &frames[3]["params"];
     assert_eq!(turn["threadId"], "remote-thread");
     assert_eq!(turn["serviceTier"], "priority");
     assert_eq!(turn["input"][0]["text"], "resume remotely");

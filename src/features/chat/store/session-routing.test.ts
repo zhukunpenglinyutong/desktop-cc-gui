@@ -5,8 +5,9 @@ import { useChatStore } from "@/features/chat/store";
 import * as sessionSources from "@/features/plugins/runtime/session-source";
 import { EMPTY_SESSION, routeRun, runRouting } from "./stream";
 import { scheduleIncompleteHistoryReload } from "./engine-lifecycle";
-import { handleEngineEvents, settleOrphanedRuns } from "./engine-events";
+import { handleEngineEvents, settleOrphanedRuns, upsertSessionMetaInto } from "./engine-events";
 import { listenComputerUseEscape, listenEngineEvents } from "@/lib/events";
+import { composerSourceChanged } from "./session-utils";
 
 vi.mock("@/lib/platform", async (original) => ({
   ...(await original<typeof import("@/lib/platform")>()),
@@ -231,6 +232,122 @@ const other = { ...meta, workspacePath: "/other", filePath: "/local/chat" };
 const remotePage = {
   messages: [{ role: "user", seq: 1, ts: null, text: "remote" }], nextBefore: null, subagentHistory: [],
 };
+
+it.each(["claude", "codex"])("binds a new %s session to its first remote transcript exactly once", async engine => {
+  const pending = { ...tab, engine, sessionId: null };
+  const row = { ...remote, engine };
+  const key = engine + "/r1";
+  set({ active: pending, activeEngine: engine, openTabs: [pending], engines: [] });
+  const source = vi.spyOn(sessionSources, "listExternalSessionMetas");
+  try {
+    const event = { runId: "new-" + engine, engine, sessionId: row.sessionId };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: event.runId, sessionId: null });
+    await get().send("first", []);
+    get().queueMessage("second", ["attachment.png"]);
+    handleEngineEvents([
+      { ...event, seq: 1, kind: "session", data: row.sessionId },
+      { ...event, seq: 2, kind: "done", data: {} },
+    ], { ...engineDeps(), upsertSessionMeta: candidate => upsertSessionMetaInto(set, candidate) });
+    get().setDraft(key, "draft");
+    const old = get().bySession[key];
+    source.mockResolvedValueOnce([row]);
+    await get().refreshSessions();
+    expect(composerSourceChanged(get(), get().active!)).toBe(false);
+    expect(get().bySession[key].messages).toBe(old.messages);
+    expect(await get().sendQueuedNow(old.queue[0].id, key)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(get().bySession[key].queue).toEqual([]);
+    source.mockResolvedValueOnce([{ ...row, remotePath: "/different" }]);
+    await get().refreshSessions();
+    expect(composerSourceChanged(get(), get().active!)).toBe(true);
+    expect(get().drafts[key]).toBe("draft");
+    expect(get().bySession[key].historySource?.remotePath).toBe(row.remotePath);
+  } finally {
+    source.mockRestore();
+  }
+});
+
+it("binds the first scan even when it beats the launch acknowledgement", async () => {
+  const pending = { ...tab, sessionId: null };
+  set({ active: pending, openTabs: [pending] });
+  const launch = Promise.withResolvers<{ runId: string; sessionId: string }>();
+  vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+  const sending = get().send("first", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+  const source = vi.spyOn(sessionSources, "listExternalSessionMetas").mockResolvedValueOnce([remote]);
+  try {
+    await get().refreshSessions();
+    launch.resolve({ runId: "race", sessionId: tab.sessionId });
+    await sending;
+    expect(get().bySession[shared].historySource?.remotePath).toBe(remote.remotePath);
+    expect(composerSourceChanged(get(), tab)).toBe(false);
+  } finally {
+    source.mockRestore();
+  }
+});
+
+it.each(["other workspace", "new registration", "conflicting paths", "existing local"])(
+  "keeps the queue and draft on an unverified first remote route (%s)", async mode => {
+    const prior = mode === "existing local" ? { workspacePath: WS } : { workspacePath: WS, pendingWorkspaceId: "ws" };
+    set({ bySession: { [shared]: { ...EMPTY_SESSION, historySource: prior } } });
+    if (mode === "new registration") set({ workspaces: [{ ...get().workspaces[0], id: "replaced" }] });
+    get().setDraft(shared, "private draft");
+    get().queueMessage("private queue", []);
+    const queue = get().bySession[shared].queue;
+    const source = vi.spyOn(sessionSources, "listExternalSessionMetas");
+    try {
+      source.mockResolvedValueOnce([mode === "conflicting paths"
+        ? { ...remote, remotePath: undefined, remotePathConflict: true } : remote]);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce(mode === "other workspace" ? [other] : []);
+      await get().refreshSessions();
+      expect(composerSourceChanged(get(), tab)).toBe(true);
+      expect(await get().sendQueuedNow(queue[0].id, shared)).toBe(false);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(get().drafts[shared]).toBe("private draft");
+      expect(get().bySession[shared].queue).toBe(queue);
+      expect(get().bySession[shared].historySource).toBe(prior);
+    } finally {
+      source.mockRestore();
+    }
+  },
+);
+
+it("follows only the local Codex rollout's compression changes, keeping the same messages and draft", async () => {
+  const filePath = "/history/rollout-r1.jsonl";
+  const plain = { ...meta, filePath };
+  const packed = { ...meta, filePath: filePath + ".zst" };
+  set({ sessions: [packed] });
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  await get().send("resume", []);
+  handleEngineEvents([{ ...tab, runId: "run-1", seq: 1, kind: "done", data: {} }], engineDeps());
+  get().setDraft(shared, "next");
+  const messages = get().bySession[shared].messages;
+  for (const row of [plain, packed, plain]) {
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([row]);
+    await get().refreshSessions();
+    expect(get().bySession[shared].historySource?.filePath).toBe(row.filePath);
+    expect(get().bySession[shared].messages).toBe(messages);
+    expect(composerSourceChanged(get(), tab)).toBe(false);
+  }
+  await get().send("next", []);
+  expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...packed, filePath: "/other/rollout-r1.jsonl.zst" }]);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(true);
+  expect(get().bySession[shared].historySource?.filePath).toBe(filePath);
+});
+
+it("pins the first local scan of a placeholder and refuses later path rewrites", async () => {
+  set({ sessions: [meta], bySession: { [shared]: { ...EMPTY_SESSION, historySource: meta } } });
+  const original = { ...meta, filePath: "/first.jsonl" };
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([original])
+    .mockResolvedValueOnce([{ ...meta, filePath: "/other.jsonl" }]);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(false);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(true);
+  expect(get().bySession[shared].historySource?.filePath).toBe(original.filePath);
+});
 
 it("claims a first remote refresh before activating it and keeps the forced response", async () => {
   set({ active: null, openTabs: [], sessions: [remote] });

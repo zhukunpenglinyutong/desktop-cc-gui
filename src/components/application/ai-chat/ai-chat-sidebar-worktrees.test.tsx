@@ -156,7 +156,7 @@ it("待添加的分离 HEAD 可直接右键删除，确认后只移除所选目�
   const pending = Promise.withResolvers<{ orphanDirectory: boolean; branchDeleted: boolean }>();
   remove.mockReturnValueOnce(pending.promise);
   await act(async () => dialogButton("worktree.deleteSubmit").click());
-  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", null, false, "reviewed"));
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", null, false, "reviewed", true));
   expect(row.disabled).toBe(true);
   // A list started by re-opening the group before deletion can arrive last.
   const stale = Promise.withResolvers<WorktreeInfo[]>();
@@ -186,7 +186,7 @@ it("外部 Worktree 取消不改登记，删除失败可重试且默认保留本
   remove.mockRejectedValueOnce("WORKTREE_CHANGED");
   await act(async () => dialogButton("worktree.deleteSubmit").click());
   await vi.waitFor(() => expect(useChatStore.getState().actionError).toBeTruthy());
-  expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", "feature/pr", false, "reviewed");
+  expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", "feature/pr", false, "reviewed", true);
   expect(row.isConnected).toBe(true);
   expect(row.disabled).toBe(false);
   await rightClick(row);
@@ -208,13 +208,14 @@ it("外部 Worktree 已锁定时右键说明原因，不能发起删除", async 
   expect(add).not.toHaveBeenCalled();
 });
 
-it.each(["unsaved", "changed", "failed"])("外部 Worktree 预检不通过时既不能删除也没有登记可移除 (%s)", async mode => {
+it.each(["unsaved", "changed", "failed", "registered"])("外部 Worktree 预检不通过时既不能删除也没有登记可移除 (%s)", async mode => {
   const entry = checkout("/trees/pr", null);
   const { item, list, main, status, remove, unregister } = await openExternalMenu(entry);
   if (mode === "failed") status.mockRejectedValueOnce("offline");
   else {
     const head = mode === "changed" ? "other" : entry.head;
-    list.mockResolvedValueOnce([main, { ...entry, head }]);
+    const registeredPaths = mode === "registered" ? ["/alias/pr"] : undefined;
+    list.mockResolvedValueOnce([main, { ...entry, head, registeredPaths }]);
     status.mockResolvedValueOnce({ branch: "HEAD", head, headSaved: mode !== "unsaved",
       revision: "v", staged: [], unstaged: [], untracked: [] });
   }
@@ -624,3 +625,25 @@ function worktreeDisclosure(): HTMLElement {
   if (!region) throw new Error("no worktree group disclosure");
   return region;
 }
+
+it("Git 返回真实路径时仍使用原工作区登记，不重复显示待添加操作", async () => {
+  useChatStore.setState({ workspaces: [{ id: "other", path: "/alias/archived" }] as Workspace[] });
+  vi.spyOn(ipc, "gitWorktreeList").mockResolvedValue([
+    checkout("/real/app", "main", { isMain: true, registeredPaths: ["/alias/app"] }),
+    checkout("/real/feature", "actual", { registeredPaths: ["/alias/feature"] }),
+    checkout("/real/archived", "hidden", { registeredPaths: ["/alias/archived"] }),
+    checkout("/real/new", "new-branch"),
+  ]);
+  await render([{ ...repo("app", true), path: "/alias/app", worktrees: [{
+    ...repo("wt", true), label: "original", originalLabel: "feature", path: "/alias/feature",
+    worktree: { branch: "old" }, threads: [{ label: "my chat", time: "" }],
+  }] }]);
+  expect(rowFor("worktree.groupLabel").textContent).toContain(" 2");
+  expect(rowFor("original").title).toContain("actual");
+  expect(node.textContent).toContain("my chat");
+  expect(node.textContent).toContain("new-branch");
+  expect(node.textContent).not.toContain("hidden");
+  expect(node.querySelector('button[aria-label*="worktree.addExistingHint"][title*="/real/feature"]')).toBeNull();
+  await act(async () => useChatStore.setState({ workspaces: [] }));
+  expect(node.textContent).toContain("hidden");
+});

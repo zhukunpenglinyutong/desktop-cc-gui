@@ -13,7 +13,8 @@ async fn deletion_checks_the_reviewed_revision_and_requires_consent_to_discard_c
     let inspect =
         || git_worktree_removal_status(args.repo_path.clone(), args.worktree_path.clone());
     let remove = |review| {
-        git_worktree_remove(
+        remove_worktree(
+            None,
             args.repo_path.clone(),
             args.worktree_path.clone(),
             Some("review".into()),
@@ -100,7 +101,8 @@ async fn detached_commit_must_have_a_durable_ref_before_removal() {
     assert!(target.join("saved.txt").exists());
     repo.branch("saved", &repo.find_commit(oid).unwrap(), false)
         .unwrap();
-    assert!(git_worktree_remove(
+    assert!(remove_worktree(
+        None,
         root.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
         None,
@@ -136,7 +138,8 @@ async fn lost_registration_cannot_authorize_recursive_deletion() {
     }
 
     std::fs::write(target.join("untracked"), "local").unwrap();
-    let result = git_worktree_remove(
+    let result = remove_worktree(
+        None,
         repo_dir.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
         Some("orphan-branch".to_string()),
@@ -153,7 +156,8 @@ async fn lost_registration_cannot_authorize_recursive_deletion() {
 }
 
 async fn remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRemoveResult, String> {
-    git_worktree_remove(
+    remove_worktree(
+        None,
         repo_dir.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
         None,
@@ -336,7 +340,8 @@ async fn relative_worktree_path_is_rejected() {
     std::fs::create_dir_all(&repo_dir).unwrap();
     init_repo(&repo_dir);
 
-    let err = git_worktree_remove(
+    let err = remove_worktree(
+        None,
         repo_dir.to_string_lossy().into_owned(),
         "some/relative/dir".to_string(),
         None,
@@ -346,4 +351,45 @@ async fn relative_worktree_path_is_rejected() {
     .await
     .unwrap_err();
     assert!(err.contains("absolute"), "{err}");
+}
+
+#[tokio::test]
+async fn merge_check_follows_reachability_from_base_and_never_force_deletes() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    let repo = init_repo(&root);
+    let target = scratch.join("feature");
+    let args = create_args(&root, "feature", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let merged = |branch: &str, base: &str| {
+        git_branch_merged(args.repo_path.clone(), branch.to_owned(), base.to_owned())
+    };
+    assert!(merged("feature", "master").await.unwrap());
+    let tip = commit_file(
+        &git2::Repository::open(&target).unwrap(),
+        &target,
+        "file",
+        "only here",
+    );
+    assert!(!merged("feature", "master").await.unwrap());
+    assert!(merged("master", "feature").await.unwrap());
+    assert!(merged("feature", "missing").await.is_err());
+    commit_file(&repo, &root, "other", "diverged");
+    assert!(!merged("feature", "master").await.unwrap());
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        Some(args.branch),
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(!target.exists());
+    assert!(!result.branch_deleted);
+    assert!(result.branch_kept_reason.is_some());
+    assert_eq!(repo.refname_to_id("refs/heads/feature").unwrap(), tip);
 }

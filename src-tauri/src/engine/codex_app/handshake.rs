@@ -215,18 +215,16 @@ impl Handshake<'_> {
             };
 
         let (method, params) = thread_params(req, manual);
-        let channel = req.provider_id.as_deref().filter(|id| {
-            req.session_id.is_some() && !id.trim().is_empty() && !codex_read_only::requested(req)
-        });
-        let target = match channel {
-            Some(id) => self
-                .resume_provider(req, deadline)
-                .await?
-                .map(|provider| (id, provider)),
-            None => None,
+        // An omitted GUI channel selects the engine's current channel. The
+        // running process is authoritative for both implicit and explicit
+        // choices, including overrides and WSL's own configuration.
+        let target = if req.session_id.is_some() && !codex_read_only::requested(req) {
+            self.resume_provider(req, deadline).await?
+        } else {
+            None
         };
         let reply = self.required_reply(method, params, deadline).await;
-        if let Some((channel, selected)) = target {
+        if let Some(selected) = target {
             // Codex pins the provider on resume. It may reject a missing
             // provider or succeed on the old one if both remain configured.
             // Stop before submitting any input, compact or plan decision.
@@ -244,6 +242,14 @@ impl Handshake<'_> {
                 Err(error) => error.strip_prefix(PROVIDER_MISSING),
             };
             if let Some(required) = required.filter(|provider| *provider != selected) {
+                // Only a known GUI channel can be offered as a fork target.
+                let Some(channel) = req
+                    .provider_id
+                    .as_deref()
+                    .filter(|id| !id.trim().is_empty())
+                else {
+                    return Err(reply.err().unwrap_or_else(|| PROVIDER_CHECK_FAILED.into()));
+                };
                 let payload = json!({
                     "requiredProvider": required,
                     "modelProvider": selected,

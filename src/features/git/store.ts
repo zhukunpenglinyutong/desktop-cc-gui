@@ -155,8 +155,8 @@ function createWriters(
     action: () => Promise<Result>,
     committing = false,
   ) => {
-    // Keep the selected commit's unstage → stage → commit sequence exclusive
-    // within this window. Regular writes still queue on the native repo gate.
+    // Keep the selected commit exclusive within this window. Its index
+    // changes and final validation run together under the native repo gate.
     const active = writes.get(workspacePath);
     if (active?.committing || (committing && (active || inflight.has(workspacePath)))) {
       throw new Error("GIT_WRITE_BUSY");
@@ -198,13 +198,7 @@ function createWriters(
     discard: (workspacePath, files) =>
       runMutation(workspacePath, () => ipc.gitDiscard(workspacePath, files)),
     commit: (workspacePath, message, plan) =>
-      runMutation(workspacePath, async () => {
-        if (!plan) return ipc.gitCommit(workspacePath, message);
-        const { toUnstage, toStage, files, branch } = plan;
-        if (toUnstage.length) await ipc.gitUnstage(workspacePath, toUnstage);
-        if (toStage.length) await ipc.gitStage(workspacePath, toStage);
-        return ipc.gitCommit(workspacePath, message, { files, branch });
-      }, true),
+      runMutation(workspacePath, () => ipc.gitCommit(workspacePath, message, plan), true),
     push: (workspacePath) =>
       runMutation(workspacePath, () => ipc.gitPush(workspacePath)),
     pull: (workspacePath) =>
