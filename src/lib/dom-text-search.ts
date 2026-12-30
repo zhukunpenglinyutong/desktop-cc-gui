@@ -86,18 +86,21 @@ function createMatcher(query: string, options: TextSearchOptions): TextMatcher |
   const literal = options.caseSensitive ? needle : needle.toLowerCase();
   return {
     exec(text) {
-      const folded = options.caseSensitive ? { haystack: text, map: null } : foldCase(text);
-      const { haystack, map } = folded;
+      const haystack = options.caseSensitive ? text : text.toLowerCase();
+      const locate = haystack.length === text.length ? null : createSourceLocator(text);
       const matches: TextMatchRange[] = [];
       let from = 0;
       for (;;) {
         const at = haystack.indexOf(literal, from);
         if (at === -1) break;
         from = at + literal.length;
-        const start = map ? map.start[at] : at;
-        const end = map ? map.end[from - 1] : from;
+        const start = locate ? locate(at).start : at;
+        const last = locate?.(from - 1);
+        const end = last?.end ?? from;
         if (!options.wholeWord || isWholeWord(text, start, end)) {
           matches.push({ start, end });
+          // A hit ending on the i of lower-cased İ also consumes its dot.
+          if (last) from = last.foldedEnd;
         }
       }
       return matches;
@@ -105,30 +108,21 @@ function createMatcher(query: string, options: TextSearchOptions): TextMatcher |
   };
 }
 
-interface CaseFoldMap {
-  /** For each code unit of the folded text, where its character starts in the source. */
-  start: number[];
-  /** For each code unit of the folded text, where its character ends in the source. */
-  end: number[];
-}
-
-/** Lower-cases `text` for a case-insensitive search. A few characters grow
- *  when lower-cased ("İ" becomes "i" plus a combining dot), which shifts every
- *  later offset, so in that case also map folded offsets back to `text`. */
-function foldCase(text: string): { haystack: string; map: CaseFoldMap | null } {
-  const haystack = text.toLowerCase();
-  if (haystack.length === text.length) return { haystack, map: null };
-  const map: CaseFoldMap = { start: [], end: [] };
-  let source = 0;
-  for (const char of text) {
-    const next = source + char.length;
-    for (let i = char.toLowerCase().length; i > 0; i -= 1) {
-      map.start.push(source);
-      map.end.push(next);
+/** Locate the source character containing a UTF-16 offset in the lower-cased
+ * copy. Match offsets arrive in order, so only scan as far as the last hit. */
+function createSourceLocator(text: string) {
+  let start = 0;
+  let end = 0;
+  let foldedEnd = 0;
+  return (offset: number) => {
+    while (foldedEnd <= offset && end < text.length) {
+      start = end;
+      const char = codePointAt(text, start);
+      end += char.length;
+      foldedEnd += char.toLowerCase().length;
     }
-    source = next;
-  }
-  return { haystack, map };
+    return { start, end, foldedEnd };
+  };
 }
 
 /** Matches of `query` in a plain string, using the same options as the DOM

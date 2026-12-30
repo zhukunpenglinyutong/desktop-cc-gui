@@ -7,10 +7,31 @@ function matched(text: string, query: string, options = {}) {
 
 describe("case-insensitive literal search", () => {
   it("keeps offsets on the source text after a character that grows when lower-cased", () => {
-    // "İ".toLowerCase() is two code units, so offsets into the lower-cased
-    // copy used to land one character early for every "İ" before a match.
+    // Using offsets from the lower-cased copy shifted each match one UTF-16
+    // code unit too far to the right for every preceding "İ".
     expect(matched("İstanbul office, then the office again", "office")).toEqual(["office", "office"]);
-    expect(matched("İzmir İstanbul", "i̇stanbul")).toEqual(["İstanbul"]);
+    expect(matched("İzmir İstanbul", "i\u0307stanbul")).toEqual(["İstanbul"]);
+  });
+
+  it("never counts the same source character in two matches", () => {
+    // Each hit starts on one letter's combining dot and ends on the next i.
+    expect(findStringMatches("İİİ", "\u0307i")).toEqual([{ start: 0, end: 2 }]);
+    expect(findStringMatches("İİİİ", "\u0307i")).toEqual([
+      { start: 0, end: 2 },
+      { start: 2, end: 4 },
+    ]);
+    expect(findStringMatches("İ İ İ", "\u0307 i", { wholeWord: true })).toEqual([
+      { start: 0, end: 3 },
+    ]);
+  });
+
+  it("maps either part of an expanded letter to the whole source character", () => {
+    for (const query of ["i", "\u0307", "İ"]) {
+      expect(findStringMatches("İ🙂İ", query)).toEqual([
+        { start: 0, end: 1 },
+        { start: 3, end: 4 },
+      ]);
+    }
   });
 
   it("checks whole words on the source text", () => {
@@ -21,7 +42,12 @@ describe("case-insensitive literal search", () => {
     const root = document.createElement("div");
     root.textContent = "İstanbul office";
     const [match] = findTextMatches(root, "Office");
-    expect(match.node.nodeValue?.slice(match.start, match.end)).toBe("office");
+    expect(match.node).toBe(root.firstChild);
+    expect([match.start, match.end]).toEqual([9, 15]);
+    const range = document.createRange();
+    range.setStart(match.node, match.start);
+    range.setEnd(match.node, match.end);
+    expect(range.toString()).toBe("office");
   });
 
   it("leaves ordinary text unchanged", () => {
