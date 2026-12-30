@@ -707,3 +707,104 @@ fn late_codebuddy_writer_cannot_take_a_retried_launch() {
     assert!(registry.activate_codebuddy("same", "session", &current, &parked));
     assert_eq!(registry.get("same").unwrap().pid, 61);
 }
+
+#[tokio::test]
+async fn claude_sparse_run_revokes_queued_read_and_stop_before_the_first_byte() {
+    use super::super::{claude::ClaudeEngine, control_claude_task_in_registry, Engine};
+    use std::future::Future;
+    use tokio::io::AsyncBufReadExt;
+
+    let run = "claude-sparse-pipe";
+    let registry = ProcessRegistry::default();
+    // Echo each NDJSON frame so a stale or partial write is observable.
+    let mut command = if cfg!(windows) {
+        // Windows more adds its own output at EOF. Use the same Node
+        // runtime as the send-path fixture for a byte-for-byte echo.
+        let mut echo = tokio::process::Command::new("node");
+        echo.args(["-e", "process.stdin.pipe(process.stdout)"]);
+        echo
+    } else {
+        tokio::process::Command::new("cat")
+    };
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut entry = stub_entry(run, child.id().unwrap());
+    let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+    entry.stdin = Some(stdin.clone());
+    activity::begin(run, "claude", entry.pid);
+    registry.insert(run.into(), entry);
+    registry.rekey(run, "session".into());
+    let engine = ClaudeEngine::new();
+    let feed = |frame: Value| {
+        let mut events = Vec::new();
+        engine.parse_line(&frame.to_string(), &mut events);
+        for event in &events {
+            activity::observe(run, "claude", event);
+        }
+    };
+    let control = |stop, task_run, call| {
+        control_claude_task_in_registry(&registry, "session", "task1", task_run, stop, Some(call))
+    };
+    feed(
+        serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1",
+        "tool_use_id":"callA","is_backgrounded":true}),
+    );
+    let guard = stdin.lock().await;
+    let mut read = Box::pin(control(false, None, "callA"));
+    let mut stop = Box::pin(control(true, None, "callA"));
+    std::future::poll_fn(|cx| {
+        assert!(read.as_mut().poll(cx).is_pending());
+        assert!(stop.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(registry.1.lock().unwrap().len(), 2);
+    feed(
+        serde_json::json!({"type":"system","subtype":"background_tasks_changed",
+        "tasks":[{"task_id":"task1","run_id":"runB"}]}),
+    );
+    drop(guard);
+    let (read, stop) = tokio::join!(read, stop);
+    for result in [read, stop] {
+        assert_eq!(result.unwrap_err(), "The CLI task has ended");
+    }
+    assert!(registry.1.lock().unwrap().is_empty());
+    assert!(activity::claude_task_owner(run, "task1").is_none());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), lines.next_line())
+            .await
+            .is_err()
+    );
+
+    feed(
+        serde_json::json!({"type":"system","subtype":"task_started","task_id":"task1",
+        "run_id":"runB","tool_use_id":"callB","is_backgrounded":true}),
+    );
+    for (stop, subtype) in [(false, "get_task_output"), (true, "stop_task")] {
+        let mut request = Box::pin(control(stop, Some("runB"), "callB"));
+        let line = tokio::select! {
+            result = &mut request => panic!("missing frame: {result:?}"),
+            line = lines.next_line() => line.unwrap().unwrap(),
+        };
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            frame["request"],
+            serde_json::json!({"subtype":subtype,"task_id":"task1"})
+        );
+        assert!(registry.resolve_pending_rpc_reply(
+            run,
+            frame["request_id"].as_str().unwrap(),
+            Ok(Value::Null)
+        ));
+        assert_eq!(request.await.unwrap(), Value::Null);
+    }
+    stdin.lock().await.take();
+    assert!(lines.next_line().await.unwrap().is_none());
+    assert!(child.wait().await.unwrap().success());
+    activity::end(run);
+}

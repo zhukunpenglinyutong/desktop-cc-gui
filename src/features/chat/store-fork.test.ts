@@ -1,11 +1,10 @@
-import { settledRuns } from "./store/engine-events";
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
 import { clearSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
 import { useChatStore } from "./store";
-import { handleEngineEvents } from "./store/engine-events";
+import { handleEngineEvents, settledRuns } from "./store/engine-events";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";

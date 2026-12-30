@@ -63,6 +63,28 @@ describe("Codex command identity", () => {
 });
 
 describe("Codex command lifecycle", () => {
+  it("projects the same exits from 100-row previews and the full 500-row Codex history page", () => {
+    const exits = [0, 2];
+    const commands = exits.map((exit, i) => ({
+      ...tool("exec_command", { cmd: "pnpm dev" }), seq: i + 1, toolCallId: "server-" + i,
+      result: "Wall time: 1 seconds\nProcess exited with code " + exit + "\nOutput:\n" + "x".repeat(1500),
+    }));
+    const reads = Array.from({ length: 110 }, (_, i) => ({ ...tool("Read", { path: "file" }, "ok"), seq: i + 3 }));
+    // The history reader carries the header's numeric exit alongside the truncated log.
+    const previews = commands.map((row, i) => ({
+      ...row, result: { exitCode: exits[i], aggregatedOutput: row.result.slice(0, 1024), outputTruncated: true },
+    }));
+    const small = deriveSessionRunGraph(reads.slice(-100), previews, false, "codex");
+    const full = deriveSessionRunGraph([...commands, ...reads].slice(-500), [], false, "codex");
+    const project = (graph: typeof small) => graph.backgroundTasks.map(task => [task.toolCallId, task.state]);
+    expect(project(small)).toEqual(project(full));
+    expect(project(full)).toEqual([["server-0", "complete"], ["server-1", "failed"]]);
+    for (const graph of [small, full]) {
+      expect(graph.activeCount).toBe(0);
+      expect(graph.completedCount).toBe(1);
+    }
+  });
+
   it("drops interrupted services from the pinned list and never counts them as completed", () => {
     for (const row of forms("pnpm dev")) {
       const command = { ...row, result: { aggregatedOutput: "ready", status: "running", partialResult: true } };

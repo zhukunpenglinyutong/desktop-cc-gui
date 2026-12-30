@@ -31,6 +31,18 @@ function taskBinding(node: SwimlaneSelection) {
   return node.lane === "subagent" ? node.agent : node.lane === "background" ? node.task : undefined;
 }
 
+function taskSampleOwner(target: ActiveSession, node: SwimlaneSelection) {
+  const binding = taskBinding(node);
+  return JSON.stringify([
+    target.engine,
+    target.sessionId,
+    target.workspacePath,
+    node.key,
+    binding?.nativeTaskId,
+    binding?.toolCallId,
+  ]);
+}
+
 export function SwimlaneInspectorFrame({ children, inspector, onClose, suspended = false }: {
   children: ReactNode;
   inspector?: InspectorProps;
@@ -107,17 +119,36 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
 }) {
   const { t } = useTranslation();
   const sessionStreaming = useChatStore((s) => s.bySession[sessionKey(target.engine, target.sessionId, target.workspacePath)]?.streaming);
-  const [liveOutput, setLiveOutput] = useState<string>();
   const [liveOutputUnavailable, setLiveOutputUnavailable] = useState(false);
   const present = useIsPresent();
   const { nativeTaskId, nativeTaskRunId, nativeTaskRunAmbiguous, toolCallId } = taskBinding(node) ?? {};
   const canStopTask = !!nativeTaskId && !!toolCallId && !nativeTaskRunAmbiguous;
   const task = present && node.lane === "background" ? node.task : undefined;
   const history = useTaskHistoryOutput(target, task);
+  const sampleOwner = taskSampleOwner(target, node);
+  const [sample, setSample] = useState<{ owner: string; runId?: string; output: string }>();
+  const taskOutput = node.lane === "background" ? node.task.output : undefined;
+  const [observedTaskOutput, setObservedTaskOutput] = useState<{ owner: string; value?: string; changed: boolean }>();
   const liveTask = task?.state === "active" && canStopTask ? nativeTaskId : undefined;
+
+  useEffect(() => {
+    setSample((current) => current?.owner === sampleOwner ? current : undefined);
+    setLiveOutputUnavailable(false);
+  }, [sampleOwner]);
+
+  useEffect(() => {
+    setObservedTaskOutput((current) => ({
+      owner: sampleOwner,
+      value: taskOutput,
+      changed: current?.owner === sampleOwner && current.value !== taskOutput,
+    }));
+  }, [sampleOwner, taskOutput]);
+
   useEffect(() => {
     if (!liveTask || !toolCallId || target.engine !== "claude" || !target.sessionId) return;
     const session = target.sessionId;
+    const owner = sampleOwner;
+    const runId = nativeTaskRunId;
     let cancelled = false;
     let consecutiveFailures = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -125,7 +156,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
       try {
         const response = await ipc.controlClaudeTask(session, liveTask, false, nativeTaskRunId, toolCallId);
         if (cancelled) return;
-        if (response?.output !== undefined) setLiveOutput(response.output);
+        if (response?.output) setSample({ owner, runId, output: response.output });
         consecutiveFailures = 0;
         setLiveOutputUnavailable(false);
       } catch {
@@ -136,7 +167,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
     };
     void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [liveTask, nativeTaskRunId, toolCallId, target.engine, target.sessionId]);
+  }, [liveTask, nativeTaskRunId, sampleOwner, toolCallId, target.engine, target.sessionId]);
 
   const bodyRef = useCallback((element: HTMLDivElement | null) => {
     if (!element) return;
@@ -153,6 +184,14 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
   const role = node.lane === "subagent" ? node.agent.subagentType : node.lane === "background" ? node.task.taskType : undefined;
   const stopKey = canStopTask ? taskControlKey(node.key, nativeTaskId, nativeTaskRunId, toolCallId) : taskControlKey(node.key);
   const feedback = stop.state?.key === stopKey ? stop.state.status : undefined;
+  const sampledOutput = sample?.owner === sampleOwner &&
+    (sample.runId === nativeTaskRunId || (sample.runId === undefined && nativeTaskRunId !== undefined))
+    ? sample.output : undefined;
+  const taskOutputChanged = observedTaskOutput?.owner === sampleOwner && observedTaskOutput.changed;
+  const authoritativeOutput = history.output !== taskOutput
+    ? history.output
+    : taskOutputChanged ? taskOutput : undefined;
+  const output = authoritativeOutput ?? sampledOutput ?? taskOutput;
   const { startedAtMs, endedAtMs } = node;
   const hasElapsed = startedAtMs !== undefined && (node.state === "active" || endedAtMs !== undefined);
 
@@ -235,7 +274,7 @@ function Inspector({ node, target, viewState, stop, onClose, onOpenChanges, onOp
           <RunToolGroup label={t("subagents.commandGroup")} defaultOpen={node.task.isPersistent && node.state === "active"} tools={[{
             ...node.task,
             label: node.title,
-            stdout: (liveTask && liveOutput) || history.output || node.task.output,
+            stdout: output,
             stderr: history.stderr ?? node.task.stderr,
           }]} />
         )}

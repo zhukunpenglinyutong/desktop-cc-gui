@@ -8,7 +8,7 @@ import { shortTaskTitle, type SessionRunGraph } from "@/features/chat/components
 import { LiveElapsed } from "@/features/chat/components/LiveElapsed";
 import { ModelBadge } from "./ModelBadge";
 import { SwimlaneStatusIcon } from "./SwimlaneStatusIcon";
-import { SwimlaneStopButton, type SwimlaneTaskStop } from "./SwimlaneTaskStop";
+import { SwimlaneStopButton, taskControlKey, type SwimlaneTaskStop } from "./SwimlaneTaskStop";
 import { phaseTitle, type SwimlaneNode, type SwimlaneViewState } from "./swimlane-node";
 
 interface LaneLink {
@@ -283,6 +283,13 @@ export const SwimlaneCanvas = memo(function SwimlaneCanvas({
   }, [hiddenSelection, viewState]);
   const edges = geometry?.topology === topology ? geometry.edges : [];
   const pinnedPersistent = graph.persistentTasks.find((task) => task.key === persistentKey) ?? graph.persistentTasks[0];
+  const pinnedStopKey = pinnedPersistent && taskControlKey(
+    pinnedPersistent.key,
+    pinnedPersistent.nativeTaskId,
+    pinnedPersistent.nativeTaskRunId,
+    pinnedPersistent.toolCallId,
+  );
+  const pinnedStopFailed = !!stop && pinnedStopKey !== undefined && stop.state?.key === pinnedStopKey && stop.state.status === "failed";
   const selectNode = useCallback((key: string | null) => {
     onSelectKey(selected?.key === key ? null : key);
   }, [onSelectKey, selected?.key]);
@@ -353,9 +360,35 @@ export const SwimlaneCanvas = memo(function SwimlaneCanvas({
             {t("subagents.logsAction")}
           </button>
           {stop && selected?.key !== pinnedPersistent.key && (
-            <SwimlaneStopButton stop={stop} nodeKey={pinnedPersistent.key} nativeTaskId={pinnedPersistent.nativeTaskId}
-              nativeTaskRunId={pinnedPersistent.nativeTaskRunId} nativeTaskRunAmbiguous={pinnedPersistent.nativeTaskRunAmbiguous}
-              toolCallId={pinnedPersistent.toolCallId} />
+            <>
+              {pinnedStopFailed && (
+                <>
+                  <span role="status" className="text-caption-2-regular text-text-error-primary">
+                    {t("subagents.stopUnavailable")}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={t("subagents.stopRetry")}
+                    title={t("subagents.stopRetry")}
+                    disabled={stop.pending}
+                    onClick={() => void stop.request(
+                      pinnedPersistent.key,
+                      pinnedPersistent.nativeTaskId,
+                      pinnedPersistent.nativeTaskRunId,
+                      false,
+                      pinnedPersistent.nativeTaskRunAmbiguous,
+                      pinnedPersistent.toolCallId,
+                    )}
+                    className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-caption-2-medium text-text-error-primary underline underline-offset-2 outline-none hover:bg-background-tertiary-error focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-default disabled:opacity-50"
+                  >
+                    {t("subagents.stopRetry")}
+                  </button>
+                </>
+              )}
+              <SwimlaneStopButton stop={stop} nodeKey={pinnedPersistent.key} nativeTaskId={pinnedPersistent.nativeTaskId}
+                nativeTaskRunId={pinnedPersistent.nativeTaskRunId} nativeTaskRunAmbiguous={pinnedPersistent.nativeTaskRunAmbiguous}
+                toolCallId={pinnedPersistent.toolCallId} />
+            </>
           )}
         </div>
       )}

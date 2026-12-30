@@ -1,7 +1,7 @@
 import type { Message } from "@/lib/ipc";
 import { argText, factsOf, parseTimestampMs, runRowsOf } from "./history";
 import {
-  agentState, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, nativeTaskBinding,
+  agentState, applyTaskReceipt, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, nativeTaskBinding,
   resultIndicatesBackgroundRunning, taskControl, taskReceipt, toolHead,
 } from "./subagent-protocol";
 import {
@@ -68,10 +68,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
       const { id, runId, stop } = control;
       if (!id || runId || message.claudeStopTarget || reports.byTaskId.has(id)) continue;
       const legacy = legacyByTaskId.get(id);
-      if (legacy) {
-        const receipt = taskReceipt(message, stop, legacy.command);
-        if (receipt) Object.assign(legacy, receipt);
-      }
+      if (legacy) applyTaskReceipt(legacy, taskReceipt(message, stop, legacy.command));
       continue;
     }
 
@@ -134,7 +131,8 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
         ? { outputTruncated: true, outputSource: report.outputSource }
         : result?.outputTruncated === true && report?.output === undefined && { outputTruncated: true }),
       startedAtMs,
-      endedAtMs: state === "active" ? undefined : report ? report.endedAtMs : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs,
+      endedAtMs: state === "active" ? undefined : report ? report.endedAtMs
+        : reported ? startedAtMs : parseTimestampMs(messages[i + 1]?.ts) ?? startedAtMs,
       seq: message.seq,
     };
     tasks.push(item);

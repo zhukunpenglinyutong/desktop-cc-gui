@@ -39,7 +39,8 @@ function queueTab({ get, set }: MessagingDeps, key: string) {
 export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
   return function drainQueue(key: string, selected?: QueuedMessage, index = 0) {
     const session = deps.get().bySession[key];
-    if (!session || session.streaming || (!selected && (session.queuePaused || session.deliveryUncertain))) return false;
+    if (!session || session.streaming ||
+        (!selected && (session.interrupted || session.queuePaused || session.deliveryUncertain))) return false;
     const item = session.queue[index];
     // A removal or reorder during Stop must never turn a click into a different send.
     if (!item || (selected && item !== selected)) return false;
@@ -169,7 +170,9 @@ export function createQueueActions(
       const liveKey = get().bySession[targetKey]?.queue.includes(item) ? targetKey :
         Object.keys(get().bySession).find(k => get().bySession[k].queue.includes(item));
       if (!liveKey) return false;
-      return drainQueue(liveKey, item, get().bySession[liveKey].queue.indexOf(item));
+      const current = get().bySession[liveKey];
+      if (current.sendOwner !== session.sendOwner) return false;
+      return drainQueue(liveKey, item, current.queue.findIndex(entry => entry === item && entry.id === id));
     },
   };
 }

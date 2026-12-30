@@ -202,7 +202,9 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         compact_command =
             (row.confirmed_compact && row.role == "user").then_some((row.request_scope, seq));
         let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
-        if row.codex_tool.is_none() {
+        // A Claude status references the original tool too. It must never
+        // become the destination of that tool's subsequent result.
+        if row.role == "tool" && row.codex_tool.is_none() {
             if let Some(id) = &call_id {
                 call_rows.insert(id.clone(), messages.len());
             }

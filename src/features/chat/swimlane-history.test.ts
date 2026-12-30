@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type Message, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { useTaskHistoryOutput } from "@/features/subagents/components/use-task-history-output";
-import { deriveSessionRunGraph, type BackgroundTaskItem } from "./components/agent-task-steps";
+import { deriveMainFlowSteps, deriveSessionRunGraph, type BackgroundTaskItem } from "./components/agent-task-steps";
 import { useChatStore, type ActiveSession } from "./store";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -29,6 +29,40 @@ function page(...messages: Message[]): SessionPage {
 }
 
 describe("serialized task history", () => {
+  it("counts zero successes for a foreground Bash failure without a tool_result", () => {
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Bash", ts: null, toolCallId: "foreground", args: { command: "exit 2" } },
+      status(2, { event: "started", tool_use_id: "foreground", status: "running", is_backgrounded: false }),
+      status(3, { event: "notification", status: "failed", summary: "exit 2" }),
+      { seq: 4, role: "assistant", text: "The command failed.", ts: null },
+    ];
+    const graph = deriveSessionRunGraph(messages, [], false, "claude");
+    expect(graph.backgroundTasks).toEqual([]);
+    expect(deriveMainFlowSteps(messages, false)).toMatchObject([{ seq: 1, state: "failed" }]);
+    expect(graph.mainSteps).toMatchObject([{ seq: 1, state: "failed" }]);
+    expect(graph.phases).toMatchObject([{ state: "failed" }]);
+    expect(graph.completedCount).toBe(0);
+    expect(graph.activeCount).toBe(0);
+  });
+
+  it.each([["completed", "complete"], ["failed", "failed"], ["stopped", "stopped"]])(
+    "restores the native %s outcome from a folded Claude notification", (outcome, state) => {
+      const launch = call(1, "shell", "Command running in background with ID: reused");
+      const identity = { tool_use_id: "shell", is_backgrounded: true };
+      const start = status(2, { ...identity, event: "started", status: "running", run_id: "run" });
+      const end = status(3, { ...identity, event: "notification", status: outcome });
+      const live = deriveSessionRunGraph([launch, start, end], [], false, "claude");
+      // The serialized history may have the call and terminal envelope only.
+      const folded: SessionPage = JSON.parse(JSON.stringify(page(launch, end)));
+      const history = deriveSessionRunGraph(folded.messages, folded.subagentHistory, false, "claude");
+      for (const graph of [live, history]) {
+        expect(graph.backgroundTasks).toMatchObject([{ toolCallId: "shell", nativeTaskId: "reused", state }]);
+        expect(graph.completedCount).toBe(state === "complete" ? 1 : 0);
+        expect(graph.activeCount).toBe(0);
+      }
+    },
+  );
+
   it("keeps the same owners and states across the 100/500 cut, including a backfilled failure", () => {
     const output = "中".repeat(400);
     const first = { ...call(1, "a", output), receiptOrder: 3, result: { isError: true, aggregatedOutput: output } };

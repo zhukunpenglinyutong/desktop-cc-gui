@@ -8,6 +8,7 @@ import {
   moveSessionFlag,
   migratePendingStream,
   patchSession,
+  recordTerminal,
   routeRun,
   rememberSettledRun,
   runRouting,
@@ -224,6 +225,9 @@ export async function acceptLaunch(
         settleLaunch(result.sessionId);
         releaseRoute(requestedRunId, owner);
         if (!collision && (pendingSend.cancelled || pendingSend.retryStop)) {
+          // A legacy ACK can supply an ID we have never routed. Retire it
+          // before IPC so a trailing session event cannot open a new tab.
+          recordTerminal(result.runId, "done");
           await ipc.interruptSession(result.runId);
         }
         return false;
@@ -258,7 +262,9 @@ export async function acceptLaunch(
   if (result.sessionId && !tab.sessionId && !alreadyAdopted
       && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
     adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending);
-      } else if (!runRouting.has(result.runId) && !settled && get().bySession[launchKey]) {
+      } else if (!runRouting.has(result.runId) && !settled && (routedKey || get().bySession[launchKey])) {
+        // Archiving can drop the transcript while its live process still
+        // owns a route. Esc must follow that route to the confirmed ID.
         // The engine can announce its session id while the invoke is in
         // flight; onSession rekeys the run to the native key then, and
         // routing it back to the pre-send key would strand the live turn
@@ -273,14 +279,17 @@ export async function acceptLaunch(
         if (session?.sendOwner === owner) {
           patchSession(set, liveKey, { settledRunIds: rememberSettledRun(session, result.runId) });
         }
-        // Even an accepted pre-spawn Stop can precede child registration.
-        if (!collision) await ipc.interruptSession(result.runId);
+        // A legacy host may have registered a different transport ID.
+        if (!collision) {
+          const stopped = result.runId === requestedRunId || await ipc.interruptSession(result.runId);
+          pendingSend.retryStop?.resolve(stopped);
+        }
         return false;
       }
       if (pendingSend.retryStop && runOwner(result.runId) === owner) {
         const retry = interruptOwnedRun(result.runId, true);
         replayBufferedEngineEvents(result.runId, replayDeps);
-        await retry;
+        pendingSend.retryStop.resolve(await retry);
         return false;
       }
       replayBufferedEngineEvents(result.runId, replayDeps);

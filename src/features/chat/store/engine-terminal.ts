@@ -263,7 +263,8 @@ export function onError(
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
   const { stopRejected, continuing } = terminalOwnership(event, key, prev);
-  const owner = providerError && !continuing && !prev.interrupted
+  const interrupted = prev.interrupted && !stopRejected;
+  const owner = providerError && !continuing && !interrupted
     ? runLifecycles.get(event.runId) : undefined;
   const input = owner?.sessionId && sessionKey(owner.engine, owner.sessionId, owner.workspace.path) === key
     ? owner.codexInput : undefined;
@@ -297,11 +298,11 @@ export function onError(
           ...cur,
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
-          codexProviderConflict: providerError?.channel && !continuing && !cur.interrupted
+          codexProviderConflict: providerError?.channel && !continuing && !interrupted
             ? { message: errorMessage, channel: providerError.channel, restored } : undefined,
           deliveryUncertain: cur.deliveryUncertain || uncertain,
           resumedRunId: undefined,
-interrupted: stopRejected ? false : cur.interrupted,
+          interrupted,
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
@@ -322,7 +323,7 @@ interrupted: stopRejected ? false : cur.interrupted,
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
-  if (!prev.interrupted || stopRejected) {
+  if (!interrupted) {
     if (looksLikeDisconnection(rawError)) {
       void notices.notifyInterrupted(key, errorMessage);
     } else {

@@ -1,16 +1,69 @@
-import { runRouting } from "./store/stream";
+import { runRouting, stoppingRuns } from "./store/stream";
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type SessionMeta } from "@/lib/ipc";
+import { ipc, type Message, type SessionMeta } from "@/lib/ipc";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { deriveAgentTaskSteps } from "./components/agent-task-steps";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "./store";
 import { EMPTY_SESSION, routeRun } from "./store/stream";
 import { listenEngineEvents } from "@/lib/events";
-import { handleEngineEvents } from "./store/engine-events";
+import { handleEngineEvents, interruptingRunTerminals, rejectedStopRuns } from "./store/engine-events";
 import { registerRuntimeSwitchHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 
 describe("stop during an in-flight send", () => {
   beforeEach(resetStore);
+
+  it.each([
+    ["done", true], ["done", false], ["error", true], ["error", false],
+  ] as const)("refreshes a failed OMP job exactly once (%s before refusal: %s)", async (kind, terminalFirst) => {
+    const get = useChatStore.getState;
+    const tab = { engine: "omp", sessionId: "omp-stop", workspacePath: WS };
+    const key = "omp/omp-stop";
+    const runId = "omp-run";
+    const dispatch: Message = {
+      seq: 1, role: "tool", text: "task · Dispatching workers", ts: "2026-12-16T00:09:00Z",
+      args: { tasks: [{ name: "Worker", task: "first instruction" }] },
+    };
+    const failed: Message = {
+      seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: "2026-12-16T00:09:30Z",
+      result: { details: { jobs: [{ id: "Worker", status: "failed" }] } },
+    };
+    const original = get().refreshSubagentStatus;
+    const refresh = vi.fn(original);
+    useChatStore.setState({
+      active: tab, openTabs: [tab], activeEngine: tab.engine, refreshSubagentStatus: refresh,
+      streamingByKey: { [key]: true },
+      bySession: { [key]: { ...EMPTY_SESSION, streaming: true, messages: [dispatch] } },
+    });
+    routeRun(runId, key);
+    // The shared store fixture mocks just the IPC methods. The history
+    // filter also reads the role constant from that module.
+    Object.assign(await vi.importMock("@/lib/ipc"), { AGENT_STATUS_ROLE });
+    const page = vi.mocked(ipc.loadSessionPage);
+    page.mockClear().mockResolvedValue({ messages: [dispatch, failed], nextBefore: null, subagentHistory: [] });
+    const reply = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValue(reply.promise);
+    const terminal = { ...tab, runId, kind, seq: 2, data: kind === "error" ? "failed" : {} };
+    const emit = () => handleEngineEvents([terminal, terminal], { ...engineDeps(), refreshSubagentStatus: refresh });
+    try {
+      const stopping = get().interrupt(tab);
+      if (terminalFirst) emit();
+      reply.resolve(false);
+      expect(await stopping).toBe(false);
+      if (!terminalFirst) emit();
+      expect(refresh).toHaveBeenCalledExactlyOnceWith(key);
+      await refresh.mock.results[0].value;
+      const session = get().bySession[key];
+      expect(session.streaming).toBe(false);
+      expect(deriveAgentTaskSteps(session.messages, false, "omp").map(task => task.state)).toEqual(["failed"]);
+    } finally {
+      reply.resolve(false);
+      get().cancelSubagentStatusRefresh(key);
+      useChatStore.setState({ refreshSubagentStatus: original });
+      page.mockReset();
+    }
+  });
 
   it.each(["false", "throw"])("retains the live run and parked queue after a rejected stop (%s), then retries", async (failure) => {
     const tab = { engine: "claude", sessionId: "rejected-stop", workspacePath: WS };
@@ -34,6 +87,61 @@ describe("stop during an in-flight send", () => {
       expect(runRouting.has("stop-run")).toBe(false);
     } finally { vi.mocked(ipc.interruptSession).mockResolvedValue(true); }
   });
+
+  it.each(["rejected launch", "replacement", "removed selection", "refused retry", "retry IPC error"])(
+    "releases the original queued send on %s without sending a substitute", async reason => {
+      const get = useChatStore.getState;
+      const tab = { engine: "claude", sessionId: "cancel-retry", workspacePath: WS };
+      const key = "claude/cancel-retry";
+      const result = { runId: "confirmed-retry", sessionId: tab.sessionId };
+      useChatStore.setState({ active: tab, openTabs: [tab] });
+      const ack = Promise.withResolvers<typeof result>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
+      vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+      const first = get().send("first", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      const provisional = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      get().queueMessage("chosen", []);
+      get().queueMessage("other", []);
+      const [chosen, other] = get().bySession[key].queue;
+      const sending = get().sendQueuedNow(chosen.id, key);
+      try {
+        await vi.waitFor(() => expect(stoppingRuns.has(provisional)).toBe(false));
+        if (reason === "replacement") {
+          vi.mocked(ipc.sendMessage).mockResolvedValueOnce(result);
+          expect(await get().send("replacement", [])).toBe(true);
+        }
+        if (reason === "removed selection") get().removeQueued(chosen.id, key);
+        if (reason === "refused retry") vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
+        if (reason === "retry IPC error") vi.mocked(ipc.interruptSession).mockRejectedValueOnce(new Error("retry failed"));
+        if (reason === "rejected launch") ack.reject(new Error("launch failed"));
+        else ack.resolve(result);
+        expect(await first).toBe(false);
+        expect(await sending).toBe(false);
+        const retried = reason !== "rejected launch" && reason !== "replacement";
+        expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([
+          [tab.sessionId], [provisional], ...(retried ? [[result.runId]] : []),
+        ]);
+        expect(vi.mocked(ipc.sendMessage).mock.calls.map(([m]) => m.prompt)).toEqual(
+          reason === "replacement" ? ["first", "replacement"] : ["first"],
+        );
+        const current = get().bySession[key];
+        expect(current.queue).toEqual(reason === "removed selection" ? [other] : [chosen, other]);
+        expect(runRouting.has(provisional)).toBe(false);
+        expect(rejectedStopRuns.has(provisional)).toBe(false);
+        expect(interruptingRunTerminals.size).toBe(0);
+        expect(stoppingRuns.size).toBe(0);
+        const stillRunning = reason === "replacement" || reason === "refused retry" || reason === "retry IPC error";
+        expect(current.streaming).toBe(stillRunning);
+        expect(runRouting.has(result.runId)).toBe(stillRunning);
+        if (reason === "retry IPC error") expect(current.error).toContain("retry failed");
+        if (stillRunning) expect(await get().interrupt(tab)).toBe(true);
+      } finally {
+        ack.resolve(result);
+        await Promise.all([first, sending]);
+      }
+    },
+  );
 
   it("kills the run when Stop is pressed before sendMessage resolves", async () => {
     // Existing resumed session: the tab already carries a native id, so the

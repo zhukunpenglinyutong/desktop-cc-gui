@@ -430,17 +430,36 @@ export function taskControl(row: Message) {
   return { id, runId: argText(args.run_id) ?? argText(args.runId), stop };
 }
 
+// TaskOutput can finish or time out while the target keeps running. Only a
+// structured target status or numeric exit says anything about the task.
+function outputTaskState(
+  target: Record<string, unknown>, nested: boolean, command?: string,
+): AgentTaskStepState | undefined {
+  const status = argText(target.status)?.toLowerCase();
+  // A nested task has its own status. In flat receipts, ignore the read
+  // operation's success/error fields and retain explicit lifecycle words.
+  if (!nested && (target.isError === true || target.is_error === true || target.subtype === "error" ||
+      target.success === false || target.error || /^(?:error|errored|timeout|timed_out)$/.test(status ?? ""))) return;
+  if (status === "stopped" || status === "paused") return status;
+  if (Number.isSafeInteger(target.exitCode) || Number.isSafeInteger(target.exit_code)) {
+    return resultIndicatesFailure(target, command) ? "failed" : "complete";
+  }
+  if (!nested && (status === "success" || status === "succeeded")) return;
+  return agentState(status);
+}
+
 /** Apply the same receipt semantics to native tasks and legacy text-only history. */
 export function taskReceipt(row: Message, stop: boolean, command?: string) {
   if (row.result == null) return;
   const result = recordOf(row.result);
-  const failed = resultIndicatesFailure(row.result, command);
-  if (stop && (failed || result.subtype === "error")) return;
-  const { output, stderr } = stop ? {} : commandOutput(row.result);
-  const truncated = !stop && result.outputTruncated === true;
-  const state: AgentTaskStepState | undefined = stop ? "stopped" : failed ? "failed"
-    : agentState(result.status) ?? (recordOf(row.args).block !== false && !resultIndicatesBackgroundRunning(row.result)
-      ? "complete" : undefined);
+  if (stop && (resultIndicatesFailure(row.result, command) || result.subtype === "error" || result.success === false)) return;
+  const task = result.task && typeof result.task === "object" ? recordOf(result.task) : undefined;
+  const logs = stop ? {} : commandOutput(row.result);
+  const nested = !stop && task ? commandOutput(task) : undefined;
+  const output = nested?.output ?? logs.output;
+  const stderr = nested?.stderr ?? logs.stderr;
+  const truncated = !stop && (result.outputTruncated === true || task?.outputTruncated === true);
+  const state = stop ? "stopped" : outputTaskState(task ?? result, !!task, command);
   return {
     ...(output !== undefined && { output }),
     ...((output !== undefined || truncated) && {
@@ -450,6 +469,18 @@ export function taskReceipt(row: Message, stop: boolean, command?: string) {
     ...(stderr !== undefined && { stderr }),
     ...(state && { state, endedAtMs: state === "active" ? undefined : parseTimestampMs(row.ts) }),
   };
+}
+
+export function applyTaskReceipt(
+  target: ClaudeTaskReport | BackgroundTaskItem, receipt: ReturnType<typeof taskReceipt>,
+) {
+  if (!receipt) return false;
+  const { state, endedAtMs, ...logs } = receipt;
+  Object.assign(target, logs);
+  if (!state || (state === "active" && terminal(target.state))) return false;
+  target.state = state;
+  target.endedAtMs = endedAtMs;
+  return true;
 }
 
 type ClaudeReports = {
@@ -463,7 +494,8 @@ function receiptTarget(reports: ClaudeTaskReport[], runId: string | undefined, r
   if (runId) return reports.find((report) => report.runId === runId);
   const target = row.claudeStopTarget;
   if (target) {
-    return reports.find((report) => report.id === target.taskId && report.runId === target.runId &&
+    // A call-only generation can acquire its run id while the request waits.
+    return reports.find((report) => report.id === target.taskId && (target.runId === undefined || report.runId === target.runId) &&
       report.toolCallId === target.toolCallId && report.generation === target.generation);
   }
   // A single *active* report isn't enough. An older request may have been
@@ -471,7 +503,7 @@ function receiptTarget(reports: ClaudeTaskReport[], runId: string | undefined, r
   return reports.length === 1 ? reports[0] : undefined;
 }
 
-function terminal(state: AgentTaskStepState) {
+function terminal(state: BackgroundTaskItem["state"]) {
   return state === "failed" || state === "complete" || state === "stopped";
 }
 
@@ -519,9 +551,7 @@ export function claudeTaskReports(messages: Message[]): ClaudeReports {
       if (!report) continue;
       const origin = report.toolCallId && calls.get(report.toolCallId);
       const receipt = taskReceipt(row, control.stop, origin ? commandArgument(origin.row.args) : undefined);
-      if (!receipt || (terminal(report.state) && receipt.state === "active")) continue;
-      Object.assign(report, receipt);
-      if (receipt.state) report.index = index;
+      if (applyTaskReceipt(report, receipt)) report.index = index;
       continue;
     }
     if (row.role !== AGENT_STATUS_ROLE) continue;
@@ -533,15 +563,27 @@ export function claudeTaskReports(messages: Message[]): ClaudeReports {
     const key = runId ? `${id}\u0000${runId}` : id;
     const runs = byTaskId.get(id) ?? [];
     let report = byId.get(key);
-    if (!runId && task.event === "started" && report &&
+    if (runId && call && !report) {
+      // Only a shared call can connect a late run id to a runless start.
+      // Re-key the existing generation so its details and captured receipts survive.
+      const matches = runs.filter(run => run.toolCallId === call && !run.runId);
+      const prior = matches.length === 1 ? matches[0] : undefined;
+      if (prior && !(task.event === "started" && terminal(prior.state))) {
+        byId.delete(byId.get(id) === prior ? id : `${id}\u0000\u0000${prior.generation}`);
+        prior.runId = runId;
+        byId.set(key, prior);
+        report = prior;
+      }
+    } else if (!runId && task.event === "started" && report &&
         (!call || call !== report.toolCallId || terminal(report.state))) {
       // Keep the old generation addressable by its own call. Nothing on it
       // (particularly tool_use_id) may become a default for this new start.
       byId.set(`${id}\u0000\u0000${report.generation}`, report);
       report = undefined;
     } else if (!runId && task.event !== "started" && runs.length) {
-      if (call) report = runs.find((run) => run.toolCallId === call) ?? report;
-      else if (runs.length === 1) report = runs[0];
+      const matches = call ? runs.filter(run => run.toolCallId === call) : runs;
+      if (matches.length === 1) report = matches[0];
+      else if (runs.length === 1 && !runs[0].toolCallId) report = runs[0];
       else continue;
     }
     if (!report) {
@@ -577,6 +619,11 @@ export function claudeTaskReports(messages: Message[]): ClaudeReports {
     if (!call) continue;
     if (byToolCall.has(call)) ambiguousCalls.add(call);
     else byToolCall.set(call, report);
+  }
+  // A tool-level failure has no run id. Resolve ambiguity before applying
+  // the receipt as well as before exposing a binding to the controls.
+  for (const call of ambiguousCalls) byToolCall.delete(call);
+  for (const [call, report] of byToolCall) {
     const origin = calls.get(call);
     if (!origin || !resultIndicatesFailure(origin.row.result, commandArgument(origin.row.args))) continue;
     if (compareReceipts(origin, { row: messages[report.index], index: report.index }) > 0) {
@@ -589,7 +636,6 @@ export function claudeTaskReports(messages: Message[]): ClaudeReports {
       report.stderr = undefined;
     }
   }
-  for (const call of ambiguousCalls) byToolCall.delete(call);
   claudeReports.set(messages, indexed);
   return indexed;
 }

@@ -77,6 +77,7 @@ export function messages(text: Localize) {
       commandOutput: text("命令输出", "Command output", "명령 출력"),
       stopRequested: text("停止请求已发送", "Stop requested", "중지 요청을 보냈습니다"),
       stopUnavailable: text("此会话当前没有可停止的本地运行", "This session has no local run to stop", "이 세션에 중지할 로컬 실행이 없습니다"),
+      stopRetry: text("重试停止", "Retry stop", "중지 재시도"),
       liveOutputUnavailable: text("暂时无法读取实时日志，正在重试。", "Live logs are temporarily unavailable. Retrying…", "실시간 로그를 읽을 수 없습니다. 다시 시도하는 중입니다."),
       stdout: text("标准输出", "Standard output", "표준 출력"),
       stderr: text("标准错误", "Standard error", "표준 오류"),

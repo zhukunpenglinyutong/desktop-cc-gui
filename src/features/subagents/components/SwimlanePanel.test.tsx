@@ -514,6 +514,107 @@ describe("SwimlanePanel", () => {
       }
     });
 
+    it("retains the last useful sample after a terminal status without TaskOutput", async () => {
+      vi.useFakeTimers();
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "retained sample" });
+      try {
+        const { key, messages, node } = setup();
+        await act(async () => node.click());
+        expect(control).toHaveBeenCalled();
+        await act(async () => { await Promise.resolve(); });
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("retained sample");
+        control.mockResolvedValueOnce({ output: "" });
+        await act(async () => vi.advanceTimersByTimeAsync(1000));
+        expect(control).toHaveBeenCalledTimes(2);
+        expect(drawer().textContent).toContain("retained sample");
+        const reads = control.mock.calls.length;
+        const settled: Message = { seq: 3, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "native-logs", status: "completed" } } };
+        await act(async () => useChatStore.setState({
+          bySession: { [key]: { ...EMPTY_SESSION, messages: [...messages, settled] } },
+        }));
+        expect(drawer().textContent).toContain("retained sample");
+        await act(async () => vi.advanceTimersByTimeAsync(5000));
+        expect(control).toHaveBeenCalledTimes(reads);
+      } finally {
+        control.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a sample through unambiguous run enrichment for the same task", async () => {
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "sample before run id" });
+      try {
+        const { key, messages, node } = setup();
+        await act(async () => node.click());
+        await act(async () => { await Promise.resolve(); });
+        act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("sample before run id");
+        const enriched = [
+          messages[0],
+          { ...messages[1], result: { claudeTask: {
+            id: "native-logs", run_id: "run-enriched", tool_use_id: "call-logs", status: "running",
+          } } },
+        ];
+        await act(async () => useChatStore.setState({
+          bySession: { [key]: { ...EMPTY_SESSION, messages: enriched } },
+        }));
+        if (disclosure(drawer()).getAttribute("aria-expanded") === "false") act(() => disclosure(drawer()).click());
+        expect(drawer().textContent).toContain("sample before run id");
+        expect(control).toHaveBeenLastCalledWith("logs", "native-logs", false, "run-enriched", "call-logs");
+      } finally { control.mockRestore(); }
+    });
+
+    it("ignores a late read from task A after selecting task B", async () => {
+      let finishA!: (value: { output: string }) => void;
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockImplementation((_session, taskId) => {
+        if (taskId === "task-a") return new Promise((resolve) => { finishA = resolve; });
+        return Promise.resolve({ output: "B sample" });
+      });
+      const active = { engine: "claude", sessionId: "two-live-tasks", workspacePath: "/repo" };
+      const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+      const messages: Message[] = [
+        { seq: 1, role: "tool", text: "Bash", toolCallId: "call-a", ts: null,
+          args: { command: "sleep 10", run_in_background: true } },
+        { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "task-a", tool_use_id: "call-a", status: "running" } } },
+        { seq: 3, role: "tool", text: "Bash", toolCallId: "call-b", ts: null,
+          args: { command: "sleep 20", run_in_background: true } },
+        { seq: 4, role: AGENT_STATUS_ROLE, text: "", ts: null,
+          result: { claudeTask: { id: "task-b", tool_use_id: "call-b", status: "running" } } },
+      ];
+      useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages } } });
+      try {
+        renderPanel();
+        await act(async () => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:1"]')!.click());
+        act(() => disclosure(drawer()).click());
+        await act(async () => container.querySelector<HTMLButtonElement>('[data-swimlane-node="bg:3"]')!.click());
+        act(() => disclosure(drawer()).click());
+        await act(async () => { await Promise.resolve(); });
+        expect(drawer().textContent).toContain("B sample");
+        await act(async () => finishA({ output: "late A sample" }));
+        expect(drawer().textContent).toContain("B sample");
+        expect(drawer().textContent).not.toContain("late A sample");
+      } finally { control.mockRestore(); }
+    });
+
+    it("cancels polling when the inspector unmounts", async () => {
+      vi.useFakeTimers();
+      const control = vi.spyOn(ipc, "controlClaudeTask").mockResolvedValue({ output: "sample before unmount" });
+      try {
+        const { node } = setup();
+        await act(async () => node.click());
+        const reads = control.mock.calls.length;
+        await act(async () => root.render(<SwimlanePanel workspacePath="/repo" visible={false} />));
+        await act(async () => vi.advanceTimersByTimeAsync(5000));
+        expect(control).toHaveBeenCalledTimes(reads);
+      } finally {
+        control.mockRestore();
+        vi.useRealTimers();
+      }
+    });
+
     it("clears a previous run's sample when a node key is reused", async () => {
       const control = vi.spyOn(ipc, "controlClaudeTask")
         .mockResolvedValueOnce({ output: "old sample" })
@@ -614,6 +715,40 @@ describe("SwimlanePanel", () => {
         vi.useRealTimers();
       }
     });
+  });
+
+  it("shows pinned stop failure and retries without opening the inspector", async () => {
+    const active = { engine: "claude", sessionId: "pinned-stop", workspacePath: "/repo" };
+    const key = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const control = vi.spyOn(ipc, "controlClaudeTask")
+      .mockRejectedValueOnce(new Error("stop rejected"))
+      .mockResolvedValueOnce({});
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Bash", toolCallId: "call-pinned", ts: null,
+        args: { command: "sleep 120", run_in_background: true, isDaemon: true } },
+      { seq: 2, role: AGENT_STATUS_ROLE, text: "", ts: null,
+        result: { claudeTask: { id: "native-pinned", tool_use_id: "call-pinned", status: "running" } } },
+    ];
+    useChatStore.setState({ active, bySession: { [key]: { ...EMPTY_SESSION, messages } } });
+    try {
+      renderPanel();
+      const bar = container.querySelector<HTMLElement>('[data-testid="swimlane-persistent-bar"]')!;
+      expect(container.querySelector('[data-testid="swimlane-node-detail"]')).toBeNull();
+      const stop = [...bar.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent?.includes(i18n.t("subagents.stopAction")))!;
+      await act(async () => stop.click());
+      expect(container.querySelector('[data-testid="swimlane-node-detail"]')).toBeNull();
+      expect(bar.textContent).toContain(i18n.t("subagents.stopUnavailable"));
+      const retry = bar.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t("subagents.stopRetry")}"]`)!;
+      expect(retry.disabled).toBe(false);
+      await act(async () => retry.click());
+      expect(control.mock.calls.filter(([, , isStop]) => isStop)).toEqual([
+        ["pinned-stop", "native-pinned", true, undefined, "call-pinned"],
+        ["pinned-stop", "native-pinned", true, undefined, "call-pinned"],
+      ]);
+      expect(bar.textContent).not.toContain(i18n.t("subagents.stopUnavailable"));
+      expect(container.querySelector('[data-testid="swimlane-node-detail"]')).toBeNull();
+    } finally { control.mockRestore(); }
   });
 
   it("renders 2 columns (Main + Background) for single-model run with background tasks", () => {

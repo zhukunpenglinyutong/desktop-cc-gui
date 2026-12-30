@@ -1,5 +1,17 @@
 use super::*;
 
+// The shared pipe fixture uses one fixed run id. Concurrent replays would
+// overwrite each other's process ownership between dispatch and exit.
+async fn replay_engine_output(
+    engine_id: &str,
+    engine: Box<dyn Engine>,
+    lines: &[Value],
+) -> Vec<Value> {
+    static PIPE: TokioMutex<()> = TokioMutex::const_new(());
+    let _guard = PIPE.lock().await;
+    super::replay_engine_output(engine_id, engine, lines).await
+}
+
 #[tokio::test]
 async fn claude_background_subagent_does_not_resume_parent_turn() {
     use serde_json::json;
@@ -481,12 +493,29 @@ async fn claude_resume_after_background_task_keeps_the_reply() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let events =
-        replay_engine_output("claude", Box::new(claude::ClaudeEngine::new()), &lines).await;
+    assert_resumed_reply(&lines).await;
+
+    let stopped = &lines[0];
+    assert_eq!(stopped["status"], "stopped");
+    let mut removed = vec![
+        serde_json::json!({
+            "type":"system", "subtype":"task_started", "is_backgrounded":true,
+            "task_id":stopped["task_id"], "tool_use_id":stopped["tool_use_id"]
+        }),
+        claude_tasks_changed(&[]),
+    ];
+    removed.extend(lines);
+    assert_resumed_reply(&removed).await;
+}
+
+async fn assert_resumed_reply(lines: &[Value]) {
+    let events = replay_engine_output("claude", Box::new(claude::ClaudeEngine::new()), lines).await;
     let kinds: Vec<_> = events
         .iter()
         .map(|event| event["kind"].as_str().unwrap())
         .collect();
+    assert_eq!(kinds.iter().filter(|kind| **kind == "delta").count(), 1);
+    assert!(!kinds.contains(&"turn_resumed"));
     let text: String = events
         .iter()
         .filter(|event| event["kind"] == "delta")
@@ -545,4 +574,343 @@ async fn claude_message_during_background_task_gets_its_own_reply() {
         "{events:?}"
     );
     assert_eq!(kinds.last(), Some(&"done"), "{events:?}");
+}
+
+#[test]
+fn claude_notification_can_finish_a_sparse_identity_after_roster_removal() {
+    for missing in ["run_id", "tool_use_id"] {
+        let run = format!("claude-removed-{missing}");
+        let engine = claude::ClaudeEngine::new();
+        activity::begin(&run, "claude", 21);
+        let feed = |frame: Value| {
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in &events {
+                activity::observe(&run, "claude", event);
+            }
+            events
+        };
+        let mut task = serde_json::json!({"type":"system","subtype":"task_started",
+            "task_id":"t","run_id":"A","tool_use_id":"call","is_backgrounded":true});
+        let mut start = task.clone();
+        start.as_object_mut().unwrap().remove(missing);
+        feed(start);
+        feed(claude_tasks_changed(&[]));
+        assert!(activity::claude_task_owner(&run, "t").is_none());
+        let mut stopped = task.clone();
+        stopped["subtype"] = Value::from("task_notification");
+        stopped["status"] = Value::from("stopped");
+        feed(stopped);
+        let empty = serde_json::json!({"type":"result","num_turns":0,"task_id":"t",
+            "run_id":"A","tool_use_id":"call","result":""});
+        assert!(feed(empty.clone()).is_empty(), "{missing}");
+        assert!(matches!(feed(empty).as_slice(), [EngineEvent::Done { .. }]));
+        task["run_id"] = Value::from("B");
+        feed(task);
+        assert!(activity::owns_claude_task(&run, "t", Some("B")));
+        activity::end(&run);
+    }
+}
+
+#[test]
+fn claude_reuse_rejects_a_runless_stop_even_after_the_old_run_completed() {
+    let engine = claude::ClaudeEngine::new();
+    let parse = |line: Value| {
+        let mut events = Vec::new();
+        engine.parse_line(&line.to_string(), &mut events);
+        events
+    };
+    for (run, subtype, status) in [
+        ("A", "task_started", "running"),
+        ("A", "task_notification", "completed"),
+        ("B", "task_started", "running"),
+    ] {
+        parse(
+            serde_json::json!({"type":"system","subtype":subtype,"status":status,
+            "task_id":"task","tool_use_id":"same","run_id":run}),
+        );
+    }
+    for call in [Some("same"), None] {
+        assert!(parse(
+            serde_json::json!({"type":"system","subtype":"task_notification",
+            "task_id":"task","tool_use_id":call,"status":"stopped"})
+        )
+        .is_empty());
+    }
+    let progress = parse(
+        serde_json::json!({"type":"system","subtype":"task_progress",
+        "task_id":"task","run_id":"B"}),
+    );
+    assert!(
+        matches!(progress.as_slice(), [EngineEvent::ClaudeTask { status, details, .. }]
+        if status == "running" && details["run_id"] == "B" && details["tool_use_id"] == "same")
+    );
+    assert!(matches!(
+        parse(serde_json::json!({"type":"result","num_turns":0,"result":""})).as_slice(),
+        [EngineEvent::Done { .. }]
+    ));
+}
+
+#[test]
+fn claude_stopped_receipt_is_single_use_and_preserves_actual_results() {
+    let parse = |engine: &claude::ClaudeEngine, value: Value| {
+        let mut events = Vec::new();
+        engine.parse_line(&value.to_string(), &mut events);
+        events
+    };
+    let stopped = serde_json::json!({"type":"system","subtype":"task_notification",
+        "task_id":"t","tool_use_id":"call","status":"stopped"});
+    let empty = serde_json::json!({"type":"result","subtype":"success","num_turns":0,"result":""});
+    let engine = claude::ClaudeEngine::new();
+    parse(&engine, stopped.clone());
+    assert!(parse(&engine, empty.clone()).is_empty());
+    parse(&engine, stopped.clone());
+    assert!(matches!(
+        parse(&engine, empty.clone()).as_slice(),
+        [EngineEvent::Done { .. }]
+    ));
+
+    for result in [
+        serde_json::json!({"type":"result","subtype":"error_during_execution","num_turns":0}),
+        serde_json::json!({"type":"result","is_error":true,"num_turns":0,"result":""}),
+        serde_json::json!({"type":"result","num_turns":0,"result":"actual reply"}),
+        serde_json::json!({"type":"result","num_turns":1,"result":""}),
+        serde_json::json!({"type":"result","task_id":"other","num_turns":0,"result":""}),
+    ] {
+        let engine = claude::ClaudeEngine::new();
+        parse(&engine, stopped.clone());
+        let events = parse(&engine, result.clone());
+        if result["is_error"] == true || result["subtype"] == "error_during_execution" {
+            assert!(matches!(events.as_slice(), [EngineEvent::Error(_)]));
+        } else if result["result"] == "actual reply" {
+            assert!(
+                matches!(events.as_slice(), [EngineEvent::Message { text, .. }, EngineEvent::Done { .. }] if text == "actual reply")
+            );
+        } else {
+            assert!(matches!(events.as_slice(), [EngineEvent::Done { .. }]));
+        }
+        assert!(matches!(
+            parse(&engine, empty.clone()).as_slice(),
+            [EngineEvent::Done { .. }]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn claude_followup_requires_a_matching_accepted_stop_for_the_last_roster() {
+    for case in [
+        "natural",
+        "ack-only",
+        "metadata",
+        "rejected",
+        "timeout",
+        "sibling",
+        "replaced",
+        "empty-first",
+        "ack-last",
+        "before-empty",
+        "both-stopped",
+    ] {
+        let registry = Arc::new(ProcessRegistry::default());
+        let emitter = Arc::new(CollectingEmitter::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(emitter.clone()),
+            registry: registry.clone(),
+            engine_id: "claude".into(),
+            run_id: format!("claude-stop-evidence-{case}"),
+            db: None,
+            followup: Some(test_followup_prefs()),
+        };
+        let run = &core.run_id;
+        activity::begin(run, "claude", 17);
+        let mut state = TurnState::new(Some("session".into()));
+        let engine = claude::ClaudeEngine::new();
+        let mut feed = |frame: Value| {
+            let mut events = Vec::new();
+            engine.parse_line(&frame.to_string(), &mut events);
+            for event in events {
+                core.dispatch_event(&mut state, event);
+            }
+        };
+        let a = serde_json::json!({"task_id":"t","run_id":"A","tool_use_id":"call"});
+        let b = serde_json::json!({"task_id":"other","run_id":"B","tool_use_id":"b"});
+        let roster = |tasks: Vec<Value>| {
+            serde_json::json!({
+                "type":"system","subtype":"background_tasks_changed","tasks":tasks
+            })
+        };
+        let notify = |mut task: Value, status: &str| {
+            task["type"] = Value::from("system");
+            task["subtype"] = Value::from("task_notification");
+            task["status"] = Value::from(status);
+            task
+        };
+        feed(roster(if matches!(case, "sibling" | "both-stopped") {
+            vec![a.clone(), b.clone()]
+        } else {
+            vec![a.clone()]
+        }));
+        feed(claude_result());
+        let open = || registry.awaiting_followup("session").is_some();
+        assert!(open());
+        let id = "ccgui-task-stop";
+        let reply = |subtype: &str| {
+            serde_json::json!({"type":"control_response","response":{
+                "request_id":id,"subtype":subtype,"response":{}
+            }})
+        };
+        let mut rx = None;
+        if case != "natural" {
+            let owner = activity::claude_task_owner(run, "t").unwrap();
+            assert!(activity::register_claude_stop(run, id, &owner));
+            rx = Some(registry.register_pending_rpc_reply(run, id).unwrap());
+            if case == "timeout" {
+                registry.remove_pending_rpc_reply(run, id);
+                activity::cancel_claude_stop(run, id);
+            }
+            if case != "ack-last" {
+                feed(reply(if case == "rejected" {
+                    "error"
+                } else {
+                    "success"
+                }));
+            }
+        }
+        if case == "replaced" {
+            feed(roster(vec![
+                serde_json::json!({"task_id":"t","run_id":"B","tool_use_id":"call"}),
+            ]));
+        }
+        if case == "empty-first" {
+            feed(roster(vec![]));
+            assert!(!open(), "an empty roster cannot confirm a stop");
+        }
+        if !matches!(case, "ack-only" | "metadata") {
+            feed(notify(
+                a.clone(),
+                if case == "natural" {
+                    "completed"
+                } else {
+                    "stopped"
+                },
+            ));
+        }
+        if case == "both-stopped" {
+            assert!(open());
+            let second = "ccgui-task-other";
+            let owner = activity::claude_task_owner(run, "other").unwrap();
+            assert!(activity::register_claude_stop(run, second, &owner));
+            let mut response = registry.register_pending_rpc_reply(run, second).unwrap();
+            feed(roster(vec![]));
+            feed(notify(b.clone(), "stopped"));
+            assert!(!open());
+            let mut ack = reply("success");
+            ack["response"]["request_id"] = Value::from(second);
+            feed(ack);
+            assert!(response.try_recv().unwrap().is_ok());
+            assert!(open());
+        }
+        if case == "before-empty" {
+            // A send can win the race with the CLI's next roster. Do not
+            // carry a phantom task into its new turn.
+            assert!(open());
+            assert!(state.saw_done);
+            assert_eq!(activity::snapshot(&[run.clone()])[0].background_tasks, 0);
+            activity::end(run);
+            continue;
+        }
+        if case == "sibling" {
+            feed(roster(vec![b.clone()]));
+            assert!(open());
+            assert!(activity::owns_claude_task(run, "other", Some("B")));
+            feed(notify(b, "completed"));
+        }
+        feed(roster(vec![]));
+        if case == "metadata" {
+            feed(serde_json::json!({"type":"system","subtype":"task_updated",
+                "task_id":"t","run_id":"A","tool_use_id":"call","patch":{"description":"late"}}));
+        }
+        if case == "ack-last" {
+            assert!(!open());
+            feed(reply("success"));
+        }
+        if let Some(mut rx) = rx {
+            if case != "timeout" {
+                assert_eq!(rx.try_recv().unwrap().is_ok(), case != "rejected");
+            }
+        }
+        feed(reply("success"));
+        feed(roster(vec![]));
+        let manual = matches!(case, "empty-first" | "ack-last" | "both-stopped");
+        assert_eq!(open(), manual, "{case}");
+        if manual {
+            let parked = registry.awaiting_followup("session").unwrap();
+            let _claimed = registry.take_awaiting_followup(&parked).unwrap();
+            feed(notify(a, "stopped"));
+            feed(roster(vec![]));
+            assert!(!open(), "duplicate notices must not offer another sender");
+        } else {
+            feed(claude_text_delta("automatic follow-up"));
+            feed(claude_result());
+        }
+        core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let turns = events
+            .iter()
+            .filter_map(|e| match e["kind"].as_str()? {
+                kind @ ("done" | "delta" | "turn_resumed" | "error") => Some(kind),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if manual {
+            assert_eq!(turns, ["done"]);
+            assert!(state.followup_deadline.is_none());
+        } else {
+            assert_eq!(turns, ["done", "turn_resumed", "delta", "done"], "{case}");
+        }
+        activity::end(run);
+    }
+}
+
+#[tokio::test]
+async fn claude_id_only_roster_after_retry_reopens_input_without_control_rights() {
+    let registry = Arc::new(ProcessRegistry::default());
+    let core = TurnCore {
+        sink: event_sink::EventSink::new(Arc::new(CollectingEmitter::default())),
+        registry: registry.clone(),
+        engine_id: "claude".into(),
+        run_id: "claude-legacy-reopen".into(),
+        db: None,
+        followup: Some(test_followup_prefs()),
+    };
+    let engine = claude::ClaudeEngine::new();
+    let mut state = TurnState::new(Some("session".into()));
+    let listed = serde_json::json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1"}]});
+    for (line, open) in [
+        (listed.clone(), false),
+        (claude_result(), true),
+        (claude_tasks_changed(&[]), false),
+        (
+            serde_json::json!({"type":"system","subtype":"api_retry","attempt":1,"max_retries":8,"retry_delay_ms":180000}),
+            false,
+        ),
+        (listed, true),
+    ] {
+        let mut events = Vec::new();
+        engine.parse_line(&line.to_string(), &mut events);
+        for event in events {
+            core.dispatch_event(&mut state, event);
+        }
+        assert_eq!(
+            registry.awaiting_followup("session").is_some(),
+            open,
+            "{line}"
+        );
+    }
+    assert!(state.followup_deadline.is_none());
+    assert!(activity::claude_task_owner(&core.run_id, "a1").is_none());
+    assert!(registry
+        .take_awaiting_followup(&registry.awaiting_followup("session").unwrap())
+        .is_some());
+    activity::end(&core.run_id);
 }

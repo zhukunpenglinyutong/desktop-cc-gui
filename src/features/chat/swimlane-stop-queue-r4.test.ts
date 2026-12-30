@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import { ipc, type Message, type SessionPage } from "@/lib/ipc";
+import { listenEngineEvents } from "@/lib/events";
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { resetPluginBusForTests } from "@/features/plugins/runtime/events";
 import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -31,6 +32,7 @@ vi.mock("@/lib/ipc", () => ({
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
+    listPlanReviews: vi.fn(async () => []),
     listSessions: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
@@ -140,6 +142,57 @@ describe("Item 3: rejected Stop keeps the queued message parked", () => {
       });
       expect(await useChatStore.getState().sendQueuedNow("q-2", key)).toBe(true);
       expect(useChatStore.getState().bySession[key].queuePaused).toBeFalsy();
+    } finally { dispose(); }
+  });
+
+  it.each(["false", "throw"])("keeps a refused Stop (%s) parked through eviction and resumption", async failure => {
+    const get = useChatStore.getState;
+    await get().init();
+    const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+    const { tab, key, runId, dispose } = await prepareRun("evict-" + failure, "evicted-run-" + failure);
+    const queued = get().bySession[key].queue[0];
+    try {
+      if (failure === "throw") {
+        vi.mocked(ipc.interruptSession).mockRejectedValue(new Error("IPC failed"));
+        await expect(get().interrupt(tab)).rejects.toThrow("IPC failed");
+      } else {
+        vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+        expect(await get().interrupt(tab)).toBe(false);
+      }
+      const base = { ...tab, runId };
+      emit([{ ...base, seq: 1, kind: "done", data: { awaitingFollowup: true } }]);
+      expect(get().bySession[key]).toMatchObject({ queuePaused: true, interrupted: false, streaming: false });
+      // A transport warning is independent of a refusal. Exercise the pause
+      // on its own as well as retention of a separate delivery warning.
+      const uncertain = failure === "throw";
+      if (uncertain) useChatStore.setState(s => ({
+        bySession: { ...s.bySession, [key]: { ...s.bySession[key], deliveryUncertain: true } },
+      }));
+      get().closeTab(tab.engine, tab.sessionId, WS);
+      for (let i = 0; i < 4; i++) {
+        const other = `other-${failure}-${i}`;
+        await get().selectSession(tab.engine, other, WS);
+        get().closeTab(tab.engine, other, WS);
+      }
+      expect(get().bySession[key].historyEvicted).toBe(true);
+      await get().selectSession(tab.engine, tab.sessionId, WS);
+      emit([
+        { ...base, seq: 2, kind: "turn_resumed", data: null },
+        { ...base, seq: 3, kind: "delta", data: "续答" },
+        { ...base, seq: 4, kind: "done", data: {} },
+      ]);
+      await Promise.resolve();
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+      expect(get().bySession[key]).toMatchObject({
+        queuePaused: true, deliveryUncertain: uncertain, streaming: false, interrupted: false, queue: [queued],
+      });
+      expect(get().bySession[key].queue[0]).toBe(queued);
+      expect(await get().sendQueuedNow(queued.id, key)).toBe(true);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+      expect(ipc.sendMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+        prompt: queued.text, sessionId: tab.sessionId,
+      }));
+      expect(get().bySession[key]).toMatchObject({ queue: [], queuePaused: false, deliveryUncertain: false });
     } finally { dispose(); }
   });
 

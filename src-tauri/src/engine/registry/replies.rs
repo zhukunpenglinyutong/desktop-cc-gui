@@ -28,14 +28,18 @@ impl ProcessRegistry {
         request_id: &str,
         result: Result<Value, String>,
     ) -> bool {
-        let sender =
-            self.1.lock().ok().and_then(|mut pending| {
-                pending.remove(&(run_id.to_string(), request_id.to_string()))
-            });
-        match sender {
+        match self.take_pending_rpc_reply(run_id, request_id) {
             Some(sender) => sender.send(result).is_ok(),
             None => false,
         }
+    }
+
+    pub(in crate::engine) fn take_pending_rpc_reply(
+        &self,
+        run_id: &str,
+        request_id: &str,
+    ) -> Option<oneshot::Sender<Result<Value, String>>> {
+        self.1.lock().ok()?.remove(&(run_id.into(), request_id.into()))
     }
 
     /// 移除写入失败或等待超时的答题请求。
@@ -47,10 +51,10 @@ impl ProcessRegistry {
 
     /// app-server 回合在回复前结束时，唤醒仍在等待的答题命令。
     pub(crate) fn settle_pending_rpc_replies(&self, run_id: &str) {
-        self.reject_pending_rpc_replies(run_id, "The CLI exited before acknowledging the request");
+        self.reject_pending_rpc_replies(run_id, "Codex turn ended before the answer was acknowledged");
     }
 
-    pub(super) fn reject_pending_rpc_replies(&self, run_id: &str, reason: &str) {
+    pub(in crate::engine) fn reject_pending_rpc_replies(&self, run_id: &str, reason: &str) {
         let pending = match self.1.lock() {
             Ok(mut pending) => {
                 let keys: Vec<_> = pending

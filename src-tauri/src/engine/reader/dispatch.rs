@@ -31,7 +31,8 @@ impl TurnCore {
         // control replies and native task updates still belong to this turn and
         // must reach attached clients without starting another one. SessionId
         // also handles a done racing the CLI session announcement.
-        if (state.saw_done || state.saw_error)
+        let settled = state.saw_error || (state.saw_done && !state.awaiting_followup);
+        if (settled || (state.saw_done && matches!(event, EngineEvent::Done { .. })))
             && !matches!(
                 event,
                 EngineEvent::SessionId(_)
@@ -53,6 +54,7 @@ impl TurnCore {
         // visible turn settles. Reopen only when conversational output starts.
         let starts_followup = matches!(event, EngineEvent::Delta(_) | EngineEvent::Thinking(_) | EngineEvent::Message { .. });
         if state.awaiting_followup && starts_followup {
+            state.saw_done = false;
             state.awaiting_followup = false;
             state.followup_deadline = None;
             state.followup_rx = None;
@@ -82,7 +84,7 @@ impl TurnCore {
             | EngineEvent::Warn(..)
             | EngineEvent::ClaudeTask { .. }
             | EngineEvent::ToolOutput { .. }
-            | EngineEvent::Retry { .. } => self.status_event(state, event),
+            | EngineEvent::Retry { .. } => self.status_event(state, event, keep_stdin),
             EngineEvent::PermissionDenied { .. }
             | EngineEvent::Question { .. }
             | EngineEvent::PlanDraft { .. }
@@ -227,7 +229,7 @@ impl TurnCore {
         )
     }
 
-    fn status_event(&self, state: &mut TurnState, event: EngineEvent) {
+    fn status_event(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         match event {
             EngineEvent::ToolOutput { tool_call_id, output } => {
                 state.push(
@@ -248,10 +250,21 @@ impl TurnCore {
             EngineEvent::ClaudeTask { id, status, mut details } => {
                 // Keep the canonical identity (including paused work) for a
                 // synthetic terminal report if this process exits first.
-                if let Some(owner) = crate::engine::activity::unfinished_claude_task(&self.run_id, &id) {
-                    state.running_claude_tasks.insert(id.clone(), owner);
+                if matches!(status.as_str(), "running" | "paused") {
+                    if !crate::engine::activity::track_claude_task(
+                        &self.run_id, &id, &mut state.running_claude_tasks,
+                    ) {
+                        return;
+                    }
                 } else {
-                    state.running_claude_tasks.remove(&id);
+                    let run = details.get("run_id").and_then(Value::as_str);
+                    let call = details.get("tool_use_id").and_then(Value::as_str);
+                    state.finish_claude_task(&id, run, call);
+                    if details.get("event").and_then(Value::as_str) == Some("inferred_stop") {
+                        details.remove("event");
+                    } else if status == "stopped" {
+                        self.reopen_after_manual_stop(state, keep_stdin);
+                    }
                 }
                 details.insert("id".into(), Value::String(id));
                 details.insert("status".into(), Value::String(status));
@@ -456,27 +469,62 @@ impl TurnCore {
                 }
             }
             EngineEvent::TaskControlReply { request_id, result } => {
-                self.registry
-                    .resolve_pending_rpc_reply(&self.run_id, &request_id, result);
+                // Reconcile before waking the caller. A send immediately
+                // after an ACK must see the new input availability.
+                if let Some(reply) = self.registry.take_pending_rpc_reply(&self.run_id, &request_id) {
+                    if result.is_ok() && !reply.is_closed() {
+                        crate::engine::activity::acknowledge_claude_stop(&self.run_id, &request_id);
+                        self.reopen_after_manual_stop(state, keep_stdin);
+                    } else {
+                        crate::engine::activity::cancel_claude_stop(&self.run_id, &request_id);
+                    }
+                    let _ = reply.send(result);
+                }
             }
             EngineEvent::BackgroundTasks { pending } => {
                 state.pending_background_tasks = pending;
-                if pending == 0 && state.awaiting_followup {
-                    state.followup_rx = None;
-                    self.registry.close_followup_input(&self.run_id);
-                    state.followup_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + FOLLOWUP_START_TIMEOUT
-                    });
-                } else if pending > 0
-                    && state.followup_deadline.take().is_some()
-                    && state.awaiting_followup
-                    && !keep_stdin
-                {
-                    self.park_input(state);
+                if !state.awaiting_followup {
+                    return;
+                }
+                if pending == 0 {
+                    if !self.reopen_after_manual_stop(state, keep_stdin) {
+                        state.followup_rx = None;
+                        self.registry.close_followup_input(&self.run_id);
+                        state.followup_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + FOLLOWUP_START_TIMEOUT
+                        });
+                    }
+                } else {
+                    state.saw_done = false;
+                    state.followup_deadline = None;
+                    if state.followup_rx.is_none() && !keep_stdin {
+                        self.park_input(state);
+                    }
                 }
             }
             _ => unreachable!("dispatch routes only metadata_event variants here"),
         }
+    }
+
+    // The visible turn already published done. With no automatic reply
+    // outstanding, it is safe to commit the next frame immediately. Keep
+    // the existing sender if a send has already claimed it.
+    fn reopen_after_manual_stop(&self, state: &mut TurnState, keep_stdin: bool) -> bool {
+        if !state.awaiting_followup
+            || state.saw_error
+            || !crate::engine::activity::confirm_claude_roster_stop(&self.run_id)
+        {
+            return false;
+        }
+        // The stopped evidence may precede the empty roster. The next
+        // prompt must not inherit work we already know has ended.
+        state.pending_background_tasks = 0;
+        state.saw_done = true;
+        state.followup_deadline = None;
+        if state.followup_rx.is_none() && !keep_stdin {
+            self.park_input(state);
+        }
+        true
     }
 
     fn complete(

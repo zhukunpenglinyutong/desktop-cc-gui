@@ -617,8 +617,13 @@ export function applyPendingStream(
 /** Clear the live flag on every row; identity-preserving when nothing is
  * live. Rows stop growing once their segment is over (tool start, turn end). */
 export function settleLiveRows(messages: Message[]): Message[] {
-  if (!messages.some((m) => m.live)) return messages;
-  return messages.map((m) => (m.live ? { ...m, live: false } : m));
+  let out = messages;
+  for (let i = toolPrefixes.get(messages)?.settled ?? 0; i < messages.length; i++) {
+    if (!messages[i].live) continue;
+    if (out === messages) out = messages.slice();
+    out[i] = { ...messages[i], live: false };
+  }
+  return out;
 }
 
 export function bufferStreamPart(
@@ -737,11 +742,11 @@ export function appendToolMessages<T extends BySessionSlice>(
     const settled = prefix?.settled ?? 0;
     const patches = tools.some((tool) => tool.patch)
       ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0) : undefined;
-    // Index patches without settling live text. A new tool call below ends the
-    // conversational segment; a receipt for an existing call does not.
-    for (let i = patches?.start ?? settled; i < messages.length; i++) {
-      const message = messages[i];
-      patches?.add(messages, message, i);
+    // A receipt for an existing call does not end the live text segment.
+    if (patches) {
+      for (let i = patches.start; i < messages.length; i++) {
+        patches.add(messages, messages[i], i);
+      }
     }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
@@ -776,7 +781,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         // A late final receipt can belong to a row outside loaded history.
         if (toolCallId && prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
           receipts ??= new Map(prev.historyReceipts);
-            receipts.set(toolCallId, { ...tool, receiptOrder });
+          receipts.set(toolCallId, { ...tool, receiptOrder });
           // A normal history read fetches at most 100 rows.
           if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
         }
@@ -793,7 +798,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         messages[index] = updated;
       }
     }
-    // The verified sequence prefix never extends beyond the settled rows.
+    // A patch can verify ordering without settling a live text segment.
     toolPrefixes.set(messages, {
       settled: liveRowsSettled ? messages.length : settled,
       ordered: patches ? (patches.ordered ? messages.length : 0) : prefix?.ordered ?? 0,

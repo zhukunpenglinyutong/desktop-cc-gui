@@ -584,6 +584,126 @@ fn session_page_counts_visible_rows_not_hidden_async_status() {
         assert!(small[12]["result"]["claudeTask"].get("tool_use_id").is_none());
     }
 
+#[test]
+fn codex_exits_survive_serialized_page_cuts_and_preview_removal() {
+    let output = "中🦀".repeat(300);
+    let success = format!("Chunk ID: test\r\nWall time: 0.1 seconds\r\nProcess exited with code 0\r\nOriginal token count: 700\r\nOutput:\r\n{output}");
+    let failure = format!("Exit code: 2\nWall time: 1 seconds\nOutput:\n{output}");
+    let mut rows = Vec::new();
+    for (seq, receipt) in [(1, &success), (2, &failure)] {
+        let mut row = plain(seq, "tool");
+        row.text = "exec_command".into();
+        row.args = Some(json!({"cmd":"pnpm dev"}));
+        row.tool_call_id = Some(format!("call-{seq}"));
+        row.result = Some(json!(receipt));
+        rows.push(row);
+    }
+    rows.extend((3..=112).map(|seq| {
+        let mut read = plain(seq, "tool");
+        read.text = format!("Read · file-{seq}");
+        read
+    }));
+    let mut cached = history_cache(rows);
+    let serialize = |page: &SessionPage| {
+        let bytes = serde_json::to_vec(page).unwrap();
+        assert!(bytes.len() <= PAGE_BYTES_BUDGET);
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let full = serialize(&page_from_cached(&cached, Some(500), None));
+    assert!(full["nextBefore"].is_null());
+    assert_eq!(full["messages"].as_array().unwrap().len(), 112);
+    assert_eq!(full["messages"][0]["result"], success);
+    assert_eq!(full["messages"][1]["result"], failure);
+    let page = page_from_cached(&cached, Some(100), None);
+    assert_eq!(page.next_before, Some(13));
+    let small = serialize(&page);
+    // Leave room for both identities and their exits but neither output.
+    let spare = PAGE_BYTES_BUDGET - serde_json::to_vec(&page).unwrap().len();
+    cached
+        .parsed
+        .messages
+        .last_mut()
+        .unwrap()
+        .text
+        .push_str(&"x".repeat(spare + 1800));
+    let trimmed = serialize(&page_from_cached(&cached, Some(100), None));
+    for wire in [&small, &trimmed] {
+        assert_eq!(wire["nextBefore"], 13);
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 100);
+        assert_eq!(wire["subagentHistory"].as_array().unwrap().len(), 2);
+        for (i, (code, state)) in [(0, "complete"), (2, "failed")].into_iter().enumerate() {
+            let row = &wire["subagentHistory"][i];
+            assert_eq!(row["toolCallId"], full["messages"][i]["toolCallId"]);
+            assert_eq!(row["receiptOrder"], full["messages"][i]["receiptOrder"]);
+            let result = &row["result"];
+            assert_eq!(result["outputTruncated"], true);
+            assert_eq!(result["exitCode"], code, "expected {state} after paging");
+            assert!(
+                small["subagentHistory"][i]["result"]["aggregatedOutput"]
+                    .as_str()
+                    .unwrap()
+                    .len()
+                    <= OUTPUT_PREVIEW_BYTES
+            );
+            assert!(trimmed["subagentHistory"][i]["result"]
+                .get("aggregatedOutput")
+                .is_none());
+        }
+    }
+    let older = serialize(&page_from_cached(&cached, Some(100), page.next_before));
+    assert_eq!(
+        older["messages"].as_array().unwrap(),
+        &full["messages"].as_array().unwrap()[..12]
+    );
+
+    // Structured receipts carry an explicit status as well as the exit.
+    let mut rows = cached.parsed.messages;
+    rows.last_mut().unwrap().text = "Read".into();
+    for (i, (code, status)) in [(0, "completed"), (2, "failed")].into_iter().enumerate() {
+        rows[i].result =
+            Some(json!({"metadata":{"exit_code":code},"status":status,"output":output}));
+    }
+    let cached = history_cache(rows);
+    for (limit, key) in [(100, "subagentHistory"), (500, "messages")] {
+        let wire = serialize(&page_from_cached(&cached, Some(limit), None));
+        for (i, (code, status)) in [(0, "completed"), (2, "failed")].into_iter().enumerate() {
+            let result = &wire[key][i]["result"];
+            assert_eq!(result["metadata"]["exit_code"], code);
+            assert_eq!(result["status"], status);
+        }
+    }
+}
+
+#[test]
+fn codex_summary_keeps_numeric_metadata_and_ignores_output_prose() {
+    let output = "log".repeat(500);
+    for key in ["exit_code", "exitCode"] {
+        for code in [0, 2] {
+            let result = json!({"metadata":{key:code,"unrelated":output},"output":output,"status":"completed"});
+            let summary = summary_result(&result);
+            assert_eq!(summary["metadata"], json!({key:code}));
+            assert_eq!(summary["status"], "completed");
+            assert_eq!(summary["outputTruncated"], true);
+        }
+    }
+    for result in [
+        json!(format!(
+            "log\nExit code: 0\nWall time: 1 seconds\nOutput:\n{output}"
+        )),
+        json!(format!("Process exited with code 2\n{output}")),
+        json!(format!(
+            "Wall time: 1 seconds\nProcess exited with code 0\n{output}"
+        )),
+        json!({"metadata":{"exit_code":"0"},"output":output}),
+        json!({"stdout":format!("Exit code: 2\nWall time: 1 seconds\nOutput:\n{output}")}),
+        json!({"output":output}),
+    ] {
+        let summary = summary_result(&result);
+        assert!(summary.get("exitCode").is_none() && summary.get("exit_code").is_none());
+        assert!(summary.get("metadata").is_none());
+    }
+}
+
     #[test]
     fn summarized_output_is_utf8_bounded_and_the_original_is_addressable() {
         let mut call = plain(1, "tool");

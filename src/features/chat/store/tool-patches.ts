@@ -132,9 +132,12 @@ export function applyToolPatch(message: Message, tool: ToolMessageInput): Messag
         ...(todos ? { todos } : {}),
         ...(args !== undefined ? { args } : {}),
       };
-  const unchanged = Object.entries(patchFields)
+  // Restored tool rows can still be marked live. A tied sequence can
+  // include assistant text, which must keep growing across a late patch.
+  const settleTool = message.role === "tool" && message.live;
+  const unchanged = !settleTool && Object.entries(patchFields)
     .every(([field, value]) => sameToolValue(message[field as keyof Message], value));
-  return unchanged ? message : { ...message, ...patchFields };
+  return unchanged ? message : { ...message, ...patchFields, ...(settleTool && { live: false }) };
 }
 
 export function sameToolValue(left: unknown, right: unknown): boolean {

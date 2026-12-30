@@ -99,6 +99,9 @@ struct TaskReport {
     call: Option<String>,
     status: String,
     background: bool,
+    // A roster omission projects a stop but can still be followed by the
+    // CLI's real notification and its zero-turn receipt.
+    stop_notified: bool,
 }
 
 impl TaskReport {
@@ -116,6 +119,7 @@ impl TaskReport {
 #[derive(Default)]
 struct TaskLedger {
     current: HashMap<String, TaskReport>,
+    last_stop: Option<(String, Option<String>)>,
     // A known run is final even when the next report names a different
     // call. Without a native run id the call itself identifies the run.
     retired: std::collections::VecDeque<(String, TaskReport)>,
@@ -125,7 +129,7 @@ const MAX_LIVE_TASKS: usize = 256;
 
 impl TaskLedger {
     fn retire(&mut self, id: &str, task: TaskReport) {
-        if self.retired.len() == 256 {
+        if self.retired.len() == MAX_LIVE_TASKS {
             let (expired, old) = self.retired.pop_front().unwrap();
             if self.current.get(&expired).is_some_and(|t| {
                 !t.live() && t.run == old.run && t.call == old.call
@@ -143,7 +147,8 @@ impl TaskLedger {
             if let Some(Value::Object(patch)) = value.get_mut("patch").map(Value::take) {
                 for (key, field) in patch {
                     if matches!(key.as_str(), "task_id" | "run_id" | "tool_use_id")
-                        && !value[&key].is_null() && value[&key] != field
+                        && !value[&key].is_null()
+                        && value[&key] != field
                     {
                         return false;
                     }
@@ -151,7 +156,11 @@ impl TaskLedger {
                 }
             }
         }
-        let Some(id) = value["task_id"].as_str().filter(|id| !id.trim().is_empty()).map(str::to_owned) else {
+        let Some(id) = value["task_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+        else {
             return false;
         };
         let nonempty = |key: &str| {
@@ -166,18 +175,35 @@ impl TaskLedger {
         let previous = self.current.get(&id);
         let mut replacing = false;
         if let Some(old) = previous {
+            // An earlier run can have used the very same call. A sparse
+            // terminal cannot choose between them, even after one retired.
+            let ambiguous = run.is_none()
+                && self.retired.iter().any(|(prior_id, prior)| {
+                    prior_id == &id
+                        && prior.run != old.run
+                        && match &call {
+                            Some(_) => prior.call == call,
+                            // An authoritative roster replacement already
+                            // closed the predecessor. A run-only successor
+                            // is then the sole candidate for a bare result.
+                            None => prior.live() && old.run.is_some(),
+                        }
+                });
+            if ambiguous && !(subtype == "task_updated" && value["status"].is_null()) {
+                return false;
+            }
             if run.is_some() && run == old.run && call.is_none() {
                 call.clone_from(&old.call);
                 if let Some(call) = &call {
                     value["tool_use_id"] = Value::String(call.clone());
                 }
             }
-            // Starts and explicit roster replacements may establish a new
-            // generation. Progress, patches and notifications never can.
+            // Conflicting updates cannot replace a known generation. A
+            // complementary live sighting only suspends control until a
+            // subsequent report supplies both identifiers.
             let different_run = run.is_some() && old.run.is_some() && run != old.run;
             let different_call = old.call.is_some() && call != old.call;
-            if different_call && ((roster && call.is_none() && !different_run)
-                || (run.is_some() && run == old.run)) {
+            if different_call && run.is_some() && run == old.run {
                 return false;
             }
             if run.is_none() && call == old.call && (call.is_some() || (!roster && !started)) {
@@ -186,16 +212,39 @@ impl TaskLedger {
                     value["run_id"] = Value::String(run.clone());
                 }
             }
-            replacing = different_run || different_call || (run.is_none() && old.run.is_some())
+            // Only a shared run or a shared call proves enrichment. When
+            // the first row contains just a call and the second just a run
+            // (or vice versa), forward the sparse sighting without merging.
+            // The first explicit stop can add the missing run or call
+            // after an inferred roster removal. Require a shared identifier.
+            let completes_identity = subtype == "task_notification"
+                && value["status"] == "stopped"
+                && matches!(old.status.as_str(), "stopped" | "killed")
+                && ((run.is_some() && run == old.run) || (call.is_some() && call == old.call));
+            replacing = different_run
+                || different_call
+                || (old.run.is_some() && run.is_none())
                 || (started && !old.live() && run.is_none() && call.is_none())
-                || (!old.live() && (run != old.run || call != old.call));
-            if replacing && !(started || roster) {
+                || (!old.live() && !completes_identity && (run != old.run || call != old.call));
+            let sparse_sighting = complementary_ids(
+                old.run.as_deref(),
+                old.call.as_deref(),
+                run.as_deref(),
+                call.as_deref(),
+            ) && (subtype == "task_progress" || value["status"] == "running");
+            if replacing && !(started || roster || sparse_sighting) {
                 // An explicit terminal for a superseded run can still settle
                 // its own card. It never arms a stop or changes the live run.
-                if let Some(status @ ("completed" | "failed" | "stopped")) = value["status"].as_str() {
-                    if run.is_some() && self.retired.iter().any(|(prior_id, prior)| {
-                        prior_id == &id && prior.run == run && (call.is_none() || call == prior.call)
-                    }) {
+                if let Some(status @ ("completed" | "failed" | "stopped")) =
+                    value["status"].as_str()
+                {
+                    if run.is_some()
+                        && self.retired.iter().any(|(prior_id, prior)| {
+                            prior_id == &id
+                                && prior.run == run
+                                && (call.is_none() || call == prior.call)
+                        })
+                    {
                         push_task_report(&value, status, None, out);
                     }
                 }
@@ -214,18 +263,27 @@ impl TaskLedger {
         } else {
             return false;
         };
+        let arm_stop = subtype == "task_notification"
+            && status == "stopped"
+            && previous.is_none_or(|old| {
+                !old.stop_notified
+                    && (old.live() || matches!(old.status.as_str(), "stopped" | "killed"))
+            });
         let task = TaskReport {
             run,
             call,
             status: status.to_owned(),
-            background: roster || task_backgrounded(&value)
-                .unwrap_or_else(|| same.is_some_and(|old| old.background)),
+            stop_notified: arm_stop || same.is_some_and(|old| old.stop_notified),
+            background: roster
+                || task_backgrounded(&value)
+                    .unwrap_or_else(|| same.is_some_and(|old| old.background)),
         };
         let retired = self.retired.iter().any(|(prior_id, prior)| {
-            prior_id == &id && match (&prior.run, &task.run) {
-                (Some(a), Some(b)) => a == b,
-                _ => task.call.is_some() && task.call == prior.call,
-            }
+            prior_id == &id
+                && match (&prior.run, &task.run) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => task.call.is_some() && task.call == prior.call,
+                }
         });
         if retired && (task.live() || same.is_none_or(|old| old.live())) {
             return false;
@@ -241,13 +299,31 @@ impl TaskLedger {
         {
             return false;
         }
-        let arm_stop = subtype == "task_notification" && status == "stopped"
-            && previous.is_none_or(|old| old.live());
-        if let Some(old) = previous.filter(|old| replacing && old.live()) {
-            if roster {
-                old.stopped(&id, out);
+        if arm_stop {
+            // A later different run may legitimately reuse this call.
+            if let Some(old) = same.filter(|old| !old.live()) {
+                if let Some((_, prior)) = self.retired.iter_mut().rev().find(|(key, prior)| {
+                    key == &id && prior.run == old.run && prior.call == old.call
+                }) {
+                    *prior = task.clone();
+                }
             }
-            self.retire(&id, old.clone());
+            self.last_stop = Some((id.clone(), value["session_id"].as_str().map(str::to_owned)));
+        }
+        if let Some(old) = previous.filter(|old| replacing && old.live()) {
+            let mut prior = old.clone();
+            if roster
+                && !complementary_ids(
+                    old.run.as_deref(),
+                    old.call.as_deref(),
+                    task.run.as_deref(),
+                    task.call.as_deref(),
+                )
+            {
+                old.stopped(&id, out);
+                prior.status = "stopped".into();
+            }
+            self.retire(&id, prior);
         }
         if !task.live() && !retired {
             self.retire(&id, task.clone());
@@ -280,10 +356,32 @@ impl TaskLedger {
         for task in tasks {
             self.report(task.clone(), true, &mut changes);
         }
-        let pending = self.current.values().filter(|t| t.background && t.status == "running").count();
+        // A legacy roster can re-list a task without any identity after
+        // an empty snapshot. That makes input available again, but never
+        // resurrects the old task's control rights.
+        let pending = tasks.iter().filter(|row| {
+            let anonymous = ["run_id", "tool_use_id"].iter().all(|key| {
+                row[*key].as_str().is_none_or(|s| s.trim().is_empty())
+            });
+            row["status"].as_str().is_none_or(|s| s == "running")
+                && (anonymous || row["task_id"].as_str().and_then(|id| self.current.get(id))
+                    .is_some_and(|t| t.background && t.status == "running"))
+        }).count();
         out.push(EngineEvent::BackgroundTasks { pending });
         out.extend(changes);
     }
+}
+
+pub(super) fn complementary_ids(
+    prior_run: Option<&str>,
+    prior_call: Option<&str>,
+    run: Option<&str>,
+    call: Option<&str>,
+) -> bool {
+    matches!(
+        (prior_run, prior_call, run, call),
+        (Some(_), None, None, Some(_)) | (None, Some(_), Some(_), None)
+    )
 }
 
 fn task_backgrounded(value: &Value) -> Option<bool> {
@@ -302,6 +400,12 @@ fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out
         return;
     };
     let mut details = serde_json::Map::new();
+    // Roster omission and metadata-only updates can project a stopped
+    // status. Neither is fresh evidence that a stop request succeeded.
+    // The reader strips this private marker before publishing the row.
+    if status == "stopped" && value["status"].is_null() {
+        details.insert("event".into(), Value::from("inferred_stop"));
+    }
     if let Some(event) = value.get("subtype").and_then(Value::as_str) {
         if event == "task_started" {
             details.insert("event".into(), Value::String("started".into()));

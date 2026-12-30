@@ -662,16 +662,23 @@ async fn control_claude_task_in_registry(
         registry: &'a ProcessRegistry,
         run: &'a str,
         id: &'a str,
+        cancel_stop: bool,
     }
     impl Drop for PendingTask<'_> {
         fn drop(&mut self) {
             self.registry.remove_pending_rpc_reply(self.run, self.id);
+            if self.cancel_stop {
+                activity::cancel_claude_stop(self.run, self.id);
+            }
         }
     }
 
     let entry = registry.get(session_id).ok_or("The CLI task has ended")?;
     if task_run_id.is_none() && tool_use_id.is_none()
-        || [task_run_id, tool_use_id].into_iter().flatten().any(|id| id.trim().is_empty())
+        || [task_run_id, tool_use_id]
+            .into_iter()
+            .flatten()
+            .any(|id| id.trim().is_empty())
     {
         return Err("The CLI task has ended".into());
     }
@@ -686,7 +693,15 @@ async fn control_claude_task_in_registry(
         .ok_or("The CLI task has ended")?;
     let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
     let response = registry.register_pending_rpc_reply(&entry.run_id, &id)?;
-    let _pending = PendingTask { registry, run: &entry.run_id, id: &id };
+    let mut pending = PendingTask {
+        registry,
+        run: &entry.run_id,
+        id: &id,
+        cancel_stop: stop,
+    };
+    if stop && !activity::register_claude_stop(&entry.run_id, &id, &owner) {
+        return Err("The CLI task has ended".into());
+    }
     let subtype = if stop { "stop_task" } else { "get_task_output" };
     let line = serde_json::json!({
         "type": "control_request",
@@ -694,14 +709,20 @@ async fn control_claude_task_in_registry(
         "request": { "subtype": subtype, "task_id": task_id },
     })
     .to_string();
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        registry.write_claude_task_if_owned(session_id, &entry, &owner, line).await?;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        registry
+            .write_claude_task_if_owned(session_id, &entry, &owner, line)
+            .await?;
         response
             .await
             .map_err(|_| "The CLI stopped accepting task requests".to_string())?
     })
     .await
-    .unwrap_or_else(|_| Err("The CLI task did not respond".into()))
+    .unwrap_or_else(|_| Err("The CLI task did not respond".into()));
+    if result.is_ok() {
+        pending.cancel_stop = false;
+    }
+    result
 }
 
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks

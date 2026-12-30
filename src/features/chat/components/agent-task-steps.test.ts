@@ -10,6 +10,7 @@ import {
   agentState,
   subagentRefsFromArgs,
 } from "./agent-task-steps";
+import { claudeTaskReports, nativeTaskBinding } from "./agent-task-steps/subagent-protocol";
 
 function tool(seq: number, text: string, args?: unknown, result?: unknown): Message {
   return { seq, role: "tool", text, ts: null, args, result } as Message;
@@ -40,6 +41,142 @@ describe("merged edit receipts", () => {
 });
 
 describe("native Claude task reports", () => {
+  const launch = { ...tool(1, "Bash", { command: "sleep 5", run_in_background: true }), toolCallId: "launch" };
+  const task = { id: "bg", tool_use_id: "launch", is_backgrounded: true };
+
+  it.each(["paused", "failed", "stopped"])("updates logs without changing a %s task's verdict or time", (status) => {
+    const native = [launch, claudeTask(2, { ...task, status })];
+    const legacy = [{ ...launch, result: { task_id: task.id, status } }];
+    for (const rows of [native, legacy]) {
+      const before = deriveSessionRunGraph(rows, [], false, "claude").backgroundTasks[0];
+      expect(before.state).toBe(status);
+      for (const result of ["one log line", { status: "success", stdout: "one log line" }]) {
+        const read = { ...tool(3, "TaskOutput", { task_id: task.id }, result), ts: new Date(3000).toISOString() };
+        const graph = deriveSessionRunGraph([...rows, read], [], false, "claude");
+        expect(graph.backgroundTasks).toMatchObject([{ state: status, output: "one log line", endedAtMs: before.endedAtMs }]);
+        expect(graph.completedCount).toBe(0);
+      }
+    }
+  });
+
+  it.each([{ isError: true, error: "read timed out" }, { status: "timeout" }])(
+    "keeps accepting progress after a TaskOutput read error %j", (result) => {
+      const rows = [
+        launch, claudeTask(2, { ...task, status: "running" }),
+        tool(3, "TaskOutput", { task_id: task.id }, result),
+      ];
+      expect(deriveSessionRunGraph(rows, [], false, "claude").activeCount).toBe(1);
+      const progress = claudeTask(4, { id: task.id, event: "progress", status: "running", summary: "still working" });
+      expect(claudeTaskReports([...rows, progress]).byToolCall.get("launch"))
+        .toMatchObject({ state: "active", summary: "still working" });
+    },
+  );
+
+  it.each([
+    [{ exitCode: 0 }, "complete"],
+    [{ exit_code: 2 }, "failed"],
+    [{ status: "success", task: { status: "failed" } }, "failed"],
+    [{ status: "success", task: { exit_code: 0 } }, "complete"],
+  ] as const)(
+    "uses the explicit target status or exit %j on a nonblocking read", (exit, state) => {
+      const rows = [
+        launch, claudeTask(2, { ...task, status: "running" }),
+        tool(3, "TaskOutput", { task_id: task.id, block: false }, { ...exit, stdout: "last line" }),
+      ];
+      const graph = deriveSessionRunGraph(rows, [], false, "claude");
+      expect(graph.backgroundTasks).toMatchObject([{ state, output: "last line" }]);
+      expect(graph.completedCount).toBe(state === "complete" ? 1 : 0);
+    },
+  );
+
+  it("keeps an active task unconfirmed on unstructured output or an invalid exit", () => {
+    const rows = [launch, claudeTask(2, { ...task, status: "running" })];
+    for (const result of ["Process exited with code 2", { exit_code: "0" }, { exitCode: 1.5 }, { subtype: "success" }]) {
+      const graph = deriveSessionRunGraph([...rows, tool(3, "TaskOutput", { task_id: task.id }, result)], [], false, "claude");
+      expect(graph.activeCount).toBe(1);
+      expect(graph.completedCount).toBe(0);
+    }
+  });
+
+  it("enriches one call-only generation with a late run and keeps its details through failure", () => {
+    const rows = [
+      launch,
+      claudeTask(2, { ...task, event: "started", status: "running", description: "original", model: "model-a" }),
+      claudeTask(3, { ...task, event: "progress", run_id: "A", status: "running", last_tool_name: "Read" }),
+      claudeTask(4, { id: task.id, run_id: "A", status: "failed", summary: "exit 2" }),
+    ];
+    const reports = claudeTaskReports(rows);
+    expect(reports.byId.size).toBe(1);
+    expect(reports.byTaskId.get(task.id)).toMatchObject([{
+      generation: 1, runId: "A", description: "original", model: "model-a", activity: [{ label: "Read" }],
+      state: "failed", summary: "exit 2",
+    }]);
+    expect(reports.byId.get("bg\u0000A")).toBe(reports.byToolCall.get("launch"));
+    expect(deriveSessionRunGraph(rows, [], false, "claude").backgroundTasks).toMatchObject([{
+      nativeTaskRunId: "A", nativeTaskRunAmbiguous: false, state: "failed",
+    }]);
+  });
+
+  it("keeps a directed stop captured before the run id arrived on its original generation", () => {
+    const rows = [
+      launch, claudeTask(2, { ...task, event: "started", status: "running" }),
+      { ...tool(3, "TaskStop", { task_id: task.id }, { subtype: "success" }), receiptOrder: 5,
+        claudeStopTarget: { taskId: task.id, toolCallId: "launch", generation: 1 } },
+      claudeTask(4, { ...task, event: "progress", run_id: "A", status: "running" }),
+    ];
+    expect(deriveSessionRunGraph(rows, [], true, "claude").backgroundTasks)
+      .toMatchObject([{ state: "stopped", nativeTaskRunId: "A" }]);
+  });
+
+  it("ignores a runless old stop when the task and call ids are shared by two runs", () => {
+    const rows = [
+      launch,
+      claudeTask(2, { ...task, run_id: "A", event: "started", status: "running" }),
+      claudeTask(3, { ...task, run_id: "B", event: "started", status: "running" }),
+      claudeTask(4, { ...task, event: "notification", status: "stopped" }),
+      claudeTask(5, { ...task, run_id: "B", event: "progress", status: "running", summary: "new" }),
+    ];
+    const reports = claudeTaskReports(rows);
+    expect(reports.byTaskId.get(task.id)).toMatchObject([
+      { runId: "A", state: "active" }, { runId: "B", state: "active", summary: "new" },
+    ]);
+    expect(nativeTaskBinding(reports, "launch")).toMatchObject({ nativeTaskId: undefined, nativeTaskRunAmbiguous: true });
+    const failed = { ...launch, result: { isError: true }, receiptOrder: 6 };
+    expect(claudeTaskReports([failed, ...rows.slice(1)]).byTaskId.get(task.id)?.map(run => run.state))
+      .toEqual(["active", "active"]);
+  });
+
+  it("does not assume a run-only report belongs to an earlier call-only generation", () => {
+    const rows = [
+      launch, claudeTask(2, { ...task, event: "started", status: "running" }),
+      claudeTask(3, { id: task.id, run_id: "B", status: "running" }),
+      claudeTask(4, { id: task.id, status: "stopped" }),
+    ];
+    const reports = claudeTaskReports(rows);
+    expect(reports.byTaskId.get(task.id)).toMatchObject([
+      { toolCallId: "launch", state: "active" }, { runId: "B", state: "active" },
+    ]);
+    expect(nativeTaskBinding(reports, "launch")).toMatchObject({ nativeTaskRunId: undefined, nativeTaskRunAmbiguous: true });
+  });
+
+  it("settles both reused generations on process exit for live and folded Claude rows", () => {
+    const calls = [launch, { ...launch, seq: 3, toolCallId: "retry" }];
+    const starts = calls.map((call, i) => claudeTask(call.seq + 1, {
+      ...task, tool_use_id: call.toolCallId, run_id: String(i), event: "started", status: "running",
+    }));
+    const stops = calls.map((_, i) => claudeTask(5 + i, { id: task.id, run_id: String(i), status: "stopped" }));
+    const live = [calls[0], starts[0], calls[1], starts[1], ...stops].map(row => ({ ...row, receiptOrder: row.seq }));
+    const folded: Message[] = JSON.parse(JSON.stringify(live.slice(0, 4)));
+    const graph = deriveSessionRunGraph(live, [], false, "claude");
+    expect(graph.backgroundTasks).toMatchObject([
+      { toolCallId: "launch", nativeTaskRunId: "0", state: "stopped" },
+      { toolCallId: "retry", nativeTaskRunId: "1", state: "stopped" },
+    ]);
+    expect(graph.activeCount).toBe(0);
+    expect(graph.completedCount).toBe(0);
+    expect(deriveSessionRunGraph(live.slice(4), folded, false, "claude")).toEqual(graph);
+  });
+
   it.each(["Agent", "Bash"])("isolates %s runless starts, including an unbound successor", (kind) => {
     const dispatch = (seq: number, toolCallId: string) => ({
       ...tool(seq, kind, { description: toolCallId, command: "sleep 5", run_in_background: true }), toolCallId,
@@ -456,6 +593,40 @@ describe("subagent models", () => {
 });
 
 describe("subagent counting", () => {
+  it.each([true, false])("keeps OMP instructions and results per dispatch after a top-level error (call ids: %s)", (ids) => {
+    const dispatch = (seq: number, task: string, result: unknown) => ({
+      ...tool(seq, "task", { tasks: [{ name: "Worker", task }] }, result),
+      toolCallId: ids ? "call-" + seq : undefined,
+    });
+    const first = dispatch(1, "inspect files", { isError: true, output: "dispatch rejected" });
+    const retry = dispatch(3, "run checks", {
+      details: { progress: [{ index: 0, id: "Worker", status: "completed", result: "checks passed" }] },
+    });
+    const graph = deriveSessionRunGraph([first, { seq: 2, role: "user", text: "retry", ts: null }, retry], [], false, "omp");
+    expect(graph.subagents).toMatchObject([
+      { key: "1:dispatch:0", detail: "inspect files", state: "failed", result: "dispatch rejected" },
+      { key: "3:dispatch:0", detail: "run checks", state: "complete", result: "checks passed" },
+    ]);
+    expect(graph.completedCount).toBe(1);
+    expect(deriveAgentTaskSteps([first], true, "omp")[0].state).toBe("failed");
+  });
+
+  it("does not share a later worker's progress with an earlier dispatch lacking a receipt", () => {
+    const first = { ...tool(1, "task", { tasks: [{ name: "Worker", task: "first" }] }), toolCallId: "first" };
+    const next = tool(2, "task", { tasks: [{ name: "Worker", task: "second" }] }, {
+      details: { progress: [{ id: "Worker", status: "completed", result: "second result" }] },
+    });
+    const steps = deriveAgentTaskSteps([first, next], true, "omp");
+    expect(steps.map(s => [s.detail, s.state, s.result])).toEqual([
+      ["first", "active", undefined], ["second", "complete", "second result"],
+    ]);
+    const failure = {
+      ...first, seq: 3, role: AGENT_STATUS_ROLE, text: "", result: { isError: true, output: "launch failed" },
+    };
+    expect(deriveAgentTaskSteps([first, next, failure], true, "omp").map(s => [s.detail, s.state, s.result]))
+      .toEqual([["first", "failed", "launch failed"], ["second", "complete", "second result"]]);
+  });
+
   it("preserves explicit Codex failures and stops through done, next turn and history reload", () => {
     const rows = [tool(1, "spawn_agent", { tasks: [{ id: "a" }] }, { details: { progress: [{ id: "a", index: 0, status: "errored" }] } }),
       tool(2, "spawn_agent", { tasks: [{ id: "b" }] }, { details: { progress: [{ id: "b", index: 0, status: "stopped" }] } })];

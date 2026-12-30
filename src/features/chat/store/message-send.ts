@@ -124,7 +124,8 @@ function beginTurn(
     : undefined;
   const cached = get().bySession[key];
   // Bot resolution may have awaited IPC after the user clicked "send now".
-  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  if (queued && (!cached?.queue.includes(queued) || cached.streaming ||
+      (!intentional && (cached.interrupted || cached.queuePaused || cached.deliveryUncertain)))) return null;
   const existingSource = cached?.historySource;
   if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
@@ -193,14 +194,13 @@ function beginTurn(
       ...(queued && { queue: cached.queue.filter(item => item !== queued) }),
       historySource,
       observedTurn: undefined,
-      error: null,
+      error: !intentional && cached?.deliveryUncertain ? cached.error : null,
       codexProviderConflict: undefined,
-      deliveryUncertain: false,
       interrupted: false,
       turnStartedAt: Date.now(),
       activeModel: model,
       sendOwner: owner,
-      ...(intentional && { queuePaused: false }),
+      ...(intentional && { queuePaused: false, deliveryUncertain: false }),
       // The launch record: this is what the next send starts from.
       requestedModel: model,
       activeEffort: effort,
@@ -535,16 +535,22 @@ export async function sendPrompt(
   if (abandonedDuringPreparation(turn)) return false;
   const launch = registerLaunch(turn, scope, beforeTurn, agentResolveError);
   try {
-    const result = await startTurn(turn, launch, memoryBot);
-    if (pendingSend.stopping) await pendingSend.stopping;
-    context.launchesByOwner.delete(pendingSend.owner);
+    let result;
+    try {
+      result = await startTurn(turn, launch, memoryBot);
+    } finally {
+      if (pendingSend.stopping) await pendingSend.stopping;
+      // A buffered terminal can schedule history recovery in the next
+      // microtask. That read must see the launch as acknowledged already.
+      releaseUnacked();
+      context.launchesByOwner.delete(pendingSend.owner);
+    }
     return await acceptLaunch(turn, launch, result, pendingSwitch, switchEvent);
   } catch (error) {
-    if (pendingSend.stopping) await pendingSend.stopping;
     return rejectTurn(turn, launch, error);
   } finally {
-    context.launchesByOwner.delete(pendingSend.owner);
-    releaseUnacked();
+    // A rejection, supersession or early terminal can skip the retry.
+    pendingSend.retryStop?.resolve(false);
     if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     events.replayUnclaimedEvents(replayDeps);
   }

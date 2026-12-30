@@ -366,6 +366,30 @@ fn is_subagent_history_tool(message: &Message) -> bool {
         || ["spawn agent", "agent swarm", "agent_swarm", "workflow", "subagent", "todo"].iter().any(|name| head.contains(name))
 }
 
+// Match the two native function_call_output headers accepted by
+// historyExitCode in shell-commands.ts. Command output after "Output:" is
+// untrusted, even when a line in it looks exactly like an exit report.
+fn codex_header_exit(text: &str) -> Option<i64> {
+    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\A(?:",
+            r"(?:Chunk ID: \S+\r?\n)?Wall time: [0-9.]+ seconds\r?\n",
+            r"Process exited with code (-?[0-9]+)\r?\n(?:Original token count: [0-9]+\r?\n)?",
+            r"|Exit code: (-?[0-9]+)\r?\nWall time: [0-9.]+ seconds\r?\n",
+            r")Output:"
+        ))
+        .expect("Codex receipt header")
+    });
+    let captures = HEADER.captures(text)?;
+    let code = captures
+        .get(1)
+        .or_else(|| captures.get(2))?
+        .as_str()
+        .parse::<i64>()
+        .ok()?;
+    (code.unsigned_abs() <= (1 << 53) - 1).then_some(code)
+}
+
 pub(super) fn summary_result(result: &serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let mut state = serde_json::Map::new();
@@ -392,6 +416,24 @@ pub(super) fn summary_result(result: &serde_json::Value) -> serde_json::Value {
     if let Some(text) = result.as_str() {
         if text.len() <= OUTPUT_PREVIEW_BYTES {
             return result.clone();
+        }
+        if let Some(code) = codex_header_exit(text) {
+            state.insert("exitCode".into(), code.into());
+        }
+    }
+    // Keep only numeric exit evidence from nested Codex metadata. Copying
+    // the whole metadata object could bypass the preview budget.
+    if let Some(metadata) = result.get("metadata") {
+        let mut exits = serde_json::Map::new();
+        for key in ["exit_code", "exitCode"] {
+            if let Some(code) = metadata.get(key).and_then(Value::as_i64) {
+                if code.unsigned_abs() <= (1 << 53) - 1 {
+                    exits.insert(key.into(), code.into());
+                }
+            }
+        }
+        if !exits.is_empty() {
+            state.insert("metadata".into(), Value::Object(exits));
         }
     }
     let mut remaining = OUTPUT_PREVIEW_BYTES;

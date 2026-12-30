@@ -263,3 +263,51 @@ fn global_map_lifecycle_and_snapshot() {
         a.apply(&task("running", Some("progress"), "runB"), 9);
         assert!(a.claude_tasks.running("task1").is_none(), "terminal runB must not be revived by late progress");
     }
+
+#[test]
+fn claude_same_call_late_stop_cannot_take_the_next_run() {
+    let mut tasks = ClaudeOwnership::default();
+    let report = |event: &str, run: &str| {
+        serde_json::json!({"event":event, "run_id":run, "tool_use_id":"call"})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    tasks.observe("t", "running", &report("started", ""));
+    let first = tasks.running("t").unwrap().generation;
+    tasks.observe("t", "running", &report("progress", "A"));
+    assert_eq!(tasks.running("t").unwrap().generation, first);
+    assert_eq!(
+        tasks.running("t").unwrap().task_run_id.as_deref(),
+        Some("A")
+    );
+    tasks.observe("t", "running", &report("started", "B"));
+    let second = tasks.running("t").unwrap().clone();
+    assert_ne!(second.generation, first);
+    tasks.observe("t", "stopped", &report("notification", ""));
+    assert_eq!(tasks.running("t"), Some(&second));
+    tasks.observe("t", "running", &report("progress", "B"));
+    assert_eq!(tasks.running("t"), Some(&second));
+    tasks.observe("t", "failed", &report("notification", "B"));
+    assert!(tasks.running("t").is_none());
+}
+
+#[test]
+fn claude_complementary_sparse_sightings_require_confirmation_in_either_order() {
+    for (first, second) in [("tool_use_id", "run_id"), ("run_id", "tool_use_id")] {
+        let mut tasks = ClaudeOwnership::default();
+        let row = |field: &str| serde_json::Map::from_iter([(field.into(), Value::from("one"))]);
+        tasks.observe("t", "running", &row(first));
+        let old = tasks.running("t").unwrap().clone();
+        tasks.observe("t", "running", &row(second));
+        assert!(tasks.running("t").is_none());
+        let mut confirmed = row(second);
+        confirmed.insert(first.into(), Value::from("two"));
+        confirmed.insert("event".into(), Value::from("started"));
+        tasks.observe("t", "running", &confirmed);
+        let new = tasks.running("t").unwrap();
+        assert_ne!(new.generation, old.generation);
+        assert_eq!(new.identity_details()[first], "two");
+        assert_eq!(new.identity_details()[second], "one");
+    }
+}

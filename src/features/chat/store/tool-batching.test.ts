@@ -5,7 +5,7 @@ import type { EngineEventPayload } from "@/lib/events";
 import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "../store";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
+import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, nextReceiptOrder, runRouting } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}) } }));
 
@@ -167,8 +167,10 @@ describe("ordered tool batches", () => {
         for (const batch of batches) {
           const previous = store.getState().bySession[KEY].messages;
           const cold = setup(previous.slice());
-          appendToolMessages(cold.deps.set, KEY, batch, null);
-          appendToolMessages(deps.set, KEY, batch, null);
+          // Stamp each incoming event once, as handleEngineEvents does.
+          const incoming = batch.map(tool => ({ ...tool, receiptOrder: nextReceiptOrder() }));
+          appendToolMessages(cold.deps.set, KEY, incoming, null);
+          appendToolMessages(deps.set, KEY, incoming, null);
           expect(store.getState().bySession[KEY].messages).toEqual(cold.store.getState().bySession[KEY].messages);
         }
       },

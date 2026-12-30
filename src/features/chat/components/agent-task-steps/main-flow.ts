@@ -1,7 +1,7 @@
 import type { Message } from "@/lib/ipc";
 import { isBackgroundCommandTool } from "./background-tasks";
 import { argText, factsOf, isEditToolLabel, parseTimestampMs, runRowsOf } from "./history";
-import { agentState, dispatchRefsByIndex, isSubagentToolLabel } from "./subagent-protocol";
+import { agentState, claudeTaskReports, dispatchRefsByIndex, isSubagentToolLabel } from "./subagent-protocol";
 import {
   codexCommand,
   codexCommandState,
@@ -18,7 +18,7 @@ import {
   SHELLS,
 } from "./shell-commands";
 import { todoPayloadOf } from "./todos";
-import type { MainFlowStep, MainFlowStepState } from "./types";
+import type { AgentTaskStepState, MainFlowStep, MainFlowStepState } from "./types";
 
 type MainTool = Pick<MainFlowStep, "kind" | "label" | "detail" | "title" | "command">;
 
@@ -93,11 +93,13 @@ function isTodoOrControlTool(message: Message): boolean {
 
 function defaultStepState(
   row: Message, command: string | undefined, streaming: boolean, followed: boolean, dispatch: boolean,
+  nativeState?: AgentTaskStepState,
 ): MainFlowStepState {
   const result = row.result && typeof row.result === "object" ? row.result as Record<string, unknown> : undefined;
   const reported = agentState(result?.status);
   if (resultIndicatesFailure(row.result, command)) return "failed";
   if (reported === "paused" || reported === "stopped") return reported;
+  if (nativeState && nativeState !== "active") return nativeState;
   if (typeof result?.exitCode === "number" || typeof result?.exit_code === "number") return "complete";
   if (result?.partialResult === true && (reported === undefined || reported === "active")) {
     return streaming ? "active" : "stopped";
@@ -112,6 +114,7 @@ export function deriveMainFlowSteps(
   messages: Message[], streaming: boolean, backgroundSeqs?: ReadonlySet<number>, engine?: string,
 ): MainFlowStep[] {
   const { turnStart, tools } = runRowsOf(messages);
+  const reports = !engine || engine === "claude" ? claudeTaskReports(messages) : undefined;
   const steps: MainFlowStep[] = [];
   for (const { row, index } of tools) {
     if (index < turnStart) continue;
@@ -140,8 +143,9 @@ export function deriveMainFlowSteps(
     const command = classification.kind === "dispatch"
       ? undefined
       : classification.command ?? commandArgument(row.args) ?? row.text.split("·")[0].trim();
+    const native = classification.command && row.toolCallId ? reports?.byToolCall.get(row.toolCallId) : undefined;
     const state = (codex ? codexCommandState(row, index >= turnStart, streaming) : undefined)
-      ?? defaultStepState(row, command, streaming, index < messages.length - 1, dispatch);
+      ?? defaultStepState(row, command, streaming, index < messages.length - 1, dispatch, native?.state);
     const { output, stderr } = dispatch ? {} : commandOutput(row.result);
     const result = output ?? (!dispatch && row.result != null && typeof row.result === "object"
       ? JSON.stringify(row.result, null, 2) : undefined);

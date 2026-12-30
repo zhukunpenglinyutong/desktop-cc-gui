@@ -19,16 +19,15 @@ impl ClaudeEngine {
             });
         } else if subtype == Some("init") {
             report_init(value, out);
-                } else if matches!(subtype, Some("task_started" | "task_progress" | "task_updated" | "task_notification")) {
-                    let arm_stop = self.tasks.lock().unwrap_or_else(|e| e.into_inner())
-                        .report(value.clone(), false, out);
-                    if arm_stop {
-                        *self.stopped_task_result_pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        } else if matches!(subtype, Some("task_started" | "task_progress" | "task_updated" | "task_notification")) {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if tasks.report(value.clone(), false, out) {
+                *self.stopped_task_result_pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
             }
         } else if subtype == Some("background_tasks_changed") {
-                    if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
-                        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).roster(tasks, out);
-                    }
+            if let Some(tasks) = value.get("tasks").and_then(Value::as_array) {
+                self.tasks.lock().unwrap_or_else(|e| e.into_inner()).roster(tasks, out);
+            }
         } else if subtype == Some("compact_boundary") {
             if let Some(post_tokens) = value
                 .get("compactMetadata")
@@ -177,20 +176,40 @@ impl ClaudeEngine {
     }
 
     pub(super) fn on_result(&self, value: &Value, out: &mut Vec<EngineEvent>) {
-        let stopped_task_result = self
-            .stopped_task_result_pending
-            .lock()
-            .map(|mut lock| std::mem::take(&mut *lock))
-            .unwrap_or(false);
-        if stopped_task_result
-        && value.get("num_turns").and_then(Value::as_u64) == Some(0)
-        && value.get("is_error").and_then(Value::as_bool) != Some(true)
-        // Absent or blank: a CLI variant that omits `result` on
-        // this bookkeeping line must not resurrect the old bug.
-        && value
-            .get("result")
-            .and_then(Value::as_str)
-            .map_or(true, |text| text.trim().is_empty())
+        let receipt = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self
+                .stopped_task_result_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *pending)
+                && tasks.last_stop.take().is_some_and(|(id, session)| {
+                    value["task_id"].as_str().is_none_or(|task| task == id)
+                        && session
+                            .as_deref()
+                            .zip(value["session_id"].as_str())
+                            .is_none_or(|(a, b)| a == b)
+                        && tasks.current.get(&id).is_some_and(|task| {
+                            task.stop_notified
+                                && value["run_id"]
+                                    .as_str()
+                                    .is_none_or(|run| task.run.as_deref() == Some(run))
+                                && value["tool_use_id"]
+                                    .as_str()
+                                    .is_none_or(|call| task.call.as_deref() == Some(call))
+                        })
+                })
+        };
+        // The next result consumes the eligibility, including a real result
+        // or error. Only a blank successful zero-turn receipt is hidden.
+        if receipt
+            && value["num_turns"].as_u64() == Some(0)
+            && value["is_error"].as_bool() != Some(true)
+            && value["subtype"].as_str().is_none_or(|s| s == "success")
+            && (value["result"].is_null()
+                || value["result"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().is_empty()))
         {
             return;
         }

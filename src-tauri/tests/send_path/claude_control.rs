@@ -327,11 +327,41 @@ read -r unwanted && echo "$unwanted" >> received
     assert_eq!(received.matches("retry-now").count(), 1);
 }
 
-#[cfg(unix)]
+#[cfg(windows)]
+pub(super) const RETRY_FIXTURE: &str = r#"
+const fs = require('node:fs');
+const send = obj => console.log(JSON.stringify(obj));
+const roster = tasks => send({type:'system',subtype:'background_tasks_changed',tasks});
+const result = () => send({type:'result',subtype:'success',session_id:'bg-1'});
+let first = true;
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  fs.appendFileSync('prompts', line + '\n');
+  if (!first) {
+    roster([]);
+    fs.writeFileSync('reply.json', line);
+    result();
+    return;
+  }
+  first = false;
+  send({type:'system',subtype:'init',session_id:'bg-1'});
+  roster([{task_id:'a1'}]);
+  result();
+  roster([]);
+  send({type:'system',subtype:'api_retry',attempt:1,max_retries:8,retry_delay_ms:180000});
+  const wait = setInterval(() => {
+    if (!fs.existsSync('reopen')) return;
+    clearInterval(wait);
+    roster([{task_id:'a1'}]);
+    send({type:'assistant',message:{model:'ready'}});
+  }, 20);
+});
+"#;
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
 async fn parked_claude_progress_extends_wait_and_new_tasks_reopen_input() {
     let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(unix)]
     let body = [APPROVAL_INIT, APPROVAL_BACKGROUND_TASK, APPROVAL_RESULT,
         r#"echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
 echo '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":8,"retry_delay_ms":180000}'
@@ -339,6 +369,12 @@ while [ ! -f reopen ]; do sleep 0.02; done
 "#,APPROVAL_BACKGROUND_TASK,
         "echo '{\"type\":\"assistant\",\"message\":{\"model\":\"ready\"}}'\nread -r next\necho \"$next\" > reply.json\n",
         APPROVAL_RESULT].concat();
+    #[cfg(windows)]
+    let body = RETRY_FIXTURE;
+    #[cfg(windows)]
+    fn recorded_reply(ws: &std::path::Path) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(ws.join("reply.json")).ok()?).ok()
+    }
     let (app, events, old, ws) = start_approval_run("retry-reopen", &body, "auto").await;
     eventually(|| position(&events, "retry")).await.unwrap();
     tokio::time::pause();
@@ -434,4 +470,152 @@ async fn parked_claude_restarts_on_workspace_mcp_config_change() {
     })
     .await
     .expect("workspace .mcp.json change should restart parked Claude");
+}
+
+// Exercise the public send and control commands against a fresh process for
+// every delay. The ready model line is a stdout barrier after the roster.
+#[cfg(unix)]
+fn stopped_fixture(reverse: bool) -> String {
+    let ack = r#"printf '{"type":"control_response","response":{"request_id":"%s","subtype":"success","response":{}}}\n' "$id"
+"#;
+    let stopped = r#"echo '{"type":"system","subtype":"task_updated","task_id":"a1","tool_use_id":"call","patch":{"status":"killed"}}'
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"call","status":"stopped"}'
+echo '{"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"call","status":"stopped"}'
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+"#;
+    [
+        APPROVAL_INIT,
+        r#"printf '%s\n' "$prompt" >> prompts
+echo '{"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"call","is_backgrounded":true}'
+echo '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a1","tool_use_id":"call"}]}'
+"#,
+        APPROVAL_RESULT,
+        r#"read -r request || exit 1
+printf '%s\n' "$request" >> requests
+id=$(printf '%s' "$request" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+"#,
+        if reverse { stopped } else { ack },
+        if reverse { ack } else { stopped },
+        r#"echo '{"type":"assistant","message":{"model":"ready"}}'
+while read -r next; do
+  printf '%s\n' "$next" >> prompts
+  echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"next reply"}}}'
+  echo '{"type":"result","subtype":"success","session_id":"bg-1","num_turns":1}'
+done
+"#,
+    ].concat()
+}
+
+#[cfg(windows)]
+fn stopped_fixture(reverse: bool) -> String {
+    r#"
+const fs = require('node:fs');
+const send = obj => console.log(JSON.stringify(obj));
+const task = { task_id: 'a1', tool_use_id: 'call' };
+let turns = 0;
+require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+  const frame = JSON.parse(line);
+  if (frame.type === 'user') {
+    fs.appendFileSync('prompts', line + '\n');
+    if (++turns === 1) {
+      send({type:'system',subtype:'init',session_id:'bg-1'});
+      send({type:'system',subtype:'task_started',...task,is_backgrounded:true});
+      send({type:'system',subtype:'background_tasks_changed',tasks:[task]});
+    } else {
+      send({type:'stream_event',event:{type:'content_block_delta',delta:{type:'text_delta',text:'next reply'}}});
+    }
+    send({type:'result',subtype:'success',session_id:'bg-1',num_turns:1});
+    return;
+  }
+  fs.appendFileSync('requests', line + '\n');
+  const ack = () => send({type:'control_response',response:{request_id:frame.request_id,subtype:'success',response:{}}});
+  const reverse = REVERSE;
+  if (!reverse) ack();
+  send({type:'system',subtype:'task_updated',...task,patch:{status:'killed'}});
+  for (let i=0; i<2; ++i) send({type:'system',subtype:'task_notification',...task,status:'stopped'});
+  send({type:'system',subtype:'background_tasks_changed',tasks:[]});
+  if (reverse) ack();
+  send({type:'assistant',message:{model:'ready'}});
+});
+"#.replace("REVERSE", if reverse { "true" } else { "false" })
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_manual_stop_allows_exactly_one_next_prompt() {
+    let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    for (reverse, delay) in [
+        (false, 0),
+        (true, 0),
+        (false, 250),
+        (false, 1000),
+        (false, 3000),
+    ] {
+        let tag = format!("manual-stop-{reverse}-{delay}");
+        let (app, events, old, ws) =
+            start_approval_run(&tag, &stopped_fixture(reverse), "auto").await;
+        eventually(|| position(&events, "done"))
+            .await
+            .expect("initial done");
+        engine::control_claude_task(
+            app.state(),
+            "bg-1".into(),
+            "a1".into(),
+            None,
+            true,
+            Some("call".into()),
+        )
+        .await
+        .unwrap();
+        if !reverse {
+            eventually(|| position(&events, "model"))
+                .await
+                .expect("roster drained");
+        }
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let next = interject(&app, &ws, &tag, "next prompt", None, None)
+            .await
+            .unwrap();
+        assert_ne!(old, next);
+        eventually(|| {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["runId"] == next && e["kind"] == "done")
+                .then_some(())
+        })
+        .await
+        .expect("new turn done");
+        let prompts = std::fs::read_to_string(ws.join("prompts")).unwrap();
+        assert_eq!(prompts.lines().count(), 2, "{tag}");
+        assert_eq!(
+            prompts
+                .lines()
+                .filter(|s| s.contains("next prompt"))
+                .count(),
+            1,
+            "{tag}"
+        );
+        let requests = std::fs::read_to_string(ws.join("requests")).unwrap();
+        let frame: Value = serde_json::from_str(&requests).unwrap();
+        assert_eq!(
+            frame["request"],
+            serde_json::json!({"subtype":"stop_task","task_id":"a1"})
+        );
+        let events = events.lock().unwrap();
+        let turns: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e["kind"].as_str()? {
+                kind @ ("done" | "turn_resumed" | "delta" | "error") => Some(kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, ["done", "delta", "done"], "{tag}");
+        assert!(events
+            .iter()
+            .any(|e| e["runId"] == next && e["data"] == "next reply"));
+    }
 }
