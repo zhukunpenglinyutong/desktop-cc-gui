@@ -149,6 +149,57 @@ function isBashTool(name: string): boolean {
   );
 }
 
+function CopyPayload({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const { copied, copy } = useCopied();
+  return (
+    <button
+      type="button"
+      aria-label={t("chat.copy")}
+      onClick={() => copy(text)}
+      className="flex size-6 cursor-pointer items-center justify-center rounded text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
+    >
+      {copied ? (
+        <Check className="size-3.5 text-lime-500" aria-hidden />
+      ) : (
+        <Copy className="size-3.5" aria-hidden />
+      )}
+    </button>
+  );
+}
+
+function DiffRow({ line }: { line: BoundedDiffLines["lines"][number] }) {
+  const isAdd = line.type === "add";
+  const isDel = line.type === "del";
+  const isHdr = line.type === "header";
+  return (
+    <div
+      className={cx(
+        "flex items-baseline px-2 py-[1px] hover:bg-background-secondary-hover/40",
+        isAdd && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+        isDel && "bg-red-500/10 text-red-700 dark:text-red-300",
+        isHdr && "bg-background-tertiary-default/50 text-sky-600 dark:text-sky-400 font-semibold"
+      )}
+    >
+      {/* Line Numbers */}
+      <span className="w-8 shrink-0 select-none text-right pr-2 text-[10px] text-text-quaternary tabular-nums">
+        {line.oldLineNo ?? ""}
+      </span>
+      <span className="w-8 shrink-0 select-none text-right pr-2 text-[10px] text-text-quaternary tabular-nums">
+        {line.newLineNo ?? ""}
+      </span>
+      {/* Sign */}
+      <span className="w-4 shrink-0 select-none text-center font-bold">
+        {isAdd ? "+" : isDel ? "-" : isHdr ? "@" : " "}
+      </span>
+      {/* Line text */}
+      <span className="flex-1 whitespace-pre-wrap break-all pl-1">
+        {line.text || " "}
+      </span>
+    </div>
+  );
+}
+
 /** Git Diff-style file change viewer. Renders the precomputed window so the
  *  panel opens on the click frame; the unbounded line set is built only when
  *  the user asks for every line. */
@@ -160,7 +211,6 @@ const FileDiffViewer = memo(function FileDiffViewer({
   path?: string | null;
 }) {
   const { t } = useTranslation();
-  const { copied, copy } = useCopied();
   const [showAll, setShowAll] = useState(false);
   const { edit, total, addCount, delCount } = preview;
   const lines = useMemo(
@@ -188,18 +238,7 @@ const FileDiffViewer = memo(function FileDiffViewer({
             )}
           </div>
         </div>
-        <button
-          type="button"
-          aria-label={t("chat.copy")}
-          onClick={() => copy(copyText)}
-          className="flex size-6 cursor-pointer items-center justify-center rounded text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
-        >
-          {copied ? (
-            <Check className="size-3.5 text-lime-500" aria-hidden />
-          ) : (
-            <Copy className="size-3.5" aria-hidden />
-          )}
-        </button>
+        <CopyPayload text={copyText} />
       </div>
 
       {/* Diff Content */}
@@ -210,38 +249,7 @@ const FileDiffViewer = memo(function FileDiffViewer({
           </div>
         ) : (
           <>
-            {lines.map((line, idx) => {
-              const isAdd = line.type === "add";
-              const isDel = line.type === "del";
-              const isHdr = line.type === "header";
-              return (
-                <div
-                  key={idx}
-                  className={cx(
-                    "flex items-baseline px-2 py-[1px] hover:bg-background-secondary-hover/40",
-                    isAdd && "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
-                    isDel && "bg-red-500/10 text-red-700 dark:text-red-300",
-                    isHdr && "bg-background-tertiary-default/50 text-sky-600 dark:text-sky-400 font-semibold"
-                  )}
-                >
-                  {/* Line Numbers */}
-                  <span className="w-8 shrink-0 select-none text-right pr-2 text-[10px] text-text-quaternary tabular-nums">
-                    {line.oldLineNo ?? ""}
-                  </span>
-                  <span className="w-8 shrink-0 select-none text-right pr-2 text-[10px] text-text-quaternary tabular-nums">
-                    {line.newLineNo ?? ""}
-                  </span>
-                  {/* Sign */}
-                  <span className="w-4 shrink-0 select-none text-center font-bold">
-                    {isAdd ? "+" : isDel ? "-" : isHdr ? "@" : " "}
-                  </span>
-                  {/* Line text */}
-                  <span className="flex-1 whitespace-pre-wrap break-all pl-1">
-                    {line.text || " "}
-                  </span>
-                </div>
-              );
-            })}
+            {lines.map((line, idx) => <DiffRow key={idx} line={line} />)}
             {!showAll && total > TOOL_DIFF_PREVIEW_LINES ? (
               <div className="flex items-center justify-between border-t border-border-secondary/60 bg-background-secondary-default/40 px-3 py-1.5 text-[11px] text-text-tertiary">
                 <span>
@@ -444,6 +452,49 @@ function ToolResultContent({
   return <>{rows}{truncated && <ShowAll shown={shown} total={total} onClick={() => setShowFull(true)} />}</>;
 }
 
+function CommandResult({ result }: { result: unknown }) {
+  const { t } = useTranslation();
+  const [showResult, setShowResult] = useState(true);
+
+  const parts = useMemo(() => toolResultParts(result), [result]);
+  const formattedResult = useMemo(() => parts ? null : executionResultOf(result), [parts, result]);
+  const isError = formattedResult?.isError ?? parts?.some((part) => "isError" in part && part.isError) ?? false;
+
+  if (!parts && !formattedResult) return null;
+  return (
+    <div className="border-t border-border-secondary bg-background-primary-default">
+      <div className="flex items-center justify-between px-2.5 py-1 bg-background-secondary-default/30 text-[11px] text-text-tertiary">
+        <button
+          type="button"
+          onClick={() => setShowResult((v) => !v)}
+          className="flex items-center gap-1 cursor-pointer hover:text-text-secondary transition-colors"
+        >
+          <CornerDownRight className="size-3" aria-hidden />
+          <span>{t("chat.toolResult")}</span>
+          {isError && (
+            <span className="flex items-center gap-0.5 text-red-600 dark:text-red-400 font-semibold">
+              <AlertCircle className="size-3" aria-hidden />
+              {t("chat.toolFailed")}
+            </span>
+          )}
+        </button>
+      </div>
+      {showResult && (
+        <ToolResultContent
+          parts={parts}
+          formatted={formattedResult}
+          className={cx(
+            "max-h-60 overflow-auto whitespace-pre-wrap break-all px-3 py-2 text-[11px] leading-[1.5]",
+            isError
+              ? "text-red-600 dark:text-red-400 bg-red-500/5"
+              : "text-text-secondary"
+          )}
+        />
+      )}
+    </div>
+  );
+}
+
 /** Terminal-style Bash Command & Result Viewer. */
 const BashCommandViewer = memo(function BashCommandViewer({
   toolName,
@@ -459,13 +510,6 @@ const BashCommandViewer = memo(function BashCommandViewer({
   result?: unknown;
 }) {
   const { t } = useTranslation();
-  const { copied, copy } = useCopied();
-  const [showResult, setShowResult] = useState(true);
-
-  const parts = useMemo(() => toolResultParts(result), [result]);
-  const formattedResult = useMemo(() => parts ? null : executionResultOf(result), [parts, result]);
-  const isError = formattedResult?.isError ?? parts?.some((part) => "isError" in part && part.isError) ?? false;
-
   return (
     <div className="mt-1.5 overflow-hidden rounded-md border border-border-secondary bg-background-primary-default text-[12px] font-mono leading-[1.55]">
       {/* Top Header Bar */}
@@ -479,18 +523,7 @@ const BashCommandViewer = memo(function BashCommandViewer({
             </span>
           )}
         </div>
-        <button
-          type="button"
-          aria-label={t("chat.copy")}
-          onClick={() => copy(command)}
-          className="flex size-6 cursor-pointer items-center justify-center rounded text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
-        >
-          {copied ? (
-            <Check className="size-3.5 text-lime-500" aria-hidden />
-          ) : (
-            <Copy className="size-3.5" aria-hidden />
-          )}
-        </button>
+        <CopyPayload text={command} />
       </div>
 
       {/* Command Block */}
@@ -513,39 +546,7 @@ const BashCommandViewer = memo(function BashCommandViewer({
         </div>
       )}
 
-      {/* Execution Result Block */}
-      {(parts || formattedResult) && (
-        <div className="border-t border-border-secondary bg-background-primary-default">
-          <div className="flex items-center justify-between px-2.5 py-1 bg-background-secondary-default/30 text-[11px] text-text-tertiary">
-            <button
-              type="button"
-              onClick={() => setShowResult((v) => !v)}
-              className="flex items-center gap-1 cursor-pointer hover:text-text-secondary transition-colors"
-            >
-              <CornerDownRight className="size-3" aria-hidden />
-              <span>{t("chat.toolResult")}</span>
-              {isError && (
-                <span className="flex items-center gap-0.5 text-red-600 dark:text-red-400 font-semibold">
-                  <AlertCircle className="size-3" aria-hidden />
-                  {t("chat.toolFailed")}
-                </span>
-              )}
-            </button>
-          </div>
-          {showResult && (
-            <ToolResultContent
-              parts={parts}
-              formatted={formattedResult}
-              className={cx(
-                "max-h-60 overflow-auto whitespace-pre-wrap break-all px-3 py-2 text-[11px] leading-[1.5]",
-                isError
-                  ? "text-red-600 dark:text-red-400 bg-red-500/5"
-                  : "text-text-secondary"
-              )}
-            />
-          )}
-        </div>
-      )}
+      <CommandResult result={result} />
     </div>
   );
 });

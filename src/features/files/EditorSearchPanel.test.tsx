@@ -48,11 +48,11 @@ function renderPanel(
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  act(() =>
+  const render = (open: boolean) => act(() =>
     root.render(
       <EditorSearchPanel
         view={view}
-        open
+        open={open}
         showReplace={options.showReplace ?? false}
         readOnly={options.readOnly ?? false}
         isMac={options.isMac ?? false}
@@ -64,6 +64,8 @@ function renderPanel(
       />,
     ),
   );
+  render(true);
+  return render;
 }
 
 function input(placeholder: string) {
@@ -232,6 +234,51 @@ describe("EditorSearchPanel", () => {
       ),
     );
     expect(onShowReplaceChange).toHaveBeenCalledWith(true);
+  });
+
+  it("cancels a queued count on close, including the idle callback", () => {
+    makeView("one two one");
+    const render = renderPanel();
+    const cancel = vi.fn();
+    const request = vi.fn(() => 42);
+    vi.stubGlobal("requestIdleCallback", request);
+    vi.stubGlobal("cancelIdleCallback", cancel);
+    try {
+      typeInto(input(i18n.t("files.editorSearch.find")), "one");
+      act(() => { vi.advanceTimersByTime(121); });
+      expect(request).toHaveBeenCalledOnce();
+      render(false);
+      expect(cancel).toHaveBeenCalledWith(42);
+      expect(selectedRange()).toEqual([0, 0]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("does not move focus into a hidden replace row after closing the panel", () => {
+    makeView("one two one");
+    const render = renderPanel({ showReplace: true });
+    const field = input(i18n.t("files.editorSearch.replace"));
+    const focus = vi.spyOn(field, "focus");
+    keyDown(input(i18n.t("files.editorSearch.find")), { key: "h", ctrlKey: true });
+    render(false);
+    act(() => { vi.advanceTimersByTime(30); });
+    expect(focus).not.toHaveBeenCalled();
+  });
+
+  it("waits for composition to finish and selects only the latest query", () => {
+    makeView("one 中文 one 中文");
+    renderPanel();
+    const field = input(i18n.t("files.editorSearch.find"));
+    act(() => { field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })); });
+    typeInto(field, "中");
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(selectedRange()).toEqual([0, 0]);
+    typeInto(field, "中文");
+    act(() => { field.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })); });
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(statusText()).toBe("1/2");
+    expect(selectedRange()).toEqual([4, 6]);
   });
 
   it("searches, counts and steps through matches", () => {

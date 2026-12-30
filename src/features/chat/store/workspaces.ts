@@ -2,10 +2,11 @@ import { ipc, type WorkspaceGroup } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { newId } from "@/lib/id";
+import { prunePrompts } from "@/features/prompts/prompt-store";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, queueSettingsEdit } from "@/features/settings/settings-write";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
@@ -23,26 +24,9 @@ export interface WorkspaceDeps {
   forgetClosedTabs: (keys: Set<string>) => void;
 }
 
-export function createWorkspaceActions(
-  deps: WorkspaceDeps,
-): Pick<
-  ChatStore,
-  | "refreshWorkspaces"
-  | "addWorkspaces"
-  | "reorderWorkspaces"
-  | "setWorkspacePinned"
-  | "removeWorkspace"
-  | "createWorkspaceGroup"
-  | "renameWorkspaceGroup"
-  | "reorderWorkspaceGroups"
-  | "deleteWorkspaceGroup"
-  | "assignWorkspaceGroup"
-  | "setWorkspaceDefaultEngine"
-  | "setWorkspaceAlias"
-  | "setWorkspaceArchived"
+function directoryActions({ get, set }: WorkspaceDeps): Pick<
+  ChatStore, "refreshWorkspaces" | "addWorkspaces" | "reorderWorkspaces" | "setWorkspacePinned"
 > {
-  const { set, get, activateTab, forgetClosedTabs } = deps;
-
   return {
     refreshWorkspaces: async () => {
       const workspaces = await ipc.listWorkspaces().catch(() => null);
@@ -109,94 +93,130 @@ export function createWorkspaceActions(
         set({ actionError: i18n.t("chat.pinWorkspaceFailed", { message: errorText(error) }) });
       }
     },
+  };
+}
 
-    removeWorkspace: async (id) => {
-      try {
-        const removedPath = get().workspaces.find((w) => w.id === id)?.path;
-        const preSessions = get().sessions;
-        await ipc.removeWorkspace(id);
-        await get().refreshWorkspaces();
-        set({ actionError: null });
-        if (!removedPath) return;
-        // The composer's per-root picker caches die with the workspace.
-        pruneMentionIndex(removedPath);
-        pruneSlashCommands(removedPath);
-        // Evict cached session state belonging to the removed workspace:
-        // real session keys come from the list cache, pending-chat keys
-        // carry the path in the key itself.
-        const dead = new Set<string>();
-        for (const sess of [...preSessions, ...get().sessions]) {
-          if (sess.workspacePath === removedPath) {
-            dead.add(sessionKey(sess.engine, sess.sessionId, ""));
-          }
-        }
-        const current = get();
-        for (const tab of current.openTabs) {
-          if (tab.workspacePath === removedPath) dead.add(sessionKey(tab.engine, tab.sessionId, removedPath));
-        }
-        for (const [key, reviews] of Object.entries(current.pendingPlanReviewsByKey)) {
-          if (reviews.some((review) => review.workspacePath === removedPath)) dead.add(key);
-        }
-        for (const key of [
-          ...Object.keys(current.bySession),
-          ...Object.keys(current.drafts),
-          ...Object.keys(current.unseen),
-          ...Object.keys(current.unseenErrors ?? {}),
-          // A pending chat may hold only pictures: no draft, no session yet.
-          ...Object.keys(current.composerAttachments),
-        ]) {
-          if (parseDraftSessionKey(key)?.workspacePath === removedPath) {
-            dead.add(key);
-          }
-        }
-        // A native session key omits the path. Keep shared state while a
-        // second workspace still has the same conversation open.
-        for (const tab of current.openTabs) {
-          if (tab.workspacePath !== removedPath) {
-            dead.delete(sessionKey(tab.engine, tab.sessionId, tab.workspacePath));
-          }
-        }
-        if (dead.size > 0) {
-          forgetClosedTabs(dead);
-          set((s) => {
-            const bySession = { ...s.bySession };
-            const drafts = { ...s.drafts };
-            const unseen = { ...s.unseen };
-            const unseenErrors = { ...s.unseenErrors };
-            for (const key of dead) {
-              delete bySession[key];
-              delete drafts[key];
-              delete unseen[key];
-              delete unseenErrors[key];
-            }
-            return {
-              bySession,
-              pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
-              drafts,
-              unseen,
-              unseenErrors,
-              ...dropComposerState(s, dead, removedPath),
-            };
-          });
-        } else {
-          // A closed, still-empty draft may have a picker or import in flight.
-          set((s) => dropComposerState(s, dead, removedPath));
-        }
-        const openTabs = get().openTabs.filter(
-          (t) => t.workspacePath !== removedPath,
-        );
-        set({ openTabs });
-        const active = get().active;
-        if (active && active.workspacePath === removedPath) {
-          activateTab(openTabs[0] ?? null);
-        } else {
-          persistTabs(openTabs, active);
-        }
-      } catch (error) {
-        set({ actionError: errorText(error) });
+function removedSessionKeys(
+  current: ChatStore,
+  removedPath: string,
+  preSessions: ChatStore["sessions"],
+): Set<string> {
+  // Evict cached session state belonging to the removed workspace:
+  // real session keys come from the list cache, pending-chat keys
+  // carry the path in the key itself.
+  const dead = new Set<string>();
+  for (const sess of [...preSessions, ...current.sessions]) {
+    if (sess.workspacePath === removedPath) {
+      dead.add(sessionKey(sess.engine, sess.sessionId, ""));
+    }
+  }
+  for (const tab of current.openTabs) {
+    if (tab.workspacePath === removedPath) dead.add(sessionKey(tab.engine, tab.sessionId, removedPath));
+  }
+  for (const [key, reviews] of Object.entries(current.pendingPlanReviewsByKey)) {
+    if (reviews.some((review) => review.workspacePath === removedPath)) dead.add(key);
+  }
+  for (const key of [
+    ...Object.keys(current.bySession),
+    ...Object.keys(current.drafts),
+    ...Object.keys(current.unseen),
+    ...Object.keys(current.unseenErrors ?? {}),
+    // A pending chat may hold only pictures: no draft, no session yet.
+    ...Object.keys(current.composerAttachments),
+  ]) {
+    if (parseDraftSessionKey(key)?.workspacePath === removedPath) {
+      dead.add(key);
+    }
+  }
+  // A native session key omits the path. Keep shared state while a second
+  // workspace still owns the same engine/sessionId (open tab or registered session).
+  for (const tab of current.openTabs) {
+    if (tab.workspacePath !== removedPath) {
+      dead.delete(sessionKey(tab.engine, tab.sessionId, tab.workspacePath));
+    }
+  }
+  for (const sess of [...current.sessions, ...current.hiddenRemoteSessions]) {
+    if (sess.workspacePath !== removedPath) {
+      dead.delete(sessionKey(sess.engine, sess.sessionId, sess.workspacePath));
+    }
+  }
+  return dead;
+}
+
+function dropWorkspaceSessions(
+  { set, get, activateTab, forgetClosedTabs }: WorkspaceDeps,
+  removedPath: string,
+  preSessions: ChatStore["sessions"],
+) {
+  const dead = removedSessionKeys(get(), removedPath, preSessions);
+  if (dead.size > 0) {
+    forgetClosedTabs(dead);
+    set((s) => {
+      const bySession = { ...s.bySession };
+      const drafts = { ...s.drafts };
+      const unseen = { ...s.unseen };
+      const unseenErrors = { ...s.unseenErrors };
+      for (const key of dead) {
+        delete bySession[key];
+        delete drafts[key];
+        delete unseen[key];
+        delete unseenErrors[key];
       }
-    },
+      return {
+        bySession,
+        pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
+        drafts,
+        unseen,
+        unseenErrors,
+        ...dropComposerState(s, dead, removedPath),
+      };
+    });
+  } else {
+    // A closed, still-empty draft may have a picker or import in flight.
+    set((s) => dropComposerState(s, dead, removedPath));
+  }
+  const openTabs = get().openTabs.filter(
+    (t) => t.workspacePath !== removedPath,
+  );
+  set({ openTabs });
+  const active = get().active;
+  if (active && active.workspacePath === removedPath) {
+    activateTab(openTabs[0] ?? null);
+  } else {
+    persistTabs(openTabs, active);
+  }
+}
 
+function removeWorkspaceAction(deps: WorkspaceDeps): ChatStore["removeWorkspace"] {
+  const { get, set } = deps;
+  return async (id) => {
+    try {
+      const removedPath = get().workspaces.find((w) => w.id === id)?.path;
+      const preSessions = get().sessions;
+      await ipc.removeWorkspace(id);
+      await get().refreshWorkspaces();
+      // refreshWorkspaces swallows listWorkspaces errors; drop the removed
+      // workspace locally so late events cannot resurrect its monitor items.
+      if (get().workspaces.some((w) => w.id === id)) {
+        set((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== id) }));
+      }
+      set({ actionError: null });
+      if (!removedPath) return;
+      // The composer's per-root picker caches die with the workspace.
+      pruneMentionIndex(removedPath);
+      pruneSlashCommands(removedPath);
+      prunePrompts(removedPath);
+      dropWorkspaceSessions(deps, removedPath, preSessions);
+    } catch (error) {
+      set({ actionError: errorText(error) });
+    }
+  };
+}
+
+function groupNameActions({ get, set }: WorkspaceDeps): Pick<
+  ChatStore, "createWorkspaceGroup" | "renameWorkspaceGroup"
+> {
+  return {
     createWorkspaceGroup: async (name) => {
       const trimmed = name.trim();
       if (!trimmed) throw new Error("Group name is required.");
@@ -236,6 +256,13 @@ export function createWorkspaceActions(
       }));
       return true;
     },
+  };
+}
+
+function groupLayoutActions({ get, set }: WorkspaceDeps): Pick<
+  ChatStore, "reorderWorkspaceGroups" | "deleteWorkspaceGroup" | "assignWorkspaceGroup"
+> {
+  return {
     reorderWorkspaceGroups: async (orderedIds) => {
       const current = get().workspaceGroups;
       const byId = new Map(current.map((g) => [g.id, g]));
@@ -288,8 +315,15 @@ export function createWorkspaceActions(
         throw error;
       }
     },
+  };
+}
+
+function preferenceActions({ get, set }: WorkspaceDeps): Pick<
+  ChatStore, "setWorkspaceDefaultEngine" | "setWorkspaceAlias" | "setWorkspaceArchived"
+> {
+  return {
     setWorkspaceDefaultEngine: async (workspaceId, engine) => {
-      const workspaceDefaultEngines = await ipc.setWorkspaceDefaultEngine(workspaceId, engine);
+      const workspaceDefaultEngines = await queueSettingsEdit(() => ipc.setWorkspaceDefaultEngine(workspaceId, engine));
       set({ workspaceDefaultEngines });
     },
     setWorkspaceAlias: async (workspaceId, alias) => {
@@ -326,5 +360,32 @@ export function createWorkspaceActions(
         set({ actionError: i18n.t("chat.archiveWorkspaceFailed", { message: errorText(result.error) }) });
       }
     },
+  };
+}
+
+export function createWorkspaceActions(
+  deps: WorkspaceDeps,
+): Pick<
+  ChatStore,
+  | "refreshWorkspaces"
+  | "addWorkspaces"
+  | "reorderWorkspaces"
+  | "setWorkspacePinned"
+  | "removeWorkspace"
+  | "createWorkspaceGroup"
+  | "renameWorkspaceGroup"
+  | "reorderWorkspaceGroups"
+  | "deleteWorkspaceGroup"
+  | "assignWorkspaceGroup"
+  | "setWorkspaceDefaultEngine"
+  | "setWorkspaceAlias"
+  | "setWorkspaceArchived"
+> {
+  return {
+    ...directoryActions(deps),
+    removeWorkspace: removeWorkspaceAction(deps),
+    ...groupNameActions(deps),
+    ...groupLayoutActions(deps),
+    ...preferenceActions(deps),
   };
 }

@@ -5,7 +5,7 @@
 //! 读取只解析文件、绝不启动 CLI。
 //!
 //! 读取（read）与写入（write）分文件；写入只对在真实 CLI 上验证过语义的来源开放（grok：`enabled` +
-//! `disabled_mcp_servers`；opencode：`enabled`），其余来源返回 `writable=false`
+//! `disabled_mcp_servers`；opencode / omp：`enabled`），其余来源返回 `writable=false`
 //! 与原因码，由 UI 本地化展示，不提供会写坏别人配置的假开关。
 
 use super::{parse_json, McpConfigEntry, McpConfigSection, McpSourceError, McpSourceInfo};
@@ -114,15 +114,8 @@ pub(super) const AGY_FIELDS: Fields = Fields {
 };
 /// OpenCode：`command` 是数组（首个元素是命令），环境变量键叫 `environment`。
 pub(super) const OPENCODE_FIELDS: Fields = Fields {
-    command: "command",
-    args: "args",
     env: "environment",
-    cwd: "cwd",
-    url: "url",
-    url_alt: "",
-    headers: "headers",
-    transport: "type",
-    transport_alt: "",
+    ..CLAUDE_FIELDS
 };
 
 /// 原生启停语义：`enabled` 缺省 true；`disabled` 缺省 false。
@@ -132,6 +125,7 @@ pub(crate) enum Toggle {
     Disabled,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Source {
     pub(crate) id: &'static str,
     pub(crate) engine: &'static str,
@@ -147,249 +141,141 @@ pub(crate) struct Source {
     pub(crate) readonly_reason_code: &'static str,
 }
 
-macro_rules! json_source {
-    ($id:literal, $engine:literal, $scope:literal, $toggle:expr, $array:expr, $writable:expr, $reason:expr) => {
-        Source {
-            id: $id,
-            engine: $engine,
-            scope: $scope,
+impl Source {
+    // 默认只读。派生项目来源时也重置写权限，只有注册表中显式标记的作用域可写。
+    const fn user(id: &'static str, engine: &'static str) -> Self {
+        Self {
+            id,
+            engine,
+            scope: "user",
             format: "json",
             servers_key: "mcpServers",
             fields: CLAUDE_FIELDS,
-            command_is_array: $array,
-            toggle: $toggle,
-            writable: $writable,
-            readonly_reason_code: $reason,
+            command_is_array: false,
+            toggle: Some(Toggle::Enabled),
+            writable: false,
+            readonly_reason_code: REASON_UNVERIFIED_WRITE,
         }
-    };
+    }
+
+    const fn project(self, id: &'static str) -> Self {
+        Self {
+            id,
+            scope: "project",
+            writable: false,
+            readonly_reason_code: REASON_UNVERIFIED_WRITE,
+            ..self
+        }
+    }
+
+    const fn readonly(self, reason: &'static str) -> Self {
+        Self {
+            writable: false,
+            readonly_reason_code: reason,
+            ..self
+        }
+    }
+
+    const fn writable(self) -> Self {
+        Self {
+            writable: true,
+            readonly_reason_code: "",
+            ..self
+        }
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<McpConfigEntry>, super::McpError> {
+        match self.format {
+            "toml" => read_toml_source(self, path),
+            "yaml" => read_dsh_profile(path),
+            _ => read_json_source(self, path),
+        }
+    }
+
+    fn spec(&self) -> SourceSpec {
+        SourceSpec {
+            id: self.id,
+            engine: self.engine,
+            scope: self.scope,
+            writable: self.writable,
+            readonly_reason: None,
+            readonly_reason_code: (!self.readonly_reason_code.is_empty())
+                .then_some(self.readonly_reason_code),
+        }
+    }
 }
 
-/// 新来源表。`paths()` 负责把每个来源解析成候选文件（第一个存在的生效）。
+const KIMI: Source = Source {
+    fields: KIMI_FIELDS,
+    ..Source::user("kimi_user", "kimi")
+};
+const GROK: Source = Source {
+    format: "toml",
+    servers_key: "mcp_servers",
+    ..Source::user("grok_user", "grok")
+};
+const OMP: Source = Source::user(SOURCE_OMP_USER, "omp");
+const OPENCODE: Source = Source {
+    servers_key: "mcp",
+    fields: OPENCODE_FIELDS,
+    command_is_array: true,
+    ..Source::user("opencode_user", "opencode")
+};
+const AGY: Source = Source {
+    fields: AGY_FIELDS,
+    toggle: Some(Toggle::Disabled),
+    ..Source::user("agy_user", "agy")
+};
+const QODER: Source = Source {
+    toggle: Some(Toggle::Disabled),
+    ..Source::user("qoder_user", "qoder")
+};
+const QODER_CN: Source = Source {
+    id: "qoder_cn_user",
+    engine: "qoder-cn",
+    ..QODER
+};
+const DSH: Source = Source {
+    format: "yaml",
+    servers_key: "",
+    toggle: Some(Toggle::Disabled),
+    readonly_reason_code: REASON_DSH_PLUGIN,
+    ..Source::user("dsh_profile", "dsh")
+};
+// CodeBuddy 未在真实 CLI 上验证写入语义，所有作用域只读。
+const CODEBUDDY: Source = Source::user("codebuddy_user", "codebuddy");
+
+/// 按清单顺序列出作用域。candidate_paths 决定每个来源的候选文件优先级。
 pub(crate) const SOURCES: &[Source] = &[
-    Source {
-        id: "kimi_user",
-        engine: "kimi",
-        scope: "user",
-        format: "json",
-        servers_key: "mcpServers",
-        fields: KIMI_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Enabled),
-        writable: false,
-        readonly_reason_code: REASON_UNVERIFIED_WRITE,
-    },
-    Source {
-        id: "kimi_local",
-        engine: "kimi",
-        scope: "project",
-        format: "json",
-        servers_key: "mcpServers",
-        fields: KIMI_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Enabled),
-        writable: false,
-        readonly_reason_code: REASON_UNVERIFIED_WRITE,
-    },
-    Source {
-        id: "kimi_project",
-        engine: "kimi",
-        scope: "project",
-        format: "json",
-        servers_key: "mcpServers",
-        fields: KIMI_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Enabled),
-        writable: false,
-        readonly_reason_code: REASON_SHARED_PROJECT_FILE,
-    },
-    Source {
-        id: "grok_user",
-        engine: "grok",
-        scope: "user",
-        format: "toml",
-        servers_key: "mcp_servers",
-        fields: CLAUDE_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Enabled),
-        writable: true,
-        readonly_reason_code: "",
-    },
-    Source {
-        id: "grok_project",
-        engine: "grok",
-        scope: "project",
-        format: "toml",
-        servers_key: "mcp_servers",
-        fields: CLAUDE_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Enabled),
-        writable: false,
-        readonly_reason_code: REASON_GROK_PROJECT,
-    },
-    // OMP 自己的 mcp.json：`enabled: false` 即停用（与 `/mcp disable` 写的同一字段，
-    // 文档 mcp-config「Server fields」），可以就地启停。
-    json_source!(
-        "omp_user",
-        "omp",
-        "user",
-        Some(Toggle::Enabled),
-        false,
-        true,
-        ""
-    ),
-    json_source!(
-        "omp_project",
-        "omp",
-        "project",
-        Some(Toggle::Enabled),
-        false,
-        true,
-        ""
-    ),
-    Source {
-        id: "opencode_user",
-        engine: "opencode",
-        scope: "user",
-        format: "json",
-        servers_key: "mcp",
-        fields: OPENCODE_FIELDS,
-        command_is_array: true,
-        toggle: Some(Toggle::Enabled),
-        writable: true,
-        readonly_reason_code: "",
-    },
-    Source {
-        id: "opencode_project",
-        engine: "opencode",
-        scope: "project",
-        format: "json",
-        servers_key: "mcp",
-        fields: OPENCODE_FIELDS,
-        command_is_array: true,
-        toggle: Some(Toggle::Enabled),
-        writable: true,
-        readonly_reason_code: "",
-    },
-    Source {
-        id: "agy_user",
-        engine: "agy",
-        scope: "user",
-        format: "json",
-        servers_key: "mcpServers",
-        fields: AGY_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Disabled),
-        writable: false,
-        readonly_reason_code: REASON_UNVERIFIED_WRITE,
-    },
-    Source {
-        id: "agy_project",
-        engine: "agy",
-        scope: "project",
-        format: "json",
-        servers_key: "mcpServers",
-        fields: AGY_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Disabled),
-        writable: false,
-        readonly_reason_code: REASON_UNVERIFIED_WRITE,
-    },
-    json_source!(
-        "qoder_user",
-        "qoder",
-        "user",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "qoder_local",
-        "qoder",
-        "project",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "qoder_project",
-        "qoder",
-        "project",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_SHARED_PROJECT_FILE
-    ),
-    json_source!(
-        "qoder_cn_user",
-        "qoder-cn",
-        "user",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "qoder_cn_local",
-        "qoder-cn",
-        "project",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "qoder_cn_project",
-        "qoder-cn",
-        "project",
-        Some(Toggle::Disabled),
-        false,
-        false,
-        REASON_SHARED_PROJECT_FILE
-    ),
-    Source {
-        id: "dsh_profile",
-        engine: "dsh",
-        scope: "user",
-        format: "yaml",
-        servers_key: "",
-        fields: CLAUDE_FIELDS,
-        command_is_array: false,
-        toggle: Some(Toggle::Disabled),
-        writable: false,
-        readonly_reason_code: REASON_DSH_PLUGIN,
-    },
-    // CodeBuddy natively supports MCP (官方 .codebuddy 目录文档：
-    // ~/.codebuddy/mcp.json 与项目 .mcp.json，CLI 有 codebuddy mcp 子命令)。
-    // 写语义尚未在真实 CLI 上对拍，先只读接入。
-    json_source!(
-        "codebuddy_user",
-        "codebuddy",
-        "user",
-        Some(Toggle::Enabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "codebuddy_local",
-        "codebuddy",
-        "project",
-        Some(Toggle::Enabled),
-        false,
-        false,
-        REASON_UNVERIFIED_WRITE
-    ),
-    json_source!(
-        "codebuddy_project",
-        "codebuddy",
-        "project",
-        Some(Toggle::Enabled),
-        false,
-        false,
-        REASON_SHARED_PROJECT_FILE
-    ),
+    KIMI,
+    KIMI.project("kimi_local"),
+    KIMI.project("kimi_project")
+        .readonly(REASON_SHARED_PROJECT_FILE),
+    GROK.writable(),
+    GROK.project("grok_project").readonly(REASON_GROK_PROJECT),
+    // OMP 的 mcp.json 与 CLI /mcp disable 写同一个 enabled 字段。
+    OMP.writable(),
+    OMP.project(SOURCE_OMP_PROJECT).writable(),
+    OPENCODE.writable(),
+    OPENCODE.project("opencode_project").writable(),
+    AGY,
+    AGY.project("agy_project"),
+    QODER,
+    QODER.project("qoder_local"),
+    QODER
+        .project("qoder_project")
+        .readonly(REASON_SHARED_PROJECT_FILE),
+    QODER_CN,
+    QODER_CN.project("qoder_cn_local"),
+    QODER_CN
+        .project("qoder_cn_project")
+        .readonly(REASON_SHARED_PROJECT_FILE),
+    DSH,
+    CODEBUDDY,
+    CODEBUDDY.project("codebuddy_local"),
+    CODEBUDDY
+        .project("codebuddy_project")
+        .readonly(REASON_SHARED_PROJECT_FILE),
 ];
 
 /// dsh 里一个 MCP 服务 = 一个 `dsh-mcp-client` 插件实例。
@@ -397,65 +283,29 @@ const DSH_MCP_PLUGIN: &str = "@deepseek-ai/dsh-mcp-client";
 
 /// 全部来源（Claude / Codex 的特殊来源 + 声明表）。
 pub(crate) fn source_spec(id: &str) -> Option<SourceSpec> {
-    match id {
-        SOURCE_CLAUDE_USER => Some(SourceSpec {
-            id: SOURCE_CLAUDE_USER,
-            engine: "claude",
-            scope: "user",
-            // 启停写进 `~/.claude.json` 的 `projects[<ws>].disabledMcpServers`
-            // （TUI 的「停用（本项目）」用同一把开关，已用 `claude mcp list` 对拍），
-            // 因此需要一个工作区才能确定写入位置。
-            writable: true,
-            readonly_reason: None,
-            readonly_reason_code: None,
-        }),
-        SOURCE_CLAUDE_LOCAL => Some(SourceSpec {
-            id: SOURCE_CLAUDE_LOCAL,
-            engine: "claude",
-            scope: "project",
-            writable: true,
-            readonly_reason: None,
-            readonly_reason_code: None,
-        }),
-        SOURCE_CLAUDE_PROJECT => Some(SourceSpec {
-            id: SOURCE_CLAUDE_PROJECT,
-            engine: "claude",
-            scope: "project",
-            writable: true,
-            readonly_reason: None,
-            readonly_reason_code: None,
-        }),
-        SOURCE_CODEX_USER => Some(SourceSpec {
-            id: SOURCE_CODEX_USER,
-            engine: "codex",
-            scope: "user",
-            writable: true,
-            readonly_reason: None,
-            readonly_reason_code: None,
-        }),
-        SOURCE_CODEX_PROJECT => Some(SourceSpec {
-            id: SOURCE_CODEX_PROJECT,
-            engine: "codex",
-            scope: "project",
-            writable: true,
-            readonly_reason: None,
-            readonly_reason_code: None,
-        }),
-        _ => SOURCES.iter().find(|source| source.id == id).map(|source| {
-            SourceSpec {
-                id: source.id,
-                engine: source.engine,
-                scope: source.scope,
-                writable: source.writable,
-                readonly_reason: None,
-                readonly_reason_code: if source.readonly_reason_code.is_empty() {
-                    None
-                } else {
-                    Some(source.readonly_reason_code)
-                },
-            }
-        }),
-    }
+    // Claude 用户级和 local 的开关实际写入 ~/.claude.json 下的项目记录，
+    // 仍由 Claude 适配器检查工作区并决定是否允许写入。
+    let (id, engine, scope) = match id {
+        SOURCE_CLAUDE_USER => (SOURCE_CLAUDE_USER, "claude", "user"),
+        SOURCE_CLAUDE_LOCAL => (SOURCE_CLAUDE_LOCAL, "claude", "project"),
+        SOURCE_CLAUDE_PROJECT => (SOURCE_CLAUDE_PROJECT, "claude", "project"),
+        SOURCE_CODEX_USER => (SOURCE_CODEX_USER, "codex", "user"),
+        SOURCE_CODEX_PROJECT => (SOURCE_CODEX_PROJECT, "codex", "project"),
+        _ => {
+            return SOURCES
+                .iter()
+                .find(|source| source.id == id)
+                .map(Source::spec)
+        }
+    };
+    Some(SourceSpec {
+        id,
+        engine,
+        scope,
+        writable: true,
+        readonly_reason: None,
+        readonly_reason_code: None,
+    })
 }
 
 pub(super) fn engine_of_source(id: &str) -> Option<&'static str> {
@@ -484,9 +334,11 @@ pub(super) fn engine_source_infos(engine: &str, workspace: Option<&str>) -> Vec<
         .filter_map(|source| {
             let candidates = candidate_paths(source.id, workspace);
             // 展示实际生效的候选（第一个存在的），否则第一个预期位置。
-            let path = first_existing(candidates.clone())
-                .or_else(|| candidates.into_iter().next())?;
-            Some(super::crud::source_info(source.id, &path, workspace))
+            let path = candidates
+                .iter()
+                .find(|path| path.is_file())
+                .or_else(|| candidates.first())?;
+            Some(super::crud::source_info(source.id, path, workspace))
         })
         .collect()
 }
@@ -575,43 +427,44 @@ fn codebuddy_home() -> PathBuf {
     crate::engine::engine_home(Some("CODEBUDDY_CONFIG_DIR"), ".codebuddy")
 }
 
-fn join_all(home: PathBuf, names: &[&str]) -> Vec<PathBuf> {
+fn join_all(home: &Path, names: &[&str]) -> Vec<PathBuf> {
     names.iter().map(|name| home.join(name)).collect()
 }
 
 /// 一个来源的候选文件（按优先级；读取时取第一个存在的）。
 pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf> {
-    let workspace_path = workspace.map(PathBuf::from);
+    let workspace_path = workspace.map(Path::new);
+    let project = |dir: &str, name: &str| {
+        workspace_path
+            .into_iter()
+            .map(|path| path.join(dir).join(name))
+            .collect()
+    };
     match id {
         "kimi_user" => vec![kimi_home().join("mcp.json")],
-        "kimi_local" => workspace_path
-            .map(|path| vec![path.join(".kimi-code").join("mcp.json")])
-            .unwrap_or_default(),
+        "kimi_local" => project(".kimi-code", "mcp.json"),
         "kimi_project" | "qoder_project" | "qoder_cn_project" | "codebuddy_project" => {
             workspace_path
                 .map(|path| vec![path.join(".mcp.json")])
                 .unwrap_or_default()
         }
         "codebuddy_user" => vec![codebuddy_home().join("mcp.json")],
-        "codebuddy_local" => workspace_path
-            .map(|path| vec![path.join(".codebuddy").join("mcp.json")])
-            .unwrap_or_default(),
+        "codebuddy_local" => project(".codebuddy", "mcp.json"),
         "grok_user" => vec![grok_home().join("config.toml")],
-        "grok_project" => workspace_path
-            .map(|path| vec![path.join(".grok").join("config.toml")])
-            .unwrap_or_default(),
+        "grok_project" => project(".grok", "config.toml"),
         SOURCE_OMP_USER => omp_agent_dir()
             .into_iter()
             .map(|dir| dir.join("mcp.json"))
             .collect(),
-        SOURCE_OMP_PROJECT => workspace_path
-            .map(|path| vec![path.join(".omp").join("mcp.json")])
-            .unwrap_or_default(),
-        "opencode_user" => join_all(opencode_home(), &["opencode.json", "opencode.jsonc"]),
+        SOURCE_OMP_PROJECT => project(".omp", "mcp.json"),
+        "opencode_user" => join_all(&opencode_home(), &["opencode.json", "opencode.jsonc"]),
         "opencode_project" => workspace_path
             .map(|path| {
-                let mut paths = join_all(path.clone(), &["opencode.json", "opencode.jsonc"]);
-                paths.extend(join_all(path.join(".opencode"), &["opencode.json", "opencode.jsonc"]));
+                let mut paths = join_all(path, &["opencode.json", "opencode.jsonc"]);
+                paths.extend(join_all(
+                    &path.join(".opencode"),
+                    &["opencode.json", "opencode.jsonc"],
+                ));
                 paths
             })
             .unwrap_or_default(),
@@ -622,19 +475,13 @@ pub(super) fn candidate_paths(id: &str, workspace: Option<&str>) -> Vec<PathBuf>
             paths.push(antigravity_home().join("config").join("mcp_config.json"));
             paths
         }
-        "agy_project" => workspace_path
-            .map(|path| vec![path.join(".agents").join("mcp_config.json")])
-            .unwrap_or_default(),
+        "agy_project" => project(".agents", "mcp_config.json"),
         "qoder_user" => vec![qoder_home(false).join("settings.json")],
-        "qoder_local" => workspace_path
-            .map(|path| vec![path.join(".qoder").join("settings.local.json")])
-            .unwrap_or_default(),
+        "qoder_local" => project(".qoder", "settings.local.json"),
         "qoder_cn_user" => vec![qoder_home(true).join("settings.json")],
-        "qoder_cn_local" => workspace_path
-            .map(|path| vec![path.join(".qoder-cn").join("settings.local.json")])
-            .unwrap_or_default(),
+        "qoder_cn_local" => project(".qoder-cn", "settings.local.json"),
         "dsh_profile" => join_all(
-            dsh_home().join("profiles").join("web"),
+            &dsh_home().join("profiles").join("web"),
             &["cordis.yml", "cordis.patch.yml"],
         ),
         _ => Vec::new(),
@@ -652,12 +499,7 @@ pub(super) fn append_entries(section: &mut McpConfigSection, workspace: Option<&
         let Some(path) = first_existing(candidate_paths(source.id, workspace)) else {
             continue;
         };
-        let result = match source.format {
-            "toml" => read_toml_source(source, &path),
-            "yaml" => read_dsh_profile(&path),
-            _ => read_json_source(source, &path),
-        };
-        match result {
+        match source.read(&path) {
             Ok(mut entries) => section.entries.append(&mut entries),
             Err(error) => section.errors.push(McpSourceError {
                 source: source.id.to_string(),

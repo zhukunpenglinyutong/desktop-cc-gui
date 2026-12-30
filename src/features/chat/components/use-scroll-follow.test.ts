@@ -1,7 +1,6 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
 import { useScrollFollow, type ScrollFollow } from "./use-scroll-follow";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -331,5 +330,29 @@ describe("useScrollFollow touch intent", () => {
     });
     expect(geometry.scrollTop).toBe(1000);
     expect(follow.isFollowing()).toBe(true);
+  });
+
+  it("releases the scrollend listener and timer on cancellation and unmount", () => {
+    vi.useFakeTimers();
+    mount();
+    geometry.scrollTop = 1300;
+    const add = vi.spyOn(el, "addEventListener");
+    const remove = vi.spyOn(el, "removeEventListener");
+    act(() => follow.scrollToEdge("bottom"));
+    const first = add.mock.calls.find(([type]) => type === "scrollend")?.[1];
+    expect(first).toBeDefined();
+    act(() => follow.resumeFollow());
+    expect(remove).toHaveBeenCalledWith("scrollend", first);
+    expect(vi.getTimerCount()).toBe(0);
+
+    geometry.scrollTop = 1800;
+    act(() => follow.scrollToEdge("bottom"));
+    const second = add.mock.calls.filter(([type]) => type === "scrollend").at(-1)?.[1];
+    expect(second).not.toBe(first);
+    act(() => root.render(null));
+    expect(remove).toHaveBeenCalledWith("scrollend", second);
+    expect(vi.getTimerCount()).toBe(0);
+    el.dispatchEvent(new Event("scrollend"));
+    expect(geometry.scrollTop).toBe(1800);
   });
 });

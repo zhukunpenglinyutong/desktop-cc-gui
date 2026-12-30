@@ -29,13 +29,43 @@ export function dismissCenterSurfaces(): void {
   useReleaseNotesTabStore.getState().deactivate();
 }
 
-/** 对话中心面当前是否实际可见：无其他有效中心面覆盖，且页面未隐藏。
+const fullscreenOverlayTokens = new Set<symbol>();
+const fullscreenOverlayListeners = new Set<() => void>();
+
+function notifyFullscreenOverlayChange(): void {
+  for (const listener of fullscreenOverlayListeners) listener();
+}
+
+/** 全屏覆盖层（设置页、全屏插件页）挂载时登记，卸载时注销，
+ *  使 ChatPage 在路由覆盖下不被判定为实际可见。 */
+export function registerFullscreenChatOverlay(): () => void {
+  const token = Symbol("fullscreen-chat-overlay");
+  fullscreenOverlayTokens.add(token);
+  notifyFullscreenOverlayChange();
+  return () => {
+    if (fullscreenOverlayTokens.delete(token)) {
+      notifyFullscreenOverlayChange();
+    }
+  };
+}
+
+function isFullscreenRouteCovered(): boolean {
+  if (fullscreenOverlayTokens.size > 0) return true;
+  if (typeof window === "undefined") return false;
+  const rawHash = window.location.hash;
+  if (!rawHash.startsWith("#")) return false;
+  const path = rawHash.slice(1).split("?")[0];
+  return path === "/settings" || path.startsWith("/settings/") || path.startsWith("/p/");
+}
+
+/** 对话中心面当前是否实际可见：无其他有效中心面或全屏路由覆盖，且页面未隐藏。
  *  浏览器、任务工作台与插件页签沿用 use-chat-tabs 的启用/注册过滤规则，
  *  避免已停用的内测页签或已卸载插件把对话误判为被遮挡。 */
 export function isChatSurfaceInView(): boolean {
   if (typeof document !== "undefined" && (document.hidden || document.visibilityState === "hidden")) {
     return false;
   }
+  if (isFullscreenRouteCovered()) return false;
   if (useGitStore.getState().diffView !== null) return false;
   if (useFilesStore.getState().activeFilePath !== null) return false;
   if (isBetaFeatureEnabled("newBrowser") && useBrowserStore.getState().activeId !== null) {
@@ -53,22 +83,33 @@ export function isChatSurfaceInView(): boolean {
   return true;
 }
 
-/** 订阅「对话面重新变为实际可见」的边沿事件（其他中心面退出、内测/插件变化、
- *  页面从隐藏恢复可见），用于在回到聊天面或分屏时清理当前在视会话的未读标记。 */
+/** 订阅「对话面重新变为实际可见」的边沿事件（其他中心面退出、全屏覆盖关闭、
+ *  内测/插件变化、页面从隐藏恢复可见），用于在回到聊天面或分屏时清理当前在视会话的未读标记。
+ *  store 与路由切换合批到微任务，避免「关旧页、开新页」间隙误清未读。 */
 export function subscribeChatSurfaceReturn(listener: () => void): () => void {
   let wasInView = isChatSurfaceInView();
+  let pendingCheck = false;
+  let disposed = false;
   const onStoreChange = () => {
-    const nowInView = isChatSurfaceInView();
-    const returned = !wasInView && nowInView;
-    wasInView = nowInView;
-    if (returned) listener();
+    if (pendingCheck) return;
+    pendingCheck = true;
+    queueMicrotask(() => {
+      pendingCheck = false;
+      if (disposed) return;
+      const nowInView = isChatSurfaceInView();
+      const returned = !wasInView && nowInView;
+      wasInView = nowInView;
+      if (returned) listener();
+    });
   };
   const onVisibilityChange = () => {
     const nowInView = isChatSurfaceInView();
     wasInView = nowInView;
     if (nowInView) listener();
   };
+  fullscreenOverlayListeners.add(onStoreChange);
   const unsubs = [
+    () => { fullscreenOverlayListeners.delete(onStoreChange); },
     useGitStore.subscribe(onStoreChange),
     useFilesStore.subscribe(onStoreChange),
     useBrowserStore.subscribe(onStoreChange),
@@ -79,11 +120,20 @@ export function subscribeChatSurfaceReturn(listener: () => void): () => void {
     useBetaFeaturesStore.subscribe(onStoreChange),
     centerTabRegistry.subscribe(onStoreChange),
   ];
+  if (typeof window !== "undefined") {
+    window.addEventListener("hashchange", onStoreChange);
+    window.addEventListener("popstate", onStoreChange);
+    unsubs.push(() => {
+      window.removeEventListener("hashchange", onStoreChange);
+      window.removeEventListener("popstate", onStoreChange);
+    });
+  }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
     unsubs.push(() => document.removeEventListener("visibilitychange", onVisibilityChange));
   }
   return () => {
+    disposed = true;
     for (const unsub of unsubs) unsub();
   };
 }

@@ -90,20 +90,7 @@ function DiscoverContent({
   );
 }
 
-export function SkillDiscoverDialog({
-  skill,
-  installed,
-  busy,
-  onInstall,
-  onClose,
-}: {
-  skill: DiscoveredSkill;
-  installed: boolean;
-  busy: boolean;
-  onInstall: () => void;
-  onClose: () => void;
-}) {
-  const { t } = useTranslation();
+function useRemoteContent(skill: DiscoveredSkill) {
   const [content, setContent] = useState<LoadedContent | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ code?: string; message: string } | null>(null);
@@ -140,6 +127,26 @@ export function SkillDiscoverDialog({
   }, [load]);
 
   const notFound = error?.code === "not_found";
+
+  return { content, loading, error, notFound, load };
+}
+
+export function SkillDiscoverDialog({
+  skill,
+  installed,
+  busy,
+  onInstall,
+  onClose,
+}: {
+  skill: DiscoveredSkill;
+  installed: boolean;
+  busy: boolean;
+  onInstall: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  const { content, loading, error, notFound, load } = useRemoteContent(skill);
+
   const repoUrl = `https://github.com/${skill.repoOwner}/${skill.repoName}`;
 
   return (

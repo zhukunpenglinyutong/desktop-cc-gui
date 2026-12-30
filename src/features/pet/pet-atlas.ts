@@ -1,7 +1,6 @@
 export const PET_CELL_WIDTH = 192;
 export const PET_CELL_HEIGHT = 208;
 export const PET_COLUMNS = 8;
-export const PET_ROWS = 11;
 /** Logical overlay width reserved for the glass status bubble. */
 export const PET_BUBBLE_WIDTH = 420;
 /** Fixed logical space above the sprite for the two-line status bubble. */
@@ -30,15 +29,6 @@ export const PET_ANIMATION_ROWS: Record<Exclude<PetAnimation, "idle">, number> =
   lay: 5,
   jump: 3,
 };
-
-export interface PetAtlasPackage {
-  id: string;
-  displayName: string;
-  description: string;
-  spriteVersionNumber: number;
-  spritesheetPath: string;
-  spritesheetDataUrl: string;
-}
 
 export function atlasFrame(
   status: PetAnimation,

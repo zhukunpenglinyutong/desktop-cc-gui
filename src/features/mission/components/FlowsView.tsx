@@ -6,7 +6,118 @@ import { Button } from "@/components/base/buttons/button";
 import { cx } from "@/utils/cx";
 import { latestRunOf } from "../runtime";
 import { useMissionStore, type MissionFlowFilter } from "../store";
-import { countRunUnits, runStatus } from "../types";
+import { countRunUnits, runStatus, type MissionFlow, type MissionRun } from "../types";
+
+function flowRows(
+  flows: MissionFlow[],
+  runs: Record<string, MissionRun>,
+  filter: MissionFlowFilter,
+  query: string,
+) {
+  const search = query.trim().toLowerCase();
+  return flows
+    .filter((flow) => !search || flow.name.toLowerCase().includes(search))
+    .map((flow) => {
+      const run = latestRunOf(flow, runs);
+      const counts = run ? countRunUnits(run) : null;
+      const status = run ? runStatus(run) : null;
+      return { flow, run, counts, status };
+    })
+    .filter(({ run, counts, status }) => {
+      if (filter === "all") return true;
+      if (!run || !counts) return filter === "draft";
+      if (filter === "attention") return counts.waiting + counts.failed > 0;
+      return status === filter;
+    });
+}
+
+type FlowRow = ReturnType<typeof flowRows>[number];
+
+function FlowActions({ flow, run }: Pick<FlowRow, "flow" | "run">) {
+  const { t } = useTranslation();
+  const selectFlow = useMissionStore((state) => state.selectFlow);
+  return (
+    <div className="flex shrink-0 items-center gap-1.5">
+      <Button
+        size="xs"
+        variant="ghost"
+        disabled={!flow.draft && flow.messages.length === 0}
+        onClick={() => selectFlow(flow.id, "definition")}
+      >
+        {t("mission.editWithAi")}
+      </Button>
+      {run && (
+        <Button size="xs" variant="secondary" onClick={() => selectFlow(flow.id, "run", run.id)}>
+          {t("mission.viewRun")}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+function FlowListItem({ flow, run, counts, status }: FlowRow) {
+  const { t } = useTranslation();
+  return (
+    <div
+      data-flow={flow.id}
+      className="flex flex-wrap items-center gap-3 border-b border-separator-border px-4 py-4 last:border-b-0"
+    >
+      <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-background-secondary-default text-text-tertiary">
+        <Network className="size-4" aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-body-2-medium text-text-primary">
+          {flow.name || t("mission.title")}
+        </div>
+        <div className="mt-1 text-caption-1-regular text-text-tertiary">
+          {run && counts
+            ? t("mission.flowRunSummary", {
+                runId: run.id,
+                terminal: counts.done + counts.excluded,
+                total: counts.total,
+                running: counts.running,
+                queued: counts.queued,
+              })
+            : flow.draft
+              ? t("mission.draftVersion", { version: flow.draft.version })
+              : t("mission.flowWaitingRange")}
+        </div>
+        {counts && counts.waiting + counts.failed > 0 && (
+          <div className="mt-0.5 text-caption-1-regular text-text-secondary">
+            {t("mission.flowAttentionSummary", {
+              waiting: counts.waiting,
+              failed: counts.failed,
+            })}
+          </div>
+        )}
+      </div>
+      <span
+        className={cx(
+          "shrink-0 whitespace-nowrap text-caption-1-medium",
+          status === "running" && "text-status-blue-text",
+          status === "attention" && "text-status-yellow-text",
+          status === "done" && "text-status-green-text",
+          (!status || status === "waiting" || status === "cancelled") &&
+            "text-text-tertiary",
+        )}
+      >
+        {status
+          ? t(
+              run?.interrupted
+                ? "mission.contextStateInterrupted"
+                : `mission.contextState${status[0].toUpperCase()}${status.slice(1)}`,
+            )
+          : t("mission.filterDraft")}
+      </span>
+      <span className="shrink-0 whitespace-nowrap font-mono text-caption-1-regular text-text-tertiary">
+        {flow.draft
+          ? t("mission.flowDraftVersion", { version: flow.draft.version })
+          : t("mission.flowNoDraft")}
+      </span>
+      <FlowActions flow={flow} run={run} />
+    </div>
+  );
+}
 
 /**
  * 流程列表：草稿与运行状态一目了然；编辑的是草稿，查看运行展示启动时的
@@ -14,7 +125,7 @@ import { countRunUnits, runStatus } from "../types";
  */
 export function FlowsView() {
   const { t } = useTranslation();
-  const { flows, runs, flowFilter, flowSearch, setFlowFilter, setFlowSearch, selectFlow } =
+  const { flows, runs, flowFilter, flowSearch, setFlowFilter, setFlowSearch } =
     useMissionStore(
       useShallow((s) => ({
         flows: s.flows,
@@ -23,11 +134,10 @@ export function FlowsView() {
         flowSearch: s.flowSearch,
         setFlowFilter: s.setFlowFilter,
         setFlowSearch: s.setFlowSearch,
-        selectFlow: s.selectFlow,
       })),
     );
 
-  const filters: Array<{ id: MissionFlowFilter | "attention"; label: string }> = [
+  const filters: Array<{ id: MissionFlowFilter; label: string }> = [
     { id: "all", label: t("mission.filterAll") },
     { id: "running", label: t("mission.filterRunning") },
     { id: "attention", label: t("mission.filterAttention") },
@@ -35,18 +145,10 @@ export function FlowsView() {
     { id: "draft", label: t("mission.filterDraft") },
   ];
 
-  const visible = useMemo(() => {
-    const search = flowSearch.trim().toLowerCase();
-    return flows.filter((flow) => {
-      if (search && !flow.name.toLowerCase().includes(search)) return false;
-      if (flowFilter === "all") return true;
-      const run = latestRunOf(flow, runs);
-      if (!run) return flowFilter === "draft";
-      const counts = countRunUnits(run);
-      if (flowFilter === "attention") return counts.waiting + counts.failed > 0;
-      return runStatus(run) === flowFilter;
-    });
-  }, [flows, runs, flowFilter, flowSearch]);
+  const visible = useMemo(
+    () => flowRows(flows, runs, flowFilter, flowSearch),
+    [flows, runs, flowFilter, flowSearch],
+  );
 
   return (
     <div className="h-full overflow-auto bg-background-secondary-default/20 px-6 py-8">
@@ -62,7 +164,7 @@ export function FlowsView() {
             <button
               key={filter.id}
               type="button"
-              onClick={() => setFlowFilter(filter.id === "attention" ? "attention" : filter.id)}
+              onClick={() => setFlowFilter(filter.id)}
               className={cx(
                 "cursor-pointer rounded-md border px-2.5 py-1 text-caption-1-medium transition-colors",
                 flowFilter === filter.id
@@ -88,86 +190,7 @@ export function FlowsView() {
               {flows.length === 0 ? t("mission.flowsEmpty") : t("mission.flowsSearchEmpty")}
             </div>
           )}
-          {visible.map((flow) => {
-            const run = latestRunOf(flow, runs);
-            const counts = run ? countRunUnits(run) : null;
-            const status = run ? runStatus(run) : null;
-            return (
-              <div
-                key={flow.id}
-                data-flow={flow.id}
-                className="flex flex-wrap items-center gap-3 border-b border-separator-border px-4 py-4 last:border-b-0"
-              >
-                <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-background-secondary-default text-text-tertiary">
-                  <Network className="size-4" aria-hidden />
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-body-2-medium text-text-primary">
-                    {flow.name || t("mission.title")}
-                  </div>
-                  <div className="mt-1 text-caption-1-regular text-text-tertiary">
-                    {run && counts
-                      ? t("mission.flowRunSummary", {
-                          runId: run.id,
-                          terminal: counts.done + counts.excluded,
-                          total: counts.total,
-                          running: counts.running,
-                          queued: counts.queued,
-                        })
-                      : flow.draft
-                        ? t("mission.draftVersion", { version: flow.draft.version })
-                        : t("mission.flowWaitingRange")}
-                  </div>
-                  {counts && counts.waiting + counts.failed > 0 && (
-                    <div className="mt-0.5 text-caption-1-regular text-text-secondary">
-                      {t("mission.flowAttentionSummary", {
-                        waiting: counts.waiting,
-                        failed: counts.failed,
-                      })}
-                    </div>
-                  )}
-                </div>
-                <span
-                  className={cx(
-                    "shrink-0 whitespace-nowrap text-caption-1-medium",
-                    status === "running" && "text-status-blue-text",
-                    status === "attention" && "text-status-yellow-text",
-                    status === "done" && "text-status-green-text",
-                    (!status || status === "waiting" || status === "cancelled") &&
-                      "text-text-tertiary",
-                  )}
-                >
-                  {status
-                    ? t(
-                        run?.interrupted
-                          ? "mission.contextStateInterrupted"
-                          : `mission.contextState${status[0].toUpperCase()}${status.slice(1)}`,
-                      )
-                    : t("mission.filterDraft")}
-                </span>
-                <span className="shrink-0 whitespace-nowrap font-mono text-caption-1-regular text-text-tertiary">
-                  {flow.draft
-                    ? t("mission.flowDraftVersion", { version: flow.draft.version })
-                    : t("mission.flowNoDraft")}
-                </span>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={!flow.draft && flow.messages.length === 0}
-                    onClick={() => selectFlow(flow.id, "definition")}
-                  >
-                    {t("mission.editWithAi")}
-                  </Button>
-                  {run && (
-                    <Button size="xs" variant="secondary" onClick={() => selectFlow(flow.id, "run", run.id)}>
-                      {t("mission.viewRun")}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          {visible.map((row) => <FlowListItem key={row.flow.id} {...row} />)}
         </div>
         <p className="mt-4 text-caption-1-regular leading-relaxed text-text-tertiary">
           {t("mission.flowsNote")}

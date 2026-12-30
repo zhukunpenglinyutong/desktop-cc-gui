@@ -37,17 +37,14 @@ function summaryOf(bot: BotConfig): string {
   return text.replace(/\s+/g, " ").slice(0, 120);
 }
 
-function BotRow({
-  bot,
-  onOpen,
-  onDelete,
-}: {
+interface BotRowProps {
   bot: BotConfig;
   onOpen: () => void;
   onDelete: () => void;
-}) {
+}
+
+function BotControls({ bot, onOpen, onDelete }: BotRowProps) {
   const { t } = useTranslation();
-  const summary = summaryOf(bot);
   const skills = bot.capabilities.skills.length;
   const runtime =
     bot.runtime.kind === "claude-code"
@@ -55,6 +52,56 @@ function BotRow({
       : bot.runtime.kind === "codex"
         ? "Codex"
         : t("chat.botRuntimeDirect");
+
+  return (
+    <div className="relative flex shrink-0 items-center gap-2">
+      <span className="hidden text-caption-1-regular text-text-quaternary sm:inline">
+        {t("settings.botMetaLineShort", { runtime, skills })}
+      </span>
+      <button
+        type="button"
+        aria-label={bot.pinned ? t("settings.botUnpin") : t("settings.botPin")}
+        title={bot.pinned ? t("settings.botUnpin") : t("settings.botPin")}
+        onClick={(event) => {
+          event.stopPropagation();
+          void useBotStore.getState().update(bot.id, { pinned: !bot.pinned });
+        }}
+        className={cx(ICON_BUTTON, bot.pinned && "text-text-link-primary")}
+      >
+        <Pin className="size-4" aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={t("settings.agentEdit")}
+        title={t("settings.agentEdit")}
+        onClick={(event) => {
+          event.stopPropagation();
+          onOpen();
+        }}
+        className={ICON_BUTTON}
+      >
+        <Pencil className="size-4" aria-hidden />
+      </button>
+      <button
+        type="button"
+        aria-label={t("settings.agentDelete")}
+        title={t("settings.agentDelete")}
+        onClick={(event) => {
+          event.stopPropagation();
+          onDelete();
+        }}
+        className={ICON_BUTTON}
+      >
+        <Trash2 className="size-4" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+function BotRow(props: BotRowProps) {
+  const { bot, onOpen } = props;
+  const { t } = useTranslation();
+  const summary = summaryOf(bot);
 
   return (
     <div
@@ -97,90 +144,15 @@ function BotRow({
           </p>
         )}
       </div>
-      <div className="relative flex shrink-0 items-center gap-2">
-        <span className="hidden text-caption-1-regular text-text-quaternary sm:inline">
-          {t("settings.botMetaLineShort", { runtime, skills })}
-        </span>
-        <button
-          type="button"
-          aria-label={bot.pinned ? t("settings.botUnpin") : t("settings.botPin")}
-          title={bot.pinned ? t("settings.botUnpin") : t("settings.botPin")}
-          onClick={(event) => {
-            event.stopPropagation();
-            void useBotStore.getState().update(bot.id, { pinned: !bot.pinned });
-          }}
-          className={cx(ICON_BUTTON, bot.pinned && "text-text-link-primary")}
-        >
-          <Pin className="size-4" aria-hidden />
-        </button>
-        <button
-          type="button"
-          aria-label={t("settings.agentEdit")}
-          title={t("settings.agentEdit")}
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpen();
-          }}
-          className={ICON_BUTTON}
-        >
-          <Pencil className="size-4" aria-hidden />
-        </button>
-        <button
-          type="button"
-          aria-label={t("settings.agentDelete")}
-          title={t("settings.agentDelete")}
-          onClick={(event) => {
-            event.stopPropagation();
-            onDelete();
-          }}
-          className={ICON_BUTTON}
-        >
-          <Trash2 className="size-4" aria-hidden />
-        </button>
-      </div>
+      <BotControls {...props} />
     </div>
   );
 }
 
-/**
- * 智能体 pane: the bot library (search, pin/hide, create, duplicate, delete)
- * plus the bundled built-in catalog. Selecting a row opens the full-bleed
- * editor (BotEditor); this pane keeps its own list state so coming back lands
- * on the same filter.
- */
-export function BotsPane() {
-  const { t } = useTranslation();
-  const bots = useBotStore((s) => s.bots);
-  const loaded = useBotStore((s) => s.loaded);
-
-  const [tab, setTab] = useState<"custom" | "builtIn">("custom");
+function useBotFilters(bots: BotConfig[]) {
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<BotConfig | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [showHidden, setShowHidden] = useState(false);
-
-  // The store's first refresh is lazy — kick it off on mount.
-  useEffect(() => {
-    if (!useBotStore.getState().loaded) {
-      useBotStore.getState().refresh().catch((e: unknown) => setError(errorText(e)));
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 2600);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
-
-  const reportFailure = (e: unknown) => setError(errorText(e));
-
-  const editing = useMemo(
-    () => bots.find((bot) => bot.id === editingId) ?? null,
-    [bots, editingId],
-  );
 
   const counts = useMemo(
     () => ({
@@ -205,6 +177,38 @@ export function BotsPane() {
     };
   }, [bots, search, filter]);
 
+  return { filter, setFilter, search, setSearch, showHidden, setShowHidden, counts, visible, hidden };
+}
+
+function useBotLibrary() {
+  const { t } = useTranslation();
+  const bots = useBotStore((s) => s.bots);
+  const loaded = useBotStore((s) => s.loaded);
+  const [error, setError] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<BotConfig | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // The store's first refresh is lazy — kick it off on mount.
+  useEffect(() => {
+    if (!useBotStore.getState().loaded) {
+      useBotStore.getState().refresh().catch((e: unknown) => setError(errorText(e)));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const reportFailure = (e: unknown) => setError(errorText(e));
+
+  const editing = useMemo(
+    () => bots.find((bot) => bot.id === editingId) ?? null,
+    [bots, editingId],
+  );
+
   const createBot = () => {
     setError(null);
     void useBotStore
@@ -219,10 +223,160 @@ export function BotsPane() {
     setDeleting(null);
     if (!target) return;
     setError(null);
-    if (editingId === target.id) setEditingId(null);
-    forgetBotSelection(target.id);
-    void useBotStore.getState().remove(target.id).catch(reportFailure);
+    void useBotStore.getState().remove(target.id)
+      .then(() => {
+        forgetBotSelection(target.id);
+        setEditingId((current) => current === target.id ? null : current);
+      })
+      .catch(reportFailure);
   };
+
+  return {
+    bots, loaded, error, editing, setEditingId, deleting, setDeleting,
+    notice, setNotice, createBot, confirmDelete,
+  };
+}
+
+type Library = ReturnType<typeof useBotLibrary>;
+type Filters = ReturnType<typeof useBotFilters>;
+
+function BotFilters({ createBot, filters }: {
+  createBot: () => void;
+  filters: Filters;
+}) {
+  const { t } = useTranslation();
+  const { search, setSearch, filter, setFilter, counts } = filters;
+  return (
+    <>
+      <div className="flex items-center justify-between gap-3">
+        <SettingsSectionLabel>
+          {t("settings.agents")}
+          <span className="ml-2 text-body-2-regular font-normal text-text-tertiary">
+            {t("settings.botSectionDesc")}
+          </span>
+        </SettingsSectionLabel>
+        <Button size="small" leadingIcon={Plus} onClick={createBot} className="shrink-0">
+          {t("settings.botNew")}
+        </Button>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <Input
+          size="small"
+          value={search}
+          onChange={setSearch}
+          placeholder={t("settings.botSearchPlaceholder")}
+          aria-label={t("settings.botSearchPlaceholder")}
+          fieldClassName="flex-1"
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(
+          [
+            ["all", t("settings.botFilterAll")],
+            ["pinned", t("settings.botFilterPinned")],
+            ["custom", t("settings.botFilterCustom")],
+            ["builtin", t("settings.botFilterBuiltIn")],
+          ] as Array<[Filter, string]>
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={filter === id}
+            onClick={() => setFilter(id)}
+            className={cx(
+              "cursor-pointer rounded-full border px-2.5 py-1 text-caption-1-regular transition-colors",
+              filter === id
+                ? "border-accent-500 bg-accent-500/10 text-text-link-primary"
+                : "border-separator-border text-text-tertiary hover:text-text-primary",
+            )}
+          >
+            {label} {counts[id]}
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+function CustomBots({ library, filters }: { library: Library; filters: Filters }) {
+  const { t } = useTranslation();
+  const { error, loaded, createBot, setEditingId, deleting, setDeleting, confirmDelete } = library;
+  const { visible, hidden, showHidden, setShowHidden } = filters;
+  const row = (bot: BotConfig) => (
+    <BotRow
+      key={bot.id}
+      bot={bot}
+      onOpen={() => setEditingId(bot.id)}
+      onDelete={() => setDeleting(bot)}
+    />
+  );
+  return (
+    <div className="flex w-full flex-col gap-2">
+      {error && (
+        <p role="alert" className="text-body-regular text-text-error-primary">
+          {t("common.error")}: {error}
+        </p>
+      )}
+
+      <BotFilters createBot={createBot} filters={filters} />
+      {loaded && visible.length === 0 && hidden.length === 0 ? (
+        <EmptyState className="flex-col gap-1 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
+          <p className="text-body-medium text-text-primary">{t("settings.botEmptyTitle")}</p>
+          <p className="text-body-2-regular text-text-secondary">{t("settings.botEmptyDesc")}</p>
+          <Button size="small" variant="secondary" onClick={createBot} className="mt-2">
+            {t("settings.botNew")}
+          </Button>
+        </EmptyState>
+      ) : (
+        <SettingsCard>
+          {visible.map(row)}
+        </SettingsCard>
+      )}
+
+      {hidden.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            aria-expanded={showHidden}
+            onClick={() => setShowHidden((open) => !open)}
+            className="w-fit cursor-pointer text-caption-1-regular text-text-tertiary hover:text-text-primary"
+          >
+            {t("settings.botHiddenSection", { count: hidden.length })}
+          </button>
+          {showHidden && (
+            <SettingsCard>
+              {hidden.map(row)}
+            </SettingsCard>
+          )}
+        </div>
+      )}
+
+      {deleting && (
+        <ConfirmDialog
+          danger
+          message={t("settings.botDeleteConfirm", { name: deleting.name })}
+          onConfirm={confirmDelete}
+          onCancel={() => setDeleting(null)}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * 智能体 pane: the bot library (search, pin/hide, create, duplicate, delete)
+ * plus the bundled built-in catalog. Selecting a row opens the full-bleed
+ * editor (BotEditor); this pane keeps its own list state so coming back lands
+ * on the same filter.
+ */
+export function BotsPane() {
+  const { t } = useTranslation();
+  const [tab, setTab] = useState<"custom" | "builtIn">("custom");
+  const library = useBotLibrary();
+  const { bots, notice, setNotice, editing, setEditingId } = library;
+  const filters = useBotFilters(bots);
 
   if (editing) {
     return (
@@ -274,117 +428,7 @@ export function BotsPane() {
           }}
         />
       ) : (
-        <div className="flex w-full flex-col gap-2">
-          {error && (
-            <p role="alert" className="text-body-regular text-text-error-primary">
-              {t("common.error")}: {error}
-            </p>
-          )}
-
-          <div className="flex items-center justify-between gap-3">
-            <SettingsSectionLabel>
-              {t("settings.agents")}
-              <span className="ml-2 text-body-2-regular font-normal text-text-tertiary">
-                {t("settings.botSectionDesc")}
-              </span>
-            </SettingsSectionLabel>
-            <Button size="small" leadingIcon={Plus} onClick={createBot} className="shrink-0">
-              {t("settings.botNew")}
-            </Button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Input
-              size="small"
-              value={search}
-              onChange={setSearch}
-              placeholder={t("settings.botSearchPlaceholder")}
-              aria-label={t("settings.botSearchPlaceholder")}
-              fieldClassName="flex-1"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                ["all", t("settings.botFilterAll")],
-                ["pinned", t("settings.botFilterPinned")],
-                ["custom", t("settings.botFilterCustom")],
-                ["builtin", t("settings.botFilterBuiltIn")],
-              ] as Array<[Filter, string]>
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={filter === id}
-                onClick={() => setFilter(id)}
-                className={cx(
-                  "cursor-pointer rounded-full border px-2.5 py-1 text-caption-1-regular transition-colors",
-                  filter === id
-                    ? "border-accent-500 bg-accent-500/10 text-text-link-primary"
-                    : "border-separator-border text-text-tertiary hover:text-text-primary",
-                )}
-              >
-                {label} {counts[id]}
-              </button>
-            ))}
-          </div>
-
-          {loaded && visible.length === 0 && hidden.length === 0 ? (
-            <EmptyState className="flex-col gap-1 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
-              <p className="text-body-medium text-text-primary">{t("settings.botEmptyTitle")}</p>
-              <p className="text-body-2-regular text-text-secondary">{t("settings.botEmptyDesc")}</p>
-              <Button size="small" variant="secondary" onClick={createBot} className="mt-2">
-                {t("settings.botNew")}
-              </Button>
-            </EmptyState>
-          ) : (
-            <SettingsCard>
-              {visible.map((bot) => (
-                <BotRow
-                  key={bot.id}
-                  bot={bot}
-                  onOpen={() => setEditingId(bot.id)}
-                  onDelete={() => setDeleting(bot)}
-                />
-              ))}
-            </SettingsCard>
-          )}
-
-          {hidden.length > 0 && (
-            <div className="flex flex-col gap-2">
-              <button
-                type="button"
-                aria-expanded={showHidden}
-                onClick={() => setShowHidden((open) => !open)}
-                className="w-fit cursor-pointer text-caption-1-regular text-text-tertiary hover:text-text-primary"
-              >
-                {t("settings.botHiddenSection", { count: hidden.length })}
-              </button>
-              {showHidden && (
-                <SettingsCard>
-                  {hidden.map((bot) => (
-                    <BotRow
-                      key={bot.id}
-                      bot={bot}
-                      onOpen={() => setEditingId(bot.id)}
-                      onDelete={() => setDeleting(bot)}
-                    />
-                  ))}
-                </SettingsCard>
-              )}
-            </div>
-          )}
-
-          {deleting && (
-            <ConfirmDialog
-              danger
-              message={t("settings.botDeleteConfirm", { name: deleting.name })}
-              onConfirm={confirmDelete}
-              onCancel={() => setDeleting(null)}
-            />
-          )}
-        </div>
+        <CustomBots library={library} filters={filters} />
       )}
     </div>
   );

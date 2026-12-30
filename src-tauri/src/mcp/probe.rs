@@ -436,42 +436,104 @@ fn overlong_note<R: tokio::io::AsyncRead + Unpin>(reader: &LineReader<R>) -> Str
 
 // ===== HTTP / SSE =====
 
-async fn probe_http(target: &ProbeTarget) -> McpProbeResult {
-    let Some(url) = target.url.as_deref().map(|url| target.outbound_value(url)) else {
-        return McpProbeResult::failed("配置里没有服务器地址");
-    };
-    let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
-    if is_loopback_url(&url) {
-        // 本机服务（Figma、IDE 内置 MCP 等）必须直连：环境里的 HTTP_PROXY
-        // 会把 127.0.0.1 请求转到代理，得到 502 这种与真实状态无关的结果。
-        builder = builder.no_proxy();
+struct HttpProbe<'a> {
+    client: reqwest::Client,
+    url: String,
+    target: &'a ProbeTarget,
+}
+
+impl<'a> HttpProbe<'a> {
+    fn new(target: &'a ProbeTarget) -> Result<Self, McpProbeResult> {
+        let Some(url) = target.url.as_deref().map(|url| target.outbound_value(url)) else {
+            return Err(McpProbeResult::failed("配置里没有服务器地址"));
+        };
+        let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+        if is_loopback_url(&url) {
+            // 本机服务（Figma、IDE 内置 MCP 等）必须直连：环境里的 HTTP_PROXY
+            // 会把 127.0.0.1 请求转到代理，得到 502 这种与真实状态无关的结果。
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|error| McpProbeResult::failed(format!("HTTP 客户端不可用：{error}")))?;
+        Ok(Self {
+            client,
+            url,
+            target,
+        })
     }
-    let client = match builder.build() {
-        Ok(client) => client,
-        Err(error) => return McpProbeResult::failed(format!("HTTP 客户端不可用：{error}")),
-    };
-    let send = |session: Option<String>, body: Value| {
-        let mut request = client
-            .post(&url)
+
+    async fn send(&self, session: Option<&str>, body: Value) -> reqwest::Result<reqwest::Response> {
+        let mut request = self
+            .client
+            .post(&self.url)
             .header(
                 reqwest::header::ACCEPT,
                 "application/json, text/event-stream",
             )
             .json(&body);
-        for (key, value) in &target.headers {
-            request = request.header(key, target.outbound_value(value));
+        for (key, value) in &self.target.headers {
+            request = request.header(key, self.target.outbound_value(value));
         }
         if let Some(session) = session {
             request = request.header("mcp-session-id", session);
         }
-        request.send()
-    };
+        request.send().await
+    }
 
-    let response = match send(None, initialize_request()).await {
-        Ok(response) => response,
-        Err(error) => return McpProbeResult::failed(format!("无法连接：{}", error_message(&error))),
-    };
-    let status = response.status();
+    async fn initialize(&self) -> Result<(Value, Option<String>), McpProbeResult> {
+        let response = self
+            .send(None, initialize_request())
+            .await
+            .map_err(|error| {
+                McpProbeResult::failed(format!("无法连接：{}", error_message(&error)))
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(http_failure(status, ""));
+        }
+        let session = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let body = response
+            .text()
+            .await
+            .map_err(|error| McpProbeResult::failed(format!("读取响应失败：{error}")))?;
+        let value = response_payload(&body, 1)
+            .ok_or_else(|| McpProbeResult::failed("服务没有返回可识别的 initialize 响应"))?;
+        let initialized = payload_result(&value).map_err(McpProbeResult::failed)?;
+        Ok((initialized, session))
+    }
+
+    async fn list_tools(&self, session: Option<&str>) -> Result<Value, McpProbeResult> {
+        let _ = self
+            .send(session, notification("notifications/initialized"))
+            .await;
+        let response = self
+            .send(
+                session,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+            )
+            .await
+            .map_err(|error| {
+                McpProbeResult::failed(format!("tools/list 失败：{}", error_message(&error)))
+            })?;
+        if !response.status().is_success() {
+            return Err(http_failure(response.status(), "tools/list 返回 "));
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|error| McpProbeResult::failed(format!("读取响应失败：{error}")))?;
+        Ok(response_payload(&body, 2)
+            .map(|value| payload_result(&value).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null))
+    }
+}
+
+fn http_failure(status: reqwest::StatusCode, prefix: &str) -> McpProbeResult {
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
         return McpProbeResult {
             status: "needs_auth".to_string(),
@@ -479,57 +541,21 @@ async fn probe_http(target: &ProbeTarget) -> McpProbeResult {
             ..McpProbeResult::default()
         };
     }
-    if !status.is_success() {
-        return McpProbeResult::failed(format!("HTTP {}", status.as_u16()));
-    }
-    let session = response
-        .headers()
-        .get("mcp-session-id")
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let body = match response.text().await {
-        Ok(body) => body,
-        Err(error) => return McpProbeResult::failed(format!("读取响应失败：{error}")),
+    McpProbeResult::failed(format!("{prefix}HTTP {}", status.as_u16()))
+}
+
+async fn probe_http(target: &ProbeTarget) -> McpProbeResult {
+    let probe = match HttpProbe::new(target) {
+        Ok(probe) => probe,
+        Err(result) => return result,
     };
-    let initialized = match response_payload(&body, 1) {
-        Some(value) => match payload_result(&value) {
-            Ok(result) => result,
-            Err(message) => return McpProbeResult::failed(message),
-        },
-        None => return McpProbeResult::failed("服务没有返回可识别的 initialize 响应"),
+    let (initialized, session) = match probe.initialize().await {
+        Ok(result) => result,
+        Err(result) => return result,
     };
-    let _ = send(
-        session.clone(),
-        notification("notifications/initialized"),
-    )
-    .await;
-    let tools = match send(
-        session,
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
-    )
-    .await
-    {
-        Ok(response) if response.status().is_success() => match response.text().await {
-            Ok(body) => response_payload(&body, 2)
-                .map(|value| payload_result(&value).unwrap_or(Value::Null))
-                .unwrap_or(Value::Null),
-            Err(error) => return McpProbeResult::failed(format!("读取响应失败：{error}")),
-        },
-        Ok(response) => {
-            let code = response.status();
-            if code == reqwest::StatusCode::UNAUTHORIZED || code == reqwest::StatusCode::FORBIDDEN
-            {
-                return McpProbeResult {
-                    status: "needs_auth".to_string(),
-                    message: Some(format!("服务要求认证（HTTP {}）", code.as_u16())),
-                    ..McpProbeResult::default()
-                };
-            }
-            return McpProbeResult::failed(format!("tools/list 返回 HTTP {}", code.as_u16()));
-        }
-        Err(error) => {
-            return McpProbeResult::failed(format!("tools/list 失败：{}", error_message(&error)))
-        }
+    let tools = match probe.list_tools(session.as_deref()).await {
+        Ok(tools) => tools,
+        Err(result) => return result,
     };
     if initialized.get("error").is_some() {
         return McpProbeResult::failed(rpc_error_message(&initialized["error"]));

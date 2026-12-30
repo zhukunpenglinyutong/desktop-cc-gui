@@ -4,7 +4,11 @@ import { resolveShortcut, shortcutActions } from "./actions";
 import { registerKeydownHandler } from "./dispatcher";
 import {
   isEditableShortcutTarget,
-  matchesShortcutForPlatform,
+  isMacPlatform,
+  matchesModifiers,
+  normalizeShortcutKey,
+  parseShortcut,
+  type ShortcutDefinition,
 } from "./shortcuts";
 import { useShortcutsStore } from "./store";
 
@@ -37,6 +41,21 @@ export function registerShortcutHandler(
   };
 }
 
+// Bindings depend on settings and platform. Handlers can mount, unmount
+// or override a command independently, so resolve those at dispatch time.
+function indexBindings(values: ReturnType<typeof useShortcutsStore.getState>["values"]) {
+  type Binding = { action: typeof shortcutActions[number]; parsed: ShortcutDefinition };
+  const keys = new Map<string, Binding[]>();
+  for (const action of shortcutActions) {
+    const parsed = parseShortcut(resolveShortcut(action, values));
+    if (!parsed) continue;
+    const list = keys.get(parsed.key) ?? [];
+    list.push({ action, parsed });
+    keys.set(parsed.key, list);
+  }
+  return { keys, values, isMac: isMacPlatform() };
+}
+
 let started = false;
 
 export function startShortcutRuntime(): () => void {
@@ -53,11 +72,16 @@ export function startShortcutRuntime(): () => void {
     },
   );
 
+  let index: ReturnType<typeof indexBindings> | undefined;
   const unregisterKeydown = registerKeydownHandler((event) => {
     const values = useShortcutsStore.getState().values;
-    for (const action of shortcutActions) {
-      const value = resolveShortcut(action, values);
-      if (!value) continue;
+    const key = normalizeShortcutKey(event.key);
+    if (!key) return;
+    if (!index || index.values !== values || index.isMac !== isMacPlatform()) index = indexBindings(values);
+    const matches = index.keys.get(key);
+    if (!matches) return;
+    for (const { action, parsed } of matches) {
+      if (!matchesModifiers(event, parsed, index.isMac)) continue;
       if (event.repeat && !action.allowRepeat) continue;
       if (
         action.editableGuard &&
@@ -66,7 +90,6 @@ export function startShortcutRuntime(): () => void {
       ) {
         continue;
       }
-      if (!matchesShortcutForPlatform(event, value)) continue;
       const local = handlers.get(action.id);
       const command = action.commandId
         ? commandRegistry.get(action.commandId)

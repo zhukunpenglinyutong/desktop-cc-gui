@@ -25,6 +25,7 @@ export function ChatCompletedMonitor({
   const metadata = useChatStore(useShallow((s) => ({
     sessions: s.sessions,
     openTabs: s.openTabs,
+    bySession: s.bySession,
     unseen: s.unseen,
     unseenErrors: s.unseenErrors,
     workspaces: s.workspaces,

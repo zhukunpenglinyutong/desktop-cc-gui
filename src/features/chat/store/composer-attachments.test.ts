@@ -1,14 +1,17 @@
+import { draftIpc } from "../chat-ipc-test-fixture";
+import { deps, resetDraft } from "../chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
+import { useChatStore } from "../store";
+import { ipc } from "@/lib/ipc";
+import { NO_ATTACHMENT_MOVES, resolveAttachmentKey } from "./attachments";
+import { handleEngineEvents } from "./engine-events";
+import { sessionKey } from "./persistence";
+import { EMPTY_SESSION, routeRun } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "r", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
+    ...draftIpc(),
     listPlanReviews: vi.fn(async () => []),
     archiveSession: vi.fn(async () => {}),
     listEngines: vi.fn(async () => []),
@@ -18,35 +21,6 @@ vi.mock("@/lib/ipc", () => ({
     removeWorkspace: vi.fn(async () => {}),
   },
 }));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
-// Node ships a built-in `localStorage` that stays undefined unless the process
-// was started with --localstorage-file, and it shadows the jsdom one. The store
-// reads localStorage at import time, so shim it when it is missing.
-if (!globalThis.localStorage) {
-  const memory = new Map<string, string>();
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    value: {
-      getItem: (k: string) => memory.get(k) ?? null,
-      setItem: (k: string, v: string) => void memory.set(k, String(v)),
-      removeItem: (k: string) => void memory.delete(k),
-      clear: () => memory.clear(),
-    },
-  });
-}
-
-const { useChatStore } = await import("../store");
-const { ipc } = await import("@/lib/ipc");
-const { NO_ATTACHMENT_MOVES, resolveAttachmentKey } = await import("./attachments");
-const { handleEngineEvents } = await import("./engine-events");
-type EngineEventDeps = import("./engine-events").EngineEventDeps;
-const { sessionKey } = await import("./persistence");
-const { EMPTY_SESSION, routeRun, runRouting } = await import("./stream");
 
 const WS = "/tmp/ws";
 const PENDING = sessionKey("claude", null, WS);
@@ -54,16 +28,6 @@ const NATIVE = sessionKey("claude", "s-1", WS);
 
 let runId: string;
 let runCounter = 0;
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function sessionEvent(): EngineEventPayload {
   return {
@@ -89,21 +53,9 @@ function attachments(paths: string[]) {
 describe("composer attachments follow their session key", () => {
   beforeEach(() => {
     runId = `attachments-${++runCounter}`;
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      activeEngine: "claude",
-      models: {},
-      efforts: {},
+    resetDraft("claude", {
       archivedSessionKeys: {},
       sessions: [],
-      bySession: {},
-      streamingByKey: {},
-      unseen: {},
-      drafts: {},
       composerAttachments: {},
       composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     });

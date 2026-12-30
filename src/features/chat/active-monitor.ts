@@ -2,6 +2,7 @@ import { pendingInteractions } from "./pending-interactions";
 import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "./store/persistence";
 import type { ChatStore } from "./store/types";
+import { catalogCollisionKeys, matchesHistorySource, sessionsByKey } from "./store/session-utils";
 
 type MonitorStatus = "permission" | "question" | "plan" | "running";
 export type StatusByKey = Partial<Record<string, MonitorStatus>>;
@@ -49,7 +50,8 @@ export function deriveActiveMonitorItems(
   statuses: StatusByKey,
   untitled = "",
 ): ActiveMonitorItem[] {
-  if (Object.keys(statuses).length === 0) return [];
+  const keys = Object.keys(statuses);
+  if (!keys.length) return [];
   const items = new Map<string, ActiveMonitorItem>();
   const add = (key: string, { engine, workspacePath }: Pick<ActiveSession, "engine" | "workspacePath">, title: string) => {
     const status = statuses[key];
@@ -67,16 +69,12 @@ export function deriveActiveMonitorItems(
   // Tabs bridge the gap before a new native session reaches the index.
   // Indexed metadata wins when present, including user-set titles.
   for (const tab of openTabs) add(sessionKey(tab.engine, tab.sessionId, tab.workspacePath), tab, "");
-  for (const session of sessions) {
-    add(
-      sessionKey(session.engine, session.sessionId, session.workspacePath),
-      session,
-      sessionTitle(session, untitled),
-    );
-  }
-  // A first turn may still be running when its draft tab is closed.
-  for (const key of Object.keys(statuses)) {
+  const index = sessionsByKey(sessions);
+  for (const key of keys) {
+    const session = index.get(key);
+    if (session) add(key, session, sessionTitle(session, untitled));
     if (items.has(key)) continue;
+    // A first turn may still be running when its draft tab is closed.
     const draft = parseDraftSessionKey(key);
     if (draft) add(key, draft, "");
     else {
@@ -85,10 +83,21 @@ export function deriveActiveMonitorItems(
     }
   }
 
+  // Distinct ids can collate equally (e.g. composed and decomposed é).
+  // Only those ties need the original tabs → catalog → fallback order.
+  function originalOrder(key: string) {
+    const matches = (s: Pick<ActiveSession, "engine" | "sessionId" | "workspacePath">) =>
+      sessionKey(s.engine, s.sessionId, s.workspacePath) === key;
+    const tab = openTabs.findIndex(matches);
+    if (tab >= 0) return tab;
+    const row = sessions.findIndex(matches);
+    return openTabs.length + (row < 0 ? sessions.length : row);
+  }
   return [...items.values()].sort((a, b) =>
     Number(a.status === "running") - Number(b.status === "running") ||
     a.title.localeCompare(b.title) ||
-    a.key.localeCompare(b.key),
+    a.key.localeCompare(b.key) ||
+    originalOrder(a.key) - originalOrder(b.key),
   );
 }
 
@@ -98,6 +107,7 @@ export function deriveCompletedMonitorItems(
   {
     sessions,
     openTabs = [],
+    bySession = {},
     unseen,
     unseenErrors = {},
     workspaces = [],
@@ -107,7 +117,7 @@ export function deriveCompletedMonitorItems(
     Partial<
       Pick<
         ChatStore,
-        "openTabs" | "unseenErrors" | "workspaces" | "archivedWorkspaces" | "initialized"
+        "openTabs" | "bySession" | "unseenErrors" | "workspaces" | "archivedWorkspaces" | "initialized"
       >
     >,
   statuses: StatusByKey = {},
@@ -129,10 +139,26 @@ export function deriveCompletedMonitorItems(
     registeredPaths.add(w.path);
     if (archivedIds?.has(w.id)) archivedPaths.add(w.path);
   }
+  const collisions = catalogCollisionKeys(sessions);
+  const openTabByKey = new Map<string, ActiveSession>();
+  for (const tab of openTabs) {
+    if (!tab.sessionId) continue;
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    if (!openTabByKey.has(key)) openTabByKey.set(key, tab);
+  }
   const byKey = new Map<string, CompletedMonitorItem & { updatedAt: number }>();
   for (const s of sessions) {
     const key = sessionKey(s.engine, s.sessionId, s.workspacePath);
     if (!unseen[key] || statuses[key]) continue;
+    // When multiple workspaces share one engine/sessionId, never guess by list
+    // order: attribute the unread mark to the recorded historySource (or open
+    // tab) that actually ran it.
+    const source = bySession[key]?.historySource;
+    if (source && !matchesHistorySource(s, source)) continue;
+    if (!source && collisions.has(key)) {
+      const tab = openTabByKey.get(key);
+      if (tab && tab.workspacePath !== s.workspacePath) continue;
+    }
     if (archivedPaths.has(s.workspacePath)) continue;
     if (enforceRegistered && !registeredPaths.has(s.workspacePath)) continue;
     if (byKey.has(key)) continue;
@@ -151,6 +177,8 @@ export function deriveCompletedMonitorItems(
     if (!tab.sessionId) continue;
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     if (!unseen[key] || statuses[key] || byKey.has(key)) continue;
+    const source = bySession[key]?.historySource;
+    if (source && source.workspacePath !== tab.workspacePath) continue;
     if (archivedPaths.has(tab.workspacePath)) continue;
     if (enforceRegistered && !registeredPaths.has(tab.workspacePath)) continue;
     byKey.set(key, {

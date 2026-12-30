@@ -1,14 +1,10 @@
 import { memo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
-import {
-  AiChatSidebar,
-  type AiChatRepo,
-  type AiChatRepoSection,
-  type ThreadAction,
-} from "@/components/application/ai-chat/ai-chat-sidebar";
+import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { useShallow } from "zustand/react/shallow";
 import { cx } from "@/utils/cx";
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
 import { ChatCompletedMonitor } from "./ChatCompletedMonitor";
 import { selectActiveMonitorStatuses } from "./active-monitor";
@@ -38,40 +34,7 @@ function ChatSidebarMonitors({
   );
 }
 
-/** Left edge: the session sidebar, its full-height resize strip, and the
- * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
- * the chat as a drawer instead of squishing the layout. */
-export const ChatSidebarFrame = memo(function ChatSidebarFrame({
-  active,
-  collapsed,
-  width,
-  dragging,
-  sidebarRef,
-  resizerRef,
-  onResizeStart,
-  onClose,
-  repos,
-  sections,
-  onThreadSelect,
-  onThreadAction,
-  onCopyThreadId,
-  onAddWorkspace,
-  onRemoveWorkspace,
-  onWorkspaceAlias,
-  onSetWorkspaceArchived,
-  onSetWorkspacePinned,
-  onNewWorktree,
-  onDeleteWorktree,
-  onNewSessionInWorkspace,
-  onNewSession,
-  onNewBrowser,
-  onOpenPlugins,
-  onOpenMission,
-  onReorderWorkspaces,
-  onDropWorkspaceToSection,
-  onCreateGroup,
-  archivedRepos,
-}: {
+interface ChatSidebarFrameProps {
   active: ActiveSession | null;
   collapsed: boolean;
   width: number;
@@ -110,14 +73,58 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   onCreateGroup: (name: string) => string | null;
   /** Archived workspaces for the sidebar's bottom 已归档 section. */
   archivedRepos: AiChatRepo[];
-}) {
+}
+
+function SidebarResizer({
+  resizerRef,
+  width,
+  dragging,
+  onResizeStart,
+}: Pick<ChatSidebarFrameProps, "resizerRef" | "width" | "dragging" | "onResizeStart">) {
   const { t } = useTranslation();
+  return (
+    <div
+      ref={resizerRef}
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t("chat.resizeSidebar")}
+      title={t("chat.resizeSidebar")}
+      onPointerDown={onResizeStart}
+      className="group absolute inset-y-0 z-30 w-2 -translate-x-1/2 cursor-col-resize touch-none max-md:hidden"
+      style={{ left: width }}
+    >
+      <span
+        className={cx(
+          "absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-accent-300 opacity-0 transition-opacity group-hover:opacity-100",
+          dragging === "sidebar" && "opacity-100",
+        )}
+      />
+    </div>
+  );
+}
+
+/** Left edge: the session sidebar, its full-height resize strip, and the
+ * mobile drawer backdrop. Below the md breakpoint the sidebar floats over
+ * the chat as a drawer instead of squishing the layout. */
+export const ChatSidebarFrame = memo(function ChatSidebarFrame({
+  active,
+  collapsed,
+  width,
+  dragging,
+  sidebarRef,
+  resizerRef,
+  onResizeStart,
+  onClose,
+  ...sidebar
+}: ChatSidebarFrameProps) {
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
+  const index = useChatStore((s) => sessionsByKey(s.sessions));
   const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
   return (
     <>
       <AiChatSidebar
+        {...sidebar}
         width={collapsed ? 0 : width}
         rootRef={sidebarRef}
         className={cx(
@@ -130,53 +137,21 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
           // padding, so the drawer needs its own top safe-area inset.
           "max-md:absolute max-md:top-[env(safe-area-inset-top)] max-md:bottom-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl",
         )}
-        repos={repos}
-        sections={sections}
-        activeThreadId={activeThreadId}
+        activeThreadId={active?.sessionId && activeThreadId ? catalogThreadId(index, activeThreadId, active.workspacePath) : activeThreadId}
         workspaceMonitor={
-          <ChatSidebarMonitors activeThreadId={activeThreadId} onThreadSelect={onThreadSelect} />
+          <ChatSidebarMonitors activeThreadId={activeThreadId} onThreadSelect={sidebar.onThreadSelect} />
         }
-        onThreadSelect={onThreadSelect}
-        onThreadAction={onThreadAction}
-        onCopyThreadId={onCopyThreadId}
-        onAddWorkspace={onAddWorkspace}
-        onRemoveWorkspace={onRemoveWorkspace}
-        onWorkspaceAlias={onWorkspaceAlias}
-        onSetWorkspaceArchived={onSetWorkspaceArchived}
-        onSetWorkspacePinned={onSetWorkspacePinned}
-        onNewWorktree={onNewWorktree}
-        onDeleteWorktree={onDeleteWorktree}
-        archivedRepos={archivedRepos}
-        onNewSessionInWorkspace={onNewSessionInWorkspace}
-        onNewSession={onNewSession}
-        onNewBrowser={onNewBrowser}
-        onOpenPlugins={onOpenPlugins}
-        onOpenMission={onOpenMission}
-        onReorderWorkspaces={onReorderWorkspaces}
-        onDropWorkspaceToSection={onDropWorkspaceToSection}
-        onCreateGroup={onCreateGroup}
         onOpenSettings={handleOpenSettings}
         onClose={onClose}
       />
       {/* Sidebar resize strip: full height, straddling the border. */}
       {!collapsed && (
-        <div
-          ref={resizerRef}
-          role="separator"
-          aria-orientation="vertical"
-          aria-label={t("chat.resizeSidebar")}
-          title={t("chat.resizeSidebar")}
-          onPointerDown={onResizeStart}
-          className="group absolute inset-y-0 z-30 w-2 -translate-x-1/2 cursor-col-resize touch-none max-md:hidden"
-          style={{ left: width }}
-        >
-          <span
-            className={cx(
-              "absolute inset-y-0 left-1/2 w-0.5 -translate-x-1/2 rounded-full bg-accent-300 opacity-0 transition-opacity group-hover:opacity-100",
-              dragging === "sidebar" && "opacity-100",
-            )}
-          />
-        </div>
+        <SidebarResizer
+          resizerRef={resizerRef}
+          width={width}
+          dragging={dragging}
+          onResizeStart={onResizeStart}
+        />
       )}
       {/* Mobile drawer backdrop: tap outside the sidebar to close it. */}
       {!collapsed && (

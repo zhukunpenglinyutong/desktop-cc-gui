@@ -9,6 +9,9 @@ const DRAIN_TIMEOUT_MS = 5_000;
 interface Receiver {
   onOpen: () => void;
   onMessage: (text: string) => boolean | undefined;
+  /** Optional fast-path predicate for plain text frames whose per-request
+   *  routing does not depend on an unrelated in-flight binary decode. */
+  canDeliverImmediately?: (text: string) => boolean;
   disableGzip: () => void;
   onClose: () => void;
 }
@@ -52,6 +55,25 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
     if (ws.readyState === WebSocket.OPEN) ws.close();
   }
 
+  function handleDeliveryError() {
+    if (signal.aborted) return;
+    // The corrupt reply has no usable request id. Preserve other responses
+    // already received, then reject unanswered requests and retry as text.
+    receiver.disableGzip();
+    drain();
+    if (ws.readyState === WebSocket.OPEN) ws.close();
+  }
+
+  function deliverText(text: string) {
+    if (signal.aborted) return;
+    try {
+      const negotiated = receiver.onMessage(text);
+      if (negotiated !== undefined) gzip = offerGzip && negotiated;
+    } catch {
+      handleDeliveryError();
+    }
+  }
+
   async function deliver(data: string | ArrayBuffer) {
     if (signal.aborted) return;
     try {
@@ -66,12 +88,7 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
       const negotiated = receiver.onMessage(text);
       if (negotiated !== undefined) gzip = offerGzip && negotiated;
     } catch {
-      if (signal.aborted) return;
-      // The corrupt reply has no usable request id. Preserve other responses
-      // already received, then reject unanswered requests and retry as text.
-      receiver.disableGzip();
-      drain();
-      if (ws.readyState === WebSocket.OPEN) ws.close();
+      handleDeliveryError();
     } finally {
       clearTimeout(decodeTimer);
     }
@@ -87,6 +104,14 @@ export function receiveRemoteFrames(ws: WebSocket, offerGzip: boolean, receiver:
   ws.onclose = drain;
   ws.onmessage = ({ data }: MessageEvent<string | ArrayBuffer>) => {
     if (signal.aborted || drainTimer !== undefined) return;
+    // Plain text frames need no async decode step. Deliver them synchronously
+    // when nothing is ahead in the queue, or when the receiver explicitly marks
+    // a frame as independent of an in-flight binary decode (e.g. chunked text
+    // export frames arriving alongside a concurrent gzip history page).
+    if (typeof data === "string" && (queued === 0 || receiver.canDeliverImmediately?.(data))) {
+      deliverText(data);
+      return;
+    }
     const size = typeof data === "string" ? data.length * 2 : data.byteLength;
     // Bound the backlog, not an individual legacy text reply. The desktop
     // falls back to text even for a single page larger than the gzip limit.

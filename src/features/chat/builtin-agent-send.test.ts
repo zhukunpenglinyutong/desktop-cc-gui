@@ -1,3 +1,4 @@
+import { sendIpc } from "./chat-ipc-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 
@@ -10,17 +11,12 @@ import { ipc } from "@/lib/ipc";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    ...sendIpc(),
     interruptSession: vi.fn(async () => true),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
     listSessions: vi.fn(async () => []),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     loadRemoteSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     deleteSession: vi.fn(async () => {}),
     deleteRemoteSession: vi.fn(async () => {}),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
     resolveEnabledBuiltInAgent: vi.fn(async () => ({
       id: "agency-agents:design/design-ui-designer",
@@ -30,11 +26,6 @@ vi.mock("@/lib/ipc", () => ({
       promptHash: "hash",
     })),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 const WS = "/tmp/ws";

@@ -5,7 +5,8 @@ import {
   ensureTerminalOutputListener,
   hasTerminalSession,
   markTerminalClosed,
-  markTerminalOpened,
+  hasTerminalTab,
+  openTerminalTab,
 } from "@/features/terminal/sessions";
 
 /**
@@ -55,8 +56,8 @@ export async function runLaunchScript(workspacePath: string, script: string): Pr
   // terminal_open is idempotent per id, and TerminalView reopens with the
   // real cols/rows on mount and refits the PTY, so this placeholder size is
   // transient when the dock is visible.
-  await ipc.terminalOpen({ id, cwd: workspacePath, cols: 120, rows: 30 });
-  markTerminalOpened(id);
+  const opened = await openTerminalTab({ id, cwd: workspacePath, cols: 120, rows: 30 });
+  if (!opened || !hasTerminalTab(id)) return;
   // xterm sends Enter as CR across desktop PTYs. Normalize saved line endings
   // so each command is submitted consistently on every supported platform.
   const terminalInput = script.replace(/\r\n|\r|\n/g, "\r").replace(/\r+$/, "");

@@ -24,6 +24,57 @@ beforeEach(async () => {
 });
 
 describe("app settings cache", () => {
+  it.each([
+    ["start", () => ipc.webRelayStart("https://relay.example", "test-key")],
+    ["stop", () => ipc.webRelayStop()],
+    ["unattended", () => ipc.webRelayUnattended(false)],
+  ] as const)("refreshes the persisted snapshot after relay %s", async (_, change) => {
+    const persisted = settings({ webRelayUrl: "https://relay.example", webRelayUnattended: false });
+    invoke.mockResolvedValueOnce(settings({ webRelayUnattended: true }))
+      .mockResolvedValueOnce({ connected: true })
+      .mockResolvedValueOnce(persisted);
+    await ipc.getAppSettings();
+    await change();
+    expect(await ipc.getAppSettings()).toBe(persisted);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("re-reads committed edits after a backend warning even before the change event", async () => {
+    const before = settings({ theme: "dark" });
+    const persisted = settings({ theme: "light" });
+    invoke.mockResolvedValueOnce(before)
+      .mockRejectedValueOnce(new Error("discarded invalid path"))
+      .mockResolvedValueOnce(persisted);
+    await ipc.getAppSettings();
+    await expect(ipc.updateAppSettings(persisted)).rejects.toThrow("discarded invalid path");
+    expect(await ipc.getAppSettings()).toBe(persisted);
+    expect(invoke).toHaveBeenCalledTimes(3);
+  });
+
+  it("an older failed read cannot evict the result of an explicit refresh", async () => {
+    const old = Promise.withResolvers<never>();
+    invoke.mockReturnValueOnce(old.promise).mockResolvedValueOnce(settings({ theme: "dark" }));
+    const original = ipc.getAppSettings();
+    const fresh = await ipc.refreshAppSettings();
+    old.reject(new Error("old failure"));
+    await expect(original).rejects.toThrow("old failure");
+    expect(await ipc.getAppSettings()).toBe(fresh);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["webAccessRotateToken", "rotateWebPairKey"] as const)(
+    "%s invalidates the old snapshot before any delayed change event",
+    async (rotate) => {
+      invoke.mockResolvedValueOnce(settings({ theme: "dark" }))
+        .mockResolvedValueOnce("rotated")
+        .mockResolvedValueOnce(settings({ theme: "light" }));
+      await ipc.getAppSettings();
+      await expect(ipc[rotate]()).resolves.toBe("rotated");
+      await expect(ipc.getAppSettings()).resolves.toMatchObject({ theme: "light" });
+      expect(invoke).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it("serves repeat reads from a single backend call", async () => {
     invoke.mockResolvedValue(settings({ theme: "dark" }));
     await ipc.getAppSettings();
@@ -62,6 +113,13 @@ describe("app settings cache", () => {
       "get_app_settings",
     ]);
   });
+});
+
+it("forwards the exact reviewed file list and branch to git_commit", async () => {
+  const expected = { branch: "topic", files: ["docs/说明.md", "a.ts"] };
+  invoke.mockResolvedValueOnce("sha");
+  await expect(ipc.gitCommit("/repo", "update", expected)).resolves.toBe("sha");
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("git_commit", { path: "/repo", message: "update", expected });
 });
 
 describe("git tree batch", () => {

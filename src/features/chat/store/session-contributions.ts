@@ -56,6 +56,88 @@ function mergeSessionContributions(
   return [...byId.values()];
 }
 
+type Contributions = Record<string, PromptContribution>;
+
+function rememberActive(
+  previous: Contributions | undefined,
+  fresh: PromptContribution[],
+): Contributions {
+  let remembered: Contributions = previous ?? Object.create(null);
+  const writable = () => {
+    if (remembered === previous) remembered = Object.assign(Object.create(null), remembered);
+    return remembered;
+  };
+  for (const id of Object.keys(remembered)) {
+    if (!isPromptContributionActive(remembered[id])) delete writable()[id];
+  }
+  for (const contribution of fresh) {
+    if (contribution.persistence !== "session" || !isPromptContributionActive(contribution)) continue;
+    if (remembered[contribution.id] !== contribution) writable()[contribution.id] = contribution;
+  }
+  // Migrating a pending scope can combine two independently full maps.
+  // Trimming must copy even if this turn added or retired no instructions.
+  const ids = Object.keys(remembered);
+  for (const id of ids.slice(0, Math.max(0, ids.length - PER_SCOPE_LIMIT))) {
+    delete writable()[id];
+  }
+  return remembered;
+}
+
+function activeOwners(contributed: PromptContribution[]) {
+  const owners = new Set<string>();
+  for (const contribution of contributed) {
+    const owner = promptContributionOwner(contribution);
+    if (owner) owners.add(owner);
+  }
+  return owners;
+}
+
+function prepareResets(
+  previous: ContributionScope | undefined,
+  owners: Set<string>,
+  restored: boolean,
+) {
+  let resets: Contributions = previous?.resets ?? Object.create(null);
+  const writable = () => {
+    if (resets === previous?.resets) resets = Object.assign(Object.create(null), resets);
+    return resets;
+  };
+  const needsNotice = (owner: string) => !resets[owner] || isPromptContributionConfirmed(resets[owner]);
+  if ((!previous && restored) || (previous?.overflowed && needsNotice(""))) {
+    writable()[""] = withdrawalContribution("");
+  }
+  for (const owner of owners) {
+    if (needsNotice(owner)) writable()[owner] = withdrawalContribution(owner);
+  }
+  const resetIds = Object.keys(resets).filter((owner) => owner !== "");
+  let overflowed = false;
+  for (let index = 0; index < resetIds.length - PER_SCOPE_LIMIT; index++) {
+    const owner = resetIds[index];
+    if (owners.has(owner)) overflowed = true;
+    else if (!isPromptContributionConfirmed(resets[owner]) && needsNotice("")) {
+      writable()[""] = withdrawalContribution("");
+    }
+    delete writable()[owner];
+  }
+  return { resets, overflowed };
+}
+
+function commitScope(all: SessionContributions, scope: string, value: ContributionScope) {
+  const previous = all[scope];
+  if (
+    previous?.remembered === value.remembered &&
+    previous.resets === value.resets &&
+    previous.overflowed === value.overflowed
+  ) return null;
+
+  const next = { ...all, [scope]: value };
+  const scopes = Object.keys(next);
+  if (scopes.length > SCOPE_LIMIT) {
+    for (const old of scopes.slice(0, scopes.length - SCOPE_LIMIT)) delete next[old];
+  }
+  return next;
+}
+
 /** Prepare the next launch without replaying retired owners. A notice is kept
  * until the engine accepts it, then disappears until that owner contributes
  * again. Unknown restored sessions get one generic reset; known fresh sessions
@@ -67,68 +149,15 @@ export function prepareSessionContributions(
   restored: boolean,
 ): { promptContributions: PromptContribution[]; next: SessionContributions | null } {
   const previous = all[scope];
-  let remembered: Record<string, PromptContribution> = previous?.remembered ?? Object.create(null);
-  let resets: Record<string, PromptContribution> = previous?.resets ?? Object.create(null);
-  let changed = !previous;
-  for (const id of Object.keys(remembered)) {
-    if (isPromptContributionActive(remembered[id])) continue;
-    if (remembered === previous?.remembered) remembered = Object.assign(Object.create(null), remembered);
-    delete remembered[id];
-    changed = true;
-  }
-  for (const contribution of fresh) {
-    if (contribution.persistence !== "session" || !isPromptContributionActive(contribution)) continue;
-    if (remembered[contribution.id] === contribution) continue;
-    if (remembered === previous?.remembered) remembered = Object.assign(Object.create(null), remembered);
-    remembered[contribution.id] = contribution;
-    changed = true;
-  }
-  const ids = Object.keys(remembered);
-  if (ids.length > PER_SCOPE_LIMIT) {
-    for (const id of ids.slice(0, ids.length - PER_SCOPE_LIMIT)) delete remembered[id];
-  }
+  const remembered = rememberActive(previous?.remembered, fresh);
   const contributed = mergeSessionContributions(remembered, fresh);
-  const owners = new Set<string>();
-  for (const contribution of contributed) {
-    const owner = promptContributionOwner(contribution);
-    if (owner) owners.add(owner);
-  }
-  if ((!previous && restored) || (previous?.overflowed && (!resets[""] || isPromptContributionConfirmed(resets[""])))) {
-    if (resets === previous?.resets) resets = Object.assign(Object.create(null), resets);
-    resets[""] = withdrawalContribution("");
-    changed = true;
-  }
-  for (const owner of owners) {
-    if (resets[owner] && !isPromptContributionConfirmed(resets[owner])) continue;
-    if (resets === previous?.resets) resets = Object.assign(Object.create(null), resets);
-    resets[owner] = withdrawalContribution(owner);
-    changed = true;
-  }
-  const resetIds = Object.keys(resets).filter((owner) => owner !== "");
-  let overflowed = false;
-  if (resetIds.length > PER_SCOPE_LIMIT) {
-    if (resets === previous?.resets) resets = Object.assign(Object.create(null), resets);
-    for (let index = 0; index < resetIds.length - PER_SCOPE_LIMIT; index++) {
-      const owner = resetIds[index];
-      if (owners.has(owner)) overflowed = true;
-      else if (!isPromptContributionConfirmed(resets[owner]) && (!resets[""] || isPromptContributionConfirmed(resets[""]))) {
-        resets[""] = withdrawalContribution("");
-      }
-      delete resets[owner];
-    }
-    changed = true;
-  }
-  if (overflowed !== previous?.overflowed) changed = true;
+  const owners = activeOwners(contributed);
+  const { resets, overflowed } = prepareResets(previous, owners, restored);
   const withdrawals = Object.entries(resets)
     .filter(([owner, notice]) => !owners.has(owner) && !isPromptContributionConfirmed(notice))
     .map(([, notice]) => notice);
   const promptContributions = withdrawals.length > 0 ? [...withdrawals, ...contributed] : contributed;
-  if (!changed) return { promptContributions, next: null };
-  const next = { ...all, [scope]: { remembered, resets, overflowed } };
-  const scopes = Object.keys(next);
-  if (scopes.length > SCOPE_LIMIT) {
-    for (const old of scopes.slice(0, scopes.length - SCOPE_LIMIT)) delete next[old];
-  }
+  const next = commitScope(all, scope, { remembered, resets, overflowed });
   return { promptContributions, next };
 }
 

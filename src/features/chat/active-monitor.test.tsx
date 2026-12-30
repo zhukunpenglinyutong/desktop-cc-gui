@@ -22,6 +22,7 @@ import { handleEngineEvents } from "./store/engine-events";
 import type { ActiveSession } from "./store/persistence";
 import { EMPTY_SESSION, routeRun, runRouting, settledRuns, untrackRun } from "./store/stream";
 import { useChatSidebar } from "./use-chat-sidebar";
+import { useChatTabs } from "./use-chat-tabs";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -40,18 +41,15 @@ const workspaces: Workspace[] = [foreground.workspacePath, review.workspacePath,
 
 const collapseSidebarOnMobile = vi.fn();
 
+const setDialogSpy = vi.fn();
+
 function Sidebar() {
-  const sessions = useChatStore((s) => s.sessions);
-  const sessionById = useMemo(() => new Map(
-    sessions.map((session) => [sessionKey(session.engine, session.sessionId, session.workspacePath), session]),
-  ), [sessions]);
+  const { sessionById } = useChatTabs({ setDialog: setDialogSpy });
   const actions = useChatSidebar({
     sessionById,
-    threadStreaming: [],
-    threadRetrying: [],
     collapseSidebarOnMobile,
     composerInputRef: { current: null },
-    setDialog: () => {},
+    setDialog: setDialogSpy,
   });
   return (
     <ChatSidebarFrame
@@ -759,5 +757,371 @@ describe("sidebar active monitor", () => {
     expect(useChatStore.getState().unseen["codex/other"]).toBeUndefined();
     runRouting.delete("send-run");
     untrackRun("send-run");
+  });
+
+  it("preserves sibling remote workspace drafts/attachments/unseen on removeWorkspace and blocks late done if listWorkspaces fails", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+
+    const wsA: Workspace = { id: "ws-a", path: "/remote/a", name: "remote-a", lastOpenedAt: null, sortOrder: 0, groupId: null };
+    const wsB: Workspace = { id: "ws-b", path: "/remote/b", name: "remote-b", lastOpenedAt: null, sortOrder: 1, groupId: null };
+    const sessA: SessionMeta = {
+      ...review, sessionId: "shared-1", workspacePath: wsA.path, customTitle: "Remote A",
+      remote: true, remotePath: "/srv/a/shared-1.jsonl",
+    };
+    const sessB: SessionMeta = {
+      ...review, sessionId: "shared-1", workspacePath: wsB.path, customTitle: "Remote B",
+      remote: true, remotePath: "/srv/b/shared-1.jsonl",
+    };
+    const key = "codex/shared-1";
+
+    // Case 1: B tab closed, catalog refreshes to [B] BEFORE removeWorkspace resolves.
+    const removeDeferred = Promise.withResolvers<void>();
+    const removeSpy = vi.spyOn(ipc, "removeWorkspace").mockReturnValueOnce(removeDeferred.promise);
+    vi.spyOn(ipc, "listWorkspaces").mockResolvedValueOnce([wsB]);
+    useChatStore.setState({
+      initialized: true,
+      workspaces: [wsA, wsB],
+      sessions: [sessA, sessB],
+      openTabs: [foreground],
+      active: foreground,
+      drafts: { [key]: "draft in B" },
+      composerAttachments: { [key]: { images: ["/tmp/b.png"], error: null } },
+      unseen: { [key]: true },
+      unseenErrors: {},
+    });
+    const removePromise = useChatStore.getState().removeWorkspace(wsA.id);
+    // Catalog refreshes to only B while removeWorkspace is in flight.
+    useChatStore.setState({ sessions: [sessB] });
+    removeDeferred.resolve();
+    await removePromise;
+    expect(useChatStore.getState().drafts[key]).toBe("draft in B");
+    expect(useChatStore.getState().composerAttachments[key]?.images).toEqual(["/tmp/b.png"]);
+    expect(useChatStore.getState().unseen[key]).toBe(true);
+
+    // Case 2: B tab open, catalog refreshes AFTER removeWorkspace resolves.
+    removeSpy.mockResolvedValueOnce(undefined);
+    vi.spyOn(ipc, "listWorkspaces").mockResolvedValueOnce([wsB]);
+    useChatStore.setState({
+      workspaces: [wsA, wsB],
+      sessions: [sessA, sessB],
+      openTabs: [foreground, { engine: "codex", sessionId: "shared-1", workspacePath: wsB.path }],
+      drafts: { [key]: "draft in open B" },
+      composerAttachments: { [key]: { images: ["/tmp/b2.png"], error: null } },
+      unseen: { [key]: true },
+    });
+    await useChatStore.getState().removeWorkspace(wsA.id);
+    expect(useChatStore.getState().drafts[key]).toBe("draft in open B");
+    expect(useChatStore.getState().composerAttachments[key]?.images).toEqual(["/tmp/b2.png"]);
+    expect(useChatStore.getState().unseen[key]).toBe(true);
+
+    // Case 3: removeWorkspace succeeds, listWorkspaces fails, then late done arrives for removed workspace.
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+    const onlyA: SessionMeta = { ...review, sessionId: "only-a", workspacePath: wsA.path, customTitle: "Only A" };
+    removeSpy.mockResolvedValueOnce(undefined);
+    vi.spyOn(ipc, "listWorkspaces").mockRejectedValueOnce(new Error("db busy"));
+    useChatStore.setState({
+      workspaces: [wsA, wsB],
+      sessions: [onlyA],
+      openTabs: [foreground],
+      active: foreground,
+      unseen: {},
+      unseenErrors: {},
+    });
+    await render();
+    await act(async () => {
+      await useChatStore.getState().removeWorkspace(wsA.id);
+    });
+    expect(useChatStore.getState().workspaces.map((w) => w.id)).toEqual([wsB.id]);
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "only-a", runId: "r-late-a", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(completedMonitor()).toBeNull();
+  });
+
+  it("attributes unread monitor and sidebar clicks to the exact workspace via useChatTabs in both list orders", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    const remoteLoadSpy = vi.spyOn(ipc, "loadRemoteSessionPage").mockResolvedValue({
+      messages: [], nextBefore: null, subagentHistory: [],
+    });
+    vi.spyOn(ipc, "sendMessage").mockImplementation(async (params) => ({
+      runId: params.runId!, sessionId: params.sessionId ?? "same-remote",
+    }));
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    const wsA: Workspace = { id: "ws-a", path: "/remote/a", name: "remote-a", lastOpenedAt: null, sortOrder: 0, groupId: null };
+    const wsB: Workspace = { id: "ws-b", path: "/remote/b", name: "remote-b", lastOpenedAt: null, sortOrder: 1, groupId: null };
+    const sessA: SessionMeta = {
+      ...review, sessionId: "same-remote", workspacePath: wsA.path, customTitle: "Project A",
+      remote: true, remotePath: "/srv/a/same-remote.jsonl",
+    };
+    const sessB: SessionMeta = {
+      ...review, sessionId: "same-remote", workspacePath: wsB.path, customTitle: "Project B",
+      remote: true, remotePath: "/srv/b/same-remote.jsonl",
+    };
+    const tabB: ActiveSession = { engine: "codex", sessionId: "same-remote", workspacePath: wsB.path };
+    const tabA: ActiveSession = { engine: "codex", sessionId: "same-remote", workspacePath: wsA.path };
+
+    // Order [A, B]: send in B, switch away, B finishes in background -> monitor shows B and click opens B.
+    useChatStore.setState({
+      workspaces: [wsA, wsB, workspaces[0]],
+      archivedWorkspaces: [],
+      sessions: [sessA, sessB],
+      openTabs: [foreground, tabB],
+      active: foreground,
+      bySession: {},
+      unseen: {},
+      unseenErrors: {},
+    });
+    await render();
+    await act(async () => {
+      await useChatStore.getState().send("ping B", [], undefined, tabB);
+    });
+    const runB = [...runRouting.keys()][0];
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "same-remote", runId: runB, seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(completedRow("Project B").textContent).toContain("· b");
+    expect(completedMonitor()?.textContent).not.toContain("Project A");
+    await act(async () => completedRow("Project B").click());
+    expect(useChatStore.getState().active).toMatchObject({ workspacePath: wsB.path });
+
+    // Reversed order [B, A]: send in A, switch away, A finishes -> monitor shows A and click opens A.
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [sessB, sessA],
+        openTabs: [foreground, tabA],
+        active: foreground,
+        bySession: {},
+        unseen: {},
+        unseenErrors: {},
+      });
+    });
+    await act(async () => {
+      await useChatStore.getState().send("ping A", [], undefined, tabA);
+    });
+    const runA = [...runRouting.keys()][0];
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "same-remote", runId: runA, seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(completedRow("Project A").textContent).toContain("· a");
+    await act(async () => completedRow("Project A").click());
+    expect(useChatStore.getState().active).toMatchObject({ workspacePath: wsA.path });
+
+    // Archive workspace A, click visible B in regular sidebar list -> loads B's remote history.
+    remoteLoadSpy.mockClear();
+    await act(async () => {
+      useChatStore.setState({
+        archivedWorkspaces: [wsA.id],
+        sessions: [sessA, sessB],
+        openTabs: [foreground],
+        active: foreground,
+        bySession: {},
+        unseen: {},
+      });
+    });
+    const sidebarB = [...container.querySelectorAll("button")].find((el) =>
+      el.textContent?.includes("Project B") && !completedMonitor()?.contains(el),
+    );
+    expect(sidebarB).toBeTruthy();
+    await act(async () => (sidebarB as HTMLButtonElement).click());
+    expect(remoteLoadSpy).toHaveBeenCalledWith(wsB.path, "codex", "same-remote", sessB.remotePath, 100, undefined);
+  });
+
+  it("preserves unread errors across surface switches and flags split panes under fullscreen overlays", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+
+    const metaA: SessionMeta = { ...review, sessionId: "sess-a", customTitle: "Session A" };
+    const metaB: SessionMeta = { ...review, sessionId: "sess-b", customTitle: "Session B" };
+    const tabA: ActiveSession = { engine: "codex", sessionId: "sess-a", workspacePath: review.workspacePath };
+    const tabB: ActiveSession = { engine: "codex", sessionId: "sess-b", workspacePath: review.workspacePath };
+
+    // 1) Viewing file over solo A: A errors, B finishes, user clicks only B -> A's red dot survives.
+    useChatStore.setState({
+      workspaces,
+      sessions: [metaA, metaB],
+      openTabs: [tabA, tabB],
+      active: tabA,
+      unseen: {},
+      unseenErrors: {},
+    });
+    await render();
+    await act(async () => {
+      useFilesStore.setState({ openFiles: ["/a.ts"], activeFilePath: "/a.ts" });
+    });
+    await act(async () => emitEvents!([
+      { engine: "codex", sessionId: "sess-a", runId: "r-a-err", seq: 1, kind: "error", data: "boom" },
+      { engine: "codex", sessionId: "sess-b", runId: "r-b-ok", seq: 1, kind: "done", data: { usage: null } },
+    ]));
+    expect(useChatStore.getState().unseen["codex/sess-a"]).toBe(true);
+    expect(useChatStore.getState().unseenErrors?.["codex/sess-a"]).toBe(true);
+    expect(useChatStore.getState().unseen["codex/sess-b"]).toBe(true);
+    await act(async () => completedRow("Session B").click());
+    expect(useChatStore.getState().unseen["codex/sess-b"]).toBeUndefined();
+    expect(useChatStore.getState().unseen["codex/sess-a"]).toBe(true);
+    expect(useChatStore.getState().unseenErrors?.["codex/sess-a"]).toBe(true);
+
+    // 2) File editor -> PluginHub direct switch does not clear split panes' unread.
+    const left = makePane(tabA);
+    const right = makePane(tabB);
+    useSplitStore.setState({ root: makeBranch("row", left, right), focusedPaneId: right.id });
+    await act(async () => {
+      useFilesStore.setState({ openFiles: ["/a.ts"], activeFilePath: "/a.ts" });
+      useChatStore.setState({
+        active: tabB,
+        unseen: { "codex/sess-a": true, "codex/sess-b": true },
+        unseenErrors: { "codex/sess-a": true },
+      });
+    });
+    await act(async () => {
+      useFilesStore.getState().clearActiveFile();
+      usePluginHubStore.getState().activate();
+    });
+    expect(useChatStore.getState().unseen["codex/sess-a"]).toBe(true);
+    expect(useChatStore.getState().unseen["codex/sess-b"]).toBe(true);
+    // Returning to visible split clears both panes.
+    await act(async () => usePluginHubStore.getState().deactivate());
+    expect(useChatStore.getState().unseen["codex/sess-a"]).toBeUndefined();
+    expect(useChatStore.getState().unseen["codex/sess-b"]).toBeUndefined();
+
+    // 3) Fullscreen overlay (settings / plugin page) covers split -> unfocused left pane error gets red dot.
+    const releaseOverlay = centerSurfaces.registerFullscreenChatOverlay();
+    try {
+      expect(centerSurfaces.isChatSurfaceInView()).toBe(false);
+      await act(async () => emitEvents!([
+        { engine: "codex", sessionId: "sess-a", runId: "r-overlay-err", seq: 1, kind: "error", data: "overlay fail" },
+      ]));
+      expect(useChatStore.getState().unseen["codex/sess-a"]).toBe(true);
+      expect(useChatStore.getState().unseenErrors?.["codex/sess-a"]).toBe(true);
+      expect(completedRow("Session A").textContent).toContain("Execution failed");
+    } finally {
+      await act(async () => releaseOverlay());
+    }
+    expect(useChatStore.getState().unseen["codex/sess-a"]).toBeUndefined();
+  });
+
+  it("does not re-flag a draft turn already viewed before late sessionId acknowledgement", async () => {
+    let emitEvents: ((batch: events.EngineEventPayload[]) => void) | undefined;
+    vi.spyOn(events, "listenEngineEvents").mockImplementation(async (handler) => {
+      emitEvents = handler;
+      return () => {};
+    });
+    vi.spyOn(events, "listenSessionsChanged").mockResolvedValue(() => {});
+    vi.spyOn(events, "listenComputerUseEscape").mockResolvedValue(() => {});
+    vi.spyOn(ipc, "rescanSessions").mockResolvedValue(undefined as never);
+    vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({ messages: [], nextBefore: null, subagentHistory: [] });
+
+    let sentRunId = "";
+    const sendDeferred = Promise.withResolvers<{ runId: string; sessionId: string | null }>();
+    vi.spyOn(ipc, "sendMessage").mockImplementation((params) => {
+      sentRunId = params.runId!;
+      queueMicrotask(() => {
+        emitEvents!([
+          { engine: "claude", sessionId: null, runId: params.runId!, seq: 1, kind: "done", data: { usage: null } },
+        ]);
+      });
+      return sendDeferred.promise;
+    });
+
+    useChatStore.setState({ initialized: false });
+    await useChatStore.getState().init();
+    useChatStore.setState({ workspaces, sessions: [], openTabs: [foreground, pending], active: foreground, unseen: {}, unseenErrors: {} });
+
+    // Send from background draft -> done arrives first (stores pendingUnseen).
+    let sendPromise!: Promise<boolean>;
+    await act(async () => {
+      sendPromise = useChatStore.getState().send("draft prompt", [], undefined, pending);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // User switches to the draft tab, reads it, then switches back to foreground.
+    await act(async () => {
+      useChatStore.getState().focusTab(pending.engine, null, pending.workspacePath);
+      useChatStore.getState().focusTab(foreground.engine, foreground.sessionId, foreground.workspacePath);
+    });
+    // Now the late acknowledgement arrives with native sessionId -> must NOT re-flag unread.
+    await act(async () => {
+      sendDeferred.resolve({ runId: sentRunId, sessionId: "viewed-draft-1" });
+      await sendPromise;
+    });
+    expect(useChatStore.getState().unseen["claude/viewed-draft-1"]).toBeUndefined();
+  });
+
+  it("retries failed first-page history load while preserving and deduplicating live messages, and clears flag on reload", async () => {
+    const loadSpy = vi.spyOn(ipc, "loadSessionPage");
+    const firstLoad = Promise.withResolvers<{ messages: Message[]; nextBefore: number | null; subagentHistory: Message[] }>();
+    loadSpy.mockReturnValueOnce(firstLoad.promise);
+
+    const key = "codex/review";
+    useChatStore.setState({
+      workspaces,
+      sessions: [review],
+      openTabs: [foreground],
+      active: foreground,
+      bySession: {},
+    });
+
+    // Start first-page history load; while in flight, a live message arrives.
+    const select1 = useChatStore.getState().selectSession("codex", "review", review.workspacePath);
+    const liveMsg: Message = { seq: 1, role: "assistant", text: "live reply", ts: null };
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [key]: { ...s.bySession[key], messages: [liveMsg] } },
+    }));
+    firstLoad.reject(new Error("disk timeout"));
+    await select1;
+    expect(useChatStore.getState().bySession[key].historyLoadFailed).toBe(true);
+
+    // Retry via selectSession: must issue a new load, keep & deduplicate live message, and clear flag.
+    loadSpy.mockResolvedValueOnce({
+      messages: [
+        { seq: 1, role: "user", text: "earlier", ts: null },
+        { seq: 2, role: "assistant", text: "live reply", ts: null },
+      ],
+      nextBefore: null,
+      subagentHistory: [],
+    });
+    await useChatStore.getState().selectSession("codex", "review", review.workspacePath);
+    expect(loadSpy).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().bySession[key].historyLoadFailed).toBe(false);
+    expect(useChatStore.getState().bySession[key].messages.map((m) => m.text)).toEqual(["earlier", "live reply"]);
+
+    // Manual reloadSession also clears historyLoadFailed.
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [key]: { ...s.bySession[key], historyLoadFailed: true } },
+    }));
+    loadSpy.mockResolvedValueOnce({
+      messages: [{ seq: 1, role: "user", text: "reloaded", ts: null }],
+      nextBefore: null,
+      subagentHistory: [],
+    });
+    await useChatStore.getState().reloadSession(review);
+    expect(useChatStore.getState().bySession[key].historyLoadFailed).toBe(false);
   });
 });

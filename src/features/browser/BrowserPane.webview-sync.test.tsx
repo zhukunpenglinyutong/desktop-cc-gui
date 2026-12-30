@@ -30,6 +30,8 @@ vi.mock("./webview", () => ({
   listenBrowserTitle: vi.fn(),
 }));
 
+import { useBrowserStore } from "./store";
+import { browserCurrentUrl } from "./webview";
 import { BrowserPane } from "./BrowserPane";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -148,4 +150,24 @@ describe("BrowserPane webview sync while the native create is pending", () => {
     expect(error).not.toHaveBeenCalled();
     expect(mocks.setVisible).toHaveBeenLastCalledWith("b1", true);
   });
+});
+
+it("does not replace a newer address with an outstanding poll after the tab loses focus", async () => {
+  vi.useFakeTimers();
+  const poll = Promise.withResolvers<string>();
+  vi.mocked(browserCurrentUrl).mockReturnValueOnce(poll.promise);
+  mocks.create.mockResolvedValue(undefined);
+  useBrowserStore.setState({ tabs: [{ ...TAB }], activeId: TAB.id });
+  try {
+    render(true);
+    await act(async () => vi.advanceTimersByTimeAsync(1000).then(() => {}));
+    expect(browserCurrentUrl).toHaveBeenCalledWith(TAB.id);
+    render(false);
+    useBrowserStore.getState().setUrl(TAB.id, "https://example.org/next");
+    await act(async () => poll.resolve("https://example.org/old"));
+    expect(useBrowserStore.getState().tabs[0].url).toBe("https://example.org/next");
+  } finally {
+    useBrowserStore.setState({ tabs: [], activeId: null });
+    vi.useRealTimers();
+  }
 });

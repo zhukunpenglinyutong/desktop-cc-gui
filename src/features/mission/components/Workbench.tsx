@@ -22,27 +22,14 @@ const VIEWS: MissionView[] = ["studio", "flows", "inbox"];
  */
 export function MissionWorkbench() {
   const { t } = useTranslation();
-  const { activeView, setActiveView, createFlow, flowCount, unreadCount } = useMissionStore(
-    useShallow((s) => ({
-      activeView: s.activeView,
-      setActiveView: s.setActiveView,
-      createFlow: s.createFlow,
-      flowCount: s.flows.length,
-      unreadCount: s.inbox.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
-    })),
-  );
+  const activeView = useMissionStore((state) => state.activeView);
+  const createFlow = useMissionStore((state) => state.createFlow);
   const [aboutOpen, setAboutOpen] = useState(false);
 
   // 首次打开时装载内置示例流程（无 AI 也可运行；M1）。
   useEffect(() => {
     ensureMissionSeeded();
   }, []);
-
-  const labels: Record<MissionView, string> = {
-    studio: t("mission.navStudio"),
-    flows: t("mission.navFlows"),
-    inbox: t("mission.navInbox"),
-  };
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-background-primary-default">
@@ -55,34 +42,7 @@ export function MissionWorkbench() {
               {t("mission.nativeTag")}
             </span>
           </span>
-          <nav className="flex items-stretch gap-1" aria-label={t("mission.title")}>
-            {VIEWS.map((view) => (
-              <button
-                key={view}
-                type="button"
-                aria-current={activeView === view ? "page" : undefined}
-                onClick={() => setActiveView(view)}
-                className={
-                  "flex cursor-pointer items-center gap-1.5 border-b-2 px-2 text-body-2-medium transition-colors duration-150 " +
-                  (activeView === view
-                    ? "border-button-primary text-button-primary"
-                    : "border-transparent text-text-tertiary hover:text-text-secondary")
-                }
-              >
-                {labels[view]}
-                {view === "flows" && flowCount > 0 && (
-                  <span className="rounded-sm bg-background-secondary-default px-1.5 text-caption-1-medium text-text-secondary">
-                    {flowCount}
-                  </span>
-                )}
-                {view === "inbox" && unreadCount > 0 && (
-                  <span className="rounded-sm bg-background-secondary-default px-1.5 text-caption-1-medium text-text-secondary">
-                    {unreadCount}
-                  </span>
-                )}
-              </button>
-            ))}
-          </nav>
+          <WorkbenchNavigation activeView={activeView} />
         </div>
         <div className="flex items-center gap-1.5">
           <Button size="small" variant="secondary" leadingIcon={Plus} onClick={() => createFlow()}>
@@ -127,5 +87,52 @@ export function MissionWorkbench() {
         </ModalShell>
       )}
     </div>
+  );
+}
+
+function WorkbenchNavigation({ activeView }: { activeView: MissionView }) {
+  const { t } = useTranslation();
+  const { setActiveView, flowCount, unreadCount } = useMissionStore(
+    useShallow((s) => ({
+      setActiveView: s.setActiveView,
+      flowCount: s.flows.length,
+      unreadCount: s.inbox.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
+    })),
+  );
+  const labels: Record<MissionView, string> = {
+    studio: t("mission.navStudio"),
+    flows: t("mission.navFlows"),
+    inbox: t("mission.navInbox"),
+  };
+
+  return (
+    <nav className="flex items-stretch gap-1" aria-label={t("mission.title")}>
+      {VIEWS.map((view) => (
+        <button
+          key={view}
+          type="button"
+          aria-current={activeView === view ? "page" : undefined}
+          onClick={() => setActiveView(view)}
+          className={
+            "flex cursor-pointer items-center gap-1.5 border-b-2 px-2 text-body-2-medium transition-colors duration-150 " +
+            (activeView === view
+              ? "border-button-primary text-button-primary"
+              : "border-transparent text-text-tertiary hover:text-text-secondary")
+          }
+        >
+          {labels[view]}
+          {view === "flows" && flowCount > 0 && (
+            <span className="rounded-sm bg-background-secondary-default px-1.5 text-caption-1-medium text-text-secondary">
+              {flowCount}
+            </span>
+          )}
+          {view === "inbox" && unreadCount > 0 && (
+            <span className="rounded-sm bg-background-secondary-default px-1.5 text-caption-1-medium text-text-secondary">
+              {unreadCount}
+            </span>
+          )}
+        </button>
+      ))}
+    </nav>
   );
 }
