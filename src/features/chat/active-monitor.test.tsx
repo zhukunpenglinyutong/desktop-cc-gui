@@ -128,7 +128,7 @@ describe("sidebar active monitor", () => {
 
   function row(title: string) {
     const match = Array.from(monitor()?.querySelectorAll("li button") ?? []).find(
-      (button) => button.querySelector("[title]")?.getAttribute("title") === title,
+      (button) => button.getAttribute("aria-label") === title,
     );
     if (!(match instanceof HTMLButtonElement)) throw new Error(`No monitor row for ${title}`);
     return match;
@@ -147,7 +147,7 @@ describe("sidebar active monitor", () => {
     expect(monitor()).toBeNull();
 
     await act(async () => useChatStore.setState({ streamingByKey: { [pendingKey]: true } }));
-    expect(monitor()?.textContent).toContain("Active (1)");
+    expect(monitor()?.querySelector("button[aria-expanded]")?.textContent).toBe("Active 1");
     await act(async () => useChatStore.setState({ streamingByKey: {} }));
 
     expect(monitor()).toBeNull();
@@ -240,7 +240,7 @@ describe("sidebar active monitor", () => {
     await render();
 
     const header = monitor()?.querySelector("button[aria-expanded]") as HTMLButtonElement;
-    expect(header.textContent).toBe("Active (2)");
+    expect(header.textContent).toBe("Active 2 1 pending");
     const tab = container.querySelector('[role="tab"][aria-selected="true"]')!;
     expect(tab.textContent).toBe("Workspaces");
     const panel = document.getElementById(tab.getAttribute("aria-controls")!)!;
@@ -249,19 +249,102 @@ describe("sidebar active monitor", () => {
     expect(firstWorkspace).not.toBeNull();
     expect(header.compareDocumentPosition(firstWorkspace) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect([...monitor()!.querySelectorAll("li button")]).toEqual([row("Check API"), row("New chat")]);
-    expect(row("Check API").textContent).toContain("Awaiting approval");
-    expect(row("Check API").textContent).toContain("· api");
-    expect(row("New chat").textContent).toContain("Running");
-    expect(row("New chat").textContent).toContain("· tools");
-    expect(row("New chat").querySelector('img[alt="Claude"]')).not.toBeNull();
+    expect(row("Check API").textContent).toBe("Check APIAwaiting approval");
+    expect(row("Check API").title).toBe("Check API\nCodex CLI · Awaiting approval · /work/api");
+    expect(row("New chat").textContent).toBe("New chat");
+    expect(row("New chat").title).toBe("New chat\nClaude Code · Running · D:\\work\\tools");
+    expect(monitor()!.querySelector("li img")).toBeNull();
 
     await act(async () => header.click());
     expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(header.textContent).toBe("Active 2 1 pending");
     const list = document.getElementById(header.getAttribute("aria-controls")!);
     expect(list?.querySelector('[aria-hidden="true"][inert]')).not.toBeNull();
     await act(async () => header.click());
     expect(header.getAttribute("aria-expanded")).toBe("true");
     expect(row("Check API")).toBeTruthy();
+  });
+
+  it("expands only the active session and follows external selection without changing the row order", async () => {
+    showPendingSessions();
+    await render();
+    const running = row("New chat");
+    const approval = row("Check API");
+    await act(async () => running.click());
+    expect(running.getAttribute("aria-current")).toBe("page");
+    expect(running.textContent).toBe("New chatRunning· tools");
+    expect(running.querySelector('img[alt="Claude"]')).not.toBeNull();
+    expect(approval.textContent).toBe("Check APIAwaiting approval");
+
+    await act(async () => useChatStore.setState({ active: review }));
+    expect(approval.getAttribute("aria-current")).toBe("page");
+    expect(approval.textContent).toBe("Check APIAwaiting approval· api");
+    expect(running.hasAttribute("aria-current")).toBe(false);
+    expect(running.querySelector('[inert][aria-hidden="true"] img')).not.toBeNull();
+    expect([...monitor()!.querySelectorAll("li button")]).toEqual([approval, running]);
+
+    await act(async () => useChatStore.setState({ active: foreground }));
+    expect(monitor()!.querySelector("li button[aria-current]")).toBeNull();
+    expect(approval.querySelector('[inert][aria-hidden="true"]')).not.toBeNull();
+    expect(approval.getAttribute("aria-description")).toBe("Codex CLI · Awaiting approval · /work/api");
+  });
+
+  it("counts actionable sessions once and updates the collapsed header as requests settle", async () => {
+    showPendingSessions();
+    await act(async () => i18n.changeLanguage("zh"));
+    await render();
+    const header = monitor()!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    await act(async () => header.click());
+    const streamingByKey = { [pendingKey]: true, "codex/review": true } as const;
+    await act(async () => useChatStore.setState({ streamingByKey }));
+    expect(header.textContent).toBe("进行中 2 1 项待处理");
+    await act(async () => useChatStore.setState({ bySession: {}, retryingByKey: { [pendingKey]: true } }));
+    expect(header.textContent).toBe("进行中 2");
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => header.click());
+    expect(row("Check API").textContent).toBe("Check API");
+    expect(row("Check API").getAttribute("aria-description")).toContain("运行中");
+    expect(row(i18n.t("chat.newChat")).getAttribute("aria-description")).toContain("重试中");
+  });
+
+  it("moves keyboard focus independently of the selected conversation", async () => {
+    showPendingSessions();
+    await render();
+    const approval = row("Check API");
+    const running = row("New chat");
+    await act(async () => approval.click());
+    approval.focus();
+    const press = (key: string, ctrlKey = false) =>
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, cancelable: true }));
+    expect(press("ArrowDown", true)).toBe(true);
+    expect(document.activeElement).toBe(approval);
+    expect(press("ArrowDown")).toBe(false);
+    expect(document.activeElement).toBe(running);
+    press("Home");
+    expect(document.activeElement).toBe(approval);
+    press("End");
+    expect(document.activeElement).toBe(running);
+    press("ArrowUp");
+    expect(document.activeElement).toBe(approval);
+    expect(approval.getAttribute("aria-current")).toBe("page");
+    expect(collapseSidebarOnMobile).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards closing details after rapid selection reversals without losing the current row", async () => {
+    showPendingSessions();
+    await render();
+    vi.useFakeTimers();
+    try {
+      for (const active of [pending, review, pending, foreground, pending]) {
+        await act(async () => useChatStore.setState({ active }));
+      }
+      await act(async () => { vi.advanceTimersByTime(350); });
+      expect(row("Check API").textContent).toBe("Check APIAwaiting approval");
+      expect(row("New chat").textContent).toBe("New chatRunning· tools");
+      expect(monitor()?.querySelectorAll('li button[aria-current]')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("dismisses other center surfaces and opens a session whose tab was closed", async () => {
