@@ -95,12 +95,15 @@ interface WorktreeStore {
   toggleGroupCollapsed: (parentWorkspaceId: string) => void;
   /** 侧栏与创建窗口共享同一份 Git 清单，按父工作区隔离。 */
   gitByParent: Record<string, { entries: WorktreeInfo[]; error?: string } | undefined>;
+  /** 删除在后台执行，期间待添加行不能再登记同一目录。 */
+  removingPaths: ReadonlySet<string>;
   /** 后台直接删除：确认框即关，git worktree remove 在后台跑，成功后从
    *  侧栏移除登记；失败走 chat store 的 actionError 横幅。
    *  插件调用时传 silent + onResult：错误与非致命尾巴由调用方自己呈现
    *  （不要同时弹宿主的横幅），并拿到 resolve 结果。 */
   remove: (args: {
-    workspaceId: string;
+    /** null for a Git checkout that was never registered in the sidebar. */
+    workspaceId: string | null;
     worktreePath: string;
     repoPath: string;
     branch: string | null;
@@ -170,6 +173,11 @@ const preferenceActions: WorktreeActions<"toggleGroupCollapsed" | "setPrefs"> = 
 const removeWorktree: WorktreeStore["remove"] = ({
   workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult,
 }) => {
+  if (useWorktreeStore.getState().removingPaths.has(worktreePath)) {
+    onResult?.({ ok: false, error: "WORKTREE_CHANGED" });
+    return;
+  }
+  useWorktreeStore.setState((s) => ({ removingPaths: new Set(s.removingPaths).add(worktreePath) }));
   void (async () => {
     const [{ useChatStore }, { useTerminalStore }, i18n] = await Promise.all([
       import("@/features/chat/store"),
@@ -177,12 +185,13 @@ const removeWorktree: WorktreeStore["remove"] = ({
       import("@/lib/i18n"),
     ]);
     try {
+      if (!silent && workspaceId === null) useChatStore.setState({ actionError: null });
       const result = await ipc.gitWorktreeRemove(
         repoPath, worktreePath, branch, deleteBranch,
         ...(reviewedRevision ? [reviewedRevision] : []),
       );
       useTerminalStore.getState().removeWorkspace(worktreePath);
-      await useChatStore.getState().removeWorkspace(workspaceId);
+      if (workspaceId !== null) await useChatStore.getState().removeWorkspace(workspaceId);
       // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
       const notes: string[] = [];
       if (result.orphanDirectory) notes.push(i18n.default.t("worktree.deleteOrphanNote"));
@@ -199,7 +208,13 @@ const removeWorktree: WorktreeStore["remove"] = ({
       });
       onResult?.({ ok: false, error });
     }
-  })();
+  })().finally(() => {
+    useWorktreeStore.setState((s) => {
+      const removingPaths = new Set(s.removingPaths);
+      removingPaths.delete(worktreePath);
+      return { removingPaths };
+    });
+  });
 };
 
 const creationActions: WorktreeActions<"start" | "cancel" | "retry" | "dismiss"> = (set, get) => {
@@ -328,6 +343,7 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => ({
   prefs: loadPrefs(),
   collapsedGroups: loadCollapsedGroups(),
   gitByParent: {},
+  removingPaths: new Set(),
   remove: removeWorktree,
   ...preferenceActions(set, get),
   ...creationActions(set, get),

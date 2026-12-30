@@ -1,4 +1,4 @@
-import { repo, node, root, rowFor, render, threadRow } from "./ai-chat-sidebar-fixture";
+import { repo, node, root, rowFor, render, threadRow, rightClick, openMenu, menuItem } from "./ai-chat-sidebar-fixture";
 import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { useChatStore } from "@/features/chat/store";
@@ -110,6 +110,121 @@ it("Worktrees 不重复展示主工作区，保留主会话，未登记的外部
   await act(async () => button.click());
   expect(add).toHaveBeenCalledExactlyOnceWith("/app-mobile", "app", { worktree: { branch: "codex/mobile-app" } });
   expect(useChatStore.getState().workspaces).toContainEqual(attached);
+});
+
+async function openExternalMenu(entry: WorktreeInfo) {
+  const parent = { ...repo("app", true), path: "/app" };
+  const main = checkout(parent.path, "main", { isMain: true });
+  useChatStore.setState({ workspaces: [
+    { id: "app", path: parent.path, name: "app", sortOrder: null, groupId: null, lastOpenedAt: null },
+  ] });
+  const list = vi.spyOn(ipc, "gitWorktreeList").mockResolvedValue([main, entry]);
+  const status = vi.spyOn(ipc, "gitWorktreeRemovalStatus").mockResolvedValue({
+    branch: entry.branch ?? "HEAD", head: entry.head, headSaved: true, revision: "reviewed",
+    staged: [], unstaged: [], untracked: [{ path: "notes.md", status: "?" }],
+  });
+  vi.spyOn(ipc, "gitBranchMerged").mockResolvedValue(true);
+  const remove = vi.spyOn(ipc, "gitWorktreeRemove").mockResolvedValue({ orphanDirectory: false, branchDeleted: false });
+  const add = vi.spyOn(ipc, "addWorktreeWorkspace");
+  const unregister = vi.spyOn(ipc, "removeWorkspace");
+  await act(async () => root.render(<AiChatSidebar repos={[parent]} onCreateGroup={() => null} />));
+  const row = node.querySelector<HTMLButtonElement>('button[title*="/trees/pr"]')!;
+  await rightClick(row);
+  const item = menuItem(openMenu(), "worktree.deleteWorktree") as HTMLButtonElement;
+  return { row, item, list, main, status, remove, add, unregister };
+}
+
+function dialogButton(label: string) {
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find((button) => button.textContent === label)!;
+}
+
+it("待添加的分离 HEAD 可直接右键删除，确认后只移除所选目录并刷新清单", async () => {
+  const entry = checkout("/trees/pr", null);
+  const { row, item, list, main, status, remove, add, unregister } = await openExternalMenu(entry);
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+  expect(status).not.toHaveBeenCalled();
+  await act(async () => item.click());
+  expect(status).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr");
+  const dialog = document.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("/trees/pr");
+  expect(dialog.textContent).toContain("worktree.deleteUncommitted");
+  expect(dialog.textContent).toContain("worktree.deleteDetachedSaved");
+  expect(dialog.textContent).toContain("worktree.deleteExternalHint");
+  expect(dialog.querySelector('input[type="checkbox"]')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+  const pending = Promise.withResolvers<{ orphanDirectory: boolean; branchDeleted: boolean }>();
+  remove.mockReturnValueOnce(pending.promise);
+  await act(async () => dialogButton("worktree.deleteSubmit").click());
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", null, false, "reviewed"));
+  expect(row.disabled).toBe(true);
+  // A list started by re-opening the group before deletion can arrive last.
+  const stale = Promise.withResolvers<WorktreeInfo[]>();
+  const fresh = Promise.withResolvers<WorktreeInfo[]>();
+  list.mockReturnValueOnce(stale.promise).mockReturnValueOnce(fresh.promise);
+  await act(async () => rowFor("worktree.groupLabel").click());
+  await act(async () => rowFor("worktree.groupLabel").click());
+  await act(async () => pending.resolve({ orphanDirectory: false, branchDeleted: false }));
+  expect(node.textContent).not.toContain("worktree.groupLabel");
+  await act(async () => fresh.resolve([main, checkout("/trees/other", "remaining")]));
+  await act(async () => stale.resolve([main, entry]));
+  expect(node.textContent).toContain("remaining");
+  expect(node.querySelector('button[title*="/trees/pr"]')).toBeNull();
+  expect(node.textContent).toContain("worktree.groupLabel 1");
+  expect(add).not.toHaveBeenCalled();
+  expect(unregister).not.toHaveBeenCalled();
+});
+
+it("外部 Worktree 取消不改登记，删除失败可重试且默认保留本地分支", async () => {
+  const { row, item, list, main, remove, add, unregister } = await openExternalMenu(checkout("/trees/pr", "feature/pr"));
+  await act(async () => item.click());
+  await act(async () => dialogButton("common.cancel").click());
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(remove).not.toHaveBeenCalled();
+  await rightClick(row);
+  await act(async () => menuItem(openMenu(), "worktree.deleteWorktree").click());
+  remove.mockRejectedValueOnce("WORKTREE_CHANGED");
+  await act(async () => dialogButton("worktree.deleteSubmit").click());
+  await vi.waitFor(() => expect(useChatStore.getState().actionError).toBeTruthy());
+  expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", "feature/pr", false, "reviewed");
+  expect(row.isConnected).toBe(true);
+  expect(row.disabled).toBe(false);
+  await rightClick(row);
+  await act(async () => menuItem(openMenu(), "worktree.deleteWorktree").click());
+  list.mockResolvedValue([main]);
+  await act(async () => dialogButton("worktree.deleteSubmit").click());
+  await vi.waitFor(() => expect(row.isConnected).toBe(false));
+  expect(useChatStore.getState().actionError).toBeNull();
+  expect(add).not.toHaveBeenCalled();
+  expect(unregister).not.toHaveBeenCalled();
+});
+
+it("外部 Worktree 已锁定时右键说明原因，不能发起删除", async () => {
+  const { item, status, add } = await openExternalMenu(checkout("/trees/pr", null, { locked: true, lockReason: "busy" }));
+  expect(item.disabled).toBe(true);
+  expect(item.title).toBe("busy");
+  await act(async () => item.click());
+  expect(status).not.toHaveBeenCalled();
+  expect(add).not.toHaveBeenCalled();
+});
+
+it.each(["unsaved", "changed", "failed"])("外部 Worktree 预检不通过时既不能删除也没有登记可移除 (%s)", async mode => {
+  const entry = checkout("/trees/pr", null);
+  const { item, list, main, status, remove, unregister } = await openExternalMenu(entry);
+  if (mode === "failed") status.mockRejectedValueOnce("offline");
+  else {
+    const head = mode === "changed" ? "other" : entry.head;
+    list.mockResolvedValueOnce([main, { ...entry, head }]);
+    status.mockResolvedValueOnce({ branch: "HEAD", head, headSaved: mode !== "unsaved",
+      revision: "v", staged: [], unstaged: [], untracked: [] });
+  }
+  await act(async () => item.click());
+  expect(dialogButton("worktree.deleteSubmit").disabled).toBe(true);
+  expect(dialogButton("worktree.deleteUnregisterOnly")).toBeUndefined();
+  expect(dialogButton("worktree.deleteUnregisterSubmit")).toBeUndefined();
+  expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeTruthy();
+  expect(remove).not.toHaveBeenCalled();
+  expect(unregister).not.toHaveBeenCalled();
 });
 
 it("按路径去重，保留已有别名和会话，不重复展示已归档或已单独登记的目录", async () => {

@@ -25,6 +25,7 @@ import { useWorkspaceExtensionSetting } from "@/features/settings/useWorkspaceEx
 import { isWeb } from "@/lib/platform";
 import { ipc, worktreeMetaOf, type PiTrustTarget, type Workspace } from "@/lib/ipc";
 import { copyText } from "@/lib/clipboard";
+import { errorText } from "@/lib/errors";
 import {
   compareByOrder,
   pluginIdFromRegistryKey,
@@ -55,6 +56,42 @@ function revealLabel(t: TFunction): string {
   if (platform.includes("Mac")) return t("files.revealInFinder");
   if (platform.includes("Win")) return t("files.revealInExplorer");
   return t("files.revealInFileManager");
+}
+
+/** Discovered worktrees have a path but no workspace ID for workspace actions. */
+export function workspacePathEntries(
+  t: TFunction,
+  path: string,
+  worktree?: { lockReason?: string; onDelete?: () => void },
+): (ContextMenuEntry | "separator")[] {
+  const entries: (ContextMenuEntry | "separator")[] = [{
+    id: "copy-path",
+    label: t("files.copyPath"),
+    icon: <Link2 className="size-4" aria-hidden />,
+    onSelect: () => void copyText(path),
+  }];
+  if (!worktree) return entries;
+  entries.push({
+    id: "reveal-worktree",
+    label: revealLabel(t),
+    icon: <FolderOpen className="size-4" aria-hidden />,
+    onSelect: () => void ipc.revealInFileManager(path).catch((error: unknown) => {
+      useChatStore.setState({ actionError: errorText(error) });
+    }),
+  });
+  const { lockReason, onDelete } = worktree;
+  if (onDelete) {
+    entries.push("separator", {
+      id: "delete-worktree",
+      label: t("worktree.deleteWorktree"),
+      icon: <Trash2 className="size-4" aria-hidden />,
+      danger: true,
+      disabled: lockReason !== undefined,
+      title: lockReason === undefined ? undefined : lockReason || t("worktree.lockedDeleteDisabled"),
+      onSelect: onDelete,
+    });
+  }
+  return entries;
 }
 
 interface WorkspaceMenuEntriesOptions {
@@ -112,35 +149,10 @@ function buildWorkspaceMenuEntries({
     });
   }
   if (workspace) {
-    entries.push({
-      id: "copy-path",
-      label: t("files.copyPath"),
-      icon: <Link2 className="size-4" aria-hidden />,
-      onSelect: () => void copyText(workspace.path),
-    });
-  }
-  if (isWorktree && workspace) {
-    entries.push({
-      id: "reveal-worktree",
-      label: revealLabel(t),
-      icon: <FolderOpen className="size-4" aria-hidden />,
-      onSelect: () => void ipc.revealInFileManager(workspace.path).catch(() => undefined),
-    });
-    if (onDeleteWorktree) {
-      entries.push("separator");
-      entries.push({
-        id: "delete-worktree",
-        label: t("worktree.deleteWorktree"),
-        icon: <Trash2 className="size-4" aria-hidden />,
-        danger: true,
-        disabled: lockReason !== undefined,
-        title:
-          lockReason !== undefined
-            ? lockReason || t("worktree.lockedDeleteDisabled")
-            : undefined,
-        onSelect: () => onDeleteWorktree(menu.workspaceId),
-      });
-    }
+    entries.push(...workspacePathEntries(t, workspace.path, isWorktree ? {
+      lockReason,
+      onDelete: onDeleteWorktree && (() => onDeleteWorktree(menu.workspaceId)),
+    } : undefined));
   }
   if (onSetArchived && !isWorktree) {
     entries.push({
