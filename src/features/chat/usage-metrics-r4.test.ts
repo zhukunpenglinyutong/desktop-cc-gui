@@ -37,6 +37,7 @@ const { EMPTY_SESSION, rememberSettledRun, routeRun, runRouting, settledRuns, un
   await import("./store/stream");
 const { handleEngineEvents, hasRunGenerationMetrics, settleOrphanedRuns } = await import("./store/engine-events");
 const { turnPerformance } = await import("./components/turn-performance");
+const { readRunDisplay } = await import("./store/engine-display");
 
 const WS = "/tmp/ws";
 const ENGINE = "claude";
@@ -180,6 +181,37 @@ describe("late backend acknowledgement after an early terminal", () => {
     expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["done", "error"] as const)("releases C on late B ACK after %s while A is stopping", async kind => {
+    const ack = Promise.withResolvers<boolean>();
+    const chat = useChatStore.getState();
+    await chat.send("A", []);
+    const a = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    vi.mocked(ipc.interruptSession).mockImplementation(id => id === a ? ack.promise : Promise.resolve(true));
+    const stop = chat.interrupt();
+    try {
+      vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
+        markBackendSettled(kind);
+        chat.queueMessage("C", []);
+        return { runId: LATE_RUN, sessionId: SESSION };
+      });
+      await chat.send("B", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(3));
+      expect(useChatStore.getState().bySession[KEY].streaming).toBe(true);
+    } finally {
+      ack.resolve(true);
+      await stop;
+    }
+    const c = vi.mocked(ipc.sendMessage).mock.calls[2][0].runId!;
+    handleEngineEvents([{ runId: c, engine: ENGINE, sessionId: SESSION, seq: 1, kind: "done", data: {} }], {
+      get: useChatStore.getState, set: useChatStore.setState,
+      drainQueue: vi.fn(), markUnseenIfBackground: vi.fn(), upsertSessionMeta: vi.fn(),
+    });
+    const state = useChatStore.getState();
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([input]) => input.prompt)).toEqual(["A", "B", "C"]);
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, turnStartedAt: null, queue: [] });
+    expect(state.streamingByKey[KEY]).toBeUndefined();
+  });
+
   it("preserves a genuinely concurrent run when the late ACK retires P and R", async () => {
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
       markBackendSettled("done");
@@ -211,6 +243,121 @@ describe("usage_step_id revision replacement", () => {
     markUnseenIfBackground: () => {},
     upsertSessionMeta: () => {},
   };
+
+  it.each((["done", "error"] as const).flatMap(kind =>
+    [true, false].map(olderFirst => ({ kind, olderFirst }))),
+  )("keeps A's $kind separate from tool-only B (A first=$olderFirst)", ({ kind, olderFirst }) => {
+    const a = { engine: ENGINE, sessionId: SESSION, runId: `older-${kind}-${olderFirst}` };
+    const b = { ...a, runId: `newer-${kind}-${olderFirst}` };
+    const low = { model: "model-a", effort: "low" };
+    const high = { model: "model-b", effort: "high" };
+    const billA = { input_tokens: 40, output_tokens: 8 };
+    const billB = { input_tokens: 200, output_tokens: 30 };
+    handleEngineEvents([
+      { ...a, seq: 1, kind: "launch", data: low },
+      { ...a, seq: 2, kind: "delta", data: "答复🙂" },
+      { ...a, seq: 3, kind: "served", data: { model: "served-a" } },
+      { ...a, seq: 4, kind: "message", data: { role: "tool", text: "Read" } },
+      { ...a, seq: 5, kind: "delta", data: "·" },
+      { ...b, seq: 1, kind: "launch", data: high },
+      { ...b, seq: 2, kind: "message", data: { role: "tool", text: "Write" } },
+      { ...b, seq: 3, kind: "usage", genMs: 300, data: billB },
+    ], deps);
+    const finishA = () => handleEngineEvents([
+      ...(kind === "error" ? [{ ...a, seq: 6, kind: "usage" as const, genMs: 80, data: billA }] : []),
+      { ...a, seq: 7, kind, genMs: kind === "done" ? 80 : undefined,
+        data: kind === "done" ? { usage: billA } : "failed" },
+    ], deps);
+    const finishB = () => handleEngineEvents([{ ...b, seq: 4, kind: "done", data: { usage: billB } }], deps);
+    if (olderFirst) {
+      finishA();
+      expect(useChatStore.getState().bySession[KEY].turnUsage).toMatchObject(billB);
+      finishB();
+    } else {
+      finishB();
+      finishA();
+    }
+    const settled = useChatStore.getState().bySession[KEY];
+    expect(settled.usage).toEqual(billB);
+    expect(settled.turnUsage).toBeNull();
+    const reply = settled.messages[0];
+    expect(reply).toMatchObject({
+      ...low, runId: a.runId, text: "答复🙂", usage: billA, generationMs: 80,
+      responseCheck: { requested: low, served: { model: "served-a" } },
+    });
+    expect(settled.messages.slice(1).every(row => row.usage === undefined && !row.live)).toBe(true);
+    handleEngineEvents([
+      { ...a, seq: 8, kind: "turn_resumed", data: null },
+      { ...a, seq: 9, kind: "delta", data: "新" },
+      { ...a, seq: 10, kind: "turn_resumed", data: null },
+      { ...a, seq: 11, kind: "done", genMs: 100, data: { usage: billA } },
+    ], deps);
+    const resumed = useChatStore.getState().bySession[KEY];
+    expect(resumed.messages[0]).toBe(reply);
+    const latest = resumed.messages.at(-1)!;
+    expect(latest).toMatchObject({ runId: a.runId, text: "新", generationMs: 100 });
+    expect(latest.runPhase).toBeGreaterThan(0);
+    expect(latest.model).toBeUndefined();
+    expect(latest.effort).toBeUndefined();
+    expect(latest.responseCheck).toBeUndefined();
+    expect(resumed.usage).toEqual(billA);
+    for (const { runId } of [a, b]) {
+      expect(hasRunGenerationMetrics(runId)).toBe(false);
+      expect(readRunDisplay(runId)).toBeUndefined();
+    }
+  });
+
+  it.each(["kimi", "minimax"])("pairs %s occupancy spans with the bill once across a done echo", engine => {
+    const base = { engine, sessionId: SESSION, runId: "split-" + engine };
+    const key = sessionKey(engine, SESSION, WS);
+    const context = { context_usage: { input_tokens: 120 }, model_context_window: 1000 };
+    const usage = { ...context, input_tokens: 100, cache_read_input_tokens: 100, output_tokens: 30 };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "answer" },
+      { ...base, seq: 2, kind: "usage", genMs: 120, data: { context_usage: { input_tokens: 75 } } },
+      { ...base, seq: 3, kind: "usage", genMs: 80, data: context },
+    ], deps);
+    expect(useChatStore.getState().bySession[key]).toMatchObject({
+      turnUsage: null, usage: { input_tokens: 120, model_context_window: 1000 },
+    });
+    handleEngineEvents([
+      { ...base, seq: 4, kind: "usage", genMs: 100, data: usage },
+      { ...base, seq: 5, kind: "done", data: { usage } },
+    ], deps);
+    const session = useChatStore.getState().bySession[key];
+    expect(session.messages.at(-1)).toMatchObject({
+      generationMs: 300, generationOutputTokens: 30, cacheReadReported: true,
+      usage: { input_tokens: 100, output_tokens: 30, cache_read_input_tokens: 100 },
+    });
+    expect(session.usage).toMatchObject({ input_tokens: 120 });
+    expect(hasRunGenerationMetrics(base.runId)).toBe(false);
+  });
+
+  it.each(["done", "interrupt", "orphan"])("discards pending occupancy timing on %s before resume", async end => {
+    const base = { engine: "kimi", sessionId: SESSION, runId: "context-only-" + end };
+    const key = sessionKey(base.engine, SESSION, WS);
+    const context = { context_usage: { input_tokens: 45, total_tokens: 45 } };
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "first" },
+      { ...base, seq: 2, kind: "usage", genMs: 800, data: context },
+    ], deps);
+    if (end === "interrupt") await useChatStore.getState().interrupt(null, base.runId);
+    else if (end === "orphan") settleOrphanedRuns(deps.set, [[base.runId, key]]);
+    else handleEngineEvents([{ ...base, seq: 3, kind: "done", data: { usage: context } }], deps);
+    expect(hasRunGenerationMetrics(base.runId)).toBe(false);
+    expect(readRunDisplay(base.runId)).toBeUndefined();
+    const first = useChatStore.getState().bySession[key].messages[0];
+    expect(first.usage).toBeUndefined();
+    expect(first.generationMs).toBeUndefined();
+    handleEngineEvents([
+      { ...base, seq: 4, kind: "turn_resumed", data: null },
+      { ...base, seq: 5, kind: "delta", data: "second" },
+      { ...base, seq: 6, kind: "done", genMs: 200, data: { usage: { output_tokens: 10 } } },
+    ], deps);
+    const rows = useChatStore.getState().bySession[key].messages;
+    expect(rows[0]).toBe(first);
+    expect(rows.at(-1)).toMatchObject({ generationMs: 200, generationOutputTokens: 10 });
+  });
 
   it.each(["error", "interrupt", "orphan"] as const)("releases keyed metrics on %s", async (end) => {
     const runId = `metrics-${end}`;

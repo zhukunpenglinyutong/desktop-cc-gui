@@ -9,7 +9,7 @@ use super::{
 };
 use crate::engine::{codex_read_only, images, EngineEvent, SendRequest, TurnCore, TurnState};
 use serde_json::{json, Value};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -59,29 +59,11 @@ pub(super) async fn handshake_and_start(
         view,
         killed,
     };
-    let manual = handshake.core.sink.is_chat()
-        && !req.wsl
-        && req.permission.as_deref() == Some("manual")
-        && !req.native_compact
-        && decision.is_none();
-
-    handshake
-        .initialize(req, manual, decision.is_some())
-        .await?;
-    let thread = handshake.open_thread(req, manual).await?;
-    if req.native_compact && req.images.is_empty() {
-        let tier = req.session_id.as_ref().and(req.service_tier.as_deref());
-        return handshake.compact(thread, tier, ack_timeout).await;
+    let result = handshake.start(req, decision, ack_timeout).await;
+    if !matches!(result, Ok(Some(_))) {
+        handshake.view.end_usage();
     }
-    // A decision turn may only start once the reviewed plan is proven live and
-    // unchanged: re-fetch the final plan item from the thread and compare id +
-    // body hash against the record. Changed or gone → the whole decision fails
-    // here, before any turn exists.
-    if let Some(check) = decision {
-        handshake.verify_plan_item(&thread.id, check).await?;
-    }
-    let params = turn_params(req, &thread, decision)?;
-    handshake.start_turn(thread.id, params, ack_timeout).await
+    result
 }
 
 /// All startup requests share the turn's single reader and event destination.
@@ -102,6 +84,32 @@ struct OpenThread {
 }
 
 impl Handshake<'_> {
+    async fn start(
+        &mut self,
+        req: &SendRequest,
+        decision: Option<&DecisionCheck>,
+        ack_timeout: Option<Duration>,
+    ) -> Result<Option<TurnStarted>, String> {
+        let manual = self.core.sink.is_chat()
+            && !req.wsl
+            && req.permission.as_deref() == Some("manual")
+            && !req.native_compact
+            && decision.is_none();
+
+        self.initialize(req, manual, decision.is_some()).await?;
+        let thread = self.open_thread(req, manual).await?;
+        if req.native_compact && req.images.is_empty() {
+            let tier = req.session_id.as_ref().and(req.service_tier.as_deref());
+            return self.compact(thread, tier, ack_timeout).await;
+        }
+        // Verify a reviewed plan before submitting any new input.
+        if let Some(check) = decision {
+            self.verify_plan_item(&thread.id, check).await?;
+        }
+        let params = turn_params(req, &thread, decision)?;
+        self.start_turn(thread.id, params, ack_timeout).await
+    }
+
     async fn initialize(
         &mut self,
         req: &SendRequest,
@@ -421,6 +429,7 @@ impl Handshake<'_> {
         let reply = match request {
             Err(error) => Err(error),
             Ok(key) => {
+                self.view.begin_usage(true);
                 self.server
                     .pump(
                         method,
@@ -456,6 +465,7 @@ impl Handshake<'_> {
             .server
             .request_checked("turn/start", turn_params, Some(self.killed))
             .await?;
+        self.view.begin_usage(false);
         // A fast turn can be over before its own acknowledgement is read, so an
         // ended pump here is a settled turn and not a missing reply.
         let Some(result) = self
@@ -472,16 +482,26 @@ impl Handshake<'_> {
         else {
             return Ok(None);
         };
-        let turn_id = result
-            .pointer("/turn/id")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        if self.view.approvals.is_some()
-            && self.view.turn_id.is_some()
-            && self.view.turn_id != turn_id
-        {
-            return Err("Codex reported conflicting turn ids during approval".into());
+        if self.killed.load(Ordering::SeqCst) {
+            return Err(super::CANCELLED.into());
         }
+        if super::notifications::is_foreign_thread(self.view, &result) {
+            return Err("Codex acknowledged a different thread".into());
+        }
+        if super::notifications::conflicting_turn_ids(&result) {
+            return Err("Codex acknowledged conflicting turn ids".into());
+        }
+        let acknowledged = non_blank(result.pointer("/turn/id"));
+        if let Some(observed) = self.view.turn_id.as_deref() {
+            if self.view.approvals.is_some() && acknowledged != Some(observed) {
+                return Err("Codex reported conflicting turn ids during approval".into());
+            }
+            if acknowledged.is_some_and(|id| id != observed) {
+                return Err("Codex reported conflicting turn ids during startup".into());
+            }
+        }
+        self.view.confirm_usage(self.core, self.state, acknowledged);
+        let turn_id = self.view.turn_id.clone();
         Ok(Some(TurnStarted { thread_id, turn_id }))
     }
     /// `thread/turns/list` (itemsView=full) → [`check_plan_item`]: the reviewed

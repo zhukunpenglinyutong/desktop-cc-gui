@@ -7,7 +7,7 @@ import Check from "lucide-react/dist/esm/icons/check";
 import GitFork from "lucide-react/dist/esm/icons/git-fork";
 import type { Message } from "@/lib/ipc";
 import { useChatStore } from "../store";
-import { parseUsage } from "../usage";
+import { hasReportedInput, hasReportedOutput, parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
 import { useCopied } from "@/hooks/use-copied";
@@ -75,11 +75,10 @@ export function formatUsage(usage: unknown): string | null {
   const u = parseUsage(usage);
   if (!u) return null;
   const input = u.input + u.cacheRead + u.cacheWrite;
-  if (!input && !u.output) return null;
   const parts: string[] = [];
-  if (input) parts.push(`↑${formatTokens(input)}`);
-  if (u.output) parts.push(`↓${formatTokens(u.output)}`);
-  return parts.join(" ");
+  if (input || hasReportedInput(usage)) parts.push(`↑${formatTokens(input)}`);
+  if (u.output || hasReportedOutput(usage)) parts.push(`↓${formatTokens(u.output)}`);
+  return parts.length ? parts.join(" ") : null;
 }
 
 /** Passive per-message facts under a settled reply: time · duration · token usage · model · effort.

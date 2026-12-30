@@ -860,6 +860,21 @@ describe("engine-events notifications", () => {
     expect(reply).not.toHaveProperty("generationOutputTokens");
   });
 
+  it("keeps output and the authoritative total when the Codex cache exceeds inclusive input", () => {
+    const { state, deps } = createDeps();
+    const base = { runId: "r-1", sessionId: "s-1", engine: "codex" };
+    const usage = { input_tokens: 300, output_tokens: 120, cached_input_tokens: 700, total_tokens: 420 };
+    handleEngineEvents([
+      { ...base, seq: 3, kind: "usage", genMs: 2400, data: usage },
+      { ...base, seq: 4, kind: "done", data: { usage } },
+    ], deps);
+    const reply = state.bySession[KEY].messages.at(-1)!;
+    expect(reply).toMatchObject({ generationMs: 2400, generationOutputTokens: 120, cacheReadReported: false });
+    expect(turnPerformance(reply.usage, reply.generationMs, reply.cacheReadReported, reply.generationOutputTokens))
+      .toMatchObject({ tokensPerSecond: 50, cacheHitPercent: null });
+    expect(state.bySession[KEY].usage).toMatchObject({ total_tokens: 420 });
+  });
+
   it("keeps interleaved CLI usage and generation metrics bound to each session", () => {
     const { state, deps } = createDeps(false, "claude-run");
     const otherKey = "codex:s-2:/other";
@@ -881,6 +896,8 @@ describe("engine-events notifications", () => {
     };
 
     handleEngineEvents([
+      { runId: "claude-run", sessionId: "s-1", engine: "claude", seq: 2, kind: "model", data: "claude-sonnet" },
+      { runId: "codex-run", sessionId: "s-2", engine: "codex", seq: 2, kind: "model", data: "gpt-6.2-codex" },
       {
         runId: "claude-run", sessionId: "s-1", engine: "claude", seq: 3, kind: "usage",
         genMs: 900,
@@ -889,7 +906,7 @@ describe("engine-events notifications", () => {
       {
         runId: "codex-run", sessionId: "s-2", engine: "codex", seq: 3, kind: "usage",
         genMs: 2400,
-        data: { input_tokens: 300, output_tokens: 120, cached_input_tokens: 700 },
+        data: { input_tokens: 1000, output_tokens: 120, cached_input_tokens: 700 },
       },
       { runId: "codex-run", sessionId: "s-2", engine: "codex", seq: 4, kind: "done", data: { usage: null } },
       { runId: "claude-run", sessionId: "s-1", engine: "claude", seq: 4, kind: "done", data: { usage: null } },
@@ -907,7 +924,7 @@ describe("engine-events notifications", () => {
       generationMs: 2400,
       cacheReadReported: true,
       model: "gpt-6.2-codex",
-      usage: { output_tokens: 120, cache_read_input_tokens: 700 },
+      usage: { input_tokens: 300, output_tokens: 120, cache_read_input_tokens: 700 },
     });
     expect(claudeReply?.generationMs).not.toBe(codexReply?.generationMs);
     expect(state.bySession[KEY].activeProvider).toBe("claude-channel");

@@ -1,3 +1,4 @@
+import { codexProviderError } from "@/lib/errors";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
@@ -11,7 +12,6 @@ import {
   runRouting,
   settledRuns,
   retireRunRoute,
-  routedRunsFor,
   setSessionFlag,
   settleLiveRowsForRun,
   drainPendingRun,
@@ -34,7 +34,8 @@ import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 export function settleProvisionalOutput({ context: { get, set, events } }: PreparedTurn, key: string, runId: string) {
   const owner = get().bySession[key];
   if (owner) {
-    const messages = settleLiveRowsForRun(drainPendingRun(owner, key, runId), runId);
+    const phase = events.runDisplayPhase(runId);
+    const messages = settleLiveRowsForRun(drainPendingRun(owner, key, runId, phase), runId, phase);
     if (messages !== owner.messages) patchSession(set, key, { messages });
   }
   events.dropRunUsage(runId);
@@ -62,6 +63,7 @@ function bindAcknowledgement(
   const ownerKey = runRouting.get(hookRunId);
   const confirmedKey = runRouting.get(result.runId);
   const changedId = result.runId !== hookRunId;
+  const computerUse = changedId && ownerKey && ownsComputerUse(get().bySession[ownerKey], hookRunId);
   if (changedId && confirmedKey !== undefined && confirmedKey !== ownerKey) {
     throw new Error("CCGUI_FOLLOWUP_CHANGED");
   }
@@ -71,7 +73,7 @@ function bindAcknowledgement(
   if (changedId) {
     if (ownerKey && !settled && !pendingSend.cancelled) {
       events.migrateRunOutput(hookRunId, result.runId, ownerKey, replayDeps);
-    } else if (ownerKey && settled) {
+    } else if (ownerKey) {
       settleProvisionalOutput(turn, ownerKey, hookRunId);
     }
     events.rememberSettledRunTombstone(hookRunId, replayDeps);
@@ -80,13 +82,16 @@ function bindAcknowledgement(
   if (ownerKey && !settled && !pendingSend.cancelled) {
     const destination = ownerKey === turn.key && result.sessionId && !tab.sessionId
       ? sessionKey(turn.engine, result.sessionId, tab.workspacePath) : ownerKey;
+    events.beginRunIdentity(result.runId, destination);
     if (destination !== confirmedKey) {
       void events.reapOrphanedRuns(set, routeRun(result.runId, destination));
     }
   }
-  if (changedId && ownerKey && ownsComputerUse(get().bySession[ownerKey], hookRunId)) {
+  if (computerUse && ownerKey) {
     if (settled) releaseComputerUseIfIdle(get());
-    else patchSession(set, ownerKey, { computerUseRunId: result.runId });
+    else if (get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
+      patchSession(set, ownerKey, { computerUseRunId: result.runId });
+    }
   }
   settleLaunch(result.sessionId ?? tab.sessionId);
   options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
@@ -105,7 +110,7 @@ function resolveReceipt(turn: PreparedTurn, result: SendResult, { confirmedKey, 
   if (evictedPending && result.sessionId) {
     terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
   }
-  if (settled && pendingSends.get(key) !== pendingSend) return null;
+  if (settled && !pendingSend.cancelled && pendingSends.get(key) !== pendingSend) return null;
   if (evictedPending && get().openTabs.some(t =>
     sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return null;
@@ -229,7 +234,7 @@ function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string)
   const { context: { events, set, get } } = turn;
   events.finishRunLifecycle(runId, "cancelled");
   if (!settledRuns.has(runId)) recordTerminal(runId, "error");
-  if (liveKey !== undefined) {
+  if (liveKey !== undefined && get().bySession[liveKey]?.interrupted) {
     patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], runId) });
   }
   events.rememberSettledRunTombstone(runId, turn.context.replayDeps);
@@ -297,10 +302,18 @@ export function acceptLaunch(
       settledKey && pendingSends.get(key) === pendingSend && !get().bySession[settledKey]?.interrupted) {
     const terminal = settledRuns.get(result.runId);
     events.finishRunLifecycle(result.runId, terminal?.kind === "error" ? "failed" : "completed", terminal?.error);
-    if (!routedRunsFor(settledKey).length) {
-      patchSession(set, settledKey, { streaming: false, turnStartedAt: null });
-      set((s) => ({ streamingByKey: setSessionFlag(s.streamingByKey, settledKey, false) }));
-      context.drainQueue(settledKey);
+    const session = get().bySession[settledKey];
+    if (session && !events.hasOtherActiveRun(settledKey, result.runId)) {
+      set(s => ({
+        bySession: { ...s.bySession, [settledKey]: { ...session, streaming: false, turnStartedAt: null, turnUsage: null } },
+        streamingByKey: setSessionFlag(s.streamingByKey, settledKey, false),
+      }));
+      const failure = terminal?.error;
+      const conflict = engine === "codex" && failure && codexProviderError(failure);
+      const uncertain = engine === "opencode" && (failure === "CCGUI_OPENCODE_STOP_UNCONFIRMED" ||
+        failure?.startsWith("CCGUI_OPENCODE_RECEIPT_LOST: "));
+      if (!session.deliveryUncertain && !session.codexProviderConflict && !conflict && !uncertain &&
+          failure !== "CCGUI_OPENCODE_SESSION_BUSY") context.drainQueue(settledKey);
     }
   }
   return pendingSends.get(key) === pendingSend;

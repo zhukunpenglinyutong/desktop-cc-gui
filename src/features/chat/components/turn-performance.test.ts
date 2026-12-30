@@ -2,6 +2,13 @@ import { describe, expect, it } from "vitest";
 import { turnPerformance } from "./turn-performance";
 
 describe("turnPerformance", () => {
+  it.each([undefined, true])("rejects contradictory and absent Codex reads even with flag %s", flag => {
+    const counters = { input_tokens: 0, cached_input_tokens: 40, output_tokens: 20, total_tokens: 20 };
+    expect(turnPerformance(counters, 200, flag)).toMatchObject({ tokensPerSecond: 100, cacheHitPercent: null });
+    expect(turnPerformance({ input_tokens: 100 }, null, flag).cacheHitPercent).toBeNull();
+    expect(turnPerformance({ input_tokens: 100, cached_input_tokens: 0 }, null, flag).cacheHitPercent).toBe(0);
+  });
+
   it("hides cache rate when fresh input is absent instead of fabricating a denominator", () => {
     expect(turnPerformance({ output_tokens: 20, cache_read: 50 }, 200).cacheHitPercent).toBeNull();
     expect(turnPerformance({ input_tokens: 0, output_tokens: 20, cache_read: 50 }, 200).cacheHitPercent).toBe(100);

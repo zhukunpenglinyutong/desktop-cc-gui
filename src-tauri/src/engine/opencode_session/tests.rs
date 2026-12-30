@@ -773,6 +773,36 @@ fn event_session_id_reads_v2_frames() {
 }
 
 #[test]
+fn scoped_frames_require_their_own_session_id_and_no_conflicts() {
+    for frame in [
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{}}}),
+        json!({"type":"message.part.updated","properties":{"sessionID":"s1","part":{}}}),
+        json!({"type":"message.part.delta","properties":{"part":{"sessionID":"s1"}}}),
+        json!({"type":"message.part.delta","data":{"sessionID":"s1"}}),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{"sessionID":"s2"}}}),
+        json!({"type":"message.part.updated","properties":{"sessionID":"s2","part":{"sessionID":"s1"}}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1"},"data":{"sessionID":"s2"}}),
+        json!({"type":"form.created","data":{"sessionID":"s1","form":{"sessionID":"s2"}}}),
+    ] {
+        assert_eq!(event_session_id(&frame), None, "{frame}");
+    }
+    for bad in [
+        Value::Null,
+        json!(""),
+        json!("   "),
+        json!(1),
+        json!(["s1"]),
+    ] {
+        let frame = json!({"type":"message.updated","properties":{"info":{"sessionID":bad}}});
+        assert_eq!(event_session_id(&frame), None, "{frame}");
+    }
+    let duplicate = json!({"type":"message.updated","properties":{
+        "sessionID":"s1","info":{"sessionID":"s1"}
+    }});
+    assert_eq!(event_session_id(&duplicate), Some("s1"));
+}
+
+#[test]
 fn v2_usage_sums_token_buckets() {
     let usage = normalize_usage(&json!({
         "input": 10, "output": 5, "reasoning": 2,
@@ -868,14 +898,34 @@ fn v2_session_agent_returns_to_build_after_plan() {
 }
 
 async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
+    use tokio::io::AsyncWriteExt;
+
+    // Exercise the actual global SSE subscription before projecting to the sink.
+    let (listener, port) = bind_mock().await;
+    let server = ServerHandle::from_json(&json!({
+        "origin": format!("http://127.0.0.1:{port}"), "api": api.as_str()
+    }))
+    .unwrap();
+    let (mut rx, ready) = spawn_event_stream(&server, "/test", "s1".into());
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("SSE subscription timed out")
+        .unwrap();
+    request(&mut socket).await;
+    open_stream(&mut socket).await;
+    assert!(ready.await.unwrap());
+    for frame in frames {
+        let data = format!("data: {frame}\n\n");
+        let chunk = format!("{:x}\r\n{data}\r\n", data.len());
+        socket.write_all(chunk.as_bytes()).await.unwrap();
+    }
+    socket.write_all(b"0\r\n\r\n").await.unwrap();
+
     let (core, _, emitter) = fixture("oc-project");
     let mut state = TurnState::new(Some("s1".into()));
-    let server =
-        ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:0","api":api.as_str()}))
-            .unwrap();
     let mut view = TurnView::default();
     view.context_windows.insert("fixture/model".into(), 32000);
-    for event in frames {
+    while let Some(event) = rx.recv().await {
         handle_server_event(&core, &mut state, &mut view, &event, &server, "", "once").await;
     }
     assert!(view.turn_ended);
@@ -888,18 +938,20 @@ async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn v1_and_v2_preserve_text_reasoning_and_model_usage() {
     let v1=project(ApiFlavor::V1,vec![
-        json!({"type":"message.part.updated","properties":{"part":{"id":"p1","messageID":"m1","type":"reasoning"}}}),
-        json!({"type":"message.part.delta","properties":{"messageID":"m1","partID":"p1","delta":"思考"}}),
-        json!({"type":"message.part.delta","properties":{"messageID":"m2","partID":"p1","delta":"正文😀"}}),
-        json!({"type":"message.updated","properties":{"info":{"role":"assistant","providerID":"fixture","modelID":"model","tokens":{"input_tokens":7}}}}),
-        json!({"type":"session.status","properties":{"status":{"type":"idle"}}}),
+        json!({"type":"message.part.updated","properties":{"part":{"sessionID":"s1","id":"p1","messageID":"m1","type":"reasoning"}}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p1","delta":"思考"}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m2","partID":"p1","delta":"正文😀"}}),
+        json!({"type":"message.updated","properties":{"info":{"sessionID":"s1","role":"assistant","providerID":"fixture","modelID":"model","tokens":{"input_tokens":7}}}}),
+        json!({"type":"session.status","properties":{"sessionID":"s1","status":{"type":"idle"}}}),
     ]).await;
     let v2=project(ApiFlavor::V2,vec![
-        json!({"type":"session.step.started","data":{"model":{"id":"model","providerID":"fixture"}}}),
-        json!({"type":"session.reasoning.delta","data":{"delta":"思考"}}),
-        json!({"type":"session.text.delta","data":{"delta":"正文😀"}}),
-        json!({"type":"session.step.ended","data":{"tokens":{"input":7}}}),
-        json!({"type":"session.execution.succeeded"}),
+        json!({"type":"session.step.started","data":{"sessionID":"s1","model":{"id":"model","providerID":"fixture"}}}),
+        json!({"type":"session.reasoning.delta","data":{"sessionID":"s1","delta":"思考"}}),
+        json!({"type":"session.text.delta","data":{"sessionID":"s2","delta":"foreign"}}),
+        json!({"type":"session.text.delta","data":{"sessionID":"s1","delta":"正文😀"}}),
+        json!({"type":"session.step.ended","data":{"sessionID":"s2","tokens":{"input":99}}}),
+        json!({"type":"session.step.ended","data":{"sessionID":"s1","tokens":{"input":7}}}),
+        json!({"type":"session.execution.succeeded","data":{"sessionID":"s1"}}),
     ]).await;
 
     for stream in [v1, v2] {
@@ -909,5 +961,64 @@ async fn v1_and_v2_preserve_text_reasoning_and_model_usage() {
         assert_eq!(stream[2].0, "usage");
         assert_eq!(stream[2].1["input_tokens"], 7);
         assert_eq!(stream[2].1["model_context_window"], 32000);
+    }
+}
+
+#[tokio::test]
+async fn v1_raw_sse_isolates_interleaved_parts_and_message_revisions() {
+    let message = |session: &str, id: &str, tokens: Value| {
+        json!({"type":"message.updated","properties":{"info":{
+            "sessionID":session, "id":id, "role":"assistant",
+            "providerID":"fixture","modelID":"model","tokens":tokens
+        }}})
+    };
+    let tokens = json!({"input":90,"cache":{"read":10},"output":20,"reasoning":10,"total":120});
+    let stream = project(ApiFlavor::V1, vec![
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s1","messageID":"m1","id":"p1","type":"reasoning"
+        }}}),
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s2","messageID":"m1","id":"p1","type":"text"
+        }}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s2","messageID":"m1","partID":"p1","delta":"foreign"}}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p1","delta":"plan"}}),
+        json!({"type":"message.part.updated","properties":{"part":{
+            "sessionID":"s1","messageID":"m1","id":"p2","type":"tool","tool":"read","state":{"status":"running"}
+        }}}),
+        json!({"type":"message.part.delta","properties":{
+            "sessionID":"s1","messageID":"m1","partID":"p2","field":"state.input","delta":"tool argument"
+        }}),
+        json!({"type":"message.part.delta","properties":{"sessionID":"s1","messageID":"m1","partID":"p3","delta":"reply"}}),
+        message("s1", "m1", json!({"output":1})),
+        message("s2", "m1", json!({"output":99})),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{
+            "sessionID":"s2","role":"assistant","id":"m1","tokens":{"output":88}
+        }}}),
+        json!({"type":"message.updated","properties":{"sessionID":"s1","info":{
+            "role":"assistant","id":"m1","tokens":{"output":77}
+        }}}),
+        message("s1", "m1", tokens.clone()),
+        message("s1", "m1", tokens.clone()),
+        message("s1", "m2", tokens),
+        json!({"type":"session.status","properties":{"sessionID":"s1","status":{"type":"idle"}}}),
+    ]).await;
+
+    assert_eq!(stream.len(), 6, "{stream:?}");
+    assert_eq!(stream[0], ("thinking".into(), json!("plan")));
+    assert_eq!(
+        stream[1],
+        ("message".into(), json!({"role":"tool","text":"read"}))
+    );
+    assert_eq!(stream[2], ("delta".into(), json!("reply")));
+    let first = json!({
+        "usage_step_id":"m1","output_tokens":1,"total_tokens":1,"model_context_window":32000
+    });
+    assert_eq!(stream[3], ("usage".into(), first));
+    for (event, id) in stream[4..].iter().zip(["m1", "m2"]) {
+        let expected = json!({
+            "usage_step_id":id,"input_tokens":90,"output_tokens":20,"reasoning_tokens":10,
+            "cache_read_input_tokens":10,"total_tokens":120,"model_context_window":32000
+        });
+        assert_eq!(event, &("usage".into(), expected));
     }
 }

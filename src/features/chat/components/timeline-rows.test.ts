@@ -261,6 +261,48 @@ describe("buildRows hidden agent status deliveries", () => {
 describe("turn model shared by the footer and the auto-fold", () => {
   const nudge = zh.chat.autoCompactResume;
 
+  it("uses visible replies in the same run and phase for both footers and answered tools", () => {
+    const messages: Message[] = [
+      { seq: 1, role: "tool", text: "Read", ts: null, runId: "A" },
+      { seq: 2, role: "thinking", text: "thinking", ts: null, runId: "B" },
+      { seq: 3, role: "assistant", text: "正文", ts: null, runId: "A", runPhase: 0 },
+      { seq: 4, role: "tool", text: "Read", ts: null, runId: "A" },
+      { seq: 5, role: "assistant", text: "·", ts: null, runId: "A" },
+      { seq: 6, role: "assistant", text: "🙂", ts: null, runId: "A", runPhase: 1 },
+      { seq: 7, role: "assistant", text: "answer B", ts: null, runId: "B" },
+      { seq: 8, role: "tool", text: "Write", ts: null, runId: "C" },
+      { seq: 9, role: "assistant", text: "final B", ts: null, runId: "B" },
+    ];
+    const rows = buildRows(messages);
+    expect(rows.flatMap(r => r.kind === "msg" ? [[r.message.seq, r.turnFinal]] : []))
+      .toEqual([[3, true], [6, true], [7, false], [9, true]]);
+    expect(answeredRunSeqs(messages)).toEqual(new Set([1, 2]));
+  });
+
+  it.each([{ runId: "B" }, { runId: "A", runPhase: 1 }])("refolds on an owner change to %j", owner => {
+    const build = createTimelineRowsBuilder();
+    const a = { seq: 1, role: "assistant", text: "one", ts: null, runId: "A" };
+    const b = { ...a, seq: 2, text: "two" };
+    const before = build([a, b]);
+    expect(before.rows[0]).toMatchObject({ turnFinal: false });
+    const updated = build([a, { ...b, ...owner }]);
+    expect(updated.layout).not.toBe(before.layout);
+    expect(updated.rows).toMatchObject([{ turnFinal: true }, { turnFinal: true }]);
+  });
+
+  it("keeps older unowned history separate at user and observed turn boundaries", () => {
+    const reply = { role: "assistant", text: "answer", ts: null };
+    const messages = [
+      { ...reply, seq: 1 }, { ...reply, seq: 2 },
+      { ...reply, seq: 3, role: "user" }, { ...reply, seq: 4 },
+      { ...reply, seq: 5, role: "tool", observedTurn: 2 },
+      { ...reply, seq: 6, observedTurn: 3 }, { ...reply, seq: 7, observedTurn: 4 },
+    ];
+    expect(buildRows(messages).flatMap(r => r.kind === "msg" && r.turnFinal ? [r.message.seq] : []))
+      .toEqual([2, 4, 6, 7]);
+    expect(answeredRunSeqs(messages).size).toBe(0);
+  });
+
   it("answers the run across a compaction summary inside one request", () => {
     // 第一轮：提问 → 工具 → 压缩摘要 → 回答。摘要把两者隔开，但仍是同一轮，
     // 所以这个工具组是「已有回答」：重挂时间线时不能重新展开。

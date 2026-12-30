@@ -1,5 +1,253 @@
 use super::*;
 
+pub(super) fn usage_frame(turn: &str, total: u64, cached: u64, output: u64) -> Value {
+    json!({
+        "method":"thread/tokenUsage/updated",
+        "params":{"threadId":"thread-123","turnId":turn,"tokenUsage":{
+            "total":{"totalTokens":total},
+            "last":{"inputTokens":100,"cachedInputTokens":cached,
+                    "outputTokens":output,"totalTokens":100 + output}
+        }}
+    })
+}
+
+pub(super) fn ack() -> Value {
+    json!({"result":{"turn":{"id":"current"}}})
+}
+
+pub(super) fn started() -> Value {
+    json!({"method":"turn/started","params":{"threadId":"thread-123","turn":{"id":"current"}}})
+}
+
+fn delta(turn: &str) -> Value {
+    json!({"method":"item/agentMessage/delta","params":{
+        "threadId":"thread-123","turnId":turn,"itemId":turn,"delta":"B"
+    }})
+}
+
+/// Drive the actual startup pumps, including frames before the resume reply.
+/// Keep the envelopes so a false billing boundary can't silently steal genMs.
+pub(super) async fn usage_replay(
+    resume: Vec<Value>,
+    frames: Vec<Value>,
+    compact: bool,
+) -> Vec<Value> {
+    let peer = r#"
+const [resume, frames, compact] = JSON.parse(process.argv[1]);
+const send = v => process.stdout.write(JSON.stringify(v) + '\n');
+const threadId = 'thread-123';
+require('node:readline').createInterface({input:process.stdin}).on('line', async line => {
+  const {id,method} = JSON.parse(line);
+  if (method === 'initialize') return send({id,result:{}});
+  if (method === 'config/read') return send({id,result:{config:{model_provider:null}}});
+  if (method === 'thread/resume') {
+    resume.forEach(send);
+    return send({id,result:{thread:{id:threadId},modelProvider:'openai'}});
+  }
+  if (method !== (compact ? 'thread/compact/start' : 'turn/start')) throw Error(method);
+  for (const frame of frames) {
+    if (frame.wait) await new Promise(resolve => setTimeout(resolve, frame.wait));
+    else if (frame.cancel) return process.stderr.write('stop\n');
+    else send(frame.method ? frame : {id,...frame});
+  }
+  send({method:'turn/completed',params:{threadId,turn:{id:'current',status:'completed'}}});
+});
+"#;
+    let (core, registry, emitter) = test_core();
+    let entry = registry.get(&core.run_id).unwrap();
+    let req = SendRequest {
+        native_compact: compact,
+        prompt: "test".into(),
+        ..compact_request()
+    };
+    let mut child = Command::new("node")
+        .args(["-e", peer, &json!([resume, frames, compact]).to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut server = AppServer::new(
+        Arc::new(TokioMutex::new(child.stdin.take())),
+        child.stdout.take().unwrap(),
+    );
+    let mut signal = child.stderr.take().unwrap();
+    let mut state = TurnState::new(req.session_id.clone());
+    let mut view = TurnView::default();
+    let result = timeout(Duration::from_secs(5), async {
+        use tokio::io::AsyncReadExt;
+        let run = handshake_and_turn(
+            &mut server,
+            &core,
+            &mut state,
+            &mut view,
+            &req,
+            &entry.killed,
+            None,
+        );
+        tokio::pin!(run);
+        let mut stop = [0; 5];
+        tokio::select! {
+            result = &mut run => result,
+            signal = signal.read_exact(&mut stop) => {
+                signal.unwrap();
+                assert_eq!(&stop, b"stop\n");
+                entry.killed.store(true, Ordering::SeqCst);
+                run.await
+            }
+        }
+    })
+    .await
+    .expect("usage replay timed out");
+    drop(server);
+    teardown(&mut child).await;
+    settle(
+        &core,
+        &mut state,
+        &view,
+        result,
+        &entry.killed,
+        entry.pid,
+        req.session_id,
+    )
+    .await;
+    let mut events = Vec::new();
+    for raw in emitter.0.lock().unwrap().iter() {
+        let batch: Vec<Value> = serde_json::from_str(raw).unwrap();
+        events.extend(
+            batch
+                .into_iter()
+                .filter(|e| matches!(e["kind"].as_str(), Some("usage" | "done" | "error"))),
+        );
+    }
+    events
+}
+
+#[tokio::test]
+async fn resume_bills_only_the_new_response_on_either_side_of_the_start_ack() {
+    for early in [false, true] {
+        let a = usage_frame("previous", 110, 90, 10);
+        let b = usage_frame("current", 230, 10, 20);
+        let mut frames = vec![a];
+        if !early {
+            frames.push(ack());
+        }
+        frames.extend([
+            delta("current"),
+            json!({"wait":100}),
+            usage_frame("previous", 110, 90, 10),
+            json!({"wait":100}),
+            b.clone(),
+        ]);
+        if early {
+            // This wait belongs to the RPC, not the model.
+            frames.extend([json!({"wait":400}), ack(), b]);
+        }
+        let events = usage_replay(vec![], frames, false).await;
+        assert_eq!(events.len(), 2, "early={early}: {events:?}");
+        assert_eq!(events[0]["kind"], "usage");
+        assert_eq!(
+            events[0]["data"],
+            json!({
+                "input_tokens":100,"cached_input_tokens":10,"output_tokens":20,"total_tokens":120
+            })
+        );
+        let ms = events[0]["genMs"].as_u64().unwrap();
+        assert!(
+            (150..400).contains(&ms),
+            "expected about 200 ms: {events:?}"
+        );
+        assert_eq!(events[1]["kind"], "done");
+        assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+        assert!(events[1].get("genMs").is_none());
+    }
+}
+
+#[tokio::test]
+async fn prior_generation_cannot_time_an_unstreamed_response() {
+    let frames = vec![
+        delta("previous"),
+        json!({"wait":80}),
+        usage_frame("previous", 110, 90, 10),
+        ack(),
+        usage_frame("current", 230, 10, 20),
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["data"]["output_tokens"], 20);
+    assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+    assert!(
+        events.iter().all(|e| e.get("genMs").is_none()),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn each_early_response_retains_its_own_measured_span() {
+    let frames = vec![
+        delta("current"),
+        json!({"wait":80}),
+        usage_frame("current", 110, 90, 10),
+        delta("current"),
+        json!({"wait":200}),
+        usage_frame("current", 230, 10, 20),
+        json!({"wait":400}),
+        ack(),
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert!(
+        (40..190).contains(&events[0]["genMs"].as_u64().unwrap()),
+        "{events:?}"
+    );
+    assert!(
+        (150..400).contains(&events[1]["genMs"].as_u64().unwrap()),
+        "{events:?}"
+    );
+    assert_eq!(events[2]["data"]["usage"], events[1]["data"]);
+    assert!(events[2].get("genMs").is_none());
+}
+
+#[tokio::test]
+async fn matching_early_steps_survive_foreign_frames_and_duplicate_start_once() {
+    let a = usage_frame("current", 110, 90, 10);
+    let b = usage_frame("current", 230, 10, 20);
+    let mut foreign = usage_frame("current", 999, 0, 99);
+    foreign["params"]["threadId"] = json!("child");
+    let mut foreign_start = started();
+    foreign_start["params"]["threadId"] = json!("child");
+    let conflicting = json!({"method":"turn/started","params":{
+        "threadId":"thread-123","turnId":"current","turn":{"id":"other"}
+    }});
+    let frames = vec![
+        foreign_start,
+        conflicting,
+        foreign,
+        a.clone(),
+        usage_frame("other", 500, 0, 50),
+        b.clone(),
+        started(),
+        started(),
+        ack(),
+        a,
+        b,
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events[0]["data"]["total_tokens"], 110);
+    assert_eq!(events[1]["data"]["total_tokens"], 120);
+    assert_eq!(
+        events[..2]
+            .iter()
+            .map(|event| event["data"]["total_tokens"].as_u64().unwrap())
+            .sum::<u64>(),
+        230
+    );
+    assert_eq!(events[2]["kind"], "done");
+    assert_eq!(events[2]["data"]["usage"], events[1]["data"]);
+}
+
 /// A late frame can name this thread but belong to its previous turn.
 /// Keep reading until the known live turn settles, including on compact.
 #[tokio::test]

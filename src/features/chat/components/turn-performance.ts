@@ -1,4 +1,4 @@
-import { hasReportedCacheRead, hasReportedInput, parseUsage } from "../usage";
+import { hasConsistentCacheRead, hasReportedCacheRead, parseUsage } from "../usage";
 
 export interface TurnPerformance {
   tokensPerSecond: number | null;
@@ -17,13 +17,15 @@ export function turnPerformance(
   const outputTokens = typeof generationOutputTokens === "number"
     ? generationOutputTokens
     : parsed?.output;
-  const rate = outputTokens != null && validGenerationMs && outputTokens > 0
+  const rate = outputTokens != null && Number.isSafeInteger(outputTokens) && validGenerationMs && outputTokens > 0
     ? outputTokens * 1000 / generationMs
     : null;
   const tokensPerSecond = rate != null && Number.isFinite(rate) ? rate : null;
-  const hasCacheRead = cacheReadReported ?? hasReportedCacheRead(usage);
+  // A false flag records incomplete evidence across steps. A true flag
+  // cannot supply a missing counter or validate an impossible saved split.
+  const hasCacheRead = cacheReadReported !== false && hasReportedCacheRead(usage);
   const promptTokens = parsed ? parsed.input + parsed.cacheRead + parsed.cacheWrite : 0;
-  const cacheHitPercent = parsed && hasCacheRead && hasReportedInput(usage) && promptTokens > 0
+  const cacheHitPercent = parsed && hasCacheRead && hasConsistentCacheRead(usage) && promptTokens > 0
     ? parsed.cacheRead * 100 / promptTokens
     : null;
   return {

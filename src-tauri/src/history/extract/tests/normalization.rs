@@ -142,11 +142,24 @@ fn historical_usage_stays_with_its_question_and_combines_tool_steps() {
         usage(100, 10),
         LineRow::new("assistant", "second answer".into(), None),
     ]);
-    let replies: Vec<_> = parsed.messages.iter().filter(|m| m.role == "assistant").collect();
-    assert_eq!(replies[0].usage.as_ref().unwrap()["cache_read_input_tokens"], 20);
-    assert_eq!(replies[1].usage.as_ref().unwrap()["input_tokens"], 200);
-    assert_eq!(replies[1].usage.as_ref().unwrap()["cache_read_input_tokens"], 100);
-    assert_eq!(100 * 100 / 200, 50);
+    let replies: Vec<_> = parsed
+        .messages
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .collect();
+    assert_eq!(
+        replies[0].usage.as_ref().unwrap()["cache_read_input_tokens"],
+        20
+    );
+    let second = replies[1].usage.as_ref().unwrap();
+    let fresh = second["input_tokens"].as_u64().unwrap();
+    let read = second["cache_read_input_tokens"].as_u64().unwrap();
+    let prompt = fresh + read + second["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    assert_eq!((fresh, read, prompt), (200, 100, 300));
+    assert_eq!(
+        format!("{:.1}%", 100.0 * read as f64 / prompt as f64),
+        "33.3%"
+    );
 }
 
 #[test]

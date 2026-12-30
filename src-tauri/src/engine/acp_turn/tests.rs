@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::qoder_session::{
-    project_session_update as handle_session_update, usage_update, AcpTurnView as TurnView,
+    project_session_update as handle_session_update, AcpTurnView as TurnView,
 };
 use crate::engine::{ChildEntry, ProcessRegistry};
 use crate::event_sink::{Emit, EventSink};
@@ -114,6 +114,153 @@ fn usage_and_updates_project_onto_frontend_keys() {
     assert!(ChatDriver::MiniMax.prompt_usage(&json!({})).is_none());
 }
 
+async fn replay_usage(
+    driver: ChatDriver,
+    updates: &[u64],
+    generating: bool,
+    result: Value,
+) -> Vec<Value> {
+    let engine = match driver {
+        ChatDriver::Kimi => "kimi",
+        ChatDriver::MiniMax => "minimax",
+        ChatDriver::Grok => "grok",
+    };
+    let (core, _, emitter) = test_core(engine);
+    let mut state = TurnState::new(Some("s-acp".into()));
+    let mut view = TurnView::default();
+    if generating {
+        driver.session_update(&core, &mut state, &mut view, &json!({
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}
+        }));
+        // TurnState measures with std::time::Instant, independent of Tokio's clock.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for used in updates {
+        driver.session_update(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "update":{"sessionUpdate":"usage_update","used":used,"size":200000}
+            }),
+        );
+    }
+    let last = driver.prompt_result(&core, &mut state, view, &result);
+    finish_acp_turn(&core, &mut state, &AtomicBool::new(false), Ok(()), last);
+    core.sink.flush();
+    let events = emitter.0.lock().unwrap();
+    events
+        .iter()
+        .flat_map(|batch| serde_json::from_str::<Vec<Value>>(batch).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn occupancy_updates_only_replace_context_and_done_echoes_the_latest() {
+    for driver in [ChatDriver::Kimi, ChatDriver::MiniMax] {
+        let events = replay_usage(
+            driver,
+            &[10_000, 12_000],
+            false,
+            json!({"stopReason":"end_turn"}),
+        )
+        .await;
+        assert_eq!(events.len(), 3, "{events:?}");
+        for (event, used) in events[..2].iter().zip([10_000, 12_000]) {
+            assert_eq!(event["kind"], "usage");
+            assert_eq!(
+                event["data"],
+                json!({
+                    "model_context_window":200000,
+                    "context_usage":{"input_tokens":used,"model_context_window":200000}
+                })
+            );
+        }
+        assert_eq!(events[2]["kind"], "done");
+        assert_eq!(events[2]["data"]["usage"], events[1]["data"]);
+        assert!(events.iter().all(|event| event.get("genMs").is_none()));
+    }
+}
+
+#[tokio::test]
+async fn kimi_keeps_meta_billing_and_grok_ignores_occupancy_updates() {
+    let result =
+        json!({"_meta":{"inputTokens":4,"outputTokens":3,"cachedReadTokens":0,"totalTokens":7}});
+    let bill = json!({"inputTokens":4,"outputTokens":3,"cacheRead":0,"totalTokens":7});
+    for driver in [ChatDriver::Kimi, ChatDriver::Grok] {
+        let events = replay_usage(driver, &[12_000], false, result.clone()).await;
+        let index = usize::from(driver == ChatDriver::Kimi);
+        assert_eq!(events.len(), index + 2, "{events:?}");
+        let mut expected = bill.clone();
+        if driver == ChatDriver::Kimi {
+            expected["context_usage"] = json!({"input_tokens":12000,"model_context_window":200000});
+            expected["model_context_window"] = json!(200000);
+        }
+        assert_eq!(events[index]["kind"], "usage");
+        assert_eq!(events[index]["data"], expected);
+        assert_eq!(events[index + 1]["kind"], "done");
+        assert_eq!(events[index + 1]["data"]["usage"], expected);
+        assert!(events.iter().all(|event| event.get("genMs").is_none()));
+    }
+}
+
+#[tokio::test]
+async fn context_updates_do_not_report_the_entire_window_as_billed_input() {
+    let result = json!({"_meta":{"inputTokens":100,"cacheRead":100,"outputTokens":30}});
+    let events = replay_usage(ChatDriver::MiniMax, &[120], false, result).await;
+    assert_eq!(events.len(), 3);
+    let usage = &events[0]["data"];
+    assert_eq!(usage["context_usage"]["input_tokens"], 120);
+    assert!(usage.get("input_tokens").is_none());
+    let bill = &events[1]["data"];
+    assert_eq!(bill["context_usage"]["input_tokens"], 120);
+    assert_eq!(bill["model_context_window"], 200000);
+    assert_eq!(bill["totalTokens"], 230);
+    assert_eq!(events[2]["data"]["usage"], *bill);
+    assert!(events.iter().all(|event| event.get("genMs").is_none()));
+}
+
+#[tokio::test]
+async fn minimax_timed_context_then_meta_output_and_done_preserve_one_span_and_bill() {
+    let events = replay_usage(
+        ChatDriver::MiniMax,
+        &[120],
+        true,
+        json!({"_meta":{"outputTokens":30}}),
+    )
+    .await;
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0]["kind"], "delta");
+    assert_eq!(events[1]["kind"], "usage");
+    let mut context = json!({
+        "model_context_window":200000,
+        "context_usage":{"input_tokens":120,"model_context_window":200000}
+    });
+    assert_eq!(events[1]["data"], context);
+    assert!(events[1]["genMs"].as_u64().unwrap() > 0);
+    context["outputTokens"] = json!(30);
+    assert_eq!(events[2]["kind"], "usage");
+    assert_eq!(events[2]["data"], context);
+    assert_eq!(events[3]["kind"], "done");
+    assert_eq!(events[3]["data"]["usage"], context);
+    assert!(events[2..].iter().all(|event| event.get("genMs").is_none()));
+}
+
+#[test]
+fn occupancy_rejects_invalid_counts_and_keeps_an_explicit_zero() {
+    let update = |used: Value, size: Value| {
+        usage_update(&json!({"update":{"sessionUpdate":"usage_update","used":used,"size":size}}))
+    };
+    for invalid in [Value::Null, json!(-1), json!(0.5), json!(1_u64 << 53)] {
+        assert!(update(invalid.clone(), json!(200000)).is_none());
+        assert!(update(json!(0), invalid).is_none());
+    }
+    assert_eq!(
+        update(json!(0), json!(200000)).unwrap()["context_usage"]["input_tokens"],
+        0
+    );
+}
+
 #[test]
 fn session_aliases_and_cache_reads_are_dialect_specific() {
     let mixed =
@@ -131,7 +278,10 @@ fn session_aliases_and_cache_reads_are_dialect_specific() {
     for driver in [ChatDriver::Grok, ChatDriver::Kimi] {
         assert_eq!(driver.prompt_usage(&mixed).unwrap()["cacheRead"], 2);
     }
-    assert_eq!(ChatDriver::MiniMax.prompt_usage(&mixed).unwrap()["cacheRead"], 2);
+    assert_eq!(
+        ChatDriver::MiniMax.prompt_usage(&mixed).unwrap()["cacheRead"],
+        2
+    );
 }
 fn assert_edit_results(emitter: &CollectingEmitter) {
     let events: Vec<Value> = emitter

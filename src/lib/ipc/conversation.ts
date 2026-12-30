@@ -77,6 +77,8 @@ export interface Message {
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
   /** Runtime owner of a streamed/snapshot row; history rows have no run id. */
   runId?: string;
+  /** Runtime only. A resumed run reuses its id but opens a new reply. */
+  runPhase?: number;
   text: string;
   /** Target file of a tool call (read/edit/write/...); renders as a file chip. */
   path?: string | null;

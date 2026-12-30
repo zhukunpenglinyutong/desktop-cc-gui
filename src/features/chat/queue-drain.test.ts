@@ -114,6 +114,110 @@ describe("queued messages after a turn settles", () => {
     expect(queueOf()).toHaveLength(0);
   });
 
+  function idleSession() {
+    useChatStore.setState({
+      bySession: { [KEY]: { ...EMPTY_SESSION } },
+      streamingByKey: {},
+    });
+  }
+
+  function expectRunning(running: boolean) {
+    const { bySession, streamingByKey } = useChatStore.getState();
+    expect(bySession[KEY].streaming).toBe(running);
+    expect(!!streamingByKey[KEY]).toBe(running);
+    expect(bySession[KEY].turnStartedAt != null).toBe(running);
+  }
+
+  async function startStopping() {
+    idleSession();
+    const chat = useChatStore.getState();
+    await chat.send("A", []);
+    const a = [...runRouting.keys()][0];
+    const ack = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockImplementation(id =>
+      id === a ? ack.promise : Promise.resolve(true));
+    const stop = chat.interrupt();
+    return { chat, a, ack, stop };
+  }
+
+  function terminal(id: string, kind: "done" | "error") {
+    const event = { runId: id, sessionId: "s-1", engine: "claude", seq: 9, kind,
+      data: kind === "done" ? { usage: null } : "failed" };
+    deliver?.([event, event]);
+  }
+
+  it.each((["done", "error"] as const).flatMap(kind =>
+    [true, false].flatMap(early => [true, false].map(third => ({ kind, early, third }))),
+  ))("releases C once on B $kind (before A stop ACK=$early, third owner=$third)", async ({ kind, early, third }) => {
+    const { chat, a, ack, stop } = await startStopping();
+    await chat.send("B", []);
+    const b = [...runRouting.keys()].find(id => id !== a)!;
+    chat.queueMessage("C", []);
+    const other = `third-${++runCounter}`;
+    if (third) routeRun(other, KEY);
+    if (early) terminal(b, kind);
+    if (early && !third) await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(3));
+    ack.resolve(true);
+    await stop;
+    terminal(a, "done");
+    if (!early) {
+      expectRunning(true);
+      terminal(b, kind);
+    }
+    if (third) {
+      expectRunning(true);
+      expect(queueOf()).toHaveLength(1);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+      terminal(other, "done");
+    }
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(3));
+    expectRunning(true);
+    expect(runRouting.size).toBe(1);
+    terminal([...runRouting.keys()][0], "done");
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([input]) => input.prompt)).toEqual(["A", "B", "C"]);
+    expect(queueOf()).toEqual([]);
+    expectRunning(false);
+  });
+
+  it.each([true, false])("keeps C paused on stop acknowledgement %s", async stopped => {
+    const { chat, a, ack, stop } = await startStopping();
+    chat.queueMessage("C", []);
+    ack.resolve(stopped);
+    await stop;
+    expect(runRouting.has(a)).toBe(!stopped);
+    expectRunning(!stopped);
+    expect(queueOf()).toHaveLength(1);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not interrupt the idle tab when even C finishes before A's stop ACK", async () => {
+    const { chat, a, ack, stop } = await startStopping();
+    await chat.send("B", []);
+    chat.queueMessage("C", []);
+    terminal([...runRouting.keys()].find(id => id !== a)!, "done");
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(3));
+    terminal([...runRouting.keys()].find(id => id !== a)!, "done");
+    expectRunning(false);
+    const settled = useChatStore.getState().bySession[KEY];
+    ack.resolve(true);
+    await stop;
+    expect(useChatStore.getState().bySession[KEY]).toBe(settled);
+    expect(settled.interrupted).toBe(false);
+    expect(queueOf()).toHaveLength(0);
+    expectRunning(false);
+  });
+
+  it("leaves a reused idle tab untouched on late stop ACK", async () => {
+    const { a, ack, stop } = await startStopping();
+    terminal(a, "done");
+    idleSession();
+    const replacement = useChatStore.getState().bySession[KEY];
+    ack.resolve(true);
+    await stop;
+    expect(useChatStore.getState().bySession[KEY]).toBe(replacement);
+    expectRunning(false);
+  });
+
   /** The reported bug: a turn that dies with an engine error is still over, so
    *  the messages typed behind it must go out instead of parking forever. */
   it("sends the oldest queued message when the turn fails", async () => {

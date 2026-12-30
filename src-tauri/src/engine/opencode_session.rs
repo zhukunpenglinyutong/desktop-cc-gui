@@ -583,11 +583,32 @@ fn sse_frame_complete(buffer: &[u8]) -> bool {
 }
 
 fn event_session_id(value: &Value) -> Option<&str> {
-    value
-        .pointer("/properties/sessionID")
-        .or_else(|| value.pointer("/data/sessionID"))
-        .or_else(|| value.pointer("/data/form/sessionID"))
-        .and_then(Value::as_str)
+    let properties = &value["properties"];
+    let data = &value["data"];
+    let direct = properties.get("sessionID");
+    let info = properties["info"].get("sessionID");
+    let part = properties["part"].get("sessionID");
+    let session = data.get("sessionID");
+    let form = data["form"].get("sessionID");
+
+    // The v1 message kinds each have one required location. Another field
+    // cannot substitute for a missing ID on a global, multi-session stream.
+    let id = match value["type"].as_str() {
+        Some("message.updated") => info,
+        Some("message.part.updated") => part,
+        Some("message.part.delta") => direct,
+        _ => direct.or(session).or(form),
+    }?
+    .as_str()?;
+    if id.trim().is_empty()
+        || [direct, info, part, session, form]
+            .into_iter()
+            .flatten()
+            .any(|other| other.as_str() != Some(id))
+    {
+        return None;
+    }
+    Some(id)
 }
 
 /// On v1, bypass remembers approvals within the session. On v2, even bypass

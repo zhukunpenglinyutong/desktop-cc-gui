@@ -1,7 +1,7 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
-import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
+import { ToolPatchIndex, applyToolPatch, matchesToolOwner, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
 
 export { sameToolValue, type ToolMessageInput } from "./tool-patches";
@@ -424,10 +424,11 @@ interface StreamPart {
   kind: "delta" | "thinking";
   text: string;
   runId?: string;
+  runPhase?: number;
+  model?: string | null;
+  effort?: string | null;
 }
 interface PendingStream {
-  model: string | null;
-  effort?: string | null;
   parts: StreamPart[];
 }
 /** sessionKey -> ordered stream chunks not yet flushed into rows */
@@ -463,6 +464,7 @@ function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
   if (start < 0 || pair.live.some((row, i) => {
     const current = messages[start + i];
     return !current.live || current.observedTurn !== turn || row.observedTurn !== turn ||
+      current.runId !== row.runId || (current.runPhase ?? 0) !== (row.runPhase ?? 0) ||
       current.text !== row.text || current.role !== row.role;
   })) return messages;
   const out = messages.slice();
@@ -479,7 +481,7 @@ function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
 // Starts alone settle the rows without inspecting their sequence numbers.
 const toolPrefixes = new WeakMap<Message[], { settled: number; ordered: number }>();
 
-/** Fold stream parts into the message list in place. omp interleaves the
+/** Fold stream parts into a private copy of the message list. omp interleaves the
  *  thinking and text channels within ONE assistant message (GLM emits
  *  reasoning deltas between text deltas), so each channel must grow a
  *  single row: appending to the last live row OF THAT ROLE — skipping the
@@ -503,28 +505,33 @@ export function applyStreamParts(
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
-    // Scan back over live rows (the other channel) to this channel's row;
-    // stop at the first settled row — everything before it is history.
+    // A sibling can finish, call tools or take a snapshot between two chunks
+    // of the same document. Only a request boundary or our own segment ends it.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
-      if (out[i].live && (observedTurn == null || out[i].observedTurn === observedTurn) &&
-          (part.runId == null || out[i].runId === part.runId)) {
-        if (out[i].role === role) {
-          target = i;
-          break;
-        }
-      } else {
+      const row = out[i];
+      if (row.role === "user") break;
+      if (row.runId && row.runId !== part.runId) continue;
+      if (row.runId !== part.runId || (row.runPhase ?? 0) !== (part.runPhase ?? 0) ||
+          row.observedTurn !== observedTurn || !row.live) break;
+      if (row.role === role) {
+        target = i;
         break;
       }
+      if (row.role !== "thinking" && row.role !== "assistant") break;
     }
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text, ...(part.runId ? { runId: part.runId } : {}) };
+      out[target] = { ...last, text: last.text + part.text };
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
     if (out === messages) out = messages.slice();
+    // Explicit null on a buffered owner means it supplied no selection. A
+    // fallback from a tool/terminal flush might belong to a different run.
+    const rowModel = part.model === undefined ? model : part.model;
+    const rowEffort = part.effort === undefined ? effort : part.effort;
     out.push({
       seq,
       role,
@@ -532,8 +539,10 @@ export function applyStreamParts(
       ts: new Date().toISOString(),
       live: true,
       ...(part.runId ? { runId: part.runId } : {}),
+      ...(part.runPhase != null && { runPhase: part.runPhase }),
       ...(observedTurn != null && { observedTurn }),
-      ...(role === "assistant" ? { model, effort } : {}),
+      ...(role === "assistant" && rowModel && { model: rowModel }),
+      ...(role === "assistant" && rowEffort && { effort: rowEffort }),
     });
   }
   if (out !== base) {
@@ -553,8 +562,7 @@ export function applyPendingStream(
 ): Message[] {
   if (!pending) return session.messages;
   return applyStreamParts(
-    session.messages, pending.parts, pending.model ?? fallbackModel,
-    pending.effort ?? fallbackEffort, session.observedTurn,
+    session.messages, pending.parts, fallbackModel, fallbackEffort, session.observedTurn,
   );
 }
 
@@ -566,11 +574,10 @@ export function settleLiveRows(messages: Message[]): Message[] {
 }
 
 /** Settle only the live rows owned by one run, preserving concurrent/history rows. */
-export function settleLiveRowsForRun(messages: Message[], runId: string): Message[] {
-  if (!messages.some((message) => message.live && message.runId === runId)) return messages;
-  return messages.map((message) =>
-    message.live && message.runId === runId ? { ...message, live: false } : message,
-  );
+export function settleLiveRowsForRun(messages: Message[], runId: string, runPhase = 0): Message[] {
+  const owned = (m: Message) => m.live && m.runId === runId && (m.runPhase ?? 0) === runPhase;
+  if (!messages.some(owned)) return messages;
+  return messages.map(message => owned(message) ? { ...message, live: false } : message);
 }
 
 export function bufferStreamPart(
@@ -580,20 +587,35 @@ export function bufferStreamPart(
   model: string | null,
   effort: string | null = null,
   runId?: string,
+  runPhase?: number,
 ) {
-  const pending = pendingStreams.get(key) ?? { model, effort, parts: [] };
-  if (!pending.model && model) pending.model = model;
-  if (!pending.effort && effort) pending.effort = effort;
+  const pending: PendingStream = pendingStreams.get(key) ?? { parts: [] };
   const last = pending.parts[pending.parts.length - 1];
-  if (last?.kind === kind && last.runId === runId) last.text += text;
-  else pending.parts.push({ kind, text, ...(runId ? { runId } : {}) });
+  if (last?.kind === kind && last.runId === runId && (last.runPhase ?? 0) === (runPhase ?? 0)) {
+    last.text += text;
+    if (model) last.model = model;
+    if (effort) last.effort = effort;
+  } else {
+    pending.parts.push({
+      kind, text,
+      ...(runId && { runId }),
+      ...(runPhase != null && { runPhase }),
+      ...((runId || model) && { model }),
+      ...((runId || effort) && { effort }),
+    });
+  }
   pendingStreams.set(key, pending);
 }
 
-export function updatePendingStreamModel(key: string, model: string) {
+export function updatePendingStreamDisplay(
+  key: string, runId: string, runPhase: number, model?: string | null, effort?: string | null,
+) {
   const pending = pendingStreams.get(key);
-  if (pending) {
-    pending.model = model;
+  if (!pending) return;
+  for (const part of pending.parts) {
+    if (part.runId !== runId || (part.runPhase ?? 0) !== runPhase) continue;
+    if (model) part.model = model;
+    if (effort) part.effort = effort;
   }
 }
 
@@ -608,15 +630,19 @@ export function drainPending(key: string): PendingStream | null {
 }
 
 /** Flush one run's buffered text while leaving concurrent runs queued. */
-export function drainPendingRun(session: SessionState, key: string, runId: string): Message[] {
+export function drainPendingRun(session: SessionState, key: string, runId: string, runPhase = 0): Message[] {
   const pending = pendingStreams.get(key);
   if (!pending) return session.messages;
-  const owned = pending.parts.filter((part) => part.runId === runId);
-  const remaining = pending.parts.filter((part) => part.runId !== runId);
-  if (remaining.length) pendingStreams.set(key, { ...pending, parts: remaining });
+  const owned: StreamPart[] = [];
+  const remaining: StreamPart[] = [];
+  for (const part of pending.parts) {
+    if (part.runId === runId && (part.runPhase ?? 0) === runPhase) owned.push(part);
+    else remaining.push(part);
+  }
+  if (remaining.length) pendingStreams.set(key, { parts: remaining });
   else pendingStreams.delete(key);
   return owned.length
-    ? applyPendingStream(session, { ...pending, parts: owned })
+    ? applyPendingStream(session, { parts: owned })
     : session.messages;
 }
 
@@ -632,17 +658,51 @@ export function migratePendingStream(fromKey: string, toKey: string) {
   pendingStreams.set(
     toKey,
     existing
-      ? { model: existing.model ?? pending.model, parts: [...existing.parts, ...pending.parts] }
+      ? { parts: [...existing.parts, ...pending.parts] }
       : pending,
   );
 }
 
+/** The native per-file join knows call ids and runs. Give it only parents
+ * from the same phase, preserving the most recent prompt boundary. */
+function joinPhasePatches(rows: Message[], tools: ToolMessageInput[], runId?: string, runPhase = 0) {
+  if (!tools.some(tool => tool.text === "apply_patch" && tool.toolCallId?.startsWith("codex:file:"))) return null;
+  const indices: number[] = [];
+  for (let i = rows.length - 1; i >= 0 && rows[i].role !== "user"; i--) {
+    if (rows[i].role === "tool" && matchesToolOwner(rows[i], runId, runPhase)) indices.push(i);
+  }
+  const candidates = indices.reverse().map(i => rows[i]);
+  const joined = joinCodexPatches(candidates, tools, undefined, runId);
+  if (!joined) return null;
+  const messages = rows.slice();
+  indices.forEach((index, i) => { messages[index] = joined.messages[i]; });
+  return { messages, remaining: joined.remaining };
+}
+
 export function applyHistoryReceipts(rows: Message[], receipts: SessionState["historyReceipts"]): Message[] {
   if (!receipts?.size) return rows;
-  rows = joinCodexPatches(rows, [...receipts.values()])?.messages ?? rows;
+  const calls = new Map<string, ToolMessageInput[]>();
+  const filesByPhase = new Map<number, ToolMessageInput[]>();
+  for (const receipt of receipts.values()) {
+    if (!receipt.toolCallId) continue;
+    const candidates = calls.get(receipt.toolCallId) ?? [];
+    candidates.push(receipt);
+    calls.set(receipt.toolCallId, candidates);
+    if (receipt.text !== "apply_patch") continue;
+    const phase = receipt.runPhase ?? 0;
+    const group = filesByPhase.get(phase) ?? [];
+    group.push(receipt);
+    filesByPhase.set(phase, group);
+  }
+  for (const [phase, tools] of filesByPhase) {
+    rows = joinPhasePatches(rows, tools, undefined, phase)?.messages ?? rows;
+  }
   return rows.map(row => {
-    const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
-    if (!receipt || (row.runId && receipt.runId && row.runId !== receipt.runId)) return row;
+    if (row.role !== "tool" || !row.toolCallId) return row;
+    const matches = calls.get(row.toolCallId)?.filter(r => matchesToolOwner(row, r.runId, r.runPhase));
+    // An unowned transcript row cannot disambiguate a reused id across runs.
+    if (matches?.length !== 1) return row;
+    const receipt = matches[0];
     return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
   });
 }
@@ -664,13 +724,14 @@ export function appendToolMessages<T extends BySessionSlice>(
   batch: ToolMessageInput[],
   model: string | null,
   runId?: string,
+  runPhase?: number,
 ) {
   if (batch.length === 0) return;
   const pending = drainPending(key);
   set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
     let messages = applyPendingStream(prev, pending, model);
-    const joined = joinCodexPatches(messages, batch, undefined, runId);
+    const joined = joinPhasePatches(messages, batch, runId, runPhase);
     if (joined) messages = joined.messages;
     const tools = joined?.remaining ?? batch;
     let interactionsIntact = !joined;
@@ -681,13 +742,19 @@ export function appendToolMessages<T extends BySessionSlice>(
     const prefix = toolPrefixes.get(messages);
     const settled = prefix?.settled ?? 0;
     let firstLive: number | undefined;
+    // An identified receipt can arrive while the post-tool answer is already
+    // growing. Legacy anonymous tool events still mark a segment boundary.
+    const toolBoundary = tools.some(tool => !tool.patch || !tool.toolCallId);
     const patches = tools.some((tool) => tool.patch)
-      ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0, runId) : undefined;
+      ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0, runId, runPhase) : undefined;
     // Settle and index in one pass, reusing the private copy made when a
     // pending stream was drained. Starts alone need no lookup tables.
     for (let i = patches?.start ?? settled; i < messages.length; i++) {
       const message = messages[i];
-      if (i >= settled && message.live && runId && message.runId !== runId) {
+      if (i >= settled && message.live && (
+        (runId && message.runId !== runId) || (message.runPhase ?? 0) !== (runPhase ?? 0) ||
+        (!toolBoundary && (message.role === "assistant" || message.role === "thinking"))
+      )) {
         firstLive ??= i;
       } else if (i >= settled && message.live) {
         if (message.role === "question" || message.role === "grant") interactionsIntact = false;
@@ -707,6 +774,7 @@ export function appendToolMessages<T extends BySessionSlice>(
           ts: new Date().toISOString(),
           seq: messages.length ? messages[messages.length - 1].seq + 1 : 1,
           ...(runId ? { runId } : {}),
+          ...(runPhase != null && { runPhase }),
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),
@@ -722,7 +790,8 @@ export function appendToolMessages<T extends BySessionSlice>(
         // A late final receipt can belong to a row outside loaded history.
         if (toolCallId && prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
           receipts ??= new Map(prev.historyReceipts);
-          receipts.set(toolCallId, runId ? { ...tool, runId } : tool);
+          const receiptKey = JSON.stringify([runId, runPhase ?? 0, toolCallId]);
+          receipts.set(receiptKey, runId ? { ...tool, runId, runPhase } : tool);
           // A normal history read fetches at most 100 rows.
           if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
         }
@@ -730,7 +799,8 @@ export function appendToolMessages<T extends BySessionSlice>(
       }
       for (const index of targets) {
         const message = messages[index];
-        if (runId && message.runId && message.runId !== runId) continue;
+        // Only legacy equal-seq expansion can add rows outside the index.
+        if (targets.length > 1 && !matchesToolOwner(message, runId, runPhase)) continue;
         const updated = applyToolPatch(message, tool);
         if (updated === messages[index]) continue;
         writable();

@@ -5,6 +5,9 @@ import { sessionKey } from "./persistence";
 import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
+  drainPendingRun,
+  EMPTY_SESSION,
+  retireRunRoute,
   stoppingRuns,
   noteSessionActivity,
   patchSession,
@@ -33,7 +36,7 @@ import {
   unregisterRunLifecycle,
 } from "./engine-lifecycle";
 import {
-  stampedModel,
+  readRunDisplay,
   applyModelDisplay,
   applyEffortDisplay,
   onLaunch,
@@ -63,6 +66,9 @@ import {
   onWarn,
   onError,
   uncertainOpenCodeResult,
+  beginRunIdentity,
+  hasOtherActiveRun,
+  runDisplayPhase,
   reapOrphanedRuns,
   settleOrphanedRuns,
   dropRunUsage,
@@ -128,6 +134,7 @@ export {
   firstLineTitle, optimisticMeta, upsertSessionMetaInto,
   dropRunUsage, reapOrphanedRuns, settleOrphanedRuns, interruptingRunTerminals,
   patchGrantBySeq, patchQuestionByRequestId, patchQuestionBySeq,
+  beginRunIdentity, runDisplayPhase, hasOtherActiveRun, onWarn, uncertainOpenCodeResult,
 };
 
 // Retain terminal run identities after routing is removed. A delayed retry
@@ -165,7 +172,8 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
   for (const key of drains) {
     const session = deps.get().bySession[key];
-    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain &&
+        !session.codexProviderConflict && !hasOtherActiveRun(key, "")) {
       deps.drainQueue(key);
     }
   }
@@ -199,6 +207,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   if (terminal && !evictedKey && !state.bySession[key]) return;
   noteSessionActivity(key);
   dropRunUsage(event.runId);
+  beginRunIdentity(event.runId, key, true);
   settledRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
@@ -214,11 +223,6 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
           ...(partial && { historyEvicted: true, loading: false, historyReadId: undefined, historyReceipts: undefined }),
           resumedRunId: event.runId,
           settledRunIds: (cur.settledRunIds ?? []).filter((id) => id !== event.runId),
-          messages: cur.messages.map((message) => {
-            if (message.runId !== event.runId) return message;
-            const { runId: _previousRun, ...settledMessage } = message;
-            return settledMessage;
-          }),
         },
       },
     };
@@ -239,15 +243,21 @@ function adoptObservedRun(
   deps: EngineEventDeps,
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
-  if (!runRouting.has(event.runId)) {
+  const newOwner = !runRouting.has(event.runId);
+  beginRunIdentity(event.runId, key);
+  if (newOwner) {
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
+  if (newOwner && cur?.streaming) {
+    patchSession(deps.set, key, { responseCheck: null, turnUsage: null });
+  }
   if (!cur?.streaming) {
     patchSession(deps.set, key, {
       ...(cur ? {} : { historyEvicted: true }),
       ...(event.kind === "turn_resumed" && { resumedRunId: event.runId }),
       streaming: true,
+      interrupted: false,
       observedTurn: ++nextObservedTurn,
       responseCheck: null,
       turnUsage: null,
@@ -267,9 +277,11 @@ function deferEvent(
   isPlanEvent: boolean,
   isCardSettlement: boolean,
 ) {
-  // User Stop has already settled the visible turn. In particular, its
-  // late done/error must not finish or drain a newer send on this key.
+  // Stop owns settlement while the host replies. Its late terminal must
+  // never finish or drain a newer send on the same key.
   if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) {
+    const captured = interruptingRunTerminals.get(event.runId);
+    if (captured && !captured.length && (event.kind === "done" || event.kind === "error")) captured.push(event);
     // The local stop may finish before the server confirms interruption.
     // Keep that diagnostic without settling a replacement turn on the key.
     const key = runRouting.get(event.runId);
@@ -447,8 +459,25 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   }
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
+  if (state.archivedSessionKeys?.[key] && !state.bySession[key]) {
+    // Archiving removes the transcript, not a running lifecycle or Esc.
+    // Retire on the real terminal without reconstructing the closed tab.
+    if (!settled && runRouting.has(event.runId) && (event.kind === "done" || event.kind === "error")) {
+      recordFirstTerminal(event, key, state, deps);
+      drainPendingRun(EMPTY_SESSION, key, event.runId, runDisplayPhase(event.runId));
+      retireRunRoute(event.runId);
+      dropRunUsage(event.runId);
+      dispatchNormalized(event);
+      finishRunLifecycle(event.runId, event.kind === "done" ? "completed" : "failed",
+        typeof event.data === "string" ? event.data : undefined, event.sessionId);
+    }
+    return;
+  }
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
-  if (!settled) recordFirstTerminal(event, key, state, deps);
+  if (!settled && (event.kind === "done" || event.kind === "error")) {
+    beginRunIdentity(event.runId, key);
+    recordFirstTerminal(event, key, state, deps);
+  }
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
     handleTrailingEvent(event, key, deps, state);
@@ -507,6 +536,7 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
       break;
     case "session":
       onSession(event, key, deps);
+      beginRunIdentity(event.runId, runRouting.get(event.runId) ?? key);
       break;
     case "usage":
       onUsage(event, key, deps);
@@ -531,7 +561,7 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
       const reported = typeof event.data === "string" ? event.data.trim() : "";
       if (!reported) break;
       const apply = event.kind === "model" ? applyModelDisplay : applyEffortDisplay;
-      apply(reported, key, deps);
+      apply(reported, key, deps, event.runId);
       break;
     }
     case "launch":
@@ -551,31 +581,40 @@ export function handleEngineEvents(
   events: ChatEngineEvent[],
   deps: EngineEventDeps,
 ) {
-  let toolBatch: { event: ChatEngineEvent; key: string; tools: ToolMessageInput[] } | undefined;
+  let toolBatch: { event: ChatEngineEvent; key: string; phase: number; tools: ToolMessageInput[] } | undefined;
   const flushTools = () => {
     if (!toolBatch) return;
-    const { event, key, tools } = toolBatch;
+    const { event, key, phase, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key), event.runId);
+    appendToolMessages(
+      deps.set,
+      key,
+      tools,
+      readRunDisplay(event.runId)?.model ?? null,
+      event.runId,
+      phase,
+    );
   };
   for (const event of events) {
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
     const isTool = data?.role === "tool" || data?.role === "tool_result";
+    const key = resolveEventKey(event, deps);
+    if (!key) continue;
+    const phase = runDisplayPhase(event.runId);
     if (toolBatch && (
       !isTool ||
       event.runId !== toolBatch.event.runId ||
       event.engine !== toolBatch.event.engine ||
-      event.sessionId !== toolBatch.event.sessionId
+      event.sessionId !== toolBatch.event.sessionId ||
+      phase !== toolBatch.phase
     )) {
       flushTools();
     }
-    const key = resolveEventKey(event, deps);
-    if (!key) continue;
     if (isTool && data) {
       if (retryingKeys.has(key)) clearRetry(key, deps);
-      toolBatch ??= { event, key, tools: [] };
+      toolBatch ??= { event, key, phase, tools: [] };
       toolBatch.tools.push({ ...data, patch: data.patch === true });
     } else {
       dispatchEvent(event, key, deps);

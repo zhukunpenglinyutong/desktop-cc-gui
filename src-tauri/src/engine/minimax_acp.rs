@@ -13,8 +13,8 @@
 //! - `session/prompt` streams `session/update` notifications
 //!   (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 //!   `tool_call_update`, `usage_update` {used, size}) and resolves
-//!   `{stopReason}` with no `_meta` — end-of-turn usage comes from
-//!   `usage_update`, not the prompt result.
+//!   `{stopReason}` with no `_meta`. The shared ACP driver reports occupancy
+//!   from `usage_update` and handles versions that also return a bill.
 //! - `promptCapabilities.image` is false: images travel as absolute paths
 //!   inside the text block for the agent's own file tools.
 //! - Interactive permission asks are standard ACP
@@ -22,7 +22,7 @@
 //!   parks them as question cards and `answer_question` releases them
 //!   through the registry-held stdin, exactly like grok's ask channel.
 
-use super::acp_turn::Handshake;
+use super::acp_turn::{Handshake, MAX_SAFE_TOKENS};
 use super::qoder_session::{
     initialize_params, jsonrpc_id_key, jsonrpc_result_response, spawn_piped_acp, teardown,
     AcpProcess, JSONRPC_INVALID_PARAMS, JSONRPC_METHOD_NOT_FOUND,
@@ -74,41 +74,28 @@ pub(super) fn prompt_blocks(text: &str, images: &[String], workspace: &Path) -> 
     vec![json!({ "type": "text", "text": prompt })]
 }
 
-pub(super) fn usage_update(params: &Value) -> Option<Value> {
-    let update = &params["update"];
-    if update["sessionUpdate"] != "usage_update" {
-        return None;
-    }
-    let size = update["size"].as_u64()?;
-    Some(json!({
-        "model_context_window": size,
-        "context_usage": {"input_tokens": update["used"].as_u64()?, "model_context_window": size}
-    }))
-}
-
-/// Only the ACP update knows how much context is still occupied.
-pub(super) fn prompt_usage_with_context(result: &Value, update: Option<&Value>) -> Option<Value> {
-    let mut usage = prompt_usage(result)?;
-    if let Some(context) = update.and_then(|u| u.get("context_usage")) {
-        usage["context_usage"] = context.clone();
-        usage["model_context_window"] = context["model_context_window"].clone();
-    }
-    Some(usage)
-}
-
 /// The prompt result's `_meta` token totals, projected onto the names the
 /// frontend's usage parser reads (same convention as grok).
 pub(super) fn prompt_usage(result: &Value) -> Option<Value> {
     let meta = result.get("_meta").filter(|meta| meta.is_object())?;
     let mut usage = super::minimax::normalize_exec_usage(Some(meta))?;
+    let counters = usage.as_object_mut()?;
+    counters.retain(|_, value| value.as_u64().is_some_and(|n| n <= MAX_SAFE_TOKENS));
+    if counters.is_empty() {
+        return None;
+    }
     if let (None, Some(input), Some(output)) = (
-        usage.get("totalTokens"), usage["inputTokens"].as_u64(), usage["outputTokens"].as_u64(),
+        usage.get("totalTokens"),
+        usage["inputTokens"].as_u64(),
+        usage["outputTokens"].as_u64(),
     ) {
         let mut total = input.checked_add(output)?;
         for name in ["cacheRead", "cacheWrite"] {
             total = total.checked_add(usage[name].as_u64().unwrap_or(0))?;
         }
-        usage["totalTokens"] = json!(total);
+        if total <= MAX_SAFE_TOKENS {
+            usage["totalTokens"] = json!(total);
+        }
     }
     Some(usage)
 }

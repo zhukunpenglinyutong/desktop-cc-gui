@@ -26,18 +26,42 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 const inputKeys = ["input_tokens", "input", "inputTokens"];
 const outputKeys = ["output_tokens", "output", "outputTokens"];
 const readKeys = ["cache_read_input_tokens", "cache_read", "cacheRead", "cached_input_tokens", "cacheReadTokens"];
+const writeKeys = ["cache_creation_input_tokens", "cacheWrite", "cache_write_input_tokens", "cacheWriteTokens"];
 
-function reportedCounter(usage: unknown, keys: string[]): boolean {
+function usageCounters(usage: unknown) {
   const raw = asRecord(usage);
   const info = asRecord(raw?.info) ?? raw;
-  const counters = asRecord(info?.last_token_usage) ?? info;
+  return asRecord(info?.last_token_usage) ?? info;
+}
+
+function reportedCounter(usage: unknown, keys: string[]): boolean {
+  const counters = usageCounters(usage);
   return !!counters && reportedNumber(counters, keys).present;
 }
 
-/** Zero is evidence. Missing and invalid counters are not. */
-export const hasReportedCacheRead = (usage: unknown) => reportedCounter(usage, readKeys);
+/** Zero is evidence. Missing and invalid counters are not. A read alone is
+ * still a count, but cannot establish the percentage without input. */
+export function hasReportedCacheRead(usage: unknown): boolean {
+  const counters = usageCounters(usage);
+  if (!counters) return false;
+  const read = reportedNumber(counters, readKeys);
+  if (!read.present) return false;
+  const input = reportedNumber(counters, inputKeys);
+  if (!input.present) return true;
+  const write = reportedNumber(counters, writeKeys).value;
+  return cacheInsideInput(counters)
+    ? read.value + write <= input.value
+    : Number.isSafeInteger(input.value + read.value + write);
+}
+
 export const hasReportedInput = (usage: unknown) => reportedCounter(usage, inputKeys);
 export const hasReportedOutput = (usage: unknown) => reportedCounter(usage, outputKeys);
+
+/** Check the original inclusive input before normalization can make an
+ * impossible Codex read look like a fully cached prompt. */
+export function hasConsistentCacheRead(usage: unknown): boolean {
+  return hasReportedInput(usage) && hasReportedCacheRead(usage);
+}
 
 function reportedNumber(
   u: Record<string, unknown>,
@@ -59,7 +83,7 @@ function reportedWindow(...sources: Array<Record<string, unknown> | null>): numb
       const match = typeof raw === "string" ? raw.trim().match(/^(\d+(?:\.\d+)?)\s*([kKmM]?)$/) : null;
       const n = typeof raw === "number" ? raw : match
         ? Number(match[1]) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] ?? 1) : 0;
-      if (Number.isFinite(n) && n > 0) return n;
+      if (Number.isSafeInteger(n) && n > 0) return n;
     }
   }
   return undefined;
@@ -84,13 +108,10 @@ function cacheInsideInput(u: Record<string, unknown>): boolean {
  * keys for pi/omp) into one token breakdown. Returns null when no counter was
  * reported at all, while preserving explicit all-zero reports. */
 export function parseUsage(usage: unknown): ParsedUsage | null {
-  const raw = asRecord(usage);
-  if (!raw) return null;
   // Codex token_count info: occupancy is last_token_usage; the sibling
   // total_token_usage is session-billed cumulative and must not fill the bar.
-  const info = asRecord(raw.info) ?? raw;
-  const nested = asRecord(info.last_token_usage);
-  const u = nested ?? info;
+  const u = usageCounters(usage);
+  if (!u) return null;
   // DSH 的 TokenUsage 是 camelCase（inputTokens/outputTokens/cacheReadTokens/
   // cacheWriteTokens），语义与 claude 一样「互不重叠」：inputTokens 只算未命缓存
   // 的输入，缓存另计。缺这几个别名时四桶全为 0——只剩 totalTokens 撑起一个总量，
@@ -104,18 +125,17 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // cache_write_input_tokens): without them a codex report's cache hits land
   // in the ledger as zero.
   const cacheReadReport = reportedNumber(u, readKeys);
-  const cacheWriteReport = reportedNumber(u, [
-    "cache_creation_input_tokens",
-    "cacheWrite",
-    "cache_write_input_tokens",
-    "cacheWriteTokens",
-  ]);
-  const cacheRead = cacheReadReport.value;
-  const cacheWrite = cacheWriteReport.value;
+  const cacheWriteReport = reportedNumber(u, writeKeys);
+  const inclusive = cacheInsideInput(u);
+  // Preserve a known prompt total even when its reported split is impossible.
+  const contradictory = inclusive && inputReport.present &&
+    cacheReadReport.value + cacheWriteReport.value > reportedInput;
+  const cacheRead = contradictory ? 0 : cacheReadReport.value;
+  const cacheWrite = contradictory ? 0 : cacheWriteReport.value;
   // Fold codex's cache counters out of its input so the four parts never
   // overlap. Adding them on top inflated every total by the whole cache
   // volume (a cache-heavy codex turn counted ~3x its real prompt).
-  const input = cacheInsideInput(u)
+  const input = inclusive
     ? Math.max(0, reportedInput - cacheRead - cacheWrite)
     : reportedInput;
   const totalReport = reportedNumber(u, ["total_tokens", "totalTokens"]);
@@ -134,7 +154,7 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
     cacheRead,
     cacheWrite,
     total,
-    contextWindow: reportedContextWindow(raw),
+    contextWindow: reportedContextWindow(usage),
   };
 }
 

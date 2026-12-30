@@ -1,4 +1,5 @@
 import { historyOccupancy, parseUsage } from "../usage";
+import { isVisibleAssistantReply } from "../visible-reply";
 import { modelDisplayName } from "../model-display-name";
 import { dropComposerState } from "./attachments";
 import { historyRoute, matchesHistorySource, sourceConflict } from "./session-utils";
@@ -79,21 +80,34 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
  * same positions with matching billing. Never infer a speed from wall time. */
 function retainMeasuredSpans(history: Message[], prior: Message[]): Message[] {
   if (!prior.some(row => row.generationMs != null)) return history;
-  const bySeq = new Map(prior.map(row => [row.seq, row]));
+  // A duplicated ordinal on either side cannot identify a unique pair.
+  const bySeq = new Map<number, Message>();
+  const ambiguous = new Set<number>();
+  for (const row of prior) {
+    if (bySeq.has(row.seq)) ambiguous.add(row.seq);
+    bySeq.set(row.seq, row);
+  }
+  const seen = new Set<number>();
+  for (const row of history) {
+    if (seen.has(row.seq)) ambiguous.add(row.seq);
+    seen.add(row.seq);
+  }
   let samePrompt = false;
   return history.map(row => {
-    const old = bySeq.get(row.seq);
+    const old = ambiguous.has(row.seq) ? undefined : bySeq.get(row.seq);
     if (row.role === "user") samePrompt = !!old && matchesTranscriptRow(row, old);
     else if (!old || !matchesTranscriptRow(row, old)) samePrompt = false;
-    if (!samePrompt || row.role !== "assistant" || !old || old.live ||
-        old.generationMs == null || old.generationOutputTokens == null ||
-        row.generationMs != null) return row;
+    if (!samePrompt || !isVisibleAssistantReply(row) || !old || old.live ||
+        old.generationMs == null || !Number.isFinite(old.generationMs) || old.generationMs <= 0 ||
+        old.generationOutputTokens == null || old.generationOutputTokens <= 0 ||
+        row.generationMs != null || row.generationOutputTokens != null ||
+        (row.runId != null && (row.runId !== old.runId || (row.runPhase ?? 0) !== (old.runPhase ?? 0)))) return row;
     // The native transcript may omit the launch provider. Two different
     // qualified ids still identify different models, even with the same slug.
     if (row.model && old.model && row.model !== old.model && row.model !== modelDisplayName(old.model)) return row;
     const saved = parseUsage(row.usage);
     const measured = parseUsage(old.usage);
-    if (!saved || !measured || saved.output !== old.generationOutputTokens ||
+    if (!saved || !measured || saved.output !== old.generationOutputTokens || measured.output !== saved.output ||
         saved.total !== measured.total || saved.input !== measured.input ||
         saved.cacheRead !== measured.cacheRead || saved.cacheWrite !== measured.cacheWrite) return row;
     const restored = { ...row, generationMs: old.generationMs, generationOutputTokens: old.generationOutputTokens };
@@ -405,7 +419,8 @@ export class SessionHistory {
         nextBefore: page.nextBefore,
         loading: false,
         // A late snapshot must not replace a newer live error or usage report.
-        usage: current.usage !== (existing?.usage ?? null)
+        usage: current.usage !== (existing?.usage ?? null) ||
+          current.settledRunIds !== existing?.settledRunIds
           ? current.usage
           : historyOccupancy(page.messages, page.latestUsage, current.usage),
       });
@@ -427,7 +442,7 @@ export class SessionHistory {
     const current = get().bySession[key];
     return current && current.historyReloadId === snapshot.historyReloadId && !get().archivedSessionKeys[key] &&
       !get().streamingByKey[key] && !current.streaming &&
-      current.messages === snapshot.messages &&
+      current.historySource === snapshot.historySource && current.messages === snapshot.messages &&
       current.settledRunIds === snapshot.settledRunIds;
   }
 

@@ -7,22 +7,42 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
     // Local slash commands span several user lines. `Fn` extractors can't
     // capture `&mut`, so the window lives in a Cell across calls.
     let local_command = std::cell::Cell::new(false);
+    let scope = std::cell::Cell::new(0);
     Box::new(move |value| {
         // The compaction summary is a `user` line the CLI labels with its
         // own marker; the model only writes the body (issue #1603). Tag it
         // before the local-command window runs: a summary that follows a
         // local command must not be swallowed as CLI chrome, and it is
         // host bookkeeping rather than a user prompt.
-        if is_claude_compact_summary(value) {
-            return claude_compact_summary_rows(value, images);
+        let mut rows = if is_claude_compact_summary(value) {
+            claude_compact_summary_rows(value, images)
+        } else {
+            let mut open = local_command.get();
+            let drop_line = claude_drop_local_command(value, &mut open);
+            local_command.set(open);
+            if drop_line {
+                return Vec::new();
+            }
+            // Claude delivers tool receipts as user records in the same
+            // request. A document-only prompt, however, opens a new one.
+            if type_str(value) == "user"
+                && value["isMeta"] != true
+                && value["message"].is_object()
+                && !value["message"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| {
+                        !blocks.is_empty()
+                            && blocks.iter().all(|block| type_str(block) == "tool_result")
+                    })
+            {
+                scope.set(scope.get() + 1);
+            }
+            claude_rows(value, images, true)
+        };
+        for row in &mut rows {
+            row.request_scope = scope.get();
         }
-        let mut open = local_command.get();
-        let drop_line = claude_drop_local_command(value, &mut open);
-        local_command.set(open);
-        if drop_line {
-            return Vec::new();
-        }
-        extract_claude_line(value, images)
+        rows
     })
 }
 
@@ -121,14 +141,20 @@ pub(super) fn tool_result(block: &Value, ts: Option<String>) -> LineRow {
 }
 
 pub(super) fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows {
+    // Qoder shares the block decoder, but its usage belongs to each
+    // original text row. Only the Claude session adapter folds responses.
+    claude_rows(value, images, false)
+}
+
+fn claude_rows(value: &Value, images: ImageMode, fold_responses: bool) -> LineRows {
     let line_type = type_str(value);
     if line_type == "system" {
         if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
             let post_tokens = value
                 .get("compactMetadata")
                 .and_then(|m| m.get("postTokens").or_else(|| m.get("post_tokens")))
-                .and_then(Value::as_i64);
-            if let Some(tokens) = post_tokens.filter(|tokens| *tokens >= 0) {
+                .and_then(super::usage_counter);
+            if let Some(tokens) = post_tokens {
                 let ts = ts_string(value, &["timestamp"]);
                 let usage = serde_json::json!({
                     "input_tokens": tokens,
@@ -164,7 +190,7 @@ pub(super) fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows 
     // Each text row inherits the turn's metadata. Images stay on its last
     // segment, even when a thinking/tool block interrupts the text.
     let text_row = |text, images: RowImages| LineRow {
-        usage: message.get("usage").cloned(),
+        usage: message.get("usage").filter(|_| !fold_responses).cloned(),
         model: message["model"].as_str().map(str::to_owned),
         effort: value
             .get("effort")
@@ -211,6 +237,12 @@ pub(super) fn extract_claude_line(value: &Value, images: ImageMode) -> LineRows 
         out.push(text_row(text, collected));
     } else if !collected.is_empty() {
         out.push(collected.into_row(role, String::new(), ts));
+    }
+    if fold_responses && role == "assistant" {
+        let id = message["id"]
+            .as_str()
+            .or_else(|| value["requestId"].as_str());
+        super::append_response_usage(&mut out, id, message);
     }
     out
 }

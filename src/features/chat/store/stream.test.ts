@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { Message } from "@/lib/ipc";
+import { buildRows } from "../components/timeline-rows";
 import {
   appendToolMessages, applyStreamParts, settleLiveRows, settleLiveRowsForRun, EMPTY_SESSION, type BySessionSlice,
-  setSessionFlag, moveSessionFlag, bufferStreamPart, drainPendingRun,
+  setSessionFlag, moveSessionFlag, bufferStreamPart, drainPendingRun, flushPendingStreams, migratePendingStream,
+  applyHistoryReceipts,
 } from "./stream";
 
 describe("session flags", () => {
@@ -26,8 +28,123 @@ function harness() {
   return {
     set,
     messages: () => state.bySession.k.messages,
+    receipts: () => state.bySession.k.historyReceipts,
   };
 }
+
+describe("interleaved owners", () => {
+  it.each([true, false])("keeps one Markdown reply per run (separate flushes: %s)", separate => {
+    const h = harness();
+    bufferStreamPart("k", "delta", "**你好", "model A", "low", "A");
+    if (separate) flushPendingStreams(h.set);
+    bufferStreamPart("k", "delta", "answer B", "model B", "high", "B");
+    if (separate) flushPendingStreams(h.set);
+    const before = h.messages();
+    bufferStreamPart("k", "delta", "🙂**", "model A", "low", "A");
+    flushPendingStreams(h.set);
+    expect(h.messages()).toMatchObject([
+      { seq: 1, text: "**你好🙂**", model: "model A", effort: "low", runId: "A" },
+      { seq: 2, text: "answer B", model: "model B", effort: "high", runId: "B" },
+    ]);
+    expect(buildRows(h.messages())).toMatchObject([
+      { kind: "msg", turnFinal: true }, { kind: "msg", turnFinal: true },
+    ]);
+    if (separate) {
+      expect(before[0].text).toBe("**你好");
+      expect(h.messages()[1]).toBe(before[1]);
+    }
+  });
+
+  it("crosses a sibling's tool and a late receipt, but splits at an owned tool start", () => {
+    const h = harness();
+    bufferStreamPart("k", "delta", "one", null, null, "A");
+    appendToolMessages(h.set, "k", [{ text: "Read" }], "B", "B");
+    bufferStreamPart("k", "delta", " two", null, null, "A");
+    appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "a" }], null, "A");
+    bufferStreamPart("k", "delta", "three", null, null, "A");
+    appendToolMessages(h.set, "k", [{ text: "Read", toolCallId: "a", patch: true, result: "ok" }], null, "A");
+    bufferStreamPart("k", "delta", " four", null, null, "A");
+    flushPendingStreams(h.set);
+    expect(h.messages()).toMatchObject([
+      { seq: 1, text: "one two", live: false }, { seq: 2, runId: "B" },
+      { seq: 3, runId: "A", result: "ok" }, { seq: 4, text: "three four", live: true },
+    ]);
+    expect(h.messages()[0].model).toBeUndefined();
+  });
+
+  it("retains phase and selection across coalescing, key adoption, draining and settlement", () => {
+    bufferStreamPart("k", "delta", "old", "first", "low", "A");
+    bufferStreamPart("draft", "delta", "new", "second", "high", "A", 1);
+    bufferStreamPart("draft", "delta", "!", "second", "high", "A", 1);
+    migratePendingStream("draft", "k");
+    const old = drainPendingRun(EMPTY_SESSION, "k", "A", 0);
+    const both = drainPendingRun({ ...EMPTY_SESSION, messages: old }, "k", "A", 1);
+    expect(old).toHaveLength(1);
+    const settled = settleLiveRowsForRun(both, "A", 1);
+    expect(settled[0]).toBe(old[0]);
+    expect(settled).toMatchObject([
+      { text: "old", live: true, model: "first", effort: "low" },
+      { text: "new!", live: false, model: "second", effort: "high", runPhase: 1 },
+    ]);
+  });
+
+  it("matches repeated tool ids and names only in the reporting phase, including history receipts", () => {
+    const h = harness();
+    const tool = { text: "Read", toolCallId: "same" };
+    appendToolMessages(h.set, "k", [tool], null, "A");
+    const first = h.messages()[0];
+    appendToolMessages(h.set, "k", [{ ...tool, patch: true, result: "late" }], null, "A", 1);
+    appendToolMessages(h.set, "k", [tool], null, "A", 1);
+    appendToolMessages(h.set, "k", [{ text: "Read", patch: true, args: { n: 1 } }], null, "A", 1);
+    appendToolMessages(h.set, "k", [{ ...tool, patch: true, result: "second" }], null, "A", 1);
+    expect(h.messages()[0]).toBe(first);
+    expect(h.messages()[1]).toMatchObject({ runPhase: 1, args: { n: 1 }, result: "second" });
+    const receipt = { ...tool, runId: "A", runPhase: 1, result: "replayed" };
+    const rows = applyHistoryReceipts(h.messages(), new Map([["same", receipt]]));
+    expect(rows[0]).toBe(first);
+    expect(rows[1].result).toBe("replayed");
+  });
+
+  it("does not join a resumed per-file receipt to the prior phase's Codex patch", () => {
+    const h = harness();
+    const parent = { text: "apply_patch", toolCallId: "change" };
+    const child = { ...parent, toolCallId: "codex:file:change:0" };
+    appendToolMessages(h.set, "k", [parent], null, "A");
+    const previous = h.messages()[0];
+    appendToolMessages(h.set, "k", [child], null, "A", 1);
+    const result = { status: "completed", details: { path: "resumed.md" } };
+    appendToolMessages(h.set, "k", [{ ...child, patch: true, result }], null, "A", 1);
+    expect(h.messages()[0]).toBe(previous);
+    expect(h.messages()[1]).toMatchObject({ runId: "A", runPhase: 1, result });
+  });
+
+  it("keeps receipts for reused ids while a history page is in flight", () => {
+    const h = harness();
+    h.set(() => ({ bySession: { k: { ...EMPTY_SESSION, loading: true, historyReadId: 1 } } }));
+    for (const [runId, phase] of [["A", 0], ["B", 0], ["A", 1]] as const) {
+      appendToolMessages(h.set, "k", [{
+        text: "Read", toolCallId: "call", patch: true, result: `${runId}-${phase}`,
+      }], null, runId, phase);
+    }
+    const row = { role: "tool", text: "Read", toolCallId: "call", ts: null };
+    const history = applyHistoryReceipts([
+      { ...row, seq: 1, runId: "A" }, { ...row, seq: 2, runId: "B" },
+      { ...row, seq: 3, runId: "A", runPhase: 1 }, { ...row, seq: 4 },
+    ], h.receipts());
+    expect(history.map(r => r.result)).toEqual(["A-0", "B-0", "A-1", undefined]);
+  });
+
+  it("respects an owned role change and a new user request even with stale live flags", () => {
+    const chunk = { kind: "delta" as const, runId: "A", text: "next" };
+    const first = applyStreamParts([], [chunk], null)[0];
+    for (const boundary of [{ role: "user" }, { role: "question", runId: "A" }]) {
+      const middle = { ...boundary, seq: 2, text: "question", ts: null, live: true };
+      const result = applyStreamParts([first, middle], [chunk], null);
+      expect(result[0]).toBe(first);
+      expect(result[2]).toMatchObject({ seq: 3, text: "next", runId: "A" });
+    }
+  });
+});
 
 describe("single tool events across flushes", () => {
   it("flushes and settles only a stopped run while another run remains buffered", () => {

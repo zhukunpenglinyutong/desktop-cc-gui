@@ -58,6 +58,19 @@ describe("a settled turn re-reads the live occupancy from session history", () =
     handleEngineEvents([ev("new-report", 2, {})], deps());
   });
 
+  it("skips the history refresh for an older done-only writer after the newer writer settles", () => {
+    const refresh = vi.fn(async () => {});
+    const older = ev("older-delayed", 1, null);
+    handleEngineEvents([
+      { ...older, kind: "delta", data: "first" },
+      ev("newer-delayed", 1, { usage: TURN_SUM }),
+      ev(older.runId, 2, { usage: { output_tokens: 10 } }),
+    ], deps(refresh));
+    vi.advanceTimersByTime(400);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY].usage).toEqual(TURN_SUM);
+  });
+
   it("re-reads the latest usage snapshot once a claude turn settles", () => {
     const refresh = vi.fn(async () => {});
 

@@ -1,4 +1,8 @@
-use super::{valid_context_window, CodexUsageKey, type_str, LineRow, LineRows, Turn, Value, COMPACT_SUMMARY_ROLE};
+use super::super::{codex::response_usage, merge_reading, usage_counter, MAX_SAFE_COUNTER};
+use super::{
+    type_str, valid_context_window, CodexUsageKey, LineRow, LineRows, Turn, Value,
+    COMPACT_SUMMARY_ROLE,
+};
 
 /// A record and its adjacent token_count snapshots describe one response.
 /// Keep the record even without counters: some rollouts supply those only in
@@ -8,6 +12,7 @@ enum UsageRecord {
     Current {
         key: CodexUsageKey,
         usage: Option<Value>,
+        counted: bool,
     },
 }
 
@@ -24,6 +29,12 @@ pub(super) struct Compaction {
     pending: Option<LineRow>,
     summary_response_id: Option<String>,
     record: Option<UsageRecord>,
+    /// The cumulative high-water mark survives request boundaries. Only
+    /// the request-local steps are ever forwarded to the billing fold.
+    baseline: Option<(usize, u64)>,
+    last_response_total: Option<u64>,
+    reestimated: bool,
+    has_reading: bool,
 }
 
 impl Compaction {
@@ -41,15 +52,17 @@ impl Compaction {
             ""
         };
         if event == "token_count" {
-            self.observe_count(payload, rows.pop().and_then(|row| row.usage));
-            return Vec::new();
+            return self.observe_count(payload, rows.pop().and_then(|row| row.usage));
         }
 
         // Finish the preceding response before advancing the task, emitting a
         // marker or flushing a deferred assistant (including the EOF sentinel).
+        let had_reading = self.has_reading;
         let previous_usage = self.finish_record();
         if kind == "compacted" && payload.is_object() {
-            return self.marker(value, previous_usage);
+            self.has_reading = false;
+            self.baseline = None;
+            return self.marker(value, previous_usage, had_reading);
         }
         if kind == "token_usage_record" {
             let id = record_id(&payload["response_id"]);
@@ -60,9 +73,8 @@ impl Compaction {
                     key: id.as_ref().map_or(CodexUsageKey::Ambiguous, |id| {
                         CodexUsageKey::Response(id.clone())
                     }),
-                    usage: payload.get("usage")
-                        .filter(|u| crate::engine::codex_usage::has_response_counters(u))
-                        .cloned(),
+                    usage: response_usage(&payload["usage"]),
+                    counted: false,
                 }
             });
             // Only an adjacent, same-turn record can confirm a local summary.
@@ -80,14 +92,21 @@ impl Compaction {
         // record opens the next request.
         let previous = self.pending.take();
         self.summary_response_id = None;
+        let old_scope = self.request_scope;
         self.advance_request(kind, event, payload);
+        if self.request_scope != old_scope {
+            self.has_reading = false;
+        }
         for row in &mut rows {
             row.request_scope = self.request_scope;
         }
         if kind == "response_item" && turn == Turn::Native {
             self.observe_message(payload, &mut rows);
         }
-        if let Some(row) = previous.or(previous_usage) {
+        if let Some(row) = previous_usage {
+            rows.insert(0, row);
+        }
+        if let Some(row) = previous {
             rows.insert(0, row);
         }
         rows
@@ -100,36 +119,151 @@ impl Compaction {
             .is_some_and(|(a, b)| a != b)
     }
 
-    fn observe_count(&mut self, payload: &Value, last: Option<Value>) {
-        if self.foreign_turn(payload) {
-            return;
+    fn observe_count(&mut self, payload: &Value, last: Option<Value>) -> LineRows {
+        let info = &payload["info"];
+        if self.foreign_turn(payload) || self.foreign_turn(info) {
+            return Vec::new();
         }
-        if matches!(self.record, Some(UsageRecord::Foreign)) && payload["turn_id"].is_string() {
-            // An explicitly current count cannot be the foreign record's echo.
+        let current_turn = self.turn_id.as_deref().is_some_and(|id| {
+            payload["turn_id"]
+                .as_str()
+                .or_else(|| info["turn_id"].as_str())
+                == Some(id)
+        });
+        if matches!(self.record, Some(UsageRecord::Foreign)) {
+            if !current_turn {
+                return Vec::new();
+            }
             self.record = None;
         }
-        let record = self.record.get_or_insert(UsageRecord::Current {
-            key: CodexUsageKey::Snapshot,
-            usage: None,
+        let id = record_id(&payload["response_id"]).or_else(|| record_id(&info["response_id"]));
+        let adjacent = matches!(
+            &self.record,
+            Some(UsageRecord::Current {
+                key: CodexUsageKey::Response(_),
+                counted: false,
+                ..
+            })
+        );
+        let cumulative = cumulative_total(&info["total_token_usage"]);
+        let same_baseline = cumulative.is_some_and(|total| {
+            self.baseline == Some((self.request_scope, total))
         });
-        let UsageRecord::Current { usage, .. } = record else {
-            return;
+        let mut independent = false;
+        if let (Some((scope, previous)), Some(total)) = (self.baseline, cumulative) {
+            // Anonymous rollback is an old snapshot. Equal baselines in a
+            // new request are replays too. A matching turn or a new record
+            // can independently establish a real counter reset.
+            if (total < previous || (total == previous && scope != self.request_scope))
+                && !current_turn
+                && !adjacent
+                && id.is_none()
+            {
+                return Vec::new();
+            }
+            independent = scope == self.request_scope
+                && !adjacent
+                && (total < previous
+                    || (total > previous
+                        && last.as_ref().and_then(|u| u["total_tokens"].as_u64())
+                            == Some(total - previous)));
+        }
+        if let Some(total) = cumulative {
+            self.baseline = Some((self.request_scope, total));
+        }
+        let Some(mut reading) = last else {
+            // An empty count can refine capacity without replacing a step
+            // or breaking the adjacency of a local summary.
+            let Some(window) = valid_context_window(info) else {
+                return Vec::new();
+            };
+            if let Some(UsageRecord::Current {
+                usage: Some(usage), ..
+            }) = &mut self.record
+            {
+                usage["model_context_window"] = window;
+                return Vec::new();
+            }
+            return vec![LineRow {
+                request_scope: self.request_scope,
+                usage: Some(serde_json::json!({"model_context_window": window})),
+                ..LineRow::new("__window__", String::new(), None)
+            }];
         };
-        // The extracted row contains only last_token_usage. A cumulative-only
-        // report can still tell us the window for the preceding response.
-        let window = valid_context_window(&payload["info"])
-            .or_else(|| usage.as_ref().and_then(valid_context_window));
-        if last.is_some() {
-            *usage = last;
+
+        // Codex can re-estimate the prompt between responses without
+        // advancing cumulative billing. Keep that estimate separate, even
+        // across intervening events or a replay of the billed response.
+        let total = reading["total_tokens"].as_u64();
+        if same_baseline && !adjacent && id.is_none() {
+            if self.reestimated && total == self.last_response_total {
+                return Vec::new();
+            }
+            if self.last_response_total.is_some()
+                && total != self.last_response_total
+                && total.is_some()
+                && reading["input_tokens"].as_u64() == total
+                && reading["output_tokens"].as_u64().unwrap_or(0) == 0
+            {
+                self.reestimated = true;
+                let report = self.finish_record();
+                let mut rows = Vec::new();
+                rows.extend(self.pending.take());
+                rows.extend(report);
+                self.summary_response_id = None;
+                rows.push(LineRow {
+                    request_scope: self.request_scope,
+                    occupancy_only: true,
+                    usage: Some(reading),
+                    ..LineRow::new("__usage__", String::new(), None)
+                });
+                return rows;
+            }
         }
-        if let (Some(window), Some(reading)) = (window, usage) {
-            reading["model_context_window"] = window;
+        self.reestimated = false;
+        self.last_response_total = total;
+
+        let explicit = id.map(CodexUsageKey::Response);
+        let split = match &self.record {
+            Some(UsageRecord::Current { key, counted, .. }) => {
+                explicit.as_ref().is_some_and(|id| id != key)
+                    || (*counted && (independent || cumulative.is_none()))
+            }
+            _ => false,
+        };
+        let mut rows = Vec::new();
+        if split {
+            let report = self.finish_record();
+            rows.extend(self.pending.take());
+            rows.extend(report);
+            self.summary_response_id = None;
         }
+        let record = self.record.get_or_insert_with(|| UsageRecord::Current {
+            key: explicit.unwrap_or(if independent {
+                CodexUsageKey::NewStep
+            } else {
+                CodexUsageKey::Snapshot
+            }),
+            usage: None,
+            counted: false,
+        });
+        if let UsageRecord::Current { key, usage, counted } = record {
+            if same_baseline && !*counted {
+                if let CodexUsageKey::Response(id) = key {
+                    *key = CodexUsageKey::NamedSnapshot(std::mem::take(id));
+                }
+            }
+            if let Some(previous) = usage {
+                merge_reading(previous, &mut reading);
+            }
+            *usage = Some(reading);
+            *counted = true;
+        }
+        rows
     }
 
     fn finish_record(&mut self) -> Option<LineRow> {
-        let UsageRecord::Current { key, usage } = self.record.take()?
-        else {
+        let UsageRecord::Current { key, usage, .. } = self.record.take()? else {
             return None;
         };
         // An identified but unmeasured response still has a place in the
@@ -137,6 +271,7 @@ impl Compaction {
         if usage.is_none() && key == CodexUsageKey::Snapshot {
             return None;
         }
+        self.has_reading |= usage.is_some();
         if let Some(pending) = &mut self.pending {
             pending.usage = usage;
             pending.codex_usage_key = Some(key);
@@ -193,7 +328,7 @@ impl Compaction {
     /// Only collapse a response positively paired by the CLI. The CLI's
     /// wrapper text can change, but the summary itself must match exactly.
     /// Missing or contradictory evidence leaves the original answer intact.
-    fn marker(&mut self, value: &Value, report: Option<LineRow>) -> LineRows {
+    fn marker(&mut self, value: &Value, report: Option<LineRow>, had_reading: bool) -> LineRows {
         let payload = &value["payload"];
         let message = payload["message"].as_str().unwrap_or_default();
         let ts = value["timestamp"].as_str().map(str::to_owned);
@@ -234,11 +369,13 @@ impl Compaction {
         if let Some(reading) = report {
             // A remote compaction can follow a real answer in the same task.
             // Its own identified reading belongs on the marker, not the answer.
-            if marker.confirmed_compact
-                && matches!(
-                    &reading.codex_usage_key,
-                    Some(CodexUsageKey::Response(id)) if Some(id.as_str()) == compact_id
-                )
+            if (compact_id.is_none() && consistent && had_reading)
+                || (marker.confirmed_compact
+                    && matches!(
+                        &reading.codex_usage_key,
+                    Some(CodexUsageKey::Response(id) | CodexUsageKey::NamedSnapshot(id))
+                        if Some(id.as_str()) == compact_id
+                    ))
             {
                 marker.usage = reading.usage;
                 marker.codex_usage_key = Some(CodexUsageKey::Snapshot);
@@ -249,6 +386,14 @@ impl Compaction {
         rows.push(marker);
         rows
     }
+}
+
+fn cumulative_total(usage: &Value) -> Option<u64> {
+    usage_counter(&usage["total_tokens"]).or_else(|| {
+        let total =
+            usage_counter(&usage["input_tokens"])? + usage_counter(&usage["output_tokens"])?;
+        (total <= MAX_SAFE_COUNTER).then_some(total)
+    })
 }
 
 fn record_id(value: &Value) -> Option<String> {

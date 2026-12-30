@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  hasConsistentCacheRead,
   hasReportedCacheRead,
   hasReportedInput,
   hasReportedOutput,
@@ -11,6 +12,19 @@ import {
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
+  it("validates raw inclusive cache evidence before splitting input into buckets", () => {
+    const counters = { input_tokens: 0, cached_input_tokens: 40, output_tokens: 20, total_tokens: 20 };
+    for (const usage of [counters, { info: { last_token_usage: counters } }]) {
+      expect(hasReportedCacheRead(usage)).toBe(false);
+      expect(hasConsistentCacheRead(usage)).toBe(false);
+      expect(parseUsage(usage)).toMatchObject({ input: 0, cacheRead: 0, output: 20, total: 20 });
+    }
+    expect(hasConsistentCacheRead({ ...counters, input_tokens: 40, cache_write_input_tokens: 1 })).toBe(false);
+    expect(hasConsistentCacheRead({ input_tokens: 0, cache_read_input_tokens: 40 })).toBe(true);
+    expect(hasConsistentCacheRead({ input_tokens: 100, cached_input_tokens: 0 })).toBe(true);
+    expect(hasConsistentCacheRead({ input_tokens: 100 })).toBe(false);
+    expect(hasConsistentCacheRead({ cached_input_tokens: 0 })).toBe(false);
+  });
   it.each([
     { input_tokens: 0, output_tokens: 0 },
     { input: 0, output: 0 },
@@ -21,14 +35,14 @@ describe("parseUsage", () => {
     expect(hasReportedOutput(usage)).toBe(true);
   });
 
-  it.each([undefined, null, -1, NaN, Infinity])("rejects absent or invalid metric counters: %s", (count) => {
+  it.each([undefined, null, -1, NaN, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1])("rejects absent or invalid metric counters: %s", (count) => {
     expect(hasReportedInput({ input_tokens: count })).toBe(false);
     expect(hasReportedOutput({ output_tokens: count })).toBe(false);
     expect(hasReportedCacheRead({ cache_read: count })).toBe(false);
   });
   it("recognizes 1M metadata before tokens arrive and rejects invalid capacities", () => {
     expect(reportedContextWindow({ contextWindow: "1M" })).toBe(1_000_000);
-    for (const value of [0, -1, Infinity, "-1M", "unknown"]) {
+    for (const value of [0, -1, Infinity, 0.5, Number.MAX_SAFE_INTEGER + 1, "-1M", "unknown"]) {
       expect(reportedContextWindow({ model_context_window: value })).toBeUndefined();
     }
   });

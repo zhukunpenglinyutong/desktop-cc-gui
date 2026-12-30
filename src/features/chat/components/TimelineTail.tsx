@@ -54,8 +54,8 @@ function useTailDetails({ session, items }: TailProps, t: TFunction) {
   // nothing until they do. Nothing is estimated from streamed text, so the
   // number is always real.
   const liveUsage = useMemo(
-    () => formatUsage(session.turnUsage ?? session.usage),
-    [session.turnUsage, session.usage],
+    () => formatUsage(session.turnUsage),
+    [session.turnUsage],
   );
   return { activeModelFormatted, activeEffortFormatted, liveUsage };
 }

@@ -141,7 +141,22 @@ fn opencode_rows(
     } else {
         normalize_extracted_row
     };
+    let mut scope = 0;
+    let mut parent = None;
     for (message, parts) in messages {
+        // Some prompts have only non-image attachments. Others are missing
+        // entirely from the store, leaving a changed parent as the boundary.
+        if message["role"] == "user" {
+            scope += 1;
+            parent = message["id"].as_str().map(str::to_owned);
+        } else if message["role"] == "assistant" {
+            if let Some(id) = message["parentID"].as_str().filter(|id| !id.is_empty()) {
+                if parent.as_deref().is_some_and(|previous| previous != id) {
+                    scope += 1;
+                }
+                parent = Some(id.to_owned());
+            }
+        }
         if mode.strict
             && (!matches!(message["role"].as_str(), Some("user" | "assistant"))
                 || parts.iter().any(|part| {
@@ -152,12 +167,15 @@ fn opencode_rows(
         {
             return Err("export_incomplete".into());
         }
-        let rows: LineRows = opencode_message_rows(&message, &parts, mode.images)
+        let mut rows: LineRows = opencode_message_rows(&message, &parts, mode.images)
             .into_iter()
             .filter_map(|row| normalize(row, accepted_internal_frames))
             .collect();
         if mode.strict && message["role"] == "user" && !rows.iter().any(|row| row.role == "user") {
             return Err("export_incomplete".into());
+        }
+        for row in &mut rows {
+            row.request_scope = scope;
         }
         out.extend(rows);
     }
@@ -344,7 +362,7 @@ fn opencode_db_messages(
             Err(err) if mode.strict => return Err(err.to_string()),
             Err(_) => continue,
         };
-        let message = match serde_json::from_str::<Value>(&data) {
+        let mut message = match serde_json::from_str::<Value>(&data) {
             Ok(value) => value,
             Err(err) if mode.strict => {
                 return Err(format!("invalid opencode message {message_id}: {err}"));
@@ -354,6 +372,9 @@ fn opencode_db_messages(
         if mode.strict {
             check_owner(&message, "id", &message_id)?;
             check_owner(&message, "sessionID", session_id)?;
+        }
+        if message.is_object() {
+            message["id"] = Value::String(message_id.clone());
         }
         let part_rows = match part_stmt.query_map(
             rusqlite::params![&message_id, mode.part_limit() as i64],
@@ -504,7 +525,8 @@ pub(super) fn opencode_message_rows(
             // percentage unknowable. Reasoning and tool parts never own it.
             Some("step-finish") if role == "assistant" => message_rows.push(LineRow {
                 usage: opencode_usage(part),
-                ..LineRow::new("__opencode_step__", String::new(), part_ts)
+                response_id: part["id"].as_str().map(str::to_owned),
+                ..LineRow::new("__response_step__", String::new(), part_ts)
             }),
             // [INFERENCE] shape from upstream opencode: image attachments
             // arrive as `{type:"file", mime, url}` with a data URL.

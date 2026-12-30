@@ -2,6 +2,79 @@ use super::*;
 use base64::Engine as _;
 
 #[test]
+fn claude_page_cut_projects_replyless_occupancy_without_rebilling_the_previous_reply() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("claude.jsonl");
+    let lines = [
+        json!({"type":"user","message":{"content":"one"}}),
+        json!({"type":"assistant","message":{"content":"first","usage":{
+            "input_tokens":10,"cache_read_input_tokens":90,"output_tokens":10
+        }}}),
+        json!({"type":"user","message":{"content":"two"}}),
+        json!({"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":8}}),
+        json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"read"}]}}),
+    ];
+    std::fs::write(
+        &path,
+        lines
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let parsed =
+            crate::history::extract::parse_session_file("claude", &path, &Default::default())
+                .unwrap();
+        let cached = CachedSession::untracked(parsed);
+        let tail = page_from_cached(&cached, Some(1), None);
+        assert_eq!(tail.messages[0].role, "tool");
+        let occupancy = tail.latest_usage.as_ref().unwrap();
+        assert_eq!(occupancy["total_tokens"], 8);
+        assert!(occupancy.get("output_tokens").is_none());
+        let request = page_from_cached(&cached, Some(1), tail.next_before);
+        assert_eq!(request.messages[0].role, "user");
+        assert_eq!(
+            request.messages[0].usage.as_ref().unwrap()["context_usage"],
+            *occupancy
+        );
+        assert!(request.latest_usage.is_none());
+        let prior = page_from_cached(&cached, Some(1), request.next_before);
+        let billed = prior.messages[0].usage.as_ref().unwrap();
+        assert_eq!(billed["total_tokens"], 110);
+        assert_eq!(billed["context_usage"]["total_tokens"], 110);
+        assert_eq!(billed["output_tokens"], 10);
+    }
+}
+
+#[test]
+fn page_fallback_uses_single_step_occupancy_and_preserves_the_newest_capacity() {
+    let mut answer = plain(1, "assistant");
+    answer.usage = Some(
+        json!({"input_tokens":200,"output_tokens":30,"total_tokens":230,
+        "model_context_window":1000,"context_usage":{"input_tokens":100,"output_tokens":20,"total_tokens":120}}),
+    );
+    let mut update = plain(2, "user");
+    update.usage = Some(json!({"model_context_window":2000}));
+    let cached = CachedSession::untracked(ParsedSession {
+        messages: vec![answer, update, plain(3, "tool")],
+    });
+    for limit in [1, 2] {
+        let tail = page_from_cached(&cached, Some(limit), None);
+        let occupancy = tail.latest_usage.as_ref().unwrap();
+        assert_eq!(occupancy["total_tokens"], 120);
+        assert_eq!(occupancy["model_context_window"], 2000);
+    }
+    let whole = page_from_cached(&cached, Some(3), None);
+    assert!(whole.latest_usage.is_none());
+    assert_eq!(
+        whole.messages[0].usage.as_ref().unwrap()["total_tokens"],
+        230
+    );
+}
+
+#[test]
 fn session_page_restores_subagents_older_than_the_visible_page() {
     let scratch = Scratch::new();
     let path = scratch.0.join("session.jsonl");

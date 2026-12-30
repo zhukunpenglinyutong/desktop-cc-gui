@@ -1,5 +1,260 @@
 use super::*;
 
+fn parse_usage_log(lines: &[Value]) -> Vec<crate::history::Message> {
+    collect_session(
+        codex_log(lines).as_bytes(),
+        &extractor_for("codex", ImageMode::Collect),
+        &HashSet::new(),
+    )
+    .messages
+}
+
+fn cumulative_count(output: i64, cached: i64, cumulative: i64) -> Value {
+    let mut count = response_count(output, cached, 1000);
+    count["payload"]["info"]["total_token_usage"] = json!({"total_tokens": cumulative});
+    count
+}
+
+fn assert_billing(reading: &Value, input: i64, output: i64, cached: i64, occupancy: i64) {
+    assert_eq!(reading["input_tokens"], input, "{reading}");
+    assert_eq!(reading["output_tokens"], output, "{reading}");
+    assert_eq!(reading["cached_input_tokens"], cached, "{reading}");
+    assert_eq!(reading["total_tokens"], input + output, "{reading}");
+    assert_eq!(
+        reading["context_usage"]["total_tokens"], occupancy,
+        "{reading}"
+    );
+}
+
+#[test]
+fn codex_named_steps_ignore_anonymous_rollback_and_legacy_steps_use_cumulative_progress() {
+    let a = cumulative_count(10, 90, 110);
+    let b = cumulative_count(20, 10, 230);
+    for records in [
+        vec![
+            response_record("t", "A"),
+            a.clone(),
+            response_record("t", "B"),
+            b.clone(),
+            a.clone(),
+        ],
+        vec![a.clone(), a.clone(), b.clone()],
+        vec![
+            a.clone(),
+            codex_event("agent_message", "t"),
+            a.clone(),
+            b.clone(),
+            a.clone(),
+        ],
+    ] {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            codex_turn_message("assistant", "done", "t"),
+        ];
+        lines.extend(records);
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 200, 30, 100, 120);
+    }
+}
+
+#[test]
+fn codex_occupancy_reestimate_between_steps_does_not_replace_billing() {
+    let a = cumulative_count(10, 90, 110);
+    let estimate = json!({"type":"event_msg","payload":{"type":"token_count","info":{
+        "last_token_usage":{"input_tokens":40,"total_tokens":40},
+        "total_token_usage":{"total_tokens":110}
+    }}});
+    for gap in [false, true] {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("user", "question"),
+            codex_turn_message("assistant", "done", "t"),
+            a.clone(),
+        ];
+        if gap {
+            lines.push(codex_event("agent_message", "t"));
+        }
+        lines.extend([estimate.clone(), estimate.clone()]);
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 100, 10, 90, 40);
+        lines.push(a.clone());
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 100, 10, 90, 40);
+        lines.push(cumulative_count(20, 10, 230));
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 200, 30, 100, 120);
+    }
+}
+
+#[test]
+fn codex_partial_echo_preserves_known_fields_and_replay_alone_cannot_bill_a_new_request() {
+    let original = cumulative_count(33, 20, 133);
+    for gap in [false, true] {
+        let mut lines = vec![
+            codex_event("task_started", "a"),
+            codex_message("user", "one"),
+            codex_message("assistant", "first"),
+            original.clone(),
+        ];
+        if gap {
+            lines.push(codex_event("agent_message", "a"));
+        }
+        lines.push(
+            json!({"type":"event_msg","payload":{"type":"token_count","info":{
+                "last_token_usage":{"total_tokens":133},"total_token_usage":{"total_tokens":133}
+            }}}),
+        );
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 100, 33, 20, 133);
+        lines.extend([
+            codex_event("task_complete", "a"),
+            codex_event("task_started", "b"),
+            codex_message("user", "two"),
+            codex_message("assistant", "second"),
+            original.clone(),
+        ]);
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[1].usage.as_ref().unwrap(), 100, 33, 20, 133);
+        assert!(rows[3].usage.is_none(), "{:?}", rows[3].usage);
+        lines.push(cumulative_count(20, 10, 253));
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[3].usage.as_ref().unwrap(), 100, 20, 10, 120);
+    }
+}
+
+#[test]
+fn codex_equal_steps_are_independent_with_progress_or_distinct_response_ids() {
+    for named in [false, true] {
+        let mut a = cumulative_count(10, 90, 110);
+        let mut b = cumulative_count(10, 90, if named { 110 } else { 220 });
+        if named {
+            a["payload"]["response_id"] = json!("A");
+            b["payload"]["response_id"] = json!("B");
+        }
+        let rows = parse_usage_log(&[
+            codex_event("task_started", "t"),
+            codex_message("assistant", "done"),
+            a,
+            b,
+        ]);
+        assert_billing(rows[0].usage.as_ref().unwrap(), 200, 20, 180, 110);
+    }
+}
+
+#[test]
+fn codex_response_id_can_arrive_after_its_anonymous_snapshot() {
+    let a = cumulative_count(10, 90, 110);
+    let rows = parse_usage_log(&[
+        codex_event("task_started", "t"),
+        codex_message("assistant", "done"),
+        a.clone(),
+        response_record("t", "A"),
+        a,
+        response_record("t", "B"),
+        cumulative_count(20, 10, 230),
+    ]);
+    assert_billing(rows[0].usage.as_ref().unwrap(), 200, 30, 100, 120);
+}
+
+#[test]
+fn codex_reset_needs_current_evidence_and_keeps_the_previous_turn_intact() {
+    for confirmed in [false, true] {
+        let mut reset = cumulative_count(20, 10, 120);
+        if confirmed {
+            reset["payload"]["turn_id"] = json!("b");
+        }
+        let rows = parse_usage_log(&[
+            codex_event("task_started", "a"),
+            codex_message("assistant", "first"),
+            cumulative_count(33, 20, 933),
+            codex_event("task_started", "b"),
+            codex_message("assistant", "second"),
+            reset,
+        ]);
+        assert_billing(rows[0].usage.as_ref().unwrap(), 100, 33, 20, 133);
+        if confirmed {
+            assert_billing(rows[1].usage.as_ref().unwrap(), 100, 20, 10, 120);
+        } else {
+            assert!(rows[1].usage.is_none());
+        }
+    }
+}
+
+#[test]
+fn codex_unpaired_compaction_does_not_overwrite_the_previous_answer() {
+    for named in [true, false] {
+        let mut lines = vec![
+            codex_event("task_started", "t"),
+            codex_message("assistant", "first"),
+            response_record("t", "A"),
+            cumulative_count(10, 90, 110),
+        ];
+        if named {
+            lines.push(response_record("t", "compact"));
+        }
+        lines.extend([
+            codex_turn_usage(5000, 300),
+            json!({"type":"compacted","payload":{"message":"summary"}}),
+        ]);
+        let rows = parse_usage_log(&lines);
+        assert_billing(rows[0].usage.as_ref().unwrap(), 100, 10, 90, 110);
+        assert_eq!(rows[1].role, COMPACT_SUMMARY_ROLE);
+        assert_eq!(
+            rows[1].usage.as_ref().unwrap()["context_usage"]["total_tokens"],
+            5300
+        );
+    }
+}
+
+#[test]
+fn codex_contradictory_cache_cannot_be_hidden_by_a_later_step() {
+    let rows = parse_usage_log(&[
+        codex_event("task_started", "t"),
+        codex_message("assistant", "done"),
+        cumulative_count(10, 110, 110),
+        cumulative_count(20, 10, 230),
+    ]);
+    let usage = rows[0].usage.as_ref().unwrap();
+    assert!(usage.get("cached_input_tokens").is_none());
+    assert_eq!(usage["input_tokens"], 200);
+    assert_eq!(usage["output_tokens"], 30);
+    assert_eq!(usage["total_tokens"], 230);
+    assert_eq!(usage["context_usage"]["cached_input_tokens"], 10);
+    assert_eq!(usage["context_usage"]["total_tokens"], 120);
+}
+
+#[test]
+fn codex_identified_reset_starts_a_new_baseline_for_anonymous_steps() {
+    let rows = parse_usage_log(&[
+        codex_event("task_started", "a"),
+        codex_message("assistant", "first"),
+        cumulative_count(33, 20, 933),
+        codex_event("task_started", "b"),
+        codex_message("assistant", "next"),
+        response_record("b", "A"),
+        cumulative_count(10, 90, 110),
+        cumulative_count(20, 10, 230),
+    ]);
+    assert_billing(rows[0].usage.as_ref().unwrap(), 100, 33, 20, 133);
+    assert_billing(rows[1].usage.as_ref().unwrap(), 200, 30, 100, 120);
+}
+
+#[test]
+fn codex_capacity_only_update_survives_intervening_event() {
+    let rows = parse_usage_log(&[
+        codex_event("task_started", "t"),
+        codex_message("assistant", "done"),
+        cumulative_count(20, 10, 120),
+        codex_event("agent_message", "t"),
+        json!({"type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":2000}}}),
+    ]);
+    let usage = rows[0].usage.as_ref().unwrap();
+    assert_billing(usage, 100, 20, 10, 120);
+    assert_eq!(usage["model_context_window"], 2000);
+    assert_eq!(usage["context_usage"]["model_context_window"], 2000);
+}
+
 fn response_record(turn: &str, response: &str) -> Value {
     json!({"type":"token_usage_record","payload":{"turn_id":turn,"response_id":response}})
 }

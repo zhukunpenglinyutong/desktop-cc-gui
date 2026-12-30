@@ -1,5 +1,103 @@
-use crate::history::extract::opencode::opencode_message_rows;
 use super::*;
+use crate::history::extract::opencode::opencode_message_rows;
+
+#[test]
+fn opencode_tree_and_sqlite_stop_at_pdf_only_questions_or_changed_parents() {
+    use serde_json::json;
+    for sqlite in [false, true] {
+        for (pdf, parent) in [(true, Some("q2")), (true, None), (false, Some("q2"))] {
+            let scratch = crate::history::fixtures::Scratch::new();
+            let storage = scratch.0.join("storage");
+            let db = scratch.0.join("opencode.db");
+            let meta = storage.join("session/project/ses.json");
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);"
+            ).unwrap();
+            let write = |path: PathBuf, data: Value| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, data.to_string()).unwrap();
+            };
+            let save = |id: &str, order: i64, mut message: Value, parts: &[Value]| {
+                message["time"] = json!({"created": order});
+                if sqlite {
+                    conn.execute(
+                        "INSERT INTO message VALUES(?1,'ses',?2,?3)",
+                        rusqlite::params![id, order, message.to_string()],
+                    )
+                    .unwrap();
+                } else {
+                    message["id"] = json!(id);
+                    write(storage.join(format!("message/ses/{id}.json")), message);
+                }
+                for (i, part) in parts.iter().enumerate() {
+                    let key = format!("{id}_{i}");
+                    if sqlite {
+                        conn.execute(
+                            "INSERT INTO part VALUES(?1,?2,?3,?4)",
+                            rusqlite::params![key, id, i, part.to_string()],
+                        )
+                        .unwrap();
+                    } else {
+                        write(storage.join(format!("part/{id}/{key}.json")), part.clone());
+                    }
+                }
+            };
+            save(
+                "q1",
+                1,
+                json!({"role":"user"}),
+                &[json!({"type":"text","text":"one"})],
+            );
+            save(
+                "A",
+                2,
+                json!({"role":"assistant","parentID":"q1"}),
+                &[
+                    json!({"type":"text","text":"first"}),
+                    json!({"type":"step-finish","tokens":{"input":10,"output":10,"cache":{"read":90}}}),
+                ],
+            );
+            if pdf {
+                save(
+                    "q2",
+                    3,
+                    json!({"role":"user"}),
+                    &[json!({"type":"file","mime":"application/pdf","url":"file:///document.pdf"})],
+                );
+            }
+            save(
+                "B",
+                4,
+                json!({"role":"assistant","parentID":parent}),
+                &[
+                    json!({"type":"tool","tool":"read","callID":"tool-b","state":{"output":"ok"}}),
+                    json!({"type":"step-finish","tokens":{"input":90,"output":20,"cache":{"read":10}}}),
+                ],
+            );
+            let path = if sqlite {
+                crate::history::opencode_db_session_path(&db, "ses")
+            } else {
+                write(meta.clone(), json!({"id":"ses"}));
+                meta
+            };
+            let rows = parse_session_file("opencode", &path, &HashSet::new())
+                .unwrap()
+                .messages;
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[2].role, "tool");
+            assert_eq!(rows[2].result, Some(json!("ok")));
+            assert!(rows[2].usage.is_none());
+            let usage = rows[1].usage.as_ref().unwrap();
+            assert_eq!(usage["output_tokens"], 10, "{sqlite} {pdf} {parent:?}");
+            assert_eq!(usage["input_tokens"], 10);
+            assert_eq!(usage["cache_read_input_tokens"], 90);
+            assert_eq!(usage["total_tokens"], 110);
+            assert_eq!(usage["context_usage"]["total_tokens"], 110);
+        }
+    }
+}
 
 #[test]
 fn opencode_duration_preserves_rows_with_extreme_or_reversed_clock_values() {

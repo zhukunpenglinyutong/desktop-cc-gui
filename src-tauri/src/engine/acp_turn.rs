@@ -11,8 +11,8 @@ use super::pi_family::omp_acp;
 use super::qoder_session::{
     acp_terminal_message, answer_agent_request, finish_acp_turn, initialize_params,
     jsonrpc_result_response, project_session_update, prompt_blocks, spawn_piped_acp, teardown,
-    usage_update, AcpLine, AcpProcess, AcpTurnView, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT,
-    SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
+    AcpLine, AcpProcess, AcpTurnView, PROMPT_TIMEOUT, RPC_HANDSHAKE_TIMEOUT, SESSION_NEW_TIMEOUT,
+    SESSION_RESUME_TIMEOUT,
 };
 use super::{
     grok_acp, kimi_acp, minimax_acp, BuiltCommand, EngineEvent, SendRequest, TurnCore, TurnState,
@@ -146,6 +146,24 @@ enum ChatDriver {
     MiniMax,
 }
 
+pub(super) const MAX_SAFE_TOKENS: u64 = (1_u64 << 53) - 1;
+
+fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&count| count <= MAX_SAFE_TOKENS)
+}
+
+/// Both Kimi and MiniMax report current occupancy, never cumulative spend,
+/// in ACP usage_update. Keep the window visible to older gauge consumers.
+pub(super) fn usage_update(params: &Value) -> Option<Value> {
+    let context = super::qoder_session::usage_update(params)?;
+    token_count(&context["input_tokens"])?;
+    let size = token_count(&context["model_context_window"])?;
+    Some(json!({
+        "model_context_window": size,
+        "context_usage": context
+    }))
+}
+
 impl ChatDriver {
     async fn attach(
         self,
@@ -258,18 +276,7 @@ impl ChatDriver {
         let mut view = AcpTurnView::default();
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
-                if self != Self::Grok {
-                    let update = if self == Self::MiniMax {
-                        minimax_acp::usage_update(params)
-                    } else {
-                        usage_update(params)
-                    };
-                    if let Some(usage) = update {
-                        view.last_usage = Some(usage.clone());
-                        core.dispatch_event(state, EngineEvent::Usage(usage));
-                    }
-                }
-                project_session_update(core, state, &mut view, params);
+                self.session_update(core, state, &mut view, params);
                 None
             }
             // Returning None parks the question. Only its registry answer
@@ -301,16 +308,45 @@ impl ChatDriver {
                 &mut router,
             )
             .await?;
-        let usage = if self == Self::MiniMax {
-            minimax_acp::prompt_usage_with_context(&result, view.last_usage.as_ref())
-        } else {
-            self.prompt_usage(&result)
-        };
-        if let Some(usage) = usage {
-            core.dispatch_event(state, EngineEvent::Usage(usage.clone()));
-            view.last_usage = Some(usage);
+        Ok(self.prompt_result(core, state, view, &result))
+    }
+
+    fn session_update(
+        self,
+        core: &TurnCore,
+        state: &mut TurnState,
+        view: &mut AcpTurnView,
+        params: &Value,
+    ) {
+        if matches!(self, Self::Kimi | Self::MiniMax) {
+            if let Some(usage) = usage_update(params) {
+                // Dispatch immediately: this report can carry the measured
+                // generation span even if the output count arrives in _meta.
+                view.last_usage = Some(usage.clone());
+                core.dispatch_event(state, EngineEvent::Usage(usage));
+                return;
+            }
         }
-        Ok(view.last_usage)
+        project_session_update(core, state, view, params);
+    }
+
+    fn prompt_result(
+        self,
+        core: &TurnCore,
+        state: &mut TurnState,
+        view: AcpTurnView,
+        result: &Value,
+    ) -> Option<Value> {
+        let Some(mut bill) = self.prompt_usage(result) else {
+            return view.last_usage;
+        };
+        if let Some(context) = view.last_usage {
+            bill["context_usage"] = context["context_usage"].clone();
+            bill["model_context_window"] = context["model_context_window"].clone();
+        }
+        // Emit the bill once. finish_acp_turn echoes the same report in done.
+        core.dispatch_event(state, EngineEvent::Usage(bill.clone()));
+        Some(bill)
     }
 
     /// MiniMax may report only usage_update. Grok/Kimi also include cache
@@ -320,23 +356,24 @@ impl ChatDriver {
             return minimax_acp::prompt_usage(result);
         }
         let meta = result.get("_meta")?;
-        let input = meta["inputTokens"].as_u64();
-        let output = meta["outputTokens"].as_u64();
-        let total = match meta["totalTokens"].as_u64() {
+        let input = token_count(&meta["inputTokens"]);
+        let output = token_count(&meta["outputTokens"]);
+        let total = match token_count(&meta["totalTokens"]) {
             Some(n) => n,
             None => input? + output?,
         };
-        let mut usage = json!({ "totalTokens": total });
+        let mut usage = json!({});
+        if total <= MAX_SAFE_TOKENS {
+            usage["totalTokens"] = json!(total);
+        }
         if let Some(n) = input {
             usage["inputTokens"] = json!(n);
         }
         if let Some(n) = output {
             usage["outputTokens"] = json!(n);
         }
-        if self != Self::MiniMax {
-            if let Some(n) = meta["cachedReadTokens"].as_u64() {
-                usage["cacheRead"] = json!(n);
-            }
+        if let Some(n) = token_count(&meta["cachedReadTokens"]) {
+            usage["cacheRead"] = json!(n);
         }
         Some(usage)
     }

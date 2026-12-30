@@ -83,6 +83,31 @@ describe("reloadSession renders the edited native history", () => {
     },
   );
 
+  it.each(["old", "saved"])("drops timing if the %s transcript has duplicate reply ordinals", async side => {
+    const prompt = { ...row(1, "Question"), role: "user" };
+    const measured = { ...latest, generationMs: 300, generationOutputTokens: 30 };
+    useChatStore.setState({ bySession: { [key]: {
+      ...EMPTY_SESSION, messages: [prompt, ...(side === "old" ? [latest] : []), measured],
+    } } });
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+      ...page, messages: [prompt, latest, ...(side === "saved" ? [{ ...latest }] : [])],
+    });
+    await useChatStore.getState().reloadSession(target);
+    expect(useChatStore.getState().bySession[key].messages.every(row => row.generationMs == null)).toBe(true);
+  });
+
+  it.each(["removed", "reused", "published"])("rejects an in-flight occupancy refresh after the session is %s", async mode => {
+    const pending = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(pending.promise);
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION } } });
+    const read = useChatStore.getState().refreshSessionUsage(key);
+    const replacement = { ...EMPTY_SESSION, usage: mode === "published" ? { total_tokens: 555 } : null };
+    useChatStore.setState({ bySession: mode === "removed" ? {} : { [key]: replacement } });
+    pending.resolve(page);
+    await read;
+    expect(useChatStore.getState().bySession[key]).toBe(mode === "removed" ? undefined : replacement);
+  });
+
   it("keeps measured speed when native history omits the launch provider prefix", async () => {
     const prompt = { ...row(1, "Question"), role: "user" };
     const measured = { ...latest, model: "channel/model-x", generationMs: 300, generationOutputTokens: 30 };

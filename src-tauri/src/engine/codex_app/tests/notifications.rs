@@ -1,6 +1,100 @@
 use super::super::notifications::usage_payload;
 use super::*;
 
+fn active_view(core: &TurnCore, state: &mut TurnState) -> TurnView {
+    let mut view = TurnView {
+        thread_id: Some("t1".into()),
+        ..Default::default()
+    };
+    view.begin_usage(false);
+    view.confirm_usage(core, state, Some("turn-current"));
+    view
+}
+
+#[test]
+fn usage_payload_rejects_invalid_counts_without_dropping_independent_zeroes() {
+    let usage = json!({"last":{
+        "inputTokens":-1, "outputTokens":0, "cachedInputTokens":0.5,
+        "cacheWriteInputTokens":"5", "reasoningOutputTokens":9007199254740992_u64,
+        "totalTokens":120
+    }});
+    assert_eq!(
+        usage_payload(&usage, Some(&json!(0))),
+        Some(json!({"output_tokens":0,"total_tokens":120}))
+    );
+}
+
+#[tokio::test]
+async fn explicit_step_ids_survive_projection_and_are_never_inferred_from_equal_counts() {
+    let (core, _, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = active_view(&core, &mut state);
+    for (field, id) in [("usageStepId", "one"), ("usage_step_id", "two")] {
+        let mut params = json!({"threadId":"t1","turnId":"turn-current",
+            "tokenUsage":{"last":{"totalTokens":42}}});
+        params["tokenUsage"][field] = json!(id);
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method":"thread/tokenUsage/updated", "params":params
+            }),
+        );
+    }
+    let events = flushed(&core, &emitter);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].1["usage_step_id"], "one");
+    assert_eq!(events[1].1["usage_step_id"], "two");
+    assert_eq!(view.last_usage, Some(events[1].1.clone()));
+}
+
+#[tokio::test]
+async fn window_only_updates_preserve_the_last_valid_capacity_without_a_zero_step() {
+    let (core, _, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = active_view(&core, &mut state);
+    for window in [
+        json!(1000),
+        json!(2000),
+        json!(0),
+        json!(-1),
+        json!(0.5),
+        Value::Null,
+    ] {
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method":"thread/tokenUsage/updated",
+                "params":{"threadId":"t1","turnId":"turn-current",
+                    "tokenUsage":{"last":{}, "modelContextWindow":window}}
+            }),
+        );
+    }
+    assert!(flushed(&core, &emitter).is_empty());
+    assert_eq!(view.last_usage, Some(json!({"model_context_window":2000})));
+}
+
+#[tokio::test]
+async fn ending_startup_discards_candidates_even_if_their_id_is_later_confirmed() {
+    let (core, _, emitter) = test_core();
+    let mut state = TurnState::new(None);
+    let mut view = TurnView {
+        thread_id: Some("thread-123".into()),
+        ..Default::default()
+    };
+    view.begin_usage(false);
+    let b = super::ordering::usage_frame("current", 230, 10, 20);
+    route(&core, &mut state, &mut view, &b);
+    view.end_usage();
+    view.confirm_usage(&core, &mut state, Some("current"));
+    route(&core, &mut state, &mut view, &b);
+    assert!(flushed(&core, &emitter).is_empty());
+    assert_eq!(view.last_usage, None);
+}
+
 #[test]
 fn usage_payload_projects_the_protocol_fields_onto_snake_case() {
     let usage = json!({
@@ -125,7 +219,7 @@ async fn an_unstreamed_message_still_arrives_from_its_completed_item() {
 async fn token_usage_notifications_are_reported_with_their_response_scope() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
+    let mut view = active_view(&core, &mut state);
     route(
         &core,
         &mut state,
@@ -134,7 +228,7 @@ async fn token_usage_notifications_are_reported_with_their_response_scope() {
             "method": "thread/tokenUsage/updated",
             "params": {
                 "threadId": "t1",
-                "turnId": "turn-1",
+                "turnId": "turn-current",
                 "tokenUsage": { "last": { "totalTokens": 42 } },
                 "modelContextWindow": 1000,
             },
@@ -154,19 +248,20 @@ async fn token_usage_notifications_are_reported_with_their_response_scope() {
 async fn token_usage_reports_deduplicate_notifications_using_session_totals() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-    view.turn_id = Some("turn-current".into());
+    let mut view = active_view(&core, &mut state);
     for (turn_id, total, output) in [
         ("turn-current", 42, 12),
         ("turn-current", 84, 25),
         ("turn-old", 42, 12),
     ] {
         route(
-            &core, &mut state, &mut view,
+            &core,
+            &mut state,
+            &mut view,
             &json!({
                 "method": "thread/tokenUsage/updated",
                 "params": {
-                    "turnId": turn_id,
+                    "threadId": "t1", "turnId": turn_id,
                     "tokenUsage": {
                         "last": { "inputTokens": 30, "outputTokens": output, "totalTokens": total },
                         "total": { "totalTokens": total }
@@ -187,8 +282,7 @@ async fn token_usage_reports_deduplicate_notifications_using_session_totals() {
 async fn token_usage_reports_deduplicate_non_adjacent_replays() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-    view.turn_id = Some("turn-current".into());
+    let mut view = active_view(&core, &mut state);
     // A + B bill 30 output at 50% cache; replaying A would inflate them to
     // 40 output and ~63% cache if its non-adjacent duplicate were emitted.
     let step_a = json!({
@@ -201,10 +295,12 @@ async fn token_usage_reports_deduplicate_non_adjacent_replays() {
     });
     for token_usage in [step_a.clone(), step_b.clone(), step_a.clone()] {
         route(
-            &core, &mut state, &mut view,
+            &core,
+            &mut state,
+            &mut view,
             &json!({
                 "method": "thread/tokenUsage/updated",
-                "params": { "turnId": "turn-current", "tokenUsage": token_usage }
+                "params": { "threadId": "t1", "turnId": "turn-current", "tokenUsage": token_usage }
             }),
         );
     }
@@ -220,18 +316,19 @@ async fn token_usage_reports_deduplicate_non_adjacent_replays() {
 async fn token_usage_reports_keep_distinct_steps_with_matching_last_counts() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
-    view.turn_id = Some("turn-current".into());
+    let mut view = active_view(&core, &mut state);
     for total in [
         json!({ "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 }),
         json!({ "inputTokens": 60, "outputTokens": 24, "totalTokens": 84 }),
     ] {
         route(
-            &core, &mut state, &mut view,
+            &core,
+            &mut state,
+            &mut view,
             &json!({
                 "method": "thread/tokenUsage/updated",
                 "params": {
-                    "turnId": "turn-current",
+                    "threadId": "t1", "turnId": "turn-current",
                     "tokenUsage": {
                         "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
                         "total": total
@@ -242,20 +339,25 @@ async fn token_usage_reports_keep_distinct_steps_with_matching_last_counts() {
     }
     let events = flushed(&core, &emitter);
     assert_eq!(events.len(), 2, "{events:?}");
-    assert!(events.iter().all(|(kind, data)| kind == "usage" && data["output_tokens"] == 12));
+    assert!(events
+        .iter()
+        .all(|(kind, data)| kind == "usage" && data["output_tokens"] == 12));
 }
 
 #[tokio::test]
 async fn context_window_changes_refresh_metadata_without_rebilling_tokens() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
+    let mut view = active_view(&core, &mut state);
     for window in [1000, 128_000] {
         route(
-            &core, &mut state, &mut view,
+            &core,
+            &mut state,
+            &mut view,
             &json!({
                 "method": "thread/tokenUsage/updated",
                 "params": {
+                    "threadId": "t1", "turnId": "turn-current",
                     "tokenUsage": {
                         "last": { "inputTokens": 30, "outputTokens": 12, "totalTokens": 42 },
                         "total": { "totalTokens": 42 },
@@ -268,11 +370,20 @@ async fn context_window_changes_refresh_metadata_without_rebilling_tokens() {
     let events = flushed(&core, &emitter);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0].1["model_context_window"], 1000);
-    assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 128_000);
+    assert_eq!(
+        view.last_usage.as_ref().unwrap()["model_context_window"],
+        128_000
+    );
     settle(
-        &core, &mut state, &view, Ok(()),
-        &Arc::new(AtomicBool::new(false)), 4_000_000_099, None,
-    ).await;
+        &core,
+        &mut state,
+        &view,
+        Ok(()),
+        &Arc::new(AtomicBool::new(false)),
+        4_000_000_099,
+        None,
+    )
+    .await;
     let events = flushed(&core, &emitter);
     let done = events.iter().find(|(kind, _)| kind == "done").unwrap();
     assert_eq!(done.1["usage"]["model_context_window"], 128_000);
@@ -283,14 +394,19 @@ async fn context_window_changes_refresh_metadata_without_rebilling_tokens() {
 async fn empty_last_updates_the_window_without_erasing_the_response() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
+    let mut view = active_view(&core, &mut state);
     for usage in [
         json!({"last":{"inputTokens":10,"outputTokens":5,"cachedInputTokens":0}}),
         json!({"modelContextWindow":128_000,"last":{}}),
     ] {
-        route(&core, &mut state, &mut view, &json!({
-            "method":"thread/tokenUsage/updated","params":{"tokenUsage":usage}
-        }));
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method":"thread/tokenUsage/updated","params":{"threadId":"t1","turnId":"turn-current","tokenUsage":usage}
+            }),
+        );
     }
     assert_eq!(flushed(&core, &emitter).len(), 1);
     let latest = view.last_usage.unwrap();
@@ -302,25 +418,38 @@ async fn empty_last_updates_the_window_without_erasing_the_response() {
 async fn nested_context_window_wins_and_survives_a_later_counter_only_report() {
     let (core, _registry, emitter) = test_core();
     let mut state = TurnState::new(None);
-    let mut view = TurnView::default();
+    let mut view = active_view(&core, &mut state);
     for token_usage in [
         json!({"last":{"inputTokens":30,"outputTokens":12},"total":{"totalTokens":42},"modelContextWindow":128_000}),
         json!({"last":{"inputTokens":40,"outputTokens":20},"total":{"totalTokens":102}}),
     ] {
-        route(&core, &mut state, &mut view, &json!({
-            "method":"thread/tokenUsage/updated",
-            "params":{"tokenUsage":token_usage,"modelContextWindow":1000}
-        }));
+        route(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "method":"thread/tokenUsage/updated",
+                "params":{"threadId":"t1","turnId":"turn-current","tokenUsage":token_usage,"modelContextWindow":1000}
+            }),
+        );
     }
     let events = flushed(&core, &emitter);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].1["model_context_window"], 128_000);
     assert_eq!(events[1].1["model_context_window"], 1000);
-    route(&core, &mut state, &mut view, &json!({
-        "method":"thread/tokenUsage/updated",
-        "params":{"tokenUsage":{"last":{"inputTokens":50,"outputTokens":25},"total":{"totalTokens":177}}}
-    }));
-    assert_eq!(view.last_usage.as_ref().unwrap()["model_context_window"], 1000);
+    route(
+        &core,
+        &mut state,
+        &mut view,
+        &json!({
+            "method":"thread/tokenUsage/updated",
+            "params":{"threadId":"t1","turnId":"turn-current","tokenUsage":{"last":{"inputTokens":50,"outputTokens":25},"total":{"totalTokens":177}}}
+        }),
+    );
+    assert_eq!(
+        view.last_usage.as_ref().unwrap()["model_context_window"],
+        1000
+    );
 }
 
 #[tokio::test]

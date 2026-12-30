@@ -1,5 +1,129 @@
 use super::super::handshake::{sandbox_for, thread_open_request};
+use super::ordering::{ack, started, usage_frame, usage_replay};
 use super::*;
+
+#[tokio::test]
+async fn resume_cumulative_is_a_baseline_even_when_repeated_under_the_new_id() {
+    let mut a = usage_frame("previous", 110, 90, 10);
+    a["params"]["tokenUsage"]["modelContextWindow"] = json!(1000);
+    let mut replay = a.clone();
+    replay["params"]["turnId"] = json!("current");
+    let events = usage_replay(vec![a.clone()], vec![ack(), replay.clone()], false).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["kind"], "done");
+    let snapshot = &events[0]["data"]["usage"];
+    assert!(snapshot.get("total_tokens").is_none());
+    assert_eq!(snapshot["context_usage"]["total_tokens"], 110);
+    assert_eq!(snapshot["model_context_window"], 1000);
+
+    let b = usage_frame("current", 230, 10, 20);
+    let events = usage_replay(vec![a], vec![replay, b, ack()], false).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["data"]["total_tokens"], 120);
+    assert_eq!(events[0]["data"]["model_context_window"], 1000);
+    assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+}
+
+#[tokio::test]
+async fn only_resume_can_establish_a_cumulative_baseline_before_confirmation() {
+    let a = usage_frame("previous", 110, 90, 10);
+    let foreign = usage_frame("unrelated", 999, 0, 99);
+    let b = usage_frame("current", 230, 10, 20);
+    for frames in [
+        vec![foreign.clone(), ack(), b.clone()],
+        vec![foreign, b.clone(), json!({"result":{}}), started()],
+        vec![b.clone(), json!({"result":{}}), started(), b],
+    ] {
+        let events = usage_replay(vec![a.clone()], frames, false).await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["kind"], "usage");
+        assert_eq!(events[0]["data"]["total_tokens"], 120);
+        assert_eq!(events[1]["kind"], "done");
+        assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+    }
+}
+
+#[tokio::test]
+async fn unconfirmed_reports_do_not_escape_failed_cancelled_or_conflicting_starts() {
+    let b = usage_frame("current", 230, 10, 20);
+    for (tail, terminal) in [
+        (
+            vec![json!({"error":{"code":400,"message":"start rejected"}})],
+            "error",
+        ),
+        (vec![json!({"wait":50}), json!({"cancel":true})], "done"),
+        (
+            vec![json!({"method":"turn/failed","params":{"threadId":"thread-123"}})],
+            "error",
+        ),
+        (
+            vec![json!({"result":{"threadId":"child","turn":{"id":"current"}}})],
+            "error",
+        ),
+        (
+            vec![
+                json!({"result":{"threadId":"thread-123","turn":{"id":"current","threadId":"child"}}}),
+            ],
+            "error",
+        ),
+        (
+            vec![json!({"result":{"turnId":"other","turn":{"id":"current"}}})],
+            "error",
+        ),
+        (
+            vec![started(), json!({"result":{"turn":{"id":"different"}}})],
+            "error",
+        ),
+    ] {
+        let mut candidate = b.clone();
+        if tail[0] == started() {
+            candidate["params"]["turnId"] = json!("different");
+        }
+        let mut frames = vec![candidate];
+        frames.extend(tail);
+        let events = usage_replay(vec![], frames, false).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["kind"], terminal);
+        assert!(events[0]["data"]["usage"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn missing_identity_never_establishes_a_bill_or_erases_an_identified_step() {
+    let b = usage_frame("current", 230, 10, 20);
+    let mut missing_turn = usage_frame("previous", 110, 90, 10);
+    missing_turn["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("turnId");
+    let mut missing_thread = b.clone();
+    missing_thread["params"]
+        .as_object_mut()
+        .unwrap()
+        .remove("threadId");
+    let frames = vec![
+        missing_turn.clone(),
+        missing_thread.clone(),
+        ack(),
+        missing_thread,
+        b.clone(),
+        missing_turn,
+    ];
+    let events = usage_replay(vec![], frames, false).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0]["data"]["output_tokens"], 20);
+    assert_eq!(events[1]["data"]["usage"], events[0]["data"]);
+    for frames in [
+        vec![b.clone(), json!({"result":{"turn":{"id":"  "}}}), b.clone()],
+        // A terminal frame alone cannot prove the early candidate was ours.
+        vec![b],
+    ] {
+        let events = usage_replay(vec![], frames, false).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["kind"], "done");
+        assert!(events[0]["data"]["usage"]["output_tokens"].is_null());
+    }
+}
 
 #[cfg(target_os = "macos")]
 async fn probe_isolation(

@@ -88,7 +88,7 @@ describe("usage accounting", () => {
         [KEY]: {
           ...EMPTY_SESSION,
           streaming: true,
-          messages: [{ seq: 2, role: "assistant", text: "…", live: true, ts: null, runId }],
+          messages: [{ seq: 2, role: "assistant", text: "reply", live: true, ts: null, runId }],
         },
       },
       streamingByKey: {},
@@ -121,6 +121,18 @@ describe("usage accounting", () => {
       expect(parseUsage(session().messages.at(-1)?.usage)).toBeNull();
     },
   );
+
+  it.each([".", "…", "·"])("does not stamp a hidden %s as a reply", text => {
+    useChatStore.setState({ bySession: { [KEY]: {
+      ...session(), messages: [{ seq: 2, role: "assistant", text, live: true, ts: null, runId }],
+    } } });
+    handleEngineEvents([{ ...event("done", 1, { usage: report(50, 10) }), genMs: 100 }], deps());
+    const row = session().messages[0];
+    expect(row.live).toBe(false);
+    expect(row.usage).toBeUndefined();
+    expect(row.generationMs).toBeUndefined();
+    expect(row.cacheReadReported).toBeUndefined();
+  });
 
   it("sums the reply's reports for the strip and keeps occupancy separate", () => {
     handleEngineEvents([event("usage", 2, report(1000, 40))], deps());

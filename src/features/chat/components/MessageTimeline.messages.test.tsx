@@ -4,12 +4,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDuration } from "./format-duration";
+import * as clipboard from "@/lib/clipboard";
+import { TimelineTail } from "./TimelineTail";
+import { usageBreakdown } from "./usage-breakdown";
 import { MessageRow, MessageTimeline, resolveForkAnchors } from "./MessageTimeline";
 import { buildBotBlock } from "./agent-block";
 import { useChatStore } from "../store";
 import { useBotStore } from "@/features/bots/bot-store";
 import type { BotConfig, Message } from "@/lib/ipc";
-import { EMPTY_SESSION, runRouting, untrackRun } from "../store/stream";
+import { applyStreamParts, EMPTY_SESSION, runRouting, settleLiveRows, untrackRun } from "../store/stream";
 import { handleEngineEvents, settledRuns } from "../store/engine-events";
 
 describe("formatDuration", () => {
@@ -176,6 +179,60 @@ describe("assistant message actions", () => {
   });
 
   const reply: Message = { seq: 2, role: "assistant", text: "答案", ts: null };
+
+  it.each([true, false])("copies one intact interleaved Markdown document (separate flushes: %s)", async separate => {
+    const chunks = [
+      { kind: "delta", runId: "A", text: "**你好" },
+      { kind: "delta", runId: "B", text: "answer B" },
+      { kind: "delta", runId: "A", text: "🙂**" },
+    ] as const;
+    const messages = settleLiveRows(separate
+      ? chunks.reduce<Message[]>((rows, part) => applyStreamParts(rows, [part], null), [])
+      : applyStreamParts([], [...chunks], null));
+    const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
+    try {
+      await act(async () => root.render(
+        <MessageTimeline session={{ ...EMPTY_SESSION, messages }} streaming={false} onLoadEarlier={() => {}} workspacePath="/ws" />,
+      ));
+      const buttons = container.querySelectorAll<HTMLButtonElement>(".message-copy-btn");
+      expect(buttons).toHaveLength(2);
+      expect(container.querySelector("strong")?.textContent).toBe("你好🙂");
+      await act(async () => buttons[0].click());
+      expect(copy).toHaveBeenCalledExactlyOnceWith("**你好🙂**");
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
+  it("shows only this turn's spend in the tail while keeping the occupancy gauge", async () => {
+    const usage = { input_tokens: 100, output_tokens: 20, model_context_window: 1000 };
+    const render = (turnUsage: unknown) => act(async () => root.render(
+      <TimelineTail session={{ ...EMPTY_SESSION, streaming: true, usage, turnUsage }}
+        items={[]} activeSessionKey={null} visible />,
+    ));
+    await render({ input_tokens: 80, output_tokens: 10 });
+    expect(container.textContent).toContain("↑80 ↓10");
+    await render({ input_tokens: 0, output_tokens: 0 });
+    expect(container.textContent).toContain("↑0 ↓0");
+    await render(null);
+    expect(container.textContent).not.toMatch(/[↑↓]/);
+    expect(usageBreakdown(usage, 1000)?.pct).toBe(12);
+  });
+
+  it("renders a confirmed zero cache hit and hides missing or contradictory history readings", async () => {
+    for (const [usage, expected] of [
+      [{ input_tokens: 100, cached_input_tokens: 0 }, true],
+      [{ input_tokens: 100 }, false],
+      [{ input_tokens: 0, cached_input_tokens: 40 }, false],
+    ] as const) {
+      await act(async () => root.render(
+        <MessageRow message={{ ...reply, usage: { ...usage, output_tokens: 20 } }} workspacePath="/ws" turnFinal />,
+      ));
+      expect(container.textContent).toContain("↓20");
+      if (expected) expect(container.textContent).toContain("缓存 0% · 0");
+      else expect(container.textContent).not.toContain("缓存");
+    }
+  });
 
   it("shows per-turn generation speed and cache hit metrics in the reply footer", async () => {
     await act(async () => {

@@ -63,7 +63,7 @@ pub(super) fn extractor(images: ImageMode) -> LineExtractor<'static> {
             "session_meta" | "turn_context" => turn.set(Turn::Native),
             "response_item" if turn.get() != Turn::Native => {
                 if let Some(row) = imported_row(payload, value["timestamp"].as_str(), &turn) {
-                    return vec![row];
+                    return compact.borrow_mut().observe(value, vec![row], turn.get());
                 }
             }
             _ => {}

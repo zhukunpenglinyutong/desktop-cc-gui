@@ -72,13 +72,16 @@ fn part_delta(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, prope
     if delta.is_empty() {
         return;
     }
-    view.saw_content = true;
-    match view.part_types.get(&key).map(String::as_str) {
-        Some("reasoning") => core.dispatch_event(state, EngineEvent::Thinking(delta.to_string())),
+    let event = match view.part_types.get(&key).map(String::as_str) {
+        // Tool state is projected by handle_tool_part, never as reply text.
+        Some("tool") => return,
+        Some("reasoning") => EngineEvent::Thinking(delta.to_string()),
         // Unknown parts default to text: part.updated normally lands
         // before the first delta, and text is the common case.
-        _ => core.dispatch_event(state, EngineEvent::Delta(delta.to_string())),
-    }
+        _ => EngineEvent::Delta(delta.to_string()),
+    };
+    view.saw_content = true;
+    core.dispatch_event(state, event);
 }
 
 fn assistant_message(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, info: &Value) {

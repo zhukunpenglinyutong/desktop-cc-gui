@@ -340,12 +340,14 @@ describe("computer-use sends", () => {
     }
   });
 
-  it("disarms Esc-to-stop when the turn settles", async () => {
-    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "normal-done", sessionId: "s-1" });
+  it.each(["done", "error"] as const)("disarms Esc exactly once on %s", async kind => {
+    const runId = "normal-" + kind;
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: "s-1" });
     await useChatStore.getState().send("打开计算器", [], { computerUse: true });
     vi.mocked(ipc.computerUseSetActive).mockClear();
-    done("normal-done");
-    expect(vi.mocked(ipc.computerUseSetActive)).toHaveBeenCalledWith(false);
+    const event = { runId, sessionId: "s-1", engine: "omp", seq: 2, kind, data: kind === "done" ? {} : "failed" };
+    handleEngineEvents([event, event], engineDeps());
+    expect(ipc.computerUseSetActive).toHaveBeenCalledExactlyOnceWith(false);
     expect(runRouting.size).toBe(0);
     expect(useChatStore.getState().bySession[KEY].streaming).toBe(false);
   });

@@ -11,6 +11,7 @@ import {
   stoppingRuns,
   patchSession,
   rememberSettledRun,
+  recordTerminal,
   runRouting,
   setSessionFlag,
   settleLiveRows,
@@ -34,6 +35,9 @@ import {
   interruptingRunTerminals,
   type ChatEngineEvent,
   dropRunUsage,
+  hasOtherActiveRun,
+  runDisplayPhase,
+  rememberSettledRunTombstone,
   patchGrantBySeq,
   patchQuestionByRequestId,
   upsertSessionMetaInto,
@@ -214,13 +218,10 @@ function createPlanReviewActions({ get, set }: MessagingDeps): Pick<
 type InterruptContext = Pick<SendContext, "get" | "set" | "pendingSends" | "replayDeps">;
 
 function settleInterruptedSession(set: StoreSet, key: string) {
-  // Settle locally FIRST: the killed run's done event can arrive while
-  // the kill IPCs below are still in flight, and onDone drains the queue
-  // whenever interrupted is still false — that would fire the next
-  // queued message right after the user pressed stop.
   const pending = drainPending(key);
   set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
+    const cur = s.bySession[key];
+    if (!cur) return {};
     const messages = settleLiveRows(applyPendingStream(cur, pending));
     return {
       bySession: {
@@ -230,6 +231,7 @@ function settleInterruptedSession(set: StoreSet, key: string) {
           messages: cancelPendingQuestions(messages),
           streaming: false,
           interrupted: true,
+          turnUsage: null,
           turnStartedAt: null,
           retry: null,
         },
@@ -240,10 +242,22 @@ function settleInterruptedSession(set: StoreSet, key: string) {
   });
 }
 
-function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId: string) {
+function settleInterruptedRun(context: InterruptContext, key: string, runId: string, sameTurn = true) {
+  const { get, set, replayDeps } = context;
   finishRunLifecycle(runId, "cancelled");
+  rememberSettledRunTombstone(runId, replayDeps);
+  recordTerminal(runId, "error");
   const session = get().bySession[key];
-  if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
+  const phase = runDisplayPhase(runId);
+  // A replacement can already be streaming or even have settled. Only touch
+  // rows owned by this run and never recreate an archived session.
+  const drained = drainPendingRun(session ?? EMPTY_SESSION, key, runId, phase);
+  if (session && (sameTurn || session.messages.some(row => row.runId === runId || row.question?.runId === runId))) {
+    const messages = cancelPendingQuestions(settleLiveRowsForRun(drained, runId, phase), [runId]);
+    if (messages !== session.messages || sameTurn) {
+      patchSession(set, key, { messages, settledRunIds: rememberSettledRun(session, runId) });
+    }
+  }
   retireRunRoute(runId);
   dropRunUsage(runId);
 }
@@ -282,18 +296,8 @@ async function interruptOwnedRun(context: InterruptContext, runId: string) {
     const computerUse = ownsComputerUse(get().bySession[key], runId);
     if (pending?.runId === runId) pending.cancelled = true;
     const shared = (pending && pending.runId !== runId)
-      || [...runRouting].some(([other, route]) => other !== runId && route === key);
+      || hasOtherActiveRun(key, runId);
     if (!shared) settleInterruptedSession(set, key);
-    else {
-      const session = get().bySession[key];
-      if (session) {
-        const messages = settleLiveRowsForRun(
-          drainPendingRun(session, key, runId),
-          runId,
-        );
-        patchSession(set, key, { messages: cancelPendingQuestions(messages, [runId]) });
-      }
-    }
     settleInterruptedRun(context, key, runId);
     if (computerUse) releaseComputerUseIfIdle(get());
     if (!shared) void get().refreshSessionUsage(key);
@@ -310,7 +314,11 @@ async function interruptByKey(context: InterruptContext, key: string) {
   cancelRefreshCheck(key);
   // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
   // so its late launch does not start a run the user already stopped.
-  const pendingSend = pendingSends.get(key);
+  const original = get().bySession[key];
+  const launch = pendingSends.get(key);
+  // A session announcement may already have transferred this pending
+  // launch to a native key while a new tab reuses its draft key.
+  const pendingSend = launch && (runRouting.get(launch.runId) ?? key) === key ? launch : undefined;
   if (pendingSend) {
     pendingSend.cancelled = true;
     pendingSends.delete(key);
@@ -318,7 +326,7 @@ async function interruptByKey(context: InterruptContext, key: string) {
   // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
   const deadRunIds: string[] = [];
   for (const [runId, routed] of runRouting) {
-    if (routed !== key || stoppingRuns.has(runId)) continue;
+    if (routed !== key || stoppingRuns.has(runId) || interruptingRunTerminals.has(runId)) continue;
     deadRunIds.push(runId);
     // An early native session event moves routing before the ACK. The
     // launch still lives under its original draft key until invoke returns.
@@ -326,30 +334,41 @@ async function interruptByKey(context: InterruptContext, key: string) {
       if (launch.runId === runId) launch.cancelled = true;
     }
     stoppingRuns.add(runId);
+    interruptingRunTerminals.set(runId, []);
   }
   const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-  settleInterruptedSession(set, key);
-  // Registry is keyed by native session id once known; before that the
-  // run id routes. Try both.
-  const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-  if (sessionId && !key.startsWith("new:"))
-    await ipc.interruptSession(sessionId).catch(() => false);
-  // Independent kills, one IPC call per routed run — fired together.
-  await Promise.all(
-    deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
-  );
-  // The runs are dead: drop their routing and usage entries so the maps
-  // cannot grow forever. (A late done event would also remove them.)
-  for (const runId of deadRunIds) {
-    // Plugins observing this turn must receive its cancelled terminal state;
-    // without it a registered lifecycle never settles.
-    stoppingRuns.delete(runId);
-    settleInterruptedRun(context, key, runId);
+  // Launch both lookups before yielding. After this point a native session
+  // id could address a replacement, so never retry a delayed stop by key.
+  const sessionId = key.startsWith("new:") ? "" : key.slice(key.indexOf("/") + 1);
+  const nativeStop = sessionId ? ipc.interruptSession(sessionId).catch(() => false) : false;
+  const [nativeStopped, results] = await Promise.all([
+    nativeStop,
+    Promise.all(deadRunIds.map(id => ipc.interruptSession(id).catch(() => false))),
+  ]);
+  const stopped: string[] = [];
+  const diagnostics: ChatEngineEvent[] = [];
+  for (const [index, id] of deadRunIds.entries()) {
+    const terminal = interruptingRunTerminals.get(id)?.[0];
+    interruptingRunTerminals.delete(id);
+    stoppingRuns.delete(id);
+    if (runRouting.get(id) !== key) continue;
+    // A terminal can beat a negative host reply. A launch awaiting its
+    // receipt retries cancellation by the confirmed id in acceptLaunch.
+    if (results[index] || terminal || pendingSend?.runId === id) {
+      stopped.push(id);
+      if (terminal && engineEvents.uncertainOpenCodeResult(terminal)) diagnostics.push(terminal);
+    }
   }
+  const current = get().bySession[key];
+  const sameTurn = !!original && !!current?.streaming && current.turnStartedAt === original.turnStartedAt &&
+    current.historySource === original.historySource && current.settledRunIds === original.settledRunIds;
+  const accepted = stopped.length > 0 || !!pendingSend || (!deadRunIds.length && nativeStopped);
+  for (const id of stopped) settleInterruptedRun(context, key, id, sameTurn);
   if (computerUse) releaseComputerUseIfIdle(get());
-  // Refresh without holding Stop: the read can take three loads with
-  // backoff, and Stop must complete immediately (every other caller
-  // fires and forgets).
+  if (!accepted || !sameTurn || (pendingSends.has(key) && pendingSends.get(key) !== launch) ||
+      hasOtherActiveRun(key, "")) return;
+  settleInterruptedSession(set, key);
+  for (const event of diagnostics) engineEvents.onWarn(event, key, context.replayDeps);
   void get().refreshSessionUsage(key);
 }
 

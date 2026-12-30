@@ -144,6 +144,7 @@ function beginTurn(
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
   const hookRunId = newId();
+  context.events.beginRunIdentity(hookRunId, key);
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
   const pendingSend = { cancelled: false, runId: hookRunId };
@@ -243,6 +244,7 @@ function abandonedDuringPreparation(turn: PreparedTurn) {
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
   releaseUnacked();
+  turn.context.events.dropRunUsage(turn.hookRunId);
   withdrawUnsent(turn, key);
   if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
   return true;

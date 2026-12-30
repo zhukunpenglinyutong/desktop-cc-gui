@@ -142,6 +142,7 @@ it.each(["press", "finish", "orphan"])("keeps Esc operational when refreshEngine
     const receive = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
     receive([{ runId: archiveRunId, engine: "omp", sessionId: "r1", seq: 1, kind: "done", data: { usage: null } }]);
     expect(ipc.computerUseSetActive).toHaveBeenLastCalledWith(false);
+    expect(get().bySession["omp/r1"]).toBeUndefined();
     return;
   }
 
@@ -150,7 +151,7 @@ it.each(["press", "finish", "orphan"])("keeps Esc operational when refreshEngine
   expect(ipc.interruptSession).toHaveBeenCalledWith(archiveRunId);
 });
 
-it("retains the actual id if an archive arrives before a legacy send acknowledgement", async () => {
+it.each(["requested", "changed"])("retains the %s id on Esc after archive before ACK", async mode => {
   const { esc, item } = await setupComputerUse();
   const launch = Promise.withResolvers<Awaited<ReturnType<typeof ipc.sendMessage>>>();
   vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
@@ -158,12 +159,15 @@ it("retains the actual id if an archive arrives before a legacy send acknowledge
   await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
   vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([item]);
   await get().refreshSessions();
-  launch.resolve({ runId: "legacy", sessionId: null });
+  const runId = mode === "requested" ? vi.mocked(ipc.sendMessage).mock.calls[0][0].runId! : "archive-legacy";
+  launch.resolve({ runId, sessionId: null });
   await sending;
-  expect(runRouting.get("legacy")).toBe("omp/r1");
+  expect(runRouting.get(runId)).toBe("omp/r1");
   esc();
   await vi.waitFor(() => expect(ipc.computerUseSetActive).toHaveBeenLastCalledWith(false));
-  expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith("legacy");
+  expect(ipc.interruptSession).toHaveBeenCalledExactlyOnceWith(runId);
+  expect(runRouting.has(runId)).toBe(false);
+  expect(get().bySession["omp/r1"]).toBeUndefined();
 });
 
 it("keeps Esc for a second local run and never interrupts another client's run", async () => {

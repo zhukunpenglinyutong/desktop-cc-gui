@@ -126,6 +126,15 @@ fn inferred_duration(row: &LineRow, user_ts: Option<i64>) -> Option<i64> {
         .then_some(duration)
 }
 
+/// Match the live reply predicate. Keep punctuation-only rows for sequence
+/// numbers and command pairing without making them the owner of turn spend.
+fn visible_reply(text: &str) -> bool {
+    static VISIBLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{L}\p{N}\p{Extended_Pictographic}]").unwrap()
+    });
+    VISIBLE.is_match(text)
+}
+
 /// Shared fold over extracted rows (usage markers, tool-result pairing,
 /// durations, seq numbering) — opencode feeds it from its storage-tree walk
 /// instead of an NDJSON line reader.
@@ -134,6 +143,7 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
     let mut request_scope = 0;
+    let mut request_row = None;
     let mut usage_target: Option<usize> = None;
     let mut turn_usage = TurnUsage::default();
     let mut pending_usage = None;
@@ -145,7 +155,8 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     for mut row in rows {
         // A compaction owns its own readings, even within a native task. With
         // no prior answer, pre-marker readings belong to the marker itself.
-        let is_reply = matches!(row.role.as_str(), "assistant" | COMPACT_SUMMARY_ROLE);
+        let is_reply = row.role == COMPACT_SUMMARY_ROLE
+            || (row.role == "assistant" && visible_reply(&row.text));
         let separate_compaction = is_reply
             && usage_target.is_some_and(|index| {
                 row.role == COMPACT_SUMMARY_ROLE || messages[index].role == COMPACT_SUMMARY_ROLE
@@ -154,26 +165,35 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             || (row.role == "user" && row.has_content())
             || separate_compaction
         {
-            turn_usage.finish(&mut messages, usage_target.take());
+            turn_usage.finish(&mut messages, usage_target.take(), request_row.take());
+            if request_scope != row.request_scope {
+                last_user_ts = None;
+            }
             pending_usage = None;
             request_scope = row.request_scope;
         }
         // A Claude post-compaction reading is occupancy, never another
         // prompt. It cannot be added to the last or the following reply.
         if row.occupancy_only {
-            if let (Some(index), Some(snapshot)) = (usage_target, row.usage) {
-                let last = &mut messages[index];
-                if !last.usage.as_ref().is_some_and(Value::is_object) {
-                    last.usage = Some(serde_json::json!({}));
-                }
-                if let Some(usage) = last.usage.as_mut() {
-                    usage["context_usage"] = snapshot;
-                }
+            if !turn_usage.steps.is_empty() {
+                // The turn aggregate is written at finish, after this row.
+                turn_usage.occupancy = row.usage;
+            } else if let (Some(index), Some(snapshot)) = (usage_target.or(request_row), row.usage)
+            {
+                let usage = messages[index]
+                    .usage
+                    .get_or_insert_with(|| serde_json::json!({}));
+                usage["context_usage"] = snapshot;
             }
             continue;
         }
-        if row.role == "__opencode_step__" {
-            turn_usage.opencode_step(row.usage);
+        if row.role == "__window__" {
+            turn_usage.window = row.usage.as_ref().and_then(super::valid_context_window);
+            continue;
+        }
+        if row.role == "__response_step__" {
+            turn_usage.keep_request_occupancy = true;
+            turn_usage.source_step(row.response_id, row.usage);
             continue;
         }
         // A confirmed local summary carries its own usage, detached from the
@@ -215,6 +235,7 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             continue;
         }
         if row.role == "user" {
+            request_row = Some(messages.len());
             last_user_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         }
         let duration_ms = row
@@ -262,6 +283,6 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             images: row.images,
         });
     }
-    turn_usage.finish(&mut messages, usage_target);
+    turn_usage.finish(&mut messages, usage_target, request_row);
     ParsedSession { messages }
 }

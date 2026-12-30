@@ -1,6 +1,9 @@
 use super::config::{mode_id, permission_config_value, resolve_model_value, rpc_code, rpc_error};
 use super::*;
-use crate::engine::acp_turn::tests::{self as acp_tests, test_core};
+use crate::engine::acp_turn::{
+    tests::{self as acp_tests, test_core},
+    usage_update,
+};
 fn modes_result(modes: Value) -> Value {
     json!({ "sessionId": "mvs_a", "modes": { "availableModes": modes } })
 }
@@ -226,27 +229,30 @@ fn rpc_error_recovery_keeps_code_and_message() {
 }
 
 #[test]
-fn context_updates_do_not_report_the_entire_window_as_billed_input() {
-    let usage = usage_update(&json!({"update":{
-        "sessionUpdate":"usage_update","used":120,"size":1000
-    }})).unwrap();
-    assert_eq!(usage["context_usage"]["input_tokens"], 120);
-    assert!(usage.get("input_tokens").is_none());
-    let result = json!({"_meta":{"inputTokens":100,"cacheRead":100,"outputTokens":30}});
-    let bill = prompt_usage_with_context(&result, Some(&usage)).unwrap();
-    assert_eq!(bill["context_usage"]["input_tokens"], 120);
-    assert_eq!(bill["model_context_window"], 1000);
-    assert_eq!(bill["totalTokens"], 230);
+fn invalid_cache_and_unsafe_totals_do_not_mask_measured_output() {
+    let usage = prompt_usage(&json!({"_meta":{
+        "outputTokens":30, "cacheRead":u64::MAX, "totalTokens":1_u64 << 53
+    }}))
+    .unwrap();
+    assert_eq!(usage, json!({"outputTokens":30}));
+    let usage = prompt_usage(&json!({"_meta":{
+        "inputTokens":(1_u64 << 53) - 1, "outputTokens":30
+    }}))
+    .unwrap();
+    assert!(usage.get("totalTokens").is_none());
+    assert_eq!(usage["outputTokens"], 30);
 }
 
 #[test]
 fn usage_and_updates_project_onto_frontend_keys() {
-    let usage = prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } }))
-        .unwrap();
+    let usage =
+        prompt_usage(&json!({ "_meta": { "inputTokens": 10, "outputTokens": 5 } })).unwrap();
     assert_eq!(usage["totalTokens"], json!(15));
     assert_eq!(
-        usage_update(&json!({"update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}}))
-            .unwrap()["model_context_window"],
+        usage_update(
+            &json!({"update": {"sessionUpdate": "usage_update", "used": 100, "size": 200000}})
+        )
+        .unwrap()["model_context_window"],
         json!(200000)
     );
     assert!(usage_update(&json!({"update": {"sessionUpdate": "agent_message_chunk"}})).is_none());
@@ -256,7 +262,8 @@ fn usage_and_updates_project_onto_frontend_keys() {
     assert!(partial.get("totalTokens").is_none());
     let cached = prompt_usage(&json!({"_meta":{
         "inputTokens":40,"outputTokens":20,"cacheReadTokens":50,"cacheWriteTokens":10
-    }})).unwrap();
+    }}))
+    .unwrap();
     assert_eq!(cached["totalTokens"], 120);
     assert_eq!(cached["cacheRead"], 50);
     assert_eq!(cached["cacheWrite"], 10);

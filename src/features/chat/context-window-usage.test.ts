@@ -72,6 +72,42 @@ describe("the context gauge holds its scale when a usage snapshot omits the wind
     expect(contextMax()).toBe(1_000_000);
   });
 
+  it("updates context capacity without billing an unmeasured turn or losing the numerator", () => {
+    const base = { engine: "codex", sessionId: "capacity", runId: "capacity-first" };
+    const current = () => useChatStore.getState().bySession["codex/capacity"];
+    handleEngineEvents([
+      { ...base, seq: 1, kind: "delta", data: "first" },
+      { ...base, seq: 2, kind: "usage", data: { input_tokens: 100, output_tokens: 20, model_context_window: 1000 } },
+      { ...base, seq: 3, kind: "done", data: {} },
+    ], deps());
+    expect(usageBreakdown(current().usage, contextMax("codex/capacity"))?.pct).toBe(12);
+    const next = { ...base, runId: "capacity-second" };
+    handleEngineEvents([
+      { ...next, seq: 1, kind: "message", data: { role: "assistant", text: "second" } },
+      { ...next, seq: 2, kind: "usage", data: { model_context_window: 2000 } },
+    ], deps());
+    expect(current().turnUsage).toBeNull();
+    expect(usageBreakdown(current().usage, contextMax("codex/capacity"))?.pct).toBe(6);
+    handleEngineEvents([{ ...next, seq: 3, kind: "done", data: {} }], deps());
+    expect(current().messages.at(-1)?.usage).toBeUndefined();
+    expect(parseUsage(current().usage)).toMatchObject({ total: 120, contextWindow: 2000 });
+  });
+
+  it.each(["usage", "done"] as const)("keeps contradictory Codex reads out of %s metrics", kind => {
+    const base = { engine: "codex", sessionId: "invalid-split", runId: `invalid-split-${kind}` };
+    const usage = { input_tokens: 0, cached_input_tokens: 40, output_tokens: 20, total_tokens: 20 };
+    handleEngineEvents([{ ...base, seq: 1, kind: "delta", data: "answer" }], deps());
+    if (kind === "usage") {
+      handleEngineEvents([{ ...base, seq: 2, kind, data: usage, genMs: 200 }], deps());
+    }
+    handleEngineEvents([{ ...base, seq: 3, kind: "done", data: { usage }, genMs: kind === "done" ? 200 : undefined }], deps());
+    const row = useChatStore.getState().bySession["codex/invalid-split"].messages.at(-1)!;
+    expect(parseUsage(row.usage)).toMatchObject({ output: 20, total: 20 });
+    expect(row.cacheReadReported).toBe(false);
+    expect(turnPerformance(row.usage, row.generationMs, row.cacheReadReported, row.generationOutputTokens))
+      .toMatchObject({ cacheHitPercent: null, tokensPerSecond: 100 });
+  });
+
   it("keeps the window when the usage snapshot is re-read from session history", async () => {
     expect(contextMax()).toBe(1_000_000);
 
