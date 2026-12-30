@@ -182,6 +182,17 @@ export function messages(text: Localize) {
         "Discard all changes to {{count}} files? This cannot be undone.",
         "파일 {{count}}개의 변경 사항을 모두 버릴까요? 되돌릴 수 없습니다.",
       ),
+      statusTimeout: text("读取 Git 状态超时，请重试。", "Git status timed out. Try again.", "Git 상태 조회 시간이 초과되었습니다. 다시 시도하세요."),
+      commitChanged: text(
+        "分支或待提交文件已变化，未提交。请核对后重试。",
+        "The branch or files changed. Nothing was committed. Review your selection and try again.",
+        "브랜치 또는 커밋할 파일이 변경되어 커밋하지 않았습니다. 선택 항목을 확인하고 다시 시도하세요.",
+      ),
+      writeBusy: text(
+        "仓库正在执行其他 Git 操作，请稍后重试。",
+        "Another Git operation is in progress. Try again shortly.",
+        "다른 Git 작업이 진행 중입니다. 잠시 후 다시 시도하세요.",
+      ),
       commitUnstageConfirm: text(
         "提交所选变更前，需要先将 {{count}} 个已暂存但未勾选的文件移出暂存区（改动本身不会丢失）。继续提交吗？",
         "Committing the selected files will first unstage {{count}} staged file(s) that are not selected (their changes stay in the worktree). Continue?",

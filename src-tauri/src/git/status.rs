@@ -245,7 +245,7 @@ fn ahead_behind(repo: &Repository) -> Option<(usize, usize)> {
 /// Branch label for the status header. An unborn HEAD (fresh `git init`, no
 /// commit yet) fails `repo.head()` but still points at its branch
 /// symbolically — show that name rather than a bare "HEAD".
-fn head_branch_label(repo: &Repository) -> String {
+pub(super) fn head_branch_label(repo: &Repository) -> String {
     if let Some(name) = repo
         .head()
         .ok()

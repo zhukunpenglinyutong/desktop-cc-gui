@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { GitStatus } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { useGitStore } from "./store";
@@ -67,104 +67,68 @@ export function useRepositoryFeedback(path: string) {
 
 type Feedback = ReturnType<typeof useRepositoryFeedback>;
 
-/** Which files the commit footer's checkbox selection holds. Staged files
- *  start selected; a status refresh drops vanished paths and adopts files that
- *  became staged outside the panel (CLI, another window). The refresh adjust
- *  happens during render so a stale selection never reaches a committed frame. */
-function useChangesSelection(status: GitStatus | undefined) {
-  const stagedPaths = useMemo(() => status?.staged.map((f) => f.path) ?? [], [status]);
-  const [selectedFiles, setSelectedFiles] = useState<Set<string>>(() => new Set(stagedPaths));
-  const [previousStaged, setPreviousStaged] = useState<string[]>(stagedPaths);
-
-  if (previousStaged !== stagedPaths) {
-    setPreviousStaged(stagedPaths);
-    setSelectedFiles((prev) => {
-      const allCurrentPaths = new Set([
-        ...stagedPaths,
-        ...(status?.unstaged ?? []).map((f) => f.path),
-        ...(status?.untracked ?? []).map((f) => f.path),
-      ]);
-      const next = new Set<string>();
-      for (const path of prev) {
-        if (allCurrentPaths.has(path)) next.add(path);
-      }
-      const previousStagedSet = new Set(previousStaged);
-      for (const path of stagedPaths) {
-        if (!previousStagedSet.has(path)) next.add(path);
-      }
-      return next;
-    });
+/** Select staged paths by default, but keep explicit choices until
+ * a successful read shows the file is gone. Errors are not empty snapshots. */
+function useChangesSelection(status: GitStatus | undefined, committing: boolean) {
+  const [selection, setSelection] = useState(() => ({
+    status,
+    checked: new Set(status?.staged.map((f) => f.path)),
+    excluded: new Set<string>(),
+  }));
+  const revision = useRef(0);
+  if (status && status !== selection.status) {
+    const present = new Set([...status.staged, ...status.unstaged, ...status.untracked].map(f => f.path));
+    const checked = new Set([...selection.checked].filter(path => present.has(path)));
+    const excluded = new Set([...selection.excluded].filter(path => present.has(path)));
+    for (const { path } of status.staged) {
+      // A commit check may reveal files staged elsewhere. Keep the exact
+      // selection the user is about to confirm, even if they cancel.
+      if (committing && !checked.has(path)) excluded.add(path);
+      if (!excluded.has(path)) checked.add(path);
+    }
+    setSelection({ status, checked, excluded });
   }
 
-  const toggleSelectFile = useCallback((path: string) => {
-    setSelectedFiles((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) {
-        next.delete(path);
-      } else {
-        next.add(path);
+  const select = useCallback((paths: string[], value?: boolean) => {
+    revision.current++;
+    setSelection((prev) => {
+      const checked = new Set(prev.checked);
+      const excluded = new Set(prev.excluded);
+      const on = value ?? !paths.every(path => checked.has(path));
+      for (const path of paths) {
+        if (on) {
+          checked.add(path);
+          excluded.delete(path);
+        } else {
+          checked.delete(path);
+          excluded.add(path);
+        }
       }
-      return next;
+      return { ...prev, checked, excluded };
     });
   }, []);
+  const toggleSelectFile = useCallback((path: string) => select([path]), [select]);
 
-  const toggleSelectDir = useCallback((paths: string[]) => {
-    setSelectedFiles((prev) => {
-      const next = new Set(prev);
-      const allSelected = paths.every((p) => next.has(p));
-      if (allSelected) {
-        for (const p of paths) next.delete(p);
-      } else {
-        for (const p of paths) next.add(p);
-      }
-      return next;
-    });
-  }, []);
-
-  const toggleSelectGroup = useCallback((paths: string[]) => {
-    setSelectedFiles((prev) => {
-      const next = new Set(prev);
-      const allSelected = paths.length > 0 && paths.every((p) => next.has(p));
-      if (allSelected) {
-        for (const p of paths) next.delete(p);
-      } else {
-        for (const p of paths) next.add(p);
-      }
-      return next;
-    });
-  }, []);
-
-  return { selectedFiles, setSelectedFiles, toggleSelectFile, toggleSelectDir, toggleSelectGroup };
+  return {
+    selectedFiles: selection.checked, select, revision,
+    toggleSelectFile, toggleSelectDir: select, toggleSelectGroup: select,
+  };
 }
 
 function useIndexActions(
   gitWorkspacePath: string,
   run: Feedback["run"],
-  setSelectedFiles: ReturnType<typeof useChangesSelection>["setSelectedFiles"],
+  select: ReturnType<typeof useChangesSelection>["select"],
 ) {
-  const stage = useCallback(
-    (files: string[]) => {
-      setSelectedFiles((prev) => {
-        const next = new Set(prev);
-        for (const f of files) next.add(f);
-        return next;
-      });
-      run("stage", () => useGitStore.getState().stage(gitWorkspacePath, files));
-    },
-    [run, gitWorkspacePath, setSelectedFiles],
-  );
+  const stage = useCallback((files: string[]) => {
+    select(files, true);
+    run("stage", () => useGitStore.getState().stage(gitWorkspacePath, files));
+  }, [run, gitWorkspacePath, select]);
 
-  const unstage = useCallback(
-    (files: string[]) => {
-      setSelectedFiles((prev) => {
-        const next = new Set(prev);
-        for (const f of files) next.delete(f);
-        return next;
-      });
-      run("unstage", () => useGitStore.getState().unstage(gitWorkspacePath, files));
-    },
-    [run, gitWorkspacePath, setSelectedFiles],
-  );
+  const unstage = useCallback((files: string[]) => {
+    select(files, false);
+    run("unstage", () => useGitStore.getState().unstage(gitWorkspacePath, files));
+  }, [run, gitWorkspacePath, select]);
 
   const stageOne = useCallback((file: string) => stage([file]), [stage]);
   const unstageOne = useCallback((file: string) => unstage([file]), [unstage]);
@@ -185,82 +149,74 @@ function useDiscard(gitWorkspacePath: string, run: Feedback["run"]) {
   return { discardTarget, setDiscardTarget, discardRow, confirmDiscard };
 }
 
-interface CommitPlan {
-  /** Compare the original draft on completion. Only trim the message sent to Git. */
+interface CommitRequest {
   message: string;
-  toStage: string[];
+  branch: string;
+  selected: Set<string>;
+  revision: number;
+}
+
+interface PendingCommit extends CommitRequest {
   toUnstage: string[];
 }
 
-function planCommit(message: string, status: GitStatus, selectedFiles: Set<string>): CommitPlan {
-  const stagedSet = new Set(status.staged.map((f) => f.path));
-  // A checked file commits in full: anything still sitting in the
-  // worktree (unstaged or untracked) gets staged too, so a partially
-  // staged file never commits only its indexed half.
-  const worktreePaths = new Set([
-    ...status.unstaged.map((f) => f.path),
-    ...status.untracked.map((f) => f.path),
-  ]);
-  const toStage: string[] = [];
-  const toUnstage: string[] = [];
-  for (const path of selectedFiles) {
-    if (worktreePaths.has(path)) {
-      toStage.push(path);
-    }
+function planCommit(status: GitStatus, request: CommitRequest) {
+  const { selected, branch } = request;
+  const staged = new Set(status.staged.map(f => f.path));
+  const worktree = new Set([...status.unstaged, ...status.untracked].map(f => f.path));
+  const files = [...selected];
+  if (branch !== status.branch || files.some(path => !staged.has(path) && !worktree.has(path))) {
+    throw new Error("GIT_COMMIT_CHANGED");
   }
-  for (const path of stagedSet) {
-    if (!selectedFiles.has(path)) {
-      toUnstage.push(path);
-    }
-  }
-
-  return { message, toStage, toUnstage };
+  // A checked file commits in full, including edits after a partial stage.
+  const toStage = files.filter(path => worktree.has(path));
+  const toUnstage = [...staged].filter(path => !selected.has(path));
+  return { files, branch, toStage, toUnstage };
 }
 
 function useCommit(
-  gitWorkspacePath: string,
+  path: string,
   status: GitStatus | undefined,
-  selectedFiles: Set<string>,
+  { selectedFiles, revision }: ReturnType<typeof useChangesSelection>,
   { run, commitMsg, clearCommittedMessage }: Feedback,
 ) {
-  /** Commit waiting on confirmation because it would unstage files the user
-   *  staged but left unchecked — that reshuffles the index (e.g. hunks
-   *  placed with `git add -p`), so it never happens silently. */
-  const [pendingCommitPlan, setPendingCommitPlan] = useState<CommitPlan | null>(null);
+  const [pendingCommitPlan, setPendingCommitPlan] = useState<PendingCommit | null>(null);
+  // A late preflight must never start writing after the originating panel
+  // has been replaced, or after a new checkbox choice.
+  useLayoutEffect(() => () => { revision.current++; }, [revision]);
 
-  const runCommitPlan = useCallback(
-    (plan: CommitPlan) => {
-      run("commit", async () => {
-        if (plan.toUnstage.length > 0) {
-          await useGitStore.getState().unstage(gitWorkspacePath, plan.toUnstage);
+  const checkAndCommit = (request: CommitRequest, confirmed?: string[]) => {
+    run("commit", async () => {
+      await useGitStore.getState().refresh(path, "replace");
+      const git = useGitStore.getState();
+      const current = git.statusByWorkspace[path];
+      if (!current || revision.current !== request.revision) return;
+      const plan = planCommit(current, request);
+      if (confirmed) {
+        // The number alone is insufficient. A different path may now be staged.
+        const approved = new Set(confirmed);
+        if (approved.size !== plan.toUnstage.length || plan.toUnstage.some(p => !approved.has(p))) {
+          throw new Error("GIT_COMMIT_CHANGED");
         }
-        if (plan.toStage.length > 0) {
-          await useGitStore.getState().stage(gitWorkspacePath, plan.toStage);
-        }
-        await useGitStore.getState().commit(gitWorkspacePath, plan.message.trim());
-        clearCommittedMessage(plan.message);
-      });
-    },
-    [run, gitWorkspacePath, clearCommittedMessage],
-  );
+      } else if (plan.toUnstage.length) {
+        setPendingCommitPlan({ ...request, toUnstage: plan.toUnstage });
+        return;
+      }
+      await git.commit(path, request.message.trim(), plan);
+      clearCommittedMessage(request.message);
+    });
+  };
 
-  const confirmCommitPlan = useCallback(() => {
-    if (pendingCommitPlan === null) return;
-    const plan = pendingCommitPlan;
+  const confirmCommitPlan = () => {
+    if (!pendingCommitPlan) return;
     setPendingCommitPlan(null);
-    runCommitPlan(plan);
-  }, [pendingCommitPlan, runCommitPlan]);
+    checkAndCommit(pendingCommitPlan, pendingCommitPlan.toUnstage);
+  };
 
-  const handleCommitSelected = useCallback(async () => {
-    if (!commitMsg.trim() || selectedFiles.size === 0 || !status) return;
-
-    const plan = planCommit(commitMsg, status, selectedFiles);
-    if (plan.toUnstage.length > 0) {
-      setPendingCommitPlan(plan);
-      return;
-    }
-    runCommitPlan(plan);
-  }, [commitMsg, selectedFiles, status, runCommitPlan]);
+  const handleCommitSelected = async () => {
+    if (!commitMsg.trim() || !selectedFiles.size || !status) return;
+    checkAndCommit({ message: commitMsg, branch: status.branch, selected: selectedFiles, revision: revision.current });
+  };
 
   return { pendingCommitPlan, setPendingCommitPlan, confirmCommitPlan, handleCommitSelected };
 }
@@ -271,10 +227,10 @@ export function useChangesActions(
   feedback: Feedback,
 ) {
   const { run, clearActionError } = feedback;
-  const selection = useChangesSelection(status);
-  const index = useIndexActions(gitWorkspacePath, run, selection.setSelectedFiles);
+  const selection = useChangesSelection(status, feedback.pending.commit === true);
+  const index = useIndexActions(gitWorkspacePath, run, selection.select);
   const discard = useDiscard(gitWorkspacePath, run);
-  const commit = useCommit(gitWorkspacePath, status, selection.selectedFiles, feedback);
+  const commit = useCommit(gitWorkspacePath, status, selection, feedback);
 
   /** Dismiss the header error. A failed refresh clears the status, so its
    *  reason lives in the body (StatusErrorState) until a re-read succeeds;

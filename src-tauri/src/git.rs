@@ -53,6 +53,13 @@ pub struct GitStatus {
     pub behind: Option<usize>,
 }
 
+/// The changes panel's reviewed commit scope. Older clients omit it.
+#[derive(Deserialize)]
+pub struct GitCommitExpectation {
+    pub branch: String,
+    pub files: Vec<String>,
+}
+
 /// Compact status for a directory that is itself a Git worktree root,
 /// rendered inline in the file tree. Unlike `GitStatus` it carries no file
 /// paths or diff stats — only the branch plus change counts.
@@ -196,10 +203,16 @@ pub async fn git_discard(path: String, files: Vec<String>) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn git_commit(path: String, message: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || git_commit_blocking(&path, &message))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn git_commit(
+    path: String,
+    message: String,
+    expected: Option<GitCommitExpectation>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_commit_blocking(&path, &message, expected.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
