@@ -141,12 +141,31 @@
     to { transform: scaleX(1); }
   }
 
+  --animate-run-status-progress: run-status-progress 1.6s ease-in-out infinite;
+  @keyframes run-status-progress {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(300%); }
+  }
+
   /* 编辑器查找/替换浮层入场：淡入 + 轻微下滑。规则见
    * docs/ui-ux-spec.zh-CN.md §3 的「代码编辑器查找/替换」条目。 */
   --animate-editor-search-in: editor-search-in 150ms ease-out;
   @keyframes editor-search-in {
     from { opacity: 0; transform: translateY(-4px); }
     to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 泳道四角星仅缩放并改变透明度。 */
+  --animate-swimlane-star-breath: swimlane-star-breath 2.6s ease-in-out infinite;
+  @keyframes swimlane-star-breath {
+    0%, 100% { opacity: 0.58; transform: scale(0.92); }
+    50% { opacity: 1; transform: scale(1.06); }
+  }
+
+  --animate-swimlane-edge-flow: swimlane-edge-flow 1.8s linear infinite;
+  @keyframes swimlane-edge-flow {
+    from { stroke-dashoffset: 16; }
+    to { stroke-dashoffset: 0; }
   }
 }
 

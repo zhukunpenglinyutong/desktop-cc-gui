@@ -1,6 +1,7 @@
 //! Live engine child-process registry: session/run-id keyed entries,
 //! interrupt routing, and teardown sweeps.
 
+use super::activity::{self, ClaudeTaskOwner};
 use super::reader::READER_SETTLE_GRACE;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};

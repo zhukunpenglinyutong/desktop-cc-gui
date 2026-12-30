@@ -173,15 +173,16 @@ async fn plain_stdout_tail_surfaces_on_failed_exit_without_stderr() {
     assert!(data.contains("unrecognized arguments"), "{data}");
 }
 
-/// The first turn settles at its own result even with a task pending, so
-/// the UI is idle; a CLI that then dies without a follow-up adds nothing.
+    /// The first turn settles at its result while the task stays live. EOF
+    /// then stops only still-running native tasks without starting a turn.
 #[tokio::test]
 async fn claude_pending_background_task_still_settles_on_eof() {
     let events = replay_engine_output(
         "claude",
         Box::new(claude::ClaudeEngine::new()),
         &[
-            claude_tasks_changed(&["bg1"]),
+                claude_tasks_changed(&["bg1", "bg2"]),
+                serde_json::json!({"type":"system","subtype":"task_notification","task_id":"bg2","status":"completed"}),
             claude_text_delta("started"),
             claude_result(),
         ],
@@ -191,7 +192,12 @@ async fn claude_pending_background_task_still_settles_on_eof() {
         .iter()
         .map(|event| event["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["delta", "done"], "{events:?}");
+        assert_eq!(kinds, ["message", "message", "message", "delta", "done", "message"], "{events:?}");
+        assert_eq!(events[0]["data"]["result"]["claudeTask"]["status"], "running");
+        assert_eq!(events[2]["data"]["result"]["claudeTask"]["status"], "completed");
+        assert_eq!(events[5]["data"]["result"]["claudeTask"], serde_json::json!({
+            "id": "bg1", "status": "stopped",
+        }));
 }
 
 /// No background task: the first result is the end of the turn, exactly

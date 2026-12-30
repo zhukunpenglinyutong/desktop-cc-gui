@@ -51,14 +51,19 @@ const NEEDS_TITLEBAR_HAIRLINE =
 const PANEL_MEDIA = "(max-width: 1279px)";
 
 function useResponsivePanels(onExportActiveSession?: () => void) {
-  const layout = useLayoutPanels();
+  const narrowPanel = useMediaQuery(PANEL_MEDIA);
+  const [narrowPanelExpanded, setNarrowPanelExpanded] = useState(false);
+  const revealNarrowPanel = useCallback(() => {
+    if (!narrowPanel) return false;
+    setNarrowPanelExpanded(true);
+    return true;
+  }, [narrowPanel]);
+  const layout = useLayoutPanels(revealNarrowPanel);
   const { panelWidth, panelCollapsed, togglePanelCollapsed, toggleSidebarCollapsed } = layout;
   // Narrow windows default to a collapsed panel. The override is local and
   // deliberately NOT persisted: toggling while narrow must not clobber the
   // wide-window preference, and every breakpoint crossing re-applies the
   // default while an explicit expand sticks until the next crossing.
-  const narrowPanel = useMediaQuery(PANEL_MEDIA);
-  const [narrowPanelExpanded, setNarrowPanelExpanded] = useState(false);
   useEffect(() => {
     setNarrowPanelExpanded(false);
   }, [narrowPanel]);
@@ -121,7 +126,7 @@ function PageSidebar({ layout, sidebar, newBrowser }: ChatFrameProps) {
     active, repos, sections, archivedRepos, handleAddWorkspace, handleThreadSelect,
     handleThreadAction, handleCopyThreadId, handleRemoveWorkspace, handleWorkspaceAlias,
     handleSetWorkspaceArchived, handleSetWorkspacePinned, handleNewSession,
-    handleNewSessionInWorkspace, handleOpenPlugins, handleOpenMission,
+    handleNewSessionInWorkspace, handleOpenPlugins, handleOpenMission, handleOpenSubagents,
     handleReorderWorkspaces, handleDropWorkspaceToSection, handleCreateGroup, handleNewWorktree,
     handleDeleteWorktree,
   } = sidebar;
@@ -151,6 +156,7 @@ function PageSidebar({ layout, sidebar, newBrowser }: ChatFrameProps) {
       onNewBrowser={newBrowser}
       onOpenPlugins={handleOpenPlugins}
       onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
+        onOpenSubagents={handleOpenSubagents}
       onReorderWorkspaces={handleReorderWorkspaces}
       onDropWorkspaceToSection={handleDropWorkspaceToSection}
       onCreateGroup={handleCreateGroup}
@@ -183,7 +189,7 @@ function PageTabs({
   const {
     tabItems, activeTabKey, handleTabSelect, handleTabClose, handleTabCloseAll,
     handleTabCloseInactive, handleTabCloseLeft, handleTabCloseRight, handleTabReorder,
-    activeFilePath, activeBrowserId, activePluginTabId, pluginHubActive, missionActive, notesActive,
+    activeFilePath, activeBrowserId, activePluginTabId, pluginHubActive, missionActive, subagentsActive, notesActive,
     diffView,
   } = tabs;
   const activeSessionKey = active
@@ -221,7 +227,7 @@ function PageTabs({
       activeBrowserId,
       activePluginTabId,
       pluginHubActive,
-      missionActive,
+      missionActive, subagentsActive,
       notesActive,
       diffOpen: diffView !== null,
     }).chat;
@@ -296,7 +302,7 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
   } = sidebar;
   const {
     openFiles, activeFilePath, browserTabs, activeBrowserId, pluginTabs, activePluginTabId,
-    pluginHubOpen, pluginHubActive, missionOpen, missionActive, notesOpen, notesActive, diffView,
+    pluginHubOpen, pluginHubActive, missionOpen, missionActive, subagentsOpen, subagentsActive, notesOpen, notesActive, diffView,
     closeDiff,
   } = tabs;
   return (
@@ -322,6 +328,8 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
         pluginHubActive={pluginHubActive}
         missionOpen={missionOpen}
         missionActive={missionActive}
+            subagentsOpen={subagentsOpen}
+            subagentsActive={subagentsActive}
         notesOpen={notesOpen}
         notesActive={notesActive}
         diffView={diffView}

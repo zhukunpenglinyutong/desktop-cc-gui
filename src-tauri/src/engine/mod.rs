@@ -634,6 +634,97 @@ pub async fn interrupt_session(
     crate::mcp_server::note_interrupted(&app, &session_id);
     interrupt_run(state, session_id).await
 }
+/// Send a typed request to the exact Claude process that reported this task.
+#[tauri::command]
+pub async fn control_claude_task(
+    state: tauri::State<'_, crate::AppState>,
+    session_id: String,
+    task_id: String,
+    task_run_id: Option<String>,
+    stop: bool,
+    tool_use_id: Option<String>,
+) -> Result<Value, String> {
+    control_claude_task_in_registry(
+        &state.processes, &session_id, &task_id, task_run_id.as_deref(), stop, tool_use_id.as_deref(),
+    ).await
+}
+
+async fn control_claude_task_in_registry(
+    registry: &ProcessRegistry,
+    session_id: &str,
+    task_id: &str,
+    task_run_id: Option<&str>,
+    stop: bool,
+    tool_use_id: Option<&str>,
+) -> Result<Value, String> {
+    // A request may be dropped while queued on the pipe or awaiting its reply.
+    struct PendingTask<'a> {
+        registry: &'a ProcessRegistry,
+        run: &'a str,
+        id: &'a str,
+        cancel_stop: bool,
+    }
+    impl Drop for PendingTask<'_> {
+        fn drop(&mut self) {
+            self.registry.remove_pending_rpc_reply(self.run, self.id);
+            if self.cancel_stop {
+                activity::cancel_claude_stop(self.run, self.id);
+            }
+        }
+    }
+
+    let entry = registry.get(session_id).ok_or("The CLI task has ended")?;
+    if task_run_id.is_none() && tool_use_id.is_none()
+        || [task_run_id, tool_use_id]
+            .into_iter()
+            .flatten()
+            .any(|id| id.trim().is_empty())
+    {
+        return Err("The CLI task has ended".into());
+    }
+    let owner = activity::claude_task_owner(&entry.run_id, task_id)
+        .filter(|o| {
+            // A call can be reused across runs. Require the run when known,
+            // and accept a call alone only for a runless owner. The pipe
+            // rechecks the captured generation after waiting for stdin.
+            o.task_run_id.as_deref() == task_run_id
+                && tool_use_id.is_none_or(|call| o.tool_use_id.as_deref() == Some(call))
+        })
+        .ok_or("The CLI task has ended")?;
+    let id = format!("ccgui-task-{}", uuid::Uuid::new_v4());
+    let response = registry.register_pending_rpc_reply(&entry.run_id, &id)?;
+    let mut pending = PendingTask {
+        registry,
+        run: &entry.run_id,
+        id: &id,
+        cancel_stop: stop,
+    };
+    if stop && !activity::register_claude_stop(&entry.run_id, &id, &owner) {
+        return Err("The CLI task has ended".into());
+    }
+    let subtype = if stop { "stop_task" } else { "get_task_output" };
+    let line = serde_json::json!({
+        "type": "control_request",
+        "request_id": id,
+        "request": { "subtype": subtype, "task_id": task_id },
+    })
+    .to_string();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        registry
+            .write_claude_task_if_owned(session_id, &entry, &owner, line)
+            .await?;
+        response
+            .await
+            .map_err(|_| "The CLI stopped accepting task requests".to_string())?
+    })
+    .await
+    .unwrap_or_else(|_| Err("The CLI task did not respond".into()));
+    if result.is_ok() {
+        pending.cancel_stop = false;
+    }
+    result
+}
+
 /// Which of `run_ids` the host still runs. The frontend's orphan sweep asks
 /// before settling a run that went silent: a long command or a question
 /// waiting on the user emits nothing, and silence alone is not a dead run.

@@ -5,6 +5,7 @@ import FileText from "lucide-react/dist/esm/icons/file-text";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import LayoutGrid from "lucide-react/dist/esm/icons/layout-grid";
+import Bot from "lucide-react/dist/esm/icons/bot";
 import Network from "lucide-react/dist/esm/icons/network";
 import Sparkles from "lucide-react/dist/esm/icons/sparkles";
 import { BROWSER_TAB_PREFIX, useBrowserStore, type BrowserTab } from "@/features/browser/store";
@@ -12,6 +13,7 @@ import { browserTabLabel } from "@/features/browser/address";
 import { useBetaFeature } from "@/features/settings/beta-features";
 import { MISSION_WORKBENCH_TAB_KEY, useMissionStore } from "@/features/mission/store";
 import { PLUGIN_HUB_TAB_KEY, usePluginHubStore } from "@/features/plugins/hub/store";
+import { SUBAGENTS_WORKBENCH_TAB_KEY, useSubagentWorkbenchStore } from "@/features/subagents/store";
 import { centerTabRegistry, useRegistry } from "@ccgui/plugin-sdk";
 import type { LucideIcon } from "lucide-react";
 import { PLUGIN_TAB_PREFIX, usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -64,6 +66,8 @@ export interface UseChatTabsResult {
   missionActive: boolean;
   notesOpen: boolean;
   notesActive: boolean;
+  subagentsOpen: boolean;
+  subagentsActive: boolean;
   diffView: { workspacePath: string; target: DiffTarget } | null;
   closeDiff: () => void;
 }
@@ -140,6 +144,9 @@ function useTabSources() {
   const notesOpen = useReleaseNotesTabStore((s) => s.open);
   const notesActive = useReleaseNotesTabStore((s) => s.active);
   const notesUnread = useReleaseNotesTabStore((s) => s.unreadVersion);
+  // 子智能体工作台中心页签（原生单实例，常驻开放，不走内测开关）。
+  const subagentsOpen = useSubagentWorkbenchStore((s) => s.open);
+  const subagentsActive = useSubagentWorkbenchStore((s) => s.active);
   // 内测入口关闭时对应的中心面整体隐藏（store 状态保留，重新开启即恢复）。
   const browserEntryEnabled = useBetaFeature("newBrowser");
   const missionEntryEnabled = useBetaFeature("missionWorkbench");
@@ -154,7 +161,7 @@ function useTabSources() {
     pluginTabs, activePluginTabIdRaw, activatePluginTab, deactivatePluginTab, closePluginTab, movePluginTab,
     browserTabs, activateBrowserTab, deactivateBrowserTab, closeBrowserTab, moveBrowserTab,
     hubOpen, hubActive, notesOpen, notesActive, notesUnread,
-    visibleBrowserTabs, visibleActiveBrowserId, visibleMissionOpen, visibleMissionActive,
+    visibleBrowserTabs, visibleActiveBrowserId, visibleMissionOpen, visibleMissionActive, subagentsOpen, subagentsActive,
   };
 }
 
@@ -246,7 +253,7 @@ function useDocumentItems({
   return { fileTabItems, pluginTabItems, activePluginTabId, browserTabItems };
 }
 
-function useSingletonItems({ t, hubOpen, visibleMissionOpen, notesOpen, notesUnread }: TabSources) {
+function useSingletonItems({ t, hubOpen, visibleMissionOpen, subagentsOpen, notesOpen, notesUnread }: TabSources) {
   // 插件中心页签插在 SDK 插件页签之后、任务工作台之前。
   const hubTabItems = useMemo(
     () =>
@@ -279,6 +286,22 @@ function useSingletonItems({ t, hubOpen, visibleMissionOpen, notesOpen, notesUnr
         : [],
     [visibleMissionOpen, t],
   );
+  // 子智能体工作台页签紧跟在任务工作台之后、版本更新说明之前。
+  const subagentsTabItems = useMemo(
+    () =>
+      subagentsOpen
+        ? [
+            {
+              key: SUBAGENTS_WORKBENCH_TAB_KEY,
+              label: t("subagents.title"),
+              title: t("subagents.title"),
+              icon: Bot as LucideIcon,
+              streaming: false,
+            },
+          ]
+        : [],
+    [subagentsOpen, t],
+  );
   // 版本更新说明页签排在最尾：它由更新检查自动弹出，不插到用户自己的页签中间。
   const notesTabItems = useMemo(
     () =>
@@ -297,7 +320,7 @@ function useSingletonItems({ t, hubOpen, visibleMissionOpen, notesOpen, notesUnr
         : [],
     [notesOpen, notesUnread, t],
   );
-  return { hubTabItems, missionTabItems, notesTabItems };
+  return { hubTabItems, missionTabItems, subagentsTabItems, notesTabItems };
 }
 
 /** The active center tab key: diff wins, then the mutually exclusive
@@ -311,6 +334,7 @@ function activeCenterTabKey({
   hubActive,
   missionActive,
   notesActive,
+  subagentsActive,
   activeFilePath,
   active,
 }: {
@@ -320,6 +344,7 @@ function activeCenterTabKey({
   hubActive: boolean;
   missionActive: boolean;
   notesActive: boolean;
+  subagentsActive: boolean;
   activeFilePath: string | null;
   active: ActiveSession | null;
 }): string | null {
@@ -328,6 +353,7 @@ function activeCenterTabKey({
   if (activePluginTabId) return PLUGIN_TAB_PREFIX + activePluginTabId;
   if (hubActive) return PLUGIN_HUB_TAB_KEY;
   if (missionActive) return MISSION_WORKBENCH_TAB_KEY;
+  if (subagentsActive) return SUBAGENTS_WORKBENCH_TAB_KEY;
   if (notesActive) return RELEASE_NOTES_TAB_KEY;
   if (activeFilePath) return FILE_TAB_PREFIX + activeFilePath;
   return active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : null;
@@ -345,11 +371,11 @@ export function useChatTabs({
   const sources = useTabSources();
   const {
     active, diffView, closeDiff, activeFilePath, openFiles, visibleActiveBrowserId, visibleBrowserTabs,
-    pluginTabs, hubOpen, hubActive, visibleMissionOpen, visibleMissionActive, notesOpen, notesActive,
+    pluginTabs, hubOpen, hubActive, visibleMissionOpen, visibleMissionActive, subagentsActive, subagentsOpen, notesOpen, notesActive,
   } = sources;
   const { sessionById, sessionTabItems } = useSessionItems(sources);
   const { fileTabItems, pluginTabItems, activePluginTabId, browserTabItems } = useDocumentItems(sources);
-  const { hubTabItems, missionTabItems, notesTabItems } = useSingletonItems(sources);
+  const { hubTabItems, missionTabItems, subagentsTabItems, notesTabItems } = useSingletonItems(sources);
   const tabItems = useMemo(
     () => [
       ...sessionTabItems,
@@ -358,6 +384,7 @@ export function useChatTabs({
       ...pluginTabItems,
       ...hubTabItems,
       ...missionTabItems,
+      ...subagentsTabItems,
       ...notesTabItems,
       ...(diffView
         ? [
@@ -371,7 +398,7 @@ export function useChatTabs({
           ]
         : []),
     ],
-    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, notesTabItems, diffView],
+    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, subagentsTabItems, notesTabItems, diffView],
   );
   const activeTabKey = activeCenterTabKey({
     diffView,
@@ -379,6 +406,7 @@ export function useChatTabs({
     activePluginTabId,
     hubActive,
     missionActive: visibleMissionActive,
+    subagentsActive,
     notesActive,
     activeFilePath,
     active,
@@ -404,6 +432,8 @@ export function useChatTabs({
     pluginHubActive: hubActive,
     missionOpen: visibleMissionOpen,
     missionActive: visibleMissionActive,
+    subagentsOpen,
+    subagentsActive,
     notesOpen,
     notesActive,
     diffView,

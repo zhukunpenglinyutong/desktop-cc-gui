@@ -1,6 +1,21 @@
 use super::*;
 
 #[test]
+fn swimlane_opencode_history_preserves_failed_task_receipts() {
+    use crate::history::extract::opencode::opencode_message_rows;
+    use serde_json::json;
+    let rows = opencode_message_rows(
+        &json!({"role":"assistant"}),
+        &[json!({"type":"tool","tool":"task","callID":"worker","state":{
+            "status":"error","input":{"prompt":"review"},"error":"failed"
+        }})],
+        ImageMode::SkipDataUrls,
+    );
+    assert_eq!(rows[0].tool_call_id.as_deref(), Some("worker"));
+    assert_eq!(rows[0].result, Some(json!({"isError":true,"text":"failed"})));
+}
+
+#[test]
 fn opencode_duration_preserves_rows_with_extreme_or_reversed_clock_values() {
     use crate::history::extract::opencode::opencode_message_rows;
     use serde_json::json;

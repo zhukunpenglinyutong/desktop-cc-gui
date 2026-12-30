@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 import { PluginBoundary } from "@/features/plugins/boundary/PluginBoundary";
 import { pluginIdFromRegistryKey } from "@ccgui/plugin-sdk";
 import { cx } from "@/utils/cx";
+import { SwimlanePanel } from "@/features/subagents/components/SwimlanePanel";
 import { ChangesTab } from "./panel-tabs";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
 import type { ActiveSession } from "./store";
@@ -76,8 +77,11 @@ export function ChatSidePanel({
       >
         {panelTabs.map((tab) => {
           const TabComponent = tab.component;
+          const visible = !panelCollapsed && activeTab === tab.id;
           const panel = tab.id === "changes" && TabComponent === ChangesTab ? (
-            <ChangesTab workspacePath={active.workspacePath} visible={!panelCollapsed && activeTab === tab.id} />
+            <ChangesTab workspacePath={active.workspacePath} visible={visible} />
+          ) : TabComponent === SwimlanePanel ? (
+            <SwimlanePanel workspacePath={active.workspacePath} visible={visible} />
           ) : (
             <TabComponent workspacePath={active.workspacePath} />
           );

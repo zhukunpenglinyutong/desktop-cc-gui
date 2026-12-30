@@ -432,10 +432,6 @@ fn tool_row(part: &Value, part_ts: Option<String>) -> LineRow {
         .to_string();
     let state = part.get("state");
     let input = state.and_then(|s| s.get("input"));
-    let output = state
-        .and_then(|s| s.get("output"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
     LineRow {
         path: input.and_then(crate::engine::tool_path_arg),
         args: input.and_then(crate::engine::parse_tool_args_value),
@@ -444,11 +440,7 @@ fn tool_row(part: &Value, part_ts: Option<String>) -> LineRow {
             .get("callID")
             .and_then(Value::as_str)
             .map(str::to_string),
-        result: if output.trim().is_empty() {
-            None
-        } else {
-            Some(Value::String(output.to_string()))
-        },
+        result: state.and_then(crate::engine::opencode::tool_part_result),
         ..LineRow::new("tool", name, part_ts)
     }
 }

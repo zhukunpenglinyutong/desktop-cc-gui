@@ -452,6 +452,7 @@ async fn accept_parked(
         crate::mcp::register_run(&ctx.core.run_id, workspace);
     }
     let _ = next.accept.send(());
+    crate::engine::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     *state = begin_process_turn(ctx);
     if complete && !ctx.killed.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
@@ -530,6 +531,7 @@ pub(crate) async fn run_process_reader(
     let (signature, workspace) = signature.unzip();
     let mut output = open_output(stdout, &ctx);
     let mut idle_exit = None;
+    crate::engine::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = begin_process_turn(&ctx);
     state.slash_catalog = slash_catalog;
     #[cfg(windows)]

@@ -342,6 +342,30 @@ fn assistant_snapshot_without_effort_keeps_it_unreported() {
 }
 
 #[test]
+    fn task_control_replies_and_lifecycle_keep_native_task_identity() {
+        let engine = ClaudeEngine::new();
+        let mut events = Vec::new();
+        engine.parse_line(r#"{"type":"system","subtype":"task_started","task_id":"job1","tool_use_id":"call1","task_type":"local_bash","is_backgrounded":true}"#, &mut events);
+        match &events[0] {
+            EngineEvent::ClaudeTask { id, status, details } => {
+                assert_eq!(id, "job1");
+                assert_eq!(status, "running");
+                assert_eq!(details["tool_use_id"], "call1");
+                assert_eq!(details["is_backgrounded"], true);
+            }
+            event => panic!("unexpected task start: {event:?}"),
+        }
+        engine.parse_line(r#"{"type":"control_response","response":{"request_id":"ccgui-task-1","subtype":"success","response":{"output":"log"}}}"#, &mut events);
+        match &events[1] {
+            EngineEvent::TaskControlReply { request_id, result: Ok(result) } => {
+                assert_eq!(request_id, "ccgui-task-1");
+                assert_eq!(result["output"], "log");
+            }
+            event => panic!("unexpected task reply: {event:?}"),
+        }
+    }
+
+    #[test]
 fn ask_user_question_control_request_emits_question() {
     let line = serde_json::json!({
         "type": "control_request",

@@ -1,3 +1,5 @@
+import type { SendOwner } from "./stream";
+import type { PendingSend } from "./messaging";
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -17,7 +19,6 @@ import {
   settledRuns,
   setSessionFlag,
   trackUnackedSend,
-  untrackRun,
 } from "./stream";
 import { EMPTY_ATTACHMENTS, mergeAttachments } from "./attachments";
 import { releaseComputerUseIfIdle, setComputerUseShortcut } from "./computer-use";
@@ -52,13 +53,17 @@ export type SendPrompt = (
   images: string[],
   options?: SendOptions,
   queued?: QueuedMessage,
+  intentional?: boolean,
 ) => Promise<boolean>;
 
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   events: typeof import("./engine-events");
   replayDeps: EngineEventDeps;
   computerUseRows: WeakSet<object>;
-  pendingSends: Map<string, { cancelled: boolean; runId: string }>;
+  pendingSends: Map<string, PendingSend>;
+  launchesByOwner: WeakMap<SendOwner, PendingSend>;
+  releaseRoute: (id: string, owner: SendOwner) => void;
+  interruptOwnedRun: (runId: string, retry?: boolean) => Promise<boolean>;
   drainQueue: (key: string) => void;
 }
 
@@ -95,6 +100,7 @@ function beginTurn(
   images: string[],
   options?: SendOptions,
   queued?: QueuedMessage,
+  intentional = !options?.onStarted,
 ) {
   const { set, get, pendingSends, computerUseRows } = context;
   const engine = tab.engine;
@@ -118,7 +124,8 @@ function beginTurn(
     : undefined;
   const cached = get().bySession[key];
   // Bot resolution may have awaited IPC after the user clicked "send now".
-  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  if (queued && (!cached?.queue.includes(queued) || cached.streaming ||
+      (!intentional && (cached.interrupted || cached.queuePaused || cached.deliveryUncertain)))) return null;
   const existingSource = cached?.historySource;
   if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
@@ -146,7 +153,8 @@ function beginTurn(
   const hookRunId = newId();
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
-  const pendingSend = { cancelled: false, runId: hookRunId };
+  const owner = { turnId: hookRunId, requestedRunId: hookRunId };
+  const pendingSend: PendingSend = { owner, cancelled: false, runId: hookRunId };
   pendingSends.set(key, pendingSend);
   // Until the host acknowledges the send, it does not know this run, and a
   // refresh must not read an empty liveRuns answer as "the turn is gone".
@@ -186,12 +194,13 @@ function beginTurn(
       ...(queued && { queue: cached.queue.filter(item => item !== queued) }),
       historySource,
       observedTurn: undefined,
-      error: null,
+      error: !intentional && cached?.deliveryUncertain ? cached.error : null,
       codexProviderConflict: undefined,
-      deliveryUncertain: false,
       interrupted: false,
       turnStartedAt: Date.now(),
       activeModel: model,
+      sendOwner: owner,
+      ...(intentional && { queuePaused: false, deliveryUncertain: false }),
       // The launch record: this is what the next send starts from.
       requestedModel: model,
       activeEffort: effort,
@@ -294,6 +303,7 @@ function registerLaunch(
   // session/delta/done events may outrun the send result, and unregistered
   // events would lose their runtime and afterTurn delivery.
   const lifecycle = {
+    owner: turn.pendingSend.owner,
     turnId: hookRunId,
     codexInput: engine === "codex" && tab.sessionId && turn.optimisticRow &&
       !options?.nativeCompact && !options?.onStarted && !options?.computerUse &&
@@ -314,7 +324,8 @@ function registerLaunch(
   void get().refreshSessionUsage(key);
   // Stop and early events must address the same lifecycle registered above.
   const requestedRunId = hookRunId;
-  void reapOrphanedRuns(set, routeRun(requestedRunId, key));
+  turn.context.launchesByOwner.set(turn.pendingSend.owner, turn.pendingSend);
+  void reapOrphanedRuns(set, routeRun(requestedRunId, key, turn.pendingSend.owner));
   if (agentResolveError) {
     patchSession(set, key, { error: agentResolveError });
   }
@@ -374,16 +385,17 @@ function rejectTurn(
   { settleLaunch, lifecycle }: RegisteredLaunch,
   error: unknown,
 ): false {
-  const { context, pendingSend, hookRunId, key, priorRoutes, options } = turn;
-  const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle, dropRunUsage } } = context;
-  if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
-  else finishRunLifecycle(hookRunId, "failed", String(error));
-  settleLaunch();
-  // An authoritative terminal event already completed this turn. Its
-  // late transport error must not fail another turn using the same key.
-  if (settledRuns.has(hookRunId)) return false;
-  const failedKey = runRouting.get(hookRunId) ?? key;
-  runRouting.delete(hookRunId);
+  const { context, pendingSend, key, priorRoutes, options } = turn;
+  const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle } } = context;
+  const { owner } = pendingSend;
+      const failedId = pendingSend.runId;
+      finishRunLifecycle(failedId, pendingSend.cancelled ? "cancelled" : "failed", String(error), undefined, owner);
+      settleLaunch();
+      // An authoritative terminal event already completed this turn. Its
+      // late transport error must not fail another turn using the same key.
+      if (settledRuns.get(failedId)?.owner === owner) return false;
+      const failedKey = runRouting.get(failedId) ?? key;
+  context.releaseRoute(failedId, owner);
   const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
   const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
   const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
@@ -400,8 +412,6 @@ function rejectTurn(
   if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
     withdrawUnsent(turn, failedKey);
   }
-  untrackRun(hookRunId);
-  dropRunUsage(hookRunId);
   if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
   if (ownsSend) {
     if (!resumed) {
@@ -456,6 +466,7 @@ export async function sendPrompt(
   images: string[],
   options?: SendOptions,
   queued?: QueuedMessage,
+  intentional = !options?.onStarted,
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
@@ -503,7 +514,7 @@ export async function sendPrompt(
       }
     }
   }
-  const turn = beginTurn(context, tab, composerText, prompt, images, options, queued);
+  const turn = beginTurn(context, tab, composerText, prompt, images, options, queued, intentional);
   if (!turn) return false;
   const { key, engine, hookRunId, workspace, pendingSend, releaseUnacked } = turn;
   const pendingSwitch = get().pendingRuntimeSwitch;
@@ -524,17 +535,22 @@ export async function sendPrompt(
   if (abandonedDuringPreparation(turn)) return false;
   const launch = registerLaunch(turn, scope, beforeTurn, agentResolveError);
   try {
-    const result = await startTurn(turn, launch, memoryBot);
-    const accepted = acceptLaunch(turn, launch, result, pendingSwitch, switchEvent);
-    if (accepted === "interrupt") {
-      await ipc.interruptSession(result.runId).catch(() => false);
-      return false;
+    let result;
+    try {
+      result = await startTurn(turn, launch, memoryBot);
+    } finally {
+      if (pendingSend.stopping) await pendingSend.stopping;
+      // A buffered terminal can schedule history recovery in the next
+      // microtask. That read must see the launch as acknowledged already.
+      releaseUnacked();
+      context.launchesByOwner.delete(pendingSend.owner);
     }
-    return accepted;
+    return await acceptLaunch(turn, launch, result, pendingSwitch, switchEvent);
   } catch (error) {
     return rejectTurn(turn, launch, error);
   } finally {
-    releaseUnacked();
+    // A rejection, supersession or early terminal can skip the retry.
+    pendingSend.retryStop?.resolve(false);
     if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
     events.replayUnclaimedEvents(replayDeps);
   }

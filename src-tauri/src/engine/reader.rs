@@ -3,7 +3,7 @@
 
 use super::claude::ToolDenial;
 use super::codex_usage;
-use super::events::EngineEvent;
+use super::events::{EngineEvent, AGENT_STATUS_ROLE};
 #[cfg(test)]
 use super::grok;
 #[cfg(windows)]
@@ -93,6 +93,8 @@ pub(crate) struct TurnState {
     gen_ms: u64,
     /// Background tasks the CLI reported as still running.
     pending_background_tasks: usize,
+    /// Native tasks still active in this process, including across parked turns.
+    running_claude_tasks: HashMap<u64, super::activity::ClaudeTaskOwner>,
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
@@ -101,6 +103,24 @@ pub(crate) struct TurnState {
         Option<tokio::sync::oneshot::Receiver<super::registry::FollowupRequest>>,
 }
 impl TurnState {
+    fn finish_claude_task(&mut self, id: &str, run: Option<&str>, call: Option<&str>) {
+        let mut candidates = self.running_claude_tasks.values().filter(|owner| {
+            owner.task_id == id
+                && (owner.matches_report(run, call)
+                    || (owner.task_run_id.is_none()
+                        && owner.tool_use_id.is_none()
+                        && run.is_none()
+                        && call.is_none()))
+        });
+        let Some(first) = candidates.next() else {
+            return;
+        };
+        let generation = first.generation;
+        if candidates.next().is_none() {
+            self.running_claude_tasks.remove(&generation);
+        }
+    }
+
     pub(crate) fn new(preassigned: Option<String>) -> Self {
         Self {
             seq: 0,
@@ -120,6 +140,7 @@ impl TurnState {
             gen_explicit: false,
             gen_ms: 0,
             pending_background_tasks: 0,
+            running_claude_tasks: HashMap::new(),
             awaiting_followup: false,
             followup_deadline: None,
             followup_rx: None,
@@ -543,6 +564,12 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        if self.core.engine_id == "claude" {
+            self.core.registry.reject_pending_rpc_replies(
+                &self.core.run_id,
+                "The CLI exited before acknowledging the request",
+            );
+        }
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             self.core
                 .registry
@@ -581,6 +608,18 @@ impl Drop for RunContext {
 impl RunContext {
     fn dispatch_event(&self, state: &mut TurnState, event: EngineEvent) {
         self.core.dispatch_event(state, event);
+    }
+
+    pub(super) fn settle_claude_tasks_on_exit(&self, state: &mut TurnState) {
+        for owner in std::mem::take(&mut state.running_claude_tasks).into_values() {
+            let mut details = owner.identity_details();
+            details.insert("event".into(), Value::from("inferred_stop"));
+            self.dispatch_event(state, EngineEvent::ClaudeTask {
+                id: owner.task_id.clone(),
+                status: "stopped".into(),
+                details,
+            });
+        }
     }
 }
 /// Abort-safe registry cleanup for virtual (host-stream) runs, which own no
@@ -626,7 +665,6 @@ fn selection_payload(model: Option<String>, effort: Option<String>) -> Value {
     Value::Object(out)
 }
 fn begin_process_turn(ctx: &RunContext) -> TurnState {
-    super::activity::begin(&ctx.core.run_id, &ctx.core.engine_id, ctx.pid);
     let mut state = TurnState::new(ctx.preassigned_session_id.clone());
     // The launch selection is one `launch` event, not `model`/`effort`
     // reports: the response check compares it against what the stream later

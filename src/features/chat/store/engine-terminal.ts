@@ -1,3 +1,4 @@
+import { runOwner, routedRunsFor, type SessionState, type SendOwner } from "./stream";
 import { ipc, type Message } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import { computerUseRuns, ownsComputerUse, setComputerUseShortcut } from "./computer-use";
@@ -13,6 +14,7 @@ import {
   drainPending,
   stoppingRuns,
   hasUnackedSend,
+  interruptOpenTools,
   staleRunKey,
   patchSession,
   rememberSettledRun,
@@ -40,7 +42,10 @@ import {
 import { stampedModel, stampedEffort, dropStreamDisplayContext, clearRetry } from "./engine-display";
 
 // 精确停止等待 IPC 回执时暂存终态，避免终态提前清理共享会话键。
-export const interruptingRunTerminals = new Map<string, ChatEngineEvent[]>();
+export type StopAttempt = { owner: SendOwner; runId: string; events: ChatEngineEvent[] };
+export const interruptingRunTerminals = new Map<string, StopAttempt>();
+export const rejectedStopRuns = new Map<string, SendOwner>();
+
 
 /** Running token totals for the reply in flight, keyed by run. `usage` keeps
  *  the newest report (the context meter needs occupancy, not a sum), while
@@ -64,6 +69,7 @@ export async function reapOrphanedRuns(
   candidates: Array<[string, string]>,
 ) {
   if (candidates.length === 0) return;
+  const owners = new Map(candidates.map(([id]) => [id, runOwner(id)]));
   let live: string[];
   try {
     live = await ipc.liveRuns(candidates.map(([runId]) => runId));
@@ -74,6 +80,7 @@ export async function reapOrphanedRuns(
   const alive = new Set(live);
   const orphaned: Array<[string, string]> = [];
   for (const [runId] of candidates) {
+    if (runOwner(runId) !== owners.get(runId)) continue;
     if (alive.has(runId)) {
       touchRun(runId);
       continue;
@@ -99,9 +106,10 @@ export function settleOrphanedRuns(
   let releaseComputerUse = orphaned.some(([id]) => runLifecycles.get(id)?.computerUse);
   const byKey = new Map<string, string[]>();
   for (const [runId, key] of orphaned) {
+    recordTerminal(runId, "error", true);
     runRouting.delete(runId);
     untrackRun(runId);
-    recordTerminal(runId, "error", true);
+    rejectedStopRuns.delete(runId);
     if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
     const ids = byKey.get(key);
     if (ids) ids.push(runId);
@@ -135,7 +143,7 @@ export function settleOrphanedRuns(
       if (bySession === s.bySession) bySession = { ...s.bySession };
       bySession[key] = {
         ...cur,
-        messages: cancelPendingQuestions(messages, ids),
+        messages: cancelPendingQuestions(idle && cur.streaming ? interruptOpenTools(messages, cur.observedTurn) : messages, ids),
         settledRunIds: rememberSettledRun(cur, ...ids),
         ...(idle && { streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null }),
       };
@@ -210,6 +218,15 @@ function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
   return false;
 }
 
+function terminalOwnership(event: ChatEngineEvent, key: string, prev: SessionState) {
+  const owner = runOwner(event.runId);
+  const stopRejected = !!owner && rejectedStopRuns.get(event.runId) === owner;
+  if (stopRejected) rejectedStopRuns.delete(event.runId);
+  const continuing = (prev.resumedRunId === event.runId && hasLocalSuccessor(event, key)) ||
+    (stopRejected && routedRunsFor(key).some(id => id !== event.runId));
+  return { stopRejected, continuing };
+}
+
 function flushLastFrame(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
   const buffered = flushInternalFrameDelta(event.runId);
   if (buffered) {
@@ -246,8 +263,9 @@ export function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
-  const owner = providerError && !continuing && !prev.interrupted
+  const { stopRejected, continuing } = terminalOwnership(event, key, prev);
+  const interrupted = prev.interrupted && !stopRejected;
+  const owner = providerError && !continuing && !interrupted
     ? runLifecycles.get(event.runId) : undefined;
   const input = owner?.sessionId && sessionKey(owner.engine, owner.sessionId, owner.workspace.path) === key
     ? owner.codexInput : undefined;
@@ -258,6 +276,7 @@ export function onError(
       cur, pending, s.models[event.engine],
       pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
     ));
+    if (!continuing && cur.streaming) messages = interruptOpenTools(messages, cur.observedTurn);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;
@@ -281,10 +300,11 @@ export function onError(
           ...cur,
           messages,
           error: cur.deliveryUncertain ? cur.error : errorMessage,
-          codexProviderConflict: providerError?.channel && !continuing && !cur.interrupted
+          codexProviderConflict: providerError?.channel && !continuing && !interrupted
             ? { message: errorMessage, channel: providerError.channel, restored } : undefined,
           deliveryUncertain: cur.deliveryUncertain || uncertain,
           resumedRunId: undefined,
+          interrupted,
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
@@ -305,7 +325,7 @@ export function onError(
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
-  if (!prev.interrupted) {
+  if (!interrupted) {
     if (looksLikeDisconnection(rawError)) {
       void notices.notifyInterrupted(key, errorMessage);
     } else {
@@ -319,7 +339,7 @@ export function onError(
   // own call: that queue stays parked.
   // A provider mismatch blocks the entire thread. Keep queued input here
   // until the user restores the old channel or chooses what to send next.
-  if (!providerError && !prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
+  if (!providerError && !prev.interrupted && !prev.queuePaused && !stopRejected && !continuing && !prev.deliveryUncertain && !uncertain &&
       rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
@@ -489,12 +509,15 @@ export function onDone(
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = prev.resumedRunId === event.runId && hasLocalSuccessor(event, key);
+  const { stopRejected, continuing } = terminalOwnership(event, key, prev);
   flushLastFrame(event, key, deps);
   settleReply(event, key, deps, prev, continuing);
   // The run is over: drop its routing entry so the map cannot grow forever.
   runRouting.delete(event.runId);
-  const cancelled = prev.interrupted;
+  // A rejected Stop keeps the queue parked even when the turn itself finishes
+  // normally. Keep that intent separate from `interrupted`, which is restored
+  // before a terminal that raced the stop is replayed.
+  const cancelled = prev.interrupted && !stopRejected;
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
@@ -507,13 +530,13 @@ export function onDone(
   deps.turnSettled?.(key);
   // An interrupted turn settles here too: keep the queue parked — the user
   // stopped the session, the next message is theirs to send.
-  if (!prev.interrupted) {
+  if (!cancelled) {
     const finalMessages = deps.get().bySession[key]?.messages ?? [];
     // A card this turn ended on (question, plan review, trailing grant) may
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notices.notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.queuePaused && !prev.deliveryUncertain && !stopRejected) deps.drainQueue(key);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket

@@ -1,3 +1,6 @@
+import { ipc } from "@/lib/ipc";
+import { runOwner } from "./stream";
+import { rejectedStopRuns } from "./engine-terminal";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
@@ -5,12 +8,11 @@ import {
   moveSessionFlag,
   migratePendingStream,
   patchSession,
+  recordTerminal,
   routeRun,
   rememberSettledRun,
-  recordTerminal,
   runRouting,
   settledRuns,
-  untrackRun,
 } from "./stream";
 import { moveComposerState } from "./attachments";
 import { movePendingPlanReviews } from "./plan-review";
@@ -43,7 +45,7 @@ function bindAcknowledgement(
   }
   // Rekey the pre-registered lifecycle to the real run id (a no-op when an
   // early event already bound it) and adopt the native session id.
-  events.bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId);
+  events.bindRunLifecycle(hookRunId, result.runId, result.sessionId ?? tab.sessionId, pendingSend.owner);
   settleLaunch(result.sessionId ?? tab.sessionId);
   // Older backends choose their own id. Retire the provisional route.
   if (result.runId !== hookRunId) {
@@ -51,8 +53,7 @@ function bindAcknowledgement(
     if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
       patchSession(set, ownerKey, { computerUseRunId: result.runId });
     }
-    runRouting.delete(hookRunId);
-    untrackRun(hookRunId);
+    turn.context.releaseRoute(hookRunId, pendingSend.owner);
   }
   // 宿主能力（插件轮次）靠这个钩子在 spawn 成功后拿到轮次身份；
   // 聊天发送不传，行为不变。
@@ -60,15 +61,15 @@ function bindAcknowledgement(
   options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
 }
 
-function resolveReceipt(turn: PreparedTurn, result: SendResult) {
-  const { context: { get, pendingSends }, tab, key, engine, pendingSend } = turn;
+function resolveReceipt(turn: PreparedTurn, result: SendResult, routedKey: string | undefined, replaced: boolean) {
+  const { context: { get }, tab, key, engine, pendingSend } = turn;
   // A whole turn can finish while invoke is still pending. Its session
   // event has then moved the state and done has removed the routing entry.
   const terminal = settledRuns.get(result.runId);
-  const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? Object.keys(get().bySession).find(
+  const knownKey = runRouting.get(result.runId) ?? terminal?.evictedKey ?? routedKey ?? Object.keys(get().bySession).find(
     (candidate) => get().bySession[candidate]?.settledRunIds?.includes(result.runId),
   );
-  const settled = !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
+  const settled = pendingSend.cancelled || !!terminal || (knownKey && get().bySession[knownKey]?.settledRunIds?.includes(result.runId));
   // A closed first turn can settle and be evicted before invoke returns.
   // Its pending key is reusable. Retarget the old follow-up route, but
   // never move a replacement tab, its draft or its running turn.
@@ -76,7 +77,7 @@ function resolveReceipt(turn: PreparedTurn, result: SendResult) {
   if (evictedPending && result.sessionId) {
     terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
   }
-  if (terminal && pendingSends.get(key) !== pendingSend) return null;
+  if (terminal && replaced) return null;
   if (evictedPending && get().openTabs.some(t =>
     sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return null;
@@ -153,7 +154,7 @@ function adoptNativeSession(
   rememberSelection(engine, sessionId, { model, effort, provider });
   // The pending key might already belong to another tab after eviction.
   if (!evictedPending) migratePendingStream(key, newKey);
-  if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey));
+  if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey, turn.pendingSend.owner));
   // Whether this set is the one that hands the active tab its native
   // id: when the session event beat this response, onSession already
   // adopted it and announced the activation.
@@ -196,45 +197,64 @@ function adoptNativeSession(
   announceNative(turn, sessionId, activeWasPending);
 }
 
-function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string) {
-  const { context: { events, set, get } } = turn;
-  events.finishRunLifecycle(runId, "cancelled");
-  if (!settledRuns.has(runId)) recordTerminal(runId, "error");
-  if (liveKey !== undefined) {
-    patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], runId) });
-  }
-  runRouting.delete(runId);
-  untrackRun(runId);
-  events.dropRunUsage(runId);
-  // A replacement may already own the same native session. Only the
-  // immutable run id belongs to this late acknowledgement.
-  return "interrupt" as const;
-}
-
-function lostPendingTab(turn: PreparedTurn): boolean {
-  const { pendingSend, tab, context: { get, pendingSends }, key, optimisticRow } = turn;
-  if (!pendingSend.cancelled || tab.sessionId) return false;
-  // Stop frees the pending key immediately. A replacement may have started
-  // or even moved to a native session by the time the old launch returns.
-  const current = pendingSends.get(key);
-  return (!!current && current !== pendingSend)
-    || get().bySession[key]?.messages.findLast(row => row.role === "user") !== optimisticRow;
-}
-
-export function acceptLaunch(
+export async function acceptLaunch(
   turn: PreparedTurn,
   launch: RegisteredLaunch,
   result: SendResult,
   pendingSwitch: ChatStore["pendingRuntimeSwitch"],
   switchEvent: RuntimeSwitchEvent | null,
-): boolean | "interrupt" {
+): Promise<boolean> {
+  const { context, key, engine, tab, pendingSend, hookRunId: requestedRunId } = turn;
+  const { set, get, replayDeps, pendingSends, events, releaseRoute, interruptOwnedRun } = context;
+  const { owner } = pendingSend;
+  const { finishRunLifecycle, replayBufferedEngineEvents } = events;
+  const { settleLaunch } = launch;
+      const routedKey = runRouting.get(requestedRunId);
+      const launchKey = routedKey ?? Object.keys(get().bySession).find(
+        k => get().bySession[k]?.sendOwner === owner,
+      ) ?? key;
+      const liveOwner = runOwner(result.runId);
+      const priorTerminal = settledRuns.get(result.runId);
+      const replaced = get().bySession[launchKey]?.sendOwner !== owner &&
+        (pendingSends.get(key) !== pendingSend || !!get().bySession[launchKey]?.sendOwner);
+      const collision = (liveOwner && liveOwner !== owner) || (priorTerminal?.owner && priorTerminal.owner !== owner);
+      if (replaced && (collision || pendingSend.cancelled || pendingSend.retryStop)) {
+        // Only a distinct, unclaimed transport id is safe to interrupt. The
+        // successor can already have finished and released its route.
+        finishRunLifecycle(requestedRunId, pendingSend.cancelled ? "cancelled" : "failed", undefined, result.sessionId, owner);
+        settleLaunch(result.sessionId);
+        releaseRoute(requestedRunId, owner);
+        if (!collision && (pendingSend.cancelled || pendingSend.retryStop)) {
+          // A legacy ACK can supply an ID we have never routed. Retire it
+          // before IPC so a trailing session event cannot open a new tab.
+          recordTerminal(result.runId, "done");
+          await ipc.interruptSession(result.runId);
+        }
+        return false;
+      }
+      // Retire only the previous generation. A terminal delivered before ACK
+      // belongs to this send and must not resurrect a route.
+      if (result.runId !== requestedRunId && !pendingSend.cancelled) {
+        if (liveOwner && liveOwner !== owner) releaseRoute(result.runId, liveOwner);
+        rejectedStopRuns.delete(result.runId);
+        settledRuns.delete(result.runId);
+        set((s) => {
+          let changed = false;
+          const nextBySession = { ...s.bySession };
+          for (const [k, entry] of Object.entries(s.bySession)) {
+            if (!entry.settledRunIds?.includes(result.runId)) continue;
+            changed = true;
+            nextBySession[k] = {
+              ...entry,
+              settledRunIds: entry.settledRunIds.filter((id) => id !== result.runId),
+            };
+          }
+          return changed ? { bySession: nextBySession } : {};
+        });
+      }
   bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
-  const ownership = resolveReceipt(turn, result);
+  const ownership = resolveReceipt(turn, result, routedKey, replaced);
   if (!ownership) return false;
-  if (lostPendingTab(turn)) return retireCancelledRun(turn, result.runId);
-
-  const { context, key, engine, tab, pendingSend } = turn;
-  const { set, get, replayDeps, pendingSends, events } = context;
   const { knownKey, settled, evictedPending, stillPending } = ownership;
   // A session event can migrate this run first. Once its native session
   // was announced, the pending key is free for a new tab, draft and send.
@@ -242,26 +262,36 @@ export function acceptLaunch(
   if (result.sessionId && !tab.sessionId && !alreadyAdopted
       && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
     adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending);
-  } else if (!runRouting.has(result.runId) && !settled &&
-      (get().bySession[key] || (tab.sessionId && turn.options?.computerUse && !pendingSend.cancelled))) {
-    // The engine can announce its session id while the invoke is in
-    // flight; onSession rekeys the run to the native key then, and
-    // routing it back to the pre-send key would strand the live turn
-    // there while the tab renders the native key. Only an existing native
-    // session can lose its tab to an archive and still need the new id for
-    // Esc. Never resurrect a missing pending key after migration.
-    void events.reapOrphanedRuns(set, routeRun(result.runId, key));
-  }
-  events.replayBufferedEngineEvents(result.runId, replayDeps);
-  // Stop can precede native spawn while invoke is still in flight; retry
-  // the interrupt now that the backend has registered the child.
-  // Session adoption may have moved the state, so read the live key.
-  const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
-    result.sessionId && !tab.sessionId
-      ? sessionKey(engine, result.sessionId, tab.workspacePath)
-      : key);
-  if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-    return retireCancelledRun(turn, result.runId, liveKey);
-  }
-  return pendingSends.get(key) === pendingSend;
+      } else if (!runRouting.has(result.runId) && !settled && (routedKey || get().bySession[launchKey])) {
+        // Archiving can drop the transcript while its live process still
+        // owns a route. Esc must follow that route to the confirmed ID.
+        // The engine can announce its session id while the invoke is in
+        // flight; onSession rekeys the run to the native key then, and
+        // routing it back to the pre-send key would strand the live turn
+        // there while the tab renders the native key. If the pending state
+        // is already gone the turn migrated (and possibly settled): routing
+        // the id back would resurrect a dead pending key on the next event.
+        void events.reapOrphanedRuns(set, routeRun(result.runId, launchKey, owner));
+      }
+      if (pendingSend.cancelled) {
+        const liveKey = result.sessionId ? sessionKey(engine, result.sessionId, tab.workspacePath) : launchKey;
+        const session = get().bySession[liveKey];
+        if (session?.sendOwner === owner) {
+          patchSession(set, liveKey, { settledRunIds: rememberSettledRun(session, result.runId) });
+        }
+        // A legacy host may have registered a different transport ID.
+        if (!collision) {
+          const stopped = result.runId === requestedRunId || await ipc.interruptSession(result.runId);
+          pendingSend.retryStop?.resolve(stopped);
+        }
+        return false;
+      }
+      if (pendingSend.retryStop && runOwner(result.runId) === owner) {
+        const retry = interruptOwnedRun(result.runId, true);
+        replayBufferedEngineEvents(result.runId, replayDeps);
+        pendingSend.retryStop.resolve(await retry);
+        return false;
+      }
+      replayBufferedEngineEvents(result.runId, replayDeps);
+      return pendingSends.get(key) === pendingSend;
 }

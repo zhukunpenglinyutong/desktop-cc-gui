@@ -1,3 +1,6 @@
+import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
+import { useState, useMemo } from "react";
 import { memo, useCallback, useContext, useLayoutEffect, useRef, type MutableRefObject } from "react";
 import { useTranslation } from "react-i18next";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
@@ -72,7 +75,8 @@ function useKeepAlivePosition(
 function useTimelineNavigation(
   scrollRef: Viewport,
   virtualizer: TimelineVirtualizer,
-  { anchors, rows, currentRows, count }: TimelineModel,
+  { anchors, rows, currentRows, structure, count }: TimelineModel,
+  activeSessionKey: string | null,
   { session, streaming, onLoadEarlier, visible = true }: TimelineProps,
 ) {
   const sendFollow = useContext(SendFollowContext);
@@ -90,6 +94,47 @@ function useTimelineNavigation(
     atBottomRef,
     userPausedRef,
   });
+
+  const grantNavigation = useContext(GrantNavigationContext);
+  const [grantFocus, setGrantFocus] = useState<{ seq: number } | null>(null);
+  const grantRowIndex = useMemo(() => grantFocus ? structure.findIndex((row) =>
+    row.kind === "msg" && row.message.role === "grant" && row.message.seq === grantFocus.seq,
+  ) : -1, [grantFocus, structure]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantNavigation) return;
+    const revealGrant: RevealGrant = (key, seq) => {
+      if (key === activeSessionKey) setGrantFocus({ seq });
+    };
+    grantNavigation.current = revealGrant;
+    return () => {
+      if (grantNavigation.current === revealGrant) grantNavigation.current = null;
+    };
+  }, [activeSessionKey, grantNavigation, visible]);
+
+  useLayoutEffect(() => {
+    if (!visible || !grantFocus || grantRowIndex < 0) return;
+    clearTurnSelection();
+    userPausedRef.current = true;
+    atBottomRef.current = false;
+    virtualizer.scrollToIndex(grantRowIndex, { align: "center", behavior: "instant" });
+  }, [visible, grantFocus, grantRowIndex, clearTurnSelection, userPausedRef, atBottomRef, virtualizer]);
+
+  // The virtualizer commits a new range after the scroll. Transfer focus
+  // only when the target card is present inside this pane's timeline.
+  useLayoutEffect(() => {
+    if (!grantFocus) return;
+    if (!visible || !activeSessionKey || grantRowIndex < 0) {
+      setGrantFocus(null);
+      return;
+    }
+    const id = runStatusAnchorId(activeSessionKey, `grant-${grantFocus.seq}`);
+    const card = scrollRef.current?.querySelector<HTMLElement>(`[id="${id}"]`);
+    if (!card) return;
+    card.focus({ preventScroll: true });
+    setGrantFocus(null);
+  });
+
   const search = useTimelineSearch({
     rows: currentRows, scrollRef, virtualizer, atBottomRef, userPausedRef, clearTurnSelection, onNavigate,
   });
@@ -144,7 +189,7 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
   visible: boolean;
   workspacePath: string;
 }) {
-  const { rows, currentRows, forkAnchors, seenTools, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
+  const { rows, currentRows, structure, forkAnchors, seenTools, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
   const { thinkingAutoCollapse, thinkingDefaultCollapsed, alwaysShowReplyDetails, wideLayout, sessionRemote, forkPending } = options;
   const { currentSearchRow, processSearchTarget } = search;
   return (
@@ -194,7 +239,7 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
                 alwaysShowReplyDetails={alwaysShowReplyDetails}
                 seenTools={seenTools}
                 searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      forkAnchor={forkAnchorFor(structure[item.index], forkAnchors)}
                 sessionRemote={sessionRemote}
                 forkPending={forkPending}
               />
@@ -216,7 +261,7 @@ export const MessageTimeline = memo(function MessageTimeline(props: TimelineProp
   const virtualizer = useTimelineVirtualizer(scrollRef, model);
   const {
     activeAnchorId, handleScrollToAnchor, clearTurnSelection, scrollToEdge, search,
-  } = useTimelineNavigation(scrollRef, virtualizer, model, props);
+  } = useTimelineNavigation(scrollRef, virtualizer, model, options.activeSessionKey, props);
   const getAnchorTitle = useCallback(
     (index: number) => t("chat.anchorUserTitle", { index: index + 1 }), [t],
   );

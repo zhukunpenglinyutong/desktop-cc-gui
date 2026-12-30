@@ -1,3 +1,5 @@
+import { runOwner } from "./stream";
+import type { SendOwner } from "./stream";
 import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
@@ -15,6 +17,7 @@ import type { AfterTurnEvent, InternalMessageCapture, WorkspaceMetadata } from "
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 
 interface RunLifecycle {
+  owner?: SendOwner;
   turnId: string;
   /** Exact local input before bot blocks, scoped to this resume attempt. */
   codexInput?: { row: Message; text: string; images: string[] };
@@ -39,6 +42,9 @@ interface CaptureBuffer {
 }
 
 export const runLifecycles = new Map<string, RunLifecycle>();
+// A Stop can still owe afterTurn after its transport id has been reused.
+// The old owner stays reachable only for as long as that operation does.
+const ownedLifecycles = new WeakMap<SendOwner, RunLifecycle>();
 const captureBuffers = new Map<string, CaptureBuffer>();
 /** Placeholder id -> lifecycle awaiting its real run id. A fast engine can
  * emit session/delta/done before the send resolves, so the lifecycle is
@@ -52,6 +58,8 @@ const KNOWN_RUN_ID_LIMIT = 512;
  * SendResult later identifies the owner and replays that run in order. */
 interface EarlyEvents {
   events: ChatEngineEvent[];
+  candidates: Set<SendOwner>;
+  routedOwner?: SendOwner;
   bytes: number;
   incomplete: boolean;
 }
@@ -70,8 +78,14 @@ export function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDe
   });
 }
 
-export function bufferEarlyEvent(event: ChatEngineEvent): void {
-  const batch = bufferedEarlyEvents.get(event.runId) ?? { events: [], bytes: 0, incomplete: false };
+export function bufferEarlyEvent(event: ChatEngineEvent, afterTerminal = false): void {
+  const batch: EarlyEvents = bufferedEarlyEvents.get(event.runId) ?? {
+    events: [], bytes: 0, incomplete: false,
+    candidates: new Set(candidateOwners(event)),
+    // The previous owner can still be routed while Stop waits for IPC.
+    // Its buffered terminal already closed its conversational prefix.
+    routedOwner: afterTerminal ? undefined : runOwner(event.runId),
+  };
   bufferedEarlyEvents.delete(event.runId);
   bufferedEarlyEvents.set(event.runId, batch);
   if (bufferedEarlyEvents.size > BUFFERED_EARLY_RUN_LIMIT) {
@@ -153,6 +167,8 @@ export function registerPendingRunLifecycle(
   placeholderId: string,
   lifecycle: RunLifecycle,
 ): (sessionId?: string | null) => void {
+  lifecycle.owner ??= { turnId: lifecycle.turnId, requestedRunId: placeholderId };
+  ownedLifecycles.set(lifecycle.owner, lifecycle);
   lifecycle.acceptedFrames = [];
   lifecycle.launchSettled = false;
   runLifecycles.set(placeholderId, lifecycle);
@@ -178,20 +194,21 @@ export function bindRunLifecycle(
   placeholderId: string,
   runId: string,
   sessionId?: string | null,
+  owner?: SendOwner,
 ): void {
   const pending = pendingRuns.get(placeholderId);
+  // An early terminal can remove the placeholder. Its launch closure still
+  // adopts the native id, but this ACK must never edit another binding.
   if (!pending) {
-    // An early event already bound it (or the lifecycle is gone). Still record
-    // the native session so later internal-message events carry it.
+    // A second confirmation can supply a native session after binding.
     const bound = runLifecycles.get(runId);
-    if (bound && sessionId) {
+    if (bound?.owner?.requestedRunId === placeholderId && (!owner || bound.owner === owner) && sessionId) {
       bound.sessionId = sessionId;
       persistAcceptedFrames(bound);
     }
-    pendingRuns.delete(placeholderId);
-    rememberRunId(runId);
     return;
   }
+  if (owner && pending.owner !== owner) return;
   if (sessionId) {
     pending.sessionId = sessionId;
     persistAcceptedFrames(pending);
@@ -207,17 +224,28 @@ export function bindRunLifecycle(
   captureBuffers.delete(placeholderId);
   runLifecycles.set(runId, pending);
   if (buffer) captureBuffers.set(runId, buffer);
+  else captureBuffers.delete(runId);
   rememberRunId(runId);
 }
 
-// A same-session broadcast can be another client's launch. Only the ACK
-// can identify a legacy backend's replacement for our requested run id.
+export function* candidateOwners(event: ChatEngineEvent) {
+  for (const pending of pendingRuns.values()) {
+    if (pending.owner && pending.engine === event.engine &&
+        (!pending.sessionId || !event.sessionId || pending.sessionId === event.sessionId)) yield pending.owner;
+  }
+}
+
+// Capture eligible launches at arrival. A later launch with the same engine
+// must never inherit an earlier unclaimed prefix.
 export function awaitingOwner(event: ChatEngineEvent): boolean {
   if (!pendingRuns.size || runRouting.has(event.runId) ||
       runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
-  for (const pending of pendingRuns.values()) {
-    if (pending.engine === event.engine &&
-        (!pending.sessionId || pending.sessionId === event.sessionId)) return true;
+  return !candidateOwners(event).next().done;
+}
+
+export function waitingForAck(batch: EarlyEvents): boolean {
+  for (const owner of batch.candidates) {
+    if (pendingRuns.get(owner.requestedRunId)?.owner === owner) return true;
   }
   return false;
 }
@@ -227,11 +255,16 @@ export function finishRunLifecycle(
   status: "completed" | "cancelled" | "failed",
   error?: string,
   sessionId?: string | null,
+  owner?: SendOwner,
 ): void {
-  const lifecycle = runLifecycles.get(runId);
+  const lifecycle = owner ? ownedLifecycles.get(owner) : runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;
-  unregisterRunLifecycle(runId);
+  if (runLifecycles.get(runId) === lifecycle) unregisterRunLifecycle(runId);
+  else {
+    persistAcceptedFrames(lifecycle);
+    if (lifecycle.owner) ownedLifecycles.delete(lifecycle.owner);
+  }
   const terminal: AfterTurnEvent = {
     runId,
     turnId: lifecycle.turnId,
@@ -253,10 +286,11 @@ export function unregisterRunLifecycle(runId: string): void {
   // resolved a session id has no scope to record under and cannot be saved.
   const lifecycle = runLifecycles.get(runId);
   if (lifecycle) persistAcceptedFrames(lifecycle);
+  if (lifecycle?.owner) ownedLifecycles.delete(lifecycle.owner);
   runLifecycles.delete(runId);
   captureBuffers.delete(runId);
   pendingRuns.delete(runId);
-  bufferedEarlyEvents.delete(runId);
+  if (!lifecycle) bufferedEarlyEvents.delete(runId);
 }
 
 function frameOpen(nonce: string): string {

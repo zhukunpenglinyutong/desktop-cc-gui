@@ -10,6 +10,13 @@ interface CommitPlan extends GitCommitExpectation {
   toUnstage: string[];
 }
 
+export const OPEN_CHANGES_PANEL_EVENT = "ccgui:open-changes-panel";
+
+export function requestOpenChangesPanel(target?: { workspacePath: string; path: string }): void {
+  useGitStore.setState({ changesTarget: target ?? null });
+  window.dispatchEvent(new Event(OPEN_CHANGES_PANEL_EVENT));
+}
+
 /** A file whose diff is shown: staged (index vs HEAD) or unstaged/untracked. */
 export interface DiffTarget {
   file: string;
@@ -37,6 +44,7 @@ interface GitStore {
   fetchedAtByWorkspace: Record<string, number>;
   /** Diff open in the center area; null = center shows chat/files. */
   diffView: { workspacePath: string; target: DiffTarget } | null;
+  changesTarget: { workspacePath: string; path: string } | null;
   openDiff: (workspacePath: string, target: DiffTarget) => void;
   closeDiff: () => void;
   /** Dismiss the surfaced refresh error for one workspace. */
@@ -226,6 +234,7 @@ export const useGitStore = create<GitStore>((set, get) => ({
   branchesByWorkspace: {},
   fetchedAtByWorkspace: {},
   diffView: null,
+    changesTarget: null,
 
   openDiff: (workspacePath, target) => set({ diffView: { workspacePath, target } }),
   closeDiff: () => {

@@ -39,6 +39,8 @@ interface ChatSidebarFrameProps {
   onOpenPlugins?: () => void;
   /** 任务工作台入口（原生中心页签）。 */
   onOpenMission?: () => void;
+  /** 子智能体入口（原生中心页签）。 */
+  onOpenSubagents?: () => void;
   onReorderWorkspaces: (orderedIds: string[]) => void;
   /** Workspace row dropped onto a group / 已归档 / ungrouped container. */
   onDropWorkspaceToSection: (workspaceId: string, targetSectionId: string | null) => void;

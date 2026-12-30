@@ -17,15 +17,13 @@ export function useTimelineOptions() {
   // 分叉入口的可用性在这里取一次再往下传（而不是每行各订阅一次）：会话目录
   // 是长列表，逐行订阅会在每个流式 flush 里重扫一遍。
   const scoped = useScopedSession();
-  const sessionRemote = useChatStore((s) => {
+  const sessions = useChatStore((s) => s.sessions);
+  const sessionRemote = useMemo(() => {
     const engine = scoped?.engine;
     const sessionId = scoped?.sessionId;
     if (!engine || !sessionId) return false;
-    return s.sessions.some(
-      (meta) =>
-        meta.engine === engine && meta.sessionId === sessionId && meta.remote === true,
-    );
-  });
+    return sessions.some((meta) => meta.engine === engine && meta.sessionId === sessionId && meta.remote === true);
+  }, [sessions, scoped?.engine, scoped?.sessionId]);
   const activeSessionKey = scoped
     ? sessionKey(scoped.engine, scoped.sessionId, scoped.workspacePath)
     : null;
@@ -40,7 +38,7 @@ export function useTimelineOptions() {
 
 export function useTimelineModel(session: SessionState, streaming: boolean) {
   const buildTimeline = useMemo(createTimelineRowsBuilder, []);
-  const { layout, rows: currentRows } = useMemo(
+  const { layout, rows: currentRows, structure } = useMemo(
     () => buildTimeline(session.messages), [buildTimeline, session.messages],
   );
   // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
@@ -49,7 +47,7 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
-  const anchors = useMemo(() => buildAnchorRows(rows), [buildAnchorRows, rows]);
+  const anchors = useMemo(() => buildAnchorRows(structure), [buildAnchorRows, structure]);
   // Per-timeline, not a module singleton: ChatConversation remounts this
   // with key={sessionKey}, so a tab switch gets a fresh set. Prime from
   // the first snapshot that already has rows so history / tab-open does
@@ -64,11 +62,11 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   }
   // Key of the last process row — the one that stays expanded by default.
   const lastProcessKey = useMemo(() => {
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].kind === "process") return rowKey(rows[i]);
+    for (let i = structure.length - 1; i >= 0; i--) {
+      if (structure[i].kind === "process") return rowKey(structure[i]);
     }
     return null;
-  }, [rows]);
+  }, [structure]);
   // Whether assistant text follows a process run inside its own request. That is
   // when the run may fold (setting on): folding on a thinking-settled edge hides
   // a process whose tools are still running. Same turn model as the footer
@@ -111,7 +109,7 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
   return {
-    items, rows, currentRows, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
+    items, rows, currentRows, structure, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
     turnLive, turnStartSeq, compactCommandSeq, count,
   };
 }

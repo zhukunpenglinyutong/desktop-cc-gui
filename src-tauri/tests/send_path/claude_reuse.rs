@@ -376,3 +376,59 @@ async fn parked_claude_broken_pipe_restarts_once_without_cancellation() {
         .await
         .unwrap();
 }
+
+// The original Unix shell replay also advances through the retry delay.
+// Exercise its input handoff on Windows with the native send entry point.
+#[cfg(windows)]
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn parked_claude_legacy_roster_reopens_once_after_retry() {
+    let _guard = TestEnv::preserve(ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    let (app, events, old, ws) = start_approval_run(
+        "legacy-reopen",
+        super::claude_control::RETRY_FIXTURE,
+        "auto",
+    )
+    .await;
+    std::fs::write(ws.join("reopen"), "").unwrap();
+    eventually(|| position(&events, "model"))
+        .await
+        .expect("roster restored");
+    assert!(position(&events, "retry").is_some());
+    assert!(app.state::<AppState>().processes.is_awaiting_followup(&old));
+    for stop in [false, true] {
+        assert!(engine::control_claude_task(
+            app.state(),
+            "bg-1".into(),
+            "a1".into(),
+            None,
+            stop,
+            None,
+        )
+        .await
+        .is_err());
+    }
+    let next = interject(&app, &ws, "after-retry", "after-reopen", None, None)
+        .await
+        .unwrap();
+    eventually(|| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e["runId"] == next && e["kind"] == "done")
+            .then_some(())
+    })
+    .await
+    .expect("new turn done");
+    let prompts = std::fs::read_to_string(ws.join("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 2);
+    assert_eq!(
+        prompts
+            .lines()
+            .filter(|s| s.contains("after-reopen"))
+            .count(),
+        1
+    );
+    assert!(position(&events, "error").is_none());
+}

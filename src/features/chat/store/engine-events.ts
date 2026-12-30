@@ -1,3 +1,11 @@
+import { runLifecycles } from "./engine-lifecycle";
+import { untrackRun } from "./stream";
+import type { Message } from "@/lib/ipc";
+export { rejectedStopRuns };
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
+import { candidateOwners, waitingForAck } from "./engine-lifecycle";
+import { runOwner, nextReceiptOrder } from "./stream";
+import { rejectedStopRuns } from "./engine-terminal";
 import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
@@ -86,6 +94,7 @@ import * as notices from "@/lib/notifications";
  *  src/lib/events.ts is transport-owned (integration lead edits it), so the
  *  chat side widens the payload type locally. Unknown kinds are ignored. */
 export type ChatEngineEvent = Omit<EngineEventPayload, "kind"> & {
+  receiptOrder?: number;
   kind:
     | EngineEventPayload["kind"]
     | "plan_draft"
@@ -138,10 +147,11 @@ export {
 export { settledRuns };
 
 export function replayUnclaimedEvents(deps: EngineEventDeps): void {
-  for (const [id, { events }] of [...bufferedEarlyEvents]) {
-    if (events.some(e => e.sessionId) && !events.some(awaitingOwner)) {
+  for (const [id, batch] of [...bufferedEarlyEvents]) {
+    if (waitingForAck(batch)) continue;
+    if (batch.events.some(e => e.sessionId) || runRouting.has(id)) {
       replayBufferedEngineEvents(id, deps);
-    }
+    } else bufferedEarlyEvents.delete(id);
   }
 }
 
@@ -151,6 +161,17 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   if (!batch) return;
   bufferedEarlyEvents.delete(runId);
   const originalKey = runRouting.get(runId);
+  const owner = runLifecycles.get(runId)?.owner;
+  if ((owner && !batch.candidates.has(owner) && owner !== batch.routedOwner) ||
+      (batch.routedOwner && batch.routedOwner !== runOwner(runId))) {
+    // Both generations could have produced this prefix. Recover from the
+    // transcript when idle instead of applying an ambiguous terminal.
+    if (originalKey) {
+      patchSession(deps.set, originalKey, { historyEvicted: true, recoverEarlyHistory: true });
+      scheduleIncompleteHistoryReload(originalKey, deps);
+    }
+    return;
+  }
   const native = batch.events.find(e => e.sessionId);
   // A foreign launch can precede its session id. Resolve that prefix before
   // replay so an unrelated pending send cannot buffer the same prefix again.
@@ -165,7 +186,7 @@ export function replayBufferedEngineEvents(runId: string, deps: EngineEventDeps)
   handleEngineEvents(batch.events, { ...deps, drainQueue: key => { drains.add(key); } });
   for (const key of drains) {
     const session = deps.get().bySession[key];
-    if (session && !session.streaming && !session.interrupted && !session.deliveryUncertain) {
+    if (session && !session.streaming && !session.interrupted && !session.queuePaused && !session.deliveryUncertain) {
       deps.drainQueue(key);
     }
   }
@@ -192,6 +213,7 @@ function reopenSettledRun(event: ChatEngineEvent, deps: EngineEventDeps): void {
   if (key) noteSessionActivity(key);
   if (!key || state.archivedSessionKeys?.[key]) return;
   settledRuns.delete(event.runId);
+  rejectedStopRuns.delete(event.runId);
   deps.set((s) => {
     const cur = s.bySession[key];
     // Only the follow-up will be in memory. A later tab selection must
@@ -227,6 +249,7 @@ function adoptObservedRun(
 ) {
   deps.cancelSubagentStatusRefresh?.(key);
   if (!runRouting.has(event.runId)) {
+    rejectedStopRuns.delete(event.runId);
     void reapOrphanedRuns(deps.set, routeRun(event.runId, key));
   }
   const cur = deps.get().bySession[key];
@@ -235,6 +258,8 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
+      ...(event.kind !== "turn_resumed" && !cur?.deliveryUncertain && { error: null, codexProviderConflict: undefined }),
+      interrupted: false,
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),
@@ -247,6 +272,14 @@ function adoptObservedRun(
   }
 }
 
+function agentReport(event: ChatEngineEvent) {
+  return event.kind === "message" && (event.data as { role?: string } | null)?.role === AGENT_STATUS_ROLE;
+}
+function startsConversation(event: ChatEngineEvent) {
+  return event.kind === "launch" || event.kind === "session" || event.kind === "delta" ||
+    event.kind === "thinking" || (event.kind === "message" && !agentReport(event));
+}
+
 function deferEvent(
   event: ChatEngineEvent,
   deps: EngineEventDeps,
@@ -255,6 +288,17 @@ function deferEvent(
 ) {
   // User Stop has already settled the visible turn. In particular, its
   // late done/error must not finish or drain a newer send on this key.
+  const startsReply = startsConversation(event);
+  const stopping = interruptingRunTerminals.get(event.runId);
+    if (stopping && stopping.owner === runOwner(event.runId) && !isPlanEvent &&
+        (!isCardSettlement || stopping.events.some(e => e.kind === "question"))) {
+      if ([...candidateOwners(event)].some(owner => owner !== stopping.owner)) {
+        bufferEarlyEvent(event, startsReply && stopping.events.some(e => e.kind === "done" || e.kind === "error"));
+      } else stopping.events.push(event);
+    return true;
+  }
+  // A resumption or card settlement must never overtake its buffered
+  // done/question. Replay removes the buffer before dispatching the batch.
   if (stoppingRuns.has(event.runId) && !isPlanEvent && !isCardSettlement) {
     // The local stop may finish before the server confirms interruption.
     // Keep that diagnostic without settling a replacement turn on the key.
@@ -265,17 +309,11 @@ function deferEvent(
     }
     return true;
   }
-  const stopping = interruptingRunTerminals.get(event.runId);
-  if (stopping && (event.kind === "done" || event.kind === "error")) {
-    stopping.push(event);
-    return true;
-  }
-  // A resumption or card settlement must never overtake its buffered
-  // done/question. Replay removes the buffer before dispatching the batch.
+
   const early = bufferedEarlyEvents.get(event.runId);
   if (early) {
     bufferEarlyEvent(event);
-    if (event.sessionId && !awaitingOwner(event) && !early.events.some(awaitingOwner)) {
+      if (event.sessionId && !waitingForAck(early)) {
       replayBufferedEngineEvents(event.runId, deps);
     }
     return true;
@@ -292,10 +330,17 @@ function acceptAfterTerminal(
   settled: "done" | "error",
   isCardSettlement: boolean,
 ): boolean {
+    // A previously settled legacy id can be offered again. Defer a new
+    // prefix until the ACK decides, without reviving a trailing diagnostic.
+    if (settled && !runRouting.has(event.runId) && pendingRuns.size && startsConversation(event) &&
+        !candidateOwners(event).next().done) {
+      bufferEarlyEvent(event);
+    return false;
+    }
   // EOF stderr/failure can follow Done, and the turn's final usage report
   // can trail either terminal event. Keep those, but never adopt the run
   // again or drain its queue a second time.
-  return event.kind === "usage" || isCardSettlement || (settled === "done" && (
+  return agentReport(event) || event.kind === "usage" || isCardSettlement || (settled === "done" && (
     event.kind === "warn" || event.kind === "error" ||
     // A next-turn review can arrive after its plan turn's done.
     event.kind === "plan_draft" || event.kind === "plan_review"
@@ -334,7 +379,7 @@ function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatSto
   if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
     releaseComputerUseIfIdle(state, event.runId);
   }
-}
+    }
 
 function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string | undefined {
   // Plans outlive their run's terminal event: settle_pending_cards expires
@@ -375,6 +420,40 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
+    // A rejected Stop may have returned before the old terminal. A later
+    // local send owns the visible rows, even if its own ACK is still pending.
+    const rejected = rejectedStopRuns.get(event.runId);
+    const currentOwner = state.bySession[key]?.sendOwner;
+    if (rejected && currentOwner && currentOwner !== rejected &&
+        runLifecycles.get(event.runId)?.owner === rejected && !isPlanEvent && !isCardSettlement) {
+      if (event.kind === "done" || event.kind === "error") {
+        recordTerminal(event.runId, event.kind);
+        dispatchNormalized(event, event.kind === "done" ? { status: "completed" } : undefined);
+        finishRunLifecycle(event.runId, event.kind === "done" ? "completed" : "failed",
+          event.kind === "error" && typeof event.data === "string" ? event.data : undefined, event.sessionId, rejected);
+        rejectedStopRuns.delete(event.runId);
+        runRouting.delete(event.runId);
+        untrackRun(event.runId);
+        dropRunUsage(event.runId);
+      }
+      return;
+    }
+    if (agentReport(event)) {
+      // Telemetry updates the lane without adopting the run or settling
+      // the assistant text that may still be streaming.
+      deps.set((s) => {
+        const session = s.bySession[key];
+        if (!session) return {};
+        const seq = (session.messages.at(-1)?.seq ?? 0) + 1;
+        const report: Message = {
+          seq, role: AGENT_STATUS_ROLE, text: "", result: (event.data as { result: unknown }).result, receiptOrder: event.receiptOrder, ts: new Date().toISOString(),
+        };
+        return {
+          bySession: { ...s.bySession, [key]: { ...session, messages: [...session.messages, report] } },
+        };
+      });
+      return;
+    }
   if (!settled) recordFirstTerminal(event, key, state);
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
@@ -485,7 +564,9 @@ export function handleEngineEvents(
     toolBatch = undefined;
     appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
-  for (const event of events) {
+  for (const incoming of events) {
+    const event = incoming.kind === "message" && incoming.receiptOrder == null
+      ? { ...incoming, receiptOrder: nextReceiptOrder() } : incoming;
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -503,7 +584,7 @@ export function handleEngineEvents(
     if (isTool && data) {
       if (retryingKeys.has(key)) clearRetry(key, deps);
       toolBatch ??= { event, key, tools: [] };
-      toolBatch.tools.push({ ...data, patch: data.patch === true });
+      toolBatch.tools.push({ ...data, receiptOrder: event.receiptOrder, patch: data.patch === true });
     } else {
       dispatchEvent(event, key, deps);
     }

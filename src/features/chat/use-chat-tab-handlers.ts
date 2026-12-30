@@ -1,3 +1,4 @@
+import { SUBAGENTS_WORKBENCH_TAB_KEY, useSubagentWorkbenchStore } from "@/features/subagents/store";
 import { useCallback } from "react";
 import { BROWSER_TAB_PREFIX, type BrowserTab } from "@/features/browser/store";
 import { PLUGIN_TAB_PREFIX } from "@/features/plugins/runtime/center-tabs";
@@ -26,13 +27,14 @@ interface SessionTabItem {
 
 /** Tab-kind routing shared by select/close/reorder: keys carry a prefix so
  *  each kind lands in its own store. */
-type TabKind = "session" | "file" | "browser" | "plugin" | "hub" | "mission" | "notes";
+type TabKind = "session" | "file" | "browser" | "plugin" | "hub" | "mission" | "subagents" | "notes";
 
 function tabKindOf(key: string): TabKind {
   if (key.startsWith(BROWSER_TAB_PREFIX)) return "browser";
   if (key.startsWith(PLUGIN_TAB_PREFIX)) return "plugin";
   if (key === PLUGIN_HUB_TAB_KEY) return "hub";
   if (key === MISSION_WORKBENCH_TAB_KEY) return "mission";
+  if (key === SUBAGENTS_WORKBENCH_TAB_KEY) return "subagents";
   if (key === RELEASE_NOTES_TAB_KEY) return "notes";
   if (key.startsWith(FILE_TAB_PREFIX)) return "file";
   return "session";
@@ -94,6 +96,7 @@ function useTabSelection(deps: ChatTabHandlerDeps) {
         deactivateBrowserTab();
         deactivatePluginTab();
         useMissionStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().deactivate();
         usePluginHubStore.getState().activate();
         return;
@@ -103,8 +106,19 @@ function useTabSelection(deps: ChatTabHandlerDeps) {
         deactivateBrowserTab();
         deactivatePluginTab();
         usePluginHubStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().deactivate();
         useMissionStore.getState().activate();
+        return;
+      }
+      if (kind === "subagents") {
+        clearActiveFile();
+        deactivateBrowserTab();
+        deactivatePluginTab();
+        usePluginHubStore.getState().deactivate();
+        useMissionStore.getState().deactivate();
+        useReleaseNotesTabStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().activate();
         return;
       }
       if (kind === "notes") {
@@ -113,10 +127,12 @@ function useTabSelection(deps: ChatTabHandlerDeps) {
         deactivatePluginTab();
         usePluginHubStore.getState().deactivate();
         useMissionStore.getState().deactivate();
+        useSubagentWorkbenchStore.getState().deactivate();
         useReleaseNotesTabStore.getState().activate();
         return;
       }
       useMissionStore.getState().deactivate();
+      useSubagentWorkbenchStore.getState().deactivate();
       usePluginHubStore.getState().deactivate();
       useReleaseNotesTabStore.getState().deactivate();
       if (kind === "browser") {
@@ -165,6 +181,10 @@ function useTabClose(deps: ChatTabHandlerDeps) {
         useMissionStore.getState().close();
         return;
       }
+      if (kind === "subagents") {
+        useSubagentWorkbenchStore.getState().close();
+        return;
+      }
       if (kind === "notes") {
         useReleaseNotesTabStore.getState().close();
         return;
@@ -204,8 +224,8 @@ function useTabReorder(deps: ChatTabHandlerDeps) {
       if (draggedKey === DIFF_TAB_KEY || targetKey === DIFF_TAB_KEY) return;
       const kind = tabKindOf(draggedKey);
       if (kind !== tabKindOf(targetKey)) return;
-      // 任务工作台、插件中心与版本更新说明是单实例页签，不参与拖拽排序。
-      if (kind === "mission" || kind === "hub" || kind === "notes") return;
+      // 任务工作台、子智能体工作台、插件中心与版本更新说明是单实例页签，不参与拖拽排序。
+      if (kind === "mission" || kind === "subagents" || kind === "hub" || kind === "notes") return;
       if (kind === "browser") {
         const draggedId = draggedKey.slice(BROWSER_TAB_PREFIX.length);
         const targetId = targetKey.slice(BROWSER_TAB_PREFIX.length);
@@ -256,6 +276,7 @@ function useCloseTabsByKey(deps: ChatTabHandlerDeps) {
       const keysSet = new Set(keysToClose);
       if (keysSet.has(DIFF_TAB_KEY)) closeDiff();
       if (keysSet.has(MISSION_WORKBENCH_TAB_KEY)) useMissionStore.getState().close();
+      if (keysSet.has(SUBAGENTS_WORKBENCH_TAB_KEY)) useSubagentWorkbenchStore.getState().close();
       if (keysSet.has(PLUGIN_HUB_TAB_KEY)) usePluginHubStore.getState().close();
       if (keysSet.has(RELEASE_NOTES_TAB_KEY)) useReleaseNotesTabStore.getState().close();
       for (const item of sessionTabItems) {

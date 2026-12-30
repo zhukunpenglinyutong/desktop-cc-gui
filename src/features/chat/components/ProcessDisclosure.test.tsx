@@ -392,6 +392,8 @@ describe("ProcessDisclosure thinking expansion", () => {
   });
 
   it("paces a live thinking burst instead of landing it whole", async () => {
+    // Async act can yield to a real animation frame before the first assertion.
+    vi.useFakeTimers();
     const opening = "先读文件";
     await render([{ type: "thinking", text: opening, live: true }], { autoExpand: true, turnLive: true });
     const body = () => container.querySelector(".whitespace-pre-wrap")?.textContent ?? "";
@@ -405,11 +407,12 @@ describe("ProcessDisclosure thinking expansion", () => {
     await render([{ type: "thinking", text: opening + burst, live: true }], { autoExpand: true, turnLive: true });
     expect(body()).toBe(opening);
 
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 600)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(body()).toBe(opening + burst);
   });
 
   it("retains the complete revealed thinking prefix beyond 2000 characters", async () => {
+    vi.useFakeTimers();
     const long = "开头必须保留 🙂\n" + "句子与代码 `value`。\n".repeat(300);
     await render([{ type: "thinking", text: long, live: true }], { autoExpand: true, turnLive: true });
     const panel = () => container.querySelector<HTMLElement>(".whitespace-pre-wrap")!;
@@ -419,7 +422,7 @@ describe("ProcessDisclosure thinking expansion", () => {
     const next = long + "新到达的思考内容 👨‍👩‍👧‍👦\n";
     await render([{ type: "thinking", text: next, live: true }], { autoExpand: true, turnLive: true });
     expect(panel().textContent).toBe(long);
-    await act(async () => { await new Promise(resolve => setTimeout(resolve, 600)); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(panel().textContent).toBe(next);
 
     await render([{ type: "thinking", text: next }], { autoExpand: true, turnLive: true });

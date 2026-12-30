@@ -24,15 +24,42 @@ use std::sync::{Arc, LazyLock};
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPage {
+    #[serde(serialize_with = "serialize_history_rows")]
     pub messages: Vec<Message>,
     pub next_before: Option<i64>,
     /// Earlier delegation rows and turn boundaries, independent of paging.
+    #[serde(serialize_with = "serialize_history_rows")]
     pub subagent_history: Vec<Message>,
     /// Newest usage before this page, sent only when the page itself carries
     /// none: the byte budget can cut a page down to one large row, and the
     /// context meter reads the newest usage it sees.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_usage: Option<serde_json::Value>,
+}
+
+/// A backfilled error belongs to the original call but competes with telemetry
+/// at its receipt position. Keep both arrays on the same transcript clock.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRow<'a> {
+    #[serde(flatten)]
+    row: &'a Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_order: Option<i64>,
+}
+
+fn history_row(row: &Message) -> HistoryRow<'_> {
+    let receipt_order = match row.role.as_str() {
+        "tool" | "__agent_status__" => Some(row.result.as_ref()
+            .and_then(|result| result.get("receiptOrder")?.as_i64())
+            .unwrap_or(row.seq)),
+        _ => None,
+    };
+    HistoryRow { row, receipt_order }
+}
+
+fn serialize_history_rows<S: serde::Serializer>(rows: &[Message], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(rows.iter().map(history_row))
 }
 
 /// Run a parameterless query on the WAL read connection, so a background

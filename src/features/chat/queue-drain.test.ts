@@ -1,8 +1,10 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
-import { ipc } from "@/lib/ipc";
+import { ipc, type SendResult } from "@/lib/ipc";
+import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, stoppingRuns, untrackRun } from "./store/stream";
+import { interruptingRunTerminals } from "./store/engine-events";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -77,12 +79,16 @@ describe("queued messages after a turn settles", () => {
 
   beforeEach(() => {
     runId = `queue-run-${++runCounter}`;
+    for (const id of runRouting.keys()) untrackRun(id);
+    runRouting.clear();
     vi.clearAllMocks();
+    vi.mocked(ipc.interruptSession).mockReset().mockResolvedValue(true);
     localStorage.clear();
     useChatStore.setState({
       active: TAB,
       activeEngine: "claude",
       openTabs: [TAB],
+      streamingByKey: {},
       models: { claude: "claude-sonnet-4" },
       bySession: {
         [KEY]: {
@@ -127,6 +133,27 @@ describe("queued messages after a turn settles", () => {
 
   /** Jumping the queue: the chosen row goes first, and the turn in flight is
    *  stopped because an engine takes one prompt at a time. */
+  it("keeps the real listener parked across automatic follow-up until a manual send", async () => {
+    routeRun(runId, KEY);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    expect(await useChatStore.getState().interrupt()).toBe(false);
+    const base = { ...TAB, runId };
+    deliver?.([
+      { ...base, seq: 1, kind: "done", data: {} },
+      { ...base, seq: 2, kind: "turn_resumed", data: null },
+      { ...base, seq: 3, kind: "delta", data: "自动续跑" },
+      { ...base, seq: 4, kind: "done", data: {} },
+    ]);
+    expect(queueOf().map(item => item.id)).toEqual(["q-1"]);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(await useChatStore.getState().send("手动继续", [])).toBe(true);
+    expect(useChatStore.getState().bySession[KEY].queuePaused).toBeFalsy();
+    const [manual] = runRouting.keys();
+    deliver?.([{ ...base, runId: manual, seq: 1, kind: "done", data: {} }]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(2));
+    expect(queueOf()).toEqual([]);
+  });
+
   it("sends the chosen row now and stops the running turn", async () => {
     useChatStore.setState((s) => ({
       bySession: {
@@ -148,6 +175,130 @@ describe("queued messages after a turn settles", () => {
       expect.objectContaining({ prompt: "再看一遍" }),
     ));
     expect(queueOf().map((item) => item.text)).toEqual(["继续"]);
+  });
+
+  const get = useChatStore.getState;
+  const sibling = { ...TAB, sessionId: "parallel" };
+  const siblingKey = sessionKey(sibling.engine, sibling.sessionId, WS);
+
+  function startWithSibling(sessionId: string | null) {
+    const tab = { ...TAB, sessionId };
+    const key = sessionKey(tab.engine, tab.sessionId, WS);
+    routeRun("parallel-run", siblingKey);
+    useChatStore.setState({
+      active: tab, openTabs: [tab, sibling],
+      streamingByKey: { [siblingKey]: true },
+      bySession: {
+        [key]: { ...EMPTY_SESSION, queue: [
+          { id: "keep", text: "later", images: [], queuedAt: 0 },
+          { id: "chosen", text: "now", images: [], queuedAt: 1 },
+        ] },
+        [siblingKey]: { ...EMPTY_SESSION, streaming: true },
+      },
+    });
+    return key;
+  }
+
+  function expectChosenOnly(sessionId: string) {
+    const key = sessionKey(TAB.engine, sessionId, WS);
+    expect(vi.mocked(ipc.sendMessage).mock.calls.map(([m]) => [m.sessionId, m.prompt])).toEqual([
+      [sessionId === TAB.sessionId ? sessionId : null, "first"], [sessionId, "now"],
+    ]);
+    expect(queueOf(key).map(m => m.id)).toEqual(["keep"]);
+    expect(get().bySession[key]).toMatchObject({ streaming: true, queuePaused: false, interrupted: false });
+    expect(runRouting.get("parallel-run")).toBe(siblingKey);
+    expect(get().bySession[siblingKey].streaming).toBe(true);
+    expect(stoppingRuns.size).toBe(0);
+    expect(interruptingRunTerminals.size).toBe(0);
+  }
+
+  it("counts a single process stopped by its session alias before the run address returns false", async () => {
+    startWithSibling(TAB.sessionId);
+    const statuses: string[] = [];
+    const dispose = registerTurnHooks("test.queue-alias", { afterTurn: e => { statuses.push(e.status); } });
+    const runReply = Promise.withResolvers<boolean>();
+    try {
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: TAB.sessionId });
+      await get().send("first", []);
+      vi.mocked(ipc.interruptSession).mockResolvedValueOnce(true).mockReturnValueOnce(runReply.promise);
+      const sending = get().sendQueuedNow("chosen");
+      expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], [runId]]);
+      await Promise.resolve();
+      deliver!([{ ...TAB, runId, seq: 1, kind: "done", data: {} }]);
+      expect(ipc.sendMessage).toHaveBeenCalledOnce();
+      runReply.resolve(false);
+      expect(await sending).toBe(true);
+      expect(statuses).toEqual(["cancelled"]);
+      expectChosenOnly(TAB.sessionId);
+    } finally { runReply.resolve(false); dispose(); }
+  });
+
+  it("adopts the first native session announced while the selected send waits for Stop", async () => {
+    const key = startWithSibling(null);
+    const sessionId = "first-native";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+    await get().send("first", []);
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+    const sending = get().sendQueuedNow("chosen", key);
+    deliver!([{ ...TAB, sessionId, runId, seq: 1, kind: "session", data: sessionId }]);
+    stop.resolve(true);
+    expect(await sending).toBe(true);
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[runId]]);
+    expectChosenOnly(sessionId);
+    expect(get().bySession[key]).toBeUndefined();
+  });
+
+  it("does not assign a session stop to the last unresolved sibling after another route confirms", async () => {
+    startWithSibling(TAB.sessionId);
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: TAB.sessionId });
+    await get().send("first", []);
+    routeRun("other-on-key", KEY);
+    const siblingStop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession)
+      .mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockReturnValueOnce(siblingStop.promise);
+    const sending = get().sendQueuedNow("chosen");
+    await Promise.resolve();
+    siblingStop.resolve(false);
+    expect(await sending).toBe(false);
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], [runId], ["other-on-key"]]);
+    expect(runRouting.get("other-on-key")).toBe(KEY);
+    expect(runRouting.has(runId)).toBe(false);
+    expect(get().bySession[KEY]).toMatchObject({ streaming: true, queuePaused: true });
+    expect(queueOf().map(item => item.id)).toEqual(["keep", "chosen"]);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(await get().interrupt()).toBe(true);
+  });
+
+  it("holds the selected send through two refusals, the launch ACK and the confirmed run retry", async () => {
+    startWithSibling(TAB.sessionId);
+    const ack = Promise.withResolvers<SendResult>();
+    const retry = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
+    vi.mocked(ipc.interruptSession)
+      .mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockReturnValueOnce(retry.promise);
+    const first = get().send("first", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const provisional = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    const finished = vi.fn();
+    const sending = get().sendQueuedNow("chosen").then(result => { finished(result); return result; });
+    try {
+      await vi.waitFor(() => expect(stoppingRuns.has(provisional)).toBe(false));
+      expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], [provisional]]);
+      ack.resolve({ sessionId: TAB.sessionId, runId });
+      await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledTimes(3));
+      expect(finished).not.toHaveBeenCalled();
+      expect(queueOf().map(m => m.id)).toEqual(["keep", "chosen"]);
+      retry.resolve(true);
+      expect(await first).toBe(false);
+      expect(await sending).toBe(true);
+      expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], [provisional], [runId]]);
+      expectChosenOnly(TAB.sessionId);
+    } finally {
+      ack.resolve({ sessionId: TAB.sessionId, runId });
+      retry.resolve(true);
+      await Promise.all([first, sending]);
+    }
   });
 
   it("sends without stopping when no turn is running", async () => {

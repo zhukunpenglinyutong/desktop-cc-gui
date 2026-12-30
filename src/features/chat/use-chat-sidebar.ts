@@ -18,7 +18,7 @@ import { matchesHistorySource, sessionsByKey } from "./store/session-utils";
 import { resolveExportTarget } from "./export-target";
 import { parseDraftSessionKey, sessionKey, useChatStore } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
-import { captureCenterSelection, dismissCenterSurfaces } from "./center-surfaces";
+import { captureCenterSelection, dismissCenterSurfaces, openSubagentWorkbench } from "./center-surfaces";
 import { focusComposerWhenVisible } from "./focus-composer";
 import { sessionFromThreadId } from "./split/store";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -435,13 +435,19 @@ function useCenterActions(collapseSidebarOnMobile: () => void) {
     useMissionStore.getState().openWorkbench();
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
+  // Sidebar 子智能体 nav entry（原生）：打开中心页签的实时泳道面板，其他
+  // 中心面（浏览器/文件/插件页/差异）暂时让位；数据留在 chat store。
+  const handleOpenSubagents = useCallback(() => {
+    openSubagentWorkbench();
+    collapseSidebarOnMobile();
+  }, [collapseSidebarOnMobile]);
   // Sidebar 插件 nav entry（原生）：打开插件中心中心页签（市场 + 已安装管理）。
   const handleOpenPlugins = useCallback(() => {
     dismissCenterSurfaces();
     usePluginHubStore.getState().openHub();
     collapseSidebarOnMobile();
   }, [collapseSidebarOnMobile]);
-  return { handleNewBrowser, handleOpenPlugins, handleOpenMission };
+  return { handleNewBrowser, handleOpenPlugins, handleOpenMission, handleOpenSubagents };
 }
 
 /** Sidebar data and actions: the workspace/thread repo list plus thread

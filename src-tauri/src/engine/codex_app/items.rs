@@ -72,7 +72,22 @@ pub(super) fn handle_item(
         // agent) have no row of their own in this client's timeline; what they
         // contain is outside what the app renders, not lost by a missing arm.
         _ => {
-            if let Some(event) = tool_event(kind, item, item_id, completed) {
+            if let Some(mut event) = tool_event(kind, item, item_id, completed) {
+                if kind == "commandExecution" {
+                    if let Some(id) = item_id {
+                        if completed {
+                            if let (Some(output), EngineEvent::Message { result: Some(result), .. }) =
+                                (view.command_output.remove(id), &mut event)
+                            {
+                                if result.get("aggregatedOutput").is_none_or(Value::is_null) {
+                                    result["aggregatedOutput"] = Value::String(output);
+                                }
+                            }
+                        } else {
+                            view.command_output.entry(id.to_string()).or_default();
+                        }
+                    }
+                }
                 core.dispatch_event(state, event);
             }
         }
@@ -220,12 +235,7 @@ fn tool_event(
     };
     Some(match kind {
         "commandExecution" => {
-            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
-            project(
-                row_name(command),
-                &["command", "cwd"],
-                completed.then(|| settled_command_result(item)),
-            )
+            project("exec_command".into(), &["command", "cwd"], completed.then(|| settled_command_result(item)))
         }
         "mcpToolCall" => project(
             tool_name("mcp"),
@@ -472,15 +482,6 @@ fn handle_file_change(
     view.file_changes.insert(id.to_owned(), paths);
 }
 
-/// Keep the command label bounded. Pairing uses the item's original id.
-fn row_name(command: &str) -> String {
-    let name = command.trim();
-    if name.is_empty() {
-        return "tool".to_string();
-    }
-    name.chars().take(120).collect()
-}
-
 /// Copy the named keys of `value` into a fresh object, dropping absent and null
 /// ones so a tool row's args or result panel never shows empty slots.
 pub(super) fn pick(value: &Value, keys: &[&str]) -> Value {
@@ -543,8 +544,17 @@ pub(super) fn settled_item_result(item: &Value, picked: Value) -> Value {
 /// `isError: true`；对 `status: "failed"` 且 `exitCode: 1`（无信号/错误）不抢加
 /// `isError: true`，让前端泳道按命令语义区分单条 `rg` 无匹配与普通命令失败。
 pub(super) fn settled_command_result(item: &Value) -> Value {
-    let mut picked = pick(item, &["aggregatedOutput", "signal", "exitSignal"]);
-    let status = item.get("status").and_then(Value::as_str);
+    let mut picked = pick(
+        item,
+        &[
+            "aggregatedOutput",
+            "stderr",
+            "signal",
+            "exitSignal",
+            "success",
+        ],
+    );
+    let status = item.get("status").and_then(Value::as_str).map(str::trim);
     let exit_code = item
         .get("exitCode")
         .and_then(Value::as_i64)
@@ -552,22 +562,39 @@ pub(super) fn settled_command_result(item: &Value) -> Value {
     if let Some(code) = exit_code {
         picked["exitCode"] = json!(code);
     }
-    let signaled = item.get("killed").and_then(Value::as_bool) == Some(true)
-        || has_signal_value(item.get("signal"))
-        || has_signal_value(item.get("exitSignal"))
-        || has_signal_value(item.get("signal_code"));
-    if is_failure_payload(item.get("error")) {
-        picked["error"] = item["error"].clone();
+    if let Some(error) = ["error", "failure"]
+        .iter()
+        .filter_map(|key| item.get(*key))
+        .find(|value| is_failure_payload(Some(value)))
+    {
+        picked["error"] = error.clone();
     }
-    let definite_failure = status == Some("declined")
+    let signaled = [
+        "signal",
+        "exitSignal",
+        "exit_signal",
+        "signalCode",
+        "signal_code",
+    ]
+    .iter()
+    .any(|key| has_signal_value(item.get(*key)));
+    let definite_failure = matches!(
+        status,
+        Some("declined" | "error" | "errored" | "killed" | "timedOut" | "timed_out" | "timeout")
+    ) || ["killed", "isError", "is_error"]
+        .iter()
+        .any(|key| item[*key] == true)
+        || item["success"] == false
         || signaled
         || picked.get("error").is_some()
         || matches!(exit_code, Some(code) if code != 0 && code != 1)
         || (status == Some("failed") && exit_code != Some(1));
+    // An item can complete without an exit code. Keep explicit completion
+    // and interruption distinct from an output-only receipt on replay.
+    if let Some(status) = status.filter(|s| *s != "failed" || definite_failure) {
+        picked["status"] = json!(status);
+    }
     if definite_failure {
-        if let Some(status) = status {
-            picked["status"] = json!(status);
-        }
         mark_result_error(picked)
     } else {
         picked

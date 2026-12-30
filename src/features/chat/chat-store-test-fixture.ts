@@ -44,7 +44,7 @@ export function resetStore() {
   settledRuns.clear();
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
-  vi.mocked(ipc.interruptSession).mockClear();
+  vi.mocked(ipc.interruptSession).mockReset().mockResolvedValue(true);
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);

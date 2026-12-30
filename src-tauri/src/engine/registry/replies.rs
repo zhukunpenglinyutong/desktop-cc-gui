@@ -28,14 +28,18 @@ impl ProcessRegistry {
         request_id: &str,
         result: Result<Value, String>,
     ) -> bool {
-        let sender =
-            self.1.lock().ok().and_then(|mut pending| {
-                pending.remove(&(run_id.to_string(), request_id.to_string()))
-            });
-        match sender {
+        match self.take_pending_rpc_reply(run_id, request_id) {
             Some(sender) => sender.send(result).is_ok(),
             None => false,
         }
+    }
+
+    pub(in crate::engine) fn take_pending_rpc_reply(
+        &self,
+        run_id: &str,
+        request_id: &str,
+    ) -> Option<oneshot::Sender<Result<Value, String>>> {
+        self.1.lock().ok()?.remove(&(run_id.into(), request_id.into()))
     }
 
     /// 移除写入失败或等待超时的答题请求。
@@ -47,6 +51,10 @@ impl ProcessRegistry {
 
     /// app-server 回合在回复前结束时，唤醒仍在等待的答题命令。
     pub(crate) fn settle_pending_rpc_replies(&self, run_id: &str) {
+        self.reject_pending_rpc_replies(run_id, "Codex turn ended before the answer was acknowledged");
+    }
+
+    pub(in crate::engine) fn reject_pending_rpc_replies(&self, run_id: &str, reason: &str) {
         let pending = match self.1.lock() {
             Ok(mut pending) => {
                 let keys: Vec<_> = pending
@@ -61,9 +69,7 @@ impl ProcessRegistry {
             Err(_) => return,
         };
         for sender in pending {
-            let _ = sender.send(Err(
-                "Codex turn ended before the answer was acknowledged".to_string()
-            ));
+            let _ = sender.send(Err(reason.to_string()));
         }
     }
 
@@ -127,6 +133,77 @@ impl ProcessRegistry {
                 .await
                 .map_err(|e| format!("write to the session's stdin: {e}"))
         }
+    }
+
+    /// Acquire the pipe first. On every poll (including after backpressure),
+    /// serialize the actual write with both alias changes and task events.
+    /// No synchronous guard survives a Pending, or the wait for an RPC reply.
+    pub(crate) async fn write_claude_task_if_owned(
+        &self,
+        session_id: &str,
+        expected: &ChildEntry,
+        owner: &ClaudeTaskOwner,
+        mut line: String,
+    ) -> Result<(), String> {
+        use std::pin::Pin;
+        use std::task::Poll;
+        use tokio::io::AsyncWrite;
+
+        // A cancelled or failed short write must never leave an unterminated
+        // request for a later writer to complete.
+        struct Frame<'a> {
+            pipe: &'a mut Option<tokio::process::ChildStdin>,
+            partial: bool,
+        }
+        impl Drop for Frame<'_> {
+            fn drop(&mut self) {
+                if self.partial {
+                    self.pipe.take();
+                }
+            }
+        }
+
+        let stdin = expected.stdin.as_ref().ok_or("the session is no longer accepting input")?;
+        let mut guard = stdin.lock().await;
+        let mut frame = Frame { pipe: &mut guard, partial: false };
+        line.push('\n');
+        let mut bytes = line.as_bytes();
+        let matches = |entry: &ChildEntry| {
+            entry.run_id == expected.run_id
+                && entry.pid == expected.pid
+                && Arc::ptr_eq(&entry.killed, &expected.killed)
+                && entry.stdin.as_ref().is_some_and(|s| Arc::ptr_eq(s, stdin))
+                && match (&entry.child, &expected.child) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+        while !bytes.is_empty() {
+            let written = std::future::poll_fn(|cx| {
+                let ended = || Poll::Ready(Err("The CLI task has ended".to_string()));
+                let Ok(map) = self.0.lock() else { return ended() };
+                if !map.get(session_id).is_some_and(matches)
+                    || !map.get(&expected.run_id).is_some_and(matches)
+                    || expected.killed.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return ended();
+                }
+                activity::with_claude_owner(&expected.run_id, owner, || {
+                    let Some(handle) = frame.pipe.as_mut() else {
+                        return Poll::Ready(Err("the session's stdin is already closed".into()));
+                    };
+                    Pin::new(handle).poll_write(cx, bytes)
+                        .map_err(|e| format!("write to the session's stdin: {e}"))
+                }).unwrap_or_else(ended)
+            }).await?;
+            if written == 0 {
+                return Err("write to the session's stdin: failed to write whole buffer".into());
+            }
+            bytes = &bytes[written..];
+            frame.partial = !bytes.is_empty();
+        }
+        Ok(())
     }
 
     /// Close a run's interactive stdin: the CLI treats EOF as the end of the

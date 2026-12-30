@@ -247,6 +247,8 @@ function createCacheTrimmer({ get, set }: TabDeps, closedTabCache: string[]) {
             historySource: current.historySource,
             settledRunIds: current.settledRunIds,
             queue: current.queue, interrupted: current.interrupted,
+            queuePaused: current.queuePaused, deliveryUncertain: current.deliveryUncertain,
+            error: current.deliveryUncertain ? current.error : null,
             requestedModel: current.requestedModel, reportedModel: current.reportedModel,
             activeModel: current.activeModel, activeEffort: current.activeEffort,
             activeProvider: current.activeProvider, providerChoice: current.providerChoice,

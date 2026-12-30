@@ -43,7 +43,7 @@ describe("plugin session-run bridge", () => {
     chatState.bySession = {};
     chatState.openTabs = [];
     interruptMock.mockReset();
-    interruptMock.mockResolvedValue(undefined);
+    interruptMock.mockResolvedValue(true);
   });
 
   it("sends through the chat store with per-run overrides and reports terminal events", async () => {
@@ -152,6 +152,22 @@ describe("plugin session-run bridge", () => {
     // Settle the owned run so its record cannot leak into later tests.
     emitEngineEvents?.([engineEvent("run-owned", "done", { sessionId: "sess-owned" })]);
   });
+
+  it("reports when the store refuses to stop an owned run", async () => {
+    sendMock.mockImplementation(async (_prompt, _images, options) => {
+      options.onStarted({ runId: "run-refused", sessionId: "sess-refused" });
+    });
+    await startPluginChatRun("p", { engine: "pi", prompt: "x", workspacePath: "/w" });
+
+    interruptMock.mockResolvedValueOnce(false);
+    await expect(
+      interruptPluginChatRun("p", { engine: "pi", workspacePath: "/w", sessionId: "sess-refused" }),
+    ).rejects.toThrow("run_stop_failed");
+    expect(interruptMock).toHaveBeenCalledWith({ engine: "pi", workspacePath: "/w", sessionId: "sess-refused" });
+
+    emitEngineEvents?.([engineEvent("run-refused", "done", { sessionId: "sess-refused" })]);
+  });
+
   it("恢复原生历史后续接会话，且只有属主插件可停止", async () => {
     chatState.sessions = [{ engine: "claude", sessionId: "existing", workspacePath: "/repo" }];
     chatState.bySession["claude/existing"] = { messages: [{ text: "original history" }] };

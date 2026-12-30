@@ -31,6 +31,12 @@ pub(super) async fn finish_process(
         return;
     }
 
+    // The visible turn may have settled while the CLI was still resident.
+    // Only confirmed exit ends tasks that never sent a terminal report.
+    if status.is_some() {
+        ctx.settle_claude_tasks_on_exit(&mut state);
+    }
+
     retire_run(&ctx, &mut state);
     report_exit(&ctx, &mut state, status);
     if status.is_some() {

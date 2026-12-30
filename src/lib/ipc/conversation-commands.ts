@@ -58,6 +58,10 @@ export const conversationCommands = {
     invoke<void>("close_idle_codebuddy", { sessionId }),
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
+  controlClaudeTask: (sessionId: string, taskId: string, stop: boolean, taskRunId?: string, toolUseId?: string) =>
+    invoke<{ output?: string } | null>("control_claude_task", {
+      sessionId, taskId, taskRunId: taskRunId ?? null, toolUseId: toolUseId ?? null, stop,
+    }),
   /** Which of these run ids the host still runs: the orphan sweep asks
    *  before settling a run that has gone silent. */
   liveRuns: (runIds: string[]) => invoke<string[]>("live_runs", { runIds }),

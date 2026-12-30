@@ -20,6 +20,7 @@ pub struct ClaudeEngine {
     /// denials resolve the real denied path from here instead of scraping
     /// the free-text error.
     tool_paths: Mutex<HashMap<String, String>>,
+    tasks: Mutex<TaskLedger>,
     /// Post-compaction remaining context tokens from `compact_boundary` event,
     /// used to report accurate post-compaction usage instead of the turn's billing usage.
     compact_post_tokens: Mutex<Option<i64>>,
@@ -82,10 +83,354 @@ impl ClaudeEngine {
             pending_tool_json: Mutex::new(HashMap::new()),
             tool_names: Mutex::new(HashMap::new()),
             tool_paths: Mutex::new(HashMap::new()),
+            tasks: Mutex::default(),
             compact_post_tokens: Mutex::new(None),
             stopped_task_result_pending: Mutex::new(false),
         }
     }
+
+}
+
+/// Process-local lifecycle data. A task id is reusable, and a run id may
+/// disappear from snapshots. Never borrow a different call's identity.
+#[derive(Clone, Debug)]
+struct TaskReport {
+    run: Option<String>,
+    call: Option<String>,
+    status: String,
+    background: bool,
+    // A roster omission projects a stop but can still be followed by the
+    // CLI's real notification and its zero-turn receipt.
+    stop_notified: bool,
+}
+
+impl TaskReport {
+    fn live(&self) -> bool {
+        matches!(self.status.as_str(), "running" | "paused")
+    }
+
+    fn stopped(&self, id: &str, out: &mut Vec<EngineEvent>) {
+        let mut value = serde_json::json!({"task_id": id, "run_id": self.run, "tool_use_id": self.call});
+        value["is_backgrounded"] = Value::Bool(self.background);
+        push_task_report(&value, "stopped", None, out);
+    }
+}
+
+#[derive(Default)]
+struct TaskLedger {
+    current: HashMap<String, TaskReport>,
+    last_stop: Option<(String, Option<String>)>,
+    // A known run is final even when the next report names a different
+    // call. Without a native run id the call itself identifies the run.
+    retired: std::collections::VecDeque<(String, TaskReport)>,
+}
+
+const MAX_LIVE_TASKS: usize = 256;
+
+impl TaskLedger {
+    fn retire(&mut self, id: &str, task: TaskReport) {
+        if self.retired.len() == MAX_LIVE_TASKS {
+            let (expired, old) = self.retired.pop_front().unwrap();
+            if self.current.get(&expired).is_some_and(|t| {
+                !t.live() && t.run == old.run && t.call == old.call
+            }) {
+                self.current.remove(&expired);
+            }
+        }
+        self.retired.push_back((id.into(), task));
+    }
+
+    fn report(&mut self, mut value: Value, roster: bool, out: &mut Vec<EngineEvent>) -> bool {
+        let subtype = value["subtype"].as_str().unwrap_or_default().to_owned();
+        let started = subtype == "task_started";
+        if subtype == "task_updated" {
+            if let Some(Value::Object(patch)) = value.get_mut("patch").map(Value::take) {
+                for (key, field) in patch {
+                    if matches!(key.as_str(), "task_id" | "run_id" | "tool_use_id")
+                        && !value[&key].is_null()
+                        && value[&key] != field
+                    {
+                        return false;
+                    }
+                    value[key] = field;
+                }
+            }
+        }
+        let Some(id) = value["task_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        let nonempty = |key: &str| {
+            value[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|field| !field.is_empty())
+                .map(str::to_owned)
+        };
+        let mut run = nonempty("run_id");
+        let mut call = nonempty("tool_use_id");
+        let previous = self.current.get(&id);
+        let mut replacing = false;
+        if let Some(old) = previous {
+            // An earlier run can have used the very same call. A sparse
+            // terminal cannot choose between them, even after one retired.
+            let ambiguous = run.is_none()
+                && self.retired.iter().any(|(prior_id, prior)| {
+                    prior_id == &id
+                        && prior.run != old.run
+                        && match &call {
+                            Some(_) => prior.call == call,
+                            // An authoritative roster replacement already
+                            // closed the predecessor. A run-only successor
+                            // is then the sole candidate for a bare result.
+                            None => prior.live() && old.run.is_some(),
+                        }
+                });
+            if ambiguous && !(subtype == "task_updated" && value["status"].is_null()) {
+                return false;
+            }
+            if run.is_some() && run == old.run && call.is_none() {
+                call.clone_from(&old.call);
+                if let Some(call) = &call {
+                    value["tool_use_id"] = Value::String(call.clone());
+                }
+            }
+            // Conflicting updates cannot replace a known generation. A
+            // complementary live sighting only suspends control until a
+            // subsequent report supplies both identifiers.
+            let different_run = run.is_some() && old.run.is_some() && run != old.run;
+            let different_call = old.call.is_some() && call != old.call;
+            if different_call && run.is_some() && run == old.run {
+                return false;
+            }
+            if run.is_none() && call == old.call && (call.is_some() || (!roster && !started)) {
+                run.clone_from(&old.run);
+                if let Some(run) = &run {
+                    value["run_id"] = Value::String(run.clone());
+                }
+            }
+            // Only a shared run or a shared call proves enrichment. When
+            // the first row contains just a call and the second just a run
+            // (or vice versa), forward the sparse sighting without merging.
+            // The first explicit stop can add the missing run or call
+            // after an inferred roster removal. Require a shared identifier.
+            let completes_identity = subtype == "task_notification"
+                && value["status"] == "stopped"
+                && matches!(old.status.as_str(), "stopped" | "killed")
+                && ((run.is_some() && run == old.run) || (call.is_some() && call == old.call));
+            replacing = different_run
+                || different_call
+                || (old.run.is_some() && run.is_none())
+                || (started && !old.live() && run.is_none() && call.is_none())
+                || (!old.live() && !completes_identity && (run != old.run || call != old.call));
+            let sparse_sighting = complementary_ids(
+                old.run.as_deref(),
+                old.call.as_deref(),
+                run.as_deref(),
+                call.as_deref(),
+            ) && (subtype == "task_progress" || value["status"] == "running");
+            if replacing && !(started || roster || sparse_sighting) {
+                // An explicit terminal for a superseded run can still settle
+                // its own card. It never arms a stop or changes the live run.
+                if let Some(status @ ("completed" | "failed" | "stopped")) =
+                    value["status"].as_str()
+                {
+                    if run.is_some()
+                        && self.retired.iter().any(|(prior_id, prior)| {
+                            prior_id == &id
+                                && prior.run == run
+                                && (call.is_none() || call == prior.call)
+                        })
+                    {
+                        push_task_report(&value, status, None, out);
+                    }
+                }
+                return false;
+            }
+        }
+        let same = previous.filter(|_| !replacing);
+        let status = if started || subtype == "task_progress" {
+            "running"
+        } else if let Some(status) = value["status"].as_str() {
+            status
+        } else if roster {
+            "running"
+        } else if let Some(old) = same.filter(|_| subtype == "task_updated") {
+            &old.status
+        } else {
+            return false;
+        };
+        let arm_stop = subtype == "task_notification"
+            && status == "stopped"
+            && previous.is_none_or(|old| {
+                !old.stop_notified
+                    && (old.live() || matches!(old.status.as_str(), "stopped" | "killed"))
+            });
+        let task = TaskReport {
+            run,
+            call,
+            status: status.to_owned(),
+            stop_notified: arm_stop || same.is_some_and(|old| old.stop_notified),
+            background: roster
+                || task_backgrounded(&value)
+                    .unwrap_or_else(|| same.is_some_and(|old| old.background)),
+        };
+        let retired = self.retired.iter().any(|(prior_id, prior)| {
+            prior_id == &id
+                && match (&prior.run, &task.run) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => task.call.is_some() && task.call == prior.call,
+                }
+        });
+        if retired && (task.live() || same.is_none_or(|old| old.live())) {
+            return false;
+        }
+        if task.live() && same.is_some_and(|old| !old.live()) {
+            return false;
+        }
+        // Terminal reports stay in current for deduplication. Only a live
+        // predecessor already occupies a slot, including a paused task.
+        if task.live()
+            && !previous.is_some_and(TaskReport::live)
+            && self.current.values().filter(|task| task.live()).count() >= MAX_LIVE_TASKS
+        {
+            return false;
+        }
+        if arm_stop {
+            // A later different run may legitimately reuse this call.
+            if let Some(old) = same.filter(|old| !old.live()) {
+                if let Some((_, prior)) = self.retired.iter_mut().rev().find(|(key, prior)| {
+                    key == &id && prior.run == old.run && prior.call == old.call
+                }) {
+                    *prior = task.clone();
+                }
+            }
+            self.last_stop = Some((id.clone(), value["session_id"].as_str().map(str::to_owned)));
+        }
+        if let Some(old) = previous.filter(|old| replacing && old.live()) {
+            let mut prior = old.clone();
+            if roster
+                && !complementary_ids(
+                    old.run.as_deref(),
+                    old.call.as_deref(),
+                    task.run.as_deref(),
+                    task.call.as_deref(),
+                )
+            {
+                old.stopped(&id, out);
+                prior.status = "stopped".into();
+            }
+            self.retire(&id, prior);
+        }
+        if !task.live() && !retired {
+            self.retire(&id, task.clone());
+        }
+        push_task_report(&value, &task.status, roster.then_some(true), out);
+        self.current.insert(id, task);
+        arm_stop
+    }
+
+    fn roster(&mut self, tasks: &[Value], out: &mut Vec<EngineEvent>) {
+        let mut listed = std::collections::HashSet::new();
+        // A malformed or duplicate row cannot prove any other task ended.
+        if !tasks.iter().all(|t| t["task_id"].as_str().is_some_and(|id| {
+            !id.trim().is_empty() && listed.insert(id)
+        })) {
+            return;
+        }
+        let mut changes = Vec::new();
+        let mut removed = Vec::new();
+        for (id, task) in &mut self.current {
+            if task.background && task.status == "running" && !listed.contains(id.as_str()) {
+                task.stopped(id, &mut changes);
+                task.status = "stopped".into();
+                removed.push((id.clone(), task.clone()));
+            }
+        }
+        for (id, task) in removed {
+            self.retire(&id, task);
+        }
+        for task in tasks {
+            self.report(task.clone(), true, &mut changes);
+        }
+        // A legacy roster can re-list a task without any identity after
+        // an empty snapshot. That makes input available again, but never
+        // resurrects the old task's control rights.
+        let pending = tasks.iter().filter(|row| {
+            let anonymous = ["run_id", "tool_use_id"].iter().all(|key| {
+                row[*key].as_str().is_none_or(|s| s.trim().is_empty())
+            });
+            row["status"].as_str().is_none_or(|s| s == "running")
+                && (anonymous || row["task_id"].as_str().and_then(|id| self.current.get(id))
+                    .is_some_and(|t| t.background && t.status == "running"))
+        }).count();
+        out.push(EngineEvent::BackgroundTasks { pending });
+        out.extend(changes);
+    }
+}
+
+pub(super) fn complementary_ids(
+    prior_run: Option<&str>,
+    prior_call: Option<&str>,
+    run: Option<&str>,
+    call: Option<&str>,
+) -> bool {
+    matches!(
+        (prior_run, prior_call, run, call),
+        (Some(_), None, None, Some(_)) | (None, Some(_), Some(_), None)
+    )
+}
+
+fn task_backgrounded(value: &Value) -> Option<bool> {
+    // Old task lifecycle payloads omit the flag. local_bash is background
+    // shell work; local_agent may run in the foreground. Unknown types need
+    // explicit evidence (the flag or membership in a background roster).
+    value["is_backgrounded"].as_bool().or_else(|| match value["task_type"].as_str() {
+        Some("local_bash") => Some(true),
+        Some("local_agent") => Some(false),
+        _ => None,
+    })
+}
+
+fn push_task_report(value: &Value, status: &str, backgrounded: Option<bool>, out: &mut Vec<EngineEvent>) {
+    let Some(task_id) = value.get("task_id").and_then(Value::as_str) else {
+        return;
+    };
+    let mut details = serde_json::Map::new();
+    // Roster omission and metadata-only updates can project a stopped
+    // status. Neither is fresh evidence that a stop request succeeded.
+    // The reader strips this private marker before publishing the row.
+    if status == "stopped" && value["status"].is_null() {
+        details.insert("event".into(), Value::from("inferred_stop"));
+    }
+    if let Some(event) = value.get("subtype").and_then(Value::as_str) {
+        if event == "task_started" {
+            details.insert("event".into(), Value::String("started".into()));
+        } else if event == "task_progress" {
+            details.insert("event".into(), Value::String("progress".into()));
+        }
+    }
+    for key in ["description", "summary", "task_type", "last_tool_name", "tool_use_id", "run_id"] {
+        if let Some(text) = value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            details.insert(key.into(), Value::String(text.to_string()));
+        }
+    }
+    if let Some(backgrounded) = backgrounded.or_else(|| task_backgrounded(value)) {
+        details.insert("is_backgrounded".into(), Value::Bool(backgrounded));
+    }
+    out.push(EngineEvent::ClaudeTask {
+        id: task_id.to_string(),
+        status: status.to_string(),
+        details,
+    });
 }
 
 impl Engine for ClaudeEngine {
@@ -353,6 +698,23 @@ impl ClaudeEngine {
                 &value,
                 out,
             ),
+            "control_response" => {
+                let response = &value["response"];
+                if let Some(id) = response["request_id"]
+                    .as_str()
+                    .filter(|id| id.starts_with("ccgui-task-"))
+                {
+                    let result = if response["subtype"] == "success" {
+                        Ok(response["response"].clone())
+                    } else {
+                        Err(response["error"].as_str().unwrap_or("Task control failed").to_string())
+                    };
+                    out.push(EngineEvent::TaskControlReply {
+                        request_id: id.to_string(),
+                        result,
+                    });
+                }
+            }
             "assistant" => self.on_assistant(&value, out),
             "user" => self.on_user(&value, out),
             "result" => self.on_result(&value, out),

@@ -169,6 +169,25 @@ fn handle_notification(
                 EngineEvent::Thinking,
             );
         }
+        "item/commandExecution/outputDelta" => {
+            if let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str()) {
+                if let Some(output) = view.command_output.get_mut(id) {
+                    output.push_str(delta);
+                    let mut trim = output.len().saturating_sub(64 * 1024);
+                    while !output.is_char_boundary(trim) {
+                        trim += 1;
+                    }
+                    output.drain(..trim);
+                    core.dispatch_event(
+                        state,
+                        EngineEvent::ToolOutput {
+                            tool_call_id: id.to_string(),
+                            output: output.clone(),
+                        },
+                    );
+                }
+            }
+        }
         "item/started" | "item/completed" => {
             if let Some(item) = params.get("item") {
                 let thread_id = params.get("threadId").and_then(Value::as_str);

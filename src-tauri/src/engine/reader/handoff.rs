@@ -174,7 +174,7 @@ pub(in crate::engine) async fn accept_claude_turn(
         return Ok(false);
     };
     let pending = state.pending_background_tasks;
-    crate::engine::activity::end(&ctx.core.run_id);
+    let tasks = std::mem::take(&mut state.running_claude_tasks);
     crate::mcp::mark_run_ended(&ctx.core.run_id);
     ctx.core.run_id = entry.run_id.clone();
     ctx.killed = Arc::clone(&entry.killed);
@@ -184,6 +184,7 @@ pub(in crate::engine) async fn accept_claude_turn(
     }
     *state = begin_process_turn(ctx);
     state.pending_background_tasks = pending;
+    state.running_claude_tasks = tasks;
     if ctx.killed.load(SeqCst) || (!queued && !finish_frame(request).await) {
         ctx.dispatch_event(state, EngineEvent::Error("Claude stdin closed".into()));
     }

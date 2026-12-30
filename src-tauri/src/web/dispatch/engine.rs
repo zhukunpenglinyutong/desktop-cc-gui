@@ -2,6 +2,17 @@ use super::*;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ClaudeTaskArgs {
+    session_id: String,
+    task_id: String,
+    task_run_id: Option<String>,
+    stop: bool,
+    tool_use_id: Option<String>,
+}
+
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SendMessageArgs {
     run_id: Option<String>,
     engine: String,
@@ -105,6 +116,10 @@ routes! {
         .await),
     close_omp_session(a: SessionIdArgs) =>
         ser(crate::engine::close_omp_session(app.state(), a.session_id).await),
+    control_claude_task(a: ClaudeTaskArgs) =>
+        ser(crate::engine::control_claude_task(
+            app.state(), a.session_id, a.task_id, a.task_run_id, a.stop, a.tool_use_id,
+        ).await),
     interrupt_session(a: SessionIdArgs) =>
         ser(crate::engine::interrupt_session(app.clone(), app.state(), a.session_id).await),
     // The remote UI runs the same orphan sweep over the runs it observes;

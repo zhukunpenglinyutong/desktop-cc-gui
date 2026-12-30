@@ -45,7 +45,7 @@ pub(super) fn collect_rows<E>(
                 call.file_change = row.result.take();
                 return;
             }
-            if row.role == "__tool_result__" {
+            if matches!(row.role.as_str(), "__tool_result__" | "__claude_tool_result__") {
                 if call.output.is_none() {
                     call.output = row.result.take();
                 }
@@ -109,8 +109,8 @@ fn merge_usage(last: &mut Message, mut usage: Option<Value>) {
 // Tool result marker: fold onto its named call when the transcript
 // carries toolCallId, else retain the legacy latest-unresolved
 // fallback used by Claude transcripts.
-fn pair_tool_result(row: LineRow, calls: &HashMap<String, usize>, messages: &mut [Message]) {
-    let Some(res) = row.result else { return };
+fn pair_tool_result(seq: i64, row: LineRow, calls: &HashMap<String, usize>, messages: &mut [Message]) {
+    let Some(mut res) = row.result else { return };
     let id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
     let index = match id.as_deref() {
         Some(id) => calls
@@ -124,6 +124,9 @@ fn pair_tool_result(row: LineRow, calls: &HashMap<String, usize>, messages: &mut
     if let Some(index) = index {
         if let Some(todos) = crate::engine::parse_todo_result(&messages[index].text, &res) {
             messages[index].todos = Some(todos);
+        }
+        if row.role == "__claude_tool_result__" && res["isError"] == true {
+            res["receiptOrder"] = Value::from(seq + 1);
         }
         messages[index].result = Some(res);
     }
@@ -164,8 +167,8 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
             }
             continue;
         }
-        if row.role == "__tool_result__" {
-            pair_tool_result(row, &call_rows, &mut messages);
+        if matches!(row.role.as_str(), "__tool_result__" | "__claude_tool_result__") {
+            pair_tool_result(seq, row, &call_rows, &mut messages);
             continue;
         }
         // Same predicate as the fork cut's `user_row_lines`: a row dropped here
@@ -199,7 +202,9 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         compact_command =
             (row.confirmed_compact && row.role == "user").then_some((row.request_scope, seq));
         let call_id = crate::engine::tool_call_identity(row.tool_call_id.as_deref());
-        if row.codex_tool.is_none() {
+        // A Claude status references the original tool too. It must never
+        // become the destination of that tool's subsequent result.
+        if row.role == "tool" && row.codex_tool.is_none() {
             if let Some(id) = &call_id {
                 call_rows.insert(id.clone(), messages.len());
             }

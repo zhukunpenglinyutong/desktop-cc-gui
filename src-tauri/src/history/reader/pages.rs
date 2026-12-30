@@ -51,10 +51,10 @@ const PARSED_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 /// One page travels as a single IPC reply / WebSocket frame. Images are no
 /// longer inline (see `history::images`), but text and retained tool payloads
 /// can still be large enough on their own, so a count-only slice is not a
-/// bound. This is an estimate of the serialized payload, not a hard frame
-/// limit: one oversized row is still returned by itself so paging cannot
-/// stall, and the next request continues from `next_before`.
+/// bound. Count the serialized page, including the fold and JSON escaping.
+/// One oversized visible row travels alone so its cursor can still advance.
 pub(super) const PAGE_BYTES_BUDGET: usize = 2 * 1024 * 1024;
+pub(super) const OUTPUT_PREVIEW_BYTES: usize = 1024;
 
 /// Rough in-memory footprint of one parsed session. Text and images used to
 /// be the whole story, but tool-result-heavy sessions keep most of their
@@ -234,6 +234,16 @@ type SubagentFold = Vec<(usize, Message)>;
 /// Turn boundaries remain so a reopened session never treats an old spawn as new.
 pub(super) fn subagent_fold(messages: &[Message]) -> SubagentFold {
     let mut rows = SubagentFold::new();
+    // A report can arrive after the cut, even after the call's turn ended.
+    // Index explicit bindings across the session, regardless of lifecycle state.
+    // Never infer a call from a bare task id: it can name multiple generations.
+    let task_calls: HashSet<&str> = messages
+        .iter()
+        .filter(|row| row.role == "__agent_status__")
+        .filter_map(|row| row.result.as_ref()?.get("claudeTask")?.get("tool_use_id")?.as_str())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
     let mut last_user = None;
     let mut needs_boundary = false;
     for (index, message) in messages.iter().enumerate() {
@@ -245,7 +255,9 @@ pub(super) fn subagent_fold(messages: &[Message]) -> SubagentFold {
             last_user = Some(message);
             continue;
         }
-        let delegation = message.role == "tool" && is_subagent_history_tool(message);
+        let delegation = message.role == "tool"
+            && (message.tool_call_id.as_deref().is_some_and(|id| task_calls.contains(id))
+                || is_subagent_history_tool(message));
         let boundary = needs_boundary && matches!(message.role.as_str(), "assistant" | "thinking");
         if !delegation && !boundary {
             continue;
@@ -308,91 +320,208 @@ pub(super) fn subagent_history_until(
 }
 
 fn is_subagent_history_tool(message: &Message) -> bool {
-    if message.todos.is_some() {
+    if message.todos.is_some() || message.result.as_ref().is_some_and(|result| {
+        result["isError"] == true || result["is_error"] == true || result["status"] == "failed"
+    }) {
         return true;
     }
     if message.args.as_ref().is_some_and(|args| {
         args.get("tasks").is_some()
+            || args.get("command").is_some_and(|v| v.as_str().is_some_and(|cmd| {
+                let title = message.text.trim();
+                !title.is_empty() && cmd.trim_start().starts_with(title)
+            }))
             || args.get("ids").is_some()
             || args.get("todos").is_some()
             || args.get("op").is_some()
+            || ["run_in_background", "background", "is_background", "isDaemon", "persistent"]
+                .iter().any(|key| args[*key] == true)
     }) {
         return true;
     }
-    if message
-        .result
-        .as_ref()
-        .and_then(|result| result.get("details"))
-        .is_some_and(|details| {
-            ["jobs", "peers", "progress", "phases"]
-                .iter()
-                .any(|key| details.get(key).is_some())
-                || details.get("op").and_then(serde_json::Value::as_str) == Some("jobs")
-        })
-    {
+    if message.result.as_ref().and_then(|result| result.get("details")).is_some_and(|details| {
+        ["jobs", "peers", "progress", "phases"].iter().any(|key| details.get(key).is_some())
+            || details.get("op").and_then(serde_json::Value::as_str) == Some("jobs")
+    }) {
         return true;
     }
-    let head = message
-        .text
-        .split('·')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let first = head
-        .split(|c: char| c.is_whitespace() || c == '/' || c == '\\')
-        .next()
-        .unwrap_or_default()
-        .replace('-', "_");
-    matches!(
-        first.as_str(),
-        "task"
-            | "agent"
-            | "spawn"
-            | "spawn_agent"
-            | "spawn_subagent"
-            | "workflow"
-            | "run_workflow"
-            | "pipeline"
-            | "dispatch"
-            | "dispatch_agent"
-            | "delegate"
-            | "todo"
-    ) || [
-        "spawn agent",
-        "agent swarm",
-        "agent_swarm",
-        "workflow",
-        "subagent",
-        "todo",
-    ]
-    .iter()
-    .any(|name| head.contains(name))
+    let head = message.text.split('·').next().unwrap_or_default().trim().to_ascii_lowercase();
+    // TaskOutput / TaskStop are receipts in their own right. Shell calls can
+    // also be persistent without a flag (e.g. pnpm dev). Let the graph apply
+    // its command parser to those candidates, even without native telemetry.
+    if matches!(head.replace('-', "_").as_str(),
+        "taskstop" | "task_stop" | "kill_shell" | "stop_background"
+        | "taskoutput" | "task_output" | "bash_output"
+        | "background_task" | "bg_task" | "bash_background" | "start_background"
+        | "shell" | "shell_command" | "run_shell_command" | "exec" | "exec_command"
+        | "run_command" | "terminal" | "command" | "command_execution"
+    ) || matches!(head.split_whitespace().next(),
+        Some("powershell" | "pwsh" | "cmd" | "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish")
+    ) {
+        return true;
+    }
+    let first = head.split(|c: char| c.is_whitespace() || c == '/' || c == '\\').next().unwrap_or_default().replace('-', "_");
+    matches!(first.as_str(), "task" | "agent" | "agentswarm" | "spawn" | "spawnagent" | "spawn_agent" | "spawn_subagent"
+        | "workflow" | "run_workflow" | "pipeline" | "dispatch" | "dispatch_agent" | "delegate" | "todo")
+        || ["spawn agent", "agent swarm", "agent_swarm", "workflow", "subagent", "todo"].iter().any(|name| head.contains(name))
+}
+
+// Match the two native function_call_output headers accepted by
+// historyExitCode in shell-commands.ts. Command output after "Output:" is
+// untrusted, even when a line in it looks exactly like an exit report.
+fn codex_header_exit(text: &str) -> Option<i64> {
+    static HEADER: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\A(?:",
+            r"(?:Chunk ID: \S+\r?\n)?Wall time: [0-9.]+ seconds\r?\n",
+            r"Process exited with code (-?[0-9]+)\r?\n(?:Original token count: [0-9]+\r?\n)?",
+            r"|Exit code: (-?[0-9]+)\r?\nWall time: [0-9.]+ seconds\r?\n",
+            r")Output:"
+        ))
+        .expect("Codex receipt header")
+    });
+    let captures = HEADER.captures(text)?;
+    let code = captures
+        .get(1)
+        .or_else(|| captures.get(2))?
+        .as_str()
+        .parse::<i64>()
+        .ok()?;
+    (code.unsigned_abs() <= (1 << 53) - 1).then_some(code)
+}
+
+pub(super) fn summary_result(result: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let mut state = serde_json::Map::new();
+    for key in [
+        "details", "claudeTask", "receiptOrder", "isError", "is_error", "status",
+        "exitCode", "exit_code", "partialResult", "killed", "signal", "exitSignal",
+        "signal_code", "signalCode", "exit_signal", "success", "subtype",
+        "task_id", "taskId", "backgroundTaskId", "outputTruncated",
+    ] {
+        if let Some(value) = result.get(key) {
+            state.insert(key.into(), value.clone());
+        }
+    }
+    for error in ["error", "failure"].iter().filter_map(|key| result.get(key)) {
+        if error == true || error.as_object().is_some_and(|m| !m.is_empty())
+            || error.as_array().is_some_and(|a| !a.is_empty())
+            || error.as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            state.insert("isError".into(), Value::Bool(true));
+        }
+    }
+    // Keep short string receipts as strings: legacy background tools encode
+    // their task id and launch state in the text. Long logs need a fetch flag.
+    if let Some(text) = result.as_str() {
+        if text.len() <= OUTPUT_PREVIEW_BYTES {
+            return result.clone();
+        }
+        if let Some(code) = codex_header_exit(text) {
+            state.insert("exitCode".into(), code.into());
+        }
+    }
+    // Keep only numeric exit evidence from nested Codex metadata. Copying
+    // the whole metadata object could bypass the preview budget.
+    if let Some(metadata) = result.get("metadata") {
+        let mut exits = serde_json::Map::new();
+        for key in ["exit_code", "exitCode"] {
+            if let Some(code) = metadata.get(key).and_then(Value::as_i64) {
+                if code.unsigned_abs() <= (1 << 53) - 1 {
+                    exits.insert(key.into(), code.into());
+                }
+            }
+        }
+        if !exits.is_empty() {
+            state.insert("metadata".into(), Value::Object(exits));
+        }
+    }
+    let mut remaining = OUTPUT_PREVIEW_BYTES;
+    for key in ["aggregatedOutput", "stdout", "stderr", "output", "text"] {
+        let text = result.get(key).and_then(Value::as_str).or_else(|| {
+            if key == "aggregatedOutput" { result.as_str() } else { None }
+        });
+        if let Some(text) = text {
+            let mut end = remaining.min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            state.insert(key.into(), Value::String(text[..end].to_owned()));
+            remaining -= end;
+            if end < text.len() {
+                state.insert("outputTruncated".into(), Value::Bool(true));
+            }
+        }
+    }
+    if state.is_empty() { Value::Bool(true) } else { Value::Object(state) }
 }
 
 fn subagent_history_row(message: &Message, delegation: bool) -> Message {
-    let mut row = Message {
+    Message {
         seq: message.seq,
         role: message.role.clone(),
+        text: if delegation {
+            message.text.clone()
+        } else {
+            String::new()
+        },
         ts: message.ts.clone(),
+        path: None,
+        compact_command_seq: None,
         tool_call_id: message.tool_call_id.clone(),
-        ..Message::default()
-    };
-    if delegation {
-        row.text = message.text.clone();
-        row.args = message.args.clone();
-        row.todos = message.todos.clone();
+        args: if delegation {
+            message.args.clone()
+        } else {
+            None
+        },
         // Status snapshots and result presence matter; the full output still
         // lives in the paginated timeline and need not cross IPC twice.
-        row.result = message
-            .result
-            .as_ref()
-            .map(|result| match result.get("details") {
-                Some(details) => serde_json::json!({ "details": details }),
-                None => serde_json::Value::Bool(true),
-            });
+        result: if delegation {
+            message.result.as_ref().map(summary_result)
+        } else { None },
+        todos: if delegation { message.todos.clone() } else { None },
+        usage: None,
+        model: None,
+        effort: None,
+        duration_ms: None,
+        images: Vec::new(),
     }
-    row
+}
+
+/// Count JSON escapes, delimiters and field names without allocating a second
+/// copy of a potentially multi-megabyte result.
+fn json_bytes(value: &impl Serialize) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).expect("history contains JSON values only");
+    counter.0
+}
+
+/// Reclaim preview bytes first. A row still carries its call, status and
+/// sequence so the drawer can request the unabridged result.
+fn trim_previews(rows: &mut [Message], mut bytes: usize, budget: usize) -> usize {
+    for row in rows {
+        if bytes <= budget { break; }
+        let Some(result) = row.result.as_mut().and_then(serde_json::Value::as_object_mut) else {
+            continue;
+        };
+        let before = json_bytes(result);
+        let mut removed = false;
+        for key in ["aggregatedOutput", "stdout", "stderr", "output", "text"] {
+            removed |= result.remove(key).is_some();
+        }
+        if !removed { continue; }
+        result.insert("outputTruncated".into(), true.into());
+        bytes = bytes - before + json_bytes(result);
+    }
+    bytes
 }
 
 /// Slice a cached parse into a page (shared by local and remote loaders).
@@ -408,75 +537,81 @@ pub(super) fn page_from_cached(
 ) -> SessionPage {
     let limit = limit.unwrap_or(100).clamp(1, 500);
     let messages = &cached.parsed.messages;
-    let visible = |message: &Message| message.role != "__agent_status__";
-    let (mut start, end) = match before_seq {
-        Some(before) => {
-            let end = messages
-                .iter()
-                .position(|m| m.seq >= before)
-                .unwrap_or(messages.len());
-            let mut visible_left = limit;
-            let mut start = end;
-            while start > 0 {
-                start -= 1;
-                if visible(&messages[start]) {
-                    if visible_left == 0 {
-                        start += 1;
-                        break;
-                    }
-                    visible_left -= 1;
-                }
-            }
-            (start, end)
-        }
-        None => {
-            let mut visible_left = limit;
-            let mut start = messages.len();
-            while start > 0 {
-                start -= 1;
-                if visible(&messages[start]) {
-                    if visible_left == 0 {
-                        start += 1;
-                        break;
-                    }
-                    visible_left -= 1;
-                }
-            }
-            (start, messages.len())
-        }
+    let end = before_seq.map_or(messages.len(), |before| {
+        messages.partition_point(|m| m.seq < before)
+    });
+    let mut page = SessionPage {
+        messages: Vec::new(),
+        next_before: None,
+        subagent_history: Vec::new(),
+        latest_usage: None,
     };
-    let mut footprint: usize = messages[start..end].iter().map(message_footprint).sum();
-    let mut visible_rows = messages[start..end]
-        .iter()
-        .filter(|message| visible(message))
-        .count();
-    while footprint > PAGE_BYTES_BUDGET && visible_rows > 1 {
-        let dropped = &messages[start];
-        footprint = footprint.saturating_sub(message_footprint(dropped));
-        if visible(dropped) {
-            visible_rows -= 1;
+    let envelope = json_bytes(&page);
+    let mut start = end;
+    let mut visible = 0;
+    let mut sizes = Vec::new();
+    let mut body = 0;
+    for row in messages[..end].iter().rev() {
+        let shown = row.role != "__agent_status__";
+        if shown && visible == limit { break; }
+        let size = json_bytes(&history_row(row)) + usize::from(start < end);
+        let cursor = if start > 1 { json_bytes(&row.seq) } else { 4 };
+        // The empty envelope includes the four bytes of a null cursor.
+        if start < end && envelope - 4 + cursor + body + size > PAGE_BYTES_BUDGET {
+            break;
         }
-        start += 1;
+        start -= 1;
+        body += size;
+        sizes.push(size);
+        visible += usize::from(shown);
     }
-    let next_before = if start > 0 {
-        messages.get(start).map(|m| m.seq)
-    } else {
-        None
-    };
-    let page = &messages[start..end];
-    let latest_usage = if page.iter().any(|message| message.usage.is_some()) {
-        None
-    } else {
-        messages[..start]
-            .iter()
-            .rev()
-            .find_map(|message| message.usage.clone())
-    };
-    SessionPage {
-        messages: page.to_vec(),
-        next_before,
-        subagent_history: subagent_history_until(messages, &cached.fold, start),
-        latest_usage,
+
+    loop {
+        page.next_before = if start > 0 { messages.get(start).map(|m| m.seq) } else { None };
+        page.latest_usage = if messages[start..end].iter().any(|m| m.usage.is_some()) {
+            None
+        } else {
+            messages[..start].iter().rev().find_map(|m| m.usage.clone())
+        };
+        let mut base = body + json_bytes(&page);
+        if base > PAGE_BYTES_BUDGET && page.latest_usage.is_some() {
+            page.latest_usage = None;
+            let without_usage = body + json_bytes(&page);
+            // Preserve a normal usage sample alongside one oversized visible
+            // row, as long as that row itself requires the exception.
+            if without_usage > PAGE_BYTES_BUDGET && visible == 1 {
+                page.latest_usage = messages[..start].iter().rev().find_map(|m| m.usage.clone());
+            } else {
+                base = without_usage;
+            }
+        }
+        let budget = PAGE_BYTES_BUDGET.saturating_sub(base);
+        let mut history = subagent_history_until(messages, &cached.fold, start);
+        let bytes = history.iter().map(|row| json_bytes(&history_row(row))).sum::<usize>()
+            + history.len().saturating_sub(1);
+        let mut bytes = trim_previews(&mut history, bytes, budget);
+        if bytes > budget && visible > 1 {
+            // Make room for identities before having to discard any. Halve the
+            // visible window to bound retries even for a very large fold.
+            let keep = visible / 2;
+            while visible > keep {
+                visible -= usize::from(messages[start].role != "__agent_status__");
+                body -= sizes.pop().unwrap();
+                start += 1;
+            }
+            continue;
+        }
+        // Even metadata alone can exceed a frame. Retain its newest suffix;
+        // the original rows remain reachable through the visible cursor.
+        let mut skip = 0;
+        while bytes > budget {
+            bytes -= json_bytes(&history_row(&history[skip])) + usize::from(skip + 1 < history.len());
+            skip += 1;
+        }
+        history.drain(..skip);
+        page.subagent_history = history;
+        page.messages = messages[start..end].to_vec();
+        return page;
     }
 }
 

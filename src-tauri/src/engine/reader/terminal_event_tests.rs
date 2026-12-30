@@ -9,6 +9,28 @@ impl event_sink::Emit for Collector {
             .unwrap()
             .extend(serde_json::from_str::<Vec<Value>>(raw).unwrap());
     }
+    }
+
+    #[tokio::test]
+    async fn terminal_cards_tasks_and_control_replies_coexist_without_reopening_turn() {
+        let collector = Arc::new(Collector::default());
+        let core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::new(ProcessRegistry::default()),
+            engine_id: "claude".into(), run_id: "late-cards-tasks".into(), db: None, followup: None,
+        };
+        let mut state = TurnState::new(Some("session".into()));
+        core.dispatch_event(&mut state, EngineEvent::Error("failed".into()));
+        core.dispatch_event(&mut state, EngineEvent::QuestionSettled { request_id: "q".into() });
+        core.dispatch_event(&mut state, EngineEvent::PlanReviewSettled { plan_id: "p".into(), revision: 1, status: "expired".into() });
+        core.dispatch_event(&mut state, EngineEvent::ClaudeTask { id: "bg".into(), status: "stopped".into(), details: Default::default() });
+        core.dispatch_event(&mut state, EngineEvent::TaskControlReply { request_id: "stop".into(), result: Ok(serde_json::json!({})) });
+        core.sink.flush();
+        let events = collector.0.lock().unwrap();
+        assert!(events.iter().any(|e| e["kind"] == "question_settled"));
+        assert!(events.iter().any(|e| e["kind"] == "plan_review_settled"));
+        assert!(events.iter().any(|e| e["data"]["result"]["claudeTask"]["status"] == "stopped"));
+        assert!(!events.iter().any(|e| e["kind"] == "turn_resumed"));
 }
 
 #[tokio::test]
@@ -465,4 +487,177 @@ async fn mixed_event_replay_keeps_sequence_and_only_one_terminal() {
         assert_eq!(state.saw_error, failed);
         assert_eq!(state.saw_done, !failed);
     }
+}
+
+#[tokio::test]
+async fn claude_terminal_can_supply_the_missing_run_without_an_extra_exit_stop() {
+    let core = TurnCore {
+        sink: event_sink::EventSink::new(Arc::new(Collector::default())),
+        registry: Arc::new(ProcessRegistry::default()),
+        engine_id: "claude".into(),
+        run_id: "claude-terminal-enrichment".into(),
+        db: None,
+        followup: None,
+    };
+    let mut state = TurnState::new(None);
+    for (status, details) in [
+        (
+            "running",
+            serde_json::json!({"event":"started","tool_use_id":"call"}),
+        ),
+        (
+            "completed",
+            serde_json::json!({"run_id":"A","tool_use_id":"call"}),
+        ),
+    ] {
+        core.dispatch_event(
+            &mut state,
+            EngineEvent::ClaudeTask {
+                id: "t".into(),
+                status: status.into(),
+                details: details.as_object().unwrap().clone(),
+            },
+        );
+    }
+    assert!(state.running_claude_tasks.is_empty());
+    crate::engine::activity::end(&core.run_id);
+}
+
+#[tokio::test]
+async fn claude_overlapping_generations_survive_handoff_and_settle_once_on_exit() {
+    use crate::engine::{activity, claude::ClaudeEngine, registry::ChildEntry};
+    use std::process::Stdio;
+
+    let (old, new) = ("claude-overlap-first", "claude-overlap-second");
+    let registry = Arc::new(ProcessRegistry::default());
+    let collector = Arc::new(Collector::default());
+    let mut child = Command::new(if cfg!(windows) { "sort" } else { "cat" })
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pid = child.id().unwrap();
+    let entry = ChildEntry {
+        child: None,
+        pid,
+        run_id: old.into(),
+        killed: Arc::default(),
+        reader_abort: Arc::default(),
+        stdin: Some(Arc::new(TokioMutex::new(child.stdin.take()))),
+        questions: Arc::default(),
+        plans: Arc::default(),
+    };
+    let killed = entry.killed.clone();
+    registry.insert(old.into(), entry.clone());
+    registry.rekey(old, "session".into());
+    registry.insert(
+        new.into(),
+        ChildEntry {
+            run_id: new.into(),
+            pid: 0,
+            stdin: None,
+            killed: Arc::default(),
+            ..entry
+        },
+    );
+    let mut ctx = RunContext {
+        core: TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: registry.clone(),
+            engine_id: "claude".into(),
+            run_id: old.into(),
+            db: None,
+            followup: Some(FollowupPrefs {
+                workspace: Default::default(),
+                bin: "claude".into(),
+                signature: Some([0; 32]),
+                provider_id: None,
+            }),
+        },
+        engine_impl: Box::new(ClaudeEngine::new()),
+        pid,
+        preassigned_session_id: Some("session".into()),
+        initial_model: None,
+        comparison_model: None,
+        initial_effort: None,
+        child: Arc::new(TokioMutex::new(child)),
+        killed,
+        cleanup_files: vec![],
+        mcp_restore: None,
+        stderr_buf: Arc::default(),
+        stdout_plain_buf: Arc::default(),
+        #[cfg(windows)]
+        _tree_guard: None,
+    };
+    activity::begin(old, "claude", pid);
+    let mut state = TurnState::new(Some("session".into()));
+    let feed = |ctx: &RunContext, state: &mut TurnState, subtype, run: Option<&str>| {
+        let mut events = Vec::new();
+        ctx.engine_impl.parse_line(
+            &serde_json::json!({
+                "type":"system", "subtype":subtype, "task_id":"same", "tool_use_id":"call",
+                "run_id":run, "status":"stopped", "is_backgrounded":true,
+            })
+            .to_string(),
+            &mut events,
+        );
+        for event in events {
+            ctx.dispatch_event(state, event);
+        }
+    };
+    feed(&ctx, &mut state, "task_started", None);
+    let first = activity::claude_task_owner(old, "same").unwrap();
+    feed(&ctx, &mut state, "task_progress", Some("A"));
+    assert_eq!(
+        activity::claude_task_owner(old, "same").unwrap().generation,
+        first.generation
+    );
+    feed(&ctx, &mut state, "task_started", Some("B"));
+    ctx.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
+    ctx.dispatch_event(
+        &mut state,
+        EngineEvent::Done {
+            session_id: None,
+            usage: None,
+        },
+    );
+    let parked = registry.awaiting_followup("session").unwrap();
+    let send = crate::engine::deliver_to_idle_followup(&registry, &parked, new, Some("{}".into()));
+    let accept = async {
+        let request = state.followup_rx.take().unwrap().await.unwrap();
+        let mut request = stage_claude_frame(request).await;
+        let result = accept_claude_turn(&mut ctx, &mut state, &mut request, false).await;
+        request.reply.send(result).unwrap();
+    };
+    assert!(tokio::join!(send, accept).0.unwrap());
+    feed(&ctx, &mut state, "task_notification", None);
+    assert!(activity::owns_claude_task(new, "same", Some("B")));
+    feed(&ctx, &mut state, "task_progress", Some("B"));
+    assert_eq!(state.running_claude_tasks.len(), 2);
+    registry.close_stdin(new);
+    ctx.child.lock().await.wait().await.unwrap();
+    ctx.settle_claude_tasks_on_exit(&mut state);
+    ctx.settle_claude_tasks_on_exit(&mut state);
+    assert!(state.running_claude_tasks.is_empty());
+    assert!(activity::unfinished_claude_task(new, "same").is_none());
+    ctx.core.sink.flush();
+    let events = collector.0.lock().unwrap();
+    let mut stopped = Vec::new();
+    let mut progress = Vec::new();
+    for e in events.iter() {
+        let task = &e["data"]["result"]["claudeTask"];
+        if task["status"] == "stopped" {
+            assert_eq!(e["runId"], new);
+            assert_eq!(task["tool_use_id"], "call");
+            stopped.push(task["run_id"].as_str().unwrap());
+        } else if task["event"] == "progress" {
+            progress.push(task["run_id"].as_str().unwrap());
+        }
+    }
+    assert_eq!(progress, ["A", "B"]);
+    stopped.sort_unstable();
+    assert_eq!(stopped, ["A", "B"]);
+    assert_eq!(events.iter().filter(|e| e["kind"] == "done").count(), 1);
+    assert!(!events.iter().any(|e| e["kind"] == "turn_resumed"));
 }

@@ -1,4 +1,285 @@
 use super::*;
+use serde_json::json;
+
+fn bash_call(call: &str) -> Value {
+    json!({"type":"assistant","sessionId":"session","message":{"role":"assistant","content":[
+        {"type":"tool_use","id":call,"name":"Bash","input":{"command":"test-command","run_in_background":true}}
+    ]}})
+}
+
+fn background_receipt(call: &str, task: &str) -> Value {
+    json!({"type":"user","sessionId":"session","toolUseResult":{"backgroundTaskId":task},
+    "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":call,
+        "content":format!("Command running in background with ID: {task}. Output is being written to: /tmp/{task}.output")
+    }]}})
+}
+
+fn task_notice(call: &str, task: &str, status: &str, code: i32) -> Value {
+    let body = format!(
+        "<task-notification>\n<task-id>{task}</task-id>\n<tool-use-id>{call}</tool-use-id>\n\
+         <output-file>/tmp/{task}.output</output-file>\n<status>{status}</status>\n\
+         <summary>Background command {status} (exit code {code})</summary>\n</task-notification>"
+    );
+    json!({"type":"user","sessionId":"session","timestamp":"2026-12-29T12:00:00Z",
+        "origin":{"kind":"task-notification","taskId":task},
+        "message":{"role":"user","content":body}})
+}
+
+fn queue_stop(task: &str) -> Value {
+    json!({"type":"queue-operation","operation":"remove","sessionId":"session",
+        "timestamp":"2026-12-29T12:00:01Z","stoppedTaskId":task})
+}
+
+fn transcript(engine: &str, lines: &[Value]) -> Vec<Message> {
+    let body = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    collect_session(
+        std::io::Cursor::new(body),
+        &extractor_for(engine, ImageMode::Collect),
+        &HashSet::new(),
+    )
+    .messages
+}
+
+#[test]
+fn native_task_receipts_restore_exit_zero_exit_two_and_manual_stop_in_order() {
+    let mut failed = task_notice("b", "two", "failed", 2);
+    failed["message"]["content"] = json!([{"type":"text","text":failed["message"]["content"]}]);
+    let lines = [
+        claude_user("start", false),
+        bash_call("a"),
+        bash_call("b"),
+        bash_call("c"),
+        background_receipt("c", "three"),
+        background_receipt("b", "two"),
+        background_receipt("a", "one"),
+        failed,
+        task_notice("a", "one", "completed", 0),
+        queue_stop("three"),
+        claude_user("continue", false),
+    ];
+    let messages = transcript("claude", &lines);
+    let body = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(
+        user_row_lines("claude", std::io::Cursor::new(body), &HashSet::new()),
+        [0, 10, usize::MAX]
+    );
+    assert_eq!(messages.len(), 8);
+    assert_eq!(messages.last().unwrap().text, "continue");
+    for (i, (call, task, status)) in [
+        ("b", "two", "failed"),
+        ("a", "one", "completed"),
+        ("c", "three", "stopped"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = &messages[4 + i];
+        assert_eq!(row.role, "__agent_status__");
+        assert!(row.text.is_empty());
+        assert_eq!(row.tool_call_id.as_deref(), Some(call));
+        assert_eq!(row.seq, 5 + i as i64);
+        let report = &row.result.as_ref().unwrap()["claudeTask"];
+        assert_eq!(report["id"], task);
+        assert_eq!(report["tool_use_id"], call);
+        assert_eq!(report["status"], status);
+        assert_eq!(report["is_backgrounded"], true);
+        assert!(report.get("run_id").is_none());
+    }
+    assert_eq!(messages[4].ts.as_deref(), Some("2026-12-29T12:00:00Z"));
+    assert_eq!(messages[6].ts.as_deref(), Some("2026-12-29T12:00:01Z"));
+    let page = crate::history::reader::SessionPage {
+        messages,
+        subagent_history: Vec::new(),
+        next_before: None,
+        latest_usage: None,
+    };
+    let wire = serde_json::to_value(page).unwrap();
+    for (i, call) in ["b", "a", "c"].iter().enumerate() {
+        let row = &wire["messages"][4 + i];
+        assert_eq!(row["toolCallId"], *call);
+        assert_eq!(row["receiptOrder"], 5 + i);
+        assert!(row.get("claudeStopTarget").is_none());
+    }
+}
+
+#[test]
+fn task_notice_requires_a_prior_launch_for_that_call() {
+    let mut receipt = background_receipt("a", "one");
+    receipt.as_object_mut().unwrap().remove("toolUseResult");
+    let mut notice = task_notice("a", "one", "completed", 0);
+    notice["origin"] = json!({"kind":"task-notification"});
+    notice["message"]["content"] = json!(format!(
+        "{}\nRead the output file to retrieve the result: /tmp/one.output",
+        notice["message"]["content"].as_str().unwrap()
+    ));
+    let messages = transcript(
+        "claude",
+        &[
+            bash_call("a"),
+            notice.clone(),
+            queue_stop("one"),
+            receipt,
+            notice,
+        ],
+    );
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1].role, "user");
+    assert_eq!(
+        messages[2].result.as_ref().unwrap()["claudeTask"]["status"],
+        "completed"
+    );
+}
+
+#[test]
+fn structured_launch_deduplicates_stops_and_keeps_distinct_outcomes() {
+    let mut receipt = background_receipt("a", "one");
+    receipt["message"]["content"][0]["content"] = json!("background launch");
+    let messages = transcript(
+        "claude",
+        &[
+            bash_call("a"),
+            receipt,
+            queue_stop("one"),
+            queue_stop("one"),
+            json!({"type":"system","subtype":"task_notification","task_id":"one","status":"stopped"}),
+            task_notice("a", "one", "failed", 2),
+        ],
+    );
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[1].result.as_ref().unwrap()["claudeTask"]["status"],
+        "stopped"
+    );
+    assert_eq!(
+        messages[2].result.as_ref().unwrap()["claudeTask"]["status"],
+        "failed"
+    );
+}
+
+#[test]
+fn native_and_system_receipts_deduplicate_in_either_order_without_stealing_the_call() {
+    for system_first in [false, true] {
+        let native = task_notice("a", "one", "completed", 0);
+        let system = json!({"type":"system","subtype":"task_notification",
+            "task_id":"one","tool_use_id":"a","run_id":"generation","status":"completed"});
+        let mut lines = vec![
+            bash_call("a"),
+            json!({"type":"system","subtype":"task_started","task_id":"one",
+                "tool_use_id":"a","run_id":"generation","is_backgrounded":true}),
+            background_receipt("a", "one"),
+        ];
+        if system_first {
+            lines.extend([system, native.clone(), native]);
+        } else {
+            lines.extend([native.clone(), native, system]);
+        }
+        let messages = transcript("claude", &lines);
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].result.as_ref().unwrap().is_string());
+        assert_eq!(
+            messages[1].result.as_ref().unwrap()["claudeTask"]["event"],
+            "started"
+        );
+        let report = &messages[2].result.as_ref().unwrap()["claudeTask"];
+        assert_eq!(report["status"], "completed");
+        assert_eq!(report["tool_use_id"], "a");
+        assert_eq!(report["run_id"], "generation");
+    }
+}
+
+#[test]
+fn pasted_wrong_origin_unknown_and_mismatched_notifications_stay_user_text() {
+    let notice = task_notice("a", "one", "completed", 0);
+    let mut pasted = notice.clone();
+    pasted.as_object_mut().unwrap().remove("origin");
+    let mut wrong = notice.clone();
+    wrong["origin"]["kind"] = json!("other");
+    let mut conflict = notice.clone();
+    conflict["origin"]["taskId"] = json!("other");
+    let mut foreign = notice.clone();
+    foreign["sessionId"] = json!("other");
+    let mut duplicate_id = notice.clone();
+    duplicate_id["message"]["content"] =
+        json!(notice["message"]["content"].as_str().unwrap().replace(
+            "<task-id>one</task-id>",
+            "<task-id>one</task-id><task-id>other</task-id>"
+        ));
+    let mut wrong_stop = queue_stop("one");
+    wrong_stop["sessionId"] = json!("other");
+    let lines = [
+        notice,
+        bash_call("a"),
+        background_receipt("a", "one"),
+        pasted,
+        wrong,
+        conflict,
+        foreign,
+        duplicate_id,
+        task_notice("a", "unknown", "failed", 2),
+        task_notice("other", "one", "failed", 2),
+        wrong_stop,
+        queue_stop("unknown"),
+    ];
+    for engine in ["claude", "qoder"] {
+        let messages = transcript(engine, &lines);
+        assert_eq!(messages.len(), 9);
+        assert!(!messages.iter().any(|m| m.role == "__agent_status__"));
+        let texts: Vec<_> = messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            lines
+                .iter()
+                .filter_map(|v| v["message"]["content"].as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn reused_task_ids_require_a_unique_call_and_deduplicate_per_generation() {
+    let lines = [
+        bash_call("a"),
+        background_receipt("a", "same"),
+        task_notice("a", "same", "completed", 0),
+        bash_call("b"),
+        background_receipt("b", "same"),
+        queue_stop("same"),
+        task_notice("a", "same", "completed", 0),
+        task_notice("b", "same", "completed", 0),
+    ];
+    let messages = transcript("claude", &lines);
+    assert_eq!(messages.len(), 4);
+    for (index, call) in [(1, "a"), (3, "b")] {
+        let report = &messages[index].result.as_ref().unwrap()["claudeTask"];
+        assert_eq!(report["tool_use_id"], call);
+        assert_eq!(report["status"], "completed");
+    }
+    let ambiguous = task_notice("a", "same", "failed", 2);
+    let lines = [
+        bash_call("a"),
+        background_receipt("a", "same"),
+        bash_call("a"),
+        background_receipt("a", "same"),
+        queue_stop("same"),
+        ambiguous.clone(),
+    ];
+    let messages = transcript("claude", &lines);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[2].role, "user");
+    assert_eq!(messages[2].text, ambiguous["message"]["content"]);
+}
 
 #[test]
 fn adjacent_commands_in_other_transcripts_do_not_imply_a_pair() {
@@ -136,8 +417,56 @@ fn claude_parallel_tool_results_pair_with_their_call_ids() {
     assert_eq!(second_todos.items[0].id.as_deref(), Some("2"));
 }
 
+    #[test]
+    fn claude_failure_keeps_its_receipt_position_and_unqualified_reuse_stays_unbound() {
+        let rows = [
+            serde_json::json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"tool_use","name":"Bash","id":"a","input":{"command":"sleep 3"}}
+            ]}}),
+            serde_json::json!({"type":"system","subtype":"task_started","task_id":"t","run_id":"A","tool_use_id":"a"}),
+            serde_json::json!({"type":"user","message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"a","is_error":true,"content":"launch failed"}
+            ]}}),
+            serde_json::json!({"type":"system","subtype":"task_started","task_id":"t","run_id":"B","tool_use_id":"b"}),
+            serde_json::json!({"type":"system","subtype":"task_notification","task_id":"t","status":"failed"}),
+        ];
+        let body = rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(std::io::Cursor::new(body), &extractor_for("claude", ImageMode::Collect), &HashSet::new());
+        let messages = parsed.messages;
+        assert_eq!(messages[0].seq, 1);
+        assert_eq!(messages[0].result.as_ref().unwrap()["receiptOrder"], 3);
+        assert_eq!(messages[1].result.as_ref().unwrap()["claudeTask"]["run_id"], "A");
+        assert_eq!(messages[2].result.as_ref().unwrap()["claudeTask"]["run_id"], "B");
+        assert!(messages[3].result.as_ref().unwrap()["claudeTask"].get("run_id").is_none());
+    }
+
 /// Reading a task back (TaskGet) is not an update: its row carries no todo
 /// patch, so replaying history cannot reset a finished task to pending.
+    #[test]
+    fn claude_history_retains_failures_task_notifications_and_call_bindings() {
+        let lines = [
+            serde_json::json!({ "type": "assistant", "message": { "role": "assistant", "content": [
+                { "type": "tool_use", "id": "failed-call", "name": "Bash", "input": { "command": "exit 2" } },
+                { "type": "tool_use", "id": "bg-call", "name": "Bash", "input": { "command": "sleep 120", "run_in_background": true } }
+            ] } }),
+            serde_json::json!({ "type": "user", "message": { "role": "user", "content": [
+                { "type": "tool_result", "tool_use_id": "failed-call", "is_error": true, "content": "Exit code 2" },
+                { "type": "tool_result", "tool_use_id": "bg-call", "content": "Command running in background with ID: bg" }
+            ] } }),
+            serde_json::json!({ "type": "system", "subtype": "task_started", "task_id": "bg", "tool_use_id": "bg-call", "is_backgrounded": true }),
+            serde_json::json!({ "type": "system", "subtype": "task_notification", "task_id": "bg", "status": "completed" }),
+        ];
+        let body = lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+        let parsed = collect_session(std::io::Cursor::new(body), &extractor_for("claude", ImageMode::Collect), &HashSet::new());
+        assert_eq!(parsed.messages[0].tool_call_id.as_deref(), Some("failed-call"));
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["isError"], true);
+        assert_eq!(parsed.messages[0].result.as_ref().unwrap()["aggregatedOutput"], "Exit code 2");
+        assert_eq!(parsed.messages[2].result.as_ref().unwrap()["claudeTask"]["tool_use_id"], "bg-call");
+        assert_eq!(parsed.messages[3].result.as_ref().unwrap()["claudeTask"]["status"], "completed");
+        let json = serde_json::to_value(&parsed.messages).unwrap();
+        assert_eq!(json[1]["toolCallId"], "bg-call");
+    }
+
 #[test]
 fn claude_task_get_row_carries_no_todo_patch() {
     let call = |id: &str, name: &str, input: Value| {

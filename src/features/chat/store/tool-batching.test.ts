@@ -5,7 +5,7 @@ import type { EngineEventPayload } from "@/lib/events";
 import type { Message } from "@/lib/ipc";
 import type { ChatStore } from "../store";
 import { handleEngineEvents, settledRuns, type EngineEventDeps } from "./engine-events";
-import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, runRouting } from "./stream";
+import { appendToolMessages, drainPending, EMPTY_SESSION, flushPendingStreams, nextReceiptOrder, runRouting } from "./stream";
 
 vi.mock("@/lib/ipc", () => ({ ipc: { rescanSessions: vi.fn(async () => {}) } }));
 
@@ -167,8 +167,10 @@ describe("ordered tool batches", () => {
         for (const batch of batches) {
           const previous = store.getState().bySession[KEY].messages;
           const cold = setup(previous.slice());
-          appendToolMessages(cold.deps.set, KEY, batch, null);
-          appendToolMessages(deps.set, KEY, batch, null);
+          // Stamp each incoming event once, as handleEngineEvents does.
+          const incoming = batch.map(tool => ({ ...tool, receiptOrder: nextReceiptOrder() }));
+          appendToolMessages(cold.deps.set, KEY, incoming, null);
+          appendToolMessages(deps.set, KEY, incoming, null);
           expect(store.getState().bySession[KEY].messages).toEqual(cold.store.getState().bySession[KEY].messages);
         }
       },
@@ -250,6 +252,22 @@ describe("ordered tool batches", () => {
     appendToolMessages(deps.set, KEY, [{ text: "Missing", patch: true, result: "absent" }], null);
     expect(store.getState()).toBe(before);
     expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("targets explicit tool call ids exactly and ignores unknown ids", () => {
+    const { store, deps } = setup();
+    handleEngineEvents([
+      tool("Read", { toolCallId: "call-a", args: { call: "a" } }),
+      tool("Read", { toolCallId: "call-b", args: { call: "b" } }),
+      tool("Read", { patch: true, toolCallId: "call-b", result: "matched" }),
+      tool("Read", { patch: true, toolCallId: "missing-call", result: "must not land" }),
+    ], deps);
+
+    expect(store.getState().bySession[KEY].messages).toMatchObject([
+      { text: "Read", toolCallId: "call-a", args: { call: "a" } },
+      { text: "Read", toolCallId: "call-b", args: { call: "b" }, result: "matched" },
+    ]);
+    expect(store.getState().bySession[KEY].messages[0].result).toBeUndefined();
   });
 
   it("deduplicates independently decoded results without hiding nested changes", () => {
@@ -357,7 +375,7 @@ describe("ordered tool batches", () => {
     flushPendingStreams(deps.set);
     const session = store.getState().bySession[KEY];
     expect(session.messages.map(({ role, text }) => [role, text])).toEqual([
-      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "between"], ["assistant", "after"],
+      ["thinking", "reason"], ["assistant", "before"], ["tool", "Read"], ["assistant", "betweenafter"],
     ]);
     expect(session.messages.every((message) => !message.live)).toBe(true);
     expect(session.messages[2]).toMatchObject({ args: { path: "file" }, result: "ok" });
@@ -491,10 +509,10 @@ describe("ordered tool batches", () => {
     expect(runRouting.get("new-run")).toBe(KEY);
   });
 
-  it("still drains pending text and settles live rows for an unmatched patch", () => {
+  it("drains pending text and keeps live rows open for an unmatched patch", () => {
     const { store, deps } = setup();
     handleEngineEvents([event("delta", "visible"), tool("Missing", { patch: true, args: {} })], deps);
-    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: false }]);
+    expect(store.getState().bySession[KEY].messages).toMatchObject([{ role: "assistant", text: "visible", live: true }]);
     expect(drainPending(KEY)).toBeNull();
   });
 });

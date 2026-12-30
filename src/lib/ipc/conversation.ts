@@ -68,7 +68,14 @@ export interface QuestionSpec {
   options: { label: string; description?: string; preview?: string }[];
 }
 
-export const AGENT_STATUS_ROLE = "__agent_status__";
+export { AGENT_STATUS_ROLE } from "../message-roles";
+
+export type ClaudeStopTarget = Readonly<{
+  taskId: string;
+  runId?: string;
+  toolCallId: string;
+  generation: number;
+}>;
 
 export interface Message {
   seq: number;
@@ -90,6 +97,12 @@ export interface Message {
   /** Engine call id, shared by live events and transcript rows when available.
    *  An observer may receive only the result of an already running call. */
   toolCallId?: string;
+  /** Arrival order of a live receipt, independent of its original call's position. */
+  receiptOrder?: number;
+  /** Runtime only. The turn stopped before this call received a result. */
+  toolInterrupted?: boolean;
+  /** Native owner at dispatch, before the task id can be reused. */
+  claudeStopTarget?: ClaudeStopTarget;
   todos?: TodosPayload;
   ts: string | null;
   usage?: unknown;

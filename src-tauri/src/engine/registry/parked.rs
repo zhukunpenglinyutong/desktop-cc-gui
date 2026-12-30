@@ -92,6 +92,10 @@ impl ProcessRegistry {
             return Err("CCGUI_FOLLOWUP_CHANGED".into());
         }
         if reuse {
+            activity::handoff_claude(old, new, previous.pid);
+            // Replies are routed by visible turn id. Wake any caller still
+            // waiting on the retired route before making the next one live.
+            self.reject_pending_rpc_replies(old, "The CLI stopped accepting task requests");
             next.child = previous.child;
             next.pid = previous.pid;
             next.stdin = previous.stdin;

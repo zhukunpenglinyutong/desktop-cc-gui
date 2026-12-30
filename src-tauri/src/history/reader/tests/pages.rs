@@ -1,5 +1,20 @@
+use super::super::pages::{summary_result, OUTPUT_PREVIEW_BYTES};
 use super::*;
 use base64::Engine as _;
+
+#[test]
+fn swimlane_keeps_compact_dispatch_names_and_bounded_text_receipts() {
+    for label in ["AgentSwarm", "spawnAgent", "spawn_subagent"] {
+        let mut row = plain(1, "tool");
+        row.text = label.into();
+        row.result = Some(json!({ "text": "中".repeat(OUTPUT_PREVIEW_BYTES) }));
+        let history = subagent_history(&[row]);
+        assert_eq!(history.len(), 1, "{label}");
+        let result = history[0].result.as_ref().unwrap();
+        assert_eq!(result["text"], "中".repeat(OUTPUT_PREVIEW_BYTES / 3));
+        assert_eq!(result["outputTruncated"], true);
+    }
+}
 
 #[test]
 fn session_page_restores_subagents_older_than_the_visible_page() {
@@ -525,6 +540,352 @@ fn session_page_counts_visible_rows_not_hidden_async_status() {
     assert_eq!(visible.first().unwrap().seq, 0);
     assert!(older.next_before.is_none());
 }
+
+    fn history_cache(messages: Vec<Message>) -> CachedSession {
+        CachedSession {
+            fold: subagent_fold(&messages),
+            parsed: ParsedSession { messages },
+            footprint: 0,
+        }
+    }
+
+    #[test]
+    fn serialized_task_bindings_match_across_cuts_and_reused_ids() {
+        let mut rows = Vec::new();
+        for (i, state) in ["running", "paused", "completed", "stopped", "failed"].iter().enumerate() {
+            let seq = i as i64 * 2 + 1;
+            let mut call = plain(seq, "tool");
+            call.text = "Worker".into();
+            call.tool_call_id = Some(format!("call-{i}"));
+            call.args = Some(json!({"command":"sleep 2"}));
+            if i == 4 {
+                call.result = Some(json!({"isError":true,"receiptOrder":seq + 2}));
+            }
+            let mut report = plain(seq + 1, "__agent_status__");
+            report.result = Some(json!({"claudeTask":{
+                "id":"reused","run_id":format!("run-{i}"),"tool_use_id":format!("call-{i}"),
+                "status":state
+            }}));
+            rows.extend([call, report]);
+        }
+        let mut across = plain(11, "tool");
+        across.text = "Worker".into();
+        across.tool_call_id = Some("across".into());
+        rows.push(across);
+        rows.extend((12..130).map(|seq| plain(seq, "assistant")));
+        let mut late = plain(130, "__agent_status__");
+        late.result = Some(json!({"claudeTask":{
+            "id":"reused","run_id":"later","tool_use_id":"across","status":"running"
+        }}));
+        let mut ambiguous = plain(131, "__agent_status__");
+        ambiguous.result = Some(json!({"claudeTask":{"id":"reused","status":"failed"}}));
+        rows.extend([late, ambiguous]);
+        let cached = history_cache(rows);
+        let task_rows = |limit| {
+            let page = page_from_cached(&cached, Some(limit), None);
+            let wire: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+            wire["subagentHistory"].as_array().unwrap().iter()
+                .chain(wire["messages"].as_array().unwrap())
+                .filter(|row| row["role"] == "tool" || row["role"] == "__agent_status__")
+                .cloned().collect::<Vec<_>>()
+        };
+        let small = task_rows(100);
+        assert_eq!(small, task_rows(500));
+        assert_eq!(small.len(), 13);
+        assert_eq!(small[8]["receiptOrder"], 11);
+        assert_eq!(small[9]["receiptOrder"], 10);
+        assert_eq!(small[10]["toolCallId"], "across");
+        assert!(small[12]["result"]["claudeTask"].get("tool_use_id").is_none());
+    }
+
+#[test]
+fn codex_exits_survive_serialized_page_cuts_and_preview_removal() {
+    let output = "中🦀".repeat(300);
+    let success = format!("Chunk ID: test\r\nWall time: 0.1 seconds\r\nProcess exited with code 0\r\nOriginal token count: 700\r\nOutput:\r\n{output}");
+    let failure = format!("Exit code: 2\nWall time: 1 seconds\nOutput:\n{output}");
+    let mut rows = Vec::new();
+    for (seq, receipt) in [(1, &success), (2, &failure)] {
+        let mut row = plain(seq, "tool");
+        row.text = "exec_command".into();
+        row.args = Some(json!({"cmd":"pnpm dev"}));
+        row.tool_call_id = Some(format!("call-{seq}"));
+        row.result = Some(json!(receipt));
+        rows.push(row);
+    }
+    rows.extend((3..=112).map(|seq| {
+        let mut read = plain(seq, "tool");
+        read.text = format!("Read · file-{seq}");
+        read
+    }));
+    let mut cached = history_cache(rows);
+    let serialize = |page: &SessionPage| {
+        let bytes = serde_json::to_vec(page).unwrap();
+        assert!(bytes.len() <= PAGE_BYTES_BUDGET);
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    };
+    let full = serialize(&page_from_cached(&cached, Some(500), None));
+    assert!(full["nextBefore"].is_null());
+    assert_eq!(full["messages"].as_array().unwrap().len(), 112);
+    assert_eq!(full["messages"][0]["result"], success);
+    assert_eq!(full["messages"][1]["result"], failure);
+    let page = page_from_cached(&cached, Some(100), None);
+    assert_eq!(page.next_before, Some(13));
+    let small = serialize(&page);
+    // Leave room for both identities and their exits but neither output.
+    let spare = PAGE_BYTES_BUDGET - serde_json::to_vec(&page).unwrap().len();
+    cached
+        .parsed
+        .messages
+        .last_mut()
+        .unwrap()
+        .text
+        .push_str(&"x".repeat(spare + 1800));
+    let trimmed = serialize(&page_from_cached(&cached, Some(100), None));
+    for wire in [&small, &trimmed] {
+        assert_eq!(wire["nextBefore"], 13);
+        assert_eq!(wire["messages"].as_array().unwrap().len(), 100);
+        assert_eq!(wire["subagentHistory"].as_array().unwrap().len(), 2);
+        for (i, (code, state)) in [(0, "complete"), (2, "failed")].into_iter().enumerate() {
+            let row = &wire["subagentHistory"][i];
+            assert_eq!(row["toolCallId"], full["messages"][i]["toolCallId"]);
+            assert_eq!(row["receiptOrder"], full["messages"][i]["receiptOrder"]);
+            let result = &row["result"];
+            assert_eq!(result["outputTruncated"], true);
+            assert_eq!(result["exitCode"], code, "expected {state} after paging");
+            assert!(
+                small["subagentHistory"][i]["result"]["aggregatedOutput"]
+                    .as_str()
+                    .unwrap()
+                    .len()
+                    <= OUTPUT_PREVIEW_BYTES
+            );
+            assert!(trimmed["subagentHistory"][i]["result"]
+                .get("aggregatedOutput")
+                .is_none());
+        }
+    }
+    let older = serialize(&page_from_cached(&cached, Some(100), page.next_before));
+    assert_eq!(
+        older["messages"].as_array().unwrap(),
+        &full["messages"].as_array().unwrap()[..12]
+    );
+
+    // Structured receipts carry an explicit status as well as the exit.
+    let mut rows = cached.parsed.messages;
+    rows.last_mut().unwrap().text = "Read".into();
+    for (i, (code, status)) in [(0, "completed"), (2, "failed")].into_iter().enumerate() {
+        rows[i].result =
+            Some(json!({"metadata":{"exit_code":code},"status":status,"output":output}));
+    }
+    let cached = history_cache(rows);
+    for (limit, key) in [(100, "subagentHistory"), (500, "messages")] {
+        let wire = serialize(&page_from_cached(&cached, Some(limit), None));
+        for (i, (code, status)) in [(0, "completed"), (2, "failed")].into_iter().enumerate() {
+            let result = &wire[key][i]["result"];
+            assert_eq!(result["metadata"]["exit_code"], code);
+            assert_eq!(result["status"], status);
+        }
+    }
+}
+
+#[test]
+fn codex_summary_keeps_numeric_metadata_and_ignores_output_prose() {
+    let output = "log".repeat(500);
+    for key in ["exit_code", "exitCode"] {
+        for code in [0, 2] {
+            let result = json!({"metadata":{key:code,"unrelated":output},"output":output,"status":"completed"});
+            let summary = summary_result(&result);
+            assert_eq!(summary["metadata"], json!({key:code}));
+            assert_eq!(summary["status"], "completed");
+            assert_eq!(summary["outputTruncated"], true);
+        }
+    }
+    for result in [
+        json!(format!(
+            "log\nExit code: 0\nWall time: 1 seconds\nOutput:\n{output}"
+        )),
+        json!(format!("Process exited with code 2\n{output}")),
+        json!(format!(
+            "Wall time: 1 seconds\nProcess exited with code 0\n{output}"
+        )),
+        json!({"metadata":{"exit_code":"0"},"output":output}),
+        json!({"stdout":format!("Exit code: 2\nWall time: 1 seconds\nOutput:\n{output}")}),
+        json!({"output":output}),
+    ] {
+        let summary = summary_result(&result);
+        assert!(summary.get("exitCode").is_none() && summary.get("exit_code").is_none());
+        assert!(summary.get("metadata").is_none());
+    }
+}
+
+    #[test]
+    fn summarized_output_is_utf8_bounded_and_the_original_is_addressable() {
+        let mut call = plain(1, "tool");
+        call.text = "Bash".into();
+        call.tool_call_id = Some("c".into());
+        let output = format!("{}🦀trailing", "中".repeat(341));
+        call.result = Some(json!({"aggregatedOutput":output,"exitCode":2}));
+        let cached = history_cache(vec![call, plain(2, "assistant"), plain(3, "assistant")]);
+        let page = page_from_cached(&cached, Some(1), None);
+        let preview = page.subagent_history[0].result.as_ref().unwrap();
+        assert_eq!(preview["aggregatedOutput"], "中".repeat(341));
+        assert_eq!(preview["outputTruncated"], true);
+        assert_eq!(preview["exitCode"], 2);
+        let original = page_from_cached(&cached, Some(1), Some(2));
+        assert_eq!(original.messages[0].result.as_ref().unwrap()["aggregatedOutput"], output);
+        let exact = json!({"aggregatedOutput":"🦀".repeat(256)});
+        assert_eq!(summary_result(&exact), exact);
+    }
+
+    #[test]
+    fn page_with_256_old_failures_fits_the_budget_and_can_reload_complete_logs() {
+        let mut rows = Vec::new();
+        let output = "x".repeat(32 * 1024);
+        for seq in 1..=256 {
+            let mut row = plain(seq, "tool");
+            row.text = "Bash".into();
+            row.tool_call_id = Some(format!("call-{seq}"));
+            row.result = Some(json!({"aggregatedOutput":output,"isError":true}));
+            rows.push(row);
+        }
+        rows.extend((257..=356).map(|seq| plain(seq, "assistant")));
+        let cached = history_cache(rows);
+        let page = page_from_cached(&cached, Some(100), None);
+        assert_eq!(page.messages.len(), 100);
+        assert_eq!(page.subagent_history.len(), 256);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES_BUDGET);
+        for row in &page.subagent_history {
+            let result = row.result.as_ref().unwrap();
+            assert_eq!(result["isError"], true);
+            assert_eq!(result["outputTruncated"], true);
+            assert!(result["aggregatedOutput"].as_str().unwrap().len() <= OUTPUT_PREVIEW_BYTES);
+        }
+        let full = page_from_cached(&cached, Some(1), Some(129));
+        assert_eq!(full.messages[0].tool_call_id.as_deref(), Some("call-128"));
+        assert_eq!(full.messages[0].result.as_ref().unwrap()["aggregatedOutput"], output);
+    }
+
+    #[test]
+    fn claude_task_with_a_distant_unqualified_status_survives_the_visible_cut() {
+        for status in ["running", "paused", "stopped", "completed", "failed"] {
+            let mut call = plain(1, "tool");
+            call.text = "Bash".into();
+            call.tool_call_id = Some("call".into());
+            call.args = Some(json!({"command":"sleep 1","run_in_background":true}));
+            let mut started = plain(2, "__agent_status__");
+            started.result = Some(json!({"claudeTask":{
+                "id":"t","tool_use_id":"call","event":"started","status":"running"
+            }}));
+            let mut rows = vec![call, started];
+            rows.extend((3..=112).map(|seq| {
+                let mut row = plain(seq, "tool");
+                row.text = "Read".into();
+                row
+            }));
+            let mut update = plain(113, "__agent_status__");
+            update.result = Some(json!({"claudeTask":{"id":"t","status":status}}));
+            rows.push(update);
+            let cached = history_cache(rows);
+            let project = |limit| {
+                let page = serde_json::to_value(page_from_cached(&cached, Some(limit), None)).unwrap();
+                page["subagentHistory"].as_array().unwrap().iter()
+                    .chain(page["messages"].as_array().unwrap())
+                    .filter(|row| row["text"] != "Read").cloned().collect::<Vec<_>>()
+            };
+            let small = project(100);
+            assert_eq!(small, project(500));
+            assert_eq!(small.len(), 3);
+            assert_eq!(small[0]["toolCallId"], small[1]["result"]["claudeTask"]["tool_use_id"]);
+            assert_eq!(small[2]["result"]["claudeTask"]["status"], status);
+        }
+    }
+
+    #[test]
+    fn aggregate_budget_counts_escaping_fold_cursor_and_usage_without_losing_calls() {
+        let mut rows: Vec<_> = (1..=380).map(|seq| {
+            let mut row = plain(seq, "tool");
+            row.text = "Bash".into();
+            row.tool_call_id = Some(format!("call-{seq}"));
+            row.result = Some(json!({"aggregatedOutput":"\u{0001}".repeat(1200),"status":"completed"}));
+            row
+        }).collect();
+        rows[0].usage = Some(json!({"input_tokens":42}));
+        rows.extend((381..=481).map(|seq| plain(seq, "assistant")));
+        let cached = history_cache(rows);
+        let page = page_from_cached(&cached, Some(100), None);
+        assert_eq!(page.messages.len(), 100);
+        assert_eq!(page.subagent_history.iter().filter(|m| m.role == "tool").count(), 380);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= PAGE_BYTES_BUDGET);
+        assert_eq!(page.latest_usage.unwrap()["input_tokens"], 42);
+        let mut cursor = page.next_before;
+        let mut seen = page.messages.len();
+        while let Some(before) = cursor {
+            let older = page_from_cached(&cached, Some(500), cursor);
+            assert!(serde_json::to_vec(&older).unwrap().len() <= PAGE_BYTES_BUDGET);
+            assert!(!older.messages.is_empty());
+            assert!(older.next_before < Some(before));
+            seen += older.messages.len();
+            cursor = older.next_before;
+        }
+        assert_eq!(seen, 481);
+    }
+
+    #[test]
+    fn paged_history_keeps_old_background_bash_call_and_failure_receipt() {
+        let mut bash = plain(0, "tool");
+        bash.text = "bash · sleep 30".into();
+        bash.tool_call_id = Some("background-bash-1".into());
+        bash.args = Some(json!({"command": "sleep 30"}));
+        bash.result = Some(json!({"aggregatedOutput": "Command running in background"}));
+        let mut messages = vec![bash];
+        let mut started = plain(1, "__agent_status__");
+        started.result = Some(json!({"claudeTask": {
+            "id": "bg-1", "run_id": "run1", "tool_use_id": "background-bash-1", "status": "running"
+        }}));
+        messages.push(started);
+        messages.extend((2..=111).map(|seq| {
+            let mut read = plain(seq, "tool");
+            read.text = format!("Read · file-{seq}.txt");
+            read.tool_call_id = Some(format!("read-{seq}"));
+            read
+        }));
+        let mut failure = plain(112, "__agent_status__");
+        failure.result = Some(json!({"claudeTask": {
+            "id": "bg-1", "run_id": "run1", "status": "failed", "summary": "Exit code 1"
+        }}));
+        messages.push(failure);
+
+        let fold = subagent_fold(&messages);
+        let cached = CachedSession { parsed: ParsedSession { messages }, fold, footprint: 0 };
+        let page = page_from_cached(&cached, Some(100), None);
+        let full = page_from_cached(&cached, Some(500), None);
+        assert_eq!(page.messages.iter().filter(|m| m.role != "__agent_status__").count(), 100);
+        assert_eq!(full.messages.iter().filter(|m| m.role != "__agent_status__").count(), 111);
+
+        let summarized_call = page.subagent_history.iter().find(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.args.is_some()).expect("old Bash call identity survives pagination");
+        assert_eq!(summarized_call.args.as_ref().unwrap()["command"], "sleep 30");
+        assert_ne!(summarized_call.result.as_ref().and_then(|r| r.get("isError")).and_then(serde_json::Value::as_bool), Some(true));
+        assert_eq!(summarized_call.result.as_ref().unwrap()["aggregatedOutput"], "Command running in background");
+        let startup = page.subagent_history.iter().find(|m| m.role == "__agent_status__" && m.result.as_ref().and_then(|r| r.get("claudeTask")).and_then(|task| task.get("status")).and_then(serde_json::Value::as_str) == Some("running")).expect("startup task identity survives pagination");
+        assert_eq!(startup.result.as_ref().unwrap()["claudeTask"]["tool_use_id"], "background-bash-1");
+        assert_eq!(startup.result.as_ref().unwrap()["claudeTask"]["run_id"], "run1");
+
+        let failed_tasks = |messages: &[Message]| -> Vec<serde_json::Value> {
+            messages.iter().filter_map(|message| {
+                let task = message.result.as_ref()?.get("claudeTask")?;
+                (task.get("status").and_then(serde_json::Value::as_str) == Some("failed")).then(|| task.clone())
+            }).collect()
+        };
+        let page_failed = failed_tasks(&page.messages);
+        let full_failed = failed_tasks(&full.messages);
+        assert_eq!(page_failed.len(), 1, "background failure notification survives pagination");
+        assert_eq!(page_failed, full_failed, "paged failed-task state/count matches the full page");
+        assert_eq!(page_failed[0]["id"], "bg-1");
+        assert_eq!(page_failed[0]["run_id"], "run1");
+        assert_eq!(page_failed[0]["status"], "failed");
+        assert!(page_failed[0].get("tool_use_id").is_none(), "failure notification omits tool_use_id");
+        assert!(full.messages.iter().any(|m| m.tool_call_id.as_deref() == Some("background-bash-1") && m.args.is_some()));
+    }
 
 /// Cutting the cached full fold at a page start must reproduce a fresh
 /// fold of that prefix byte for byte — including the pending-user row

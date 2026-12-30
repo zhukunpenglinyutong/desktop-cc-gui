@@ -38,7 +38,16 @@ impl ProcessRegistry {
     /// several parallel runs must all die on a single stop, or the survivors
     /// keep streaming and fight the next run over the session file.
     pub fn kill(self: &Arc<Self>, key: &str) -> bool {
-        let mut entries: Vec<(
+        let confirmations = self.kill_per_run(key);
+        // The IPC contract is boolean. A run key acknowledges only itself.
+        // A session alias can acknowledge the group only on full success.
+        confirmations.get(key).copied().unwrap_or_else(|| {
+            !confirmations.is_empty() && confirmations.values().all(|accepted| *accepted)
+        })
+    }
+
+    pub fn kill_per_run(self: &Arc<Self>, key: &str) -> HashMap<String, bool> {
+        let entries: Vec<(
             u32,
             String,
             Option<Arc<TokioMutex<tokio::process::Child>>>,
@@ -54,7 +63,7 @@ impl ProcessRegistry {
                     process.resume.take();
                     Some(&process.entry)
                 });
-                let mut seen_pids = std::collections::HashSet::new();
+                let mut seen = HashSet::new();
                 map.iter()
                     .filter(|(k, e)| *k == key || e.run_id == key)
                     .map(|(_, entry)| entry)
@@ -65,7 +74,7 @@ impl ProcessRegistry {
                         entry
                             .killed
                             .store(true, std::sync::atomic::Ordering::SeqCst);
-                        seen_pids.insert(entry.pid)
+                        seen.insert((entry.run_id.clone(), entry.pid))
                     })
                     .map(|e| {
                         (
@@ -80,17 +89,19 @@ impl ProcessRegistry {
             }
             Err(_) => Vec::new(),
         };
-        // The registry keys one child under BOTH its session id and run id
-        // (rekey copies): de-duplicate by pid so one stop fires one
-        // taskkill, not one per key.
-        entries.sort_by_key(|(pid, _, _, _, _)| *pid);
-        entries.dedup_by_key(|(pid, _, _, _, _)| *pid);
-        // No Iterator::any here: it short-circuits on the first true, which
-        // would leave every later parallel run alive — the exact bug this
-        // aggregate kill exists to fix.
-        let mut killed_any = false;
-        for (pid, _, child, killed, _) in &entries {
-            killed_any |= Self::kill_entry(child.as_ref(), *pid, killed);
+        // Never short-circuit: a rejected stop must not skip another run.
+        // Reservations share pid zero and each needs its own confirmation.
+        let mut confirmations = HashMap::new();
+        let mut signalled = HashMap::new();
+        for (pid, run_id, child, killed, _) in &entries {
+            let accepted = if let Some(child) = child {
+                *signalled.entry(*pid).or_insert_with(|| Self::kill_entry(Some(child), *pid, killed))
+            } else {
+                Self::kill_entry(None, *pid, killed)
+            };
+            confirmations.entry(run_id.clone())
+                .and_modify(|ok| *ok &= accepted)
+                .or_insert(accepted);
         }
         // Backstop for a child that ignores SIGKILL (uninterruptible
         // sleep): its reader parks on wait() after EOF, pinning the Arcs it
@@ -115,7 +126,7 @@ impl ProcessRegistry {
                 });
             }
         }
-        killed_any
+        confirmations
     }
 
     pub fn kill_all(&self) {

@@ -31,6 +31,8 @@ fn temp_home(tag: &str) -> std::path::PathBuf {
 }
 
 fn build_app(home: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
+    #[cfg(all(windows, debug_assertions))]
+    { *ccgui_next_lib::paths::INTEGRATION_HOME.write() = Some(home.to_owned()); }
     std::env::set_var("HOME", home);
     let app = tauri::test::mock_builder()
         .build(tauri::test::mock_context(tauri::test::noop_assets()))

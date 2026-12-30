@@ -57,6 +57,7 @@ describe("sameSummaryHistory", () => {
       { seq: 2, role: "thinking", text: "分析", ts: null },
       { seq: 3, role: "assistant", text: "正在写", ts: null },
     ];
+
     const grown = rows.map((row, i) =>
       i === 0 ? row : { ...row, text: `${row.text}更多` },
     );

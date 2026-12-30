@@ -9,6 +9,19 @@
 //! option — the server event stream is the only complete channel.
 
 use super::{BuiltCommand, Engine, EngineEvent, SendRequest};
+use serde_json::{json, Value};
+
+/// Shared by v1 SSE snapshots and persisted OpenCode tool parts.
+pub(crate) fn tool_part_result(state: &Value) -> Option<Value> {
+    match state["status"].as_str() {
+        Some("error") => Some(json!({
+            "text": state["error"].as_str().unwrap_or("tool error"),
+            "isError": true,
+        })),
+        Some("completed") => Some(state["output"].clone()),
+        _ => state.get("output").filter(|value| !value.is_null()).cloned(),
+    }
+}
 
 pub struct OpenCodeEngine;
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -13,11 +13,13 @@ import type { SessionState } from "../store/stream";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
-import { useTimelineVisible } from "./timeline-visibility";
+import { ChatSurfaceVisibleContext, useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
 import { SessionErrorBanner } from "./SessionErrorBanner";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
+import { runStatusAnchorId } from "./RunStatusStrip";
+import { GrantNavigationContext, type RevealGrant } from "./grant-navigation";
 import { useBranchSwitcher } from "./use-branch-switcher";
 import { useComposerImages } from "./use-composer-images";
 import { useEngineModels } from "./use-engine-models";
@@ -52,13 +54,15 @@ interface KeptTimelineEntry {
  *  zero React re-renders until the tab becomes visible again. */
 const KeptSessionTimeline = memo(function KeptSessionTimeline({
   entry,
-  visible,
+  visible: currentTab,
   onLoadEarlier,
 }: {
   entry: KeptTimelineEntry;
   visible: boolean;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
+  const chatVisible = useContext(ChatSurfaceVisibleContext);
+  const visible = currentTab && chatVisible;
   const frozenRef = useRef<SessionState | undefined>(undefined);
   const session = useChatStore((s) => {
     const live = s.bySession[entry.key];
@@ -227,7 +231,9 @@ function ConversationBody({
   return (
     <>
       {active && hasSession && sessionError && (
-        <SessionErrorBanner key={key} active={active} channels={codexChannels} message={sessionError} onDismiss={onDismissError} />
+        <div id={runStatusAnchorId(key, "error")} tabIndex={-1} className="shrink-0">
+          <SessionErrorBanner key={key} active={active} channels={codexChannels} message={sessionError} onDismiss={onDismissError} />
+        </div>
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -271,9 +277,8 @@ function useSessionFields(key: string) {
     key ? s.bySession[key]?.usage : undefined,
   );
   const hasSession = useChatStore((s) => key in s.bySession);
-  const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
-  return { streaming, sessionError, dismissSessionError, queue, sessionUsage, hasSession, draft, sendShortcut };
+  return { streaming, sessionError, dismissSessionError, queue, sessionUsage, hasSession, sendShortcut };
 }
 
 function useTimelineActions(key: string, prepareFollow: () => ReturnType<PrepareFollow>) {
@@ -493,7 +498,8 @@ export const ChatConversation = memo(function ChatConversation({
     key, session, actions, branch, attachments, composer, menus, codexChannels,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   } = useConversation(active, engines, composerInputRef);
-  const { streaming, sessionError, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
+  const grantNavigation = useRef<RevealGrant | null>(null);
+  const { streaming, sessionError, queue, sessionUsage, hasSession, sendShortcut } = session;
   const { images, pasteImages } = attachments;
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } = menus;
 
@@ -512,6 +518,7 @@ export const ChatConversation = memo(function ChatConversation({
   }
 
   return (
+    <GrantNavigationContext.Provider value={grantNavigation}>
     <SessionScope session={active}>
       <SendFollowContext.Provider value={sendFollow}>
         <ConversationBody
@@ -540,7 +547,6 @@ export const ChatConversation = memo(function ChatConversation({
         images={images}
         previews={attachments.previews}
         onRemoveImage={attachments.removeImage}
-        draft={draft}
         onDraftChange={composer.handleDraftChange}
         onSubmit={composer.submit}
         sendShortcut={sendShortcut}
@@ -566,5 +572,6 @@ export const ChatConversation = memo(function ChatConversation({
       />
 
     </SessionScope>
+    </GrantNavigationContext.Provider>
   );
 });

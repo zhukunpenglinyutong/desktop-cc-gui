@@ -136,6 +136,7 @@ struct TurnView {
     /// it would print the answer twice. Same for reasoning.
     streamed_message: Option<String>,
     streamed_reasoning: Option<String>,
+    command_output: HashMap<String, String>,
     /// Turn id from the start reply or an earlier `turn/started` notification.
     turn_id: Option<String>,
     /// The thread this run drives, set once `thread/start`/`thread/resume`

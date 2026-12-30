@@ -1,6 +1,10 @@
 use super::*;
 
 async fn parked_claude() -> (RunContext, TurnState) {
+        parked_claude_with_runs("old", "new").await
+    }
+
+    async fn parked_claude_with_runs(old: &str, new: &str) -> (RunContext, TurnState) {
     let registry = Arc::new(ProcessRegistry::default());
     let mut child = tokio::process::Command::new(if cfg!(windows) { "sort" } else { "cat" })
         .stdin(std::process::Stdio::piped())
@@ -12,7 +16,7 @@ async fn parked_claude() -> (RunContext, TurnState) {
     let mut entry = ChildEntry {
         child: None,
         pid,
-        run_id: "old".into(),
+            run_id: old.into(),
         killed: Arc::default(),
         reader_abort: Arc::default(),
         stdin: Some(Arc::new(TokioMutex::new(child.stdin.take()))),
@@ -20,19 +24,19 @@ async fn parked_claude() -> (RunContext, TurnState) {
         plans: Arc::default(),
     };
     let killed = Arc::clone(&entry.killed);
-    registry.insert("old".into(), entry.clone());
-    registry.rekey("old", "session".into());
-    entry.run_id = "new".into();
+        registry.insert(old.into(), entry.clone());
+        registry.rekey(old, "session".into());
+        entry.run_id = new.into();
     entry.killed = Arc::default();
     entry.pid = 0;
     entry.stdin = None;
-    registry.insert("new".into(), entry);
+        registry.insert(new.into(), entry);
     let ctx = RunContext {
         core: TurnCore {
             sink: event_sink::EventSink::new(Arc::new(CollectingEmitter::default())),
             registry,
             engine_id: "claude".into(),
-            run_id: "old".into(),
+                run_id: old.into(),
             db: None,
             followup: Some(test_followup_prefs()),
         },
@@ -51,6 +55,7 @@ async fn parked_claude() -> (RunContext, TurnState) {
         #[cfg(windows)]
         _tree_guard: None,
     };
+        activity::begin(old, "claude", pid);
     let mut state = TurnState::new(Some("session".into()));
     ctx.core
         .dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
@@ -69,9 +74,18 @@ async fn submit_parked(
     state: &mut TurnState,
     payload: Option<String>,
 ) -> Result<bool, String> {
+        submit_parked_as(ctx, state, "new", payload).await
+    }
+
+    async fn submit_parked_as(
+        ctx: &mut RunContext,
+        state: &mut TurnState,
+        new: &str,
+        payload: Option<String>,
+    ) -> Result<bool, String> {
     let registry = Arc::clone(&ctx.core.registry);
     let parked = registry.awaiting_followup("session").unwrap();
-    let send = deliver_to_idle_followup(&registry, &parked, "new", payload);
+        let send = deliver_to_idle_followup(&registry, &parked, new, payload);
     let accept = async {
         let request = state.followup_rx.take().unwrap().await.unwrap();
         let mut request = reader::stage_claude_frame(request).await;
@@ -79,6 +93,41 @@ async fn submit_parked(
         request.reply.send(result).unwrap();
     };
     tokio::join!(send, accept).0
+    }
+
+    #[tokio::test]
+    async fn claude_handoff_settles_each_unfinished_task_once_on_confirmed_exit() {
+        let (old, new) = ("claude-exit-old", "claude-exit-new");
+        let (mut ctx, mut state) = parked_claude_with_runs(old, new).await;
+        let emitter = Arc::new(CollectingEmitter::default());
+        ctx.core.sink = event_sink::EventSink::new(emitter.clone());
+        for (id, status) in [("a", "running"), ("b", "paused"), ("c", "running"), ("c", "completed")] {
+            ctx.core.dispatch_event(&mut state, EngineEvent::ClaudeTask {
+                id: id.into(), status: status.into(),
+                details: serde_json::json!({"tool_use_id":format!("call-{id}"),"run_id":format!("run-{id}")})
+                    .as_object().unwrap().clone(),
+            });
+        }
+        let owner = activity::claude_task_owner(old, "a").unwrap();
+        assert!(submit_parked_as(&mut ctx, &mut state, new, Some("{}".into())).await.unwrap());
+        assert_eq!(activity::claude_task_owner(new, "a"), Some(owner));
+        assert!(activity::claude_task_owner(new, "b").is_none());
+        ctx.core.registry.close_stdin(new);
+        ctx.child.lock().await.wait().await.unwrap();
+        ctx.settle_claude_tasks_on_exit(&mut state);
+        ctx.settle_claude_tasks_on_exit(&mut state);
+        ctx.core.sink.flush();
+        let events = emitter.0.lock().unwrap();
+        let stopped: Vec<_> = events.iter().filter(|event| {
+            event["data"]["result"]["claudeTask"]["status"] == "stopped"
+        }).collect();
+        assert_eq!(stopped.len(), 2);
+        for id in ["a", "b"] {
+            assert!(stopped.iter().any(|event| event["runId"] == new &&
+                event["data"]["result"]["claudeTask"] == serde_json::json!({
+                    "id":id,"status":"stopped","tool_use_id":format!("call-{id}"),"run_id":format!("run-{id}")
+                })));
+        }
 }
 
 #[tokio::test]

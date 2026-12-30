@@ -1,6 +1,7 @@
 import type { Message, TodosPayload } from "@/lib/ipc";
 
 export interface ToolMessageInput {
+  receiptOrder?: number;
   text: string;
   path?: string | null;
   todos?: TodosPayload | null;
@@ -124,15 +125,19 @@ export function applyToolPatch(message: Message, tool: ToolMessageInput): Messag
   if (toolCallId && message.toolCallId !== toolCallId && result !== undefined &&
       (partialResult || typeof result !== "string" || message.result !== undefined)) return message;
   const patchFields = result !== undefined
-    ? { result, ...(todos ? { todos } : {}) }
+          ? { result: partialResult && result && typeof result === "object"
+              ? { ...(result as Record<string, unknown>), partialResult: true } : result, ...(todos ? { todos } : {}) }
     : {
         path: path ?? message.path,
         ...(todos ? { todos } : {}),
         ...(args !== undefined ? { args } : {}),
       };
-  const unchanged = Object.entries(patchFields)
+  // Restored tool rows can still be marked live. A tied sequence can
+  // include assistant text, which must keep growing across a late patch.
+  const settleTool = message.role === "tool" && message.live;
+  const unchanged = !settleTool && Object.entries(patchFields)
     .every(([field, value]) => sameToolValue(message[field as keyof Message], value));
-  return unchanged ? message : { ...message, ...patchFields };
+  return unchanged ? message : { ...message, ...patchFields, ...(settleTool && { live: false }) };
 }
 
 export function sameToolValue(left: unknown, right: unknown): boolean {

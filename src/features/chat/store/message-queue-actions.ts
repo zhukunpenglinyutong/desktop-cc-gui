@@ -39,14 +39,15 @@ function queueTab({ get, set }: MessagingDeps, key: string) {
 export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
   return function drainQueue(key: string, selected?: QueuedMessage, index = 0) {
     const session = deps.get().bySession[key];
-    if (!session || session.streaming) return false;
+    if (!session || session.streaming ||
+        (!selected && (session.interrupted || session.queuePaused || session.deliveryUncertain))) return false;
     const item = session.queue[index];
     // A removal or reorder during Stop must never turn a click into a different send.
     if (!item || (selected && item !== selected)) return false;
     const tab = queueTab(deps, key);
     if (!tab) return false;
     // beginTurn removes this item only once it accepts the optimistic row.
-    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item);
+    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item, !!selected);
   };
 }
 
@@ -115,7 +116,7 @@ function createQueueEdits({ get, set }: MessagingDeps): Pick<
 export function createQueueActions(
   deps: MessagingDeps,
   drainQueue: ReturnType<typeof createDrainQueue>,
-  interruptByKey: (key: string) => Promise<void>,
+  interruptByKey: (key: string) => Promise<boolean>,
 ): Pick<ChatStore, "queueMessage" | "removeQueued" | "moveQueued" | "clearQueue" | "sendQueuedNow"> {
   const { get, set } = deps;
   return {
@@ -164,8 +165,14 @@ export function createQueueActions(
       if (!session) return false;
       const index = session.queue.findIndex(entry => entry.id === id);
       if (index < 0 || !queueTab(deps, targetKey)) return false;
-      if (session.streaming) await interruptByKey(targetKey);
-      return drainQueue(targetKey, session.queue[index], index);
+      const item = session.queue[index];
+      if (session.streaming && !await interruptByKey(targetKey)) return false;
+      const liveKey = get().bySession[targetKey]?.queue.includes(item) ? targetKey :
+        Object.keys(get().bySession).find(k => get().bySession[k].queue.includes(item));
+      if (!liveKey) return false;
+      const current = get().bySession[liveKey];
+      if (current.sendOwner !== session.sendOwner) return false;
+      return drainQueue(liveKey, item, current.queue.findIndex(entry => entry === item && entry.id === id));
     },
   };
 }

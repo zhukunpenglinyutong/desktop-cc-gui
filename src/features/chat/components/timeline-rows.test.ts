@@ -10,6 +10,25 @@ describe("incremental timeline rows", () => {
   const answer: Message = { seq: 2, role: "assistant", text: "回答", ts: null };
   const tool: Message = { seq: 3, role: "tool", text: "Read", ts: null };
 
+  it("keeps a stable layout when both live channels grow around task telemetry", () => {
+    const build = createTimelineRowsBuilder();
+    const original: Message[] = [
+      prompt, tool,
+      { seq: 4, role: "thinking", text: "思考", ts: null, live: true },
+      { seq: 5, role: AGENT_STATUS_ROLE, text: "", ts: null },
+      { seq: 6, role: "assistant", text: "回答", ts: null, live: true },
+      { seq: 7, role: AGENT_STATUS_ROLE, text: "", ts: null },
+    ];
+    const initial = build(original);
+    const updated = original.map(message => message.live
+      ? { ...message, text: message.text + "中文🙂" }
+      : message);
+    const next = build(updated);
+    expect(next.layout).toBe(initial.layout);
+    expect(next.rows).toEqual(buildRows(updated));
+    expect(initial.rows).toEqual(buildRows(original));
+  });
+
   it.each([true, false])("preserves the unchanged process after a thinking update (first = %s)", thinkingFirst => {
     const build = createTimelineRowsBuilder();
     const thinking = { ...tool, seq: thinkingFirst ? 4 : 5, role: "thinking", text: "思考" };

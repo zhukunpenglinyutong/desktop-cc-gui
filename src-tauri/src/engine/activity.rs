@@ -16,7 +16,8 @@
 use super::events::EngineEvent;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 const MAX_RUNS: usize = 128;
@@ -33,6 +34,266 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// A control request captures this entire value before it waits for stdin.
+/// Generations are independent of the visible turn and of other tasks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClaudeTaskOwner {
+    pub task_id: String,
+    pub task_run_id: Option<String>,
+    pub tool_use_id: Option<String>,
+    pub generation: u64,
+}
+
+impl ClaudeTaskOwner {
+    fn new(id: &str, run: Option<String>, call: Option<String>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            task_id: id.into(),
+            task_run_id: run,
+            tool_use_id: call,
+            generation: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Terminals can supply an identifier omitted at start. At least one
+    /// known identifier must agree, and neither may contradict the owner.
+    pub(super) fn matches_report(&self, run: Option<&str>, call: Option<&str>) -> bool {
+        let runs = self.task_run_id.as_deref().zip(run);
+        let calls = self.tool_use_id.as_deref().zip(call);
+        (runs.is_some() || calls.is_some())
+            && runs.is_none_or(|(a, b)| a == b)
+            && calls.is_none_or(|(a, b)| a == b)
+    }
+
+    pub(super) fn identity_details(&self) -> serde_json::Map<String, Value> {
+        let mut details = serde_json::Map::new();
+        if let Some(run) = &self.task_run_id {
+            details.insert("run_id".into(), Value::String(run.clone()));
+        }
+        if let Some(call) = &self.tool_use_id {
+            details.insert("tool_use_id".into(), Value::String(call.clone()));
+        }
+        details
+    }
+}
+
+const MAX_TASKS: usize = 256;
+
+#[derive(Clone, Debug)]
+struct StopIntent {
+    owner: ClaudeTaskOwner,
+    acknowledged: bool,
+    stopped: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ClaudeOwnership {
+    active: HashMap<String, ClaudeTaskOwner>,
+    paused: HashSet<String>,
+    retired: VecDeque<ClaudeTaskOwner>,
+    // Until a third report joins the identifiers, neither sparse row
+    // authorizes a command (the wire protocol sends only task_id).
+    ambiguous: HashSet<String>,
+    stops: HashMap<String, StopIntent>,
+    // Preserve the last nonempty cohort through an empty roster. A stop of
+    // one sibling cannot give permission to preempt another's auto-reply.
+    roster: HashSet<u64>,
+    roster_size: usize,
+}
+
+impl ClaudeOwnership {
+    fn retire(&mut self, owner: ClaudeTaskOwner) {
+        if self.retired.len() == MAX_TASKS {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(owner);
+    }
+
+    fn identity_matches(owner: &ClaudeTaskOwner, run: Option<&str>, call: Option<&str>) -> bool {
+        // An exact run can disambiguate a missing call and vice versa.
+        if owner.tool_use_id.is_some() && call.is_none()
+            && (run.is_none() || run != owner.task_run_id.as_deref())
+        {
+            return false;
+        }
+        if run.is_some_and(|run| owner.task_run_id.as_deref().is_some_and(|current| current != run)) {
+            return false;
+        }
+        if call.is_some_and(|call| owner.tool_use_id.as_deref().is_some_and(|current| current != call)) {
+            return false;
+        }
+        true
+    }
+
+    fn retired_matches(&self, id: &str, run: Option<&str>, call: Option<&str>) -> bool {
+        self.retired.iter().any(|old| {
+            if old.task_id != id {
+                return false;
+            }
+            match (old.task_run_id.as_deref(), old.tool_use_id.as_deref()) {
+                (Some(old_run), Some(old_call)) => run.map_or(call == Some(old_call), |r| r == old_run),
+                // A run-only terminal can only block a later report that
+                // names that run. A call-only terminal is identified by call.
+                (Some(old_run), None) => run.is_some_and(|run| run == old_run),
+                (None, Some(old_call)) => call.is_some_and(|call| call == old_call),
+                // No identity was ever confirmed, so it cannot suppress a
+                // future generation by task id alone.
+                (None, None) => false,
+            }
+        })
+    }
+
+    fn observe(&mut self, id: &str, status: &str, details: &serde_json::Map<String, Value>) {
+        let field = |key: &str| {
+            details
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let run = field("run_id");
+        let call = field("tool_use_id");
+        let event = details.get("event").and_then(Value::as_str);
+        let started = event == Some("started");
+        // Snapshot rows do not carry a subtype, while progress and updates do.
+        // The parser has already rejected conflicting update identities.
+        let snapshot = event.is_none() && status == "running";
+        let current = self.active.get(id).cloned();
+        let complementary = current.as_ref().is_some_and(|owner| {
+            super::claude::complementary_ids(
+                owner.task_run_id.as_deref(),
+                owner.tool_use_id.as_deref(),
+                run.as_deref(),
+                call.as_deref(),
+            )
+        });
+        if current.is_some()
+            && run.is_none()
+            && call.is_some()
+            && self.retired_matches(id, None, call.as_deref())
+        {
+            return;
+        }
+        let matches_current = !complementary
+            && current.as_ref().is_some_and(|owner| {
+                Self::identity_matches(owner, run.as_deref(), call.as_deref())
+                    && (!started
+                        || run.is_some()
+                        || call == owner.tool_use_id
+                        || (owner.task_run_id.is_none() && owner.tool_use_id.is_none()))
+            });
+        let live = matches!(status, "running" | "paused");
+        if !live {
+            // A roster removal may have already retired this exact owner.
+            // Neither that inference nor a "killed" patch is the stopped
+            // notification. Keep the request until the evidence arrives.
+            self.stops.retain(|_, intent| {
+                let owner = &intent.owner;
+                if owner.task_id != id
+                    || current
+                        .as_ref()
+                        .is_some_and(|c| c.generation != owner.generation)
+                    || !owner.matches_report(run.as_deref(), call.as_deref())
+                {
+                    return true;
+                }
+                if status == "stopped" && event != Some("inferred_stop") {
+                    intent.stopped = true;
+                }
+                !matches!(status, "completed" | "failed")
+            });
+            if let Some(mut owner) = current {
+                if matches_current {
+                    self.active.remove(id);
+                    self.ambiguous.remove(id);
+                    self.paused.remove(id);
+                    owner.task_run_id = owner.task_run_id.or(run);
+                    owner.tool_use_id = owner.tool_use_id.or(call);
+                    self.retire(owner);
+                } else if run.is_some() || call.is_some() {
+                    // A terminal report for another generation must not clear
+                    // the live owner, but it must stay terminal if it returns.
+                    self.retire(ClaudeTaskOwner::new(id, run, call));
+                }
+            } else if let Some(prior) = self.retired.iter_mut().rev().find(|prior| {
+                prior.task_id == id && prior.matches_report(run.as_deref(), call.as_deref())
+            }) {
+                if prior.task_run_id.is_none() {
+                    prior.task_run_id = run;
+                }
+                if prior.tool_use_id.is_none() {
+                    prior.tool_use_id = call;
+                }
+            } else if !self.retired_matches(id, run.as_deref(), call.as_deref())
+                && (run.is_some() || call.is_some())
+            {
+                self.retire(ClaudeTaskOwner::new(id, run, call));
+            }
+            return;
+        }
+
+        if let Some(mut owner) = current {
+            if self.retired_matches(id, run.as_deref(), call.as_deref()) {
+                return;
+            }
+            if matches_current {
+                // A snapshot may omit run_id. Fill only unknown fields and
+                // retain the generation that owns the task.
+                if owner.task_run_id.is_none() {
+                    owner.task_run_id = run.clone();
+                }
+                if owner.tool_use_id.is_none() {
+                    owner.tool_use_id = call.clone();
+                }
+                self.active.insert(id.into(), owner);
+            } else if started || snapshot || complementary {
+                self.stops.retain(|_, stop| stop.owner.task_id != id);
+                if complementary {
+                    self.ambiguous.insert(id.into());
+                } else {
+                    self.ambiguous.remove(id);
+                }
+                self.retire(owner);
+                self.active
+                    .insert(id.into(), ClaudeTaskOwner::new(id, run, call));
+            } else {
+                // Progress, notifications and updates cannot switch ownership.
+                return;
+            }
+        } else {
+            if self.retired_matches(id, run.as_deref(), call.as_deref()) {
+                return;
+            }
+            if self.active.len() >= MAX_TASKS {
+                return;
+            }
+            self.stops.retain(|_, stop| stop.owner.task_id != id);
+            self.active
+                .insert(id.into(), ClaudeTaskOwner::new(id, run, call));
+        }
+        let owner = &self.active[id];
+        if owner.task_run_id.is_some() && owner.tool_use_id.is_some() {
+            self.ambiguous.remove(id);
+        }
+        if snapshot
+            && details.get("is_backgrounded").and_then(Value::as_bool) == Some(true)
+            && self.roster.len() < self.roster_size.min(MAX_TASKS)
+        {
+            self.roster.insert(owner.generation);
+        }
+        if status == "paused" {
+            self.paused.insert(id.into());
+        } else {
+            self.paused.remove(id);
+        }
+    }
+
+    fn running(&self, id: &str) -> Option<&ClaudeTaskOwner> {
+        self.active.get(id).filter(|_| !self.paused.contains(id) && !self.ambiguous.contains(id))
+    }
 }
 
 /// A tool call the engine announced and has not reported a result for yet.
@@ -110,6 +371,8 @@ pub struct RunActivity {
     touched_ms: i64,
     #[serde(skip)]
     pending_tool_permissions: std::collections::HashSet<String>,
+    #[serde(skip)]
+    claude_tasks: ClaudeOwnership,
 }
 
 impl RunActivity {
@@ -137,6 +400,7 @@ impl RunActivity {
             now_ms: now,
             touched_ms: now,
             pending_tool_permissions: std::collections::HashSet::new(),
+            claude_tasks: ClaudeOwnership::default(),
         }
     }
 
@@ -200,7 +464,9 @@ impl RunActivity {
                 tool_call_id,
                 ..
             } => {
-                if role == "tool" {
+                if role == "tool" && result.as_ref().is_some_and(|result| result["status"] == "running") {
+                    self.content("tool_output", now);
+                } else if role == "tool" {
                     self.tool_activity(
                         tool_call_id.as_deref(),
                         text,
@@ -212,6 +478,10 @@ impl RunActivity {
                 } else {
                     self.content("message", now);
                 }
+            }
+            EngineEvent::ToolOutput { .. } => self.content("tool_output", now),
+            EngineEvent::ClaudeTask { id, status, details } => {
+                self.claude_tasks.observe(id, status, details);
             }
             // A usage report ends the response, as it closes reader.rs's
             // genMs window: pi / omp mark only the start (message_start) and
@@ -259,6 +529,14 @@ impl RunActivity {
             }
             EngineEvent::BackgroundTasks { pending } => {
                 self.background_tasks = *pending;
+                if *pending > 0 {
+                    self.claude_tasks.stops.retain(|_, stop| {
+                        self.claude_tasks.active.get(&stop.owner.task_id)
+                            .is_some_and(|owner| owner.generation == stop.owner.generation)
+                    });
+                    self.claude_tasks.roster.clear();
+                    self.claude_tasks.roster_size = *pending;
+                }
             }
             EngineEvent::Done { .. } => {
                 self.event("done", now);
@@ -542,6 +820,9 @@ fn with_entry(run_id: &str, engine: &str, now: i64, f: impl FnOnce(&mut RunActiv
 pub(crate) fn begin(run_id: &str, engine: &str, pid: u32) {
     let now = now_ms();
     with_entry(run_id, engine, now, |entry| {
+        // A fresh process may reuse both a client run id and an OS pid.
+        // Same-process Claude switches use handoff_claude instead of begin.
+        *entry = RunActivity::new(run_id, engine, now);
         entry.pid = Some(pid);
         entry.touched_ms = now;
     });
@@ -570,6 +851,144 @@ pub(crate) fn tool_permission_requested(run_id: &str, engine: &str, request_id: 
             .pending_tool_permissions
             .insert(request_id.to_string());
     });
+}
+
+/// Called under the registry map lock during a same-process turn switch.
+pub(super) fn handoff_claude(old: &str, new: &str, pid: u32) {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut next = RunActivity::new(new, "claude", now_ms());
+    next.pid = Some(pid);
+    if let Some(previous) = runs
+        .remove(old)
+        .filter(|r| r.engine == "claude" && r.pid == Some(pid))
+    {
+        next.claude_tasks = previous.claude_tasks;
+        // Pending replies still address the old route. An already drained
+        // roster must not give a later turn permission to skip its own wait.
+        if previous.background_tasks == 0 {
+            next.claude_tasks.stops.clear();
+            next.claude_tasks.roster.clear();
+            next.claude_tasks.roster_size = 0;
+        } else {
+            next.claude_tasks.stops.retain(|_, stop| stop.acknowledged);
+        }
+        next.background_tasks = previous.background_tasks;
+    }
+    runs.insert(new.into(), next);
+}
+
+pub(super) fn register_claude_stop(run: &str, request: &str, owner: &ClaudeTaskOwner) -> bool {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = runs.get_mut(run) else {
+        return false;
+    };
+    let tasks = &mut entry.claude_tasks;
+    if tasks.running(&owner.task_id) != Some(owner) || tasks.stops.len() >= MAX_TASKS {
+        return false;
+    }
+    tasks.stops.insert(
+        request.into(),
+        StopIntent {
+            owner: owner.clone(),
+            acknowledged: false,
+            stopped: false,
+        },
+    );
+    true
+}
+
+pub(super) fn cancel_claude_stop(run: &str, request: &str) {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = runs.get_mut(run) {
+        entry.claude_tasks.stops.remove(request);
+    }
+}
+
+pub(super) fn acknowledge_claude_stop(run: &str, request: &str) {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(stop) = runs
+        .get_mut(run)
+        .and_then(|r| r.claude_tasks.stops.get_mut(request))
+    {
+        stop.acknowledged = true;
+    }
+}
+
+pub(super) fn confirm_claude_roster_stop(run: &str) -> bool {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = runs.get_mut(run) else {
+        return false;
+    };
+    let tasks = &entry.claude_tasks;
+    let confirmed = tasks.roster_size > 0
+        && tasks.roster.len() == tasks.roster_size
+        && tasks.roster.iter().all(|generation| {
+            tasks
+                .stops
+                .values()
+                .any(|s| s.owner.generation == *generation && s.acknowledged && s.stopped)
+        });
+    if confirmed {
+        entry.background_tasks = 0;
+    }
+    confirmed
+}
+
+/// A reused id can leave an older generation open. Reserve room for both
+/// active and superseded owners, without evicting an unfinished generation
+/// already published to the chat. Refuse overflow before publishing it.
+pub(super) fn track_claude_task(
+    run: &str,
+    id: &str,
+    outstanding: &mut HashMap<u64, ClaudeTaskOwner>,
+) -> bool {
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = runs.get_mut(run) else {
+        return false;
+    };
+    let tasks = &mut entry.claude_tasks;
+    let Some(owner) = tasks.active.get(id) else {
+        return false;
+    };
+    if outstanding.len() >= 2 * MAX_TASKS && !outstanding.contains_key(&owner.generation) {
+        let owner = tasks.active.remove(id).unwrap();
+        tasks.paused.remove(id);
+        tasks.ambiguous.remove(id);
+        tasks.retire(owner);
+        return false;
+    }
+    outstanding.insert(owner.generation, owner.clone());
+    true
+}
+
+#[cfg(test)]
+pub(super) fn unfinished_claude_task(run: &str, id: &str) -> Option<ClaudeTaskOwner> {
+    RUNS.lock().ok()?.get(run)?.claude_tasks.active.get(id).cloned()
+}
+
+pub(super) fn claude_task_owner(run: &str, id: &str) -> Option<ClaudeTaskOwner> {
+    let runs = RUNS.lock().ok()?;
+    let entry = runs.get(run).filter(|r| r.engine == "claude")?;
+    entry.claude_tasks.running(id).cloned()
+}
+
+/// The closure must perform only a nonblocking poll. It runs with the same
+/// lock used by lifecycle events, so invalidation cannot race frame commit.
+pub(super) fn with_claude_owner<T>(
+    run: &str,
+    owner: &ClaudeTaskOwner,
+    commit: impl FnOnce() -> T,
+) -> Option<T> {
+    let runs = RUNS.lock().ok()?;
+    let entry = runs.get(run).filter(|r| r.engine == "claude")?;
+    (entry.claude_tasks.running(&owner.task_id) == Some(owner)).then(commit)
+}
+
+#[cfg(test)]
+pub(crate) fn owns_claude_task(run_id: &str, task_id: &str, task_run_id: Option<&str>) -> bool {
+    claude_task_owner(run_id, task_id).is_some_and(|o| {
+        o.task_run_id.as_deref() == task_run_id
+    })
 }
 
 /// The run's reader context is gone: nothing will update this entry again.

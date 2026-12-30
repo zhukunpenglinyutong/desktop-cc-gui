@@ -204,3 +204,110 @@ fn global_map_lifecycle_and_snapshot() {
     end(id);
     assert!(snapshot(&[id.to_string()]).is_empty());
 }
+
+
+    #[test]
+    fn claude_task_new_run_start_takes_ownership_and_terminal_run_is_not_revived() {
+        let task = |status: &str, event: Option<&str>, run: &str| {
+            let mut details = serde_json::Map::new();
+            if let Some(event) = event {
+                details.insert("event".into(), Value::String(event.into()));
+            }
+            details.insert("run_id".into(), Value::String(run.into()));
+            EngineEvent::ClaudeTask {
+                id: "task1".into(),
+                status: status.into(),
+                details,
+            }
+        };
+
+        let mut a = RunActivity::new("r", "claude", 0);
+        a.apply(&task("running", Some("started"), "runA"), 1);
+        a.apply(&task("running", Some("started"), "runB"), 2);
+        assert_eq!(
+            a.claude_tasks.running("task1").and_then(|o| o.task_run_id.as_deref()),
+            Some("runB"),
+            "task_started with a new run must take ownership"
+        );
+        a.apply(&task("running", Some("progress"), "runA"), 3);
+        assert_eq!(
+            a.claude_tasks.running("task1").and_then(|o| o.task_run_id.as_deref()),
+            Some("runB"),
+            "stale runA progress must not overwrite runB ownership"
+        );
+        a.apply(&task("failed", None, "runA"), 4);
+        assert_eq!(
+            a.claude_tasks.running("task1").and_then(|o| o.task_run_id.as_deref()),
+            Some("runB"),
+            "stale runA terminal must not clear runB ownership"
+        );
+        assert!(a.claude_tasks.retired.iter().any(|o| o.task_id == "task1" && o.task_run_id.as_deref() == Some("runA")));
+        a.apply(&task("running", Some("started"), "runA"), 5);
+        assert_eq!(
+            a.claude_tasks.running("task1").and_then(|o| o.task_run_id.as_deref()),
+            Some("runB"),
+            "terminal runA must not be revived or displace runB"
+        );
+        a.apply(&task("running", Some("progress"), "runA"), 6);
+        assert_eq!(
+            a.claude_tasks.running("task1").and_then(|o| o.task_run_id.as_deref()),
+            Some("runB"),
+            "terminal runA must not be revived by stale progress"
+        );
+
+        a.apply(&task("failed", None, "runB"), 7);
+        assert!(a.claude_tasks.running("task1").is_none());
+        assert!(a.claude_tasks.retired.iter().any(|o| o.task_id == "task1" && o.task_run_id.as_deref() == Some("runB")));
+        a.apply(&task("running", Some("started"), "runB"), 8);
+        assert!(a.claude_tasks.running("task1").is_none(), "terminal runB must not be revived by a late start");
+        a.apply(&task("running", Some("progress"), "runB"), 9);
+        assert!(a.claude_tasks.running("task1").is_none(), "terminal runB must not be revived by late progress");
+    }
+
+#[test]
+fn claude_same_call_late_stop_cannot_take_the_next_run() {
+    let mut tasks = ClaudeOwnership::default();
+    let report = |event: &str, run: &str| {
+        serde_json::json!({"event":event, "run_id":run, "tool_use_id":"call"})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    tasks.observe("t", "running", &report("started", ""));
+    let first = tasks.running("t").unwrap().generation;
+    tasks.observe("t", "running", &report("progress", "A"));
+    assert_eq!(tasks.running("t").unwrap().generation, first);
+    assert_eq!(
+        tasks.running("t").unwrap().task_run_id.as_deref(),
+        Some("A")
+    );
+    tasks.observe("t", "running", &report("started", "B"));
+    let second = tasks.running("t").unwrap().clone();
+    assert_ne!(second.generation, first);
+    tasks.observe("t", "stopped", &report("notification", ""));
+    assert_eq!(tasks.running("t"), Some(&second));
+    tasks.observe("t", "running", &report("progress", "B"));
+    assert_eq!(tasks.running("t"), Some(&second));
+    tasks.observe("t", "failed", &report("notification", "B"));
+    assert!(tasks.running("t").is_none());
+}
+
+#[test]
+fn claude_complementary_sparse_sightings_require_confirmation_in_either_order() {
+    for (first, second) in [("tool_use_id", "run_id"), ("run_id", "tool_use_id")] {
+        let mut tasks = ClaudeOwnership::default();
+        let row = |field: &str| serde_json::Map::from_iter([(field.into(), Value::from("one"))]);
+        tasks.observe("t", "running", &row(first));
+        let old = tasks.running("t").unwrap().clone();
+        tasks.observe("t", "running", &row(second));
+        assert!(tasks.running("t").is_none());
+        let mut confirmed = row(second);
+        confirmed.insert(first.into(), Value::from("two"));
+        confirmed.insert("event".into(), Value::from("started"));
+        tasks.observe("t", "running", &confirmed);
+        let new = tasks.running("t").unwrap();
+        assert_ne!(new.generation, old.generation);
+        assert_eq!(new.identity_details()[first], "two");
+        assert_eq!(new.identity_details()[second], "one");
+    }
+}

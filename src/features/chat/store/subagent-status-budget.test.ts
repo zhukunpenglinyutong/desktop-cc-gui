@@ -131,7 +131,7 @@ describe("reloadSession with a status read in flight", () => {
       .mockReturnValueOnce(read.promise)
       .mockReturnValueOnce(reloaded.promise);
 
-    void actions.refreshSubagentStatus(KEY);
+    const statusRead = actions.refreshSubagentStatus(KEY);
     await vi.advanceTimersByTimeAsync(0);
     expect(loadHistoryPage).toHaveBeenCalledTimes(1);
 
@@ -142,6 +142,7 @@ describe("reloadSession with a status read in flight", () => {
     // The read settles while the reload is still waiting on its own page.
     read.resolve(page([status(9, [{ id: "Worker", status: "completed" }], "2026-10-28T00:00:09Z")]));
     await vi.advanceTimersByTimeAsync(0);
+    await statusRead;
 
     reloaded.resolve(page([
       dispatch(),

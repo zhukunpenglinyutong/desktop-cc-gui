@@ -1,9 +1,11 @@
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import GitBranch from "lucide-react/dist/esm/icons/git-branch";
+import Workflow from "lucide-react/dist/esm/icons/workflow";
 import i18n from "@/lib/i18n";
 import { panelTabRegistry } from "@ccgui/plugin-sdk";
 import { FilesPanel } from "@/features/files/FilesPanel";
 import { ChangesPanel } from "@/features/git/ChangesPanel";
+import { SwimlanePanel } from "@/features/subagents/components/SwimlanePanel";
 
 /**
  * Builtin right-panel tabs, registered through the same extension-point
@@ -31,4 +33,11 @@ panelTabRegistry.register({
   icon: GitBranch,
   order: 1,
   component: ChangesTab,
+});
+panelTabRegistry.register({
+  id: "swimlane",
+  label: () => i18n.t("subagents.panelTab"),
+  icon: Workflow,
+  order: 2,
+  component: SwimlanePanel,
 });

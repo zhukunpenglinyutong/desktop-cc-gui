@@ -1,6 +1,90 @@
 use super::super::items::{handle_item, pick, settled_command_result, settled_item_result};
 use super::*;
 
+    #[tokio::test]
+    async fn command_title_is_stable_and_args_keep_the_full_command() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let command = format!("pnpm dev -- {}", "测试".repeat(80));
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "id": "dev", "type": "commandExecution", "command": command, "cwd": "/ws"
+            }),
+            false,
+            None,
+        );
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({ "id": "dev", "type": "commandExecution", "status": "interrupted" }),
+            true,
+            None,
+        );
+        let wire = flushed(&core, &emitter);
+        assert_eq!(wire.len(), 2);
+        for (_, row) in &wire {
+            assert_eq!(row["text"], "exec_command");
+            assert_eq!(row["toolCallId"], "dev");
+        }
+        assert_eq!(
+            wire[0].1["args"],
+            json!({ "command": command, "cwd": "/ws" })
+        );
+        assert_eq!(wire[1].1["result"]["status"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn command_output_stays_with_its_call_and_final_exit_status() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView {
+            thread_id: Some("parent".into()),
+            ..TurnView::default()
+        };
+        for id in ["search-1", "search-2"] {
+            route(&core, &mut state, &mut view, &json!({
+                "method": "item/started",
+                "params": { "threadId": "parent", "item": {
+                    "id": id, "type": "commandExecution", "command": "rg missing"
+                } },
+            }));
+        }
+        let chunk = format!("{}\u{1f9ea}", "x".repeat(64 * 1024));
+        route(&core, &mut state, &mut view, &json!({
+            "method": "item/commandExecution/outputDelta",
+            "params": { "threadId": "parent", "itemId": "search-2", "delta": chunk },
+        }));
+        route(&core, &mut state, &mut view, &json!({
+            "method": "item/completed",
+            "params": { "threadId": "parent", "item": {
+                "id": "search-2", "type": "commandExecution", "command": "rg missing",
+                "status": "failed", "exitCode": 2
+            } },
+        }));
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].0, "search-1");
+        assert_eq!(rows[1].0, "search-2");
+        assert_eq!(rows[2].0, "search-2");
+        assert_eq!(rows[2].2["status"], "running");
+        let wire = flushed(&core, &emitter);
+        assert_eq!(wire[2].1["partialResult"], true);
+        assert!(wire[3].1.get("partialResult").is_none());
+        let output = rows[2].2["aggregatedOutput"].as_str().unwrap();
+        assert_eq!(output.len(), 64 * 1024);
+        assert!(output.ends_with('\u{1f9ea}'));
+        assert_eq!(rows[3].0, "search-2");
+        assert_eq!(rows[3].2["aggregatedOutput"], output);
+        assert_eq!(rows[3].2["exitCode"], 2);
+        assert_eq!(rows[3].2["status"], "failed");
+        assert!(!view.command_output.contains_key("search-2"));
+    }
+
 /// Tool rows as the frontend receives them: call id, args, result.
 fn tool_rows(core: &TurnCore, emitter: &Arc<CollectingEmitter>) -> Vec<(Value, Value, Value)> {
     flushed(core, emitter)
@@ -288,6 +372,33 @@ fn settled_item_result_marks_failed_items() {
 }
 
 #[test]
+    fn command_receipts_preserve_terminal_evidence_without_inventing_an_exit() {
+        for status in ["completed", "stopped", "interrupted", "cancelled", "paused"] {
+            let result = settled_command_result(&json!({ "status": status, "exitCode": null }));
+            assert_eq!(result, json!({ "status": status }));
+        }
+        assert_eq!(
+            settled_command_result(&json!({ "aggregatedOutput": "ready" })),
+            json!({ "aggregatedOutput": "ready" })
+        );
+        assert_eq!(
+            settled_command_result(&json!({ "exit_code": 0, "success": true })),
+            json!({ "exitCode": 0, "success": true })
+        );
+        for failure in [
+            json!({ "isError": true }),
+            json!({ "is_error": true }),
+            json!({ "success": false }),
+            json!({ "failure": { "message": "not started" } }),
+            json!({ "exit_signal": "SIGTERM" }),
+            json!({ "signalCode": 9 }),
+            json!({ "status": "timedOut" }),
+        ] {
+            assert_eq!(settled_command_result(&failure)["isError"], true);
+        }
+    }
+
+    #[test]
 fn settled_command_result_preserves_exit_1_for_no_match_and_marks_real_errors() {
     // 单条 rg 无匹配（status=failed, exitCode=1，无信号/无错误）不抢加 isError，
     // 让前端泳道按命令语义区分无匹配与普通失败（兼容 #1595）。

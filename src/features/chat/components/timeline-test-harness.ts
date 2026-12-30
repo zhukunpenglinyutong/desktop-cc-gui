@@ -5,6 +5,7 @@ const searchHarness = vi.hoisted(() => ({
   handlers: new Map<string, () => void>(),
   scrollToIndex: vi.fn(),
   scrollMatchIntoView: vi.fn(),
+  virtualRange: null as [number, number] | null,
 }));
 
 // Word-level scrolling is a no-op in jsdom (no layout); count the calls.
@@ -28,7 +29,13 @@ vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: (options: { count: number; getItemKey: (index: number) => string | number }) => {
     searchHarness.itemKey = options.getItemKey;
     return {
-      getVirtualItems: () => Array.from({ length: options.count }, (_, index) => ({ index, key: index, start: index * 72 })),
+      getVirtualItems: () => {
+        const [start, end] = searchHarness.virtualRange ?? [0, options.count];
+        return Array.from({ length: Math.max(0, Math.min(end, options.count) - start) }, (_, offset) => {
+          const index = start + offset;
+          return { index, key: options.getItemKey(index), start: index * 72 };
+        });
+      },
       getTotalSize: () => options.count * 72,
       measureElement: () => {},
       scrollToIndex: searchHarness.scrollToIndex,

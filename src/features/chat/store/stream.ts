@@ -1,8 +1,11 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
+import { turnStartIndex } from "../internal-rows";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
+import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import type { ResponseCheckState } from "../response-check";
+import { claudeTaskReports, taskControl } from "../components/agent-task-steps/subagent-protocol";
 
 export { sameToolValue, type ToolMessageInput } from "./tool-patches";
 
@@ -27,6 +30,8 @@ export interface QueuedMessage {
  *  send order), "down" toward the composer (= sooner). */
 export type QueueMoveDirection = "up" | "down";
 
+export type SendOwner = Readonly<{ turnId: string; requestedRunId: string }>;
+
 export interface SessionState {
   /** The session key alone cannot distinguish identical IDs from different workspaces. */
   historySource?: {
@@ -37,6 +42,8 @@ export interface SessionState {
     /** Only a new turn launched here may acquire its first remote route. */
     pendingWorkspaceId?: string;
   };
+  /** Follows the optimistic turn across native session adoption and late ACKs. */
+  sendOwner?: SendOwner;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -119,6 +126,8 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  /** User intent survives automatic follow-ups, including after a rejected Stop. */
+  queuePaused?: boolean;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
@@ -255,12 +264,12 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; owner?: SendOwner; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
 
 // An older backend may allocate a different id after the user has already
 // stopped the pending launch. There may no longer be a session to mark.
 export function recordTerminal(runId: string, kind: "done" | "error", recovered = false) {
-  settledRuns.set(runId, { kind, ...(recovered && { recovered }) });
+  settledRuns.set(runId, { kind, owner: runOwner(runId), ...(recovered && { recovered }) });
   if (settledRuns.size > 256) settledRuns.delete(settledRuns.keys().next().value!);
 }
 
@@ -280,13 +289,28 @@ export function rememberSettledRun(session: SessionState | undefined, ...runIds:
  * death (a long command or a question waiting on the user emits nothing), so
  * a reported run stays routed until the host confirms it is gone. */
 const runActivity = new Map<string, number>();
+const routeOwners = new Map<string, SendOwner>();
+let observedGeneration = 0;
+
+/** A route can change keys without changing owners. A reused id cannot. */
+export function runOwner(runId: string): SendOwner | undefined {
+  if (!runRouting.has(runId)) return;
+  let owner = routeOwners.get(runId);
+  if (!owner) {
+    owner = { turnId: `observed-${++observedGeneration}`, requestedRunId: runId };
+    routeOwners.set(runId, owner);
+  }
+  return owner;
+}
 const RUN_ORPHAN_TTL_MS = 30 * 60_000;
 
 /** Route a run to its session key and stamp its activity. Returns the
  * `[runId, sessionKey]` pairs silent past the TTL: orphan candidates, still
  * routed until the caller confirms with the host (reapOrphanedRuns) and
  * drops them via settleOrphanedRuns. */
-export function routeRun(runId: string, key: string): Array<[string, string]> {
+export function routeRun(runId: string, key: string, owner = runOwner(runId)): Array<[string, string]> {
+  if (owner) routeOwners.set(runId, owner);
+  else routeOwners.delete(runId);
   runRouting.set(runId, key);
   runActivity.set(runId, Date.now());
   noteSessionActivity(key);
@@ -301,6 +325,7 @@ export function touchRun(runId: string) {
 /** Forget a settled run (its routing entry is dropped by the settling path). */
 export function untrackRun(runId: string) {
   runActivity.delete(runId);
+  routeOwners.delete(runId);
 }
 
 /** Runs silent past the TTL. One whose routing is already gone has nothing
@@ -311,7 +336,7 @@ function staleRuns(): Array<[string, string]> {
   for (const [runId, seenAt] of runActivity) {
     if (now - seenAt < RUN_ORPHAN_TTL_MS) continue;
     const key = runRouting.get(runId);
-    if (key === undefined) runActivity.delete(runId);
+    if (key === undefined) untrackRun(runId);
     else stale.push([runId, key]);
   }
   return stale;
@@ -433,6 +458,36 @@ const pendingStreams = new Map<string, PendingStream>();
 let rafScheduled = false;
 let fallbackScheduled = false;
 
+// Text-only flushes share one structural snapshot as long as the growing
+// reply keeps its summary/visibility state. Never retain a chain of copies.
+const textGrowthBase = new WeakMap<Message[], Message[]>();
+const replyFacts = new WeakMap<Message, number>();
+const NON_BLANK = 1;
+const HAS_CONTENT = 2;
+
+function textFacts(text: string): number {
+  return (/\S/.test(text) ? NON_BLANK : 0) |
+    (/[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text) ? HAS_CONTENT : 0);
+}
+
+function replyFactsOf(message: Message): number {
+  let facts = replyFacts.get(message);
+  if (facts === undefined) {
+    facts = textFacts(message.text);
+    replyFacts.set(message, facts);
+  }
+  return facts;
+}
+
+export function assistantHasContent(message: Message): boolean {
+  // Placeholder segments such as "·" should not break up a tool group.
+  return Boolean(replyFactsOf(message) & HAS_CONTENT);
+}
+
+export function historyBeforeTextGrowth(messages: Message[]): Message[] {
+  return textGrowthBase.get(messages) ?? messages;
+}
+
 // When an observer sees only text, a trailing compaction and matching prefix
 // can mean either the same completed reply or a stale page from a prior turn.
 // Show it once. Keep the originals on the marker, since a model event can
@@ -493,6 +548,7 @@ export function applyStreamParts(
     ? resumeAfterCompaction(messages, observedTurn)
     : messages;
   let out = base;
+  let sameStructure = out === messages;
   for (const part of parts) {
     if (!part.text) continue;
     const role = part.kind === "thinking" ? "thinking" : "assistant";
@@ -500,6 +556,7 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
+      if (out[i].role === AGENT_STATUS_ROLE) continue;
       if (out[i].live && out[i].observedTurn === observedTurn) {
         if (out[i].role === role) {
           target = i;
@@ -512,10 +569,18 @@ export function applyStreamParts(
     if (target >= 0) {
       if (out === messages) out = messages.slice();
       const last = out[target];
-      out[target] = { ...last, text: last.text + part.text };
+      const grown = { ...last, text: last.text + part.text };
+      if (role === "assistant") {
+        const before = replyFactsOf(last);
+        const after = before === (NON_BLANK | HAS_CONTENT) ? before : before | textFacts(last.text.slice(-1) + part.text);
+        if (before !== after) sameStructure = false;
+        replyFacts.set(grown, after);
+      }
+      out[target] = grown;
       continue;
     }
     const seq = out.length ? out[out.length - 1].seq + 1 : 1;
+    sameStructure = false;
     if (out === messages) out = messages.slice();
     out.push({
       seq,
@@ -531,6 +596,7 @@ export function applyStreamParts(
     const prefix = toolPrefixes.get(base);
     if (prefix) toolPrefixes.set(out, prefix);
   }
+  if (sameStructure && out !== messages) textGrowthBase.set(out, historyBeforeTextGrowth(messages));
   return out;
 }
 
@@ -549,11 +615,32 @@ export function applyPendingStream(
   );
 }
 
+/** Preserve the difference between an interrupted call and an empty receipt.
+ * A real receipt or an independent background report still takes precedence. */
+export function interruptOpenTools(messages: Message[], observedTurn?: number): Message[] {
+  const start = turnStartIndex(messages, observedTurn);
+  let rows = messages;
+  for (let i = start; i < messages.length; i++) {
+    const row = messages[i];
+    if (row.role !== "tool" || row.result !== undefined || row.toolInterrupted) continue;
+    // Legacy tools without ids can only be inferred open at the tail.
+    if (!row.toolCallId && i + 1 < messages.length) continue;
+    if (rows === messages) rows = messages.slice();
+    rows[i] = { ...row, toolInterrupted: true };
+  }
+  return rows;
+}
+
 /** Clear the live flag on every row; identity-preserving when nothing is
  * live. Rows stop growing once their segment is over (tool start, turn end). */
 export function settleLiveRows(messages: Message[]): Message[] {
-  if (!messages.some((m) => m.live)) return messages;
-  return messages.map((m) => (m.live ? { ...m, live: false } : m));
+  let out = messages;
+  for (let i = toolPrefixes.get(messages)?.settled ?? 0; i < messages.length; i++) {
+    if (!messages[i].live) continue;
+    if (out === messages) out = messages.slice();
+    out[i] = { ...messages[i], live: false };
+  }
+  return out;
 }
 
 export function bufferStreamPart(
@@ -612,7 +699,7 @@ export function applyHistoryReceipts(rows: Message[], receipts: SessionState["hi
   return rows.map(row => {
     const receipt = row.role === "tool" && row.toolCallId && receipts.get(row.toolCallId);
     if (!receipt) return row;
-    return { ...row, result: receipt.result, ...(receipt.todos && { todos: receipt.todos }) };
+    return { ...row, result: receipt.result, receiptOrder: receipt.receiptOrder, ...(receipt.todos && { todos: receipt.todos }) };
   });
 }
 
@@ -623,6 +710,27 @@ function publishInteractions(prev: SessionState, messages: Message[]) {
   if (prev.observedTurn == null || !tail || (!tail.planReview && !tentativeReplies.has(tail))) {
     carryPendingInteractions(prev.messages, messages);
   }
+}
+
+// Historical receipt orders are transcript row numbers. Start live events
+// above that range so the first patch after opening a long transcript sorts
+// after its history, even though the engine seq restarts on every run.
+let liveReceiptOrder = 2 ** 32;
+export function nextReceiptOrder(): number {
+  return ++liveReceiptOrder;
+}
+
+function captureTaskTarget(row: Message, history: Message[], messages: Message[]) {
+  const control = taskControl(row);
+  if (!control?.id || row.claudeStopTarget || row.result != null) return;
+  // The batch is mutable. Give the graph's identity cache a stable snapshot.
+  const reports = claudeTaskReports([...history, ...messages]);
+  const matches = reports.byTaskId.get(control.id)?.filter(report =>
+    report.state === "active" && (!control.runId || report.runId === control.runId));
+  if (matches?.length !== 1) return;
+  const { id, runId, toolCallId, generation } = matches[0];
+  if (!toolCallId || reports.ambiguousCalls.has(toolCallId)) return;
+  row.claudeStopTarget = { taskId: id, runId, toolCallId, generation };
 }
 
 /** Flush and settle preceding stream chunks first, so even a single tool
@@ -646,26 +754,28 @@ export function appendToolMessages<T extends BySessionSlice>(
     const writable = () => {
       if (messages === prev.messages) messages = messages.slice();
     };
+    let liveRowsSettled = false;
     const prefix = toolPrefixes.get(messages);
     const settled = prefix?.settled ?? 0;
     const patches = tools.some((tool) => tool.patch)
       ? new ToolPatchIndex(tools, messages, prefix?.ordered ?? 0) : undefined;
-    // Settle and index in one pass, reusing the private copy made when a
-    // pending stream was drained. Starts alone need no lookup tables.
-    for (let i = patches?.start ?? settled; i < messages.length; i++) {
-      const message = messages[i];
-      if (i >= settled && message.live) {
-        if (message.role === "question" || message.role === "grant") interactionsIntact = false;
-        writable();
-        messages[i] = { ...message, live: false };
+    // A receipt for an existing call does not end the live text segment.
+    if (patches) {
+      for (let i = patches.start; i < messages.length; i++) {
+        patches.add(messages, messages[i], i);
       }
-      patches?.add(messages, message, i);
     }
     for (const tool of tools) {
       const { text, path, todos, args, patch, result, partialResult, toolCallId } = tool;
+      const receiptOrder = tool.receiptOrder ?? nextReceiptOrder();
       if (!patch) {
+        if (!liveRowsSettled) {
+          messages = settleLiveRows(messages);
+          liveRowsSettled = true;
+        }
         const message: Message = {
           role: "tool",
+          receiptOrder,
           ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
           text,
           path: path ?? null,
@@ -674,8 +784,10 @@ export function appendToolMessages<T extends BySessionSlice>(
           ...(toolCallId ? { toolCallId } : {}),
           ...(todos ? { todos } : {}),
           ...(args !== undefined ? { args } : {}),
-          ...(result !== undefined ? { result } : {}),
+          ...(result !== undefined ? { result: partialResult && result && typeof result === "object"
+            ? { ...(result as Record<string, unknown>), partialResult: true } : result } : {}),
         };
+        captureTaskTarget(message, prev.subagentHistory ?? [], messages);
         writable();
         patches?.add(messages, message, messages.length);
         messages.push(message);
@@ -686,7 +798,7 @@ export function appendToolMessages<T extends BySessionSlice>(
         // A late final receipt can belong to a row outside loaded history.
         if (toolCallId && prev.loading && prev.historyReadId != null && !partialResult && result !== undefined) {
           receipts ??= new Map(prev.historyReceipts);
-          receipts.set(toolCallId, tool);
+          receipts.set(toolCallId, { ...tool, receiptOrder });
           // A normal history read fetches at most 100 rows.
           if (receipts.size > 100) receipts.delete(receipts.keys().next().value!);
         }
@@ -696,12 +808,16 @@ export function appendToolMessages<T extends BySessionSlice>(
         const updated = applyToolPatch(messages[index], tool);
         if (updated === messages[index]) continue;
         writable();
+        if (result !== undefined) updated.receiptOrder = receiptOrder;
+        else if (args !== undefined && !taskControl(messages[index])?.id) {
+          captureTaskTarget(updated, prev.subagentHistory ?? [], messages);
+        }
         messages[index] = updated;
       }
     }
-    // The verified sequence prefix never extends beyond the settled rows.
+    // A patch can verify ordering without settling a live text segment.
     toolPrefixes.set(messages, {
-      settled: messages.length,
+      settled: liveRowsSettled ? messages.length : settled,
       ordered: patches ? (patches.ordered ? messages.length : 0) : prefix?.ordered ?? 0,
     });
     if (messages === prev.messages && !receipts) return s;

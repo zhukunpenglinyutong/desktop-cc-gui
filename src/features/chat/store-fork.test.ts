@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type SessionMeta } from "@/lib/ipc";
 import { pluginBus, resetPluginBusForTests, SESSION_ACTIVATED_TOPIC } from "@/features/plugins/runtime/events";
 import { useChatStore } from "./store";
-import { handleEngineEvents } from "./store/engine-events";
+import { handleEngineEvents, settledRuns } from "./store/engine-events";
 import { startPluginChatRun, interruptPluginChatRun } from "@/features/plugins/runtime/session-run-bridge";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
@@ -431,6 +431,30 @@ describe("插件续接原生会话", () => {
     expect(useChatStore.getState().streamingByKey[`new:${target.engine}:${WS}`]).toBe(true);
     await stop();
     expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([["retry-stop"], ["retry-stop"], ["retry-stop"]]);
+  });
+
+  it("停止拒绝后延迟到达的 done 正常完成插件轮次", async () => {
+    const scope = { engine: target.engine, workspacePath: WS };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "reject-then-done", sessionId: null });
+    await startPluginChatRun("reject-owner", { ...scope, prompt: "运行" });
+    vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+    await expect(interruptPluginChatRun("reject-owner", scope)).rejects.toThrow("run_stop_failed");
+    handleEngineEvents([{ engine: target.engine, runId: "reject-then-done", kind: "done", sessionId: null, seq: 1, data: {} }], engineDeps());
+    expect(settledRuns.get("reject-then-done")?.kind).toBe("done");
+  });
+
+  it("done 先于停止回执时，只在拒绝后作为正常完成处理且返回 false", async () => {
+    const scope = { engine: target.engine, workspacePath: WS };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "done-before-stop-ack", sessionId: null });
+    await startPluginChatRun("done-before-owner", { ...scope, prompt: "运行" });
+    const ack = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValue(ack.promise);
+    const stop = interruptPluginChatRun("done-before-owner", scope);
+    await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalled());
+    handleEngineEvents([{ engine: target.engine, runId: "done-before-stop-ack", kind: "done", sessionId: null, seq: 1, data: {} }], engineDeps());
+    ack.resolve(false);
+    await expect(stop).rejects.toThrow("run_stop_failed");
+    expect(settledRuns.get("done-before-stop-ack")?.kind).toBe("done");
   });
 
   it("停止已知会话期间不停止后发的用户轮次", async () => {

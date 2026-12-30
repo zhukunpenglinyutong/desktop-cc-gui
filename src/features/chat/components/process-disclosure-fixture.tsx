@@ -1,6 +1,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, vi } from "vitest";
+import { useBotStore } from "@/features/bots/bot-store";
 import i18n from "@/lib/i18n";
 import { ProcessDisclosure } from "./ProcessDisclosure";
 import type { ProcessItem } from "./timeline-rows";
@@ -33,6 +34,8 @@ let root: Root;
 let seenTools: Set<string>;
 
 beforeEach(async () => {
+  // Keep the language-change listener from opening a real IPC connection.
+  vi.spyOn(useBotStore.getState(), "refresh").mockResolvedValue(undefined);
   await i18n.changeLanguage("zh");
   container = document.createElement("div");
   document.body.appendChild(container);
@@ -43,6 +46,8 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await act(async () => root.unmount());
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   container.remove();
 });
 
