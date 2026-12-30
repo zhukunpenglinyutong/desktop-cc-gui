@@ -258,9 +258,13 @@ Open `/tests/browser/run-status-strip.html` with the Vite dev server running to
 check the actual chat status strip against seeded chat/git stores. The fixture
 shows one settled and one active delegated task; `后台任务完成` appends a hidden
 transcript status row, so the pill must move from 1/2 to 2/2 and the detail row
-must read 已完成 while streaming remains active. The page asserts that sequence
-itself and reports `PASS` or `FAIL` with the failed check; the buttons stay for
-manual replay. No model, IPC or saved conversation.
+must read 已完成 while streaming remains active. The page waits for the rendered
+counts, then switches to `紧凑浮层` (seven files, +233 −79, four completed agents).
+It checks that the panel floats above the unchanged composer, opening
+`package.json` shows its edit, Esc returns focus to the row then the tab, and
+a press outside dismisses the reopened panel. Look for `PASS` or the failed
+check in `FAIL`. Use the scenario buttons to replay manually and `切换明暗`
+to check both themes. No model, IPC or saved conversation.
 
 Run the deterministic timing, grapheme, Markdown and store regressions with:
 

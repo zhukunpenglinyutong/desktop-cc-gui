@@ -1,6 +1,13 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 
 export type AgentTaskStepState = "active" | "complete";
+export type AgentOutcome = "failed" | "timeout" | "stopped";
+
+interface JobState {
+  state: AgentTaskStepState;
+  outcome?: AgentOutcome;
+  durationMs?: number;
+}
 
 export type SubagentRef = {
   id: string;
@@ -129,36 +136,45 @@ export function resolveDispatch(
   return base === id ? undefined : dispatched.get(base);
 }
 
-const activeStates = new Set(["active", "in_progress", "pending", "queued", "running"]);
-const completeStates = new Set([
-  "aborted", "canceled", "cancelled", "complete", "completed", "done", "error", "errored",
-  "failed", "finished", "idle", "killed", "parked", "stopped", "succeeded", "success",
-  "timed_out", "timeout",
+const ACTIVE: JobState = { state: "active" };
+const COMPLETE: JobState = { state: "complete" };
+const FAILED: JobState = { state: "complete", outcome: "failed" };
+const TIMEOUT: JobState = { state: "complete", outcome: "timeout" };
+const STOPPED: JobState = { state: "complete", outcome: "stopped" };
+const statusWords = new Map<string, JobState>([
+  ["active", ACTIVE], ["in_progress", ACTIVE], ["pending", ACTIVE], ["queued", ACTIVE], ["running", ACTIVE],
+  ["complete", COMPLETE], ["completed", COMPLETE], ["done", COMPLETE], ["finished", COMPLETE],
+  ["idle", COMPLETE], ["parked", COMPLETE], ["succeeded", COMPLETE], ["success", COMPLETE],
+  ["error", FAILED], ["errored", FAILED], ["failed", FAILED],
+  ["timed_out", TIMEOUT], ["timeout", TIMEOUT],
+  ["aborted", STOPPED], ["canceled", STOPPED], ["cancelled", STOPPED],
+  ["killed", STOPPED], ["stopped", STOPPED],
 ]);
+
+function jobState(status: unknown): JobState | undefined {
+  return typeof status === "string" ? statusWords.get(status.trim().toLowerCase()) : undefined;
+}
 
 /** Engine status word → panel state. One table for both the panel and the
  *  hidden-delivery filter: a word this returns `undefined` for is never
  *  treated as settled by either side. */
 export function agentState(status: unknown): AgentTaskStepState | undefined {
-  if (typeof status !== "string") return undefined;
-  const word = status.trim().toLowerCase();
-  if (activeStates.has(word)) return "active";
-  if (completeStates.has(word)) return "complete";
+  return jobState(status)?.state;
 }
 
 /** Shared empty result: most rows carry no tool result, and the fold runs on
  *  every stream flush, so allocating a Map per row is pure churn. Callers only
  *  read it. */
-const NO_JOB_STATES: ReadonlyMap<string, AgentTaskStepState> = new Map();
+const NO_JOB_STATES: ReadonlyMap<string, JobState> = new Map();
 
 /** Job states from tool results and hidden status deliveries: `details.jobs`
  *  on a wait, `details.peers` on a roster, `details.progress` on a dispatch.
  *  Unknown states are ignored instead of being guessed terminal. */
-function jobStatesFromResult(result: unknown): ReadonlyMap<string, AgentTaskStepState> {
+function jobStatesFromResult(result: unknown): ReadonlyMap<string, JobState> {
   if (!result || typeof result !== "object") return NO_JOB_STATES;
-  const states = new Map<string, AgentTaskStepState>();
   const details = (result as Record<string, unknown>).details;
   if (!details || typeof details !== "object") return NO_JOB_STATES;
+  const states = new Map<string, JobState>();
   const buckets = ["jobs", "peers", "progress"].map((key) =>
     (details as Record<string, unknown>)[key],
   );
@@ -168,8 +184,11 @@ function jobStatesFromResult(result: unknown): ReadonlyMap<string, AgentTaskStep
       if (!entry || typeof entry !== "object") continue;
       const row = entry as Record<string, unknown>;
       const id = argText(row.id) ?? argText(row.agentId) ?? argText(row.jobId);
-      const state = agentState(row.status);
-      if (id && state) states.set(id, state);
+      const job = jobState(row.status);
+      if (!id || !job) continue;
+      // A message's duration is the whole turn. Only trust the matched job.
+      const ms = row.durationMs;
+      states.set(id, typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? { ...job, durationMs: ms } : job);
     }
   }
   return states;
@@ -207,7 +226,7 @@ interface ToolRowFacts {
   refs?: (SubagentRef | undefined)[];
   waitIds?: string[];
   argsKey?: string;
-  jobStates?: ReadonlyMap<string, AgentTaskStepState>;
+  jobStates?: ReadonlyMap<string, JobState>;
   roster?: boolean;
   progress?: Map<SubagentRef, string>;
 }
@@ -258,7 +277,8 @@ type DispatchIndex = ReturnType<typeof indexDispatches>;
 
 /** Scoped to one fold. Only immutable row facts are cached across folds. */
 class AgentRuns {
-  readonly states = new Map<string, AgentTaskStepState>();
+  readonly states = new Map<string, JobState>();
+  readonly previous = new Map<string, JobState>();
   readonly observed = new Set<string>();
   readonly lastRestart = new Map<string, number>();
   readonly dispatched = new Map<string, SubagentRef>();
@@ -270,7 +290,11 @@ class AgentRuns {
     // A fresh dispatch may reuse a settled name. A historical row that
     // already has a result must not reset the verdict it re-reads.
     for (const ref of refs) {
-      if (!ref || this.states.get(ref.id) !== "complete" || !this.observed.has(ref.id)) continue;
+      if (!ref) continue;
+      const last = this.states.get(ref.id);
+      if (last?.state !== "complete" || !this.observed.has(ref.id)) continue;
+      // The fold keeps the first and latest generation of a reused name.
+      if (!this.previous.has(ref.id)) this.previous.set(ref.id, last);
       this.states.delete(ref.id);
       this.observed.delete(ref.id);
       this.lastRestart.set(ref.id, at);
@@ -287,9 +311,9 @@ class AgentRuns {
       ? (facts.roster ??= isCompleteJobsRoster(message))
       : isCompleteJobsRoster(message);
     if (roster) {
-      for (const [id, state] of this.states) {
-        if (state === "active" && !snapshot.has(id)) {
-          this.states.set(id, "complete");
+      for (const [id, job] of this.states) {
+        if (job.state === "active" && !snapshot.has(id)) {
+          this.states.set(id, COMPLETE);
           this.observed.add(id);
         }
       }
@@ -328,7 +352,7 @@ class AgentRuns {
     if (current) {
       for (const ref of refs) {
         const id = this.runtimeIds.get(ref) ?? ref.id;
-        if (!this.states.has(id)) this.states.set(id, "active");
+        if (!this.states.has(id)) this.states.set(id, ACTIVE);
       }
     }
     this.inferWaitAliases(waitIds, index);

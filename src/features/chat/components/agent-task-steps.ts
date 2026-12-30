@@ -1,6 +1,6 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { editedFileRows } from "../edit-results";
-import { collectAgentRuns, resolveDispatch, type AgentTaskStepState, type SubagentRef } from "./agent-runs";
+import { editedFileRows, resultFailed } from "../edit-results";
+import { collectAgentRuns, resolveDispatch, type AgentOutcome, type AgentTaskStepState, type SubagentRef } from "./agent-runs";
 
 export {
   agentState,
@@ -17,6 +17,10 @@ export interface AgentTaskStep {
   key: string;
   label: string;
   state: AgentTaskStepState;
+  /** Explicit job metadata. A failed or stopped job is still settled. */
+  agentId?: string;
+  outcome?: AgentOutcome;
+  durationMs?: number;
   /** Subagent type / role, e.g. "code-reviewer", "planner" */
   subagentType?: string;
   /** Detailed description or prompt preview */
@@ -215,21 +219,25 @@ function namedStep(
 
   const source = runs.runtimeDispatches.get(runtimeId) ?? resolveDispatch(ref.id, runs.dispatched);
   const previousRun = restartAt !== undefined && index < restartAt;
+  const job = (previousRun ? runs.previous : runs.states).get(runtimeId);
   const reported = runs.observed.has(runtimeId);
   const pending = !previousRun && isCurrentTurn && !reported;
   let state = row.state;
   if (previousRun || row.turnEnded) {
     state = "complete";
   } else if (reported) {
-    state = runs.states.get(runtimeId) ?? state;
-  } else if (!hasLaterAssistant && runs.states.get(runtimeId) === "active") {
+    state = job?.state ?? state;
+  } else if (!hasLaterAssistant && job?.state === "active") {
     // A dispatch with no later reply may still be running after the turn.
     state = "active";
   }
   return {
     key: `${message.seq}:${runtimeId}`,
     label: ref.label && ref.label !== ref.id ? ref.label : runtimeId,
+    agentId: runtimeId,
     state,
+    outcome: job?.outcome,
+    durationMs: job?.state === state ? job.durationMs : undefined,
     ...(pending ? { pending } : {}),
     subagentType: ref.agent ?? source?.agent ?? info.subagentType ?? toolHead(message.text),
     detail: ref.detail ?? source?.detail ?? info.detail,
@@ -282,6 +290,7 @@ export function deriveAgentTaskSteps(
         key: String(message.seq),
         label: info.label,
         state: settledTurn ? "complete" : state,
+        outcome: resultFailed(message.result) ? "failed" : undefined,
         subagentType: info.subagentType,
         detail: info.detail,
       });

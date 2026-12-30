@@ -117,5 +117,7 @@ export function useRunSummary(sessionKey: string, engine: string, workspacePath:
     () => collectFileStats(files, sessionStats, gitStatus),
     [files, sessionStats, gitStatus],
   );
-  return { streaming, steps, todos, files, perFile, total };
+  return { streaming, steps, todos, files, perFile, total, messages, workspacePath };
 }
+
+export type RunSummary = ReturnType<typeof useRunSummary>;
