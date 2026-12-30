@@ -196,6 +196,31 @@ describe("SettingsShell search", () => {
     expect(row!.className).toContain("ring-border-focus-ring");
   });
 
+  it("cancels a pending reveal when a plain page selection supersedes it", async () => {
+    await render();
+    await typeQuery("宠物");
+    await click(railButton(i18n.t("settings.petCharacter"), i18n.t("settings.pet"))!);
+    await typeQuery("");
+    await click(railButton("演示页")!);
+    await paintLatePage();
+    expect(anchoredRow("petCharacter")!.className).not.toContain("ring-border-focus-ring");
+  });
+
+  it("restarts the flash when the same search hit is chosen again", async () => {
+    vi.useFakeTimers();
+    await render();
+    await paintLatePage();
+    await typeQuery("宠物");
+    const hit = railButton(i18n.t("settings.petCharacter"), i18n.t("settings.pet"))!;
+    await click(hit);
+    await act(async () => { vi.advanceTimersByTime(600); });
+    await click(hit);
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(anchoredRow("petCharacter")!.className).toContain("ring-border-focus-ring");
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(anchoredRow("petCharacter")!.className).not.toContain("ring-border-focus-ring");
+  });
+
   it("drops the reveal ring after the flash window", async () => {
     vi.useFakeTimers();
     await render();

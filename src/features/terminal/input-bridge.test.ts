@@ -209,4 +209,19 @@ describe("attachInputBridge", () => {
       ctx.element.remove();
     }
   });
+
+  it("treats a repeated keypress as fresh input rather than an echo of the first key", () => {
+    const ctx = setup();
+    try {
+      for (const code of [97, 97, 97]) {
+        ctx.textarea.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true }));
+        ctx.textarea.dispatchEvent(new KeyboardEvent("keypress", { bubbles: true, charCode: code }));
+        ctx.emit("a");
+        ctx.type("a");
+      }
+      expect(ctx.sent).toEqual(["a", "a", "a"]);
+    } finally {
+      ctx.dispose();
+    }
+  });
 });

@@ -5,7 +5,7 @@ import { selectActiveMonitorStatuses } from "../active-monitor";
 import i18n from "@/lib/i18n";
 import { turnPerformance } from "../components/turn-performance";
 import type { ChatStore } from "./types";
-import { EMPTY_SESSION, runRouting } from "./stream";
+import { EMPTY_SESSION, runRouting, stoppingRuns } from "./stream";
 import * as notifications from "@/lib/notifications";
 
 vi.mock("@/lib/notifications", () => ({
@@ -953,6 +953,60 @@ describe("engine-events notifications", () => {
     );
     expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, "401 Unauthorized");
     expect(notifications.notifyInterrupted).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["CCGUI_OPENCODE_RECEIPT_LOST: timeout", "chat.opencodeReceiptLost"],
+    ["CCGUI_OPENCODE_STOP_UNCONFIRMED", "chat.opencodeStopUnconfirmed"],
+  ] as const)("shows the OpenCode delivery outcome for %s", (data, key) => {
+    const { state, deps } = createDeps();
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error", data,
+    }], deps);
+    const message = i18n.t(key, { detail: "timeout" });
+    expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message, deliveryUncertain: true });
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["CCGUI_CODEX_PROVIDER_CHECK_FAILED", false, "Codex"],
+    ["CCGUI_CODEX_PROVIDER_MISSING:custom", false, "custom"],
+    ['CCGUI_CODEX_PROVIDER_CONFLICT:{"requiredProvider":"custom","providerId":"channel-12","modelProvider":"relay"}', true, "custom"],
+  ] as const)("localizes the Codex provider error and parks further messages for %s", (data, canFork, detail) => {
+    const { state, deps } = createDeps();
+    state.bySession[KEY].queue = [{ id: "next", text: "later", images: [], queuedAt: 1 }];
+    handleEngineEvents([{
+      runId: "r-1", sessionId: "s-1", engine: "codex", seq: 2, kind: "error", data,
+    }], deps);
+    const session = state.bySession[KEY];
+    expect(session.error).toContain(detail);
+    expect(session.error).not.toContain("CCGUI_CODEX");
+    expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, session.error);
+    expect(session.codexProviderConflict?.channel).toEqual(canFork
+      ? { providerId: "channel-12", modelProvider: "relay" } : undefined);
+    expect(session.queue.map(item => item.id)).toEqual(["next"]);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+  });
+
+  it("preserves the unconfirmed OpenCode stop during IPC without changing a newer send", () => {
+    const { state, deps } = createDeps(true);
+    const session = state.bySession[KEY];
+    const event = {
+      runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error" as const,
+      data: "CCGUI_OPENCODE_STOP_UNCONFIRMED",
+    };
+    stoppingRuns.add("r-1");
+    try {
+      session.streaming = false;
+      handleEngineEvents([event], deps);
+      expect(state.bySession[KEY].error).toBe(i18n.t("chat.opencodeStopUnconfirmed"));
+      state.bySession[KEY] = { ...session, streaming: true, interrupted: false, error: null };
+      handleEngineEvents([event], deps);
+      expect(state.bySession[KEY]).toMatchObject({ streaming: true, error: null });
+      expect(deps.drainQueue).not.toHaveBeenCalled();
+    } finally {
+      stoppingRuns.delete("r-1");
+    }
   });
 
   it("settles and localizes a failed OpenCode permission reply, preserving the cause", () => {

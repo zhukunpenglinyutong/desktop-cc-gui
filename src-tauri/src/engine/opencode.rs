@@ -25,11 +25,11 @@ pub(crate) fn normalize_usage(tokens: &serde_json::Value) -> serde_json::Value {
     let mut usage = Map::new();
     let mut total = 0;
     for (name, raw) in [
-        ("input_tokens", &tokens["input"]),
-        ("output_tokens", &tokens["output"]),
-        ("reasoning_tokens", &tokens["reasoning"]),
-        ("cache_read_input_tokens", &tokens["cache"]["read"]),
-        ("cache_creation_input_tokens", &tokens["cache"]["write"]),
+        ("input_tokens", tokens.get("input").unwrap_or(&tokens["input_tokens"])),
+        ("output_tokens", tokens.get("output").unwrap_or(&tokens["output_tokens"])),
+        ("reasoning_tokens", tokens.get("reasoning").unwrap_or(&tokens["reasoning_tokens"])),
+        ("cache_read_input_tokens", tokens["cache"].get("read").unwrap_or(&tokens["cache_read_input_tokens"])),
+        ("cache_creation_input_tokens", tokens["cache"].get("write").unwrap_or(&tokens["cache_creation_input_tokens"])),
     ] {
         if let Some(n) = count(raw) {
             usage.insert(name.into(), Value::from(n));

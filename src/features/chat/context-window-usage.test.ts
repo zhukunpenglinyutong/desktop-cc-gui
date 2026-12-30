@@ -1,24 +1,15 @@
+import { historyIpc } from "./chat-ipc-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { handleEngineEvents } from "./store/engine-events";
+import { EMPTY_SESSION } from "./store/stream";
 import { ASSUMED_CONTEXT_WINDOW, parseUsage } from "./usage";
 import { turnPerformance } from "./components/turn-performance";
 import { usageBreakdown } from "./components/usage-breakdown";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
+vi.mock("@/lib/ipc", () => ({ ipc: historyIpc() }));
 const WS = "/tmp/ws";
 const KEY = "claude/sess-1";
 /** A turn that reported the model's real window. */
@@ -35,32 +26,17 @@ function contextMax(key = KEY): number {
   );
 }
 
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
-
 function ev(runId: string, kind: "usage" | "done", seq: number, data: unknown) {
   return { runId, sessionId: "sess-1", engine: "claude", seq, kind, data };
 }
 
 describe("the context gauge holds its scale when a usage snapshot omits the window", () => {
   beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
     const tab = { engine: "claude", sessionId: "sess-1", workspacePath: WS };
-    useChatStore.setState({
+    resetTurn({
       openTabs: [tab],
       active: tab,
       activeEngine: "claude",
-      unseen: {},
-      streamingByKey: {},
       bySession: { [KEY]: { ...EMPTY_SESSION, usage: { ...WITH_WINDOW } } },
     });
   });

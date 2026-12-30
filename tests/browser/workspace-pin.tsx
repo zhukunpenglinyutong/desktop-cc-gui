@@ -27,8 +27,6 @@ useChatStore.setState({
 function Fixture() {
   const sidebar = useChatSidebar({
     sessionById: new Map(),
-    threadStreaming: [],
-    threadRetrying: [],
     collapseSidebarOnMobile: () => {},
     composerInputRef: { current: null },
     setDialog: () => {},

@@ -126,6 +126,35 @@ describe("clipboard utilities", () => {
   });
 
   describe("installClipboardPolyfill", () => {
+    it("installs only the missing writer without replacing the native reader", async () => {
+      const readText = vi.fn().mockResolvedValue("original");
+      const clipboard = { readText };
+      Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+      document.execCommand = vi.fn(() => true);
+      installClipboardPolyfill();
+      expect(navigator.clipboard).toBe(clipboard);
+      expect(navigator.clipboard.readText).toBe(readText);
+      await navigator.clipboard.writeText("中文🌍");
+      expect(document.execCommand).toHaveBeenCalledWith("copy");
+    });
+
+    it("leaves a frozen clipboard intact and falls back when a writer cannot be installed", async () => {
+      const clipboard = Object.freeze({ readText: vi.fn() });
+      Object.defineProperty(navigator, "clipboard", { value: clipboard, configurable: true });
+      document.execCommand = vi.fn(() => false);
+      expect(installClipboardPolyfill).not.toThrow();
+      expect(navigator.clipboard).toBe(clipboard);
+      expect(await copyText("fallback")).toBe(false);
+    });
+
+    it("preserves a platform writer on repeated installation", () => {
+      const writeText = vi.fn();
+      Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+      installClipboardPolyfill();
+      installClipboardPolyfill();
+      expect(navigator.clipboard.writeText).toBe(writeText);
+    });
+
     it("polyfills navigator.clipboard when undefined", async () => {
       Object.defineProperty(navigator, "clipboard", {
         value: undefined,

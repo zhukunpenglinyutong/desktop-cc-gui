@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Save from "lucide-react/dist/esm/icons/save";
 import { Button } from "@/components/base/buttons/button";
@@ -9,12 +9,92 @@ import {
   SettingsRow,
   SettingsSectionLabel,
 } from "@/components/application/settings/settings-rows";
-import { ipc, type AppSettings } from "@/lib/ipc";
+import type { AppSettings } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
+import { readEditorSettings } from "./settings-write";
+import { saveAccessSettings, useAccessTask } from "./useWebAccessTask";
 
 /** Shown as the draft when no proxy URL has been configured yet. */
 export const DEFAULT_PROXY_URL = "http://127.0.0.1:7890";
 
-type ProxyPatch = Pick<AppSettings, "systemProxyEnabled" | "systemProxyUrl">;
+function useProxySettings() {
+  const { busy: saving, error, setError, run, mounted } = useAccessTask();
+  const revision = useRef(0);
+  const { t } = useTranslation();
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [enabledDraft, setEnabledDraft] = useState(false);
+  const [urlDraft, setUrlDraft] = useState(DEFAULT_PROXY_URL);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void readEditorSettings()
+      .then((s) => {
+        if (cancelled) return;
+        setSettings(s);
+        setEnabledDraft(s.systemProxyEnabled ?? false);
+        if (revision.current === 0) setUrlDraft(s.systemProxyUrl ?? DEFAULT_PROXY_URL);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errorText(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [setError]);
+
+  // Success notice auto-dismisses; errors stay until the next edit.
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const persistedEnabled = settings?.systemProxyEnabled ?? false;
+  const persistedUrl = settings?.systemProxyUrl ?? DEFAULT_PROXY_URL;
+
+  function persist(enabled: boolean, successMessage: string) {
+    if (saving || !settings) return;
+    const url = urlDraft.trim();
+    if (enabled && !url) {
+      setError(t("settings.proxyRequired"));
+      return;
+    }
+    void run(async () => {
+      const id = revision.current;
+      setEnabledDraft(enabled);
+      setNotice(null);
+      try {
+        const patch = { systemProxyEnabled: enabled, systemProxyUrl: url || null };
+        const next = await saveAccessSettings(patch);
+        if (!next || !mounted.current) return;
+        setSettings(next);
+        if (id === revision.current) setNotice(successMessage);
+      } catch (reason) {
+        if (mounted.current) {
+          setEnabledDraft(persistedEnabled);
+          if (id === revision.current) setUrlDraft(persistedUrl);
+        }
+        throw reason;
+      }
+    });
+  }
+
+  function onUrlChange(value: string) {
+    revision.current++;
+    setUrlDraft(value);
+    setNotice(null);
+    setError(null);
+  }
+
+  return {
+    settings, saving, error, notice, enabledDraft, urlDraft, onUrlChange,
+    dirty: persistedEnabled !== enabledDraft || persistedUrl !== urlDraft,
+    onSave: () => persist(enabledDraft, t("settings.proxySaved")),
+    onToggle: (enabled: boolean) =>
+      persist(enabled, enabled ? t("settings.proxyEnabledSuccess") : t("settings.proxyDisabledSuccess")),
+  };
+}
 
 /**
  * Network proxy page: master switch (persists immediately, applies to new
@@ -24,113 +104,9 @@ type ProxyPatch = Pick<AppSettings, "systemProxyEnabled" | "systemProxyUrl">;
  */
 export function ProxySection() {
   const { t } = useTranslation();
-  const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [enabledDraft, setEnabledDraft] = useState(false);
-  const [urlDraft, setUrlDraft] = useState(DEFAULT_PROXY_URL);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    ipc
-      .getAppSettings()
-      .then((s) => {
-        if (cancelled) return;
-        setSettings(s);
-        setEnabledDraft(s.systemProxyEnabled ?? false);
-        setUrlDraft(s.systemProxyUrl ?? DEFAULT_PROXY_URL);
-      })
-      .catch((e) => {
-        if (!cancelled) setError(String(e));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // Success notice auto-dismisses; errors stay until the next edit.
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 2600);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
-
-  // Read-modify-write onto a fresh read (same funnel as GeneralSection) so a
-  // whole-object persist never clobbers concurrent edits from other pages.
-  // Returns false on failure after rolling the drafts back to `rollback`.
-  const persist = useCallback(
-    async (
-      patch: ProxyPatch,
-      successMessage: string,
-      rollback: { enabled: boolean; url: string },
-    ) => {
-      setSaving(true);
-      setError(null);
-      setNotice(null);
-      try {
-        const latest = await ipc.getAppSettings();
-        const next = { ...latest, ...patch };
-        await ipc.updateAppSettings(next);
-        setSettings(next);
-        setNotice(successMessage);
-        return true;
-      } catch (e) {
-        setEnabledDraft(rollback.enabled);
-        setUrlDraft(rollback.url);
-        setError(String(e));
-        return false;
-      } finally {
-        setSaving(false);
-      }
-    },
-    [],
-  );
-
-  const persistedEnabled = settings?.systemProxyEnabled ?? false;
-  const persistedUrl = settings?.systemProxyUrl ?? DEFAULT_PROXY_URL;
-
-  // The switch applies immediately; the URL only rides along when it is valid.
-  const onToggle = (checked: boolean) => {
-    if (saving || !settings) return;
-    const trimmed = urlDraft.trim();
-    if (checked && !trimmed) {
-      setError(t("settings.proxyRequired"));
-      return;
-    }
-    setEnabledDraft(checked);
-    setError(null);
-    setNotice(null);
-    void persist(
-      { systemProxyEnabled: checked, systemProxyUrl: trimmed || null },
-      checked
-        ? t("settings.proxyEnabledSuccess")
-        : t("settings.proxyDisabledSuccess"),
-      { enabled: persistedEnabled, url: persistedUrl },
-    );
-  };
-
-  const onUrlChange = (value: string) => {
-    setUrlDraft(value);
-    setError(null);
-  };
-
-  const onSave = () => {
-    if (saving || !settings) return;
-    const trimmed = urlDraft.trim();
-    if (enabledDraft && !trimmed) {
-      setError(t("settings.proxyRequired"));
-      return;
-    }
-    void persist(
-      { systemProxyEnabled: enabledDraft, systemProxyUrl: trimmed || null },
-      t("settings.proxySaved"),
-      { enabled: persistedEnabled, url: persistedUrl },
-    );
-  };
-
-  const dirty =
-    persistedEnabled !== enabledDraft || persistedUrl !== urlDraft;
+  const {
+    settings, saving, error, notice, enabledDraft, urlDraft, dirty, onToggle, onSave, onUrlChange,
+  } = useProxySettings();
 
   return (
     <div className="flex w-full flex-col gap-6">

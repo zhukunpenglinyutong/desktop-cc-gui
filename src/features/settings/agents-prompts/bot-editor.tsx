@@ -4,7 +4,7 @@ import Eye from "lucide-react/dist/esm/icons/eye";
 import X from "lucide-react/dist/esm/icons/x";
 import Bot from "lucide-react/dist/esm/icons/bot";
 import { Button } from "@/components/base/buttons/button";
-import { ModalShell } from "@/components/dialogs";
+import { ConfirmDialog, ModalShell } from "@/components/dialogs";
 import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { cx } from "@/utils/cx";
@@ -103,79 +103,80 @@ function draftPatch(current: BotConfig) {
  *  not the store, is what the fields render — otherwise a store refresh would
  *  fight the caret. */
 function useBotEditorDraft(bot: BotConfig) {
-  const { t } = useTranslation();
-  const [draft, setDraft] = useState<BotConfig>(bot);
+  const { i18n } = useTranslation();
+  const [draft, setDraft] = useState(bot);
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
-  const timerRef = useRef<number | null>(null);
-  const pendingRef = useRef(false);
-  const draftRef = useRef(draft);
+  const writer = useRef({
+    latest: bot,
+    dirty: false,
+    active: true,
+    timer: 0,
+    writing: null as Promise<boolean> | null,
+  });
 
-  // The unmount flusher reads the latest draft; sync the snapshot in an effect
-  // so render stays pure (React may replay it).
-  useEffect(() => {
-    draftRef.current = draft;
-  }, [draft]);
+  // One writer per editor. Concurrent close/timer callers await the same
+  // operation and only a newer draft can cause another write.
+  const flush = useCallback(async function writeLatest(): Promise<boolean> {
+    const state = writer.current;
+    window.clearTimeout(state.timer);
+    if (state.writing) return state.writing;
+    if (!state.dirty) return true;
+    const current = state.latest;
+    if (state.active) setSave({ kind: "saving" });
+    const pending = useBotStore.getState().update(current.id, draftPatch(current))
+      .then((updated) => {
+        if (!updated) throw new Error(i18n.t("settings.botSaveMissing"));
+        if (current !== state.latest) return true;
+        state.dirty = false;
+        // Adopt normalized fields only for the exact draft the backend saw.
+        state.latest = {
+          ...current,
+          slug: updated.slug,
+          avatar: updated.avatar,
+          updatedAt: updated.updatedAt,
+        };
+        if (state.active) {
+          setDraft(state.latest);
+          setSave({ kind: "saved", at: Date.now() });
+        }
+        return true;
+      })
+      .catch((error: unknown) => {
+        if (state.active && current === state.latest) {
+          setSave({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+        }
+        return false;
+      })
+      .then((saved): boolean | Promise<boolean> => {
+        state.writing = null;
+        if (state.dirty && current !== state.latest) return writeLatest();
+        return saved;
+      });
+    state.writing = pending;
+    return pending;
+  }, [i18n]);
 
   const applyLocal = useCallback((patch: Partial<BotConfig>) => {
-    setDraft((current) => ({ ...current, ...patch }));
-    pendingRef.current = true;
-  }, []);
+    const state = writer.current;
+    state.latest = { ...state.latest, ...patch };
+    state.dirty = true;
+    setDraft(state.latest);
+    setSave({ kind: "saving" });
+    window.clearTimeout(state.timer);
+    state.timer = window.setTimeout(() => void flush(), AUTOSAVE_MS);
+  }, [flush]);
 
   useEffect(() => {
-    if (!pendingRef.current) return;
-    setSave({ kind: "saving" });
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => {
-      pendingRef.current = false;
-      void useBotStore
-        .getState()
-        .update(draft.id, draftPatch(draft))
-        .then((updated) => {
-          if (!updated) {
-            setSave({ kind: "error", message: t("settings.botSaveMissing") });
-            return;
-          }
-          // The backend may normalize what we sent (slug uniqueness, an
-          // emoji avatar with no glyph): adopt its answer for those fields
-          // without touching what the user is typing.
-          setDraft((current) => ({
-            ...current,
-            slug: updated.slug,
-            avatar: updated.avatar,
-            updatedAt: updated.updatedAt,
-          }));
-          setSave({ kind: "saved", at: Date.now() });
-        })
-        .catch((error: unknown) => {
-          setSave({
-            kind: "error",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        });
-    }, AUTOSAVE_MS);
+    const state = writer.current;
+    state.active = true;
     return () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      state.active = false;
+      void flush();
     };
-  }, [draft, t]);
+  }, [flush]);
 
-  // Leaving the editor with unsaved keystrokes would drop them: flush now.
-  useEffect(
-    () => () => {
-      if (!pendingRef.current) return;
-      const current = draftRef.current;
-      void useBotStore.getState().update(current.id, draftPatch(current)).catch(() => {});
-    },
-    [],
-  );
-
-  /** Claim the dirty flag: true means the caller still has an unsaved edit. */
-  const consumePending = useCallback(() => {
-    const wasPending = pendingRef.current;
-    pendingRef.current = false;
-    return wasPending;
-  }, []);
-
-  return { draft, save, applyLocal, consumePending };
+  const discard = () => { writer.current.dirty = false; };
+  return { draft, save, applyLocal, flush, discard, dirty: () => writer.current.dirty };
 }
 
 /** Autosave status line (saving / saved at hh:mm / error). */
@@ -315,19 +316,8 @@ function BotIdentityPanel({
   );
 }
 
-export function BotEditor({
-  bot,
-  onBack,
-}: {
-  bot: BotConfig;
-  /** Close the dialog. `saved` tells the list whether to mention the write. */
-  onBack: (saved: boolean) => void;
-}) {
+function EditorTabs({ tab, setTab }: { tab: TabId; setTab: (tab: TabId) => void }) {
   const { t } = useTranslation();
-  const { draft, save, applyLocal, consumePending } = useBotEditorDraft(bot);
-  const [tab, setTab] = useState<TabId>("soul");
-  const [previewOpen, setPreviewOpen] = useState(false);
-
   const tabs: Array<{ id: TabId; label: string; planned?: boolean }> = useMemo(() => {
     const all: Array<{ id: TabId; label: string; planned?: boolean }> = [
       { id: "soul", label: t("settings.botTabSoul") },
@@ -341,9 +331,155 @@ export function BotEditor({
     ];
     return SHOW_PLANNED_TABS ? all : all.filter((entry) => !entry.planned);
   }, [t]);
-  const engines = useChatStore((s) => s.engines);
+  return (
+    <div
+      role="tablist"
+      className="scrollbar-none flex shrink-0 items-center gap-1 overflow-x-auto border-b border-separator-border px-4 py-2"
+    >
+      {tabs.map((entry) => (
+        <button
+          key={entry.id}
+          id={`bot-tab-${entry.id}`}
+          role="tab"
+          type="button"
+          aria-selected={tab === entry.id}
+          aria-controls={`bot-tabpanel-${entry.id}`}
+          onClick={() => setTab(entry.id)}
+          className={cx(
+            "flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-body-2-regular",
+            "outline-none transition-colors focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+            tab === entry.id
+              ? "bg-background-tertiary-default text-text-primary"
+              : "text-text-tertiary hover:text-text-primary",
+          )}
+        >
+          {entry.label}
+          {entry.planned && (
+            <span className="text-caption-1-regular text-text-quaternary">
+              {t("settings.botComingSoon")}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+}
 
-  const close = () => onBack(consumePending());
+function EditorContent({ draft, applyLocal, tab }: {
+  draft: BotConfig;
+  applyLocal: (patch: Partial<BotConfig>) => void;
+  tab: TabId;
+}) {
+  const { t } = useTranslation();
+  const engines = useChatStore((s) => s.engines);
+  return (
+    <div
+      id={`bot-tabpanel-${tab}`}
+      role="tabpanel"
+      aria-labelledby={`bot-tab-${tab}`}
+      className="scrollbar-none min-h-0 flex-1 overflow-y-auto px-4 py-5"
+    >
+      <div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
+        {(tab === "soul" || tab === "rules") && (
+          <ProseSection
+            kind={tab === "soul" ? "soul" : "instructions"}
+            bot={draft}
+            onChange={(patch) => applyLocal(patch)}
+          />
+        )}
+        {tab === "capabilities" && (
+          <CapabilitiesSection
+            bot={draft}
+            onChange={(patch) => applyLocal(patch)}
+          />
+        )}
+        {tab === "memory" && (
+          <MemorySection
+            bot={draft}
+            engines={engines}
+            onChange={(patch) => applyLocal(patch)}
+          />
+        )}
+        {isPlannedTab(tab) && (
+          <PlannedSection tab={tab} avatar={draft.avatar} name={draft.name} />
+        )}
+        <div className="flex items-start gap-2 rounded-2lg border border-separator-border bg-background-secondary-default px-3 py-2.5 text-caption-1-regular text-text-tertiary">
+          <Bot className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+          <p>{t("settings.botEditorFooter")}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function EditorHeader({ draft, save, setPreviewOpen, close, discard }: {
+  draft: BotConfig;
+  save: SaveState;
+  setPreviewOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  close: () => void;
+  discard: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex shrink-0 items-center gap-3 border-b border-separator-border px-4 py-2.5">
+      <span className="flex min-w-0 items-center gap-2">
+        <BotAvatarView avatar={draft.avatar} seed={draft.id} size={22} />
+        <span className="truncate text-body-medium text-text-primary">{draft.name}</span>
+        <span className="shrink-0 rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-tertiary">
+          {draft.source === "builtin"
+            ? t("settings.botSourceBuiltIn")
+            : t("settings.botSourceCustom")}
+        </span>
+      </span>
+      <SaveIndicator save={save} />
+      {save.kind === "error" && (
+        <Button size="small" variant="secondary" onClick={discard}>
+          {t("git.discard")}
+        </Button>
+      )}
+      <Button
+        size="small"
+        variant="secondary"
+        leadingIcon={Eye}
+        onClick={() => setPreviewOpen((open) => !open)}
+      >
+        {t("settings.botPreviewToggle")}
+      </Button>
+      <button
+        type="button"
+        aria-label={t("common.close")}
+        title={t("common.close")}
+        onClick={close}
+        className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-background-tertiary-default text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
+      >
+        <X className="size-4" aria-hidden />
+      </button>
+    </div>
+  );
+}
+
+export function BotEditor({
+  bot,
+  onBack,
+}: {
+  bot: BotConfig;
+  /** Close the dialog. `saved` tells the list whether to mention the write. */
+  onBack: (saved: boolean) => void;
+}) {
+  const { t } = useTranslation();
+  const { draft, save, applyLocal, flush, discard, dirty } = useBotEditorDraft(bot);
+  const [tab, setTab] = useState<TabId>("soul");
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const closing = useRef(false);
+
+  const close = async () => {
+    if (closing.current) return;
+    closing.current = true;
+    const changed = dirty();
+    if (!changed || await flush()) onBack(changed);
+    else closing.current = false;
+  };
 
   return (
     <ModalShell
@@ -352,108 +488,21 @@ export function BotEditor({
       className="h-[min(780px,90vh)] w-[min(1180px,94vw)] overflow-hidden rounded-2xl p-0"
       dialogClassName="flex h-full min-h-0 flex-col"
     >
-      <div className="flex shrink-0 items-center gap-3 border-b border-separator-border px-4 py-2.5">
-        <span className="flex min-w-0 items-center gap-2">
-          <BotAvatarView avatar={draft.avatar} seed={draft.id} size={22} />
-          <span className="truncate text-body-medium text-text-primary">{draft.name}</span>
-          <span className="shrink-0 rounded-md bg-background-tertiary-default px-1.5 py-0.5 text-caption-1-regular text-text-tertiary">
-            {draft.source === "builtin"
-              ? t("settings.botSourceBuiltIn")
-              : t("settings.botSourceCustom")}
-          </span>
-        </span>
-        <SaveIndicator save={save} />
-        <Button
-          size="small"
-          variant="secondary"
-          leadingIcon={Eye}
-          onClick={() => setPreviewOpen((open) => !open)}
-        >
-          {t("settings.botPreviewToggle")}
-        </Button>
-        <button
-          type="button"
-          aria-label={t("common.close")}
-          title={t("common.close")}
-          onClick={close}
-          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-background-tertiary-default text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary"
-        >
-          <X className="size-4" aria-hidden />
-        </button>
-      </div>
+      <EditorHeader
+        draft={draft}
+        save={save}
+        setPreviewOpen={setPreviewOpen}
+        close={close}
+        discard={() => setConfirmDiscard(true)}
+      />
 
       <div className="relative flex min-h-0 flex-1">
         <BotIdentityPanel bot={draft} onChange={applyLocal} />
 
         {/* 分区内容 */}
         <div className="flex min-w-0 flex-1 flex-col">
-          <div
-            role="tablist"
-            className="scrollbar-none flex shrink-0 items-center gap-1 overflow-x-auto border-b border-separator-border px-4 py-2"
-          >
-            {tabs.map((entry) => (
-              <button
-                key={entry.id}
-                id={`bot-tab-${entry.id}`}
-                role="tab"
-                type="button"
-                aria-selected={tab === entry.id}
-                aria-controls={`bot-tabpanel-${entry.id}`}
-                onClick={() => setTab(entry.id)}
-                className={cx(
-                  "flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-body-2-regular",
-                  "outline-none transition-colors focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-                  tab === entry.id
-                    ? "bg-background-tertiary-default text-text-primary"
-                    : "text-text-tertiary hover:text-text-primary",
-                )}
-              >
-                {entry.label}
-                {entry.planned && (
-                  <span className="text-caption-1-regular text-text-quaternary">
-                    {t("settings.botComingSoon")}
-                  </span>
-                )}
-              </button>
-            ))}
-          </div>
-
-          <div
-            id={`bot-tabpanel-${tab}`}
-            role="tabpanel"
-            aria-labelledby={`bot-tab-${tab}`}
-            className="scrollbar-none min-h-0 flex-1 overflow-y-auto px-4 py-5"
-          >
-            <div className="mx-auto flex w-full max-w-[680px] flex-col gap-4">
-              {(tab === "soul" || tab === "rules") && (
-                <ProseSection
-                  kind={tab === "soul" ? "soul" : "instructions"}
-                  bot={draft}
-                  onChange={(patch) => applyLocal(patch)}
-                />
-              )}
-              {tab === "capabilities" && (
-                <CapabilitiesSection
-                  bot={draft}
-                  onChange={(patch) => applyLocal(patch)}
-                />
-              )}
-              {tab === "memory" && (
-                <MemorySection
-                  bot={draft}
-                  engines={engines}
-                  onChange={(patch) => applyLocal(patch)}
-                />
-              )}
-              {isPlannedTab(tab) && (
-                <PlannedSection tab={tab} avatar={draft.avatar} name={draft.name} />
-              )}
-              <div className="flex items-start gap-2 rounded-2lg border border-separator-border bg-background-secondary-default px-3 py-2.5 text-caption-1-regular text-text-tertiary">
-                <Bot className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-                <p>{t("settings.botEditorFooter")}</p>
-              </div>
-            </div>
-          </div>
+          <EditorTabs tab={tab} setTab={setTab} />
+          <EditorContent tab={tab} draft={draft} applyLocal={applyLocal} />
         </div>
 
         {previewOpen && (
@@ -464,6 +513,18 @@ export function BotEditor({
           />
         )}
       </div>
+      {confirmDiscard && (
+        <ConfirmDialog
+          danger
+          message={t("git.discardConfirm", { path: draft.name || bot.name })}
+          confirmLabel={t("git.discard")}
+          onCancel={() => setConfirmDiscard(false)}
+          onConfirm={() => {
+            discard();
+            onBack(false);
+          }}
+        />
+      )}
     </ModalShell>
   );
 }

@@ -295,6 +295,43 @@ describe("InboxView", () => {
     expect(["queued", "running", "waiting_human"]).toContain(task.status);
   });
 
+  it("keeps the user's feedback and reports rejection if a run ended before submit", () => {
+    seedInbox({ waiting: true });
+    mount();
+    clickNotice("notice-waiting");
+    clickText("补充要求");
+    const field = container.querySelector<HTMLTextAreaElement>("#mission-inbox-feedback")!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(field, "追加检查");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      const state = useMissionStore.getState();
+      state.upsertRun({ ...state.runs["run-9"], endedAt: 2 });
+    });
+    clickText("反馈并重新处理");
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe("追加检查");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("run is not active");
+    expect(useMissionStore.getState().inbox[0].resolved).toBe(false);
+  });
+
+  it("does not offer actions or navigation for a task in a different flow", () => {
+    seedInbox({ waiting: true });
+    const state = useMissionStore.getState();
+    state.upsertRun({ ...state.runs["run-9"], flowId: "other" });
+    mount();
+    clickNotice("notice-waiting");
+    expect(container.textContent).not.toContain("确认并归档");
+    expect(container.textContent).not.toContain("在画布定位");
+  });
+
+  it("clears the active notice when that notice is removed", () => {
+    seedInbox({ waiting: true });
+    mount();
+    clickNotice("notice-waiting");
+    act(() => useMissionStore.getState().removeInbox("notice-waiting"));
+    expect(useMissionStore.getState().selectedInboxId).toBeNull();
+  });
+
   it("excludes a failed item instead of pretending it succeeded", () => {
     seedInbox({ failed: true });
     mount();

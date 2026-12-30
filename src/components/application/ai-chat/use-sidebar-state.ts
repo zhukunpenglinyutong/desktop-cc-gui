@@ -1,6 +1,7 @@
 "use client";
 
 import { useChatStore } from "@/features/chat/store";
+import { sessionsByKey } from "@/features/chat/store/session-utils";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { useCallback, useEffect, useState } from "react";
 import type { ThreadMenuState } from "@/components/application/ai-chat/thread-context-menu";
@@ -209,13 +210,14 @@ export function useThreadMenu(
   onCopyThreadId?: (id: string) => void,
 ) {
   const [threadMenu, setThreadMenu] = useState<ThreadMenuState | null>(null);
+  const catalog = useChatStore((state) => sessionsByKey(state.sessions));
   const openThreadMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, threadId: string) => {
       if (!onThreadAction && !onCopyThreadId) return;
       event.preventDefault();
-      setThreadMenu({ x: event.clientX, y: event.clientY, threadId });
+      setThreadMenu({ x: event.clientX, y: event.clientY, threadId, source: catalog.get(threadId) });
     },
-    [onThreadAction, onCopyThreadId],
+    [onThreadAction, onCopyThreadId, catalog],
   );
   const closeThreadMenu = useCallback(() => setThreadMenu(null), []);
   return { threadMenu, openThreadMenu, closeThreadMenu };

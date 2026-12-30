@@ -1,11 +1,13 @@
 //! Generic per-plugin document storage.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+mod documents;
+mod migration;
 
+pub(crate) use documents::write_text_at;
+use documents::{list_at, read_text_at, remove_with_version_at};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
 pub(crate) struct StorageRoots {
@@ -70,10 +72,6 @@ pub struct StoredText {
     pub version: String,
 }
 
-fn version_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
 pub(super) fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
     if value.is_empty()
         || value.contains('\\')
@@ -94,11 +92,16 @@ pub(super) fn safe_relative_path(value: &str) -> Result<PathBuf, String> {
         };
         let name = name.to_string_lossy();
         let stem = name.split('.').next().unwrap_or("");
-        let reserved = matches!(stem.to_ascii_uppercase().as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || stem.get(..3).is_some_and(|prefix| {
-                matches!(prefix.to_ascii_uppercase().as_str(), "COM" | "LPT")
-                    && stem.as_bytes().get(3).is_some_and(|digit| matches!(digit, b'1'..=b'9'))
-            });
+        let reserved = matches!(
+            stem.to_ascii_uppercase().as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+        ) || stem.get(..3).is_some_and(|prefix| {
+            matches!(prefix.to_ascii_uppercase().as_str(), "COM" | "LPT")
+                && stem
+                    .as_bytes()
+                    .get(3)
+                    .is_some_and(|digit| matches!(digit, b'1'..=b'9'))
+        });
         if name.ends_with('.') || name.ends_with(' ') || reserved {
             return Err(format!("unsafe relative path: {value:?}"));
         }
@@ -178,14 +181,24 @@ fn lock_migration_roots(
     old: &Path,
     new: &Path,
     id: &str,
-) -> Result<(super::file_lock::FileLock, Option<super::file_lock::FileLock>), String> {
+) -> Result<
+    (
+        super::file_lock::FileLock,
+        Option<super::file_lock::FileLock>,
+    ),
+    String,
+> {
     let mut first = document_lock_path(old, id)?;
     let mut second = document_lock_path(new, id)?;
     // Canonical parent paths collapse junction/symlink aliases; Windows
     // ordering must also collapse case aliases to prevent AB/BA deadlocks.
     let key = |path: &Path| {
         let path = path.to_string_lossy().into_owned();
-        if cfg!(windows) { path.to_lowercase() } else { path }
+        if cfg!(windows) {
+            path.to_lowercase()
+        } else {
+            path
+        }
     };
     let first_key = key(&first);
     let second_key = key(&second);
@@ -199,7 +212,6 @@ fn lock_migration_roots(
     let second = super::file_lock::exclusive(&second)?;
     Ok((first, Some(second)))
 }
-
 
 fn is_existing_base_writable(base: &Path) -> bool {
     if !base.is_dir() {
@@ -325,98 +337,10 @@ fn select_location_at_with_writer(
     }
     let _root_guards = lock_migration_roots(&old_base, &new_base, id)?;
 
-
-    if old_root.exists() {
-        scan_for_reparse_points(&old_root)?;
-    }
-    if new_root.exists() {
-        scan_for_reparse_points(&new_root)?;
-    }
-
-    let old_exists = old_root.exists();
-    let target_exists = new_root.exists();
-    let target_empty = target_exists && tree_is_empty(&new_root)?;
-    let target_identical = old_exists
-        && target_exists
-        && !target_empty
-        && trees_are_identical(&old_root, &new_root)?;
-    if target_exists && !target_empty && !target_identical {
-        return Err(format!(
-            "storage migration conflict: target {} contains a different document tree",
-            new_root.display()
-        ));
-    }
-
-    let transaction_id = uuid::Uuid::new_v4();
-    let old_hidden = sibling_transaction_path(&old_root, "old", transaction_id);
-    let target_saved = sibling_transaction_path(&new_root, "target", transaction_id);
-    let target_staged = sibling_transaction_path(&new_root, "stage", transaction_id);
-    let needs_install = old_exists && !target_identical;
-
-    if needs_install {
-        let target_parent = new_root
-            .parent()
-            .ok_or_else(|| format!("{} has no parent", new_root.display()))?;
-        fs::create_dir_all(target_parent)
-            .map_err(|e| format!("mkdir {}: {e}", target_parent.display()))?;
-        if let Err(error) = copy_tree(&old_root, &target_staged) {
-            remove_tree_if_exists(&target_staged);
-            return Err(error);
-        }
-    }
-
-    let mut old_is_hidden = false;
-    let mut target_is_saved = false;
-    let mut target_is_installed = false;
-    let migration_result = (|| {
-        if old_exists {
-            fs::rename(&old_root, &old_hidden)
-                .map_err(|e| format!("hide {}: {e}", old_root.display()))?;
-            old_is_hidden = true;
-        }
-        if needs_install {
-            if target_exists {
-                fs::rename(&new_root, &target_saved)
-                    .map_err(|e| format!("stage existing target {}: {e}", new_root.display()))?;
-                target_is_saved = true;
-            }
-            fs::rename(&target_staged, &new_root)
-                .map_err(|e| format!("install target {}: {e}", new_root.display()))?;
-            target_is_installed = true;
-        }
+    migration::migrate_tree(&old_root, &new_root, || {
         set_selection(&mut state, id, &selection, &new_base);
         write_state(state_path, &state)
-    })();
-
-    if let Err(error) = migration_result {
-        let mut rollback_errors = Vec::new();
-        if target_is_installed {
-            if let Err(rollback) = fs::rename(&new_root, &target_staged) {
-                rollback_errors.push(format!("remove installed target: {rollback}"));
-            }
-        }
-        if target_is_saved {
-            if let Err(rollback) = fs::rename(&target_saved, &new_root) {
-                rollback_errors.push(format!("restore target: {rollback}"));
-            }
-        }
-        if old_is_hidden {
-            if let Err(rollback) = fs::rename(&old_hidden, &old_root) {
-                rollback_errors.push(format!("restore old root: {rollback}"));
-            }
-        }
-        remove_tree_if_exists(&target_staged);
-        let rollback = if rollback_errors.is_empty() {
-            String::new()
-        } else {
-            format!("; rollback failed: {}", rollback_errors.join("; "))
-        };
-        return Err(format!("{error}{rollback}"));
-    }
-
-    remove_tree_if_exists(&old_hidden);
-    remove_tree_if_exists(&target_saved);
-    remove_tree_if_exists(&target_staged);
+    })?;
     resolved_location(selection.kind, new_root)
 }
 
@@ -497,103 +421,6 @@ fn roots_are_equivalent(old_base: &Path, new_base: &Path, id: &str) -> bool {
     }
 }
 
-fn sibling_transaction_path(root: &Path, label: &str, id: uuid::Uuid) -> PathBuf {
-    root.with_file_name(format!(
-        ".{}.ccgui-{label}-{id}",
-        root.file_name().and_then(|name| name.to_str()).unwrap_or("plugin")
-    ))
-}
-
-fn tree_is_empty(root: &Path) -> Result<bool, String> {
-    Ok(fs::read_dir(root)
-        .map_err(|e| format!("list {}: {e}", root.display()))?
-        .next()
-        .is_none())
-}
-
-fn trees_are_identical(left: &Path, right: &Path) -> Result<bool, String> {
-    let left_meta = fs::symlink_metadata(left).map_err(|e| format!("stat {}: {e}", left.display()))?;
-    let right_meta = fs::symlink_metadata(right).map_err(|e| format!("stat {}: {e}", right.display()))?;
-    if left_meta.is_dir() != right_meta.is_dir() || left_meta.is_file() != right_meta.is_file() {
-        return Ok(false);
-    }
-    if left_meta.is_file() {
-        if left_meta.len() != right_meta.len() {
-            return Ok(false);
-        }
-        return files_are_identical(left, right);
-    }
-    let mut left_entries = fs::read_dir(left)
-        .map_err(|e| format!("list {}: {e}", left.display()))?
-        .map(|entry| entry.map(|entry| entry.file_name()).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut right_entries = fs::read_dir(right)
-        .map_err(|e| format!("list {}: {e}", right.display()))?
-        .map(|entry| entry.map(|entry| entry.file_name()).map_err(|e| e.to_string()))
-        .collect::<Result<Vec<_>, _>>()?;
-    left_entries.sort();
-    right_entries.sort();
-    if left_entries != right_entries {
-        return Ok(false);
-    }
-    for name in left_entries {
-        if !trees_are_identical(&left.join(&name), &right.join(name))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn files_are_identical(left: &Path, right: &Path) -> Result<bool, String> {
-    let mut left = File::open(left).map_err(|e| e.to_string())?;
-    let mut right = File::open(right).map_err(|e| e.to_string())?;
-    let mut left_buffer = [0_u8; 8192];
-    let mut right_buffer = [0_u8; 8192];
-    loop {
-        let left_read = left.read(&mut left_buffer).map_err(|e| e.to_string())?;
-        let right_read = right.read(&mut right_buffer).map_err(|e| e.to_string())?;
-        if left_read != right_read || left_buffer[..left_read] != right_buffer[..right_read] {
-            return Ok(false);
-        }
-        if left_read == 0 {
-            return Ok(true);
-        }
-    }
-}
-
-fn copy_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    if is_reparse_point(source)? {
-        return Err(format!("refusing storage migration: {} is a reparse point", source.display()));
-    }
-    let metadata = fs::symlink_metadata(source).map_err(|e| format!("stat {}: {e}", source.display()))?;
-    if metadata.is_dir() {
-        fs::create_dir(destination).map_err(|e| format!("mkdir {}: {e}", destination.display()))?;
-        for entry in fs::read_dir(source).map_err(|e| format!("list {}: {e}", source.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-        return Ok(());
-    }
-    if !metadata.is_file() {
-        return Err(format!("refusing storage migration: unsupported file type at {}", source.display()));
-    }
-    fs::copy(source, destination)
-        .map(|_| ())
-        .map_err(|e| format!("copy {} to {}: {e}", source.display(), destination.display()))
-}
-
-fn remove_tree_if_exists(path: &Path) {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            let _ = fs::remove_dir_all(path);
-        }
-        Ok(_) => {
-            let _ = fs::remove_file(path);
-        }
-        Err(_) => {}
-    }
-}
-
 /// Windows marks junctions, symlinks and other mount points with the reparse
 /// attribute, and `FileType::is_symlink` alone does not catch junctions.
 fn is_reparse_point(path: &Path) -> Result<bool, String> {
@@ -637,7 +464,10 @@ pub(super) fn confine_to_root(root: &Path, target: &Path) -> Result<(), String> 
     for component in root.components() {
         cursor.push(component);
         if !matches!(component, Component::Prefix(_)) && is_reparse_point(&cursor)? {
-            return Err(format!("path crosses a reparse point: {}", cursor.display()));
+            return Err(format!(
+                "path crosses a reparse point: {}",
+                cursor.display()
+            ));
         }
     }
     let canonical_root =
@@ -645,7 +475,10 @@ pub(super) fn confine_to_root(root: &Path, target: &Path) -> Result<(), String> 
     for component in relative.components() {
         cursor.push(component);
         if is_reparse_point(&cursor)? {
-            return Err(format!("path crosses a reparse point: {}", cursor.display()));
+            return Err(format!(
+                "path crosses a reparse point: {}",
+                cursor.display()
+            ));
         }
         if !cursor.exists() {
             return Ok(()); // the rest of the path does not exist yet
@@ -659,181 +492,23 @@ pub(super) fn confine_to_root(root: &Path, target: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn backup_path(target: &Path) -> PathBuf {
-    target.with_file_name(format!(
-        "{}.bak",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("document")
-    ))
-}
-
-fn checked_target(root: &Path, relative: &str, create_parents: bool) -> Result<PathBuf, String> {
-    let relative = safe_relative_path(relative)?;
-    if create_parents {
-        fs::create_dir_all(root).map_err(|e| format!("mkdir {}: {e}", root.display()))?;
-    }
-    if !root.exists() {
-        return Ok(root.join(relative));
-    }
-    let target = root.join(&relative);
-    confine_to_root(root, &target)?;
-    if create_parents {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-        }
-    }
-    Ok(target)
-}
-
-
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("read {}: {error}", path.display())),
-    }
-}
-fn read_text_at(
-    state_path: &Path,
-    roots: &StorageRoots,
-    id: &str,
-    relative: &str,
-) -> Result<Option<StoredText>, String> {
-    let _state_guard = super::state::lock_state(state_path)?;
-    authorize(state_path, id)?;
-    let (_, base) = selected_base(state_path, roots, id)?;
-    let _root_guard = lock_document_root(&base, id)?;
-    let target = checked_target(&plugin_root(&base, id), relative, false)?;
-    let Some(bytes) = read_bytes(&target)? else { return Ok(None) };
-    let version = version_of(&bytes);
-    let content = String::from_utf8(bytes)
-        .map_err(|e| format!("{} is not UTF-8: {e}", target.display()))?;
-    Ok(Some(StoredText { content, version }))
-}
-
-fn current_version(path: &Path) -> Result<Option<String>, String> {
-    read_bytes(path).map(|bytes| bytes.map(|bytes| version_of(&bytes)))
-}
-
-pub(crate) fn write_text_at(
-    state_path: &Path,
-    roots: &StorageRoots,
-    id: &str,
-    relative: &str,
-    content: &str,
-    expected_version: Option<String>,
-) -> Result<WriteResult, String> {
-    let _state_guard = super::state::lock_state(state_path)?;
-    authorize(state_path, id)?;
-    let (_, base) = selected_base(state_path, roots, id)?;
-    let _root_guard = lock_document_root(&base, id)?;
-    let root = plugin_root(&base, id);
-    let target = checked_target(&root, relative, true)?;
-    let current = current_version(&target)?;
-    if current != expected_version {
-        return Ok(WriteResult::Conflict { current_version: current });
-    }
-
-    let tmp = target.with_file_name(format!(
-        ".{}.{}.tmp",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("document"),
-        uuid::Uuid::new_v4()
-    ));
-    // Re-validate immediately before mutating: the parent chain may have been
-    // swapped for a junction since `checked_target` ran.
-    confine_to_root(&root, &target)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    file.write_all(content.as_bytes())
-        .and_then(|_| file.flush())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("flush {}: {e}", tmp.display()))?;
-    drop(file);
-
-    let backup = backup_path(&target);
-    if target.exists() {
-        if backup.exists() {
-            fs::remove_file(&backup).map_err(|e| format!("remove {}: {e}", backup.display()))?;
-        }
-        fs::rename(&target, &backup)
-            .map_err(|e| format!("backup {}: {e}", target.display()))?;
-    }
-    if let Err(error) = fs::rename(&tmp, &target) {
-        if backup.exists() && !target.exists() {
-            let _ = fs::rename(&backup, &target);
-        }
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("replace {}: {error}", target.display()));
-    }
-    if let Some(parent) = target.parent() {
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
-        }
-    }
-    Ok(WriteResult::Written { version: version_of(content.as_bytes()) })
-}
-
-fn list_at(
-    state_path: &Path,
-    roots: &StorageRoots,
-    id: &str,
-    prefix: Option<&str>,
-) -> Result<Vec<String>, String> {
-    let _state_guard = super::state::lock_state(state_path)?;
-    authorize(state_path, id)?;
-    let (_, base) = selected_base(state_path, roots, id)?;
-    let _root_guard = lock_document_root(&base, id)?;
-    let root = plugin_root(&base, id);
-    let prefix = safe_prefix(prefix)?;
-    let start = prefix.as_ref().map_or_else(|| root.clone(), |prefix| root.join(prefix));
-    if is_reparse_point(&start)? {
-        return Err(format!("path crosses a reparse point: {}", start.display()));
-    }
-    if !start.exists() {
-        return Ok(Vec::new());
-    }
-    let canonical_root = fs::canonicalize(&root)
-        .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
-    let mut stack = vec![start];
-    let mut output = Vec::new();
-    while let Some(dir) = stack.pop() {
-        if is_reparse_point(&dir)? {
-            return Err(format!("path crosses a reparse point: {}", dir.display()));
-        }
-        let canonical = fs::canonicalize(&dir)
-            .map_err(|e| format!("canonicalize {}: {e}", dir.display()))?;
-        if !canonical.starts_with(&canonical_root) {
-            return Err(format!("path escapes plugin storage: {}", dir.display()));
-        }
-        if canonical.is_file() {
-            let relative = dir.strip_prefix(&root).map_err(|e| e.to_string())?;
-            output.push(relative.to_string_lossy().replace('\\', "/"));
-            continue;
-        }
-        for entry in fs::read_dir(&dir).map_err(|e| format!("list {}: {e}", dir.display()))? {
-            let entry = entry.map_err(|e| e.to_string())?;
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) == Some("tmp") {
-                continue;
-            }
-            stack.push(path);
-        }
-    }
-    output.sort();
-    Ok(output)
-}
-
 #[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum WriteResult {
     Written { version: String },
     Conflict { current_version: Option<String> },
 }
 
 #[derive(Debug, Serialize)]
-#[serde(tag = "status", rename_all = "lowercase", rename_all_fields = "camelCase")]
+#[serde(
+    tag = "status",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
 pub enum RemoveResult {
     Removed,
     Conflict { current_version: Option<String> },
@@ -844,8 +519,14 @@ pub async fn plugin_document_storage_get_location(
     plugin_id: String,
 ) -> Result<ResolvedStorageLocation, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        get_location_at(&super::state::state_path(), &StorageRoots::system()?, &plugin_id)
-    }).await.map_err(|e| e.to_string())?
+        get_location_at(
+            &super::state::state_path(),
+            &StorageRoots::system()?,
+            &plugin_id,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -859,9 +540,14 @@ pub async fn plugin_document_storage_select_location(
             &super::state::state_path(),
             &StorageRoots::system()?,
             &plugin_id,
-            StorageLocationSelection { kind, path: custom_path },
+            StorageLocationSelection {
+                kind,
+                path: custom_path,
+            },
         )
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -876,7 +562,9 @@ pub async fn plugin_document_storage_read_text(
             &plugin_id,
             &relative_path,
         )
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -895,7 +583,9 @@ pub async fn plugin_document_storage_write_text_atomic(
             &content,
             expected_version,
         )
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -912,52 +602,9 @@ pub async fn plugin_document_storage_remove(
             &relative_path,
             expected_version.as_deref(),
         )
-    }).await.map_err(|e| e.to_string())?
-}
-
-fn remove_with_version_at(
-    state_path: &Path,
-    roots: &StorageRoots,
-    plugin_id: &str,
-    relative_path: &str,
-    expected_version: Option<&str>,
-) -> Result<RemoveResult, String> {
-    let _state_guard = super::state::lock_state(state_path)?;
-    authorize(state_path, plugin_id)?;
-    let (_, base) = selected_base(state_path, roots, plugin_id)?;
-    let _root_guard = lock_document_root(&base, plugin_id)?;
-    let root = plugin_root(&base, plugin_id);
-    let target = checked_target(&root, relative_path, false)?;
-    // Confine before reading through the path: a junction planted under the
-    // root must fail here rather than be read or unlinked.
-    if root.exists() {
-        confine_to_root(&root, &target)?;
-    }
-    let current = current_version(&target)?;
-    if let Some(expected) = expected_version {
-        if current.as_deref() != Some(expected) {
-            return Ok(RemoveResult::Conflict { current_version: current });
-        }
-    }
-    // Re-validate immediately before mutating (TOCTOU: the parent chain may
-    // have become a junction since `checked_target` ran).
-    if root.exists() {
-        confine_to_root(&root, &target)?;
-    }
-    match fs::remove_file(&target) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("remove {}: {error}", target.display())),
-    }
-    // The rolling backup must never outlive the document it backs up: leaving
-    // it behind would let a later read resurrect removed content.
-    let backup = backup_path(&target);
-    match fs::remove_file(&backup) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("remove {}: {error}", backup.display())),
-    }
-    Ok(RemoveResult::Removed)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -972,7 +619,9 @@ pub async fn plugin_document_storage_list(
             &plugin_id,
             prefix.as_deref(),
         )
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The document root a plugin's resources resolve against, following the
@@ -1020,7 +669,10 @@ pub(crate) fn lock_documents_at(
     };
     let (_, base) = selected_base(state_path, roots, id)?;
     let lock = lock_document_root(&base, id)?;
-    Ok(DocumentsGuard { root: plugin_root(&base, id), _lock: lock })
+    Ok(DocumentsGuard {
+        root: plugin_root(&base, id),
+        _lock: lock,
+    })
 }
 
 pub(crate) fn assert_documents_deletable(guard: &DocumentsGuard) -> Result<(), String> {
@@ -1059,577 +711,11 @@ fn scan_for_reparse_points(root: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
+mod tests;
 
-    use super::*;
-    use crate::plugins::test_support::Scratch;
-
-    fn enabled_state(path: &Path, id: &str) {
-        let mut state = crate::plugins::state::PluginsState::default();
-        let mut record = crate::plugins::state::PluginRecord::fresh("test", 1);
-        record.permissions = vec!["plugin.storage".into()];
-        state.plugins.insert(id.into(), record);
-        crate::plugins::state::write_state(path, &state).unwrap();
-    }
-
-    fn roots(scratch: &Scratch) -> StorageRoots {
-        StorageRoots {
-            data: scratch.path("data"),
-            program: scratch.path("program"),
-        }
-    }
-
-    #[test]
-    fn path_table_rejects_escape_and_accepts_safe_nested_paths() {
-        assert_eq!(safe_relative_path("one/two.txt").unwrap(), PathBuf::from("one/two.txt"));
-        for bad in ["", ".", "..", "../x", "x/../y", "/absolute", "x\\y", "x//y", "x/./y", "x/"] {
-            assert!(safe_relative_path(bad).is_err(), "accepted {bad:?}");
-        }
-    }
-
-    #[test]
-    fn gates_require_installed_enabled_clean_and_permissioned_plugin() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        assert!(authorize(&state_path, id).is_ok());
-
-        let mut state = crate::plugins::state::read_state(&state_path).unwrap();
-        state.plugins.get_mut(id).unwrap().enabled = false;
-        crate::plugins::state::write_state(&state_path, &state).unwrap();
-        assert!(authorize(&state_path, id).unwrap_err().contains("disabled"));
-
-        state.plugins.get_mut(id).unwrap().enabled = true;
-        state.plugins.get_mut(id).unwrap().quarantined = true;
-        crate::plugins::state::write_state(&state_path, &state).unwrap();
-        assert!(authorize(&state_path, id).unwrap_err().contains("quarantined"));
-
-        state.plugins.get_mut(id).unwrap().quarantined = false;
-        state.plugins.get_mut(id).unwrap().permissions.clear();
-        crate::plugins::state::write_state(&state_path, &state).unwrap();
-        assert!(authorize(&state_path, id).unwrap_err().contains("plugin.storage"));
-    }
-
-    #[test]
-    fn custom_locations_under_a_denied_root_are_refused() {
-        // $HOME is process-global and other tests steer it behind this lock;
-        // hold it so the deny check sees the real (restored) home.
-        let _home_lock = crate::paths::HOME_ENV_LOCK.lock();
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let Some(home) = dirs::home_dir() else { return };
-        // The deny check runs before probe_writable, so $HOME is refused
-        // without writing a probe file into it.
-        let error = select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(home.to_string_lossy().into()),
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("sensitive storage location"), "unexpected error: {error}");
-        // A missing tail under a denied root is refused through its existing
-        // prefix and is never created.
-        let nested = home.join(".ssh").join("nested-not-there");
-        let error = select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(nested.to_string_lossy().into()),
-            },
-        )
-        .unwrap_err();
-        assert!(error.contains("sensitive storage location"), "unexpected error: {error}");
-        assert!(!nested.exists());
-    }
-
-    #[test]
-    fn roots_are_lazy_and_location_table_is_plugin_isolated() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        enabled_state(&state_path, "vendor.one");
-        let roots = roots(&scratch);
-        assert_eq!(get_location_at(&state_path, &roots, "vendor.one").unwrap().kind, StorageLocationKind::Data);
-        assert!(!roots.data.exists());
-
-        let selected = select_location_at(
-            &state_path,
-            &roots,
-            "vendor.one",
-            StorageLocationSelection { kind: StorageLocationKind::Custom, path: Some(scratch.path("chosen").to_string_lossy().into()) },
-        ).unwrap();
-        assert_eq!(PathBuf::from(selected.display_path), scratch.path("chosen").join("plugin-data").join("vendor.one"));
-        assert!(scratch.path("chosen").is_dir());
-        assert!(!scratch.path("chosen/plugin-data/vendor.one").exists());
-    }
-
-    #[test]
-    fn selecting_custom_moves_the_existing_document_tree() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        write_text_at(&state_path, &roots, id, "state/nested/doc.json", "document", None)
-            .unwrap();
-        let old_root = plugin_root(&roots.data, id);
-        let custom = scratch.path("custom");
-
-        let selected = select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(custom.to_string_lossy().into_owned()),
-            },
-        )
-        .unwrap();
-
-        let new_root = plugin_root(&custom, id);
-        assert_eq!(PathBuf::from(selected.display_path), new_root);
-        assert_eq!(std::fs::read_to_string(new_root.join("state/nested/doc.json")).unwrap(), "document");
-        assert!(!old_root.exists(), "old canonical root remained visible");
-    }
-
-    #[test]
-    fn non_identical_target_conflicts_without_mutating_either_root_or_selection() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        write_text_at(&state_path, &roots, id, "doc", "old", None).unwrap();
-        let old_root = plugin_root(&roots.data, id);
-        let custom = scratch.path("custom");
-        let target_root = plugin_root(&custom, id);
-        std::fs::create_dir_all(&target_root).unwrap();
-        std::fs::write(target_root.join("doc"), "different").unwrap();
-
-        let error = select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(custom.to_string_lossy().into_owned()),
-            },
-        )
-        .unwrap_err();
-
-        assert!(error.contains("conflict"), "unexpected error: {error}");
-        assert_eq!(get_location_at(&state_path, &roots, id).unwrap().kind, StorageLocationKind::Data);
-        assert_eq!(std::fs::read_to_string(old_root.join("doc")).unwrap(), "old");
-        assert_eq!(std::fs::read_to_string(target_root.join("doc")).unwrap(), "different");
-    }
-
-    #[test]
-    fn identical_existing_target_is_accepted() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        write_text_at(&state_path, &roots, id, "nested/doc", "same", None).unwrap();
-        let old_root = plugin_root(&roots.data, id);
-        let custom = scratch.path("custom");
-        let target_root = plugin_root(&custom, id);
-        std::fs::create_dir_all(target_root.join("nested")).unwrap();
-        std::fs::write(target_root.join("nested/doc"), "same").unwrap();
-
-        select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(custom.to_string_lossy().into_owned()),
-            },
-        )
-        .unwrap();
-
-        assert_eq!(get_location_at(&state_path, &roots, id).unwrap().kind, StorageLocationKind::Custom);
-        assert_eq!(std::fs::read_to_string(target_root.join("nested/doc")).unwrap(), "same");
-        assert!(!old_root.exists());
-    }
-
-    #[test]
-    fn state_write_failure_restores_each_old_selection_and_canonical_root() {
-        for old_kind in [
-            StorageLocationKind::Data,
-            StorageLocationKind::Program,
-            StorageLocationKind::Custom,
-        ] {
-            let scratch = Scratch::new();
-            let state_path = scratch.path("plugins.json");
-            let id = "vendor.plugin";
-            enabled_state(&state_path, id);
-            let roots = roots(&scratch);
-            let old_custom = scratch.path("old-custom");
-            if old_kind != StorageLocationKind::Data {
-                select_location_at(
-                    &state_path,
-                    &roots,
-                    id,
-                    StorageLocationSelection {
-                        kind: old_kind,
-                        path: (old_kind == StorageLocationKind::Custom)
-                            .then(|| old_custom.to_string_lossy().into_owned()),
-                    },
-                )
-                .unwrap();
-            }
-            write_text_at(&state_path, &roots, id, "doc", "preserve", None).unwrap();
-            let old_base = match old_kind {
-                StorageLocationKind::Data => roots.data.clone(),
-                StorageLocationKind::Program => roots.program.clone(),
-                StorageLocationKind::Custom => old_custom,
-            };
-            let old_root = plugin_root(&old_base, id);
-            let new_base = scratch.path("new-custom");
-            std::fs::create_dir_all(plugin_root(&new_base, id)).unwrap();
-
-            let error = select_location_at_with_writer(
-                &state_path,
-                &roots,
-                id,
-                StorageLocationSelection {
-                    kind: StorageLocationKind::Custom,
-                    path: Some(new_base.to_string_lossy().into_owned()),
-                },
-                |_, _| Err("simulated state write failure".into()),
-            )
-            .unwrap_err();
-
-            assert!(error.contains("simulated state write failure"));
-            let selected = get_location_at(&state_path, &roots, id).unwrap();
-            assert_eq!(selected.kind, old_kind);
-            assert_eq!(PathBuf::from(selected.display_path), old_root);
-            assert_eq!(std::fs::read_to_string(old_root.join("doc")).unwrap(), "preserve");
-            let restored_target = plugin_root(&new_base, id);
-            assert!(restored_target.is_dir());
-            assert!(std::fs::read_dir(restored_target).unwrap().next().is_none());
-        }
-    }
-
-    #[test]
-    fn writes_and_removes_wait_for_location_migration() {
-        use std::sync::mpsc;
-        use std::time::Duration;
-
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        write_text_at(&state_path, &roots, id, "remove", "old", None).unwrap();
-        let old_root = plugin_root(&roots.data, id);
-        let custom = scratch.path("custom");
-        let target_root = plugin_root(&custom, id);
-        let (persist_entered_tx, persist_entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let migration_state = state_path.clone();
-        let migration_roots = roots.clone();
-        let migration_custom = custom.clone();
-        let migration = std::thread::spawn(move || {
-            select_location_at_with_writer(
-                &migration_state,
-                &migration_roots,
-                id,
-                StorageLocationSelection {
-                    kind: StorageLocationKind::Custom,
-                    path: Some(migration_custom.to_string_lossy().into_owned()),
-                },
-                |path, state| {
-                    persist_entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    super::super::state::write_state(path, state)
-                },
-            )
-        });
-        persist_entered_rx.recv().unwrap();
-
-        let (started_tx, started_rx) = mpsc::channel();
-        let (finished_tx, finished_rx) = mpsc::channel();
-        let write_state = state_path.clone();
-        let write_roots = roots.clone();
-        let write_finished = finished_tx.clone();
-        let writer = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let result = write_text_at(&write_state, &write_roots, id, "written", "new", None);
-            write_finished.send(()).unwrap();
-            result
-        });
-        started_rx.recv().unwrap();
-        assert!(finished_rx.recv_timeout(Duration::from_millis(100)).is_err());
-
-        let (remove_started_tx, remove_started_rx) = mpsc::channel();
-        let remove_state = state_path.clone();
-        let remove_roots = roots.clone();
-        let remover = std::thread::spawn(move || {
-            remove_started_tx.send(()).unwrap();
-            let result = remove_with_version_at(&remove_state, &remove_roots, id, "remove", None);
-            finished_tx.send(()).unwrap();
-            result
-        });
-        remove_started_rx.recv().unwrap();
-        assert!(finished_rx.recv_timeout(Duration::from_millis(100)).is_err());
-
-        release_tx.send(()).unwrap();
-        migration.join().unwrap().unwrap();
-        writer.join().unwrap().unwrap();
-        assert!(matches!(remover.join().unwrap().unwrap(), RemoveResult::Removed));
-        assert!(!old_root.exists());
-        assert_eq!(std::fs::read_to_string(target_root.join("written")).unwrap(), "new");
-        assert!(!target_root.join("remove").exists());
-    }
-
-    #[test]
-    fn location_migration_refuses_reparse_content() {
-        use crate::plugins::test_support::create_dir_link;
-
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let old_root = plugin_root(&roots.data, id);
-        std::fs::create_dir_all(&old_root).unwrap();
-        let outside = scratch.path("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("keep"), "keep").unwrap();
-        assert!(create_dir_link(&old_root.join("link"), &outside));
-
-        let error = select_location_at(
-            &state_path,
-            &roots,
-            id,
-            StorageLocationSelection {
-                kind: StorageLocationKind::Custom,
-                path: Some(scratch.path("custom").to_string_lossy().into_owned()),
-            },
-        )
-        .unwrap_err();
-
-        assert!(error.contains("reparse point"), "unexpected error: {error}");
-        assert_eq!(get_location_at(&state_path, &roots, id).unwrap().kind, StorageLocationKind::Data);
-        assert!(old_root.exists());
-        assert_eq!(std::fs::read_to_string(outside.join("keep")).unwrap(), "keep");
-    }
-
-    #[test]
-    fn atomic_write_is_cas_and_keeps_rolling_backup() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-
-        let WriteResult::Written { version: first } = write_text_at(&state_path, &roots, id, "state/doc.json", "one", None).unwrap() else { panic!("initial write conflicted") };
-        assert_eq!(read_text_at(&state_path, &roots, id, "state/doc.json").unwrap().unwrap().content, "one");
-        let WriteResult::Written { version: second } = write_text_at(&state_path, &roots, id, "state/doc.json", "two", Some(first.clone())).unwrap() else { panic!("fresh write conflicted") };
-        assert_ne!(first, second);
-        let root = roots.data.join("plugin-data").join(id);
-        assert_eq!(std::fs::read_to_string(root.join("state/doc.json.bak")).unwrap(), "one");
-
-        let conflict = write_text_at(&state_path, &roots, id, "state/doc.json", "stale", Some(first)).unwrap();
-        assert!(matches!(conflict, WriteResult::Conflict { current_version: Some(version) } if version == second));
-        assert_eq!(std::fs::read_to_string(root.join("state/doc.json")).unwrap(), "two");
-    }
-
-    #[test]
-    fn concurrent_writers_have_one_winner_and_one_conflict() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let WriteResult::Written { version: initial } = write_text_at(&state_path, &roots, id, "doc", "zero", None).unwrap() else { panic!("initial write conflicted") };
-        let a_state = state_path.clone();
-        let b_state = state_path.clone();
-        let a_roots = roots.clone();
-        let b_roots = roots.clone();
-        let version_a = initial.clone();
-        let version_b = initial;
-        let a = std::thread::spawn(move || write_text_at(&a_state, &a_roots, id, "doc", "a", Some(version_a)));
-        let b = std::thread::spawn(move || write_text_at(&b_state, &b_roots, id, "doc", "b", Some(version_b)));
-        let results = [a.join().unwrap(), b.join().unwrap()];
-        assert_eq!(results.iter().filter(|r| matches!(r, Ok(WriteResult::Written { .. }))).count(), 1);
-        assert_eq!(results.iter().filter(|r| matches!(r, Ok(WriteResult::Conflict { .. }))).count(), 1);
-    }
-
-    #[test]
-    fn custom_location_and_file_listing_are_plugin_isolated() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        enabled_state(&state_path, "vendor.one");
-        let mut state = crate::plugins::state::read_state(&state_path).unwrap();
-        let mut second = crate::plugins::state::PluginRecord::fresh("test", 1);
-        second.permissions = vec!["plugin.storage".into()];
-        state.plugins.insert("vendor.two".into(), second);
-        crate::plugins::state::write_state(&state_path, &state).unwrap();
-        let roots = roots(&scratch);
-        let custom = scratch.path("custom");
-        for id in ["vendor.one", "vendor.two"] {
-            select_location_at(&state_path, &roots, id, StorageLocationSelection { kind: StorageLocationKind::Custom, path: Some(custom.to_string_lossy().into()) }).unwrap();
-        }
-        write_text_at(&state_path, &roots, "vendor.one", "shared/file", "one", None).unwrap();
-        write_text_at(&state_path, &roots, "vendor.two", "shared/file", "two", None).unwrap();
-        assert_eq!(read_text_at(&state_path, &roots, "vendor.one", "shared/file").unwrap().unwrap().content, "one");
-        assert_eq!(list_at(&state_path, &roots, "vendor.one", Some("shared")).unwrap(), vec!["shared/file"]);
-        remove_with_version_at(&state_path, &roots, "vendor.one", "shared/file", None).unwrap();
-        assert!(read_text_at(&state_path, &roots, "vendor.one", "shared/file").unwrap().is_none());
-        assert_eq!(read_text_at(&state_path, &roots, "vendor.two", "shared/file").unwrap().unwrap().content, "two");
-    }
-
-    #[test]
-    fn invalid_or_unwritable_selection_never_falls_back() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        enabled_state(&state_path, "vendor.plugin");
-        let roots = roots(&scratch);
-        let file = scratch.path("not-a-directory");
-        std::fs::write(&file, "x").unwrap();
-        let result = select_location_at(&state_path, &roots, "vendor.plugin", StorageLocationSelection { kind: StorageLocationKind::Custom, path: Some(file.to_string_lossy().into()) });
-        assert!(result.is_err());
-        assert_eq!(get_location_at(&state_path, &roots, "vendor.plugin").unwrap().kind, StorageLocationKind::Data);
-        assert!(!roots.data.exists());
-    }
-
-    #[test]
-    fn remove_honors_optional_cas() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let WriteResult::Written { version } = write_text_at(&state_path, &roots, id, "doc", "one", None).unwrap() else { panic!("initial write conflicted") };
-        let conflict = remove_with_version_at(&state_path, &roots, id, "doc", Some("stale")).unwrap();
-        assert!(matches!(conflict, RemoveResult::Conflict { current_version: Some(_) }));
-        assert!(read_text_at(&state_path, &roots, id, "doc").unwrap().is_some());
-        let removed = remove_with_version_at(&state_path, &roots, id, "doc", Some(&version)).unwrap();
-        assert!(matches!(removed, RemoveResult::Removed));
-        assert!(read_text_at(&state_path, &roots, id, "doc").unwrap().is_none());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlink_escape_is_rejected() {
-        use std::os::unix::fs::symlink;
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let root = roots.data.join("plugin-data").join(id);
-        std::fs::create_dir_all(&root).unwrap();
-        let outside = scratch.path("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, root.join("link")).unwrap();
-        assert!(write_text_at(&state_path, &roots, id, "link/escape", "bad", None).is_err());
-        assert!(!outside.join("escape").exists());
-    }
-
-    /// H8b: removing a document must take its rolling `.bak` with it, and a
-    /// rejected CAS must leave both files untouched.
-    #[test]
-    fn remove_also_deletes_the_rolling_backup() {
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let root = roots.data.join("plugin-data").join(id);
-        let WriteResult::Written { version: first } = write_text_at(&state_path, &roots, id, "state/doc.json", "one", None).unwrap() else { panic!("initial write conflicted") };
-        let WriteResult::Written { version: second } = write_text_at(
-            &state_path, &roots, id, "state/doc.json", "two", Some(first),
-        ).unwrap() else { panic!("fresh write conflicted") };
-        assert!(root.join("state/doc.json.bak").exists());
-
-        let conflict =
-            remove_with_version_at(&state_path, &roots, id, "state/doc.json", Some("stale")).unwrap();
-        assert!(matches!(conflict, RemoveResult::Conflict { .. }));
-        assert!(root.join("state/doc.json").exists());
-        assert!(root.join("state/doc.json.bak").exists());
-
-        let removed =
-            remove_with_version_at(&state_path, &roots, id, "state/doc.json", Some(&second))
-                .unwrap();
-        assert!(matches!(removed, RemoveResult::Removed));
-        assert!(!root.join("state/doc.json").exists());
-        assert!(!root.join("state/doc.json.bak").exists(), "backup survived removal");
-        assert!(list_at(&state_path, &roots, id, None).unwrap().is_empty());
-
-        // Removing an already-gone document is a no-op, not a resurrection.
-        let again = remove_with_version_at(&state_path, &roots, id, "state/doc.json", None).unwrap();
-        assert!(matches!(again, RemoveResult::Removed));
-        assert!(read_text_at(&state_path, &roots, id, "state/doc.json").unwrap().is_none());
-    }
-
-    /// H11: a reparse point inside the root is refused by every operation,
-    /// and nothing outside the root is ever touched.
-    #[test]
-    fn reparse_point_inside_the_root_is_refused_everywhere() {
-        use crate::plugins::test_support::create_dir_link;
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let root = roots.data.join("plugin-data").join(id);
-        std::fs::create_dir_all(&root).unwrap();
-        let outside = scratch.path("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("escape"), "secret").unwrap();
-        assert!(create_dir_link(&root.join("link"), &outside), "could not create a directory link");
-
-        let error = write_text_at(&state_path, &roots, id, "link/escape", "bad", None).unwrap_err();
-        assert!(error.contains("reparse point"), "unexpected: {error}");
-        assert_eq!(std::fs::read_to_string(outside.join("escape")).unwrap(), "secret");
-        assert!(!outside.join("escape.bak").exists());
-
-        assert!(read_text_at(&state_path, &roots, id, "link/escape").is_err());
-        assert!(list_at(&state_path, &roots, id, None).is_err());
-        assert!(remove_with_version_at(&state_path, &roots, id, "link/escape", None).is_err());
-        assert!(remove_with_version_at(&state_path, &roots, id, "link", None).is_err());
-        assert_eq!(std::fs::read_to_string(outside.join("escape")).unwrap(), "secret");
-    }
-
-    /// H11: uninstall deletion must scan for reparse points and refuse before
-    /// removing anything.
-    #[test]
-    fn uninstall_deletion_refuses_to_cross_a_reparse_point() {
-        use crate::plugins::test_support::create_dir_link;
-        let scratch = Scratch::new();
-        let state_path = scratch.path("plugins.json");
-        let id = "vendor.plugin";
-        enabled_state(&state_path, id);
-        let roots = roots(&scratch);
-        let root = roots.data.join("plugin-data").join(id);
-        write_text_at(&state_path, &roots, id, "state/doc.json", "one", None).unwrap();
-        let outside = scratch.path("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("keep"), "keep").unwrap();
-        assert!(create_dir_link(&root.join("escape"), &outside), "could not create a directory link");
-
-        let guard = lock_documents_at(&state_path, id, Some(&roots)).unwrap();
-        let error = delete_plugin_documents(&guard).unwrap_err();
-        assert!(error.contains("reparse point"), "unexpected: {error}");
-        assert!(root.join("state/doc.json").exists(), "documents were removed anyway");
-        assert!(outside.join("keep").exists());
-    }
-}
-
+// The process fixture imports the stream writing trait via super::*.
+#[cfg(test)]
+use std::io::Write;
 #[cfg(test)]
 #[path = "storage_process_tests.rs"]
 mod process_tests;

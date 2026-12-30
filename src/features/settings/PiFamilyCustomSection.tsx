@@ -316,33 +316,12 @@ interface CustomProviderRowProps {
   onCloseFieldEditor: () => void;
 }
 
-/** One provider row plus its inline raw-text editor. */
-function CustomProviderRow({
-  provider,
-  modelsConfig,
-  expanded,
-  providerDraft,
-  providerSaving,
-  providerError,
-  onOpenProviderEditor,
-  onProviderDraftChange,
-  onProviderSave,
-  onCloseProviderEditor,
-  onDeleteProvider,
-  editingField,
-  fieldDraft,
-  fieldError,
-  onOpenFieldEditor,
-  onFieldDraftChange,
-  onFieldSave,
-  onCloseFieldEditor,
-}: CustomProviderRowProps) {
+function CustomProviderFields(props: CustomProviderRowProps) {
+  const {
+    provider, providerSaving, editingField, fieldDraft, onOpenFieldEditor,
+    onFieldDraftChange, onFieldSave, onCloseFieldEditor,
+  } = props;
   const { t } = useTranslation();
-  const keyLabel = t(
-    provider.hasApiKey
-      ? "settings.piAuthCustomHasKey"
-      : "settings.piAuthCustomNoKey",
-  );
   const editingName = editingField?.id === provider.id && editingField.field === "id";
   const editingUrl = editingField?.id === provider.id && editingField.field === "baseUrl";
   // The row shows the provider key: that is what omp lists, what the model
@@ -370,80 +349,107 @@ function CustomProviderRow({
   );
 
   return (
+    <div className="flex min-w-0 flex-1 flex-col">
+      {editingName ? (
+        <InlineFieldEditor
+          value={fieldDraft}
+          placeholder={provider.id}
+          ariaLabel={editLabel("id")}
+          saving={providerSaving}
+          onDraftChange={onFieldDraftChange}
+          onSave={onFieldSave}
+          onCancel={onCloseFieldEditor}
+        />
+      ) : (
+        <p className="flex min-w-0 items-center gap-1 text-body-regular text-text-primary">
+          <span className="truncate">{provider.id}</span>
+          {pencil("id")}
+        </p>
+      )}
+      {editingUrl ? (
+        <InlineFieldEditor
+          value={fieldDraft}
+          placeholder={t("settings.piAuthCustomUrlPlaceholder")}
+          ariaLabel={editLabel("baseUrl")}
+          saving={providerSaving}
+          onDraftChange={onFieldDraftChange}
+          onSave={onFieldSave}
+          onCancel={onCloseFieldEditor}
+        />
+      ) : (
+        <span className="flex min-w-0 items-center gap-1 text-[11px]">
+          <code className="w-fit truncate rounded border border-dashed border-border-button-default px-1 py-px text-[11px] text-text-tertiary">
+            {provider.baseUrl ?? provider.id}
+          </code>
+          {pencil("baseUrl")}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function CustomProviderSummary({ provider }: Pick<CustomProviderRowProps, "provider">) {
+  const { t } = useTranslation();
+  const keyLabel = t(
+    provider.hasApiKey
+      ? "settings.piAuthCustomHasKey"
+      : "settings.piAuthCustomNoKey",
+  );
+  return (
+    <>
+      <span
+        className="flex shrink-0 items-center gap-1 text-body-2-regular text-text-tertiary"
+        aria-label={t("settings.piAuthCustomModelCount", {
+          count: provider.modelCount,
+        })}
+        title={t("settings.piAuthCustomModelCount", {
+          count: provider.modelCount,
+        })}
+      >
+        {provider.modelCount}
+        <Boxes className="size-3.5" aria-hidden />
+      </span>
+      {provider.api ? (
+        <span
+          className="flex size-5 shrink-0 items-center justify-center text-text-tertiary"
+          role="img"
+          aria-label={provider.api}
+          title={provider.api}
+        >
+          <ProtocolIcon api={provider.api} />
+        </span>
+      ) : null}
+      <span
+        className={cx(
+          "flex size-5 shrink-0 items-center justify-center",
+          provider.hasApiKey
+            ? "text-notification-success-foreground"
+            : "text-text-tertiary",
+        )}
+        role="img"
+        aria-label={keyLabel}
+        title={keyLabel}
+      >
+        <KeyRound className="size-3.5" aria-hidden />
+      </span>
+    </>
+  );
+}
+
+/** One provider row plus its inline raw-text editor. */
+function CustomProviderRow(props: CustomProviderRowProps) {
+  const {
+    provider, modelsConfig, expanded, providerDraft, providerSaving, providerError,
+    onOpenProviderEditor, onProviderDraftChange, onProviderSave, onCloseProviderEditor,
+    onDeleteProvider, editingField, fieldError,
+  } = props;
+  const { t } = useTranslation();
+  return (
     <div>
       <div className={cx(ROW, expanded && "border-b-0")}>
         <BrandIcon iconSrc={null} />
-        <div className="flex min-w-0 flex-1 flex-col">
-          {editingName ? (
-            <InlineFieldEditor
-              value={fieldDraft}
-              placeholder={provider.id}
-              ariaLabel={editLabel("id")}
-              saving={providerSaving}
-              onDraftChange={onFieldDraftChange}
-              onSave={onFieldSave}
-              onCancel={onCloseFieldEditor}
-            />
-          ) : (
-            <p className="flex min-w-0 items-center gap-1 text-body-regular text-text-primary">
-              <span className="truncate">{provider.id}</span>
-              {pencil("id")}
-            </p>
-          )}
-          {editingUrl ? (
-            <InlineFieldEditor
-              value={fieldDraft}
-              placeholder={t("settings.piAuthCustomUrlPlaceholder")}
-              ariaLabel={editLabel("baseUrl")}
-              saving={providerSaving}
-              onDraftChange={onFieldDraftChange}
-              onSave={onFieldSave}
-              onCancel={onCloseFieldEditor}
-            />
-          ) : (
-            <span className="flex min-w-0 items-center gap-1 text-[11px]">
-              <code className="w-fit truncate rounded border border-dashed border-border-button-default px-1 py-px text-[11px] text-text-tertiary">
-                {provider.baseUrl ?? provider.id}
-              </code>
-              {pencil("baseUrl")}
-            </span>
-          )}
-        </div>
-        <span
-          className="flex shrink-0 items-center gap-1 text-body-2-regular text-text-tertiary"
-          aria-label={t("settings.piAuthCustomModelCount", {
-            count: provider.modelCount,
-          })}
-          title={t("settings.piAuthCustomModelCount", {
-            count: provider.modelCount,
-          })}
-        >
-          {provider.modelCount}
-          <Boxes className="size-3.5" aria-hidden />
-        </span>
-        {provider.api ? (
-          <span
-            className="flex size-5 shrink-0 items-center justify-center text-text-tertiary"
-            role="img"
-            aria-label={provider.api}
-            title={provider.api}
-          >
-            <ProtocolIcon api={provider.api} />
-          </span>
-        ) : null}
-        <span
-          className={cx(
-            "flex size-5 shrink-0 items-center justify-center",
-            provider.hasApiKey
-              ? "text-notification-success-foreground"
-              : "text-text-tertiary",
-          )}
-          role="img"
-          aria-label={keyLabel}
-          title={keyLabel}
-        >
-          <KeyRound className="size-3.5" aria-hidden />
-        </span>
+        <CustomProviderFields {...props} />
+        <CustomProviderSummary provider={provider} />
         <span aria-hidden className="h-4 w-px shrink-0 bg-separator-border" />
         <button
           type="button"
@@ -466,7 +472,7 @@ function CustomProviderRow({
           <Trash2 className="size-4" aria-hidden />
         </button>
       </div>
-      {fieldError && (editingName || editingUrl) ? (
+      {fieldError && editingField?.id === provider.id ? (
         <p className={cx(ROW, "text-body-2-regular text-text-error-primary")} role="alert">
           {fieldError}
         </p>

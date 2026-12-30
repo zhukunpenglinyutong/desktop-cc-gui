@@ -9,6 +9,7 @@ import { cx } from "@/utils/cx";
 import { sendMissionMessage } from "../ai-orchestrator";
 import { usesOnlySimulatedCapabilities } from "../engine/validator";
 import { useMissionStore } from "../store";
+import type { MissionFlow } from "../types";
 import { keyedLines } from "./keyed-lines";
 
 /**
@@ -27,13 +28,6 @@ export function ConversationPane() {
     }),
   );
   const [input, setInput] = useState("");
-  const { ownsKey, inputProps } = useImeComposition();
-  const listRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const element = listRef.current;
-    if (element) element.scrollTop = element.scrollHeight;
-  }, [flow?.messages.length, generating]);
 
   const submit = useCallback(
     (text?: string) => {
@@ -52,18 +46,6 @@ export function ConversationPane() {
       </div>
     );
   }
-
-  const suggestions = flow.draft
-    ? [
-        t("mission.suggestionConcurrency"),
-        t("mission.suggestionApprovalAll"),
-        t("mission.suggestionRetry"),
-      ]
-    : [
-        t("mission.suggestionPr"),
-        t("mission.suggestionFeedback"),
-        t("mission.suggestionReport"),
-      ];
 
   return (
     <div className="flex h-full min-h-0 w-[320px] shrink-0 flex-col border-r border-separator-border bg-background-primary-default max-lg:w-[280px]">
@@ -86,120 +68,185 @@ export function ConversationPane() {
         )}
       </div>
 
-      <div
-        ref={listRef}
-        role="log"
-        aria-live="polite"
-        aria-label={t("mission.conversationLabel")}
-        className="min-h-0 flex-1 overflow-auto px-4 py-4"
-      >
-        {flow.messages.length === 0 && (
-          <p className="text-body-2-regular leading-relaxed text-text-tertiary">
-            {t("mission.conversationEmpty")}
-          </p>
-        )}
-        {flow.messages.map((message) => (
-          <article key={message.id} className="mb-5">
-            <div className="mb-1.5 text-caption-1-medium text-text-tertiary">
-              {message.role === "user" ? t("mission.roleYou") : t("mission.roleAssistant")}
-            </div>
-            {message.text && (
-              <div
-                className={cx(
-                  "whitespace-pre-wrap break-words text-body-2-regular leading-relaxed",
-                  message.role === "user"
-                    ? "rounded-lg rounded-br-sm border border-separator-border bg-background-secondary-default px-3 py-2 text-text-secondary"
-                    : "text-text-primary",
-                )}
-              >
-                {message.text}
-              </div>
-            )}
-            {message.change && (
-              <div className="mt-2 rounded-md border border-status-blue-text/30 bg-status-blue-background/20 px-3 py-2">
-                <div className="text-caption-1-medium text-status-blue-text">
-                  {t("mission.changeCardTitle", { version: message.change.version })}
-                </div>
-                <ul className="mt-1 space-y-0.5">
-                  {keyedLines(message.change.lines).map(({ key, text }) => (
-                    <li key={key} className="text-caption-1-regular leading-relaxed text-text-secondary">
-                      {text}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-            {message.error && (
-              <p className="mt-2 whitespace-pre-wrap break-words text-caption-1-regular leading-relaxed text-status-rose-text">
-                {message.error}
-              </p>
-            )}
-          </article>
-        ))}
-        {generating && (
-          <div className="text-caption-1-regular text-text-tertiary">
-            {t("mission.chatGenerating")}
-          </div>
-        )}
-      </div>
+      <MessageLog messages={flow.messages} generating={generating} />
+      <Composer
+        input={input}
+        setInput={setInput}
+        generating={generating}
+        hasDraft={!!flow.draft}
+        submit={submit}
+      />
+    </div>
+  );
+}
 
-      <div className="shrink-0 border-t border-separator-border p-3">
-        <div className="mb-2 flex flex-wrap gap-1.5">
-          {suggestions.map((suggestion) => (
-            <button
-              key={suggestion}
-              type="button"
-              onClick={() => submit(suggestion)}
-              className="cursor-pointer rounded-md border border-separator-border bg-background-primary-default px-2 py-1 text-caption-1-regular text-text-secondary transition-colors hover:bg-background-secondary-hover"
-            >
-              {suggestion}
-            </button>
-          ))}
-        </div>
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            submit();
-          }}
-        >
-          <div className="rounded-lg border border-border-button-default bg-background-primary-default p-2 shadow-xs transition-colors focus-within:border-status-blue-text/60">
-            <label htmlFor="mission-chat-input" className="sr-only">
-              {t("mission.composerLabel")}
-            </label>
-            <textarea
-              id="mission-chat-input"
-              {...inputProps}
-              value={input}
-              maxLength={1600}
-              rows={3}
-              disabled={generating}
-              onChange={(event) => setInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (ownsKey(event.nativeEvent)) return;
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  submit();
-                }
-              }}
-              placeholder={t("mission.composerPlaceholder")}
-              className="w-full resize-y bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder disabled:opacity-60"
-            />
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <span className="text-caption-1-regular text-text-tertiary">
-                {t("mission.chatHint")}
-              </span>
-              <Button
-                type="submit"
-                size="small"
-                iconOnly
-                leadingIcon={ArrowUp}
-                aria-label={t("mission.send")}
-                disabled={generating || input.trim() === ""}
-              />
-            </div>
+function MessageLog({
+  messages,
+  generating,
+}: {
+  messages: MissionFlow["messages"];
+  generating: boolean;
+}) {
+  const { t } = useTranslation();
+  const listRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const element = listRef.current;
+    if (element) element.scrollTop = element.scrollHeight;
+  }, [messages.length, generating]);
+
+  return (
+    <div
+      ref={listRef}
+      role="log"
+      aria-live="polite"
+      aria-label={t("mission.conversationLabel")}
+      className="min-h-0 flex-1 overflow-auto px-4 py-4"
+    >
+      {messages.length === 0 && (
+        <p className="text-body-2-regular leading-relaxed text-text-tertiary">
+          {t("mission.conversationEmpty")}
+        </p>
+      )}
+      {messages.map((message) => (
+        <article key={message.id} className="mb-5">
+          <div className="mb-1.5 text-caption-1-medium text-text-tertiary">
+            {message.role === "user" ? t("mission.roleYou") : t("mission.roleAssistant")}
           </div>
-        </form>
-      </div>
+          {message.text && (
+            <div
+              className={cx(
+                "whitespace-pre-wrap break-words text-body-2-regular leading-relaxed",
+                message.role === "user"
+                  ? "rounded-lg rounded-br-sm border border-separator-border bg-background-secondary-default px-3 py-2 text-text-secondary"
+                  : "text-text-primary",
+              )}
+            >
+              {message.text}
+            </div>
+          )}
+          {message.change && (
+            <div className="mt-2 rounded-md border border-status-blue-text/30 bg-status-blue-background/20 px-3 py-2">
+              <div className="text-caption-1-medium text-status-blue-text">
+                {t("mission.changeCardTitle", { version: message.change.version })}
+              </div>
+              <ul className="mt-1 space-y-0.5">
+                {keyedLines(message.change.lines).map(({ key, text }) => (
+                  <li key={key} className="text-caption-1-regular leading-relaxed text-text-secondary">
+                    {text}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {message.error && (
+            <p className="mt-2 whitespace-pre-wrap break-words text-caption-1-regular leading-relaxed text-status-rose-text">
+              {message.error}
+            </p>
+          )}
+        </article>
+      ))}
+      {generating && (
+        <div className="text-caption-1-regular text-text-tertiary">
+          {t("mission.chatGenerating")}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Composer({
+  input,
+  setInput,
+  generating,
+  hasDraft,
+  submit,
+}: {
+  input: string;
+  setInput: (value: string) => void;
+  generating: boolean;
+  hasDraft: boolean;
+  submit: (text?: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { ownsKey, inputProps } = useImeComposition();
+
+  return (
+    <div className="shrink-0 border-t border-separator-border p-3">
+      <Suggestions hasDraft={hasDraft} submit={submit} />
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="rounded-lg border border-border-button-default bg-background-primary-default p-2 shadow-xs transition-colors focus-within:border-status-blue-text/60">
+          <label htmlFor="mission-chat-input" className="sr-only">
+            {t("mission.composerLabel")}
+          </label>
+          <textarea
+            id="mission-chat-input"
+            {...inputProps}
+            value={input}
+            maxLength={1600}
+            rows={3}
+            disabled={generating}
+            onChange={(event) => setInput(event.target.value)}
+            onKeyDown={(event) => {
+              if (ownsKey(event.nativeEvent)) return;
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                submit();
+              }
+            }}
+            placeholder={t("mission.composerPlaceholder")}
+            className="w-full resize-y bg-transparent text-body-2-regular text-text-primary outline-none placeholder:text-text-placeholder disabled:opacity-60"
+          />
+          <div className="mt-1 flex items-center justify-between gap-2">
+            <span className="text-caption-1-regular text-text-tertiary">
+              {t("mission.chatHint")}
+            </span>
+            <Button
+              type="submit"
+              size="small"
+              iconOnly
+              leadingIcon={ArrowUp}
+              aria-label={t("mission.send")}
+              disabled={generating || input.trim() === ""}
+            />
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function Suggestions({ hasDraft, submit }: { hasDraft: boolean; submit: (text: string) => void }) {
+  const { t } = useTranslation();
+  const suggestions = hasDraft
+    ? [
+        t("mission.suggestionConcurrency"),
+        t("mission.suggestionApprovalAll"),
+        t("mission.suggestionRetry"),
+      ]
+    : [
+        t("mission.suggestionPr"),
+        t("mission.suggestionFeedback"),
+        t("mission.suggestionReport"),
+      ];
+
+  return (
+    <div className="mb-2 flex flex-wrap gap-1.5">
+      {suggestions.map((suggestion) => (
+        <button
+          key={suggestion}
+          type="button"
+          onClick={() => submit(suggestion)}
+          className="cursor-pointer rounded-md border border-separator-border bg-background-primary-default px-2 py-1 text-caption-1-regular text-text-secondary transition-colors hover:bg-background-secondary-hover"
+        >
+          {suggestion}
+        </button>
+      ))}
     </div>
   );
 }

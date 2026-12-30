@@ -1,8 +1,13 @@
 import { ipc } from "@/lib/ipc";
+import { runLifecycles } from "./engine-lifecycle";
 import { runRouting, type BySessionSlice, type SessionState } from "./stream";
 
 /** An observed turn must never inherit the local send's shortcut. */
 export function ownsComputerUse(session: SessionState | undefined, runId: string): boolean {
+  // The lifecycle is keyed by the actual launch id (including legacy ACK
+  // rekeys), whereas the session can disappear or be reused mid-turn.
+  const launch = runLifecycles.get(runId);
+  if (launch?.computerUse != null) return launch.computerUse;
   return !!session?.activeComputerUse && session.streaming && session.observedTurn == null &&
     (!session.computerUseRunId || session.computerUseRunId === runId);
 }

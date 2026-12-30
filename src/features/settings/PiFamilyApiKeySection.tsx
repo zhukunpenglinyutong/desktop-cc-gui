@@ -84,12 +84,14 @@ function ApiKeyEditor({
         <input
           ref={focusInput}
           id={`pi-family-auth-key-${provider.id}`}
+          disabled={saving}
           type={draftVisible ? "text" : "password"}
           value={draftKey}
           autoComplete="off"
           spellCheck={false}
           onChange={(event) => onDraftKeyChange(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
             if (event.key === "Enter") {
               onSave(provider);
             } else if (event.key === "Escape") {
@@ -171,28 +173,85 @@ interface PiFamilyApiKeySectionProps {
   onCloseEditor: () => void;
 }
 
-export function PiFamilyApiKeySection({
-  loadError,
-  storePath,
-  query,
-  onQueryChange,
-  showAll,
-  onToggleShowAll,
-  totalCount,
-  providers,
-  byId,
-  editingId,
-  onOpenEditor,
-  onDelete,
-  draftKey,
-  onDraftKeyChange,
-  draftVisible,
-  onToggleDraftVisible,
-  saving,
-  actionError,
-  onSave,
-  onCloseEditor,
-}: PiFamilyApiKeySectionProps) {
+function ApiKeyRow({ provider, section }: {
+  provider: PiFamilyAuthUiProvider;
+  section: PiFamilyApiKeySectionProps;
+}) {
+  const { t } = useTranslation();
+  const {
+    storePath, byId, editingId, onOpenEditor, onDelete, draftKey, onDraftKeyChange,
+    draftVisible, onToggleDraftVisible, saving, actionError, onSave, onCloseEditor,
+  } = section;
+  const snap = byId.get(provider.id);
+  const state = snap?.state ?? "none";
+  const expanded = editingId === provider.id;
+  return (
+    <div>
+      <div className={cx(ROW, expanded && "border-b-0")}>
+        <BrandIcon iconSrc={provider.iconSrc} />
+        <div className="flex min-w-0 flex-1 flex-col">
+          <p className="truncate text-body-regular text-text-primary">{provider.name}</p>
+          <code className="w-fit truncate rounded border border-dashed border-border-button-default px-1 py-px text-[11px] text-text-tertiary">
+            {snap?.envVar ?? "—"}
+          </code>
+        </div>
+        <KeyStateBadge state={state} />
+        {state === "configured" && snap?.maskedKey ? (
+          <code className="shrink-0 rounded bg-background-tertiary px-1.5 py-0.5 text-[11px] text-text-secondary">
+            {snap.maskedKey}
+          </code>
+        ) : null}
+        {state === "configured" ? (
+          <>
+            <button
+              type="button"
+              disabled={saving}
+              className={TEXT_BTN}
+              onClick={() => onOpenEditor(provider.id)}
+            >
+              {expanded ? t("settings.piAuthCollapse") : t("settings.piAuthEdit")}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              className={cx(TEXT_BTN, "hover:text-text-error-primary")}
+              onClick={() => onDelete(provider)}
+            >
+              {t("settings.piAuthDelete")}
+            </button>
+          </>
+        ) : (
+          <button
+            type="button"
+            disabled={saving}
+            className="shrink-0 rounded-lg border border-border-button-default px-2.5 py-1 text-body-2-medium text-text-primary hover:bg-background-secondary-hover"
+            onClick={() => onOpenEditor(provider.id)}
+          >
+            {expanded ? t("settings.piAuthCollapse") : t("settings.piAuthSetKey")}
+          </button>
+        )}
+      </div>
+      {expanded ? (
+        <ApiKeyEditor
+          provider={provider}
+          snap={snap}
+          storePath={storePath}
+          draftKey={draftKey}
+          onDraftKeyChange={onDraftKeyChange}
+          draftVisible={draftVisible}
+          onToggleDraftVisible={onToggleDraftVisible}
+          saving={saving}
+          error={actionError}
+          onSave={onSave}
+          onClose={onCloseEditor}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+export function PiFamilyApiKeySection(props: PiFamilyApiKeySectionProps) {
+  const { loadError, storePath, query, onQueryChange, showAll, onToggleShowAll, totalCount, providers } = props;
   const { t } = useTranslation();
   return (
     <div className="flex w-full flex-col gap-2">
@@ -219,71 +278,14 @@ export function PiFamilyApiKeySection({
             {t("settings.piAuthLoadFailed")}: {loadError}
           </div>
         ) : null}
-        {providers.map((provider) => {
-          const snap = byId.get(provider.id);
-          const state = snap?.state ?? "none";
-          const expanded = editingId === provider.id;
-          return (
-            <div key={provider.id}>
-              <div className={cx(ROW, expanded && "border-b-0")}>
-                <BrandIcon iconSrc={provider.iconSrc} />
-                <div className="flex min-w-0 flex-1 flex-col">
-                  <p className="truncate text-body-regular text-text-primary">{provider.name}</p>
-                  <code className="w-fit truncate rounded border border-dashed border-border-button-default px-1 py-px text-[11px] text-text-tertiary">
-                    {snap?.envVar ?? "—"}
-                  </code>
-                </div>
-                <KeyStateBadge state={state} />
-                {state === "configured" && snap?.maskedKey ? (
-                  <code className="shrink-0 rounded bg-background-tertiary px-1.5 py-0.5 text-[11px] text-text-secondary">
-                    {snap.maskedKey}
-                  </code>
-                ) : null}
-                {state === "configured" ? (
-                  <>
-                    <button
-                      type="button"
-                      className={TEXT_BTN}
-                      onClick={() => onOpenEditor(provider.id)}
-                    >
-                      {expanded ? t("settings.piAuthCollapse") : t("settings.piAuthEdit")}
-                    </button>
-                    <button
-                      type="button"
-                      className={cx(TEXT_BTN, "hover:text-text-error-primary")}
-                      onClick={() => onDelete(provider)}
-                    >
-                      {t("settings.piAuthDelete")}
-                    </button>
-                  </>
-                ) : (
-                  <button
-                    type="button"
-                    className="shrink-0 rounded-lg border border-border-button-default px-2.5 py-1 text-body-2-medium text-text-primary hover:bg-background-secondary-hover"
-                    onClick={() => onOpenEditor(provider.id)}
-                  >
-                    {expanded ? t("settings.piAuthCollapse") : t("settings.piAuthSetKey")}
-                  </button>
-                )}
-              </div>
-              {expanded ? (
-                <ApiKeyEditor
-                  provider={provider}
-                  snap={snap}
-                  storePath={storePath}
-                  draftKey={draftKey}
-                  onDraftKeyChange={onDraftKeyChange}
-                  draftVisible={draftVisible}
-                  onToggleDraftVisible={onToggleDraftVisible}
-                  saving={saving}
-                  error={editingId === provider.id ? actionError : null}
-                  onSave={onSave}
-                  onClose={onCloseEditor}
-                />
-              ) : null}
-            </div>
-          );
-        })}
+        {props.actionError && !props.editingId && (
+          <div className={cx(ROW, "text-body-regular text-text-error-primary")} role="alert">
+            {props.actionError}
+          </div>
+        )}
+        {providers.map((provider) => (
+          <ApiKeyRow key={provider.id} provider={provider} section={props} />
+        ))}
         {!loadError && providers.length === 0 ? (
           <div className={cx(ROW, "text-body-regular text-text-tertiary")}>
             {t("settings.piAuthEmptySearch", { query })}

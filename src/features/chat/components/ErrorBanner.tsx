@@ -9,15 +9,17 @@ export function ErrorBanner({
   message,
   onDismiss,
   className,
+  action,
 }: {
   message: string | null;
   onDismiss: () => void;
   className?: string;
+  action?: { label: string; onClick: () => void; pending: boolean };
 }) {
   const { t } = useTranslation();
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
-  const paused = hovered || focused;
+  const paused = hovered || focused || !!action?.pending;
   const remainingMs = useRef(AUTO_DISMISS_MS);
   const startedAt = useRef(0);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -65,6 +67,16 @@ export function ErrorBanner({
         className="max-h-32 max-h-[min(8rem,12dvh)] min-w-0 flex-1 overflow-y-auto overscroll-contain whitespace-pre-wrap break-all [@media(max-height:500px)]:max-h-6"
       >
         {message}
+        {action && (
+          <button
+            type="button"
+            className="ms-2 cursor-pointer rounded text-body-medium underline underline-offset-2 disabled:cursor-wait"
+            disabled={action.pending}
+            onClick={action.onClick}
+          >
+            {action.label}
+          </button>
+        )}
       </span>
       <button
         type="button"

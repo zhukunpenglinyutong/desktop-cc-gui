@@ -109,6 +109,22 @@ export function compareEffort(
   return effortKey(requested) === effortKey(served) ? "match" : "mismatch";
 }
 
+function selectionVerdict(
+  model: SelectionVerdict,
+  effort: SelectionVerdict,
+  unresolvedAlias: boolean,
+  modelRequested: boolean,
+): SelectionVerdict {
+  if (model === "mismatch" || effort === "mismatch") return "mismatch";
+  if (unresolvedAlias) return "unknown";
+  if (model === "snapshot") return "snapshot";
+  // The model is what the check is about: when the request named one
+  // but the response never reported its own, a matching effort alone
+  // is not a confirmation.
+  if (modelRequested && model === "unknown") return "unknown";
+  return model !== "unknown" || effort !== "unknown" ? "match" : "unknown";
+}
+
 export function checkResponseSelection(
   check: ResponseCheckState | null | undefined,
 ): ResponseCheckView {
@@ -122,21 +138,7 @@ export function checkResponseSelection(
   const effort = compareEffort(requested.effort, served.effort);
   const unresolvedAlias =
     requested.comparisonModel === null && !!requested.model && !!served.model;
-  const verdict =
-    model === "mismatch" || effort === "mismatch"
-      ? "mismatch"
-      : unresolvedAlias
-        ? "unknown"
-        : model === "snapshot"
-          ? "snapshot"
-          // The model is what the check is about: when the request named one
-          // but the response never reported its own, a matching effort alone
-          // is not a confirmation.
-          : (requestedModel ?? requested.model) !== null && model === "unknown"
-            ? "unknown"
-            : model !== "unknown" || effort !== "unknown"
-              ? "match"
-              : "unknown";
+  const verdict = selectionVerdict(model, effort, unresolvedAlias, (requestedModel ?? requested.model) !== null);
   // A reported request with no response evidence still has something to say
   // when the response side could have answered: the card shows the request
   // and marks the missing side unreported, instead of the check vanishing as

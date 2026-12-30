@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import Download from "lucide-react/dist/esm/icons/download";
 import PanelRightClose from "lucide-react/dist/esm/icons/panel-right-close";
 import PanelRightOpen from "lucide-react/dist/esm/icons/panel-right-open";
 import { PillTab, PillTabList } from "@/components/base/tabs/pill-tab";
@@ -8,6 +9,39 @@ import { pluginPanelTabIcon } from "@/features/plugins/hub/PluginPanelTabIcon";
 import { cx } from "@/utils/cx";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { resolveActivePanelTab, useSortedPanelTabs } from "./use-panel-tabs";
+
+function PanelTabs({ panelTab, onPanelTabChange }: {
+  panelTab: string;
+  onPanelTabChange: (tab: string) => void;
+}) {
+  // Builtin tabs (files/changes) register at module scope in ./panel-tabs;
+  // plugin tabs arrive via ctx.ui.registerPanelTab (plan §4.2 #4).
+  const panelTabs = useSortedPanelTabs();
+  // Persisted tab may point at an unloaded plugin tab; fall back to the
+  // first tab (read-side only, see resolveActivePanelTab).
+  const activeTab = resolveActivePanelTab(panelTabs, panelTab);
+  return (
+    <PillTabList>
+      {panelTabs.map((tab) => {
+        // Plugin pills are icon-only: their labels are plugin-supplied
+        // and the strip is tight. `title` carries the label for hover
+        // and assistive tech; builtin files/changes keep icon+label.
+        const isPluginTab = tab.id.startsWith("plugin:");
+        return (
+          <PillTab
+            key={tab.id}
+            icon={isPluginTab ? pluginPanelTabIcon(tab) : tab.icon}
+            isSelected={activeTab === tab.id}
+            onSelect={() => onPanelTabChange(tab.id)}
+            title={isPluginTab ? tab.label() : undefined}
+          >
+            {isPluginTab ? undefined : tab.label()}
+          </PillTab>
+        );
+      })}
+    </PillTabList>
+  );
+}
 
 /** Tab-strip actions slot: the open-in-app cluster plus the side panel's
  * titlebar header (files/changes pills and collapse toggles). */
@@ -20,6 +54,9 @@ export function ChatPanelHeader({
   panelWidth,
   panelHeaderRef,
   dragging,
+  showExportSession = false,
+  canExportSession = false,
+  onExportSession,
 }: {
   workspacePath: string;
   panelTab: string;
@@ -29,20 +66,34 @@ export function ChatPanelHeader({
   panelWidth: number;
   panelHeaderRef: React.RefObject<HTMLDivElement>;
   dragging: "sidebar" | "panel" | null;
+  showExportSession?: boolean;
+  canExportSession?: boolean;
+  onExportSession?: () => void;
 }) {
   const { t } = useTranslation();
-  // Builtin tabs (files/changes) register at module scope in ./panel-tabs;
-  // plugin tabs arrive via ctx.ui.registerPanelTab (plan §4.2 #4).
-  const panelTabs = useSortedPanelTabs();
-  // Persisted tab may point at an unloaded plugin tab; fall back to the
-  // first tab (read-side only, see resolveActivePanelTab).
-  const activeTab = resolveActivePanelTab(panelTabs, panelTab);
   // One toggle for both directions; labels/icons follow the collapsed state.
   const toggleLabel = t(
     panelCollapsed ? "openApp.expandPanel" : "openApp.collapsePanel",
   );
+  const exportLabel = t("chat.exportSessionMarkdown");
+  const exportTitle = canExportSession ? exportLabel : t("chat.exportMarkdown.noSessionHint");
   return (
     <div className="flex h-full items-center">
+      {showExportSession && onExportSession && (
+        <button
+          type="button"
+          title={exportTitle}
+          aria-label={exportLabel}
+          disabled={!canExportSession}
+          onClick={onExportSession}
+          className={cx(
+            PANEL_TOGGLE_CLASSES,
+            "mr-1 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary",
+          )}
+        >
+          <Download className="size-4" aria-hidden />
+        </button>
+      )}
       <LaunchScriptActions key={workspacePath} workspacePath={workspacePath} />
       <HeaderOpenActions workspacePath={workspacePath} />
       {
@@ -87,25 +138,7 @@ export function ChatPanelHeader({
             className="flex h-full shrink-0 items-center gap-2 px-3"
             style={{ width: panelWidth }}
           >
-            <PillTabList>
-              {panelTabs.map((tab) => {
-                // Plugin pills are icon-only: their labels are plugin-supplied
-                // and the strip is tight. `title` carries the label for hover
-                // and assistive tech; builtin files/changes keep icon+label.
-                const isPluginTab = tab.id.startsWith("plugin:");
-                return (
-                  <PillTab
-                    key={tab.id}
-                    icon={isPluginTab ? pluginPanelTabIcon(tab) : tab.icon}
-                    isSelected={activeTab === tab.id}
-                    onSelect={() => onPanelTabChange(tab.id)}
-                    title={isPluginTab ? tab.label() : undefined}
-                  >
-                    {isPluginTab ? undefined : tab.label()}
-                  </PillTab>
-                );
-              })}
-            </PillTabList>
+            <PanelTabs panelTab={panelTab} onPanelTabChange={onPanelTabChange} />
           </div>
         </div>
       </div>

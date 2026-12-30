@@ -1,7 +1,8 @@
+import { computerUseIpc, engine } from "./chat-ipc-test-fixture";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { listenComputerUseEscape } from "@/lib/events";
-import { ipc, type EngineInfo, type SessionMeta } from "@/lib/ipc";
+import { ipc, type SessionMeta } from "@/lib/ipc";
 
 /**
  * 电脑操控 (computer use) send path: the `/ccgui-cua <task>` flag has to
@@ -18,30 +19,15 @@ vi.mock("@/lib/platform", async (original) => ({
 }));
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    liveRuns: vi.fn(async () => []),
-    listPlanReviews: vi.fn(async () => []),
-    computerUseSetActive: vi.fn(async () => {}),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
+    ...computerUseIpc(),
     rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listPendingPlanReviews: vi.fn(async () => []),
     listArchivedSessions: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),
-    listSessions: vi.fn(async () => []),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-    refreshSessionUsage: vi.fn(async () => null),
+    liveRuns: vi.fn(async () => []),
+    listPlanReviews: vi.fn(async () => []),
   },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
 }));
 
 const WS = "/tmp/ws";
@@ -64,17 +50,6 @@ function engineDeps() {
 
 function done(runId: string, sessionId = "s-1") {
   handleEngineEvents([{ runId, sessionId, engine: "omp", seq: 2, kind: "done", data: {} }], engineDeps());
-}
-
-function engine(id: string, supportsComputerUse: boolean): EngineInfo {
-  return {
-    id,
-    available: true,
-    enabled: true,
-    supportsImages: true,
-    supportsComputerUse,
-    permissions: ["auto"],
-  };
 }
 
 describe("engineSupportsComputerUse", () => {

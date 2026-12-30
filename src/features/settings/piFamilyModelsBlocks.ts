@@ -63,28 +63,8 @@ function yamlKey(line: string): string | null {
   return colon > 0 ? trimmed.slice(0, colon).trim() : null;
 }
 
-function extractYamlProviderBlock(text: string, providerId: string): ProviderBlock | null {
-  const lines = sourceLines(text);
-  let providersLine = -1;
-  let providersIndent = 0;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index].content;
-    if (isBlankOrComment(line)) {
-      continue;
-    }
-    const key = yamlKey(line);
-    if (key === "providers") {
-      providersLine = index;
-      providersIndent = indentation(line);
-      break;
-    }
-  }
-  if (providersLine < 0) {
-    return null;
-  }
-
-  let providerIndent = -1;
+function providerIndentOf(lines: SourceLine[], providersLine: number): number | null {
+  const providersIndent = indentation(lines[providersLine].content);
   for (let index = providersLine + 1; index < lines.length; index += 1) {
     const line = lines[index].content;
     if (isBlankOrComment(line)) {
@@ -95,14 +75,18 @@ function extractYamlProviderBlock(text: string, providerId: string): ProviderBlo
       return null;
     }
     if (yamlKey(line)) {
-      providerIndent = indent;
-      break;
+      return indent;
     }
   }
-  if (providerIndent < 0) {
-    return null;
-  }
+  return null;
+}
 
+function yamlProviderRange(
+  lines: SourceLine[],
+  providersLine: number,
+  providerIndent: number,
+  providerId: string,
+) {
   let startLine = -1;
   let endLine = lines.length;
   for (let index = providersLine + 1; index < lines.length; index += 1) {
@@ -112,12 +96,6 @@ function extractYamlProviderBlock(text: string, providerId: string): ProviderBlo
     }
 
     const indent = indentation(line);
-    if (indent <= providersIndent) {
-      if (startLine >= 0) {
-        endLine = index;
-      }
-      break;
-    }
     if (indent < providerIndent) {
       if (startLine >= 0) {
         endLine = index;
@@ -146,9 +124,19 @@ function extractYamlProviderBlock(text: string, providerId: string): ProviderBlo
     break;
   }
 
-  if (startLine < 0) {
-    return null;
-  }
+  return startLine < 0 ? null : { startLine, endLine };
+}
+
+function extractYamlProviderBlock(text: string, providerId: string): ProviderBlock | null {
+  const lines = sourceLines(text);
+  const providersLine = lines.findIndex((line) => yamlKey(line.content) === "providers");
+  if (providersLine < 0) return null;
+  const providerIndent = providerIndentOf(lines, providersLine);
+  if (providerIndent === null) return null;
+  const range = yamlProviderRange(lines, providersLine, providerIndent, providerId);
+  if (!range) return null;
+  const { startLine } = range;
+  let { endLine } = range;
   while (endLine > startLine + 1 && lines[endLine - 1].content.trim().length === 0) {
     endLine -= 1;
   }
