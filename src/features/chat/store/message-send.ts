@@ -5,6 +5,8 @@ import { newId } from "@/lib/id";
 import i18n from "@/lib/i18n";
 import { sessionKey, type ActiveSession } from "./persistence";
 import {
+  EMPTY_SESSION,
+  type QueuedMessage,
   patchSession,
   resolveLaunchModel,
   resolveSessionEffort,
@@ -28,7 +30,7 @@ import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
 import { assembleBotPrompt, builtInBotShell } from "@/features/bots/bot-prompt";
-import { appendCommittedRows } from "./session-utils";
+import { appendCommittedRows, hasUnsentInput, historyRoute, matchesHistorySource } from "./session-utils";
 import { prepareSessionContributions, sessionContributionScope } from "./session-contributions";
 import { workspaceMetadata } from "./lifecycle";
 import {
@@ -49,6 +51,7 @@ export type SendPrompt = (
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ) => Promise<boolean>;
 
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
@@ -91,6 +94,7 @@ function beginTurn(
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ) {
   const { set, get, pendingSends, computerUseRows } = context;
   const engine = tab.engine;
@@ -109,6 +113,28 @@ function beginTurn(
     patchSession(set, key, { error: i18n.t(cuaRefusal) });
     return null;
   }
+  const listedSource = tab.sessionId
+    ? historyRoute(get(), engine, tab.sessionId, tab.workspacePath)
+    : undefined;
+  const cached = get().bySession[key];
+  // Bot resolution may have awaited IPC after the user clicked "send now".
+  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  const existingSource = cached?.historySource;
+  if (listedSource && cached && !matchesHistorySource(listedSource, existingSource)) {
+    if (hasUnsentInput(get(), key)) {
+      set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
+      return null;
+    }
+    if (cached.streaming || cached.loading || get().streamingByKey[key]) {
+      set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+      return null;
+    }
+    set((s) => ({ bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: listedSource, historyEvicted: true } } }));
+  }
+  if (!listedSource && existingSource && (existingSource.remote || existingSource.workspacePath !== tab.workspacePath)) {
+    set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
+    return null;
+  }
   const { model, effort, provider } = resolveSelection(context, tab, key);
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
@@ -125,6 +151,16 @@ function beginTurn(
   set((s) => ({
     streamingByKey: setSessionFlag(s.streamingByKey, key, true),
   }));
+  const historySource = listedSource
+    ? {
+        workspacePath: listedSource.workspacePath,
+        remote: listedSource.remote,
+        remotePath: listedSource.remotePath,
+        filePath: listedSource.filePath,
+      }
+    : existingSource?.workspacePath === tab.workspacePath
+      ? existingSource
+      : { workspacePath: tab.workspacePath };
   appendCommittedRows(
     set,
     key,
@@ -138,6 +174,8 @@ function beginTurn(
     ],
     {
       streaming: true,
+      ...(queued && { queue: cached.queue.filter(item => item !== queued) }),
+      historySource,
       observedTurn: undefined,
       error: null,
       codexProviderConflict: undefined,
@@ -408,6 +446,7 @@ export async function sendPrompt(
   prompt: string,
   images: string[],
   options?: SendOptions,
+  queued?: QueuedMessage,
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
@@ -455,7 +494,7 @@ export async function sendPrompt(
       }
     }
   }
-  const turn = beginTurn(context, tab, composerText, prompt, images, options);
+  const turn = beginTurn(context, tab, composerText, prompt, images, options, queued);
   if (!turn) return false;
   const { key, engine, hookRunId, workspace, pendingSend, releaseUnacked } = turn;
   const pendingSwitch = get().pendingRuntimeSwitch;

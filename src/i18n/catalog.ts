@@ -364,6 +364,16 @@ export function messages(text: Localize) {
       ),
       toggleSidebar: text("切换侧边栏", "Toggle Sidebar", "사이드바 표시/숨기기"),
       toggleSidebarKeywords: text("sidebar,sessions,cebian,侧边栏", "sidebar,sessions,cebian,侧边栏", "사이드바,세션,cebian,侧边栏"),
+      exportSessionMarkdown: text(
+        "导出当前会话为 Markdown",
+        "Export Current Session as Markdown",
+        "현재 세션을 Markdown으로 내보내기",
+      ),
+      exportSessionMarkdownKeywords: text(
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "내보내기,마크다운,markdown,md,export,share,daochu,导出",
+      ),
       openShortcutsGuide: text("快捷键指南", "Keyboard Shortcuts", "키보드 단축키"),
       openShortcutsGuideKeywords: text(
         "shortcuts,keyboard,hotkeys,kuaijiejian,快捷键,键盘",

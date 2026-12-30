@@ -34,13 +34,41 @@ pub(super) fn parse_agy_session(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> ParsedSession {
+    read_agy_session(path, accepted_internal_frames, false).expect("tolerant AGY reader")
+}
+
+pub(super) fn read_agy_session(
+    path: &Path,
+    accepted_internal_frames: &HashSet<String>,
+    strict: bool,
+) -> Result<ParsedSession, String> {
     let id = conversation_id(path);
-    let mut users = load_user_turns(id.as_deref()).into_iter();
+    let steps = match load_steps(path, strict) {
+        Some(steps) => steps,
+        None if strict => return Err("export_incomplete".into()),
+        None => Vec::new(),
+    };
+    let mut turns = load_user_turns(id.as_deref());
+    let user_count = steps.iter().filter(|(kind, _)| *kind == STEP_USER).count();
+    // 日志缺轮时无法按下标对应，直接用每轮自己的 STEP_USER。
+    if strict && turns.len() > user_count {
+        return Err("export_incomplete".into());
+    }
+    if turns.len() < user_count {
+        turns.clear();
+    }
+    let mut users = turns.into_iter();
     let mut messages = Vec::new();
-    for (step_type, payload) in load_steps(path).unwrap_or_default() {
+    for (step_type, payload) in steps {
         let seq = messages.len() as i64 + 1;
         let message = match step_type {
-            STEP_USER => user_step(seq, &mut users, &payload),
+            STEP_USER => {
+                let user = user_step(seq, &mut users, &payload);
+                if strict && user.is_none() {
+                    return Err("export_incomplete".into());
+                }
+                user
+            }
             STEP_ASSISTANT => assistant_step(seq, &payload, accepted_internal_frames),
             _ => None,
         };
@@ -54,7 +82,7 @@ pub(super) fn parse_agy_session(
         let seq = messages.len() as i64 + 1;
         messages.push(user_message(seq, &turn.text, turn.ts_ms));
     }
-    ParsedSession { messages }
+    Ok(ParsedSession { messages })
 }
 
 fn user_step(
@@ -214,7 +242,7 @@ fn summary_row(path: &Path) -> Option<(String, String, i64)> {
     .ok()
 }
 
-fn load_steps(path: &Path) -> Option<Vec<(i64, Vec<u8>)>> {
+fn load_steps(path: &Path, strict: bool) -> Option<Vec<(i64, Vec<u8>)>> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()?;
@@ -224,7 +252,11 @@ fn load_steps(path: &Path) -> Option<Vec<(i64, Vec<u8>)>> {
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))
         .ok()?;
-    Some(rows.flatten().collect())
+    if strict {
+        rows.collect::<Result<Vec<_>, _>>().ok()
+    } else {
+        Some(rows.flatten().collect())
+    }
 }
 
 fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Message {

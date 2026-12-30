@@ -23,7 +23,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use tauri::Manager;
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
@@ -39,6 +39,7 @@ use device_gate::{gate, now_ms, relayed, token_required, unlock_handler, Gate};
 pub use interfaces::available_lan_ips;
 use interfaces::lan_ip;
 mod dispatch;
+mod export_flow;
 mod history_revision;
 
 use self::dispatch::dispatch;
@@ -573,6 +574,65 @@ async fn ws_handler(
     }
 }
 
+// Split a single serialized JSON snapshot on UTF-8 boundaries. Because valid
+// JSON contains no raw control bytes, re-encoding a slice into `exportChunk`
+// escapes only `"` and `\` (at most 2x, <= 512 KiB), staying under the 1 MiB
+// Cloudflare Worker WebSocket frame cap even after the relay's base64 wrapper.
+const EXPORT_CHUNK_BYTES: usize = 256 * 1024;
+// Under gzip negotiation, a snapshot up to 7 MiB stays below the 16 MiB
+// `MAX_GZIP_BYTES` / `MAX_DECODED_BYTES` limit even under worst-case 2x JSON
+// escaping, and fits in a single compressed binary frame when <= 512 KiB.
+const SINGLE_GZIP_EXPORT_MIN_BYTES: usize = 16 * 1024;
+const SINGLE_GZIP_EXPORT_MAX_BYTES: usize = 7 * 1024 * 1024;
+const MAX_RELAY_BINARY_EXPORT_BYTES: usize = 512 * 1024;
+
+fn export_chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() { return None; }
+        let mut end = text.len().min(EXPORT_CHUNK_BYTES);
+        while !text.is_char_boundary(end) { end -= 1; }
+        let (chunk, rest) = text.split_at(end);
+        text = rest;
+        Some(chunk)
+    })
+}
+
+async fn send_export_chunks(
+    out: &mpsc::Sender<Message>,
+    wire: wire::Encoding,
+    req_id: &Value,
+    cmd: &str,
+    snapshot: &str,
+    mut window: export_flow::Window,
+) -> Option<usize> {
+    // Prefer a single compressed frame when it fits safely under the relay
+    // frame cap. Avoid sending many binary export chunks back-to-back: binary
+    // frames bypass the client's synchronous text fast-path and can trip its
+    // 256-frame / 32 MiB async decode backlog limit.
+    if matches!(wire, wire::Encoding::Gzip)
+        && (SINGLE_GZIP_EXPORT_MIN_BYTES..=SINGLE_GZIP_EXPORT_MAX_BYTES).contains(&snapshot.len())
+    {
+        let single =
+            json!({"type":"exportChunk","id":req_id,"index":0,"payload":snapshot}).to_string();
+        if let Message::Binary(bytes) = wire.response(cmd, single).await {
+            if bytes.len() <= MAX_RELAY_BINARY_EXPORT_BYTES {
+                return out.send(Message::Binary(bytes)).await.ok().map(|()| 1);
+            }
+        }
+    }
+    let mut count = 0usize;
+    for (index, part) in export_chunks(snapshot).enumerate() {
+        window.allow(index).await?;
+        let chunk =
+            json!({"type":"exportChunk","id":req_id,"index":index,"payload":part}).to_string();
+        if out.send(Message::Text(chunk.into())).await.is_err() {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
 #[derive(Deserialize)]
 struct InvokeReq {
     #[serde(rename = "type")]
@@ -648,6 +708,31 @@ async fn drive_socket(
     }
 }
 
+async fn stream_export(
+    app: tauri::AppHandle,
+    req: InvokeReq,
+    out: mpsc::Sender<Message>,
+    wire: wire::Encoding,
+    window: export_flow::Window,
+) {
+    let frame = match dispatch::dispatch_export_json(&app, req.args).await {
+        Ok(snapshot) => {
+            let Some(count) =
+                send_export_chunks(&out, wire, &req.id, &req.cmd, &snapshot, window).await
+            else {
+                return;
+            };
+            Message::Text(
+                json!({"type":"response","id":req.id,"ok":true,"chunked":true,"chunks":count})
+                    .to_string()
+                    .into(),
+            )
+        }
+        Err(error) => wire.reply(&req.cmd, req.id, Err(error)).await,
+    };
+    let _ = out.send(frame).await;
+}
+
 async fn read_socket(
     ctx: WebCtx,
     mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
@@ -659,6 +744,7 @@ async fn read_socket(
     // (send_message) must not stall the read loop or other requests.
     // Re-checked slowly: revoking a device must drop the sockets it already
     // holds, not just its next request.
+    let mut transfers = export_flow::Transfers::default();
     let mut approval = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         tokio::select! {
@@ -667,14 +753,28 @@ async fn read_socket(
                     Some(Ok(Message::Text(text))) => {
                         let Ok(req) = serde_json::from_str::<InvokeReq>(&text) else { continue };
                         if *ctx.stop.borrow() { break; }
-                        if req.kind != "invoke" { continue; }
+                        if req.kind != "invoke" {
+                            transfers.control(&req);
+                            continue;
+                        }
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
-                        tokio::spawn(async move {
-                            let result = dispatch(&app, &req.cmd, req.args).await;
-                            let frame = wire.reply(&req.cmd, req.id, result).await;
-                            let _ = out.send(frame).await;
-                        });
+                        if req.cmd == "load_all_session_messages" && req.args["chunked"] == true {
+                            let window = transfers.begin(&req);
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = window.clone().cancelled() => {},
+                                    _ = stream_export(app, req, out, wire, window) => {},
+                                }
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let result = dispatch(&app, &req.cmd, req.args).await;
+                                let frame = wire.reply(&req.cmd, req.id, result).await;
+                                let _ = out.send(frame).await;
+                            });
+                        }
                     }
                     // Ping/pong handled by tungstenite; ignore the rest.
                     Some(Ok(_)) => {}

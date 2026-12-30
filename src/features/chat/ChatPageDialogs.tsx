@@ -1,4 +1,5 @@
 import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
+import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/base/buttons/button";
 import { ConfirmDialog, ConfirmPopover, ModalShell, PromptDialog } from "@/components/dialogs";
@@ -12,6 +13,7 @@ import { useChatStore } from "./store";
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
   | { kind: "rename"; session: SessionMeta }
+  | { kind: "exportMarkdown"; session: SessionMeta }
   // anchor: pointer position of the delete click — the confirmation opens
   // next to the cursor (ConfirmPopover) instead of screen center; absent
   // (keyboard/no recent pointer) falls back to the centered ConfirmDialog.
@@ -67,10 +69,12 @@ function RenameSessionDialog({ session, onClose }: { session: SessionMeta; onClo
 /** Session rename/delete, dirty-file close, and workspace removal
  * confirmations, rendered above the chat page. */
 export function ChatPageDialogs({
+  onSavingChange,
   dialog,
   onClose,
 }: {
   dialog: ChatPageDialog | null;
+  onSavingChange?: (saving: boolean) => void;
   onClose: () => void;
 }) {
   const unavailable = useChatStore((s) => s.unavailableNewChat);
@@ -83,6 +87,9 @@ export function ChatPageDialogs({
       )}
       {dialog?.kind === "delete" && (
         <DeleteSessionConfirm dialog={dialog} onClose={onClose} />
+      )}
+      {dialog?.kind === "exportMarkdown" && (
+        <ExportSessionDialog onSavingChange={onSavingChange} session={dialog.session} onClose={onClose} />
       )}
       {dialog?.kind === "closeFile" && <DirtyFileDialog path={dialog.path} onClose={onClose} />}
       {dialog?.kind === "workspaceAlias" && <AliasDialog workspaceId={dialog.workspaceId} onClose={onClose} />}

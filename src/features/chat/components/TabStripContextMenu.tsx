@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import X from "lucide-react/dist/esm/icons/x";
 import CircleX from "lucide-react/dist/esm/icons/circle-x";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
@@ -6,14 +7,16 @@ import ArrowLeftToLine from "lucide-react/dist/esm/icons/arrow-left-to-line";
 import ArrowRightToLine from "lucide-react/dist/esm/icons/arrow-right-to-line";
 import Link2 from "lucide-react/dist/esm/icons/link-2";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
+import Download from "lucide-react/dist/esm/icons/download";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { useTranslation } from "react-i18next";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
+import { canExportActiveSession, matchesHistorySource, resolveExportTargetByIdentity } from "../export-target";
 import { useChatStore } from "../store";
 import { copyText } from "@/lib/clipboard";
-import { ipc } from "@/lib/ipc";
+import { ipc, type SessionMeta } from "@/lib/ipc";
 import type { SessionTabItem } from "./SessionTab";
 
 interface TabMenuProps {
@@ -24,6 +27,7 @@ interface TabMenuProps {
   onCloseInactive?: (targetKey?: string) => void;
   onCloseLeft?: (targetKey: string) => void;
   onCloseRight?: (targetKey: string) => void;
+  onExportSession?: (session: SessionMeta) => void;
   onDismiss: () => void;
 }
 
@@ -76,23 +80,60 @@ function closeActions(
   return closeEntries;
 }
 
-function sessionActions(targetTab: SessionTabItem, t: Translate) {
+function tabSource(targetTab?: SessionTabItem) {
+  const target = targetTab?.session;
+  return target?.sessionId ? useChatStore.getState().sessions.find(
+    (meta) => meta.engine === target.engine && meta.sessionId === target.sessionId &&
+      meta.workspacePath === target.workspacePath,
+  ) : undefined;
+}
+
+function sessionActions(
+  targetTab: SessionTabItem,
+  targetMeta: SessionMeta | undefined,
+  onExportSession: ((session: SessionMeta) => void) | undefined,
+  t: Translate,
+) {
   // Same action as the sidebar row's "Refresh rendering": re-read only this
   // session from its native history. A tab that has no native session yet
   // has nothing on disk to re-read.
   const sessionEntries: ContextMenuEntry[] = [];
   const target = targetTab.session;
-  const targetMeta = target?.sessionId
-    ? useChatStore
-        .getState()
-        .sessions.find((meta) => meta.engine === target.engine && meta.sessionId === target.sessionId)
-    : undefined;
   if (targetMeta) {
+    const stillListed = () => {
+      const current = tabSource(targetTab);
+      return current && matchesHistorySource(current, targetMeta);
+    };
+    if (onExportSession) {
+      sessionEntries.push({
+        id: "export-markdown",
+        label: t("chat.exportSessionMarkdown"),
+        icon: <Download className="size-4" aria-hidden />,
+        onSelect: () => {
+          const resolved = target && stillListed() && canExportActiveSession(targetMeta, target)
+            ? resolveExportTargetByIdentity(targetMeta, useChatStore.getState())
+            : { status: "invalid" as const };
+          if (resolved.status === "invalid") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+            return;
+          }
+          if (resolved.status === "empty") {
+            useChatStore.setState({ actionError: t("chat.exportMarkdown.noSessionHint") });
+            return;
+          }
+          onExportSession(resolved.session);
+        },
+      });
+    }
     sessionEntries.push({
       id: "refresh-rendering",
       label: t("chat.refreshSessionRendering"),
       icon: <RefreshCw className="size-4" aria-hidden />,
       onSelect: () => {
+        if (!stillListed()) {
+          useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+          return;
+        }
         void useChatStore.getState().reloadSession(targetMeta);
       },
     });
@@ -185,13 +226,15 @@ export function TabStripContextMenu(props: TabMenuProps) {
   const { t } = useTranslation();
   const split = useSplitStore((s) => s.root !== null);
   const resetLayout = useSplitStore((s) => s.resetLayout);
+  // Keep the source the menu opened on even when a scan re-renders the strip.
+  const source = useMemo(() => tabSource(menu?.tab), [menu]);
 
   if (!menu) return null;
 
   const targetTab = menu.tab;
   const groups = [
     closeActions(props, targetTab, t),
-    sessionActions(targetTab, t),
+    sessionActions(targetTab, source, props.onExportSession, t),
     splitActions(targetTab, split, resetLayout, t),
     fileActions(targetTab, t),
   ];

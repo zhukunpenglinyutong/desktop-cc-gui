@@ -124,10 +124,6 @@ fn opencode_scan_summary_from_storage_tree() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// OpenCode ≥1.18 SQLite fixture: `message.data` / `part.data` carry the
-/// same JSON shapes the tree files held; ids and order live in columns.
-/// Also covers the flat `modelID` the db rows use versus the tree's nested
-/// `model.modelID`.
 fn opencode_db_fixture() -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!("ccgui-extract-db-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -233,5 +229,178 @@ fn opencode_db_parse_reads_sqlite_rows() {
     assert_eq!(summary.first_ts, Some(1_700_000_000_000));
     assert_eq!(summary.last_ts, Some(1_700_000_001_000));
     assert_eq!(summary.message_count, 4);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn opencode_export_refuses_silent_message_and_part_truncation() {
+    let (dir, db) = opencode_db_fixture();
+    let address = crate::history::opencode_db_session_path(&db, "ses_db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (table, parent, count) in [("message", "ses_db", 4097), ("part", "msg_1000", 513)] {
+        conn.execute_batch(&format!(
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{count})
+             INSERT INTO {table} SELECT 'extra'||x, '{parent}', x, '{{}}' FROM n;"
+        ))
+        .unwrap();
+        assert_eq!(
+            export_opencode_session(&address, &HashSet::new()).unwrap_err(),
+            "export_opencode_limit"
+        );
+        conn.execute_batch(&format!("DELETE FROM {table} WHERE id LIKE 'extra%'"))
+            .unwrap();
+    }
+    assert!(!export_opencode_session(&address, &HashSet::new())
+        .unwrap()
+        .is_empty());
+    conn.execute_batch(
+        "ALTER TABLE part ADD COLUMN session_id TEXT; UPDATE part SET session_id='other';",
+    )
+    .unwrap();
+    assert_eq!(
+        export_opencode_session(&address, &HashSet::new()).unwrap_err(),
+        "export_source_mismatch"
+    );
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opencode_corrupt_rows_stay_tolerant_for_reading_and_fail_strictly_on_export() {
+    let (dir, db) = opencode_db_fixture();
+    let address = crate::history::opencode_db_session_path(&db, "ses_db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    // Inject a BLOB row (non-TEXT `data`) and an invalid JSON row in the middle.
+    conn.execute(
+        "INSERT INTO message VALUES ('msg_1500_blob', 'ses_db', 1500, X'deadbeef')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('prt_02_bad_json', 'msg_2000', 2, '{not-json')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    // Normal chat reader and sidebar scanner keep the healthy rows instead of blanking the session.
+    let parsed = parse_session_file("opencode", &address, &HashSet::new()).unwrap();
+    assert!(parsed.messages.iter().any(|m| m.text == "hello opencode"));
+    assert!(parsed.messages.iter().any(|m| m.text == "done"));
+
+    let summary = scan_summary_file("opencode", &address, &HashSet::new()).unwrap();
+    assert_eq!(summary.title, "hello opencode");
+    assert!(summary.message_count >= 4);
+
+    // Strict export refuses corrupt rows rather than silently dropping messages/parts.
+    assert!(export_opencode_session(&address, &HashSet::new()).is_err());
+
+    // Remove the BLOB message so only the bad JSON part remains; export must still fail strictly.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("DELETE FROM message WHERE id='msg_1500_blob'", [])
+        .unwrap();
+    drop(conn);
+    assert!(export_opencode_session(&address, &HashSet::new()).is_err());
+    assert!(parse_session_file("opencode", &address, &HashSet::new())
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| m.text == "done"));
+
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn opencode_tree_export_fails_strictly_on_missing_meta_corrupt_json_overflow_and_unreadable_dir() {
+    let dir = std::env::temp_dir().join(format!(
+        "ccgui-opencode-tree-strict-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let storage = dir.join("storage");
+    let meta = storage.join("session/proj/ses_tree.json");
+    let msg_dir = storage.join("message/ses_tree");
+    let part_dir = storage.join("part/msg_1");
+    std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&msg_dir).unwrap();
+    std::fs::create_dir_all(&part_dir).unwrap();
+    std::fs::write(&meta, serde_json::json!({"id": "ses_tree"}).to_string()).unwrap();
+    std::fs::write(
+        msg_dir.join("msg_1.json"),
+        serde_json::json!({"id": "msg_1", "role": "user", "time": {"created": 1}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        part_dir.join("prt_1.json"),
+        serde_json::json!({"type": "text", "text": "healthy tree message"}).to_string(),
+    )
+    .unwrap();
+
+    // Healthy tree exports cleanly.
+    let ok_rows = export_opencode_session(&meta, &HashSet::new()).unwrap();
+    assert_eq!(ok_rows.len(), 1);
+    assert_eq!(ok_rows[0].text, "healthy tree message");
+
+    let extra = msg_dir.join("msg_2.json");
+    for bad in [
+        serde_json::json!({"id":"msg_2","role":"user","sessionID":"ses_other"}),
+        serde_json::json!({"id":"msg_2"}),
+        serde_json::json!({"role":"user"}),
+        serde_json::json!({"id":"msg_3","role":"assistant"}),
+    ] {
+        std::fs::write(&extra, bad.to_string()).unwrap();
+        assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+    }
+    std::fs::remove_file(extra).unwrap();
+    let foreign = part_dir.join("prt_2.json");
+    std::fs::write(
+        &foreign,
+        r#"{"type":"text","messageID":"msg_2","text":"foreign"}"#,
+    )
+    .unwrap();
+    assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+    std::fs::remove_file(foreign).unwrap();
+
+    // 1. Corrupt part JSON: normal reader/scanner tolerate and keep healthy parts; strict export fails.
+    let bad_part = part_dir.join("prt_2_bad.json");
+    std::fs::write(&bad_part, "{broken").unwrap();
+    let parsed = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+    assert_eq!(parsed.messages.len(), 1);
+    assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+    std::fs::remove_file(&bad_part).unwrap();
+
+    // 2. Part count overflow (>512): strict export returns export_opencode_limit.
+    for i in 2..=513 {
+        std::fs::write(
+            part_dir.join(format!("prt_{i:04}.json")),
+            serde_json::json!({"type": "text", "text": ""}).to_string(),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        export_opencode_session(&meta, &HashSet::new()).unwrap_err(),
+        "export_opencode_limit"
+    );
+    for i in 2..=513 {
+        std::fs::remove_file(part_dir.join(format!("prt_{i:04}.json"))).unwrap();
+    }
+
+    // 3. Unreadable part directory (non-NotFound I/O error): strict export fails instead of dropping parts.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&part_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Skip assertion if running as root (root bypasses 0o000).
+        if std::fs::read_dir(&part_dir).is_err() {
+            assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+            // Normal parse stays tolerant without panicking.
+            let _ = parse_session_file("opencode", &meta, &HashSet::new()).unwrap();
+        }
+        std::fs::set_permissions(&part_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 4. Deleted session metadata file: strict export fails explicitly rather than returning empty.
+    std::fs::remove_file(&meta).unwrap();
+    assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
+
     std::fs::remove_dir_all(&dir).ok();
 }

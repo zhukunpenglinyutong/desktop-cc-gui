@@ -36,7 +36,7 @@ pub(super) fn atomic_write_existing_checked(
 
 /// Stream a replacement through the same identity, permission and conflict
 /// checks as editor saves. The caller owns the original backup policy.
-pub(in crate::history) fn stage_existing(
+pub(crate) fn stage_existing(
     path: &Path,
     original: &Metadata,
     original_bytes: Option<&[u8]>,

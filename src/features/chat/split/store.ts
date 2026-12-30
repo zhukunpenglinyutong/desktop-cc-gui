@@ -1,6 +1,8 @@
 import { create } from "zustand";
+import i18n from "@/lib/i18n";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { useChatStore } from "../store";
+import { composerSourceChanged, historyRoute, sessionsByKey, sourceConflict } from "../store/session-utils";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
 import {
   findPane,
@@ -105,6 +107,18 @@ function createDropActions(
     dropSession: (targetPaneId, zone, session) => {
       const { root } = get();
       const sessionKeyValue = keyOf(session);
+      // Recheck on drop. A drag can outlive a rescan or the original tab.
+      // Never commit a pane if the chat store will refuse to activate it.
+      if (session.sessionId && sessionKeyValue) {
+        const chat = useChatStore.getState();
+        const row = historyRoute(chat, session.engine, session.sessionId, session.workspacePath);
+        const conflict = row ? sourceConflict(chat, sessionKeyValue, row)
+          : composerSourceChanged(chat, session) ? "chat.exportMarkdown.sourceError" : undefined;
+        if (conflict) {
+          useChatStore.setState({ actionError: i18n.t(conflict) });
+          return;
+        }
+      }
 
       if (!root) {
         // 单栏模式：中心 = 直接切到该会话；边 = 以当前会话为邻切出分屏。
@@ -345,15 +359,21 @@ export function sessionFromThreadId(threadId: string | undefined): ActiveSession
       ? { engine: draft.engine, sessionId: null, workspacePath: draft.workspacePath }
       : null;
   }
+  const chat = useChatStore.getState();
+  const source = sessionsByKey(chat.sessions).get(threadId);
+  if (source) {
+    const { engine, sessionId, workspacePath } = source;
+    // Split panes also use the live engine/id slot. Never re-use another workspace's tab.
+    if (sourceConflict(chat, sessionKey(engine, sessionId, workspacePath), source)) return null;
+    return { engine, sessionId, workspacePath };
+  }
+  if (threadId.startsWith("[")) return null;
   const slash = threadId.indexOf("/");
   if (slash <= 0) return null;
   const engine = threadId.slice(0, slash);
   const sessionId = threadId.slice(slash + 1);
-  const chat = useChatStore.getState();
-  const tab = chat.openTabs.find((t) => t.engine === engine && t.sessionId === sessionId);
-  if (tab) return tab;
-  const meta = chat.sessions.find((s) => s.engine === engine && s.sessionId === sessionId);
-  return meta ? { engine, sessionId, workspacePath: meta.workspacePath } : null;
+  if (chat.sessions.some((s) => s.engine === engine && s.sessionId === sessionId)) return null;
+  return chat.openTabs.find((t) => t.engine === engine && t.sessionId === sessionId) ?? null;
 }
 
 /** 「在右侧/下方分屏打开」类入口：等价于把会话拖到聚焦格的对应边上。 */

@@ -55,7 +55,7 @@ export function setup(messages: Message[] = [dispatch()], subagentHistory: Messa
     archivedSessionKeys: {},
     pendingPlanReviewsByKey: {},
     bySession: { [KEY]: { ...EMPTY_SESSION, messages, subagentHistory, nextBefore: 77 } },
-    openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], unseen: {}, providers: {}, models: {},
+    openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], hiddenRemoteSessions: [], unseen: {}, providers: {}, models: {},
     restoredSessionKeys: { [KEY]: true }, streamingByKey: {}, retryingByKey: {},
   }) as unknown as ChatStore);
   const loadHistoryPage = vi.fn<LoadHistoryPage>(async () => page([]));

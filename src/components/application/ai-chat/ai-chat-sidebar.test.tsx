@@ -6,6 +6,14 @@ import type { AiChatRepo } from "./ai-chat-sidebar";
 import * as remoteControl from "@/hooks/use-remote-control";
 import i18n from "@/lib/i18n";
 
+// Remote-control status and settings subscriptions must not open a WebBridge
+// socket while the test counts sidebar clock timers.
+vi.mock("@/lib/transport", async (original) => ({
+  ...(await original<typeof import("@/lib/transport")>()),
+  invoke: vi.fn(async () => false),
+  listen: vi.fn(async () => () => {}),
+}));
+
 it("updates idle thread times across minute boundaries and a clock rollback without a catalog refresh", async () => {
   // The sidebar's WebSocket connection timeout is independent of the relative-time clock.
   vi.spyOn(remoteControl, "useRemoteControl").mockReturnValue(false);

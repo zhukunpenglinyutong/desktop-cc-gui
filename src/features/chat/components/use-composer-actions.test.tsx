@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { beforeEach, expect, it, vi } from "vitest";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore } from "../store";
+import { EMPTY_SESSION } from "../store/stream";
 import { moveComposerState, NO_ATTACHMENT_MOVES } from "../store/attachments";
 import { useComposerActions } from "./use-composer-actions";
 
@@ -69,5 +70,46 @@ it.each(["switch", "adopt", "archive"])("routes delayed file mentions to the ori
     expect(input.insertText).toHaveBeenCalledWith("@/w/b.md ");
   } finally {
     await act(async () => root.unmount());
+  }
+});
+
+it.each([false, true])("keeps unsent composer input if a catalog update replaces its source (streaming=%s)", async streaming => {
+  const root = createRoot(document.createElement("div"));
+  const before = useChatStore.getState();
+  const active = { engine: "claude", sessionId: "B", workspacePath: "/w" };
+  const source = {
+    ...active, title: "B", remote: true, remotePath: "/before", filePath: "",
+    fileSize: 1, fileMtimeMs: 1, preview: "", createdAt: 1, updatedAt: 1, messageCount: 1,
+    pinned: false, customTitle: null,
+  };
+  const send = vi.fn(async () => false);
+  const queueMessage = vi.fn();
+  const clearImages = vi.fn();
+  function Composer() {
+    latest = useComposerActions({
+      active, sessionKey: keyB, streaming, images: ["photo.png"], clearImages,
+      importImageFiles: vi.fn(), supportsImages: true, composerInputRef,
+    });
+    return null;
+  }
+  try {
+    useChatStore.setState({
+      active, openTabs: [active], sessions: [source], send, queueMessage, actionError: null,
+      bySession: { [keyB]: { ...EMPTY_SESSION, historySource: source } },
+    });
+    await act(async () => root.render(<Composer />));
+    act(() => {
+      useChatStore.setState({ sessions: [{ ...source, remotePath: "/after" }] });
+      latest.submit("草稿 B");
+    });
+    const state = useChatStore.getState();
+    expect(state.actionError).toBeTruthy();
+    expect(state.drafts[keyB]).toBe("草稿 B");
+    expect(clearImages).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(queueMessage).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => root.unmount());
+    useChatStore.setState(before);
   }
 });
