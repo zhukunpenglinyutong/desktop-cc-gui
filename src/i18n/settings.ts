@@ -588,6 +588,8 @@ export function settingsMessages(text: Localize) {
     themeSystem: text("跟随系统", "System", "시스템"),
     themeLight: text("浅色", "Light", "라이트"),
     themeDark: text("深色", "Dark", "다크"),
+    switchToDark: text("切换到深色模式", "Switch to dark mode", "다크 모드로 전환"),
+    switchToLight: text("切换到浅色模式", "Switch to light mode", "라이트 모드로 전환"),
     language: text("语言", "Language", "언어"),
     appearance: text("外观", "Appearance", "모양"),
     titlebar: text("标题栏样式", "Titlebar style", "제목 표시줄 스타일"),

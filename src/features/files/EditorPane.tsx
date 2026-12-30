@@ -7,6 +7,7 @@ import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import { useTranslation } from "react-i18next";
 import type { FileContent } from "@/lib/ipc";
 import { Button } from "@/components/base/buttons/button";
+import { useIsDark } from "@/hooks/use-is-dark";
 import { cx } from "@/utils/cx";
 import { useActionFeedback } from "@/components/base/action-feedback";
 import { CenteredSpinner, EmptyState } from "@/components/base/empty-state";
@@ -52,24 +53,6 @@ const CM_LINE_SELECTION = lineNumbers({
     },
   },
 });
-
-/** Tracks the app theme class on <html> so CodeMirror follows light/dark. */
-function useIsDark(): boolean {
-  const [dark, setDark] = useState(() =>
-    document.documentElement.classList.contains("dark"),
-  );
-  useEffect(() => {
-    const observer = new MutationObserver(() =>
-      setDark(document.documentElement.classList.contains("dark")),
-    );
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class"],
-    });
-    return () => observer.disconnect();
-  }, []);
-  return dark;
-}
 
 export function EditorPane({ path }: { path: string }) {
   const entry = useFilesStore((s) => s.fileStates[path]);

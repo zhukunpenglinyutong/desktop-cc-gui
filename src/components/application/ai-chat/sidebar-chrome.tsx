@@ -6,9 +6,11 @@ import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import Globe from "lucide-react/dist/esm/icons/globe";
 import LayoutGrid from "lucide-react/dist/esm/icons/layout-grid";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
+import Moon from "lucide-react/dist/esm/icons/moon";
 import PanelLeft from "lucide-react/dist/esm/icons/panel-left";
 import ScanSearch from "lucide-react/dist/esm/icons/scan-search";
 import Settings from "lucide-react/dist/esm/icons/settings";
+import Sun from "lucide-react/dist/esm/icons/sun";
 import Workflow from "lucide-react/dist/esm/icons/workflow";
 import {
   WorkspaceBlankContextMenu,
@@ -22,9 +24,15 @@ import {
 } from "@/components/application/ai-chat/thread-context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
+import { useChatStore } from "@/features/chat/store";
+import { persistSettings, readEditorSettings } from "@/features/settings/settings-write";
+import { applyTheme } from "@/features/settings/theme";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
 import { WindowControls } from "@/components/application/window-controls";
+import { useIsDark } from "@/hooks/use-is-dark";
 import { useRemoteControl } from "@/hooks/use-remote-control";
+import { errorText } from "@/lib/errors";
+import { isWeb } from "@/lib/platform";
 import { compareByOrder, sidebarNavRegistry, useRegistry } from "@ccgui/plugin-sdk";
 
 import { SidebarDisclosure } from "./repo-tree";
@@ -289,31 +297,76 @@ export function SidebarPrimaryNav({
   );
 }
 
-/** Secondary nav (设置) with the floating web-remote badge. The badge is
- *  floating, not laid out: it covers the empty half of the row (设置 keeps
- *  its full width and hover) and lets clicks through. */
+function SidebarThemeToggle() {
+  const { t } = useTranslation();
+  const dark = useIsDark();
+  const [saving, setSaving] = useState(false);
+  const label = t(dark ? "settings.switchToLight" : "settings.switchToDark");
+  const Icon = dark ? Sun : Moon;
+
+  const toggle = async () => {
+    const theme = dark ? "light" : "dark";
+    const errors: string[] = [];
+    setSaving(true);
+    try {
+      const result = await persistSettings(() => ({ theme }));
+      // Native validation can commit the new settings and still report a warning.
+      if (!result.ok) errors.push(errorText(result.error));
+      const saved = result.ok ? result.settings : await readEditorSettings();
+      if (saved.theme === theme) applyTheme(theme, { syncNative: !isWeb });
+    } catch (error) {
+      errors.push(errorText(error));
+    } finally {
+      setSaving(false);
+    }
+    if (errors.length) {
+      useChatStore.setState({ actionError: `${t("settings.theme")} · ${errors.join("\n")}` });
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      disabled={saving}
+      onClick={toggle}
+      className={cx(headerButtonClasses, "shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-wait motion-reduce:transition-none")}
+    >
+      <Icon className="size-4" strokeWidth={1.75} aria-hidden />
+    </button>
+  );
+}
+
 export function SidebarFooter({ onOpenSettings }: { onOpenSettings?: () => void }) {
   const { t } = useTranslation();
   const remoteActive = useRemoteControl();
+  const remoteId = useId();
   return (
-    <div className="flex w-full shrink-0 flex-col gap-3 px-3 pb-3">
-      <div className="relative flex w-full items-center">
-        <nav className="flex w-full flex-col gap-1">
-          <NavItem icon={Settings} label={t("settings.title")} onClick={onOpenSettings} />
-        </nav>
+    <nav className="flex w-full shrink-0 items-center gap-0.5 border-t border-separator-border px-[3px] pt-2">
+      <button
+        type="button"
+        onClick={onOpenSettings}
+        aria-label={t("settings.title")}
+        aria-describedby={remoteActive ? remoteId : undefined}
+        className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center justify-between gap-x-1.5 gap-y-1 rounded-lg px-1.5 py-2 text-body-2-medium text-text-primary/80 outline-none transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+      >
+        <span className="flex min-w-0 items-center gap-2.5">
+          <Settings className="size-4 shrink-0 text-foreground-icon-secondary" strokeWidth={1.75} aria-hidden />
+          <span className="truncate">{t("settings.title")}</span>
+        </span>
         {remoteActive && (
-          <div
-            title={t("settings.webRemoteActive")}
-            className="pointer-events-none absolute right-0 top-1/2 flex -translate-y-1/2 items-center gap-1.5 rounded-full bg-button-primary px-2.5 py-1 shadow-xs"
+          <span
+            id={remoteId}
+            className="flex min-w-0 items-center gap-1 rounded-full bg-button-primary px-1.5 py-0.5 text-caption-2-medium text-text-white"
           >
-            <span aria-hidden className="size-1.5 animate-pulse rounded-full bg-text-white" />
-            <span className="text-body-2-medium whitespace-nowrap text-text-white">
-              {t("settings.webRemoteActive")}
-            </span>
-          </div>
+            <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-text-white motion-reduce:animate-none" />
+            {t("settings.webRemoteActive")}
+          </span>
         )}
-      </div>
-    </div>
+      </button>
+      <SidebarThemeToggle />
+    </nav>
   );
 }
 
