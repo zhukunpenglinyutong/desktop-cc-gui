@@ -13,6 +13,12 @@ describe("formatFileSize", () => {
     expect(formatFileSize(2.5 * 1024 * 1024)).toBe("2.5 MB");
   });
 
+  it("moves to MB instead of showing 1024.0 KB just below 1 MB", () => {
+    expect(formatFileSize(1024 * 1024 - 52)).toBe("1023.9 KB");
+    expect(formatFileSize(1024 * 1024 - 51)).toBe("1.0 MB");
+    expect(formatFileSize(1024 * 1024 - 1)).toBe("1.0 MB");
+  });
+
   it("returns an empty string for invalid input so callers can omit it", () => {
     expect(formatFileSize(Number.NaN)).toBe("");
     expect(formatFileSize(-1)).toBe("");
