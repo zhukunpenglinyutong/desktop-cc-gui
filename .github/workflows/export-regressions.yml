@@ -36,6 +36,7 @@ jobs:
         run: >-
           pnpm exec vitest run
           src/features/chat/export-paste-r4.test.ts
+          src/features/chat/export-paste-matrix.test.ts
           src/features/chat/export-markdown.test.ts
           src/features/chat/export-quick-markdown.test.ts
           src/features/chat/export-markdown-entries.test.tsx
@@ -64,6 +65,8 @@ jobs:
             markdown_export export_snapshot strict_export remote_export_flushes codex_zst_remote
             history::agy::tests::protocol::export_ history::agy::tests::visibility::review_export_
             history::reader::tests::export:: web::dispatch::tests::export_ web::tests::export_
+            history::reader::tests::export_matrix::
+            history::reader::tests::pages::load_all_session_messages
             web::tests::chunked_export_ web::tests::send_export_ web::tests::slow_export_
             agent_provenance_tests agent_provenance_uses_claude agent_provenance_with_image
             force_reload_opencode opencode live_and_reloaded_bot_turn pasted_text

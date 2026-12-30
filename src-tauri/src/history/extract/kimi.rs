@@ -35,6 +35,10 @@ pub(super) fn extract_kimi_line(value: &Value) -> LineRows {
                         vec![LineRow::new("assistant", text, ts)]
                     }
                 }
+                Some("think") => part["think"].as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| LineRow::new("thinking", text.to_owned(), ts))
+                    .into_iter().collect(),
                 Some("tool_call") => {
                     let name = part
                         .get("name")
@@ -46,8 +50,9 @@ pub(super) fn extract_kimi_line(value: &Value) -> LineRows {
                         .get("arguments")
                         .or_else(|| part.get("input"))
                         .or_else(|| part.get("args"));
-                    vec![LineRow::tool(name, args, None, ts)]
+                    vec![LineRow::tool(name, args, part["id"].as_str(), ts)]
                 }
+                Some("tool_result") => super::identified_tool_result(part, ts),
                 _ => Vec::new(),
             }
         }

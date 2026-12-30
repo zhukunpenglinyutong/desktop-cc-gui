@@ -214,13 +214,13 @@ fn force_reload_opencode_part_change_replaces_metadata_stat_cache() {
         ),
         "after!"
     );
-    let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+    let export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
     assert_eq!(
         assistant_text(&page_from_cached(&export, None, None)),
         "after!"
     );
     std::fs::write(&part, json!({"type":"text","text":"later!"}).to_string()).unwrap();
-    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
     assert_eq!(
         assistant_text(&page_from_cached(&next_export, None, None)),
         "later!"
@@ -291,7 +291,7 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
         ),
         "after!"
     );
-    let export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+    let export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
     assert_eq!(
         assistant_text(&page_from_cached(&export, None, None)),
         "after!"
@@ -301,7 +301,7 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
         [json!({"type":"text","text":"later!"}).to_string()],
     )
     .unwrap();
-    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit").unwrap();
+    let next_export = local_markdown_snapshot(&db, "opencode", "ses_edit", "/ws", None).unwrap();
     assert_eq!(
         assistant_text(&page_from_cached(&next_export, None, None)),
         "later!"

@@ -534,14 +534,15 @@ pub(super) fn remote_session_page_blocking(
     Ok(page_from_cached(&cached, limit, before_seq))
 }
 
-/// Sync body of `load_all_session_messages` for a local transcript.
-pub(super) fn load_all_session_messages_blocking(
+/// Both export flows must still point at the selected catalog entry after
+/// a save dialog or a catalog refresh. Some new tabs have no indexed path yet.
+pub(super) fn local_export_path(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
     workspace: &str,
-    expected_path: &str,
-) -> Result<Vec<Message>, String> {
+    expected_path: Option<&str>,
+) -> Result<PathBuf, String> {
     let path = db
         .read()
         .query_row(
@@ -551,16 +552,30 @@ pub(super) fn load_all_session_messages_blocking(
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .filter(|path| path.to_str() == Some(expected_path) && !expected_path.is_empty())
+        .filter(|path| !path.as_os_str().is_empty() && expected_path.is_none_or(|p| path.to_str() == Some(p)))
         .ok_or_else(|| "export_source_mismatch".to_string())?;
-    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
-    if engine == "opencode" {
+    if matches!(engine, "opencode" | "agy") {
         let actual = crate::history::split_opencode_db_path(&path)
             .map(|(_, id)| id)
             .or_else(|| path.file_stem()?.to_str().map(str::to_owned));
         if actual.as_deref() != Some(session_id) {
             return Err("export_source_mismatch".into());
         }
+    }
+    Ok(path)
+}
+
+/// Sync body of `load_all_session_messages` for a local transcript.
+pub(super) fn load_all_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: &str,
+    expected_path: &str,
+) -> Result<Vec<Message>, String> {
+    let path = local_export_path(db, engine, session_id, workspace, Some(expected_path))?;
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    if engine == "opencode" {
         let mut messages =
             crate::history::extract::export_opencode_session(&path, &accepted_frames)?;
         crate::history::images::externalize_messages(&mut messages);

@@ -496,7 +496,7 @@ fn codex_local_markdown_export_snapshot_rejects_truncated_assistant_records() {
         let file = scratch.0.join(format!("{id}.jsonl"));
         std::fs::write(&file, transcript).unwrap();
         register_history_source(&db, "codex", &id, &file);
-        let error = local_markdown_snapshot(&db, "codex", &id)
+        let error = local_markdown_snapshot(&db, "codex", &id, "/ws", None)
             .err()
             .expect("truncated Codex export snapshot must fail closed");
         assert!(error.contains("incomplete Codex transcript"), "{error}");
@@ -529,7 +529,7 @@ fn codex_export_snapshot_reads_one_file_across_replacement() {
         }));
     });
 
-    match local_markdown_snapshot(&db, "codex", id) {
+    match local_markdown_snapshot(&db, "codex", id, "/ws", None) {
         Ok(snapshot) => {
             let page = page_from_cached(&snapshot, None, None);
             assert_eq!(page.messages.len(), 2);
@@ -556,7 +556,7 @@ fn pi_and_omp_export_snapshots_reject_corrupt_and_partial_transcripts() {
             let file = scratch.0.join(format!("{id}.jsonl"));
             std::fs::write(&file, &content).unwrap();
             register_history_source(&db, engine, &id, &file);
-            let error = local_markdown_snapshot(&db, engine, &id)
+            let error = local_markdown_snapshot(&db, engine, &id, "/ws", None)
                 .err()
                 .expect("corrupt/partial transcript export must fail closed");
             assert!(
@@ -679,7 +679,7 @@ fn selected_codex_id_is_checked_through_the_last_decoded_header() {
         let wrong = codex_rollout("B", CODEX_USER_RECORD);
         std::fs::write(&path, encode(&good)).unwrap();
         register_history_source(&db, "codex", id, &path);
-        let read = || local_markdown_snapshot(&db, "codex", id);
+        let read = || local_markdown_snapshot(&db, "codex", id, "/ws", None);
         assert_eq!(
             page_from_cached(&read().unwrap(), None, None).messages[0].text,
             "hello"

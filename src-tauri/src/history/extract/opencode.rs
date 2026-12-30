@@ -534,10 +534,19 @@ fn tool_row(part: &Value, part_ts: Option<String>) -> LineRow {
         .to_string();
     let state = part.get("state");
     let input = state.and_then(|s| s.get("input"));
-    let output = state
-        .and_then(|s| s.get("output"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    // Keep the same error receipt as the live OpenCode session. A failed
+    // call has state.error instead of state.output.
+    let result = state.and_then(|s| {
+        if s["status"] == "error" {
+            Some(serde_json::json!({
+                "text": s["error"].as_str().unwrap_or("tool error"), "isError": true
+            }))
+        } else {
+            s.get("output")
+                .filter(|v| !v.is_null() && !v.as_str().is_some_and(|text| text.trim().is_empty()))
+                .cloned()
+        }
+    });
     LineRow {
         path: input.and_then(crate::engine::tool_path_arg),
         args: input.and_then(crate::engine::parse_tool_args_value),
@@ -546,11 +555,7 @@ fn tool_row(part: &Value, part_ts: Option<String>) -> LineRow {
             .get("callID")
             .and_then(Value::as_str)
             .map(str::to_string),
-        result: if output.trim().is_empty() {
-            None
-        } else {
-            Some(Value::String(output.to_string()))
-        },
+        result,
         ..LineRow::new("tool", name, part_ts)
     }
 }
@@ -810,11 +815,6 @@ mod dialog {
             None => opencode_tree_messages(session_path, mode)?,
         };
         let mut out = Vec::new();
-        let normalize = if mode.strict {
-            super::super::export::normalize_export_row
-        } else {
-            normalize_extracted_row
-        };
         let count = messages.len();
         for (index, (message, parts)) in messages.into_iter().enumerate() {
             if parts.is_empty() {
@@ -837,7 +837,9 @@ mod dialog {
             }
             let rows: LineRows = opencode_message_rows(&message, &parts, mode.images)
                 .into_iter()
-                .filter_map(|row| normalize(row, accepted_internal_frames))
+                // The dialog retains references for externalize_messages.
+                // Quick export selects CountOnly in its own reader.
+                .filter_map(|row| normalize_extracted_row(row, accepted_internal_frames))
                 .collect();
             if mode.strict
                 && message["role"] == "user"

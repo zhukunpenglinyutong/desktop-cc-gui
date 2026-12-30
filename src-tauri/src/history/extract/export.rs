@@ -77,10 +77,19 @@ pub(in crate::history) fn export_line_messages(
         Ok(())
     })?;
     crate::history::images::externalize_messages(&mut parsed.messages);
+    // Legacy configurable-export clients count the slots in images. Keep
+    // those slots alongside imageCount without loading remote blob data.
+    if matches!(engine, "pi" | "omp" | "dsh") {
+        for row in &mut parsed.messages {
+            if let Some(count) = row.image_count {
+                row.images.resize_with(count as usize, String::new);
+            }
+        }
+    }
     Ok(parsed.messages)
 }
 
-fn validate_owner(engine: &str, session_id: &str, value: &Value) -> Result<(), String> {
+pub(super) fn validate_owner(engine: &str, session_id: &str, value: &Value) -> Result<(), String> {
     if matches!(engine, "claude" | "qoder" | "qoder-cn" | "codebuddy") {
         for key in ["sessionId", "session_id", "sessionID"] {
             if value
@@ -238,6 +247,11 @@ pub(super) fn extract_export_rows(
         return Err("export_incomplete".into());
     }
     let (role, content) = match (engine, kind) {
+        ("kimi", "turn.prompt") => ("user", &value["input"]),
+        ("minimax", _) => match value["message"]["role"].as_str() {
+            Some(role @ ("user" | "assistant")) => (role, &value["message"]["content"]),
+            _ => return Ok(rows),
+        },
         ("dsh", "user/message") => ("user", &value["data"]["content"]),
         ("dsh", "assistant/message") => ("assistant", &value["data"]["message"]["content"]),
         ("grok", "user" | "assistant") if value.get("synthetic_reason").is_none() => {
@@ -271,7 +285,9 @@ pub(super) fn extract_export_rows(
     if count > 0 {
         let count = u32::try_from(count).map_err(|_| "export_incomplete")?;
         if let Some(row) = rows.iter_mut().rev().find(|row| row.role == role) {
-            row.image_count = Some(count);
+            // An annotation and a typed image part can describe the same
+            // attachment. Prefer the more complete representation.
+            row.image_count = Some(count.max(row.images.len() as u32));
         } else if content_text(Some(content)).trim().is_empty() {
             let ts = super::ts_string(value, &["timestamp", "created_at", "createdAt"])
                 .or_else(|| value["time"].as_i64().map(|t| t.to_string()));
@@ -293,7 +309,7 @@ pub(super) fn normalize_export_row(
 ) -> Option<LineRow> {
     // Kimi and MiniMax carry their image annotations in the prompt itself.
     if !row.images.is_empty() {
-        row.image_count = Some(row.images.len() as u32);
+        row.image_count = Some(row.image_count.unwrap_or(0).max(row.images.len() as u32));
         row.images.clear();
     }
     normalize_extracted_row(row, accepted)

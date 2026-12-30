@@ -1,4 +1,5 @@
 import { parse, postprocess, preprocess } from "micromark";
+import { closeOpenFence } from "./export-markdown-blocks";
 import type { Message, SessionMeta } from "@/lib/ipc";
 import { isCompactCommandRow, isResumeNudgeRow } from "./internal-rows";
 import { isFramedAgentBlock, stripAgentBlock, stripAgentBlockTitle } from "./components/agent-block";
@@ -6,7 +7,7 @@ import { isFramedAgentBlock, stripAgentBlock, stripAgentBlockTitle } from "./com
 export const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
 
 export type MarkdownSession = Pick<SessionMeta, "engine" | "sessionId" | "workspacePath"> &
-  Partial<Pick<SessionMeta, "title" | "customTitle" | "createdAt" | "updatedAt" | "fileMtimeMs" | "remote" | "remotePath">>;
+  Partial<Pick<SessionMeta, "title" | "customTitle" | "createdAt" | "updatedAt" | "fileMtimeMs" | "filePath" | "remote" | "remotePath">>;
 
 export interface MarkdownLabels {
   untitled: string;
@@ -139,14 +140,18 @@ export function markdownFilename(title: string, fallback: string): string {
   return name + ".md";
 }
 
-function inlineText(text: string): string {
-  return text.replace(/[\r\n]+/g, " ").replace(/[\\`*_{}\[\]<>#~&]/g, "\\$&");
+export function inlineText(text: string, heading = false): string {
+  const flat = text.replace(/[\r\n]+/g, " ");
+  // Interior hashes in a custom title are plain text. Only a trailing run
+  // after whitespace can act as an optional ATX heading closer.
+  const escaped = flat.replace(/[\\`*_{}\[\]<>~&$]/g, "\\$&");
+  return heading ? escaped.replace(/(^|\s)(#+)$/, "$1\\$2") : escaped.replace(/#/g, "\\#");
 }
 
 function isoTimestamp(session: MarkdownSession, turns: readonly MarkdownTurn[]): string {
   for (const value of [session.createdAt, turns.find((turn) => turn.ts)?.ts, session.updatedAt, session.fileMtimeMs]) {
     if (!value) continue;
-    const date = new Date(value);
+    const date = new Date(typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value);
     if (Number.isFinite(date.getTime())) return date.toISOString();
   }
   return "—";
@@ -213,14 +218,17 @@ export function formatConversationMarkdown(
   ];
 
   let lastRole: MarkdownTurn["role"] | undefined;
-  for (const turn of turns) {
+  for (const [index, turn] of turns.entries()) {
     if (turn.role === "user" || turn.role !== lastRole) {
       const suffix = turn.role === "user" && turn.agentName
         ? ` · *@${inlineText(turn.agentName)}*`
         : "";
       sections.push("## " + labels[turn.role] + suffix);
     }
-    if (turn.text.trim()) sections.push(containFence(turn.text));
+    if (turn.text.trim()) {
+      const body = containFence(turn.text);
+      sections.push(body.includes("]:") || body.includes("$$") ? closeOpenFence(body, index) : body);
+    }
     if (turn.imageCount) sections.push("_" + labels.images(turn.imageCount) + "_");
     lastRole = turn.role;
   }

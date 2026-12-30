@@ -396,7 +396,7 @@ fn export_rejects_broken_question_and_answer_blocks_without_losing_turn_boundari
         }
         assert_eq!(
             page_from_cached(
-                &local_markdown_snapshot(&db, engine, "A").unwrap(),
+                &local_markdown_snapshot(&db, engine, "A", "/ws", None).unwrap(),
                 None,
                 None
             )
@@ -415,7 +415,7 @@ fn export_rejects_broken_question_and_answer_blocks_without_losing_turn_boundari
                     assert_eq!(rows.unwrap_err(), "export_incomplete", "{engine} {role}");
                 }
                 assert!(
-                    local_markdown_snapshot(&db, engine, "A").is_err(),
+                    local_markdown_snapshot(&db, engine, "A", "/ws", None).is_err(),
                     "{engine} {role}: {}",
                     lines[index]
                 );

@@ -6,23 +6,43 @@ import {
   registerIssuedPastedTextMention,
 } from "@/components/application/ai-chat/pasted-text-mention";
 import { ipc, type PastedTextAttachments } from "@/lib/ipc";
+import { pasteMentionMatches } from "./prompt-history";
 import { sessionKey, useChatStore } from "./store";
 import { EMPTY_ATTACHMENTS, updatePasteOwners } from "./store/attachments";
 import { canAttachPastedText } from "./store/permissions";
 
-/** Undo only the separators this paste generated, even after history trimming. */
-export function restorePastedText(
+function pasteSpan(
   text: string,
+  at: number,
   mention: string,
   paste: PastedTextAttachments[string],
-): string {
-  const at = text.indexOf(mention);
-  if (at < 0) return text;
+) {
   const { left, right } = pastePadding(mention, paste);
   const start = left && text[at - 1] === " " ? at - 1 : at;
   let end = at + mention.length;
   if (right && text[end] === " ") end++;
+  return { start, end };
+}
+
+/** Undo only the separators this paste generated, even after history trimming. */
+export function restorePastedText(text: string, mention: string, paste: PastedTextAttachments[string]): string {
+  const at = text.indexOf(mention);
+  if (at < 0) return text;
+  const { start, end } = pasteSpan(text, at, mention, paste);
   return text.slice(0, start) + plainPastedText(paste.original) + text.slice(end);
+}
+
+/** Remote recall expands the original draft once, never the recovered clipboard bytes. */
+export function restorePastedDraft(text: string, pastes: PastedTextAttachments): string {
+  const parts: string[] = [];
+  let offset = 0;
+  for (const match of pasteMentionMatches(text, pastes)) {
+    const paste = pastes[match[0]];
+    const { start, end } = pasteSpan(text, match.index, match[0], paste);
+    parts.push(text.slice(offset, start), plainPastedText(paste.original));
+    offset = end;
+  }
+  return parts.join("") + text.slice(offset);
 }
 
 /** Reserve this exact marker until the save is applied, cancelled or deleted. */

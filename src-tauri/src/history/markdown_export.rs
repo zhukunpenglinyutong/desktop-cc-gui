@@ -173,6 +173,7 @@ pub struct ExportSource {
     engine: String,
     session_id: String,
     remote_path: Option<String>,
+    expected_file_path: Option<String>,
 }
 
 struct PendingExport {
@@ -394,8 +395,10 @@ pub async fn load_markdown_page(
             let db = Arc::clone(&state.db);
             let engine = source.engine.clone();
             let session_id = source.session_id.clone();
+            let workspace = source.workspace_path.clone();
+            let expected = source.expected_file_path.clone();
             tauri::async_runtime::spawn_blocking(move ||
-                reader::local_markdown_snapshot(&db, &engine, &session_id)
+                reader::local_markdown_snapshot(&db, &engine, &session_id, &workspace, expected.as_deref())
             ).await.map_err(|e| e.to_string())?
         }
     }).await
@@ -556,14 +559,14 @@ mod tests {
         registry.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
             VALUES('opencode','ses_read',?1,?2,0,0)", rusqlite::params![scratch.0.to_string_lossy(), crate::history::opencode_db_session_path(&broken, "ses_read").to_string_lossy()]).unwrap();
         let result = export.snapshot_page(None, async {
-            reader::local_markdown_snapshot(&registry, "opencode", "ses_read")
+            reader::local_markdown_snapshot(&registry, "opencode", "ses_read", &scratch.0.to_string_lossy(), None)
         }).await;
         assert!(result.err().unwrap().contains("text part requires a string"));
         let native = rusqlite::Connection::open(&broken).unwrap();
         native.execute("UPDATE part SET data=?1 WHERE id='prt_read'", [r#"{"type":"text","text":123}"#]).unwrap();
         drop(native);
         let result = export.snapshot_page(None, async {
-            reader::local_markdown_snapshot(&registry, "opencode", "ses_read")
+            reader::local_markdown_snapshot(&registry, "opencode", "ses_read", &scratch.0.to_string_lossy(), None)
         }).await;
         assert!(result.err().unwrap().contains("text part requires a string"));
         assert!(export.snapshot.get().is_none());
@@ -856,6 +859,7 @@ mod tests {
             workspace_path: "/ws".into(),
             session_id: "A".into(),
             remote_path: None,
+            expected_file_path: None,
         }
     }
 
@@ -901,7 +905,7 @@ mod tests {
                 replace(&data);
                 let result = exports
                     .page(&token, None, async {
-                        reader::local_markdown_snapshot(&db, "codex", "A")
+                        reader::local_markdown_snapshot(&db, "codex", "A", "/ws", None)
                     })
                     .await;
                 assert!(result.is_err());
@@ -1049,7 +1053,7 @@ mod tests {
                 .unwrap();
             let page = exports
                 .page(&token, None, async {
-                    reader::local_markdown_snapshot(&db, engine, "A")
+                    reader::local_markdown_snapshot(&db, engine, "A", "/ws", None)
                 })
                 .await
                 .unwrap();
@@ -1097,7 +1101,7 @@ mod tests {
             .unwrap();
         let page = exports
             .page(&token, None, async {
-                reader::local_markdown_snapshot(&db, "codex", "A")
+                reader::local_markdown_snapshot(&db, "codex", "A", "/ws", None)
             })
             .await
             .unwrap();

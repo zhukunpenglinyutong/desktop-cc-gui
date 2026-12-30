@@ -52,11 +52,12 @@ pub(super) fn extract_grok_line(value: &Value) -> LineRows {
                         .and_then(|f| f.get("arguments"))
                         .or_else(|| call.get("arguments"))
                         .or_else(|| call.get("input"));
-                    out.push(LineRow::tool(name, args, None, ts.clone()));
+                    out.push(LineRow::tool(name, args, call["id"].as_str(), ts.clone()));
                 }
             }
             out
         }
+        "tool" => super::identified_tool_result(value, ts),
         _ => Vec::new(),
     }
 }

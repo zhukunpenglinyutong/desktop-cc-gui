@@ -54,7 +54,7 @@ import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { EMPTY_ATTACHMENTS } from "@/features/chat/store/attachments";
 import { getPromptPasteRecovery } from "@/features/chat/prompt-history";
-import { caretAfterPasteEdit, restorePastedText, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
+import { caretAfterPasteEdit, restorePastedDraft, restorePastedText, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
 import { hasPendingPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
@@ -254,9 +254,7 @@ function useDraftHistory(
           };
         });
       } else if (recovered) {
-        for (const [mention, paste] of Object.entries(recovered)) {
-          editableText = restorePastedText(editableText, mention, paste);
-        }
+        editableText = restorePastedDraft(editableText, recovered);
       }
       setEditableText(editableText);
     },

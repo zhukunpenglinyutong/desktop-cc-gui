@@ -402,11 +402,7 @@ pub(crate) fn unwrap_user_turn(text: &str) -> String {
     } else {
         text.trim_start()
     };
-    if let Some(inner) = source.strip_prefix(OPEN) {
-        let body = match inner.find(CLOSE) {
-            Some(end) => &inner[..end],
-            None => inner,
-        };
+    if let Some(body) = source.trim_end().strip_prefix(OPEN).and_then(|s| s.strip_suffix(CLOSE)) {
         return body.trim().to_string();
     }
     source.trim().to_string()
@@ -547,7 +543,12 @@ pub(crate) fn clean_user_turn(text: &str) -> String {
         }
     }
     // Command examples inside instructions are not typed commands.
-    slash_command_display(rest).unwrap_or_else(|| unwrap_user_turn(rest))
+    if slash_command_envelope_only(rest) {
+        if let Some(command) = slash_command_display(rest) {
+            return command;
+        }
+    }
+    unwrap_user_turn(rest)
 }
 
 fn strip_title_noise(text: &str) -> String {

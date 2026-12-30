@@ -35,7 +35,10 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
       workspace => workspace.path === workspacePath && workspace.remote,
     );
     if (remote && !remotePath) throw new Error(t("chat.exportMarkdownHistoryFailed"));
-    const source = { workspacePath, engine, sessionId, ...(remotePath ? { remotePath } : {}) };
+    const source = {
+      workspacePath, engine, sessionId,
+      ...(remotePath ? { remotePath } : session.filePath ? { expectedFilePath: session.filePath } : {}),
+    };
     token = await ipc.beginMarkdownExport(
       t("chat.exportSessionMarkdown"),
       markdownFilename(markdownTitle(session, untitled), untitled),

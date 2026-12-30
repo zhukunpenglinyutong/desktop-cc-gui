@@ -4,6 +4,33 @@ use crate::history::extract::opencode::{
 };
 
 #[test]
+fn opencode_export_matrix_preserves_failed_tool_receipts_and_image_counts() {
+    use serde_json::json;
+    let (dir, meta) = opencode_fixture();
+    let parts = dir.join("storage/part");
+    std::fs::write(parts.join("msg_1000/prt_02.json"), json!({
+        "id":"prt_02", "sessionID":"ses_x", "messageID":"msg_1000",
+        "type":"file", "mime":"image/png", "url":"data:image/png;base64,aGk="
+    }).to_string()).unwrap();
+    std::fs::write(parts.join("msg_2000/prt_02.json"), json!({
+        "id":"prt_02", "sessionID":"ses_x", "messageID":"msg_2000",
+        "type":"tool", "callID":"c1", "tool":"read",
+        "state":{"status":"error","input":{"path":"missing"},"error":"no file"}
+    }).to_string()).unwrap();
+    let frames = HashSet::new();
+    let quick = parse_session_file_for_export("opencode", &meta, &frames).unwrap();
+    let full = export_opencode_session(&meta, &frames).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(quick.messages[0].image_count, Some(1));
+    assert!(quick.messages[0].images.is_empty());
+    assert_eq!(full[1].role, "thinking");
+    assert_eq!(full[2].tool_call_id.as_deref(), Some("c1"));
+    assert_eq!(full[2].result, Some(json!({"text":"no file","isError":true})));
+    assert_eq!(full[3].text, "done");
+    assert!(parse_session_bytes_for_export("opencode", b"", &frames).is_err());
+}
+
+#[test]
 fn opencode_duration_preserves_rows_with_extreme_or_reversed_clock_values() {
     use crate::history::extract::opencode::opencode_message_rows;
     use serde_json::json;

@@ -205,6 +205,20 @@ it("keeps a local agy paste inline with default permissions and no directory gra
   expect(undoButton()).toBeUndefined();
 });
 
+it("expands every remote recall chip once without expanding clipboard text again", async () => {
+  const a = "@/tmp/pasted-texts/paste-a.txt";
+  const b = "@/tmp/pasted-texts/paste-b.txt";
+  recordPrompt(`${a} + ${b} + ${a}`, {
+    [a]: { inserted: a, original: "literal " + b },
+    [b]: { inserted: b, original: "second" },
+  });
+  await render(key, false);
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "ArrowUp", bubbles: true, cancelable: true,
+  })));
+  expect(extractText(editable)).toBe(`literal ${b} + second + literal ${b}`);
+});
+
 it.each(["ArrowUp", "Tab"])("recalls local history via %s as literal text before remote edits", async (trigger) => {
   const historyMention = "@/home/user/pasted-texts/paste-remote-recall.txt";
   recordPrompt(`Read @/work/notes.md ${historyMention}`, {

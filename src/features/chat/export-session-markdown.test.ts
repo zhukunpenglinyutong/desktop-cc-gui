@@ -71,6 +71,13 @@ describe("exportSessionMarkdown", () => {
     expect(useChatStore.getState().actionError).toBeNull();
   });
 
+  it("binds a local selection to its indexed file while the native dialog is open", async () => {
+    const filePath = "C:/sessions/selected.jsonl";
+    await exportSessionMarkdown({ ...session, filePath });
+    expect(ipc.beginMarkdownExport).toHaveBeenCalledWith(expect.any(String), expect.any(String),
+      { engine: session.engine, sessionId: session.sessionId, workspacePath: session.workspacePath, expectedFilePath: filePath });
+  });
+
   it("cancelling the dialog is silent and performs no history or export IO", async () => {
     vi.mocked(ipc.beginMarkdownExport).mockResolvedValueOnce(null);
     await exportSessionMarkdown(session);

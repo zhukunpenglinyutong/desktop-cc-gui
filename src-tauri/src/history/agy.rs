@@ -408,15 +408,8 @@ fn recorded_user_message(
     ts_ms: Option<i64>,
     accepted: &HashSet<String>,
 ) -> Message {
-    // Accept older image-only rows whose marker lost its leading blank lines.
-    let marker = crate::engine::images::AGY_IMAGE_MARKER.trim_start();
-    let (visible_text, images) = match raw_text.find(marker) {
-        Some(idx) => (
-            raw_text[..idx].trim_end(),
-            super::extract::embedded_image_paths(&raw_text[idx..]),
-        ),
-        None => (raw_text, Vec::new()),
-    };
+    let (visible_text, images) =
+        super::extract::split_image_trailer(raw_text, crate::engine::images::AGY_IMAGE_MARKER);
     // The image annotation belongs to the engine, outside the host-sent prompt.
     let (visible, badge) =
         super::extract::strip_recorded_agent_prompt_with_badge(visible_text, accepted);

@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn export_matrix_preserves_quoted_markers_but_omits_private_agy_fields() {
+    let marker = crate::engine::images::AGY_IMAGE_MARKER;
+    let text = format!("~~~html{marker}example\n~~~\nAfter");
+    let prompt = crate::engine::images::agy_prompt_with_images(
+        &text, &["a.png".into()], Path::new("/workspace"),
+    );
+    let question = user_message(1, &prompt, None);
+    assert_eq!(question.text, text);
+    assert_eq!(question.images.len(), 1);
+    let body = [encode_string_field(1, "visible answer"), encode_string_field(3, "thinking"),
+        encode_bytes_field(5, &encode_string_field(1, "tool result"))].concat();
+    let decoded = decode_step(STEP_ASSISTANT, &encode_bytes_field(20, &body)).unwrap();
+    assert_eq!(decoded.texts, ["visible answer"]);
+    assert!(crate::history::extract::parse_session_bytes_for_export("agy", b"", &HashSet::new()).is_err());
+}
+
+#[test]
 fn proto_walk_finds_nested_utf8() {
     // field 20 { field 1 = "你好世界 assistant reply here" }
     let inner = encode_string_field(1, "你好世界 assistant reply here");

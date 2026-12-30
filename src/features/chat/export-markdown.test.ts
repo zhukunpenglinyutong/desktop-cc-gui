@@ -1156,6 +1156,22 @@ it("never shares live memory owned by another workspace or remote path", async (
 });
 
 describe("export fidelity across messages and transports", () => {
+  it("does not join a live result to conflicting arguments or paths under a reused call ID", async () => {
+    const session = makeSession();
+    const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+    const prompt = msg({ seq: 1, role: "user", text: "Inspect" });
+    const call = msg({ seq: 2, role: "tool", text: "read", toolCallId: "one", path: "a", args: { file: "a" } });
+    const saved = [prompt, call];
+    vi.spyOn(ipc, "loadAllSessionMessages").mockResolvedValue(saved);
+    for (const conflict of [{ path: "b" }, { args: { file: "b" } }]) {
+      const messages = [prompt, { ...call, ...conflict, result: "unrelated" }];
+      useChatStore.setState({ sessions: [session], bySession: {
+        [key]: makeSessionState({ historySource: session, messages, streaming: true }),
+      } });
+      expect(await resolveSessionMessagesForExport(session)).toEqual(saved);
+    }
+  });
+
   afterEach(() => {
     platformState.isWeb = false;
     vi.restoreAllMocks();

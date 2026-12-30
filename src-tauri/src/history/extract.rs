@@ -33,7 +33,7 @@ pub(super) use export::export_line_messages;
 use fold::collect_session;
 use fold::{fold_rows, try_collect_session};
 use grok::extract_grok_line;
-pub(crate) use images::embedded_image_paths;
+pub(super) use images::split_image_trailer;
 use images::{image_field, RowImages};
 use kimi::extract_kimi_line;
 use minimax::extract_minimax_line;
@@ -342,13 +342,14 @@ fn validate_export_session_identity(
     let Some(expected) = session_id.filter(|id| !id.trim().is_empty()) else {
         return Ok(());
     };
-    if engine != "codex" || value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return Ok(());
-    }
-    let Some(id) = value.get("payload").and_then(|payload| payload.get("id")) else {
-        // Older Codex records did not persist a session id. They remain
-        // readable when all other strict envelope checks pass.
-        return Ok(());
+    let id = match (engine, type_str(value)) {
+        ("codex", "session_meta") => {
+            // Older Codex records did not persist a session id.
+            let Some(id) = value["payload"].get("id") else { return Ok(()) };
+            id
+        }
+        ("pi" | "omp" | "dsh", "session") => &value["id"],
+        _ => return export::validate_owner(engine, expected, value),
     };
     let Some(actual) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
         return Err("export_source_mismatch".into());
@@ -870,6 +871,22 @@ impl LineRow {
 }
 
 type LineRows = Vec<LineRow>;
+
+/// Grok tool messages and Kimi result parts both name a specific call.
+/// An anonymous receipt must never resolve an unrelated pending tool.
+fn identified_tool_result(value: &Value, ts: Option<String>) -> LineRows {
+    let Some(id) = crate::engine::tool_call_identity(value["tool_call_id"].as_str()) else {
+        return Vec::new();
+    };
+    let Some(content) = value.get("content").filter(|v| !v.is_null()) else {
+        return Vec::new();
+    };
+    vec![LineRow {
+        tool_call_id: Some(id),
+        result: Some(content.clone()),
+        ..LineRow::new("__tool_result__", String::new(), ts)
+    }]
+}
 
 #[cfg(test)]
 fn extract_line_messages(engine: &str, value: &Value, images: ImageMode) -> LineRows {

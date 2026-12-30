@@ -169,7 +169,7 @@ export const conversationCommands = {
   beginMarkdownExport: (
     title: string,
     filename: string,
-    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath?: string },
+    remote?: { workspacePath: string; engine: string; sessionId: string; remotePath?: string; expectedFilePath?: string },
   ) => invoke<string | null>("begin_markdown_export", { title, filename, remote }),
   loadMarkdownPage: (token: string, beforeSeq?: number | null) =>
     invoke<SessionPage>("load_markdown_page", { token, beforeSeq }),

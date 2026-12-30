@@ -26,7 +26,7 @@ let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
 // Recovery payloads stay in memory only: prompt history must never persist the
 // potentially very large clipboard contents in localStorage.
-const MENTION_TOKEN_RE = /@(?:"[^"\r\n]+"|[^\s"]+)/g;
+const MENTION_TOKEN_RE = /@(?:"[^"\r\n]+"|[^\s"@]+)/g;
 const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
@@ -40,13 +40,15 @@ function validateCounts(value: unknown): Record<string, number> | null {
   return value as Record<string, number>;
 }
 
+export function* pasteMentionMatches(text: string, recovered?: PastedTextAttachments) {
+  for (const match of text.matchAll(MENTION_TOKEN_RE)) {
+    if (recovered ? Object.hasOwn(recovered, match[0]) : isIssuedPastedTextMention(match[0])) yield match;
+  }
+}
+
 export function extractPasteMentions(text: string): string[] {
   const mentions = new Set<string>();
-  MENTION_TOKEN_RE.lastIndex = 0;
-  for (let match = MENTION_TOKEN_RE.exec(text); match; match = MENTION_TOKEN_RE.exec(text)) {
-    if (isIssuedPastedTextMention(match[0])) mentions.add(match[0]);
-  }
-  MENTION_TOKEN_RE.lastIndex = 0;
+  for (const [mention] of pasteMentionMatches(text)) mentions.add(mention);
   return [...mentions];
 }
 
@@ -54,13 +56,9 @@ function truncatePromptEntry(text: string): string {
   const trimmed = text.trim();
   if (trimmed.length <= MAX_TEXT_LENGTH) return trimmed;
   let limit = MAX_TEXT_LENGTH;
-  for (const mention of extractPasteMentions(trimmed)) {
-    const start = trimmed.indexOf(mention);
-    const end = start + mention.length;
-    if (start < limit && end > limit) {
-      limit = end;
-      break;
-    }
+  for (const match of pasteMentionMatches(trimmed)) {
+    if (match.index >= limit) break;
+    limit = Math.max(limit, match.index + match[0].length);
   }
   if (limit < trimmed.length && /[\uD800-\uDBFF]/.test(trimmed[limit - 1])) limit--;
   return trimmed.slice(0, limit).trimEnd();

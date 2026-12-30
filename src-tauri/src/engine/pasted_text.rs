@@ -379,16 +379,26 @@ fn store_text(home: &Path, text: &str, now: SystemTime) -> io::Result<PathBuf> {
     Ok(directory.path.join(name))
 }
 
+/// Match the composer's chip boundary. A user may have edited an unquoted
+/// filename into a different reference such as @.../paste-id.txt.bak.
+fn mention_offsets<'a>(prompt: &'a str, mention: &'a str) -> impl Iterator<Item = usize> + 'a {
+    prompt.match_indices(mention).filter_map(move |(index, _)| {
+        let tail = &prompt[index + mention.len()..];
+        (mention.starts_with('@')
+            && (mention.ends_with('"')
+                || tail.starts_with('@')
+                || tail.chars().next().is_none_or(char::is_whitespace)))
+        .then_some(index)
+    })
+}
+
 /// Locate every occurrence in the original prompt, including a final mention
 /// whose padding was trimmed. Never interpret recovered clipboard bytes as
 /// references to another paste (or expand them again in HashMap order).
 fn inline_pasted_texts(prompt: String, pastes: &[(&str, &PastedText)]) -> String {
     let mut edits = Vec::new();
     for &(mention, paste) in pastes {
-        if !mention.starts_with('@') {
-            continue;
-        }
-        for (index, _) in prompt.match_indices(mention) {
+        for index in mention_offsets(&prompt, mention) {
             let end = index + mention.len();
             let padding = paste.inserted.trim() == mention;
             let left = padding && paste.inserted.starts_with(' ') && prompt[..index].ends_with(' ');
@@ -433,7 +443,7 @@ pub(super) fn prepare_prompt(
     let mut leases = Vec::new();
     let mut inline = Vec::new();
     for (mention, paste) in pastes {
-        if !prompt.contains(mention) {
+        if mention_offsets(&prompt, mention).next().is_none() {
             continue;
         }
         // A denied, changed or pruned attachment falls back to the original
@@ -591,6 +601,53 @@ mod tests {
     }
 
     #[test]
+    fn cross_engine_paste_files_match_native_permissions_and_release_after_send() {
+        for (id, expected) in [
+            ("claude", Some("bypass")), ("codex", Some("bypass")),
+            ("pi", Some("auto")), ("omp", Some("auto")),
+            ("opencode", None), ("kimi", None), ("minimax", None),
+            ("qoder", None), ("grok", None), ("codebuddy", None),
+            ("dsh", None), ("agy", None),
+        ] {
+            let engine = super::super::engine_by_id(id).unwrap();
+            assert_eq!(engine.pasted_text_file_permissions(), expected.as_slice(), "{id}");
+            let home = Scratch::new();
+            let root = home.0.join("资料 @home");
+            fs::create_dir(&root).unwrap();
+            let now = SystemTime::now();
+            let original = "long 😀\r\n".repeat(600);
+            let path = store_text(&root, &original, now).unwrap();
+            let portable = dunce::simplified(&path).to_str().unwrap().replace('\\', "/");
+            let mention = format!("@\"{portable}\"");
+            let prompt = format!("start {mention} end");
+            let paste = PastedText { inserted: format!(" {mention} "), original: original.clone() };
+            let pastes = PastedTexts::from([(mention, paste)]);
+            let inline = format!("start{}end", original.replace("\r\n", "\n"));
+            for mode in engine.supported_permissions() {
+                let files = engine.pasted_text_file_permissions().contains(mode);
+                let (sent, leases) = prepare_prompt(&root, prompt.clone(), &pastes, files, now);
+                if Some(*mode) == expected {
+                    assert_eq!(sent, prompt, "{id}");
+                    assert_eq!(leases.len(), 1, "{id}");
+                    assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+                } else {
+                    assert_eq!(sent, inline, "{id}");
+                    assert!(leases.is_empty(), "{id}");
+                }
+            }
+            // An old draft may now point to unrelated contents. Never send
+            // those bytes or overwrite the changed file while recovering.
+            fs::write(&path, "changed").unwrap();
+            let (sent, leases) = prepare_prompt(&root, prompt, &pastes, expected.is_some(), now);
+            assert_eq!(sent, inline, "{id}");
+            assert!(leases.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), b"changed");
+            store_text(&root, "next", now + MAX_AGE + Duration::from_secs(60)).unwrap();
+            assert!(!path.exists(), "{id}");
+        }
+    }
+
+    #[test]
     fn a_local_agy_turn_in_default_mode_inlines_a_previously_saved_draft() {
         let home = Scratch::new();
         let engine = super::super::engine_by_id("agy").unwrap();
@@ -615,6 +672,17 @@ mod tests {
         assert_eq!(sent, "before示例 😀\nafter");
         assert!(leases.is_empty());
         assert!(!home.0.join(DIRECTORY).exists());
+    }
+
+    #[test]
+    fn pasted_text_respects_edited_path_boundaries() {
+        let mention = "@/folder/paste-a.txt";
+        let paste = PastedText { inserted: mention.into(), original: "body".into() };
+        let prompt = format!("{mention}.bak {mention}/child {mention}\n{mention}");
+        assert_eq!(
+            inline_pasted_texts(prompt, &[(mention, &paste)]),
+            format!("{mention}.bak {mention}/child body\nbody")
+        );
     }
 
     #[test]

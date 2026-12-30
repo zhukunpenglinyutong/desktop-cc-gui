@@ -539,8 +539,10 @@ pub(super) fn local_markdown_snapshot(
     db: &crate::db::Db,
     engine: &str,
     session_id: &str,
+    workspace: &str,
+    expected_path: Option<&str>,
 ) -> Result<Arc<CachedSession>, String> {
-    let path = session_file_path(db, engine, session_id)?;
+    let path = local_export_path(db, engine, session_id, workspace, expected_path)?;
     let (frames, _signature) = db.accepted_internal_frames(engine, session_id)?;
     let parsed = parse_export_snapshot(engine, &path, session_id, &frames)?;
     Ok(markdown_snapshot(parsed))
