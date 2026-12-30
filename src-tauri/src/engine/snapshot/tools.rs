@@ -125,14 +125,32 @@ fn replace_text(before: &str, args: &Value) -> Option<String> {
 
 fn succeeded(result: &Value) -> bool {
     !codex_item_failed(result)
-        && !matches!(
-            result["status"].as_str(),
-            Some("failure" | "inProgress" | "pending")
-        )
+        && result.get("status").is_none_or(|status| {
+            matches!(
+                status.as_str(),
+                Some("completed" | "complete" | "success" | "succeeded" | "ok" | "done")
+            )
+        })
         && ["exitCode", "exit_code"].iter().all(|key| {
             let code = &result[*key];
             code.is_null() || code.as_i64() == Some(0)
         })
+}
+
+// A single-file tool must have one unambiguous proposal. Retain only its
+// path and digest so a contradictory receipt can still revoke the write.
+pub(super) struct ToolPlan {
+    path: String,
+    digest: String,
+}
+
+fn complete_tool(turn: &mut Turn, key: &str, success: bool) {
+    if !success && !turn.pending.contains_key(key) {
+        if let Some(plan) = turn.tool_plans.get(key) {
+            turn.skip(plan.path.clone());
+        }
+    }
+    turn.complete(key, success);
 }
 
 fn call_key(name: &str, tool_call_id: Option<&str>) -> String {
@@ -145,7 +163,7 @@ fn call_key(name: &str, tool_call_id: Option<&str>) -> String {
 pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
     let (name, args, result, path, id) = match event {
         EngineEvent::ToolSettled { name, tool_call_id } => {
-            turn.complete(&call_key(name, tool_call_id.as_deref()), false);
+            complete_tool(turn, &call_key(name, tool_call_id.as_deref()), false);
             return;
         }
         EngineEvent::Message {
@@ -188,7 +206,7 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
         return;
     }
     if let Some(result) = result {
-        turn.complete(&key, succeeded(result));
+        complete_tool(turn, &key, succeeded(result));
         return;
     }
     let Some(args) = args else { return };
@@ -213,17 +231,38 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
         _ => return,
     };
     if let (Some(path), Some(mutation)) = (path, mutation) {
-        if id.is_none() && turn.pending.contains_key(&key) {
+        let Some(relative) = turn.note_touch(path) else {
+            return;
+        };
+        if id.is_some() {
+            let digest = hash(&serde_json::to_vec(args).expect("JSON tool arguments"));
+            if let Some(plan) = turn.tool_plans.get(&key) {
+                if plan.path != relative || plan.digest != digest {
+                    turn.skip(plan.path.clone());
+                    turn.skip(relative);
+                }
+                return;
+            }
+            if turn.tool_plans.len() >= super::EVIDENCE_LIMIT {
+                turn.mark_path_evidence_incomplete();
+                return;
+            }
+            turn.tool_plans.insert(
+                key.clone(),
+                ToolPlan {
+                    path: relative.clone(),
+                    digest,
+                },
+            );
+        } else if turn.pending.contains_key(&key) {
             // This adapter cannot correlate simultaneous calls with the same name.
             for candidate in turn.pending.remove(&key).into_iter().flatten() {
                 turn.skip(candidate.path);
             }
-            if let Some(relative) = turn.note_touch(path) {
-                turn.skip(relative);
-            }
+            turn.skip(relative);
             return;
         }
-        turn.prepare(&key, path, mutation);
+        turn.prepare_path(&key, relative, mutation);
     } else if let Some(path) = path {
         if let Some(relative) = turn.note_touch(path) {
             turn.skip(relative);

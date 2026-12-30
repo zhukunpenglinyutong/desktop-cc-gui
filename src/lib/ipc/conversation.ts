@@ -373,6 +373,8 @@ export interface TurnAnchor {
 
 export interface TurnFilesPreview {
   available: boolean;
+  /** Unique persisted timestamp verified against the captured run and its tool history. */
+  transcriptTimestamp?: string;
   files: string[];
   conflicts: string[];
   incomplete: boolean;

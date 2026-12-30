@@ -185,7 +185,9 @@ impl ChatDriver {
         let result = setup
             .call("session/new", params, SESSION_NEW_TIMEOUT)
             .await?;
-        Ok((self.session_id(&result, req.session_id.as_deref())?, result))
+        // A failed load may have fallen through to session/new. That session
+        // must supply its own id, even when the request originally had one.
+        Ok((self.session_id(&result, None)?, result))
     }
 
     fn session_id(self, value: &Value, previous: Option<&str>) -> Result<String, String> {

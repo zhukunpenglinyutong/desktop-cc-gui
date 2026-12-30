@@ -47,6 +47,7 @@ const include = [
   "src/features/chat/plan-review-mode.test.tsx",
   "src/features/chat/store/session-ownership.test.ts",
   "src/features/chat/queue-drain.test.ts",
+  "src/features/chat/revert-cross-cli.test.ts",
   "src/features/chat/session-model-memory.test.ts",
   "src/features/chat/session-timeline-keepalive.test.tsx",
   "src/features/chat/split/SplitLayout.test.tsx",

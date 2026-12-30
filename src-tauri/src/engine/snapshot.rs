@@ -85,6 +85,7 @@ struct Turn {
     live_turn_id: String,
     codex_turn_id: Option<String>,
     codex_plans: tools::CodexPlans,
+    tool_plans: HashMap<String, tools::ToolPlan>,
     tool_call_ids: HashSet<String>,
     started_at_ms: i64,
     completed_before_start: Option<i64>,
@@ -118,6 +119,7 @@ impl Turn {
             live_turn_id: live_turn_id.into(),
             codex_turn_id: None,
             codex_plans: tools::CodexPlans::default(),
+            tool_plans: HashMap::new(),
             tool_call_ids: HashSet::new(),
             started_at_ms: persistence::now(),
             completed_before_start: persistence::completed_revision(db),
@@ -243,6 +245,10 @@ impl Turn {
         let Some(path) = self.note_touch(raw) else {
             return;
         };
+        self.prepare_path(id, path, mutation);
+    }
+
+    fn prepare_path(&mut self, id: &str, path: String, mutation: tools::Mutation<'_>) {
         if self.skipped.contains(&path) {
             return;
         }
@@ -1176,22 +1182,27 @@ fn transcript_key(timestamp: &str, prompt_hash: &str) -> String {
     text_sha256_hex(&format!("{timestamp}\n{prompt_hash}"))
 }
 
-fn matching_transcript_turn(turns: &[TranscriptTurn], key: &str, prompt_hash: &str) -> bool {
-    turns
-        .iter()
-        .filter(|turn| {
-            turn.prompt_hash == prompt_hash
-                && turn
-                    .timestamp
-                    .as_ref()
-                    .is_some_and(|timestamp| transcript_key(timestamp, prompt_hash) == key)
-        })
-        .count()
-        == 1
+fn matching_transcript_turn<'a>(
+    turns: &'a [TranscriptTurn],
+    key: &str,
+    prompt_hash: &str,
+) -> Option<&'a TranscriptTurn> {
+    let mut matches = turns.iter().filter(|turn| {
+        turn.prompt_hash == prompt_hash
+            && turn
+                .timestamp
+                .as_ref()
+                .is_some_and(|timestamp| transcript_key(timestamp, prompt_hash) == key)
+    });
+    let selected = matches.next()?;
+    matches.next().is_none().then_some(selected)
 }
 
-fn captured_turn_key(turn: &Turn, session_id: &str) -> Option<String> {
-    if turn.codex_turn_id.is_none() && turn.tool_call_ids.is_empty() {
+fn captured_turn_key(turn: &Turn, session_id: &str) -> Option<(String, String)> {
+    // AGY's SQLite steps and DSH's visible messages lack tool-call receipts.
+    if matches!(turn.engine.as_str(), "agy" | "dsh")
+        || (turn.codex_turn_id.is_none() && turn.tool_call_ids.is_empty())
+    {
         return None;
     }
     let finished_at_ms = persistence::now();
@@ -1233,13 +1244,16 @@ fn captured_turn_key(turn: &Turn, session_id: &str) -> Option<String> {
         }
     }
     let key = transcript_key(timestamp, &turn.prompt_hash);
-    matching_transcript_turn(&turns, &key, &turn.prompt_hash).then_some(key)
+    let matched = matching_transcript_turn(&turns, &key, &turn.prompt_hash)?;
+    Some((key, matched.evidence.clone()?))
 }
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UndoPreview {
     available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_timestamp: Option<String>,
     files: Vec<String>,
     conflicts: Vec<String>,
     incomplete: bool,
@@ -1275,6 +1289,7 @@ fn preview(
     };
     let mut result = UndoPreview {
         available: true,
+        transcript_timestamp: saved.transcript_timestamp,
         incomplete: saved.incomplete,
         other_running,
         conflicts: saved.skipped,

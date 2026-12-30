@@ -80,6 +80,26 @@ describe("rewind identity", () => {
   const third = { ...target, seq: 4, ts: "2026-12-19T03:00:00Z" };
   const live = { ...target, liveTurnId: "selected" };
 
+  it("uses a uniquely attributed snapshot when disk history has no renderer live ids", async () => {
+    open([previous, live, { ...second, liveTurnId: "later" }]);
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce(changed);
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValueOnce({
+      available: true, transcriptTimestamp: target.ts!, files: ["test.txt"],
+      incomplete: false, conflicts: [], otherRunning: false,
+    });
+    await store().requestRevert({
+      ...edit, turnAnchor: { ...edit.turnAnchor, liveTurnId: live.liveTurnId, tailOccurrence: 1 },
+    });
+    expect(ipc.previewRewindFork).toHaveBeenCalledTimes(2);
+    expect(ipc.previewRewindFork).toHaveBeenLastCalledWith(source.engine, source.sessionId, {
+      ...edit.forkAnchor, rewindBefore: {
+        userTextSha256: sha256Hex(target.text), transcriptTimestamp: target.ts, tailOccurrence: 1,
+      },
+    });
+    expect(store().revertPreview).toMatchObject({ context: { kind: "native", anchor: { sourceRevision: "revision" } } });
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
   it.each([
     { tailOccurrence: 1, seqHint: target.seq },
     { seqHint: target.seq },

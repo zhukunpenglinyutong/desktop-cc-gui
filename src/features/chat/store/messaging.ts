@@ -403,8 +403,10 @@ export function createMessagingActions(
     resendLastUser: async (key) => {
       const s = get();
       if (s.streamingByKey[key]) return false; // a turn is already running
-      const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
-      if (!lastUser) return false;
+      // Failed validation withdraws the optimistic row. The questions before
+      // the summary marker belong to the original session and cannot be retried.
+      const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user" || m.role === "revert_notice");
+      if (lastUser?.role !== "user") return false;
       const tab =
         s.openTabs.find(
           (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,

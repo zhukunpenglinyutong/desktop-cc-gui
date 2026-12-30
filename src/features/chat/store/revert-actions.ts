@@ -245,7 +245,10 @@ interface RevertDeps {
 export function createRevertActions({ set, get, subscribe, eventTeardowns, loadHistoryPage, replaceTab }: RevertDeps): Pick<
   ChatStore, "revertTurn" | "requestRevert" | "dismissPendingRevert" | "confirmPendingRevert"
 > {
-  async function prepareContext(args: PendingRevert, requireSummary: boolean, isCurrent: () => boolean): Promise<ContextPlan> {
+  async function prepareContext(
+    args: PendingRevert, requireSummary: boolean, isCurrent: () => boolean,
+    inspection: Promise<TurnFilesPreview>,
+  ): Promise<ContextPlan> {
     const { engine, sessionId, workspacePath, turnAnchor, forkAnchor } = args;
     const native = !requireSummary && engineSupportsFork(engine);
     function checkCurrent() {
@@ -286,6 +289,18 @@ export function createRevertActions({ set, get, subscribe, eventTeardowns, loadH
       } catch (error) {
         if (!turnAnchor.liveTurnId || turnAnchor.transcriptTimestamp || anchor.sourceRevision ||
           !errorText(error).startsWith("rewind_source_changed: selected message is ambiguous")) throw error;
+        // Native history usually lacks renderer run ids. A verified snapshot
+        // can supply the unique timestamp. The host still checks adjacency,
+        // timestamp uniqueness and the source revision before copying.
+        const files = await inspection;
+        checkCurrent();
+        if (files.available && files.transcriptTimestamp) {
+          return preview({ ...anchor, rewindBefore: {
+            userTextSha256: turnAnchor.userTextSha256,
+            transcriptTimestamp: files.transcriptTimestamp,
+            tailOccurrence: turnAnchor.tailOccurrence,
+          } });
+        }
         const verified = await recoverLiveBoundary((before) => load(before, before === null), anchor, turnAnchor);
         return preview(verified);
       }
@@ -310,10 +325,8 @@ export function createRevertActions({ set, get, subscribe, eventTeardowns, loadH
 
   async function prepare(args: PendingRevert, isCurrent: () => boolean, requireSummary = false): Promise<ReadyPreview> {
     const { engine, sessionId, workspacePath, turnAnchor } = args;
-    const [context, files] = await Promise.all([
-      prepareContext(args, requireSummary, isCurrent),
-      inspectTurnFiles(engine, sessionId, workspacePath, turnAnchor),
-    ]);
+    const inspection = inspectTurnFiles(engine, sessionId, workspacePath, turnAnchor);
+    const [context, files] = await Promise.all([prepareContext(args, requireSummary, isCurrent, inspection), inspection]);
     return { context, files };
   }
 

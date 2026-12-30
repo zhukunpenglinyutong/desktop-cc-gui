@@ -52,6 +52,20 @@ pub(in crate::engine) fn test_core(
 }
 
 #[test]
+fn only_a_successful_load_may_inherit_an_omitted_session_id() {
+    for driver in [ChatDriver::Grok, ChatDriver::MiniMax, ChatDriver::Kimi] {
+        let empty = json!({});
+        assert_eq!(
+            driver.session_id(&empty, Some("resumed")).unwrap(),
+            "resumed"
+        );
+        assert!(driver.session_id(&empty, None).is_err());
+        let created = json!({"sessionId":"created"});
+        assert_eq!(driver.session_id(&created, None).unwrap(), "created");
+    }
+}
+
+#[test]
 fn session_id_comes_from_the_handshake_shape_grok_returns() {
     // `session/new` (live): top level. `session/load` (live): only
     // `_meta.sessionId`, and that one is what later resumes must send.

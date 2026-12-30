@@ -631,6 +631,43 @@ fn v2_session_agent_returns_to_build_after_plan() {
     assert_eq!(session_agent(None), "build");
 }
 
+#[tokio::test]
+async fn v1_tool_receipts_keep_native_ids_for_rewind() {
+    let (core, _, emitter) = fixture("oc-rewind");
+    let mut state = TurnState::new(Some("s1".into()));
+    let server =
+        ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:0","api":"v1"})).unwrap();
+    let mut view = TurnView::default();
+    for (id, status) in [
+        ("a", "pending"),
+        ("a", "running"),
+        ("b", "running"),
+        ("b", "error"),
+        ("a", "completed"),
+    ] {
+        let part = json!({"type":"tool", "tool":"write", "callID":id, "id":format!("part-{id}"),
+            "state":{"status":status,"input":{"filePath":id,"content":"new"},"output":"ok"}});
+        v1::handle_event(
+            &core,
+            &mut state,
+            &mut view,
+            "message.part.updated",
+            &json!({"part":part}),
+            &server,
+            "",
+        );
+    }
+    core.sink.flush();
+    let data: Vec<_> = events(&emitter).into_iter().map(|(_, data)| data).collect();
+    assert_eq!(
+        data.iter()
+            .map(|row| row["toolCallId"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["a", "a", "b", "b", "a"]
+    );
+    assert_eq!(data[3]["result"]["isError"], true);
+}
+
 async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
     let (core, _, emitter) = fixture("oc-project");
     let mut state = TurnState::new(Some("s1".into()));

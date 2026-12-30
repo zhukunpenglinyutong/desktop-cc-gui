@@ -138,7 +138,8 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-/// A few CLI transports pass the entire prompt in argv on Windows.
+/// Only local AGY sends the prompt in argv. Kimi, Grok and MiniMax use
+/// session/prompt over ACP locally, including in read-only sessions.
 #[cfg(windows)]
 fn fit_rewind_context_in_argv(
     engine: &str,
@@ -146,7 +147,7 @@ fn fit_rewind_context_in_argv(
     contributions: &mut [PromptContribution],
 ) -> Result<(), String> {
     use std::io::Write as _;
-    if !matches!(engine, "kimi" | "grok" | "agy" | "minimax") {
+    if engine != "agy" {
         return Ok(());
     }
     let units = prompt.encode_utf16().count()

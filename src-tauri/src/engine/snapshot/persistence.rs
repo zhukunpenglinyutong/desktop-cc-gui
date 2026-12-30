@@ -21,6 +21,10 @@ static STORAGE: Mutex<()> = Mutex::new(());
 pub(super) struct StoredTurn {
     live_turn_id: String,
     #[serde(default)]
+    transcript_evidence: Option<String>,
+    #[serde(skip)]
+    pub(super) transcript_timestamp: Option<String>,
+    #[serde(default)]
     completed_before_start: Option<i64>,
     #[serde(default)]
     completed_revision: Option<i64>,
@@ -286,6 +290,8 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
     touched_paths.sort();
     let mut data = StoredTurn {
         live_turn_id: turn.live_turn_id.clone(),
+        transcript_evidence: turn_key.as_ref().map(|(_, evidence)| evidence.clone()),
+        transcript_timestamp: None,
         completed_before_start: turn.completed_before_start,
         completed_revision: Some(revision),
         path_evidence_complete: Some(turn.path_evidence_complete),
@@ -300,7 +306,8 @@ pub(super) fn save(turn: &Turn, session_id: &str, home: &Path) -> Result<(), Str
     };
     let manifest = serde_json::to_string(&data).map_err(|error| error.to_string())?;
     let anchor = turn_key
-        .clone()
+        .as_ref()
+        .map(|(key, _)| key.clone())
         .unwrap_or_else(|| format!("unattributed:{}", uuid::Uuid::new_v4()));
     conn.execute(
         "INSERT INTO turn_snapshots(engine, session_id, anchor_hash, anchor_tail, phase, manifest_json, created_at)
@@ -455,10 +462,16 @@ pub(super) fn load(
         result
     };
     let turns = super::transcript_turns(db, engine, session_id, None, &HashSet::new())?;
-    if !super::matching_transcript_turn(&turns, &turn_key, &prompt_hash) {
+    let Some(selected) = super::matching_transcript_turn(&turns, &turn_key, &prompt_hash) else {
+        return Ok(None);
+    };
+    let mut data: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    // Old manifests still invalidate overlapping writes. They cannot prove
+    // that the recorded tool calls still belong to this transcript row.
+    if data.transcript_evidence.is_none() || data.transcript_evidence != selected.evidence {
         return Ok(None);
     }
-    let mut data: StoredTurn = serde_json::from_str(&json).map_err(|error| error.to_string())?;
+    data.transcript_timestamp = selected.timestamp.clone();
     // All roots share one revision clock. Compare physical entries even
     // across sessions, nested workspaces, and aliases. A single read
     // transaction pins the clock, retention coverage and competing rows.

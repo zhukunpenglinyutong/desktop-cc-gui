@@ -2,6 +2,8 @@ use super::*;
 use crate::engine::EngineEvent;
 use serde_json::json;
 
+mod cross_cli;
+
 const PROMPT: &str = "继续";
 const FIRST: &str = "2025-12-10T10:00:00Z";
 const SECOND: &str = "2025-12-10T10:03:00Z";
