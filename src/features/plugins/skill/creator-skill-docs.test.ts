@@ -30,6 +30,14 @@ describe("内置插件开发 skill", () => {
     },
   );
 
+  it("keeps permission entries from nested builders, forwarding and conditional gates", () => {
+    const [reference] = buildCreatorSkillFiles(repoRoot);
+    expect(reference.content).toContain("| `ctx.ui.registerPanelTab` | `ui:panel-tab` |");
+    expect(reference.content).toContain("| `ctx.documentStorage.writeTextAtomic` | `plugin.storage` |");
+    expect(reference.content).toContain("| `ctx.theme.setTokens` | `theme` |");
+    expect(reference.content).toContain("| `ctx.workspaces.add` | `host:workspace`（`host:workspace:remote` 按需） |");
+  });
+
   it("SKILL.md 带 CLI 可发现的 frontmatter（name + description）", () => {
     const frontmatter = skillMd.match(/^---\n([\s\S]*?)\n---/);
     expect(frontmatter, "SKILL.md 缺少 frontmatter，CLI 不会注册该 skill").not.toBeNull();

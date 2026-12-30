@@ -87,7 +87,7 @@ async fn metadata_rpc(server: &mut AppServer, method: &str, params: Value) -> Re
         let Ok(value) = serde_json::from_slice(&line) else {
             continue;
         };
-        match parse_acp_line(&value) {
+        match parse_acp_line(value) {
             AcpLine::Response { id, error, result }
                 if jsonrpc_id_key(&id).as_deref() == Some(&key) =>
             {

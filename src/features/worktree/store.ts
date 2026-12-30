@@ -1,4 +1,4 @@
-import { create } from "zustand";
+import { create, type StoreApi } from "zustand";
 import { safeRandomUUID } from "@/lib/id";
 import {
   ipc,
@@ -95,12 +95,15 @@ interface WorktreeStore {
   toggleGroupCollapsed: (parentWorkspaceId: string) => void;
   /** 侧栏与创建窗口共享同一份 Git 清单，按父工作区隔离。 */
   gitByParent: Record<string, { entries: WorktreeInfo[]; error?: string } | undefined>;
+  /** 删除在后台执行，期间待添加行不能再登记同一目录。 */
+  removingPaths: ReadonlySet<string>;
   /** 后台直接删除：确认框即关，git worktree remove 在后台跑，成功后从
    *  侧栏移除登记；失败走 chat store 的 actionError 横幅。
    *  插件调用时传 silent + onResult：错误与非致命尾巴由调用方自己呈现
    *  （不要同时弹宿主的横幅），并拿到 resolve 结果。 */
   remove: (args: {
-    workspaceId: string;
+    /** null for a Git checkout that was never registered in the sidebar. */
+    workspaceId: string | null;
     worktreePath: string;
     repoPath: string;
     branch: string | null;
@@ -138,72 +141,100 @@ function newCreationId(): string {
   return safeRandomUUID();
 }
 
-export const useWorktreeStore = create<WorktreeStore>((set, get) => {
-  const launch = (pending: PendingCreation) => {
-    void ensureWorktreeEvents();
-    set((s) => ({ pending: [...s.pending, pending] }));
-    void ipc.gitWorktreeCreate(pending.creationId, pending.args).catch(() => {
-      // invoke 本身的失败（非 git 失败）也会以 failed 事件到达；什么都没
-      // 到时兜底成行内失败，不留永远转圈的行。
-      const current = get().pending.find((p) => p.creationId === pending.creationId);
-      if (current && current.stage !== "failed" && current.stage !== "canceled" && current.stage !== "done") {
-        get().applyProgress({ creationId: pending.creationId, stage: "failed", errorKind: "unknown" });
+type WorktreeActions<Keys extends keyof WorktreeStore> = (
+  set: StoreApi<WorktreeStore>["setState"],
+  get: StoreApi<WorktreeStore>["getState"],
+) => Pick<WorktreeStore, Keys>;
+
+const preferenceActions: WorktreeActions<"toggleGroupCollapsed" | "setPrefs"> = (set, get) => ({
+  toggleGroupCollapsed: (parentWorkspaceId) => {
+    const next = { ...get().collapsedGroups };
+    if (next[parentWorkspaceId]) delete next[parentWorkspaceId];
+    else next[parentWorkspaceId] = true;
+    set({ collapsedGroups: next });
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
+    } catch {
+      // 写不进去只是折叠状态不持久。
+    }
+  },
+
+  setPrefs: (patch) => {
+    const prefs = { ...get().prefs, ...patch };
+    set({ prefs });
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // 隐私模式等写不进去时偏好只是不持久，不影响本次使用。
+    }
+  },
+});
+
+const removeWorktree: WorktreeStore["remove"] = ({
+  workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult,
+}) => {
+  if (useWorktreeStore.getState().removingPaths.has(worktreePath)) {
+    onResult?.({ ok: false, error: "WORKTREE_CHANGED" });
+    return;
+  }
+  useWorktreeStore.setState((s) => ({ removingPaths: new Set(s.removingPaths).add(worktreePath) }));
+  void (async () => {
+    const [{ useChatStore }, { useTerminalStore }, i18n] = await Promise.all([
+      import("@/features/chat/store"),
+      import("@/features/terminal/store"),
+      import("@/lib/i18n"),
+    ]);
+    try {
+      if (!silent && workspaceId === null) useChatStore.setState({ actionError: null });
+      const result = await ipc.gitWorktreeRemove(
+        repoPath, worktreePath, branch, deleteBranch,
+        reviewedRevision, workspaceId === null,
+      );
+      useTerminalStore.getState().removeWorkspace(worktreePath);
+      if (workspaceId !== null) await useChatStore.getState().removeWorkspace(workspaceId);
+      // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
+      const notes: string[] = [];
+      if (result.orphanDirectory) notes.push(i18n.default.t("worktree.deleteOrphanNote"));
+      if (result.branchKeptReason === "checked_out_elsewhere" && branch) {
+        notes.push(i18n.default.t("worktree.branchKeptCheckedOut", { branch }));
+      } else if (result.branchKeptReason === "unknown" && branch) {
+        notes.push(i18n.default.t("worktree.branchKeptUnknown", { branch }));
       }
+      if (notes.length > 0 && !silent) useChatStore.setState({ actionError: notes.join(" ") });
+      onResult?.({ ok: true, value: result });
+    } catch (error) {
+      if (!silent) useChatStore.setState({
+        actionError: error === "WORKTREE_CHANGED" ? i18n.default.t("worktree.deleteChanged") : String(error),
+      });
+      onResult?.({ ok: false, error });
+    }
+  })().finally(() => {
+    useWorktreeStore.setState((s) => {
+      const removingPaths = new Set(s.removingPaths);
+      removingPaths.delete(worktreePath);
+      return { removingPaths };
+    });
+  });
+};
+
+const creationActions: WorktreeActions<"start" | "cancel" | "retry" | "dismiss"> = (set, get) => {
+  // Both success and cancellation resolve the IPC with no value. The event is
+  // the only way to distinguish them, so subscribe before starting Git.
+  const waitingForEvents = new Set<string>();
+  const launch = (pending: PendingCreation) => {
+    const { creationId, args } = pending;
+    waitingForEvents.add(creationId);
+    set((s) => ({ pending: [...s.pending, pending] }));
+    void ensureWorktreeEvents().then((ready) => {
+      if (!waitingForEvents.delete(creationId) || !get().pending.includes(pending)) return;
+      const fail = () => get().applyProgress({ creationId, stage: "failed", errorKind: "unknown" });
+      if (!ready) return fail();
+      // A detailed failure event can arrive before or after the rejection.
+      void ipc.gitWorktreeCreate(creationId, args).catch(fail);
     });
   };
 
   return {
-    pending: [],
-    prefs: loadPrefs(),
-    collapsedGroups: loadCollapsedGroups(),
-
-    toggleGroupCollapsed: (parentWorkspaceId) => {
-      const next = { ...get().collapsedGroups };
-      if (next[parentWorkspaceId]) delete next[parentWorkspaceId];
-      else next[parentWorkspaceId] = true;
-      set({ collapsedGroups: next });
-      try {
-        localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next));
-      } catch {
-        // 写不进去只是折叠状态不持久。
-      }
-    },
-
-    gitByParent: {},
-
-    remove: ({ workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult }) => {
-      void (async () => {
-        const [{ useChatStore }, { useTerminalStore }, i18n] = await Promise.all([
-          import("@/features/chat/store"),
-          import("@/features/terminal/store"),
-          import("@/lib/i18n"),
-        ]);
-        try {
-          const result = await ipc.gitWorktreeRemove(
-            repoPath, worktreePath, branch, deleteBranch,
-            ...(reviewedRevision ? [reviewedRevision] : []),
-          );
-          useTerminalStore.getState().removeWorkspace(worktreePath);
-          await useChatStore.getState().removeWorkspace(workspaceId);
-          // 非致命尾巴（目录没能删/分支保留原因）告知但不打断。
-          const notes: string[] = [];
-          if (result.orphanDirectory) notes.push(i18n.default.t("worktree.deleteOrphanNote"));
-          if (result.branchKeptReason === "checked_out_elsewhere" && branch) {
-            notes.push(i18n.default.t("worktree.branchKeptCheckedOut", { branch }));
-          } else if (result.branchKeptReason === "unknown" && branch) {
-            notes.push(i18n.default.t("worktree.branchKeptUnknown", { branch }));
-          }
-          if (notes.length > 0 && !silent) useChatStore.setState({ actionError: notes.join(" ") });
-          onResult?.({ ok: true, value: result });
-        } catch (error) {
-          if (!silent) useChatStore.setState({
-            actionError: error === "WORKTREE_CHANGED" ? i18n.default.t("worktree.deleteChanged") : String(error),
-          });
-          onResult?.({ ok: false, error });
-        }
-      })();
-    },
-
     start: (args, opts) => {
       const creationId = newCreationId();
       launch({
@@ -218,6 +249,10 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
     },
 
     cancel: (creationId) => {
+      if (waitingForEvents.delete(creationId)) {
+        get().applyProgress({ creationId, stage: "canceled" });
+        return;
+      }
       void ipc.gitWorktreeCreateCancel(creationId).catch(() => undefined);
     },
 
@@ -226,66 +261,91 @@ export const useWorktreeStore = create<WorktreeStore>((set, get) => {
       if (!failed || (failed.stage !== "failed" && failed.stage !== "canceled")) return;
       set((s) => ({ pending: s.pending.filter((p) => p.creationId !== creationId) }));
       const next = renameOnConflict(failed);
-      launch({ ...next, creationId: newCreationId(), stage: "validate", errorKind: undefined, error: undefined });
+      launch({
+        ...next,
+        creationId: newCreationId(),
+        stage: "validate",
+        detail: undefined,
+        errorKind: undefined,
+        error: undefined,
+      });
     },
 
     dismiss: (creationId) => {
+      waitingForEvents.delete(creationId);
       set((s) => ({ pending: s.pending.filter((p) => p.creationId !== creationId) }));
     },
-
-    setPrefs: (patch) => {
-      const prefs = { ...get().prefs, ...patch };
-      set({ prefs });
-      try {
-        localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-      } catch {
-        // 隐私模式等写不进去时偏好只是不持久，不影响本次使用。
-      }
-    },
-
-    applyProgress: (progress) => {
-      const target = get().pending.find((p) => p.creationId === progress.creationId);
-      if (!target) return;
-      if (progress.stage === "done") {
-        set((s) => ({ pending: s.pending.filter((p) => p.creationId !== progress.creationId) }));
-        // 注册已在后端落库：重读工作区让侧栏出现子行；按需在该 worktree
-        // 里开新会话（先清场再激活，对齐 center-surfaces 契约）。动态引入
-        // 避免与 chat store 的模块环。
-        void import("@/features/chat/store").then((chat) => {
-          const store = chat.useChatStore.getState();
-          // 父工作区已归档时侧栏会把子行降级成顶层行（插件自动建的也会）；
-          // 在它下面建出新 worktree 视为恢复使用，取消父的归档让子行挂回原处。
-          if (store.archivedWorkspaces.includes(target.parentWorkspaceId)) {
-            void store.setWorkspaceArchived(target.parentWorkspaceId, false);
-          }
-          void store.refreshWorkspaces().then(() => {
-            target.onResult?.(progress);
-            if (!target.openSessionAfter) return;
-            void import("@/features/chat/center-surfaces").then((surfaces) => {
-              chat.useChatStore
-                .getState()
-                .startNewChat(target.args.worktreePath, undefined, surfaces.dismissCenterSurfaces);
-            });
-          });
-        });
-        return;
-      }
-      const terminal = progress.stage === "failed" || progress.stage === "canceled";
-      set((s) => ({
-        pending: s.pending.map((p) =>
-          p.creationId === progress.creationId
-            ? {
-                ...p,
-                onResult: terminal ? undefined : p.onResult,
-                stage: progress.stage,
-                detail: progress.message,
-                errorKind: progress.errorKind,
-                error: progress.error,
-              }
-            : p,
-        ),
-      }));
-      if (terminal) target.onResult?.(progress);
-    },
   };
+};
+
+function completeWorktree(target: PendingCreation, progress: WorktreeCreateProgress) {
+  // 注册已在后端落库：重读工作区让侧栏出现子行；按需在该 worktree
+  // 里开新会话（先清场再激活，对齐 center-surfaces 契约）。动态引入
+  // 避免与 chat store 的模块环。
+  void import("@/features/chat/store").then((chat) => {
+    const store = chat.useChatStore.getState();
+    // 父工作区已归档时侧栏会把子行降级成顶层行（插件自动建的也会）；
+    // 在它下面建出新 worktree 视为恢复使用，取消父的归档让子行挂回原处。
+    if (store.archivedWorkspaces.includes(target.parentWorkspaceId)) {
+      void store.setWorkspaceArchived(target.parentWorkspaceId, false);
+    }
+    void store.refreshWorkspaces().then(() => {
+      target.onResult?.(progress);
+      if (!target.openSessionAfter) return;
+      void import("@/features/chat/center-surfaces").then((surfaces) => {
+        chat.useChatStore
+          .getState()
+          .startNewChat(target.args.worktreePath, undefined, surfaces.dismissCenterSurfaces);
+      });
+    });
+  });
+}
+
+function acceptsProgress(target: PendingCreation, progress: WorktreeCreateProgress): boolean {
+  if (target.stage === "canceled") return false;
+  if (target.stage !== "failed") return true;
+  // An invoke rejection can win the race against the detailed backend error.
+  // Enrich that fallback only, without replaying completion or restarting Git.
+  return target.errorKind === "unknown" && progress.stage === "failed"
+    && (!!progress.error || (progress.errorKind != null && progress.errorKind !== "unknown"));
+}
+
+const progressActions: WorktreeActions<"applyProgress"> = (set, get) => ({
+  applyProgress: (progress) => {
+    const target = get().pending.find((p) => p.creationId === progress.creationId);
+    if (!target || !acceptsProgress(target, progress)) return;
+    if (progress.stage === "done") {
+      set((s) => ({ pending: s.pending.filter((p) => p.creationId !== progress.creationId) }));
+      completeWorktree(target, progress);
+      return;
+    }
+    const terminal = progress.stage === "failed" || progress.stage === "canceled";
+    set((s) => ({
+      pending: s.pending.map((p) =>
+        p.creationId === progress.creationId
+          ? {
+              ...p,
+              onResult: terminal ? undefined : p.onResult,
+              stage: progress.stage,
+              detail: progress.message,
+              errorKind: progress.errorKind,
+              error: progress.error,
+            }
+          : p,
+      ),
+    }));
+    if (terminal) target.onResult?.(progress);
+  },
 });
+
+export const useWorktreeStore = create<WorktreeStore>((set, get) => ({
+  pending: [],
+  prefs: loadPrefs(),
+  collapsedGroups: loadCollapsedGroups(),
+  gitByParent: {},
+  removingPaths: new Set(),
+  remove: removeWorktree,
+  ...preferenceActions(set, get),
+  ...creationActions(set, get),
+  ...progressActions(set, get),
+}));

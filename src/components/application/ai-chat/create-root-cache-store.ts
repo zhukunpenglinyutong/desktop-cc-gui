@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 /**
  * Factory for the composer pickers' per-root caches (@-mention file index,
- * `/` command catalog), both with the same stale-while-revalidate model:
+ * `/` command catalog and `!` prompts), with stale-while-revalidate reads:
  * - Entries are fetched ONCE per workspace root, then revalidated in the
  *   background after the TTL while stale entries stay visible.
  * - Concurrent ensure() calls share one in-flight fetch.
@@ -24,7 +24,10 @@ interface RootCacheStore<T> {
   byRoot: Record<string, RootCache<T>>;
   /** Fetch entries for a root: once, then again only once it is stale.
    *  Never throws; failures keep the previous entries and mark "error". */
-  ensure: (root: string) => void;
+  ensure: (root: string) => Promise<void>;
+  /** Bypass the TTL but still await any current read, including one started
+   * by the synchronous change event after a mutation. */
+  refresh: (root: string) => Promise<void>;
 }
 
 export function createRootCacheStore<T>({
@@ -36,23 +39,33 @@ export function createRootCacheStore<T>({
 }) {
   // An invalidated read may still feed an open picker, but must neither
   // delay a new ensure() nor renew the TTL. Only the current read may settle.
-  const inFlight = new Map<string, { stale: boolean }>();
+  type Read = { stale: boolean; promise: Promise<void> };
+  const inFlight = new Map<string, Read>();
 
-  const useStore = create<RootCacheStore<T>>()((set, get) => ({
-    byRoot: {},
-    ensure: async (root) => {
-      if (!root) return;
-      const cur = get().byRoot[root];
+  const useStore = create<RootCacheStore<T>>()((set, get) => {
+    const load = (root: string, force: boolean) => {
+      if (!root) return Promise.resolve();
       const pending = inFlight.get(root);
-      if (pending && !pending.stale) return;
-      if (cur?.status === "ready" && cur.fetchedAt && Date.now() - cur.fetchedAt < ttlMs) return;
-      const request = { stale: false };
+      if (pending && !pending.stale) return pending.promise;
+      const cur = get().byRoot[root];
+      if (!force && cur?.status === "ready" && cur.fetchedAt && Date.now() - cur.fetchedAt < ttlMs) {
+        return Promise.resolve();
+      }
+      // Publishing "loading" can synchronously trigger another read.
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const request = { stale: false, promise };
       inFlight.set(root, request);
       if (!cur) {
         set((s) => ({
           byRoot: { ...s.byRoot, [root]: { entries: [], status: "loading", fetchedAt: 0 } },
         }));
       }
+      resolve(read(root, request));
+      return promise;
+    };
+
+    async function read(root: string, request: Read) {
+      if (inFlight.get(root) !== request) return;
       let entries: T[] | undefined;
       try {
         entries = await fetch(root);
@@ -67,8 +80,10 @@ export function createRootCacheStore<T>({
         ? { entries, status: "ready", fetchedAt: request.stale ? 0 : Date.now() }
         : { ...prev, status: "error" };
       set((s) => ({ byRoot: { ...s.byRoot, [root]: next } }));
-    },
-  }));
+    }
+
+    return { byRoot: {}, ensure: (root) => load(root, false), refresh: (root) => load(root, true) };
+  });
 
   /** Drop one workspace root's cache when its workspace is removed. */
   function prune(root: string) {

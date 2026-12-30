@@ -109,6 +109,18 @@ describe("PluginTranslationSection", () => {
     expect(container.textContent).toContain("Model: Claude Code · sonnet (from settings)");
   });
 
+  it("ignores a late model catalog after the user chooses a different engine", async () => {
+    let release!: (catalog: EngineCatalog) => void;
+    listEngineModels.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    useChatStore.setState({ engines: [engine("claude"), engine("pi")] });
+    usePluginTranslationStore.setState({ preference: { engine: "pi", model: null } });
+    await render();
+    await choose("Engine", "Claude Code");
+    await act(async () => release({ authoritative: true, models: [] }));
+    await choose("Model", "Sonnet");
+    expect(usePluginTranslationStore.getState().preference).toEqual({ engine: "claude", model: "sonnet" });
+  });
+
   it("marks disabled engines and reports a pinned engine that became unavailable", async () => {
     usePluginTranslationStore.setState({ preference: { engine: "pi", model: "gemma4:latest" } });
     await render();

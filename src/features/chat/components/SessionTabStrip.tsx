@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
 import { needsWindowControls, useTitlebarStyle } from "@/features/settings/titlebar";
+import type { SessionMeta } from "@/lib/ipc";
 import { IS_MAC } from "@/lib/platform";
 import { WindowControls } from "@/components/application/window-controls";
 import { ContextMenu } from "@/components/context-menu";
@@ -100,6 +101,8 @@ interface SessionTabStripProps {
   onCloseLeft?: (targetKey: string) => void;
   /** Tab right-click menu entry: close all tabs to the right of the target tab. */
   onCloseRight?: (targetKey: string) => void;
+  /** Tab right-click menu entry: export a session tab to Markdown. */
+  onExportSession?: (session: SessionMeta) => void;
   closeLabel: string;
   /** Drag-reorder: dragged tab key dropped before/after a target tab key. */
   onReorder?: (draggedKey: string, targetKey: string, before: boolean) => void;
@@ -118,31 +121,7 @@ interface SessionTabStripProps {
   trafficLightInset?: boolean;
 }
 
-/**
- * Conversation tab strip doubling as the window drag region (overlay
- * titlebar). data-tauri-drag-region="deep" lets Tauri drag the window —
- * and toggle maximize on double-click — from any non-interactive spot in
- * the strip (its own padding, the scroll container's blank tail); tabs and
- * buttons stay clickable. Tabs scroll horizontally without a scrollbar and
- * vertical wheel deltas translate to horizontal scroll, like VSCode.
- */
-export function SessionTabStrip({
-  tabs,
-  activeKey,
-  onSelect,
-  onClose,
-  onCloseAll,
-  onCloseInactive,
-  onCloseLeft,
-  onCloseRight,
-  closeLabel,
-  onReorder,
-  actions,
-  onNew,
-  onNewBrowser,
-  leading,
-  trafficLightInset = true,
-}: SessionTabStripProps) {
+function useStripControls({ tabs, activeKey, onReorder }: SessionTabStripProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   // 页签向下拖出页签条 = 拖到对话区分屏（横向仍是排序）。没有分屏 provider 时
   // （独立渲染/测试）保持原行为。
@@ -192,7 +171,50 @@ export function SessionTabStrip({
     activeKey,
     tabCount: tabs.length,
   });
+  function showNewMenu(e: React.MouseEvent<HTMLDivElement>) {
+    // 标签或“+”各自处理右键，只在直接命中空白区域时打开新建菜单。
+    if (e.defaultPrevented || e.target !== e.currentTarget) return;
+    e.preventDefault();
+    setNewMenu({ x: e.clientX, y: e.clientY });
+  }
 
+  return {
+    scrollRef, dropTarget, suppressClickRef, handleTabPointerDown, customControls, handleShowTabMenu,
+    menu, menuTargetOpen, setMenu, newMenu, setNewMenu, showNewMenu, handleTabListKeyDown,
+  };
+}
+
+/**
+ * Conversation tab strip doubling as the window drag region (overlay
+ * titlebar). data-tauri-drag-region="deep" lets Tauri drag the window —
+ * and toggle maximize on double-click — from any non-interactive spot in
+ * the strip (its own padding, the scroll container's blank tail); tabs and
+ * buttons stay clickable. Tabs scroll horizontally without a scrollbar and
+ * vertical wheel deltas translate to horizontal scroll, like VSCode.
+ */
+export function SessionTabStrip(props: SessionTabStripProps) {
+  const {
+    tabs,
+    activeKey,
+    onSelect,
+    onClose,
+    onCloseAll,
+    onCloseInactive,
+    onCloseLeft,
+    onCloseRight,
+    onExportSession,
+    closeLabel,
+    onReorder,
+    actions,
+    onNew,
+    onNewBrowser,
+    leading,
+    trafficLightInset = true,
+  } = props;
+  const {
+    scrollRef, dropTarget, suppressClickRef, handleTabPointerDown, customControls, handleShowTabMenu,
+    menu, menuTargetOpen, setMenu, newMenu, setNewMenu, showNewMenu, handleTabListKeyDown,
+  } = useStripControls(props);
   return (
     <div
       data-tauri-drag-region="deep"
@@ -211,44 +233,33 @@ export function SessionTabStrip({
       <div
         ref={scrollRef}
         onKeyDown={handleTabListKeyDown}
-        onContextMenu={
-          onNew && onNewBrowser
-            ? (e) => {
-                // 空白区域右键：与“+”按钮同一菜单。落在标签或“+”上的
-                // contextmenu 由各自处理器接管（且标签菜单会
-                // preventDefault），这里只认直接命中容器本身的事件。
-                if (e.defaultPrevented || e.target !== e.currentTarget) return;
-                e.preventDefault();
-                setNewMenu({ x: e.clientX, y: e.clientY });
-              }
-            : undefined
-        }
+        onContextMenu={onNew && onNewBrowser ? showNewMenu : undefined}
         className="group scrollbar-none flex min-w-0 flex-1 items-center overflow-x-auto px-2"
       >
-      <div role="tablist" aria-label="tabs" className="flex min-w-0 items-center gap-1">
-      {tabs.map((tab) => (
-        <SessionTab
-          key={tab.key}
-          tab={tab}
-          isActive={tab.key === activeKey}
-          dragged={dropTarget?.draggedKey === tab.key}
-          dropBefore={dropTarget?.key === tab.key ? dropTarget.before : null}
-          closeLabel={closeLabel}
-          onShowMenu={handleShowTabMenu}
-          onSelect={onSelect}
-          onClose={onClose}
-          onPointerDown={onReorder ? handleTabPointerDown(tab) : undefined}
-          suppressClickRef={suppressClickRef}
-        />
-      ))}
-      </div>
-      {onNew && (
-        <NewTabButton
-          onNew={onNew}
-          onNewBrowser={onNewBrowser}
-          onOpenMenu={setNewMenu}
-        />
-      )}
+        <div role="tablist" aria-label="tabs" className="flex min-w-0 items-center gap-1">
+          {tabs.map((tab) => (
+            <SessionTab
+              key={tab.key}
+              tab={tab}
+              isActive={tab.key === activeKey}
+              dragged={dropTarget?.draggedKey === tab.key}
+              dropBefore={dropTarget?.key === tab.key ? dropTarget.before : null}
+              closeLabel={closeLabel}
+              onShowMenu={handleShowTabMenu}
+              onSelect={onSelect}
+              onClose={onClose}
+              onPointerDown={onReorder ? handleTabPointerDown(tab) : undefined}
+              suppressClickRef={suppressClickRef}
+            />
+          ))}
+        </div>
+        {onNew && (
+          <NewTabButton
+            onNew={onNew}
+            onNewBrowser={onNewBrowser}
+            onOpenMenu={setNewMenu}
+          />
+        )}
       </div>
       {actions && (
         <div className="flex h-full shrink-0 items-center">
@@ -262,6 +273,7 @@ export function SessionTabStrip({
         onCloseInactive={onCloseInactive}
         onCloseLeft={onCloseLeft}
         onCloseRight={onCloseRight}
+        onExportSession={onExportSession}
         onDismiss={() => setMenu(null)}
       />
       {newMenu && onNewBrowser && onNew && (

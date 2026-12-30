@@ -1,33 +1,19 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
 import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import { composerSourceChanged } from "../store/session-utils";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
-import {
-  COMPUTER_USE_SETTINGS_HASH,
-  computerUseRefusalKey,
-} from "../computer-use";
+import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
 import type { PrepareFollow } from "./send-follow";
-import { IMAGE_EXTENSIONS } from "./use-composer-images";
+import { IMAGE_EXTENSIONS, useAttachmentKey } from "./use-composer-images";
 
-/** Composer submit/draft/attach/stop handlers plus the pending-@mention
- * bridge, so ChatConversation stays a composition layer. */
-export function useComposerActions({
-  active,
-  sessionKey,
-  streaming,
-  images,
-  clearImages,
-  importImageFiles,
-  supportsImages,
-  composerInputRef,
-  prepareFollow,
-}: {
+interface ComposerActionOptions {
   active: ActiveSession | null;
   sessionKey: string;
   streaming: boolean;
@@ -37,20 +23,10 @@ export function useComposerActions({
   supportsImages: boolean;
   composerInputRef: React.RefObject<ComposerInputHandle | null>;
   prepareFollow?: PrepareFollow;
-}) {
-  const { t } = useTranslation();
-  const pendingMention = useChatStore((s) => s.pendingMention);
-  const engines = useChatStore((s) => s.engines);
-  const {
-    setDraft,
-    clearPendingMention,
-    send,
-    queueMessage,
-    interrupt,
-    startNewChat,
-    compactContext,
-    setSessionError,
-  } = useChatStore(
+}
+
+function useComposerStoreActions() {
+  return useChatStore(
     useShallow((s) => ({
       setDraft: s.setDraft,
       clearPendingMention: s.clearPendingMention,
@@ -62,8 +38,18 @@ export function useComposerActions({
       setSessionError: s.setSessionError,
     })),
   );
+}
 
-  const submit = useCallback(
+type ComposerActions = ReturnType<typeof useComposerStoreActions>;
+
+function useSubmit(
+  { active, sessionKey, streaming, images, clearImages, prepareFollow }: ComposerActionOptions,
+  { setDraft, send, queueMessage, startNewChat, compactContext, setSessionError }: ComposerActions,
+) {
+  const { t } = useTranslation();
+  const engines = useChatStore((s) => s.engines);
+
+  return useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
       // App commands resolve BEFORE the draft is cleared: a computer-use
@@ -92,17 +78,20 @@ export function useComposerActions({
           return;
         }
       }
+      const commitDraft = () => {
+        recordPrompt(value);
+        setDraft(sessionKey, "");
+        clearImages();
+      };
       if (appCommand?.command === "new") {
-        startNewChat(active.workspacePath, undefined, () => {
-          recordPrompt(value);
-          setDraft(sessionKey, "");
-          clearImages();
-        });
+        startNewChat(active.workspacePath, undefined, commitDraft);
         return;
       }
-      recordPrompt(value);
-      setDraft(sessionKey, "");
-      clearImages();
+      if (appCommand?.command !== "mcp" && composerSourceChanged(useChatStore.getState(), active)) {
+        useChatStore.setState({ actionError: t("chat.sessionUnsentSourceChanged") });
+        return;
+      }
+      commitDraft();
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
         void compactContext(sessionKey);
@@ -129,7 +118,13 @@ export function useComposerActions({
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
+}
 
+function usePendingMention(
+  { sessionKey, composerInputRef }: ComposerActionOptions,
+  clearPendingMention: ComposerActions["clearPendingMention"],
+) {
+  const pendingMention = useChatStore((s) => s.pendingMention);
   // 文件树「+」的 pendingMention 是全局信号：分屏时只有当前聚焦那一栏（就是
   // 全局 active 所在的格子）能消费它，否则每个格子的输入框都会插一份。
   const activeSessionKey = useChatStore((s) =>
@@ -152,12 +147,21 @@ export function useComposerActions({
     clearPendingMention,
     composerInputRef,
   ]);
+}
 
-  const handleDraftChange = useCallback(
-    (v: string) => setDraft(sessionKey, v),
-    [sessionKey, setDraft],
-  );
-
+function useIncomingFiles({
+  sessionKey,
+  composerInputRef,
+  importImageFiles,
+  supportsImages,
+}: ComposerActionOptions) {
+  const { t } = useTranslation();
+  const target = useAttachmentKey(sessionKey);
+  const displayed = useRef<string | null>(sessionKey);
+  useLayoutEffect(() => {
+    displayed.current = sessionKey;
+    return () => { displayed.current = null; };
+  }, [sessionKey]);
   // Shared partition for the file picker, OS drops, and clipboard file
   // pastes: images flow through the sandboxed image pipeline (chips); every
   // other file becomes an @mention at the caret — same as the file tree's
@@ -172,15 +176,24 @@ export function useComposerActions({
         (IMAGE_EXTENSIONS.includes(ext) ? imagePaths : mentionPaths).push(path);
       }
       if (mentionPaths.length > 0) {
+        const key = target();
+        if (key === null) return;
+        const text = `${mentionPaths.map(mentionToken).join(" ")} `;
         const input = composerInputRef.current;
-        if (input) {
+        if (input && displayed.current === key) {
           input.focus();
-          input.insertText(`${mentionPaths.map(mentionToken).join(" ")} `);
+          input.insertText(text);
+        } else {
+          // The native picker or clipboard can finish after a tab switch.
+          // Append to the original draft without focusing the new editor.
+          const { drafts, setDraft } = useChatStore.getState();
+          const draft = drafts[key] ?? "";
+          setDraft(key, draft + (/\S$/.test(draft) ? " " : "") + text);
         }
       }
       if (imagePaths.length > 0) importImageFiles(imagePaths, supportsImages);
     },
-    [composerInputRef, importImageFiles, supportsImages],
+    [composerInputRef, importImageFiles, supportsImages, target],
   );
 
   // "Add → Files and folders": native multi-picker.
@@ -190,6 +203,23 @@ export function useComposerActions({
       routeIncomingPaths(picked);
     })();
   }, [t, routeIncomingPaths]);
+  return { routeIncomingPaths, handleAddAttachments };
+}
+
+/** Composer submit/draft/attach/stop handlers plus the pending-@mention
+ * bridge, so ChatConversation stays a composition layer. */
+export function useComposerActions(options: ComposerActionOptions) {
+  const { active, sessionKey, composerInputRef } = options;
+  const actions = useComposerStoreActions();
+  const { setDraft, clearPendingMention, interrupt } = actions;
+  const submit = useSubmit(options, actions);
+  usePendingMention(options, clearPendingMention);
+  const { routeIncomingPaths, handleAddAttachments } = useIncomingFiles(options);
+
+  const handleDraftChange = useCallback(
+    (v: string) => setDraft(sessionKey, v),
+    [sessionKey, setDraft],
+  );
 
   const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
   const handlePickSkills = useCallback(

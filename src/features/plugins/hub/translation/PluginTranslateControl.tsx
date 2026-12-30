@@ -1,8 +1,7 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
-import Check from "lucide-react/dist/esm/icons/check";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import Languages from "lucide-react/dist/esm/icons/languages";
 import Loader2 from "lucide-react/dist/esm/icons/loader-2";
@@ -10,7 +9,6 @@ import TriangleAlert from "lucide-react/dist/esm/icons/triangle-alert";
 import {
   Dropdown,
   DropdownDivider,
-  DropdownGroup,
   DropdownItem,
   DropdownPopover,
   DropdownTrigger,
@@ -19,11 +17,9 @@ import { ipc, type FeaturedPlugin, type MarketPlugin } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { useMarketplaceStore } from "../../marketplace/store";
-import type { TranslationExecutionResolution } from "./execution";
 import {
   describeExecution,
   engineName,
-  openTranslationSettings,
   useTranslationExecution,
 } from "./execution-view";
 import {
@@ -44,6 +40,13 @@ import {
   type TranslationFreshness,
   type TranslationJobError,
 } from "./store";
+import {
+  LanguageChoices,
+  ListCount,
+  ModelFooter,
+  StatusBadge,
+  type LanguageChoice,
+} from "./TranslationOptions";
 
 // ------------------------------------------------------------------ sources
 
@@ -105,44 +108,6 @@ export function useReadmeTranslation(pluginId: string): ReadmeTranslation | null
   );
 }
 
-const useExecution = useTranslationExecution;
-
-/** 菜单底部：用哪个模型 + 「翻译设置…」入口。 */
-function ModelFooter({
-  resolution,
-  extra,
-  onNavigate,
-}: {
-  resolution: TranslationExecutionResolution;
-  extra?: ReactNode;
-  /** 跳转前先关菜单（菜单浮层不会随路由切换自己消失）。 */
-  onNavigate: () => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <>
-      <p
-        className={cx(
-          "px-2 text-caption-1-regular",
-          resolution.execution ? "text-text-tertiary" : "text-text-warning-primary",
-        )}
-      >
-        {describeExecution(resolution, t)}
-        {extra}
-      </p>
-      <DropdownItem
-        className="px-2 py-1.5 text-body-2-medium"
-        onSelect={() => {
-          onNavigate();
-          openTranslationSettings();
-        }}
-      >
-        {t("plugins.hub.translate.openSettings")}
-      </DropdownItem>
-    </>
-  );
-}
-
 /** 失败提示的文案：页头菜单、行内菜单与详情页状态行共用。 */
 function errorText(error: TranslationJobError, language: string, t: TFunction): string {
   return t(
@@ -150,21 +115,6 @@ function errorText(error: TranslationJobError, language: string, t: TFunction): 
       ? "plugins.hub.translate.errorUnparsable"
       : "plugins.hub.translate.errorFailed",
     { language: findTranslationLanguage(language)?.name ?? language },
-  );
-}
-
-function StatusBadge({ freshness, label }: { freshness: TranslationFreshness; label?: string }) {
-  const { t } = useTranslation();
-  return freshness === "fresh" ? (
-    <span className="flex shrink-0 items-center gap-1 text-caption-1-regular text-text-tertiary">
-      <Check className="size-3.5" aria-hidden />
-      {label ?? t("plugins.hub.translate.cached")}
-    </span>
-  ) : (
-    <span className="flex shrink-0 items-center gap-1 text-caption-1-regular text-text-warning-primary">
-      <TriangleAlert className="size-3.5" aria-hidden />
-      {label ?? t("plugins.hub.translate.stale")}
-    </span>
   );
 }
 
@@ -183,35 +133,22 @@ const BUTTON_TRIGGER =
  * README（null）；拉取失败是「现在不知道」（undefined）——只翻摘要，不能
  * 因此清掉缓存里的 README 译文。
  */
-async function resolveReadme(
-  pluginId: string,
-  readme: string | null | undefined,
-  fetchable: boolean,
-): Promise<string | null | undefined> {
-  if (readme !== undefined) return readme;
-  if (!fetchable) return null;
-  try {
-    return await ipc.pluginFetchMarketReadme(pluginId);
-  } catch {
-    return undefined;
-  }
+function readmeRequest(pluginId: string, readme: string | null | undefined, fetchable: boolean) {
+  if (readme !== undefined || !fetchable) return { readme: readme ?? null };
+  return {
+    readme: undefined,
+    loadReadme: async () => {
+      try {
+        return await ipc.pluginFetchMarketReadme(pluginId);
+      } catch {
+        // A temporarily unreachable README must not erase the cached translation.
+        return undefined;
+      }
+    },
+  };
 }
 
-/**
- * 单个插件的「翻译」入口：列表行与精选卡用图标按钮，详情页用带文字的
- * 按钮。菜单里选语言：已有该语言译文（哪怕过期）就直接切换显示，不替
- * 用户花一次模型调用；没有才发起翻译（摘要 + README）。正在显示的语言
- * 另给「重新翻译」。翻译中按钮转圈，再点即取消。
- */
-export function PluginTranslateMenu({
-  pluginId,
-  summary,
-  readme,
-  fetchReadme,
-  variant,
-  size = "small",
-  excludeFromTabOrder,
-}: {
+interface TranslateMenuProps {
   pluginId: string;
   summary: SummarySource;
   /** 已加载的 README；undefined = 未加载（需要时按 fetchReadme 现拉）。 */
@@ -222,11 +159,12 @@ export function PluginTranslateMenu({
   /** 图标按钮的尺寸：表格行 small，精选卡 medium（与旁边的按钮同高）。 */
   size?: "small" | "medium";
   excludeFromTabOrder?: boolean;
-}) {
+}
+
+function usePluginMenu({ pluginId, summary, readme, fetchReadme }: TranslateMenuProps) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
-  const failureId = useId();
-  const resolution = useExecution();
+  const resolution = useTranslationExecution();
   const {
     summaries,
     displayLanguage,
@@ -274,9 +212,10 @@ export function PluginTranslateMenu({
   const start = async (language: string): Promise<void> => {
     if (!resolution.execution) return;
     if (failedLanguage) dismissError(pluginJobKey(pluginId, failedLanguage));
-    const execution = resolution.execution;
-    const text = await resolveReadme(pluginId, readme, fetchReadme);
-    await translatePlugin({ pluginId, language, summary, readme: text, execution });
+    await translatePlugin({
+      pluginId, language, summary, execution: resolution.execution,
+      ...readmeRequest(pluginId, readme, fetchReadme),
+    });
   };
   const pick = (language: string): void => {
     setOpen(false);
@@ -288,6 +227,90 @@ export function PluginTranslateMenu({
     setDisplayLanguage(language);
   };
 
+  const choice = (code: string): LanguageChoice => {
+    const cached = summaries[translationKey(pluginId, code)];
+    return {
+      selected: displayLanguage === code && !!cached,
+      blocked: !cached && !resolution.execution,
+      preferred: !cached && code === preferred,
+      status: cached && <StatusBadge freshness={summaryFreshness(cached, summary)} />,
+    };
+  };
+  return {
+    open, setOpen, resolution, displayLanguage, setDisplayLanguage, shown, shownFreshness,
+    disabledReason, failure, failureText, runningLanguage, runningJob, start, pick, cancel, choice,
+  };
+}
+
+type PluginMenu = ReturnType<typeof usePluginMenu>;
+
+function PluginMenuOptions({ menu }: { menu: PluginMenu }) {
+  const { t } = useTranslation();
+  const { setOpen, failure, failureText, displayLanguage, setDisplayLanguage, shown, resolution, start } = menu;
+  return (
+    <DropdownPopover
+      aria-label={t("plugins.hub.translate.menuLabel")}
+      placement="bottom end"
+      className="w-[280px]"
+      dialogClassName="max-h-[min(480px,70dvh)] overflow-y-auto"
+    >
+      {failureText && (
+        <p
+          role="alert"
+          className="px-2 pt-1 text-caption-1-regular text-text-error-primary"
+          title={failure?.detail}
+        >
+          {failureText}
+        </p>
+      )}
+      {displayLanguage && (
+        <DropdownItem
+          onSelect={() => {
+            setOpen(false);
+            setDisplayLanguage(null);
+          }}
+        >
+          {t("plugins.hub.translate.showOriginal")}
+        </DropdownItem>
+      )}
+      {shown && resolution.execution && (
+        <DropdownItem
+          onSelect={() => {
+            setOpen(false);
+            void start(shown.language);
+          }}
+        >
+          {t("plugins.hub.translate.retranslateTo", {
+            language: findTranslationLanguage(shown.language)?.name ?? shown.language,
+          })}
+        </DropdownItem>
+      )}
+      {(displayLanguage || shown) && <DropdownDivider />}
+      <LanguageChoices
+        label={t("plugins.hub.translate.languageGroup")}
+        select={menu.pick}
+        choice={menu.choice}
+      />
+      <DropdownDivider />
+      <ModelFooter resolution={resolution} onNavigate={() => setOpen(false)} />
+    </DropdownPopover>
+  );
+}
+
+/**
+ * 单个插件的「翻译」入口：列表行与精选卡用图标按钮，详情页用带文字的
+ * 按钮。菜单里选语言：已有该语言译文（哪怕过期）就直接切换显示，不替
+ * 用户花一次模型调用；没有才发起翻译（摘要 + README）。正在显示的语言
+ * 另给「重新翻译」。翻译中按钮转圈，再点即取消。
+ */
+export function PluginTranslateMenu(props: TranslateMenuProps) {
+  const { t } = useTranslation();
+  const { pluginId, variant, size = "small", excludeFromTabOrder } = props;
+  const failureId = useId();
+  const menu = usePluginMenu(props);
+  const {
+    open, setOpen, cancel, runningLanguage, runningJob, disabledReason, failureText, shown, shownFreshness,
+  } = menu;
   if (runningLanguage && runningJob) {
     const name = findTranslationLanguage(runningLanguage)?.name ?? runningLanguage;
     const step = runningJob.total > 1 ? ` ${runningJob.done + 1}/${runningJob.total}` : "";
@@ -347,69 +370,7 @@ export function PluginTranslateMenu({
           )}
         </span>
       </DropdownTrigger>
-      <DropdownPopover
-        aria-label={t("plugins.hub.translate.menuLabel")}
-        placement="bottom end"
-        className="w-[280px]"
-        dialogClassName="max-h-[min(480px,70dvh)] overflow-y-auto"
-      >
-        {failureText && (
-          <p
-            role="alert"
-            className="px-2 pt-1 text-caption-1-regular text-text-error-primary"
-            title={failure?.detail}
-          >
-            {failureText}
-          </p>
-        )}
-        {displayLanguage && (
-          <DropdownItem
-            onSelect={() => {
-              setOpen(false);
-              setDisplayLanguage(null);
-            }}
-          >
-            {t("plugins.hub.translate.showOriginal")}
-          </DropdownItem>
-        )}
-        {shown && resolution.execution && (
-          <DropdownItem
-            onSelect={() => {
-              setOpen(false);
-              void start(shown.language);
-            }}
-          >
-            {t("plugins.hub.translate.retranslateTo", {
-              language: findTranslationLanguage(shown.language)?.name ?? shown.language,
-            })}
-          </DropdownItem>
-        )}
-        {(displayLanguage || shown) && <DropdownDivider />}
-        <DropdownGroup label={t("plugins.hub.translate.languageGroup")}>
-          {TRANSLATION_LANGUAGES.map((language) => {
-            const key = translationKey(pluginId, language.code);
-            const cached = summaries[key];
-            const blocked = !cached && !resolution.execution;
-            return (
-              <DropdownItem
-                key={language.code}
-                selected={displayLanguage === language.code && !!cached}
-                onSelect={blocked ? undefined : () => pick(language.code)}
-                className={cx(
-                  "justify-between px-2 py-1.5",
-                  blocked && "cursor-not-allowed opacity-50",
-                  !cached && language.code === preferred && "font-medium",
-                )}
-              >
-                <span className="truncate">{language.name}</span>
-                {cached && <StatusBadge freshness={summaryFreshness(cached, summary)} />}
-              </DropdownItem>
-            );
-          })}
-        </DropdownGroup>
-        <DropdownDivider />
-        <ModelFooter resolution={resolution} onNavigate={() => setOpen(false)} />
-      </DropdownPopover>
+      <PluginMenuOptions menu={menu} />
     </Dropdown>
   );
 }
@@ -419,15 +380,9 @@ export function PluginTranslateMenu({
 const HEADER_TRIGGER =
   "flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-primary-hover hover:text-text-primary data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50";
 
-/**
- * 插件中心页头的「翻译列表」：把市场里所有插件的名称与简介（精选卡文案
- * 一并）译成所选语言。只翻没有译文或已过期的，分批进行，每批译完立即
- * 显示并落盘；取消或失败时已译部分保留。
- */
-export function PluginListTranslateMenu() {
-  const { t } = useTranslation();
+function useListMenu() {
   const [open, setOpen] = useState(false);
-  const resolution = useExecution();
+  const resolution = useTranslationExecution();
   const entries = useMarketplaceStore((s) => s.entries);
   const featured = useMarketplaceStore((s) => s.featured);
   const { summaries, displayLanguage, jobs, errors, translateList, setDisplayLanguage, cancel, dismissError } =
@@ -476,6 +431,34 @@ export function PluginListTranslateMenu() {
     void translateList({ language, items, execution: resolution.execution });
   };
 
+  const choice = (code: string): LanguageChoice => {
+    const counts = stats(code);
+    return {
+      selected: displayLanguage === code,
+      blocked: counts.fresh === 0 && counts.stale === 0 && !resolution.execution,
+      status: <ListCount {...counts} />,
+    };
+  };
+  const shownName = displayLanguage ? findTranslationLanguage(displayLanguage)?.name : null;
+  const shownStats = displayLanguage ? stats(displayLanguage) : null;
+  const disabled = isWeb || entries.length === 0;
+  return {
+    open, setOpen, jobs, errors, runningLanguage, failedLanguage, shownName, shownStats,
+    displayLanguage, setDisplayLanguage, resolution, disabled, cancel, choice, run,
+  };
+}
+
+/**
+ * 插件中心页头的「翻译列表」：把市场里所有插件的名称与简介（精选卡文案
+ * 一并）译成所选语言。只翻没有译文或已过期的，分批进行，每批译完立即
+ * 显示并落盘；取消或失败时已译部分保留。
+ */
+export function PluginListTranslateMenu() {
+  const { t } = useTranslation();
+  const {
+    open, setOpen, jobs, errors, runningLanguage, failedLanguage, shownName, shownStats,
+    displayLanguage, setDisplayLanguage, resolution, disabled, cancel, choice, run,
+  } = useListMenu();
   if (runningLanguage) {
     const job = jobs[listJobKey(runningLanguage)];
     const label = t("plugins.hub.translate.listRunning", {
@@ -496,9 +479,6 @@ export function PluginListTranslateMenu() {
     );
   }
 
-  const shownName = displayLanguage ? findTranslationLanguage(displayLanguage)?.name : null;
-  const shownStats = displayLanguage ? stats(displayLanguage) : null;
-  const disabled = isWeb || entries.length === 0;
   return (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
       <DropdownTrigger
@@ -547,34 +527,7 @@ export function PluginListTranslateMenu() {
             <DropdownDivider />
           </>
         )}
-        <DropdownGroup label={t("plugins.hub.translate.listLanguageGroup")}>
-          {TRANSLATION_LANGUAGES.map((language) => {
-            const s = stats(language.code);
-            const blocked = s.fresh === 0 && s.stale === 0 && !resolution.execution;
-            return (
-              <DropdownItem
-                key={language.code}
-                selected={displayLanguage === language.code}
-                onSelect={blocked ? undefined : () => run(language.code)}
-                className={cx("justify-between px-2 py-1.5", blocked && "cursor-not-allowed opacity-50")}
-              >
-                <span className="truncate">{language.name}</span>
-                {s.fresh + s.stale > 0 && (
-                  <span
-                    className={cx(
-                      "shrink-0 text-caption-1-regular tabular-nums",
-                      s.stale > 0 ? "text-text-warning-primary" : "text-text-tertiary",
-                    )}
-                  >
-                    {s.stale > 0
-                      ? t("plugins.hub.translate.listCountStale", { done: s.fresh, total: s.total, stale: s.stale })
-                      : t("plugins.hub.translate.listCount", { done: s.fresh, total: s.total })}
-                  </span>
-                )}
-              </DropdownItem>
-            );
-          })}
-        </DropdownGroup>
+        <LanguageChoices label={t("plugins.hub.translate.listLanguageGroup")} select={run} choice={choice} />
         <DropdownDivider />
         <ModelFooter
           resolution={resolution}
@@ -587,6 +540,36 @@ export function PluginListTranslateMenu() {
 }
 
 // ------------------------------------------------------- detail notice line
+
+const LINK =
+  "cursor-pointer text-text-brand-secondary hover:underline disabled:cursor-not-allowed disabled:text-text-tertiary disabled:no-underline";
+
+function TranslationFailure({
+  failed, canRun, rerun, dismiss,
+}: {
+  failed: { language: string; error: TranslationJobError };
+  canRun: boolean;
+  rerun: (language: string) => void;
+  dismiss: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body-2-regular text-text-error-primary">
+      <TriangleAlert className="size-4 shrink-0" aria-hidden />
+      <span title={failed.error.detail}>{errorText(failed.error, failed.language, t)}</span>
+      <button type="button" className={LINK} disabled={!canRun} onClick={() => rerun(failed.language)}>
+        {t("plugins.hub.translate.retry")}
+      </button>
+      <button
+        type="button"
+        className="cursor-pointer text-text-tertiary hover:underline"
+        onClick={dismiss}
+      >
+        {t("plugins.hub.translate.dismiss")}
+      </button>
+    </div>
+  );
+}
 
 /**
  * 详情页简介上方的状态行：翻译失败（重试 / 关闭）、摘要或 README 译文已
@@ -610,7 +593,7 @@ export function PluginTranslationNotice({
   fetchReadme: boolean;
 }) {
   const { t } = useTranslation();
-  const resolution = useExecution();
+  const resolution = useTranslationExecution();
   const store = usePluginTranslationStore(
     useShallow((s) => ({
       displayLanguage: s.displayLanguage,
@@ -621,16 +604,14 @@ export function PluginTranslationNotice({
       dismissError: s.dismissError,
     })),
   );
-  const LINK =
-    "cursor-pointer text-text-brand-secondary hover:underline disabled:cursor-not-allowed disabled:text-text-tertiary disabled:no-underline";
   const running = TRANSLATION_LANGUAGES.some((language) => store.jobs[pluginJobKey(pluginId, language.code)]);
   const canRun = !!resolution.execution && !isWeb && !running;
   const rerun = (language: string): void => {
     if (!resolution.execution) return;
-    const execution = resolution.execution;
-    void resolveReadme(pluginId, readme, fetchReadme).then((text) =>
-      store.translatePlugin({ pluginId, language, summary, readme: text, execution }),
-    );
+    void store.translatePlugin({
+      pluginId, language, summary, execution: resolution.execution,
+      ...readmeRequest(pluginId, readme, fetchReadme),
+    });
   };
 
   const failed = TRANSLATION_LANGUAGES.map((language) => ({
@@ -639,20 +620,12 @@ export function PluginTranslationNotice({
   })).find((row) => row.error);
   if (failed?.error && !running) {
     return (
-      <div role="alert" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-body-2-regular text-text-error-primary">
-        <TriangleAlert className="size-4 shrink-0" aria-hidden />
-        <span title={failed.error.detail}>{errorText(failed.error, failed.language, t)}</span>
-        <button type="button" className={LINK} disabled={!canRun} onClick={() => rerun(failed.language)}>
-          {t("plugins.hub.translate.retry")}
-        </button>
-        <button
-          type="button"
-          className="cursor-pointer text-text-tertiary hover:underline"
-          onClick={() => store.dismissError(pluginJobKey(pluginId, failed.language))}
-        >
-          {t("plugins.hub.translate.dismiss")}
-        </button>
-      </div>
+      <TranslationFailure
+        failed={failed}
+        canRun={canRun}
+        rerun={rerun}
+        dismiss={() => store.dismissError(pluginJobKey(pluginId, failed.language))}
+      />
     );
   }
 

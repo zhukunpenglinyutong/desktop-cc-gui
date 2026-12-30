@@ -156,7 +156,7 @@ describe("DeleteWorktreeDialog", () => {
     await act(async () => {});
     const text = bodyText();
     expect(text).toContain("没有未提交或未推送的改动");
-    // 不出现三类警告行（分支勾选提示里本来就含「未合入」字样，不能粗暴断言）。
+    // 不出现三类警告行。
     expect(text).not.toContain("有未提交变更");
     expect(text).not.toContain("个提交未推送");
     expect(text).not.toContain("分支 pr-1842-fix 未合入");
@@ -233,6 +233,7 @@ describe("DeleteWorktreeDialog", () => {
       "pr-1842-fix",
       true,
       "version",
+      false,
     ));
   });
 
@@ -240,7 +241,7 @@ describe("DeleteWorktreeDialog", () => {
     render();
     await act(async () => {});
     const hint = [...document.body.querySelectorAll("span")].find(
-      (el) => el.textContent === "未合入 main 的分支删除后不可恢复；不勾选则分支保留在仓库里",
+      (el) => el.textContent === "请先确认分支已合入 main。如果 Git 拒绝删除，将保留分支。",
     );
     expect(hint).toBeDefined();
     const input = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;

@@ -184,3 +184,39 @@ describe("NativeTitleTooltip display", () => {
     expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain("Hint text");
   });
 });
+
+it("cancels pending focus tips on scroll and hides updated text on blur", async () => {
+  const button = titledButton("Archive");
+  await flushObserver();
+  const tip = () => document.querySelector('[role="tooltip"]');
+  act(() => {
+    button.focus();
+    vi.advanceTimersByTime(SHOW_DELAY_MS - 1);
+    button.dispatchEvent(new Event("scroll"));
+    vi.advanceTimersByTime(1);
+  });
+  expect(tip()).toBeNull();
+  act(() => {
+    button.blur();
+    button.focus();
+    vi.advanceTimersByTime(SHOW_DELAY_MS);
+  });
+  expect(tip()?.textContent).toBe("Archive");
+  button.title = "Restore";
+  await flushObserver();
+  expect(tip()?.textContent).toBe("Restore");
+  act(() => button.blur());
+  expect(tip()).toBeNull();
+});
+
+it("releases its pending timer and title observer on unmount", async () => {
+  const button = titledButton("Archive");
+  await flushObserver();
+  pointerOver(button);
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  await act(async () => root.render(null));
+  expect(vi.getTimerCount()).toBe(0);
+  button.title = "Restore";
+  await flushObserver();
+  expect(button.title).toBe("Restore");
+});

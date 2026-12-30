@@ -1,3 +1,4 @@
+import { conversationIpc } from "../chat-ipc-test-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,32 +13,7 @@ import {
 } from "../auto-compact-context";
 import { ConversationFooter } from "./ConversationFooter";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    listArchivedSessions: vi.fn(async () => []),
-    listPlanReviews: vi.fn(async () => []),
-    archiveSession: vi.fn(async () => {}),
-    restoreSession: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    loadRemoteSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    deleteSession: vi.fn(async () => {}),
-    deleteRemoteSession: vi.fn(async () => {}),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-// The footer's heavy children are irrelevant here; only its compaction
+vi.mock("@/lib/ipc", () => ({ ipc: conversationIpc() }));// The footer's heavy children are irrelevant here; only its compaction
 // orchestration and the props handed to StatusBar are under test.
 const statusBarProps = vi.hoisted(() => ({ current: null as Record<string, unknown> | null }));
 vi.mock("@/components/application/ai-chat/ai-chat-composer", () => ({
@@ -181,6 +157,19 @@ describe("ConversationFooter 自动压缩续接", () => {
 });
 
 describe("ConversationFooter 压缩状态按会话隔离", () => {
+  it("does not start a second manual compaction before React commits the busy state", async () => {
+    const pending = Promise.withResolvers<void>();
+    const compact = vi.fn(() => pending.promise);
+    useChatStore.setState({ compactContext: compact as never });
+    await act(async () => {
+      root.render(<ConversationFooter {...footerProps()} active={TAB_B} />);
+    });
+    const click = statusBarProps.current?.onCompactContext as () => void;
+    act(() => { click(); click(); });
+    await act(async () => pending.resolve());
+    expect(compact).toHaveBeenCalledExactlyOnceWith(KEY_B, { trigger: "manual" });
+  });
+
   it("A 压缩进行中切到 B：B 的压缩按钮可用，切回 A 仍显示压缩中", async () => {
     const deferredA = Promise.withResolvers<void>();
     const compactSpy = vi.fn((key: string) =>
@@ -219,6 +208,8 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
       deferredA.resolve();
       await deferredA.promise;
     });
+    // Returning to A must not arm a second automatic request at the same usage.
+    expect(compactSpy.mock.calls.filter(([key]) => key === KEY_A)).toHaveLength(1);
     expect(statusBarProps.current?.compacting).toBe(false);
   });
 

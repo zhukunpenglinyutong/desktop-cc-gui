@@ -496,16 +496,6 @@ export function latestRunOf(
   return (latest && runs[latest]) || null;
 }
 
-/** 当前选中的运行（无选中回退到最近一次运行）。 */
-export function selectedRunOf(state = useMissionStore.getState()): MissionRun | null {
-  const flow = state.flows.find((item) => item.id === state.selectedFlowId) ?? null;
-  if (!flow) return null;
-  if (state.selectedRunId && state.runs[state.selectedRunId]) {
-    return state.runs[state.selectedRunId];
-  }
-  return latestRunOf(flow, state.runs);
-}
-
 /** 测试辅助：清空运行层单例与持久化订阅。 */
 export function resetMissionRuntime(): void {
   scheduler = null;

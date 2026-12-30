@@ -1,36 +1,14 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import "./chat-observer-test-fixture";
+import { deps, resetTurn } from "./chat-turn-test-fixture";
+import { beforeEach, describe, expect, it } from "vitest";
 import { useChatStore } from "./store";
-import {
-  handleEngineEvents,
-  type EngineEventDeps,
-} from "./store/engine-events";
+import { handleEngineEvents } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
-
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
+import { EMPTY_SESSION } from "./store/stream";
 
 const KEY = sessionKey("omp", "s-1", "/tmp/ws");
 let runId = "response-check-run-0";
 let runCounter = 0;
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
 
 function ev(
   kind: "launch" | "served" | "model" | "effort" | "done",
@@ -45,15 +23,8 @@ const session = () => useChatStore.getState().bySession[KEY]!;
 describe("the response check's engine wiring", () => {
   beforeEach(() => {
     runId = `response-check-run-${++runCounter}`;
-    localStorage.clear();
-    vi.clearAllMocks();
-    runRouting.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
+    resetTurn({
       bySession: { [KEY]: { ...EMPTY_SESSION } },
-      streamingByKey: {},
     });
   });
 

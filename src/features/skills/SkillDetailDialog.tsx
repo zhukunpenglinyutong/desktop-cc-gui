@@ -28,38 +28,7 @@ import type {
 } from "./types";
 import { relevantTargets, sourceKindOf } from "./utils";
 
-export function SkillDetailDialog({
-  skill,
-  targets,
-  pending,
-  busyTarget,
-  usage,
-  usageLoading,
-  usageError,
-  hasUpdate,
-  onClose,
-  onToggleTarget,
-  onTriggerUpdate,
-  onUninstall,
-  onDeleteLocal,
-  onImport,
-}: {
-  skill: SkillRow;
-  targets: SkillTargetInfo[];
-  pending: boolean;
-  busyTarget?: string | null;
-  usage?: SkillUsageEntry | null;
-  usageLoading?: boolean;
-  usageError?: string | null;
-  hasUpdate: boolean;
-  onClose: () => void;
-  onToggleTarget: (skill: SkillRow, targetId: SkillTargetId, enabled: boolean) => void;
-  onTriggerUpdate: (skill: SkillRow) => void;
-  onUninstall: (skill: SkillRow) => void;
-  onDeleteLocal: (skill: SkillRow) => void;
-  onImport: (skill: SkillRow) => void;
-}) {
-  const { t } = useTranslation();
+function useInstalledContent(skill: SkillRow) {
   const [content, setContent] = useState<SkillContentState | null>(null);
   const [contentError, setContentError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -98,6 +67,43 @@ export function SkillDetailDialog({
   useEffect(() => {
     void loadContent();
   }, [loadContent]);
+
+  return { content, contentError, loading, loadContent };
+}
+
+export function SkillDetailDialog({
+  skill,
+  targets,
+  pending,
+  busyTarget,
+  usage,
+  usageLoading,
+  usageError,
+  hasUpdate,
+  onClose,
+  onToggleTarget,
+  onTriggerUpdate,
+  onUninstall,
+  onDeleteLocal,
+  onImport,
+}: {
+  skill: SkillRow;
+  targets: SkillTargetInfo[];
+  pending: boolean;
+  busyTarget?: string | null;
+  usage?: SkillUsageEntry | null;
+  usageLoading?: boolean;
+  usageError?: string | null;
+  hasUpdate: boolean;
+  onClose: () => void;
+  onToggleTarget: (skill: SkillRow, targetId: SkillTargetId, enabled: boolean) => void;
+  onTriggerUpdate: (skill: SkillRow) => void;
+  onUninstall: (skill: SkillRow) => void;
+  onDeleteLocal: (skill: SkillRow) => void;
+  onImport: (skill: SkillRow) => void;
+}) {
+  const { t } = useTranslation();
+  const { content, contentError, loading, loadContent } = useInstalledContent(skill);
 
   const readonly = skill.readonly === true;
   const kind = sourceKindOf(skill);

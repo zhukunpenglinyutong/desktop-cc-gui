@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
-import { listenCliUpdateProgress } from "@/lib/events";
+import { listenCliUpdateProgress, type CliUpdateProgress } from "@/lib/events";
 import { ipc, type CliUpdatePlan } from "@/lib/ipc";
 import { launchCliInstallInTerminal } from "./cliInstallTerminal";
 import type { EngineId } from "./providers";
@@ -74,57 +74,83 @@ export interface CliUpdateFlow {
   close: () => void;
 }
 
-export function useCliUpdateFlow(
-  engine: EngineId,
-  callbacks?: { onSuccess?: () => void; onError?: (message: string) => void },
-): CliUpdateFlow {
-  const { update, watchTerminal } = useCliVersionStatus(engine);
-  const [state, setState] = useState<CliUpdateFlowState>(IDLE);
-  const callbacksRef = useRef(callbacks);
-  /** One terminal launch at a time: a second click must not type the
-   *  installer into a second tab. A ref, not state: the click handler's
-   *  closure would still see the old status. */
-  const launchingRef = useRef(false);
-  /** Bumped by close/begin: a launch that settles afterwards must not
-   *  reopen a dialog the user dismissed. */
-  const generationRef = useRef(0);
-  useEffect(() => {
-    callbacksRef.current = callbacks;
-  });
+function appendRunLogs(state: CliUpdateFlowState, events: CliUpdateProgress[]): CliUpdateFlowState {
+  if (state.status !== "running" || state.runId === null) return state;
+  // Only the newest matching lines can survive. Allocate one bounded batch.
+  const batch: CliUpdateLogLine[] = [];
+  for (let i = events.length - 1; i >= 0 && batch.length < MAX_LOG_LINES; i--) {
+    const event = events[i];
+    if (event.runId !== state.runId) continue;
+    if (event.phase !== "stdout" && event.phase !== "stderr") continue;
+    batch.push({ stream: event.phase, text: event.line ?? "" });
+  }
+  if (!batch.length) return state;
+  const logs = [...state.logs, ...batch.reverse()].slice(-MAX_LOG_LINES);
+  return { ...state, logs };
+}
 
-  // Subscribe only for the duration of a run; events carry the runId, so a
-  // stale/other-engine run can never leak lines into this dialog.
-  const running = state.status === "running";
+function useUpdateLogs(
+  running: boolean,
+  setState: React.Dispatch<React.SetStateAction<CliUpdateFlowState>>,
+) {
   useEffect(() => {
     if (!running) return;
     // subscribeTauriEvent also covers the race where this teardown runs
     // before the listen promise resolves (late unlistener fires at once).
     return subscribeTauriEvent(() =>
       listenCliUpdateProgress((events) => {
-        setState((cur) => {
-          if (cur.runId === null) return cur;
-          let logs = cur.logs;
-          for (const event of events) {
-            if (event.runId !== cur.runId) continue;
-            if (event.phase === "stdout" || event.phase === "stderr") {
-              logs = [...logs, { stream: event.phase, text: event.line ?? "" }];
-            }
-          }
-          if (logs === cur.logs) return cur;
-          if (logs.length > MAX_LOG_LINES) logs = logs.slice(-MAX_LOG_LINES);
-          return { ...cur, logs };
-        });
+        setState((current) => appendRunLogs(current, events));
       }),
     );
-  }, [running]);
+  }, [running, setState]);
+}
+
+type FlowCallbacks = { onSuccess?: () => void; onError?: (message: string) => void };
+
+async function launchTerminal(
+  command: string,
+  watchTerminal: (terminalId: string) => void,
+): Promise<Partial<CliUpdateFlowState>> {
+  const launch = await launchCliInstallInTerminal(command);
+  // The terminal belongs to the user even if its dialog closed meanwhile.
+  if (!launch.ok) return { status: "error", notice: launch.reason };
+  watchTerminal(launch.terminalId);
+  return { status: "terminal" };
+}
+
+export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): CliUpdateFlow {
+  const { update, watchTerminal } = useCliVersionStatus(engine);
+  const [state, setState] = useState<CliUpdateFlowState>(IDLE);
+  const callbacksRef = useRef(callbacks);
+  const generationRef = useRef(0);
+  const planRef = useRef<CliUpdatePlan | null>(null);
+  const active = useRef<{ status: "running" | "launching" } | null>(null);
+  useUpdateLogs(state.status === "running", setState);
+  useLayoutEffect(() => {
+    callbacksRef.current = callbacks;
+  });
+
+  useLayoutEffect(() => {
+    setState(IDLE);
+    return () => {
+      generationRef.current++;
+      planRef.current = null;
+      active.current = null;
+    };
+  }, [engine]);
 
   const begin = useCallback(async () => {
-    generationRef.current += 1;
+    if (active.current?.status === "running") return;
+    const generation = ++generationRef.current;
+    planRef.current = null;
     setState({ ...IDLE, status: "planning" });
     try {
       const plan = await ipc.cliUpdatePlan(engine);
+      if (generation !== generationRef.current) return;
+      planRef.current = plan;
       setState({ ...IDLE, status: "ready", plan });
     } catch (e) {
+      if (generation !== generationRef.current) return;
       const message = e instanceof Error ? e.message : String(e);
       setState({ ...IDLE, status: "error", error: message });
       callbacksRef.current?.onError?.(message);
@@ -132,47 +158,45 @@ export function useCliUpdateFlow(
   }, [engine]);
 
   const confirm = useCallback(async () => {
-    const terminalCommand = state.plan?.terminalCommand;
-    if (terminalCommand) {
-      if (launchingRef.current) return;
-      launchingRef.current = true;
-      const generation = generationRef.current;
-      setState((cur) => ({ ...cur, status: "launching", error: null, notice: null }));
-      try {
-        const launch = await launchCliInstallInTerminal(terminalCommand);
-        // The installer runs in its tab either way: follow it to completion
-        // even if the dialog was closed meanwhile.
-        if (launch.ok) watchTerminal(launch.terminalId);
-        if (generation !== generationRef.current) return;
-        if (!launch.ok) {
-          setState((cur) => ({ ...cur, status: "error", notice: launch.reason }));
-          return;
-        }
-        setState((cur) => ({ ...cur, status: "terminal" }));
-      } finally {
-        launchingRef.current = false;
-      }
-      return;
-    }
-    const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    setState((cur) => ({ ...cur, status: "running", runId, logs: [], error: null, notice: null }));
+    const plan = state.plan;
+    if (!plan || plan !== planRef.current || active.current || !plan.canRun) return;
+    if (state.status !== "ready" && state.status !== "error") return;
+    const generation = generationRef.current;
+    const command = plan.terminalCommand;
+    const run = { status: command ? "launching" as const : "running" as const };
+    active.current = run;
     try {
-      await update(runId);
+      if (command) {
+        setState((cur) => ({ ...cur, status: "launching", error: null, notice: null }));
+        const result = await launchTerminal(command, watchTerminal);
+        if (generation !== generationRef.current) return;
+        setState((cur) => ({ ...cur, ...result }));
+        if (result.status === "error") return;
+      } else {
+        const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        setState((cur) => ({ ...cur, status: "running", runId, logs: [], error: null, notice: null }));
+        await update(runId);
+        if (generation !== generationRef.current) return;
+        setState((cur) => ({ ...cur, status: "done" }));
+      }
+      if (generation === generationRef.current) planRef.current = null;
     } catch (e) {
+      if (generation !== generationRef.current) return;
       const message = e instanceof Error ? e.message : String(e);
-      setState((cur) => (cur.runId === runId ? { ...cur, status: "error", error: message } : cur));
+      setState((cur) => ({ ...cur, status: "error", error: message }));
       callbacksRef.current?.onError?.(message);
       return;
+    } finally {
+      if (active.current === run) active.current = null;
     }
-    setState((cur) => (cur.runId === runId ? { ...cur, status: "done" } : cur));
-    callbacksRef.current?.onSuccess?.();
-  }, [engine, update, watchTerminal, state.plan]);
+    if (!command) callbacksRef.current?.onSuccess?.();
+  }, [engine, update, watchTerminal, state.plan, state.status]);
 
   const close = useCallback(() => {
-    // Only terminal launches read the generation; an in-app npm run keeps
-    // its dialog (closing is a no-op while it runs).
-    generationRef.current += 1;
-    setState((cur) => (cur.status === "running" ? cur : IDLE));
+    if (active.current?.status === "running") return;
+    generationRef.current++;
+    planRef.current = null;
+    setState(IDLE);
   }, []);
 
   return { state, begin, confirm, close };

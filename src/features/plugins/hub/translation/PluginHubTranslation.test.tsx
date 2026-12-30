@@ -277,6 +277,40 @@ describe("plugin hub translation", () => {
     expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("Could not translate to Русский.");
   });
 
+  it("keeps a newer language choice made while the source README was being fetched", async () => {
+    let resolve!: (text: string) => void;
+    pluginFetchMarketReadme.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    runTranslationPrompt.mockClear();
+    await render();
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Translate this plugin"]')!;
+    await act(async () => trigger.click());
+    await act(async () => buttonContaining("Русский").click());
+    expect(pluginFetchMarketReadme).toHaveBeenCalledWith("auto-title");
+    expect(runTranslationPrompt).not.toHaveBeenCalled();
+    act(() => usePluginTranslationStore.getState().setDisplayLanguage("en"));
+    await act(async () => resolve(readmeText));
+    const state = usePluginTranslationStore.getState();
+    expect(state.displayLanguage).toBe("en");
+    expect(state.readmes[translationKey("auto-title", "ru")].text).toContain("RU ");
+  });
+
+  it("cancels a pending source fetch before the translation engine starts", async () => {
+    let resolve!: (text: string) => void;
+    pluginFetchMarketReadme.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    runTranslationPrompt.mockClear();
+    await render();
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Translate this plugin"]')!;
+    await act(async () => trigger.click());
+    await act(async () => buttonContaining("Русский").click());
+    const key = pluginJobKey("auto-title", "ru");
+    expect(usePluginTranslationStore.getState().jobs[key]).toBeDefined();
+    act(() => usePluginTranslationStore.getState().cancel(key));
+    await act(async () => resolve(readmeText));
+    expect(runTranslationPrompt).not.toHaveBeenCalled();
+    expect(usePluginTranslationStore.getState().jobs).toEqual({});
+    expect(usePluginTranslationStore.getState().summaries).toEqual({});
+  });
+
   it("Translate again with the README unreachable keeps the cached README translation", async () => {
     seedTranslation(source(ENTRY, null), readmeText);
     const changed = { ...ENTRY, description: "作者改过的简介" };

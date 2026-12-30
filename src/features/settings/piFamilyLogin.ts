@@ -111,21 +111,25 @@ export async function launchPiFamilyLogout(
   return true;
 }
 
-/** A terminal write cannot report the shell command's exit status. Verify the
- * credential store instead; a timeout never counts as a successful logout. */
-export async function waitForPiFamilyLogout(
-  engine: "pi" | "omp",
-  statusIds: readonly string[],
-): Promise<boolean> {
-  const deadline = Date.now() + 60_000;
-  while (Date.now() < deadline) {
-    await new Promise<void>((resolve) => setTimeout(resolve, 1000));
-    try {
-      const result = await ipc.piFamilyAuthList(engine);
-      if (statusIds.every((id) => !result.oauthProviders.includes(id))) return true;
-    } catch {
-      // The next read may succeed; a failed read cannot prove logout.
-    }
+// Rows come from the static OAuth catalog. Keep only those row identities,
+// never credentials or snapshots. The terminal cannot prove a logout, so
+// confirm it from the next authorized read of that engine's settings page.
+const pendingLogouts: Record<"pi" | "omp", Set<readonly string[]>> = {
+  pi: new Set(),
+  omp: new Set(),
+};
+
+export function notePiFamilyLogout(engine: "pi" | "omp", statusIds: readonly string[]) {
+  pendingLogouts[engine].add(statusIds);
+}
+
+export function confirmPiFamilyLogouts(engine: "pi" | "omp", oauthProviders: readonly string[]) {
+  const pending = pendingLogouts[engine];
+  let changed = false;
+  for (const ids of pending) {
+    if (ids.some((id) => oauthProviders.includes(id))) continue;
+    pending.delete(ids);
+    changed = true;
   }
-  return false;
+  return changed;
 }

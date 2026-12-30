@@ -155,19 +155,23 @@ fn strip_ansi(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
+            if chars.next_if_eq(&'[').is_some() {
+                consume_color_sequence(&mut chars);
             }
             continue;
         }
         out.push(ch);
     }
     out.trim().to_string()
+}
+
+fn consume_color_sequence(chars: &mut impl Iterator<Item = char>) {
+    // Pi recognizes alphabetic terminators only, unlike OpenCode.
+    for c in chars {
+        if c.is_ascii_alphabetic() {
+            break;
+        }
+    }
 }
 
 /// "131.1K" -> 131_100, "1M" -> 1_000_000, "8192" -> 8192.
@@ -186,6 +190,12 @@ fn parse_token_count(raw: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ansi_uses_alphabetic_terminators_and_strips_lone_escapes() {
+        assert_eq!(strip_ansi("  x\x1b[2~m中文\x1b! "), "x中文!");
+        assert_eq!(strip_ansi("done\x1b[0;"), "done");
+        assert_eq!(strip_ansi(" x\x1b"), "x");
+    }
     #[test]
     fn parses_table_with_header_ansi_and_dupes() {
         let stdout = "\

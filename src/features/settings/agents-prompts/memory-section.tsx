@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import Download from "lucide-react/dist/esm/icons/download";
@@ -122,16 +122,7 @@ function EntryRow({
   );
 }
 
-function LedgerCard({
-  title,
-  desc,
-  ledger,
-  filename,
-  onAdd,
-  onSave,
-  onDelete,
-  onClear,
-}: {
+interface LedgerProps {
   title: string;
   desc: string;
   ledger: MemoryLedger;
@@ -140,13 +131,63 @@ function LedgerCard({
   onSave: (id: string, content: string) => Promise<boolean>;
   onDelete: (id: string) => Promise<boolean>;
   onClear: () => Promise<boolean>;
+}
+
+function LedgerHeading({
+  title, desc, ledger, filename, setNotice, onClear,
+}: Pick<LedgerProps, "title" | "desc" | "ledger" | "filename"> & {
+  setNotice: (message: string) => void;
+  onClear: () => void;
 }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-3 border-b border-separator-border px-3.5 py-3">
+      <div className="flex items-start gap-3">
+        <div className="min-w-0 flex-1">
+          <p className="text-body-regular text-text-primary">{title}</p>
+          <p className="text-caption-1-regular text-text-tertiary">{desc}</p>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            aria-label={t("settings.memoryExport")}
+            title={t("settings.memoryExport")}
+            onClick={() => {
+              void exportMemoryLedger(title, filename, ledger.entries)
+                .then((result) => {
+                  if (result !== "cancelled") setNotice(t("settings.memoryExported"));
+                })
+                .catch((error: unknown) => setNotice(memoryErrorMessage(error)));
+            }}
+            className={ICON_BUTTON}
+          >
+            <Download className="size-4" aria-hidden />
+          </button>
+          <button
+            type="button"
+            aria-label={t("settings.memoryClear")}
+            title={t("settings.memoryClear")}
+            disabled={ledger.entries.length === 0}
+            onClick={onClear}
+            className={cx(ICON_BUTTON, "disabled:cursor-not-allowed disabled:opacity-40")}
+          >
+            <Trash2 className="size-4" aria-hidden />
+          </button>
+        </div>
+      </div>
+      <UsageBar
+        label={t("settings.memoryUsageLabel")}
+        used={ledger.used}
+        limit={ledger.limit}
+      />
+    </div>
+  );
+}
+
+function AddEntry({ onAdd, notice }: Pick<LedgerProps, "onAdd"> & { notice: string | null }) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [pendingDelete, setPendingDelete] = useState<MemoryEntry | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const add = () => {
     if (!draft.trim()) return;
@@ -154,53 +195,57 @@ function LedgerCard({
     void onAdd(draft)
       // 失败（超限 / 扫描 / 空）时不清空输入框，用户改改就能重试。
       .then((added) => {
-        if (added) setDraft("");
+        if (added) setDraft((current) => current === draft ? "" : current);
       })
       .finally(() => setBusy(false));
   };
 
   return (
-    <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
-      <div className="flex flex-col gap-3 border-b border-separator-border px-3.5 py-3">
-        <div className="flex items-start gap-3">
-          <div className="min-w-0 flex-1">
-            <p className="text-body-regular text-text-primary">{title}</p>
-            <p className="text-caption-1-regular text-text-tertiary">{desc}</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              aria-label={t("settings.memoryExport")}
-              title={t("settings.memoryExport")}
-              onClick={() => {
-                void exportMemoryLedger(title, filename, ledger.entries)
-                  .then((result) => {
-                    if (result !== "cancelled") setNotice(t("settings.memoryExported"));
-                  })
-                  .catch((error: unknown) => setNotice(memoryErrorMessage(error)));
-              }}
-              className={ICON_BUTTON}
-            >
-              <Download className="size-4" aria-hidden />
-            </button>
-            <button
-              type="button"
-              aria-label={t("settings.memoryClear")}
-              title={t("settings.memoryClear")}
-              disabled={ledger.entries.length === 0}
-              onClick={() => setConfirming(true)}
-              className={cx(ICON_BUTTON, "disabled:cursor-not-allowed disabled:opacity-40")}
-            >
-              <Trash2 className="size-4" aria-hidden />
-            </button>
-          </div>
-        </div>
-        <UsageBar
-          label={t("settings.memoryUsageLabel")}
-          used={ledger.used}
-          limit={ledger.limit}
-        />
+    <div className="flex flex-col gap-2 border-t border-separator-border px-3.5 py-3">
+      <TextArea
+        value={draft}
+        onChange={setDraft}
+        rows={2}
+        maxLength={10_000}
+        placeholder={t("settings.memoryAddPlaceholder")}
+        aria-label={t("settings.memoryAddPlaceholder")}
+      />
+      <div className="flex items-center gap-2">
+        <Button
+          size="small"
+          variant="secondary"
+          disabled={busy || draft.trim().length === 0}
+          onClick={add}
+        >
+          {t("settings.memoryAdd")}
+        </Button>
+        {notice && (
+          <span role="status" className="min-w-0 flex-1 truncate text-caption-1-regular text-text-tertiary">
+            {notice}
+          </span>
+        )}
       </div>
+    </div>
+  );
+}
+
+function LedgerCard(props: LedgerProps) {
+  const { ledger, title, onAdd, onSave, onClear, onDelete } = props;
+  const { t } = useTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<MemoryEntry | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  return (
+    <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
+      <LedgerHeading
+        title={title}
+        desc={props.desc}
+        filename={props.filename}
+        ledger={ledger}
+        setNotice={setNotice}
+        onClear={() => setConfirming(true)}
+      />
 
       {ledger.entries.length === 0 ? (
         <p className="px-3.5 py-4 text-body-2-regular text-text-tertiary">
@@ -217,31 +262,7 @@ function LedgerCard({
         ))
       )}
 
-      <div className="flex flex-col gap-2 border-t border-separator-border px-3.5 py-3">
-        <TextArea
-          value={draft}
-          onChange={setDraft}
-          rows={2}
-          maxLength={10_000}
-          placeholder={t("settings.memoryAddPlaceholder")}
-          aria-label={t("settings.memoryAddPlaceholder")}
-        />
-        <div className="flex items-center gap-2">
-          <Button
-            size="small"
-            variant="secondary"
-            disabled={busy || draft.trim().length === 0}
-            onClick={add}
-          >
-            {t("settings.memoryAdd")}
-          </Button>
-          {notice && (
-            <span role="status" className="min-w-0 flex-1 truncate text-caption-1-regular text-text-tertiary">
-              {notice}
-            </span>
-          )}
-        </div>
-      </div>
+      <AddEntry onAdd={onAdd} notice={notice} />
 
       {confirming && (
         <ConfirmDialog
@@ -321,12 +342,14 @@ function reviewSummary(outcome: MemoryReviewOutcome, t: TFunction): string {
  *  就地报错，条目留在队列里。 */
 function PendingCard({
   pending,
+  busy,
   onApprove,
   onReject,
   onApproveAll,
   onRejectAll,
 }: {
   pending: PendingMemoryWrite[];
+  busy: boolean;
   onApprove: (id: string) => void;
   onReject: (id: string) => void;
   onApproveAll: () => void;
@@ -345,10 +368,10 @@ function PendingCard({
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button size="small" variant="secondary" onClick={onRejectAll}>
+          <Button disabled={busy} size="small" variant="secondary" onClick={onRejectAll}>
             {t("settings.memoryPendingRejectAll")}
           </Button>
-          <Button size="small" onClick={onApproveAll}>
+          <Button disabled={busy} size="small" onClick={onApproveAll}>
             {t("settings.memoryPendingApproveAll")}
           </Button>
         </div>
@@ -384,10 +407,10 @@ function PendingCard({
             </p>
           )}
           <div className="flex items-center gap-2">
-            <Button size="small" onClick={() => onApprove(item.id)}>
+            <Button disabled={busy} size="small" onClick={() => onApprove(item.id)}>
               {t("settings.memoryPendingApprove")}
             </Button>
-            <Button size="small" variant="secondary" onClick={() => onReject(item.id)}>
+            <Button disabled={busy} size="small" variant="secondary" onClick={() => onReject(item.id)}>
               {t("settings.memoryPendingReject")}
             </Button>
           </div>
@@ -397,38 +420,103 @@ function PendingCard({
   );
 }
 
-/**
- * 记忆页签：两个账本（这个 Bot 的 MEMORY、全局 USER）的查看与手动增删改，
- * 加上三个开关（启用记忆 / 写入需要审批 / 会话结束后台复盘）。写入路径与
- * 审批闸在后端（memory/mcp.rs、memory/pending.rs），面板只展示与批准；
- * 复盘由 features/bots/memory-review.ts 触发，结果在这里就地说明。
- */
-export function MemorySection({
-  bot,
-  engines,
-  onChange,
-}: {
+interface MemoryProps {
   bot: BotConfig;
   /** 引擎能力来自 `list_engines`：只有支持 MCP 的引擎能挂 memory 工具。 */
   engines: { id: string; supportsMemory?: boolean }[];
   onChange: (patch: { memory?: BotConfig["memory"] }) => void;
-}) {
+}
+
+function MemorySwitches({ bot, onChange }: Pick<MemoryProps, "bot" | "onChange">) {
   const { t } = useTranslation();
+  return (
+    <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
+      {[
+        {
+          id: "enable",
+          label: t("settings.memoryEnable"),
+          hint: t("settings.memoryEnableHint"),
+          selected: bot.memory.enabled,
+          // 审批与复盘都以记忆为前提：关掉记忆时它们没有对象可作用。
+          disabled: false,
+          onChange: (enabled: boolean) =>
+            onChange({ memory: { ...bot.memory, enabled } }),
+        },
+        {
+          id: "approval",
+          label: t("settings.memoryApproval"),
+          hint: t("settings.memoryApprovalHint"),
+          selected: bot.memory.writeApproval,
+          disabled: !bot.memory.enabled,
+          onChange: (writeApproval: boolean) =>
+            onChange({ memory: { ...bot.memory, writeApproval } }),
+        },
+        {
+          id: "review",
+          label: t("settings.memoryReview"),
+          hint: t("settings.memoryReviewHint"),
+          selected: bot.memory.reviewEnabled,
+          disabled: !bot.memory.enabled,
+          onChange: (reviewEnabled: boolean) =>
+            onChange({ memory: { ...bot.memory, reviewEnabled } }),
+        },
+      ].map((row) => (
+        <div
+          key={row.id}
+          className="flex items-center gap-3 border-b border-separator-border px-3.5 py-3 last:border-b-0"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="text-body-regular text-text-primary">{row.label}</p>
+            <p className="text-caption-1-regular text-text-tertiary">{row.hint}</p>
+          </div>
+          <Switch
+            size="sm"
+            isSelected={row.selected}
+            isDisabled={row.disabled}
+            onChange={row.onChange}
+            aria-label={row.label}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function EngineAvailability({ engines }: Pick<MemoryProps, "engines">) {
+  const { t } = useTranslation();
+  // `engines` 在 list_engines 回来前是空的：那几秒不给「没有引擎支持」的
+  // 结论（会把还在加载说成不支持），等列表到了再判。
+  const enginesLoaded = engines.length > 0;
+  const anyToolEngine = engines.some((engine) => engine.supportsMemory);
+  if (!enginesLoaded) return null;
+  return (
+    <p className="text-caption-1-regular text-text-tertiary">
+      {anyToolEngine ? t("settings.memoryEngineHint") : t("settings.memoryEngineHintNone")}
+    </p>
+  );
+}
+
+function useLedger(botId: string) {
   const refresh = useMemoryStore((s) => s.refresh);
-  const view = useMemoryStore((s) => (s.botId === bot.id ? s.view : null));
-  const loading = useMemoryStore((s) => (s.botId === bot.id ? s.loading : false));
-  const loadError = useMemoryStore((s) => (s.botId === bot.id ? s.error : null));
+  const view = useMemoryStore((s) => (s.botId === botId ? s.view : null));
+  const loading = useMemoryStore((s) => (s.botId === botId ? s.loading : false));
+  const loadError = useMemoryStore((s) => (s.botId === botId ? s.error : null));
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
-    void refresh(bot.id);
-  }, [bot.id, refresh]);
+    void refresh(botId);
+  }, [botId, refresh]);
+
+  const refreshCurrent = () => {
+    // A previous bot's mutation can finish after the user switched editors.
+    if (useMemoryStore.getState().botId === botId) return refresh(botId);
+  };
 
   /** 运行一次写入并刷新账本；true = 成功，false = 被闸退回（错误已就地展示）。 */
   const run = (action: () => Promise<unknown>): Promise<boolean> => {
     setActionError(null);
     return action()
-      .then(() => refresh(bot.id))
+      .then(refreshCurrent)
       .then(() => true)
       .catch((error: unknown) => {
         setActionError(memoryErrorMessage(error));
@@ -436,14 +524,14 @@ export function MemorySection({
       });
   };
 
-  const lastReview = useMemoryReview(bot.id);
-
-  /** 一次批准/驳回多个：逐条执行，全部完成只刷新一次；第一条失败照常报错，
-   *  其余继续（一条过期不该把后面能批准的条目一起卡住）。 */
-  const runAll = (action: (id: string) => Promise<unknown>) => {
-    const ids = view?.pending.map((item) => item.id) ?? [];
+  const reviewing = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const review = async (action: (id: string) => Promise<unknown>, ids: string[]) => {
+    if (reviewing.current) return;
+    reviewing.current = true;
+    setBusy(true);
     setActionError(null);
-    void (async () => {
+    try {
       let firstError: string | null = null;
       // Sequential on purpose: approvals write the bot's shared memory ledger,
       // so concurrency could interleave writes; a failed item must not block
@@ -456,16 +544,40 @@ export function MemorySection({
           firstError ??= memoryErrorMessage(error);
         }
       }
-      await refresh(bot.id);
+      await refreshCurrent();
       if (firstError) setActionError(firstError);
-    })();
+    } finally {
+      reviewing.current = false;
+      setBusy(false);
+    }
   };
+  return { view, loading, loadError, actionError, run, busy, review };
+}
 
+function ReviewStatus({ botId }: { botId: string }) {
+  const { t } = useTranslation();
+  const lastReview = useMemoryReview(botId);
+  if (!lastReview) return null;
+  return (
+    <p
+      role="status"
+      className={cx(
+        "text-caption-1-regular",
+        lastReview.status === "failed"
+          ? "text-text-error-primary"
+          : "text-text-tertiary",
+      )}
+    >
+      {reviewSummary(lastReview, t)}
+    </p>
+  );
+}
+
+function BotMemory({ bot, engines, onChange }: MemoryProps) {
+  const { t } = useTranslation();
+  const { view, loading, loadError, actionError, run, busy, review } = useLedger(bot.id);
+  const pendingIds = () => view?.pending.map((item) => item.id) ?? [];
   const memoryLimit = bot.memory.memoryCharLimit;
-  // `engines` 在 list_engines 回来前是空的：那几秒不给「没有引擎支持」的
-  // 结论（会把还在加载说成不支持），等列表到了再判。
-  const enginesLoaded = engines.length > 0;
-  const anyToolEngine = engines.some((engine) => engine.supportsMemory);
 
   return (
     <div className="flex flex-col gap-4">
@@ -476,85 +588,21 @@ export function MemorySection({
         </p>
       </div>
 
-      <div className="rounded-2xl border border-separator-border bg-background-secondary-default">
-        {[
-          {
-            id: "enable",
-            label: t("settings.memoryEnable"),
-            hint: t("settings.memoryEnableHint"),
-            selected: bot.memory.enabled,
-            // 审批与复盘都以记忆为前提：关掉记忆时它们没有对象可作用。
-            disabled: false,
-            onChange: (enabled: boolean) =>
-              onChange({ memory: { ...bot.memory, enabled } }),
-          },
-          {
-            id: "approval",
-            label: t("settings.memoryApproval"),
-            hint: t("settings.memoryApprovalHint"),
-            selected: bot.memory.writeApproval,
-            disabled: !bot.memory.enabled,
-            onChange: (writeApproval: boolean) =>
-              onChange({ memory: { ...bot.memory, writeApproval } }),
-          },
-          {
-            id: "review",
-            label: t("settings.memoryReview"),
-            hint: t("settings.memoryReviewHint"),
-            selected: bot.memory.reviewEnabled,
-            disabled: !bot.memory.enabled,
-            onChange: (reviewEnabled: boolean) =>
-              onChange({ memory: { ...bot.memory, reviewEnabled } }),
-          },
-        ].map((row) => (
-          <div
-            key={row.id}
-            className="flex items-center gap-3 border-b border-separator-border px-3.5 py-3 last:border-b-0"
-          >
-            <div className="min-w-0 flex-1">
-              <p className="text-body-regular text-text-primary">{row.label}</p>
-              <p className="text-caption-1-regular text-text-tertiary">{row.hint}</p>
-            </div>
-            <Switch
-              size="sm"
-              isSelected={row.selected}
-              isDisabled={row.disabled}
-              onChange={row.onChange}
-              aria-label={row.label}
-            />
-          </div>
-        ))}
-      </div>
-
-      {lastReview && (
-        <p
-          role="status"
-          className={cx(
-            "text-caption-1-regular",
-            lastReview.status === "failed"
-              ? "text-text-error-primary"
-              : "text-text-tertiary",
-          )}
-        >
-          {reviewSummary(lastReview, t)}
-        </p>
-      )}
+      <MemorySwitches bot={bot} onChange={onChange} />
+      <ReviewStatus botId={bot.id} />
 
       {view && view.pending.length > 0 && (
         <PendingCard
           pending={view.pending}
-          onApprove={(id) => void run(() => ipc.memoryPendingApprove(id))}
-          onReject={(id) => void run(() => ipc.memoryPendingReject(id))}
-          onApproveAll={() => runAll((id) => ipc.memoryPendingApprove(id))}
-          onRejectAll={() => runAll((id) => ipc.memoryPendingReject(id))}
+          busy={busy}
+          onApprove={(id) => void review(ipc.memoryPendingApprove, [id])}
+          onReject={(id) => void review(ipc.memoryPendingReject, [id])}
+          onApproveAll={() => void review(ipc.memoryPendingApprove, pendingIds())}
+          onRejectAll={() => void review(ipc.memoryPendingReject, pendingIds())}
         />
       )}
 
-      {enginesLoaded && (
-        <p className="text-caption-1-regular text-text-tertiary">
-          {anyToolEngine ? t("settings.memoryEngineHint") : t("settings.memoryEngineHintNone")}
-        </p>
-      )}
+      <EngineAvailability engines={engines} />
 
       {actionError && (
         <p role="alert" className="text-body-2-regular text-text-error-primary">
@@ -562,12 +610,13 @@ export function MemorySection({
         </p>
       )}
 
-      {loading && !view ? (
-        <p className="text-body-2-regular text-text-tertiary">{t("common.loading")}</p>
-      ) : loadError && !view ? (
+      {loadError && (
         <p role="alert" className="text-body-2-regular text-text-error-primary">
           {loadError}
         </p>
+      )}
+      {loading && !view ? (
+        <p className="text-body-2-regular text-text-tertiary">{t("common.loading")}</p>
       ) : (
         <>
           {view?.memory && (
@@ -598,4 +647,14 @@ export function MemorySection({
       )}
     </div>
   );
+}
+
+/**
+ * 记忆页签：两个账本（这个 Bot 的 MEMORY、全局 USER）的查看与手动增删改，
+ * 加上三个开关（启用记忆 / 写入需要审批 / 会话结束后台复盘）。写入路径与
+ * 审批闸在后端（memory/mcp.rs、memory/pending.rs），面板只展示与批准；
+ * 复盘由 features/bots/memory-review.ts 触发，结果在这里就地说明。
+ */
+export function MemorySection(props: MemoryProps) {
+  return <BotMemory key={props.bot.id} {...props} />;
 }

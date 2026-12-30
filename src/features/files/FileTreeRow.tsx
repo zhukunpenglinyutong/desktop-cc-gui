@@ -123,17 +123,65 @@ interface TreeRowProps {
   mentionLabel: string;
 }
 
-export const TreeRow = memo(function TreeRow({
-  node,
-  selected,
-  isRoot,
-  onToggleDir,
-  onOpenFile,
-  onSelectDir,
-  onContextMenu,
-  onMention,
-  mentionLabel,
-}: TreeRowProps) {
+function TreeNodeIcon({ node }: { node: VisibleNode }) {
+  // Icon SVGs are static string constants; selection is a map/set lookup.
+  const iconSvg = useMemo(
+    () => getFileTreeIconSvg(node.name, node.isDir, node.expanded),
+    [node.name, node.isDir, node.expanded],
+  );
+  return node.loading ? (
+    <Loader2 className="size-4 shrink-0 animate-spin text-foreground-icon-tertiary" aria-hidden />
+  ) : (
+    <span
+      className={cx(
+        "size-4 shrink-0 [&>svg]:size-4",
+        node.isDir
+          ? "text-foreground-icon-secondary"
+          : "text-foreground-icon-tertiary",
+      )}
+      aria-hidden
+      dangerouslySetInnerHTML={{ __html: iconSvg }}
+    />
+  );
+}
+
+function RepositoryBadge({ repository }: { repository: RepositorySummary }) {
+  const label = repositoryLabel(repository);
+  const clean = repository.changed + repository.untracked === 0;
+  return (
+    <span
+      className={cx(
+        // The branch badge takes what's left; the branch name
+        // truncates with an ellipsis (full text in the title tip) —
+        // no horizontal scrolling, ever.
+        "ml-2 flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-caption-1-medium",
+        clean
+          ? "text-state-success-text"
+          : "text-status-yellow-text",
+      )}
+      title={label}
+      aria-label={label}
+    >
+      <span className="min-w-0 flex-1 truncate">{repository.branch}</span>
+      {clean ? (
+        <span className="shrink-0" aria-hidden>✓</span>
+      ) : (
+        <>
+          {repository.changed > 0 && (
+            <span className="shrink-0 text-text-warning-primary" aria-hidden>M{repository.changed}</span>
+          )}
+          {repository.untracked > 0 && (
+            <span className="shrink-0 text-status-green-text" aria-hidden>?{repository.untracked}</span>
+          )}
+        </>
+      )}
+    </span>
+  );
+}
+
+function TreeNodeButton({ node, onSelectDir, onToggleDir, onOpenFile }: Pick<
+  TreeRowProps, "node" | "onSelectDir" | "onToggleDir" | "onOpenFile"
+>) {
   const handleClick = useCallback(() => {
     if (node.isDir) {
       onSelectDir(node.path);
@@ -143,12 +191,44 @@ export const TreeRow = memo(function TreeRow({
     }
   }, [node.isDir, node.path, node.compactPaths, onToggleDir, onOpenFile, onSelectDir]);
 
-  // Icon SVGs are static string constants; selection is a map/set lookup.
-  const iconSvg = useMemo(
-    () => getFileTreeIconSvg(node.name, node.isDir, node.expanded),
-    [node.name, node.isDir, node.expanded],
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      aria-expanded={node.isDir ? node.expanded : undefined}
+      className={cx(
+        "flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+        // Git-ignored entries (`.git`, `.idea`, build output…) stay usable
+        // but read as secondary: icon, name and badge fade together, while
+        // the row's hover/selected background keeps full strength.
+        node.ignored && "opacity-50",
+      )}
+      title={node.path}
+    >
+      <TreeNodeIcon node={node} />
+      <span
+        className={cx(
+          // The folder/file name has display priority: it keeps its
+          // natural width (truncating only when it alone overflows the
+          // row), so the badge below yields space instead.
+          "min-w-0 max-w-full shrink-0 truncate",
+          // Spec: untracked files → green, modified files → orange, and
+          // repo-root rows (workspace repo root + nested repos) → blue.
+          // Plain folders never carry color.
+          node.color === "untracked" && "text-status-green-text",
+          node.color === "modified" && "text-text-warning-primary",
+          node.color === "repository" && "text-status-blue-text",
+        )}
+      >
+        {node.name}
+      </span>
+      {node.repository && <RepositoryBadge repository={node.repository} />}
+    </button>
   );
+}
 
+export const TreeRow = memo(function TreeRow(props: TreeRowProps) {
+  const { node, selected, isRoot, onContextMenu, onMention, mentionLabel } = props;
   return (
     <div
       onContextMenu={(e) => onContextMenu(e, node)}
@@ -161,79 +241,7 @@ export const TreeRow = memo(function TreeRow({
       )}
       style={{ paddingLeft: 14 + node.depth * 14 }}
     >
-      <button
-        type="button"
-        onClick={handleClick}
-        aria-expanded={node.isDir ? node.expanded : undefined}
-        className={cx(
-          "flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
-          // Git-ignored entries (`.git`, `.idea`, build output…) stay usable
-          // but read as secondary: icon, name and badge fade together, while
-          // the row's hover/selected background keeps full strength.
-          node.ignored && "opacity-50",
-        )}
-        title={node.path}
-      >
-        {node.loading ? (
-          <Loader2 className="size-4 shrink-0 animate-spin text-foreground-icon-tertiary" aria-hidden />
-        ) : (
-          <span
-            className={cx(
-              "size-4 shrink-0 [&>svg]:size-4",
-              node.isDir
-                ? "text-foreground-icon-secondary"
-                : "text-foreground-icon-tertiary",
-            )}
-            aria-hidden
-            dangerouslySetInnerHTML={{ __html: iconSvg }}
-          />
-        )}
-        <span
-          className={cx(
-            // The folder/file name has display priority: it keeps its
-            // natural width (truncating only when it alone overflows the
-            // row), so the badge below yields space instead.
-            "min-w-0 max-w-full shrink-0 truncate",
-            // Spec: untracked files → green, modified files → orange, and
-            // repo-root rows (workspace repo root + nested repos) → blue.
-            // Plain folders never carry color.
-            node.color === "untracked" && "text-status-green-text",
-            node.color === "modified" && "text-text-warning-primary",
-            node.color === "repository" && "text-status-blue-text",
-          )}
-        >
-          {node.name}
-        </span>
-        {node.repository ? (
-          <span
-            className={cx(
-              // The branch badge takes what's left; the branch name
-              // truncates with an ellipsis (full text in the title tip) —
-              // no horizontal scrolling, ever.
-              "ml-2 flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-caption-1-medium",
-              node.repository.changed + node.repository.untracked === 0
-                ? "text-state-success-text"
-                : "text-status-yellow-text",
-            )}
-            title={repositoryLabel(node.repository)}
-            aria-label={repositoryLabel(node.repository)}
-          >
-            <span className="min-w-0 flex-1 truncate">{node.repository.branch}</span>
-            {node.repository.changed + node.repository.untracked === 0 ? (
-              <span className="shrink-0" aria-hidden>✓</span>
-            ) : (
-              <>
-                {node.repository.changed > 0 && (
-                  <span className="shrink-0 text-text-warning-primary" aria-hidden>M{node.repository.changed}</span>
-                )}
-                {node.repository.untracked > 0 && (
-                  <span className="shrink-0 text-status-green-text" aria-hidden>?{node.repository.untracked}</span>
-                )}
-              </>
-            )}
-          </span>
-        ) : null}
-      </button>
+      <TreeNodeButton {...props} />
       {isRoot && (
         <>
           <TreeRootRefreshButton />

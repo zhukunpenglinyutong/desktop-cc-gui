@@ -130,6 +130,104 @@ export function SplitLayout({
   );
 }
 
+function PaneHeader({ pane, focused }: { pane: PaneNode; focused: boolean }) {
+  const { t } = useTranslation();
+  const session = pane.session;
+  const key = session
+    ? sessionKey(session.engine, session.sessionId, session.workspacePath)
+    : "";
+  const sessions = useChatStore((s) => s.sessions);
+  const streaming = useChatStore((s) => (key ? s.streamingByKey[key] === true : false));
+  const splitPane = useSplitStore((s) => s.splitPane);
+  const closePane = useSplitStore((s) => s.closePane);
+  const title = useMemo(() => {
+    if (!session) return "";
+    if (!session.sessionId) return t("chat.newChat");
+    const meta = sessions.find(
+      (item) => item.engine === session.engine && item.sessionId === session.sessionId,
+    );
+    return meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat");
+  }, [session, sessions, t]);
+  const dragPayload = useMemo(
+    () => ({ kind: "pane" as const, paneId: pane.id, label: title }),
+    [pane.id, title],
+  );
+  const startDrag = useDragSource(dragPayload);
+  const handleHeaderPointerDown = useCallback(
+    (event: React.PointerEvent) => {
+      // 标题栏上的按钮只走点击，别把关闭/分屏手势变成拖动。
+      if ((event.target as HTMLElement).closest("button")) return;
+      startDrag(event);
+    },
+    [startDrag],
+  );
+
+  return (
+    <div
+      onPointerDown={handleHeaderPointerDown}
+      className={cx(
+        "group/pane flex h-8 shrink-0 cursor-grab items-center gap-1.5 border-b pr-1 pl-2 select-none",
+        focused ? "border-border-focus-ring" : "border-separator-border",
+      )}
+    >
+      {session ? (
+        <EngineIcon
+          engine={session.engine}
+          size={12}
+          className="size-3 shrink-0 text-foreground-icon-secondary"
+        />
+      ) : null}
+      <span
+        className="min-w-0 flex-1 truncate text-caption-1-medium text-text-secondary"
+        title={title || undefined}
+      >
+        {title || t("chat.emptyPaneNewChat")}
+      </span>
+      {streaming ? (
+        <span
+          className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent-500"
+          aria-hidden
+        />
+      ) : null}
+      <span
+        data-pane-action=""
+        className={cx(
+          "flex shrink-0 items-center gap-0.5 transition-opacity",
+          focused ? "opacity-100" : "opacity-0 group-hover/pane:opacity-100",
+        )}
+      >
+        <button
+          type="button"
+          title={t("chat.splitRight")}
+          aria-label={t("chat.splitRight")}
+          onClick={() => splitPane(pane.id, "row")}
+          className={PANEL_TOGGLE_CLASSES}
+        >
+          <Columns2 className="size-3.5" aria-hidden />
+        </button>
+        <button
+          type="button"
+          title={t("chat.splitDown")}
+          aria-label={t("chat.splitDown")}
+          onClick={() => splitPane(pane.id, "col")}
+          className={PANEL_TOGGLE_CLASSES}
+        >
+          <Rows2 className="size-3.5" aria-hidden />
+        </button>
+        <button
+          type="button"
+          title={t("chat.closePane")}
+          aria-label={t("chat.closePane")}
+          onClick={() => closePane(pane.id)}
+          className={PANEL_TOGGLE_CLASSES}
+        >
+          <X className="size-3.5" aria-hidden />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 const SplitPaneView = memo(function SplitPaneView({
   pane,
   rect,
@@ -149,31 +247,10 @@ const SplitPaneView = memo(function SplitPaneView({
   startNewChat: (workspacePath: string) => void;
   fallbackWorkspacePath: string;
 }) {
-  const { t } = useTranslation();
   const session = pane.session;
-  const key = session
-    ? sessionKey(session.engine, session.sessionId, session.workspacePath)
-    : "";
-  const sessions = useChatStore((s) => s.sessions);
-  const streaming = useChatStore((s) => (key ? s.streamingByKey[key] === true : false));
-  const splitPane = useSplitStore((s) => s.splitPane);
-  const closePane = useSplitStore((s) => s.closePane);
   const focusPane = useSplitStore((s) => s.focusPane);
   const composerRef = useRef<ComposerInputHandle | null>(null);
   useEffect(() => registerPaneComposerRef(pane.id, composerRef), [pane.id]);
-  const title = useMemo(() => {
-    if (!session) return "";
-    if (!session.sessionId) return t("chat.newChat");
-    const meta = sessions.find(
-      (item) => item.engine === session.engine && item.sessionId === session.sessionId,
-    );
-    return meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat");
-  }, [session, sessions, t]);
-  const dragPayload = useMemo(
-    () => ({ kind: "pane" as const, paneId: pane.id, label: title }),
-    [pane.id, title],
-  );
-  const startDrag = useDragSource(dragPayload);
   // 点格子任意处 = 聚焦这一格（标题栏上的按钮除外，它们各自有动作）。
   const handlePointerDownCapture = useCallback(
     (event: React.PointerEvent) => {
@@ -182,15 +259,6 @@ const SplitPaneView = memo(function SplitPaneView({
     },
     [focusPane, pane.id],
   );
-  const handleHeaderPointerDown = useCallback(
-    (event: React.PointerEvent) => {
-      // 标题栏上的按钮只走点击，别把关闭/分屏手势变成拖动。
-      if ((event.target as HTMLElement).closest("button")) return;
-      startDrag(event);
-    },
-    [startDrag],
-  );
-
   return (
     <div
       data-split-pane={pane.id}
@@ -201,68 +269,7 @@ const SplitPaneView = memo(function SplitPaneView({
         animate && "transition-[left,top,width,height] duration-150 ease-out motion-reduce:transition-none",
       )}
     >
-      <div
-        onPointerDown={handleHeaderPointerDown}
-        className={cx(
-          "group/pane flex h-8 shrink-0 cursor-grab items-center gap-1.5 border-b pr-1 pl-2 select-none",
-          focused ? "border-border-focus-ring" : "border-separator-border",
-        )}
-      >
-        {session ? (
-          <EngineIcon
-            engine={session.engine}
-            size={12}
-            className="size-3 shrink-0 text-foreground-icon-secondary"
-          />
-        ) : null}
-        <span
-          className="min-w-0 flex-1 truncate text-caption-1-medium text-text-secondary"
-          title={title || undefined}
-        >
-          {title || t("chat.emptyPaneNewChat")}
-        </span>
-        {streaming ? (
-          <span
-            className="size-1.5 shrink-0 animate-pulse rounded-full bg-accent-500"
-            aria-hidden
-          />
-        ) : null}
-        <span
-          data-pane-action=""
-          className={cx(
-            "flex shrink-0 items-center gap-0.5 transition-opacity",
-            focused ? "opacity-100" : "opacity-0 group-hover/pane:opacity-100",
-          )}
-        >
-          <button
-            type="button"
-            title={t("chat.splitRight")}
-            aria-label={t("chat.splitRight")}
-            onClick={() => splitPane(pane.id, "row")}
-            className={PANEL_TOGGLE_CLASSES}
-          >
-            <Columns2 className="size-3.5" aria-hidden />
-          </button>
-          <button
-            type="button"
-            title={t("chat.splitDown")}
-            aria-label={t("chat.splitDown")}
-            onClick={() => splitPane(pane.id, "col")}
-            className={PANEL_TOGGLE_CLASSES}
-          >
-            <Rows2 className="size-3.5" aria-hidden />
-          </button>
-          <button
-            type="button"
-            title={t("chat.closePane")}
-            aria-label={t("chat.closePane")}
-            onClick={() => closePane(pane.id)}
-            className={PANEL_TOGGLE_CLASSES}
-          >
-            <X className="size-3.5" aria-hidden />
-          </button>
-        </span>
-      </div>
+      <PaneHeader pane={pane} focused={focused} />
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {session ? (
           <ChatConversation
@@ -317,27 +324,36 @@ function EmptyPane({
   );
 }
 
-function SplitDivider({ divider }: { divider: DividerRect }) {
-  const { t } = useTranslation();
+const containerBox = (element: HTMLElement) =>
+  element.parentElement?.getBoundingClientRect() ?? null;
+
+// Body styles belong to one pointer, even when different input devices
+// each report a primary pointer over different dividers.
+let resizingDivider = false;
+
+function useDividerResize(divider: DividerRect) {
+  const stop = useRef<(() => void) | null>(null);
+  useEffect(() => () => stop.current?.(), [divider.branchId]);
   const setRatio = useSplitStore((s) => s.setRatio);
   const drag = useOptionalSplitDrag();
   const isRow = divider.direction === "row";
 
-  const containerBox = (element: HTMLElement) =>
-    element.parentElement?.getBoundingClientRect() ?? null;
-
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0) return;
+      if (event.button !== 0 || event.isPrimary === false || resizingDivider) return;
       const box = containerBox(event.currentTarget);
       if (!box) return;
       event.preventDefault();
       event.stopPropagation();
+      resizingDivider = true;
+      const pointerId = event.pointerId;
+      const { userSelect, cursor } = document.body.style;
       drag?.setResizing(true);
       document.body.style.userSelect = "none";
       document.body.style.cursor = isRow ? "col-resize" : "row-resize";
       const branch = divider.branchRect;
       const onMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
         if (divider.direction === "row") {
           const left = box.left + branch.x * box.width;
           const size = branch.w * box.width;
@@ -350,14 +366,20 @@ function SplitDivider({ divider }: { divider: DividerRect }) {
         const bounds = ratioBounds(size, MIN_PANE_PX_COLUMN);
         setRatio(divider.branchId, clampTo((moveEvent.clientY - top) / size, bounds));
       };
-      const onUp = () => {
+      const onUp = (endEvent?: PointerEvent) => {
+        if (endEvent && endEvent.pointerId !== pointerId) return;
+        resizingDivider = false;
+        stop.current = null;
         drag?.setResizing(false);
-        document.body.style.userSelect = "";
-        document.body.style.cursor = "";
+        Object.assign(document.body.style, { userSelect, cursor });
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("blur", cancel);
       };
+      const cancel = () => onUp();
+      stop.current = cancel;
+      window.addEventListener("blur", cancel);
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onUp);
@@ -383,6 +405,13 @@ function SplitDivider({ divider }: { divider: DividerRect }) {
     [divider, isRow, setRatio],
   );
 
+  return { handlePointerDown, handleKeyDown };
+}
+
+function SplitDivider({ divider }: { divider: DividerRect }) {
+  const { t } = useTranslation();
+  const isRow = divider.direction === "row";
+  const { handlePointerDown, handleKeyDown } = useDividerResize(divider);
   return (
     <div
       role="separator"

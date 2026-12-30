@@ -1,10 +1,38 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { SessionTabItem } from "./SessionTab";
 
 /** 纵向离开页签条多远才把这次拖拽交给分屏层：页签条自身高 40px，
  *  留出一段余量，横向排序的误触不会变成分屏。 */
 const DRAG_OUT_PX = 24;
+
+const targetAt = (x: number, y: number, excludeKey: string) => {
+  const el = document
+    .elementFromPoint(x, y)
+    ?.closest<HTMLElement>("[data-tab-key]");
+  const key = el?.dataset.tabKey;
+  if (!el || !key || key === excludeKey) return null;
+  const rect = el.getBoundingClientRect();
+  return { key, before: x < rect.left + rect.width / 2 };
+};
+
+function useDragClickGuard() {
+  const suppressClickRef = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const swallowClick = useCallback(() => {
+    clearTimeout(timer.current);
+    suppressClickRef.current = true;
+    // The click ending the drag fires right after pointerup — but when
+    // the press lands on one tab and releases on another, it targets
+    // their container instead, never reaching a tab's onClick. Clear the
+    // flag on the next task so it can't swallow a later genuine click.
+    timer.current = setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 0);
+  }, []);
+  return { suppressClickRef, swallowClick };
+}
 
 /** Pointer-driven tab drag-reorder: dragged key lives in a ref, the
  * insertion point in state so the indicator bar follows the pointer.
@@ -35,7 +63,7 @@ export function useTabDragReorder(
     before: boolean;
   } | null>(null);
   // pointerup fires before click; swallow the click that ends a drag.
-  const suppressClickRef = useRef(false);
+  const { suppressClickRef, swallowClick } = useDragClickGuard();
 
   function handleTabPointerDown(tab: SessionTabItem) {
     return (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -59,25 +87,6 @@ export function useTabDragReorder(
   useEffect(() => {
     if (!onReorder && !onDragOut) return;
     const DRAG_THRESHOLD = 5;
-    const swallowClick = () => {
-      suppressClickRef.current = true;
-      // The click ending the drag fires right after pointerup — but when
-      // the press lands on one tab and releases on another, it targets
-      // their container instead, never reaching a tab's onClick. Clear the
-      // flag on the next task so it can't swallow a later genuine click.
-      setTimeout(() => {
-        suppressClickRef.current = false;
-      }, 0);
-    };
-    const targetAt = (x: number, y: number, excludeKey: string) => {
-      const el = document
-        .elementFromPoint(x, y)
-        ?.closest<HTMLElement>("[data-tab-key]");
-      const key = el?.dataset.tabKey;
-      if (!el || !key || key === excludeKey) return null;
-      const rect = el.getBoundingClientRect();
-      return { key, before: x < rect.left + rect.width / 2 };
-    };
     const onMove = (e: PointerEvent) => {
       const st = dragStateRef.current;
       if (!st) return;
@@ -113,6 +122,7 @@ export function useTabDragReorder(
       const st = dragStateRef.current;
       dragStateRef.current = null;
       setDropTarget(null);
+      if (e.type === "pointercancel") return;
       if (!st?.dragging) return;
       swallowClick();
       // 已交接给分屏层：排序不动，分屏层会在同一个 pointerup 上落位。
@@ -128,7 +138,7 @@ export function useTabDragReorder(
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
     };
-  }, [onReorder, onDragOut]);
+  }, [onReorder, onDragOut, swallowClick]);
 
   return { dropTarget, suppressClickRef, handleTabPointerDown };
 }
