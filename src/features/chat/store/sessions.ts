@@ -12,7 +12,6 @@ import { withoutPendingPlanReviews } from "./plan-review";
 import { dropComposerState, isEmptyAttachments } from "./attachments";
 import i18n from "@/lib/i18n";
 import { clearScopedContributions } from "./lifecycle";
-import { subscribeChatSurfaceReturn } from "../center-surfaces";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
 import { deleteSessionHistory, sameSessionTarget } from "./session-deletion";
@@ -36,8 +35,12 @@ export interface SessionDeps {
   forgetClosedTab: (key: string) => void;
   drainQueue: (key: string) => void;
   markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
+  /** 对话中心面当前是否实际可见（由 store.ts 注入，避免 store/* 反向依赖 center-surfaces）。 */
+  isChatSurfaceInView?: () => boolean;
   /** Clear unread flags for all sessions currently visible in chat/split panes. */
   clearVisibleUnseen?: () => void;
+  /** Subscribe to chat surface visibility return (injected by store.ts). */
+  subscribeChatSurfaceReturn?: (listener: () => void) => () => void;
   /** 一轮结束后的复盘计数钩子（store.ts 接记忆模块）。 */
   turnSettled: (key: string) => void;
 }
@@ -99,8 +102,8 @@ function subscribeSessionEvents(
   eventTeardowns.push(() =>
     window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, onCliConfigChanged),
   );
-  if (deps.clearVisibleUnseen) {
-    eventTeardowns.push(subscribeChatSurfaceReturn(deps.clearVisibleUnseen));
+  if (deps.clearVisibleUnseen && deps.subscribeChatSurfaceReturn) {
+    eventTeardowns.push(deps.subscribeChatSurfaceReturn(deps.clearVisibleUnseen));
   }
   return () => { changedPlans = null; };
 }

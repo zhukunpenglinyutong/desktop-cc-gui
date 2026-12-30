@@ -18,7 +18,6 @@ import {
   resolveSessionProvider,
   settledRuns,
 } from "./stream";
-import { isChatSurfaceInView } from "../center-surfaces";
 import { effectivePermission } from "./permissions";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { botById } from "@/features/bots/bot-store";
@@ -46,6 +45,8 @@ export interface TabDeps {
   /** 离开一个会话（关标签 / 切走）时的钩子：后台复盘用它补一次收尾
    *  （features/bots/memory-review.ts）。 */
   sessionEnded?: (engine: string, sessionId: string, workspacePath: string) => void;
+  /** 对话中心面当前是否实际可见（由 store.ts 注入，避免 store/* 反向依赖 center-surfaces）。 */
+  isChatSurfaceInView?: () => boolean;
 }
 
 /** Private tab helpers other action groups use (lifecycle closes tabs on
@@ -134,7 +135,7 @@ function createTabActivation(deps: TabDeps) {
         ? openTabs
         : [...openTabs, tab];
       set({ active: tab, activeEngine: tab.engine, openTabs: tabs });
-      if (isChatSurfaceInView()) {
+      if (deps.isChatSurfaceInView?.() ?? true) {
         clearDraftPendingUnseen(sessionKey(tab.engine, null, tab.workspacePath));
       }
       persistTabs(tabs, tab);

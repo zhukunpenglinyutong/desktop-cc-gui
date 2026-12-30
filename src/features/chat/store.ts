@@ -13,7 +13,7 @@ import { createSessionActions } from "./store/sessions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
-import { isChatSurfaceInView } from "./center-surfaces";
+import { isChatSurfaceInView, subscribeChatSurfaceReturn } from "./center-surfaces";
 import { paneIdForSession, useSplitStore } from "./split/store";
 import { listPanes } from "./split/tree";
 import { parseDraftSessionKey } from "./store/persistence";
@@ -179,7 +179,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTabs,
     onClosedTabChange,
     ...tabActions
-  } = createTabActions({ set, get, sessionEnded });
+  } = createTabActions({ set, get, sessionEnded, isChatSurfaceInView });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
   const isSessionInView = (key: string): boolean => {
     if (!isChatSurfaceInView()) return false;
@@ -244,7 +244,9 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     forgetClosedTab,
     drainQueue,
     markUnseenIfBackground,
+    isChatSurfaceInView,
     clearVisibleUnseen,
+    subscribeChatSurfaceReturn,
     turnSettled,
   });
   const workspaceActions = createWorkspaceActions({

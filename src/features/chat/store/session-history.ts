@@ -32,7 +32,6 @@ import type { SessionState } from "./stream";
 import type { PlanReview, SessionMeta } from "@/lib/ipc";
 import type { SessionDeps } from "./sessions";
 import { markTranscriptRows } from "./subagent-status-rows";
-import { isChatSurfaceInView } from "../center-surfaces";
 import { windowsAgyWorkspace } from "./session-catalog";
 import type { SubagentStatusRefresh } from "./subagent-status-refresh";
 
@@ -161,7 +160,7 @@ function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: 
 }
 
 function activateSession(
-  { get, set }: SessionDeps,
+  { get, set, isChatSurfaceInView }: SessionDeps,
   key: string,
   engine: string,
   sessionId: string,
@@ -200,7 +199,7 @@ function activateSession(
         : s.openTabs;
     if (openTabs !== s.openTabs) persistTabs(openTabs, tab);
     else if (s.active !== tab) persistActiveTab(tab);
-    const clearUnseen = isChatSurfaceInView();
+    const clearUnseen = isChatSurfaceInView?.() ?? true;
     const unseen = clearUnseen && key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
     const prevErrors = s.unseenErrors ?? {};
     const unseenErrors = clearUnseen && key in prevErrors ? omitKey(prevErrors, key) : s.unseenErrors;
