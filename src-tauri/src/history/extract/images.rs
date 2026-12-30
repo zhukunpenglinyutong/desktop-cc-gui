@@ -8,24 +8,27 @@ use std::path::PathBuf;
 pub(super) struct RowImages {
     urls: Vec<String>,
     omitted: bool,
+    count: u32,
 }
 
 impl RowImages {
     pub(super) fn record(&mut self, mode: ImageMode, load: impl FnOnce() -> Option<String>) {
         match mode {
+            ImageMode::CountOnly => self.count += 1,
             ImageMode::SkipDataUrls => self.omitted = true,
             ImageMode::Collect => self.urls.extend(load()),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.omitted && self.urls.is_empty()
+        self.count == 0 && !self.omitted && self.urls.is_empty()
     }
 
     pub(super) fn into_row(self, role: &str, text: String, ts: Option<String>) -> LineRow {
         LineRow {
             images: self.urls,
-            images_omitted: self.omitted,
+            images_omitted: self.omitted || self.count > 0,
+            image_count: (self.count > 0).then_some(self.count),
             ..LineRow::new(role, text, ts)
         }
     }

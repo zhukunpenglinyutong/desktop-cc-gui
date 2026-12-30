@@ -497,6 +497,11 @@ mod agent_anchor_tests {
             .map(|(role, text)| serde_json::json!({"type":role,"message":{"role":role,"content":[{"type":"text","text":text}]}}).to_string());
         std::fs::write(&path, lines.join("\n")).unwrap();
         let reloaded = crate::history::parse_session_file("claude", &path, &accepted).unwrap();
+        let badge = reloaded.messages[0].agent_badge.as_ref().unwrap();
+        assert_eq!(badge.name, "Bot");
+        assert_eq!(serde_json::to_value(badge).unwrap(), serde_json::json!({"name":"Bot"}));
+        assert!(reloaded.messages[2].agent_badge.is_none());
+        assert!(!serde_json::to_string(&reloaded.messages).unwrap().contains("private"));
         let live = ForkAnchor { user_text_sha256: text_sha256_hex("Question"), seq_hint: Some(1), tail_occurrence: Some(1) };
         let after = ForkAnchor { user_text_sha256: text_sha256_hex(&reloaded.messages[0].text), seq_hint: Some(reloaded.messages[0].seq), tail_occurrence: Some(1) };
         assert_eq!(live.user_text_sha256, after.user_text_sha256);
@@ -509,6 +514,9 @@ mod agent_anchor_tests {
         std::fs::write(&branch, lines[..before_cut.unwrap()].join("\n")).unwrap();
         let branch = crate::history::parse_session_file("claude", &branch, &accepted).unwrap();
         assert_eq!(branch.messages.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["Question", "first answer"]);
+        assert_eq!(branch.messages[0].agent_badge.as_ref(), Some(badge));
+        assert_eq!(text_sha256_hex(&branch.messages[0].text), live.user_text_sha256);
+        assert!(!serde_json::to_string(&branch.messages).unwrap().contains("private"));
     }
 }
 

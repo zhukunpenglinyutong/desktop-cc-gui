@@ -30,7 +30,9 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
-  /** Internal retry of a host-attested bot prompt. */
+  /** Exact local input before command parsing or bot assembly. Never sent over IPC. */
+  draftText?: string;
+  /** This launch appended a bot block. */
   hostAppendedBot?: boolean;
   pastedTexts?: PastedTextAttachments;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP

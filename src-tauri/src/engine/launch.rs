@@ -235,10 +235,12 @@ pub(super) fn prepare_launch(
 ) -> Result<Launch, String> {
     let agent_prompt_hash = agent_prompt_hash(&prompt);
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
+    // Unsupported plan requests are invalid for this adapter regardless of
+    // the selected provider or whether the local engine is currently enabled.
+    ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
     // 停用 still gates sending. Channel settings apply to this child below;
     // native CLI files remain the official configuration.
     crate::config::ensure_engine_enabled(engine)?;
-    ensure_plan_approval(engine, engine_impl.as_ref(), permission.as_deref())?;
 
     let allowed_tools = checked_tools(
         engine,

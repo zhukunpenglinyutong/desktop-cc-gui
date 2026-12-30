@@ -1,7 +1,65 @@
 use super::*;
 
+/// Compare the access policy on the open file, including ACLs which are not
+/// represented by the mode (or the Windows read-only attribute).
+#[derive(PartialEq, Eq)]
+pub(super) struct ExportPermissions {
+    #[cfg(unix)]
+    owner: u32,
+    #[cfg(unix)]
+    group: u32,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(target_os = "linux")]
+    acl: Option<Vec<u8>>,
+    #[cfg(target_os = "macos")]
+    acl: Option<String>,
+    #[cfg(windows)]
+    readonly: bool,
+    #[cfg(windows)]
+    descriptor: Vec<u8>,
+}
+
+impl ExportPermissions {
+    pub(super) fn read(file: &File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        return Err(std::io::Error::other(
+            "cannot verify export access controls",
+        ));
+        let metadata = file.metadata()?;
+        Ok(Self {
+            #[cfg(unix)]
+            owner: metadata.uid(),
+            #[cfg(unix)]
+            group: metadata.gid(),
+            #[cfg(unix)]
+            mode: metadata.mode() & 0o7777,
+            #[cfg(target_os = "linux")]
+            acl: linux_access_acl(file).map_err(std::io::Error::other)?,
+            #[cfg(target_os = "macos")]
+            acl: macos_acl_snapshot_fd(file)?,
+            #[cfg(windows)]
+            readonly: metadata.permissions().readonly(),
+            #[cfg(windows)]
+            // OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+            descriptor: windows_security_descriptor(file, 1 | 2 | 4)?,
+        })
+    }
+
+    pub(super) fn verify(&self, file: &File) -> std::io::Result<()> {
+        if *self != Self::read(file)? {
+            return Err(std::io::Error::other(
+                "export owner, group, permissions or ACL changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
-pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+fn windows_security_descriptor(source: &File, information: u32) -> std::io::Result<Vec<u8>> {
     use std::os::windows::io::AsRawHandle;
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -12,48 +70,84 @@ pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Resu
             length: u32,
             needed: *mut u32,
         ) -> i32;
+    }
+    let mut needed = 0;
+    unsafe {
+        GetKernelObjectSecurity(
+            source.as_raw_handle(),
+            information,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if !(20..=128 * 1024).contains(&needed) {
+        return Err(std::io::Error::other(format!(
+            "read security descriptor size: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut descriptor = vec![0u8; needed as usize];
+    if unsafe {
+        GetKernelObjectSecurity(
+            source.as_raw_handle(),
+            information,
+            descriptor.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if needed < 20 || needed as usize > descriptor.len() {
+        return Err(std::io::Error::other("invalid security descriptor length"));
+    }
+    descriptor.truncate(needed as usize);
+    Ok(descriptor)
+}
+
+#[cfg(windows)]
+pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+    set_windows_dacl(source, staged, true)
+}
+
+#[cfg(windows)]
+pub(super) fn set_windows_dacl(source: &File, staged: &File, protect: bool) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
         fn SetKernelObjectSecurity(
             handle: *mut std::ffi::c_void,
             information: u32,
             descriptor: *mut std::ffi::c_void,
         ) -> i32;
     }
-    let mut needed = 0;
-    unsafe {
-        GetKernelObjectSecurity(
-            source.as_raw_handle(),
-            4,
-            std::ptr::null_mut(),
-            0,
-            &mut needed,
-        );
+    let mut descriptor =
+        windows_security_descriptor(source, 4).map_err(|e| format!("read native DACL: {e}"))?;
+    // The self-relative SECURITY_DESCRIPTOR header stores Control at offset 2.
+    // Backups are protected. An overwrite must retain the original inheritance policy.
+    const SE_DACL_AUTO_INHERIT_REQ: u16 = 0x0100;
+    const SE_DACL_AUTO_INHERITED: u16 = 0x0400;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    let control = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+    let protected = protect || control & SE_DACL_PROTECTED != 0;
+    // SetKernelObjectSecurity drops AUTO_INHERITED unless the request bit
+    // accompanies it. Preserve the bit on disk, including for protected ACLs.
+    if !protect && control & SE_DACL_AUTO_INHERITED != 0 {
+        descriptor[2..4].copy_from_slice(&(control | SE_DACL_AUTO_INHERIT_REQ).to_le_bytes());
     }
-    if needed == 0 || needed > 64 * 1024 {
-        return Err(format!(
-            "read native backup DACL size: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let mut descriptor = vec![0u8; needed as usize];
+    let inheritance = if protected { 0x8000_0000 } else { 0x2000_0000 };
     if unsafe {
-        GetKernelObjectSecurity(
-            source.as_raw_handle(),
-            4,
+        SetKernelObjectSecurity(
+            staged.as_raw_handle(),
+            4 | inheritance,
             descriptor.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
         )
     } == 0
-        || unsafe {
-            SetKernelObjectSecurity(
-                staged.as_raw_handle(),
-                4 | 0x8000_0000,
-                descriptor.as_mut_ptr().cast(),
-            )
-        } == 0
     {
         return Err(format!(
-            "preserve native backup DACL: {}",
+            "preserve native DACL: {}",
             std::io::Error::last_os_error()
         ));
     }
@@ -62,6 +156,11 @@ pub(crate) fn preserve_backup_windows_dacl(source: &File, staged: &File) -> Resu
 
 #[cfg(unix)]
 pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
+    secure_private_unix(staged, 0o600)
+}
+
+#[cfg(unix)]
+pub(super) fn secure_private_unix(staged: &File, mode: u32) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = staged
@@ -101,7 +200,7 @@ pub(crate) fn secure_private_file(staged: &File) -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     return Err("private native backups are unsupported on this platform".into());
     staged
-        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .set_permissions(std::fs::Permissions::from_mode(mode))
         .map_err(|e| format!("restrict private backup mode: {e}"))?;
     #[cfg(target_os = "linux")]
     if linux_access_acl(staged)?.is_some() {

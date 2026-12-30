@@ -131,9 +131,14 @@ function flatten(root: Node): string {
  * Caret position as a character offset into extractText(el). Chip spans
  * count as their mention text (`@path`), so offsets survive re-renders.
  */
-export function getCaretOffset(el: HTMLElement): number {
+export function getCaretOffset(el: HTMLElement, ownedOnly = false): number {
   const selection = window.getSelection();
-  if (!selection || selection.rangeCount === 0) return -1;
+  if (
+    !selection ||
+    selection.rangeCount === 0 ||
+    !selection.isCollapsed ||
+    (ownedOnly && document.activeElement !== el)
+  ) return -1;
   const range = selection.getRangeAt(0);
   if (!el.contains(range.startContainer)) return -1;
   // Everything before the caret, flattened with the chip rules. Cloning the
@@ -165,6 +170,11 @@ export function caretLeftPx(wrapper: HTMLElement | null, menuWidth: number): num
 export function setCaretOffset(el: HTMLElement, target: number) {
   const selection = window.getSelection();
   if (!selection) return;
+  // Initial draft prefill may position the caret before focus. A background
+  // render must never replace an existing selection in a different pane.
+  if (document.activeElement !== el && document.activeElement !== document.body) return;
+  if (selection.rangeCount && !selection.isCollapsed &&
+      (!el.contains(selection.anchorNode) || !el.contains(selection.focusNode))) return;
   let offset = 0;
   let placed = false;
   const place = (node: Node, offsetInNode: number) => {
@@ -286,7 +296,7 @@ export function renderFileTags(el: HTMLElement): void {
   el.childNodes.forEach(walk);
   if (!hasUnrendered) return;
 
-  const caret = getCaretOffset(el);
+  const caret = getCaretOffset(el, true);
   const text = extractText(el);
   el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
   if (caret >= 0) setCaretOffset(el, caret);

@@ -32,10 +32,28 @@ const MAX_EXT_LEN: usize = 8;
 /// too small to strain a page. Screenshots run to hundreds of KB.
 const MIN_EMBEDDED_URL_LEN: usize = 16 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_STORE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn test_store_root(path: &Path) -> impl Drop {
+    struct Restore(Option<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_STORE.set(self.0.take());
+        }
+    }
+    Restore(TEST_STORE.replace(Some(path.to_path_buf())))
+}
+
 fn store_root() -> PathBuf {
     #[cfg(test)]
     {
-        std::env::temp_dir().join("ccgui-next-session-images-test")
+        TEST_STORE
+            .with_borrow(Clone::clone)
+            .unwrap_or_else(|| std::env::temp_dir().join("ccgui-next-session-images-test"))
     }
     #[cfg(not(test))]
     {

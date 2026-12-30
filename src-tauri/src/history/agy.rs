@@ -76,7 +76,16 @@ pub(super) fn read_agy_session(
             return Err("export_incomplete".into());
         }
     }
-    Ok(build_agy_session(steps, users, accepted))
+    let mut parsed = build_agy_session(steps, users, accepted);
+    if strict {
+        for msg in &mut parsed.messages {
+            if !msg.images.is_empty() {
+                msg.role.image_count = Some(msg.images.len() as u32);
+                msg.images.clear();
+            }
+        }
+    }
+    Ok(parsed)
 }
 
 fn build_agy_session(
@@ -112,8 +121,8 @@ fn build_agy_session(
                     }
                 }
                 STEP_ASSISTANT => {
-                    // Strip before the prose filter: the frame's JSON would
-                    // otherwise discard the surrounding reply.
+                    // The decoder selected visible field 1. Never classify
+                    // literal JSON or code as a tool based on its content.
                     if !accepted_internal_frames.is_empty() {
                         for text in &mut texts {
                             *text = super::extract::strip_recorded_internal_frames(
@@ -122,9 +131,16 @@ fn build_agy_session(
                             );
                         }
                     }
-                    if let Some(text) = pick_assistant(&texts) {
-                        seq += 1;
-                        messages.push(plain_message(seq, "assistant", text, None));
+                    for text in texts {
+                        if !text.trim().is_empty() {
+                            seq += 1;
+                            messages.push(plain_message(
+                                seq,
+                                "assistant",
+                                sanitize_assistant(&text),
+                                None,
+                            ));
+                        }
                     }
                 }
                 _ => {}
@@ -364,7 +380,7 @@ fn load_steps(path: &Path) -> Option<Vec<Step>> {
 fn plain_message(seq: i64, role: &str, text: String, ts_ms: Option<i64>) -> Message {
     Message {
         seq,
-        role: role.to_string(),
+        role: role.into(),
         text,
         ts: ts_ms.map(|n| n.to_string()),
         path: None,
@@ -402,13 +418,18 @@ fn recorded_user_message(
         None => (raw_text, Vec::new()),
     };
     // The image annotation belongs to the engine, outside the host-sent prompt.
-    let visible = super::extract::strip_recorded_agent_prompt(visible_text, accepted);
+    let (visible, badge) =
+        super::extract::strip_recorded_agent_prompt_with_badge(visible_text, accepted);
     let visible = super::extract::strip_internal_prompt_tail(&visible);
     let mut msg = plain_message(seq, "user", visible.to_string(), ts_ms);
+    msg.role.agent_badge = badge;
     msg.images = images;
     msg
 }
 
+// Legacy unstructured-candidate helpers remain for the protocol unit tests.
+// Decoded visible fields do not need that heuristic classification.
+#[cfg(test)]
 fn pick_assistant(texts: &[String]) -> Option<String> {
     let primary = texts
         .iter()
@@ -438,6 +459,7 @@ fn longest_prose<'a>(texts: impl Iterator<Item = &'a str>) -> Option<String> {
     best.map(str::to_string)
 }
 
+#[cfg(test)]
 fn looks_like_assistant(text: &str) -> bool {
     let t = text.trim();
     if t.is_empty() || t.starts_with('{') || t.starts_with("bot-") || t.starts_with("file://") {
@@ -450,6 +472,7 @@ fn looks_like_assistant(text: &str) -> bool {
     !looks_like_uuid(t) && is_clean_text(t)
 }
 
+#[cfg(test)]
 fn looks_like_tool_fragment(text: &str) -> bool {
     const MARKERS: &[&str] = &[
         "CommandLine",
@@ -472,6 +495,7 @@ fn looks_like_tool_fragment(text: &str) -> bool {
     MARKERS.iter().any(|m| text.contains(m)) || pipe_dump
 }
 
+#[cfg(test)]
 fn looks_like_status_ping(text: &str) -> bool {
     let t = text.trim();
     let lower = t.to_ascii_lowercase();
@@ -543,6 +567,7 @@ fn normalize_wecom_mentions(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn looks_like_uuid(text: &str) -> bool {
     let t = text.trim();
     t.len() == 36
@@ -559,6 +584,8 @@ fn has_cjk_char(c: char) -> bool {
 }
 
 mod protocol;
-use protocol::{decode_step, is_clean_text};
+use protocol::decode_step;
+#[cfg(test)]
+use protocol::is_clean_text;
 #[cfg(test)]
 mod tests;

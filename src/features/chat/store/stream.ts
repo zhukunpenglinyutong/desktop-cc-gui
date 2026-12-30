@@ -15,6 +15,8 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
 export interface QueuedMessage {
   id: string;
   text: string;
+  /** May include a command prefix and original whitespace absent from text. */
+  draftText?: string;
   images: string[];
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
@@ -105,6 +107,8 @@ export interface SessionState {
   };
   /** Keep the warning and queued prompts through a late terminal event. */
   deliveryUncertain?: boolean;
+  /** A send whose Web receipt was lost. Follows the session through adoption. */
+  deliveryRunId?: string;
   /** Live provider-retry progress for the running turn ("重试中 2/5"). The
    * CLI is backing off and will re-issue the request, so this is progress,
    * not a failure: it clears on the next content event or when the turn
@@ -254,6 +258,10 @@ export type SetFn<T extends BySessionSlice> = (fn: (s: T) => Partial<T>) => void
  * the run settles (done/error) or is interrupted — the map must not grow
  * monotonically over the app's lifetime. */
 export const runRouting = new Map<string, string>();
+
+export function deliveryPending(session: SessionState | undefined): boolean {
+  return !!session?.deliveryRunId && runRouting.has(session.deliveryRunId);
+}
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */

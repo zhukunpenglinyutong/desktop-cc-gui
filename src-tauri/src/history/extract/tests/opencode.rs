@@ -180,6 +180,8 @@ fn opencode_scan_skips_oversized_tree_tool_output_while_export_stays_strict() {
     let summary = scan_summary_file("opencode", &meta, &HashSet::new()).unwrap();
     assert_eq!(summary.message_count, 4);
     assert!(parse_session_file("opencode", &meta, &HashSet::new()).is_err());
+    assert!(parse_session_file_for_export("opencode", &meta, &HashSet::new()).is_err());
+    assert!(export_opencode_session(&meta, &HashSet::new()).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -736,7 +738,10 @@ fn strict_export_leaves_non_message_records_and_non_text_parts_to_the_extractor(
             "{engine}"
         );
         assert!(
-            parsed.messages.iter().any(|m| !m.images.is_empty()),
+            parsed
+                .messages
+                .iter()
+                .any(|m| m.image_count == Some(1) && m.images.is_empty()),
             "{engine}"
         );
     }
@@ -813,6 +818,10 @@ fn opencode_live_tail_refreshes_from_three_to_four_without_duplicates() {
     };
     check_history(&["hello opencode", "done", "next"], "done");
     assert_eq!(
+        export_opencode_session(&address, &frames).unwrap_err(),
+        "export_incomplete"
+    );
+    assert_eq!(
         parse_session_file_for_export("opencode", &address, &frames)
             .err()
             .unwrap(),
@@ -824,6 +833,10 @@ fn opencode_live_tail_refreshes_from_three_to_four_without_duplicates() {
     conn.execute_batch(r#"INSERT INTO part VALUES ('p4','m4',7,'{"type":"text","text":"final"}')"#)
         .unwrap();
     check_history(&["hello opencode", "done", "next", "final"], "final");
+    assert_eq!(
+        export_opencode_session(&address, &frames).unwrap()[3].text,
+        "final"
+    );
     assert_eq!(
         parse_session_file_for_export("opencode", &address, &frames)
             .unwrap()
@@ -981,5 +994,84 @@ fn opencode_sqlite_513_parts_browse_and_scan_succeed_while_export_fails_closed()
         .expect("strict export must fail closed on >512 parts");
     assert!(export_err.contains("part budget exceeded"), "{export_err}");
 
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opencode_requires_a_confirmed_final_abort_for_a_partless_message() {
+    let (dir, db) = opencode_db_fixture();
+    let address = crate::history::opencode_db_session_path(&db, "ses_db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let frames = HashSet::new();
+    conn.execute_batch(
+        r#"
+        DELETE FROM part WHERE id IN ('prt_02','prt_03');
+        INSERT INTO message VALUES ('m3','ses_db',1700000003000,'{"role":"user"}');
+        INSERT INTO part VALUES ('p3','m3',6,'{"type":"text","text":"next"}');
+        INSERT INTO message VALUES ('m4','ses_db',1700000004000,'{"role":"assistant"}');
+    "#,
+    )
+    .unwrap();
+    let set_tail = |record: Value| {
+        conn.execute(
+            "UPDATE message SET data=?1 WHERE id='m4'",
+            [record.to_string()],
+        )
+        .unwrap();
+    };
+    let reject = || {
+        assert!(parse_session_file("opencode", &address, &frames).is_err());
+        assert!(scan_summary_file("opencode", &address, &frames).is_err());
+        assert!(parse_session_file_for_export("opencode", &address, &frames).is_err());
+        assert!(export_opencode_session(&address, &frames).is_err());
+    };
+    let cancelled = serde_json::json!({"role":"assistant",
+        "time":{"created":1700000004000i64,"completed":1700000004001i64},
+        "error":{"name":"MessageAbortedError","data":{"message":"Operation aborted"}}});
+    for (key, value) in [
+        (
+            "error",
+            serde_json::json!({"name":"APIError","data":{"message":"aborted"}}),
+        ),
+        ("time", serde_json::json!({"created":1700000004000i64})),
+        ("sessionID", serde_json::json!("other")),
+        ("finish", serde_json::json!("stop")),
+    ] {
+        let mut malformed = cancelled.clone();
+        malformed[key] = value;
+        set_tail(malformed);
+        reject();
+    }
+    set_tail(cancelled);
+    let browse = parse_session_file("opencode", &address, &frames).unwrap();
+    let summary = scan_summary_file("opencode", &address, &frames).unwrap();
+    assert_eq!(
+        (summary.message_count, summary.preview.as_str()),
+        (4, "done")
+    );
+    let quick = parse_session_file_for_export("opencode", &address, &frames).unwrap();
+    let dialog = export_opencode_session(&address, &frames).unwrap();
+    for rows in [browse.messages, quick.messages, dialog] {
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.role.as_str(), row.text.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("user", "hello opencode"),
+                ("assistant", "done"),
+                ("user", "next"),
+                ("error", "Operation aborted")
+            ]
+        );
+    }
+    conn.execute_batch(
+        r#"
+        INSERT INTO message VALUES ('m5','ses_db',1700000005000,'{"role":"user"}');
+        INSERT INTO part VALUES ('p5','m5',7,'{"type":"text","text":"later"}');
+    "#,
+    )
+    .unwrap();
+    reject();
+    drop(conn);
     std::fs::remove_dir_all(dir).unwrap();
 }

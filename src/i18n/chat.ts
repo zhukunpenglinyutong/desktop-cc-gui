@@ -413,7 +413,11 @@ export function chatMessages(text: Localize) {
     ),
     exportMarkdown: {
       incomplete: text("记录损坏或不完整，已停止导出。请刷新后重试。", "Export stopped because the history is incomplete or damaged. Refresh and retry.", "기록이 불완전하거나 손상되어 내보내기를 중단했습니다. 새로 고친 후 다시 시도하세요."),
-      privacy: text("分享前请核对正文、工作区名称和会话 ID。选项会保留，即使取消也一样。", "Review the text, workspace name and session ID before sharing. Options persist even if cancelled.", "공유 전 본문, 작업 공간 이름과 세션 ID를 확인하세요. 취소해도 설정은 유지됩니다."),
+      privacy: text(
+        "分享前请核对正文、工作区名称和会话 ID。取消导出不会写入文件，所选选项会保留。",
+        "Review the text, workspace name and session ID before sharing. Cancelling leaves the file unchanged and keeps your options.",
+        "공유 전 본문, 작업 공간 이름과 세션 ID를 확인하세요. 내보내기를 취소하면 파일은 변경되지 않고 선택한 설정은 유지됩니다.",
+      ),
       shareThinking: text(" 包含思考内容。", " Includes reasoning.", " 사고 과정이 포함됩니다."),
       shareTools: text(" 包含工具路径、参数和结果，折叠不会隐藏这些数据。", " Tool paths, arguments and results are included even when collapsed.", " 접어도 도구 경로, 인수 및 결과가 포함됩니다."),
       remoteCache: text(" 远端原始记录可能在复制或打开保存框前缓存到本机。", " Remote records may be cached locally before copying or opening the save dialog.", " 복사 또는 저장 대화상자가 열리기 전에 원격 원본이 로컬에 캐시될 수 있습니다."),
@@ -571,6 +575,11 @@ export function chatMessages(text: Localize) {
       "后台任务状态已变化，消息未发送。请在当前回复结束后重试。",
       "The background task changed before the message was sent. Retry after the current reply finishes.",
       "백그라운드 작업 상태가 변경되어 메시지를 보내지 못했습니다. 현재 답변이 끝나면 다시 시도하세요.",
+    ),
+    sendDeliveryUnknown: text(
+      "连接中断，无法确认消息是否送达。系统不会自动重发，请在重新连接后核对会话再决定是否重试。",
+      "The connection was lost before delivery could be confirmed. This message won’t be resent automatically. Check the conversation after reconnecting before you retry.",
+      "연결이 끊겨 메시지 전달 여부를 확인할 수 없습니다. 자동으로 다시 보내지 않습니다. 다시 연결한 후 대화를 확인하고 재시도하세요.",
     ),
     followupDeliveryUnknown: text(
       "消息已写入 Claude，但处理结果未知。请先核对会话记录，以免重复执行。",

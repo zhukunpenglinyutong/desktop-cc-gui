@@ -190,11 +190,22 @@ impl PendingExport {
         before_seq: Option<i64>,
         load: impl Future<Output = Result<Arc<CachedSession>, String>>,
     ) -> Result<SessionPage, String> {
-        let snapshot = self.snapshot.get_or_try_init(|| load).await?;
+        let snapshot = self.snapshot.get_or_try_init(|| async {
+            let snapshot = load.await?;
+            if !reader::has_markdown_body(&snapshot) {
+                return Err("export_incomplete".to_string());
+            }
+            Ok::<_,String>(snapshot)
+        }).await?;
         Ok(reader::page_from_cached(snapshot, None, before_seq))
     }
 
     fn write(&self, content: &str) -> Result<(), String> {
+        // A quick-export selection alone cannot authorize publication.
+        // Dialog-only saves have no source and use their own loading route.
+        if self.remote.is_some() && self.snapshot.get().is_none() {
+            return Err("export_incomplete".into());
+        }
         if content.len() > MAX_EXPORT_BYTES {
             return Err("Markdown export exceeds 32 MiB".to_string());
         }
@@ -302,6 +313,20 @@ impl MarkdownExports {
         Ok(Some(token))
     }
 
+    async fn page(
+        &self,
+        token: &str,
+        before_seq: Option<i64>,
+        load: impl Future<Output = Result<Arc<CachedSession>, String>>,
+    ) -> Result<SessionPage, String> {
+        let export = self.snapshot_export(token)?;
+        let result = export.snapshot_page(before_seq, load).await;
+        if result.is_err() {
+            self.0.lock().remove(token);
+        }
+        result
+    }
+
     fn snapshot_export(&self, token: &str) -> Result<Arc<PendingExport>, String> {
         self.0
             .lock()
@@ -361,7 +386,7 @@ pub async fn load_markdown_page(
 ) -> Result<SessionPage, String> {
     let export = exports.snapshot_export(&token)?;
     let source = export.remote.as_ref().ok_or("Missing export source")?;
-    export.snapshot_page(before_seq, async {
+    exports.page(&token, before_seq, async {
         if let Some(remote_path) = &source.remote_path {
             reader::remote_markdown_snapshot(&state.db, &source.workspace_path,
                 &source.engine, &source.session_id, remote_path).await
@@ -823,5 +848,274 @@ mod tests {
             pages.into_iter().rev().flatten().collect::<Vec<_>>(),
             expected
         );
+    }
+
+    fn source(engine: &str) -> ExportSource {
+        ExportSource {
+            engine: engine.to_owned(),
+            workspace_path: "/ws".into(),
+            session_id: "A".into(),
+            remote_path: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_quick_snapshots_revoke_selection_and_preserve_the_report() {
+        let scratch = crate::history::fixtures::Scratch::new();
+        let db = scratch.db();
+        let exports = MarkdownExports::default();
+        let target = scratch.path("report.md");
+        let old = b"previous report\0\xfe";
+        fs::write(&target, old).unwrap();
+        let good = r#"{"type":"session_meta","payload":{"id":"A"}}"#;
+        let other = r#"{"type":"session_meta","payload":{"id":"B"}}"#;
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}"#;
+        let tool = r#"{"type":"response_item","payload":{"type":"function_call","name":"read","call_id":"t","arguments":"{}"}}"#;
+        let malformed = r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":null}]}}"#;
+        for compressed in [false, true] {
+            let file = scratch.path(if compressed { "a.jsonl.zst" } else { "a.jsonl" });
+            let replace = |text: &str| {
+                let data = if compressed {
+                    zstd::encode_all(text.as_bytes(), 1).unwrap()
+                } else {
+                    text.as_bytes().to_vec()
+                };
+                fs::write(&file, data).unwrap();
+            };
+            replace(&format!("{good}\n{user}"));
+            db.0.lock().execute("INSERT OR REPLACE INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+                VALUES('codex','A','/ws',?1,0,0)", [file.to_string_lossy().as_ref()]).unwrap();
+            for data in [
+                format!("{other}\n{user}"),
+                format!("{good}\n{user}\n{other}"),
+                format!("{good}\n{user}\n{malformed}"),
+                format!("{good}\n{tool}"),
+                good.into(),
+            ] {
+                let token = exports
+                    .authorize(Some(target.clone()), Some(source("codex")))
+                    .unwrap()
+                    .unwrap();
+                let pending = exports.snapshot_export(&token).unwrap();
+                assert!(pending.write("premature").is_err());
+                replace(&data);
+                let result = exports
+                    .page(&token, None, async {
+                        reader::local_markdown_snapshot(&db, "codex", "A")
+                    })
+                    .await;
+                assert!(result.is_err());
+                assert!(exports.take(&token).is_err());
+                assert!(pending.write("invalid").is_err());
+                assert_eq!(fs::read(&target).unwrap(), old);
+                replace(&format!("{good}\n{user}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn count_only_quick_pages_never_populate_the_image_store_even_on_save_or_cancel() {
+        use serde_json::json;
+        let scratch = crate::history::fixtures::Scratch::new();
+        let cache = scratch.path("session-images");
+        fs::create_dir(&cache).unwrap();
+        fs::write(cache.join("existing"), b"old").unwrap();
+        let _cache = crate::history::images::test_store_root(&cache);
+        let check_cache = || {
+            assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+            assert_eq!(fs::read(cache.join("existing")).unwrap(), b"old");
+        };
+        let exports = MarkdownExports::default();
+        let target = scratch.path("images.md");
+        let grok = |body: &str| json!({"type":"user","content":[{"type":"text","text":body}]});
+        let image = json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}});
+        let claude =
+            |content: serde_json::Value| json!({"type":"user","message":{"content":content}});
+        for (engine, record, text, count) in [
+            ("grok", grok("<image_files>\n1. /tmp/one.png\n</image_files>\n\n<user_query>look</user_query>"), "look", 1),
+            ("grok", grok("<image_files>\n1. /tmp/one.png\n</image_files>\n\n<user_query></user_query>"), "", 1),
+            ("grok", json!({"type":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}]}), "", 1),
+            ("omp", json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":format!("blob:sha256:{}", "a".repeat(64))}]}}), "", 1),
+            ("claude", claude(json!([image])), "", 1),
+            ("claude", claude(json!([image, image, {"type":"text","text":"two"}])), "two", 2),
+            ("claude", claude(json!("plain")), "plain", 0),
+            ("claude", json!({"type":"assistant","message":{"content":[image]}}), "", 1),
+        ] {
+            for cancel in [true, false] {
+                fs::write(&target, "old").unwrap();
+                let token = exports.authorize(Some(target.clone()), Some(source(engine))).unwrap().unwrap();
+                check_cache();
+                let page = exports.page(&token, None, async {
+                    reader::markdown_snapshot_from_bytes(engine, &Default::default(), record.to_string().as_bytes())
+                }).await.unwrap();
+                assert_eq!(page.messages.len(), 1);
+                let row = &page.messages[0];
+                assert_eq!(row.text, text);
+                assert_eq!(row.image_count.unwrap_or(0), count);
+                let wire = serde_json::to_value(row).unwrap();
+                assert!(wire.get("images").is_none());
+                if count > 0 { assert_eq!(wire["imageCount"], count); }
+                for hidden in ["aGk=", "/tmp/", "blob:", "ccgui-image:"] {
+                    assert!(!wire.to_string().contains(hidden));
+                }
+                check_cache();
+                if cancel {
+                    exports.0.lock().remove(&token);
+                    assert_eq!(fs::read(&target).unwrap(), b"old");
+                } else {
+                    let content = format!("{}\nImages: {}", row.text, row.image_count.unwrap_or(0));
+                    exports.take(&token).unwrap().write(&content).unwrap();
+                    assert_eq!(fs::read_to_string(&target).unwrap(), format!("{text}\nImages: {count}"));
+                }
+                assert!(exports.take(&token).is_err());
+                check_cache();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn jsonl_and_agy_visible_fields_round_trip_through_pages_and_saved_bytes() {
+        let scratch = crate::history::fixtures::Scratch::new();
+        let _home = crate::history::fixtures::HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
+        let db = scratch.db();
+        let exports = MarkdownExports::default();
+        let prompt = "    code\r\n\r\n~~~~md\r\n\r\n[CCGUI internal request-tail]\r\nexample\r\n~~~~\r\nAfter\r\n\r\n";
+        let replies = [
+            "Waiting for a reply",
+            r#"{"toolAction":"example","sessionID":"literal"}"#,
+            "✅",
+        ];
+        let wrap = |field: u8, body: &[u8]| {
+            let mut out = vec![(field << 3) | 2, u8::try_from(body.len()).unwrap()];
+            out.extend_from_slice(body);
+            out
+        };
+        for engine in ["claude", "agy"] {
+            let path = scratch.path(if engine == "agy" {
+                "A.db"
+            } else {
+                "turns.jsonl"
+            });
+            let expected = [prompt, replies[0], replies[1], replies[2]];
+            if engine == "agy" {
+                let native = rusqlite::Connection::open(&path).unwrap();
+                native
+                    .execute_batch(
+                        "CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB)",
+                    )
+                    .unwrap();
+                for (i, text) in expected.iter().enumerate() {
+                    let (kind, field) = if i == 0 { (14, 2) } else { (15, 1) };
+                    let mut body = wrap(field, text.as_bytes());
+                    body.extend(wrap(3, b"hidden reasoning"));
+                    body.extend(wrap(5, &wrap(1, b"nested tool")));
+                    let mut step = vec![0xa2, 1];
+                    if body.len() >= 128 {
+                        step.extend([body.len() as u8 | 128, 1]);
+                    } else {
+                        step.push(body.len() as u8);
+                    };
+                    step.extend(body);
+                    native
+                        .execute(
+                            "INSERT INTO steps VALUES(?1,?2,?3)",
+                            rusqlite::params![i as i64, kind, step],
+                        )
+                        .unwrap();
+                }
+            } else {
+                let rows = expected.iter().enumerate().map(|(i, text)| {
+                    let role = if i == 0 { "user" } else { "assistant" };
+                    serde_json::json!({"type":role,"message":{"role":role,"content":[{"type":"text","text":text}]}}).to_string()
+                }).collect::<Vec<_>>();
+                fs::write(&path, rows.join("\n")).unwrap();
+            }
+            db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+                VALUES(?1,'A','/ws',?2,0,0)", rusqlite::params![engine,path.to_string_lossy()]).unwrap();
+            let browse =
+                crate::history::parse_session_file(engine, &path, &Default::default()).unwrap();
+            assert_eq!(
+                browse
+                    .messages
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let file = scratch.path(&format!("{engine}.md"));
+            let token = exports
+                .authorize(Some(file.clone()), Some(source(engine)))
+                .unwrap()
+                .unwrap();
+            let page = exports
+                .page(&token, None, async {
+                    reader::local_markdown_snapshot(&db, engine, "A")
+                })
+                .await
+                .unwrap();
+            let body = page
+                .messages
+                .iter()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            exports.take(&token).unwrap().write(&body).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), expected.join("\n\n").as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_badge_survives_reopen_and_quick_export_without_the_private_frame() {
+        let scratch = crate::history::fixtures::Scratch::new();
+        let db = scratch.db();
+        let id = "e2bc8148-cdac-4828-a9a5-2f2f1280fd0c";
+        let frame = format!("\n\n<!-- ccgui:agent-start:{id} -->\n## Agent Role and Instructions\n\nAgent Name: Bot\n\nAgent Icon: 🦆\n\nBot Id: bird\n\nprivate instructions");
+        let prompt = format!(
+            "Question{frame}\n<!-- ccgui:agent-end:{id}:{} -->",
+            frame.encode_utf16().count()
+        );
+        let record = serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[
+                {"type":"input_text","text":"<environment_context>workspace</environment_context>"},
+                {"type":"input_text","text":prompt}
+            ]
+        }});
+        let path = scratch.path("agent.jsonl");
+        fs::write(&path, record.to_string()).unwrap();
+        db.0.lock().execute("INSERT INTO sessions(engine,session_id,workspace_path,file_path,file_size,file_mtime_ms)
+            VALUES('codex','A','/ws',?1,0,0)", [path.to_string_lossy().as_ref()]).unwrap();
+        let identity = format!("agent:{}", crate::history::agent_prompt_hash(&prompt));
+        db.record_accepted_internal_frame_hash("codex", "A", &identity, "/ws")
+            .unwrap();
+        let browse =
+            reader::load_session_page_blocking(&db, "codex", "A", None, None, true).unwrap();
+        let exports = MarkdownExports::default();
+        let target = scratch.path("agent.md");
+        let token = exports
+            .authorize(Some(target.clone()), Some(source("codex")))
+            .unwrap()
+            .unwrap();
+        let page = exports
+            .page(&token, None, async {
+                reader::local_markdown_snapshot(&db, "codex", "A")
+            })
+            .await
+            .unwrap();
+        for rows in [&browse.messages, &page.messages] {
+            let wire = serde_json::to_value(rows).unwrap();
+            assert_eq!(
+                wire[0]["agentBadge"],
+                serde_json::json!({"name":"Bot","icon":"🦆","botId":"bird"})
+            );
+            assert_eq!(wire[0]["text"], "Question");
+            assert!(!wire.to_string().contains("private"));
+            assert!(!wire.to_string().contains("agent-start"));
+        }
+        exports
+            .take(&token)
+            .unwrap()
+            .write(&page.messages[0].text)
+            .unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"Question");
     }
 }

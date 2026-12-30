@@ -48,11 +48,26 @@ export const webToken: string | null = takeWebToken();
 type Listener = (payload: unknown) => unknown;
 
 interface PendingReq {
+  cmd: string;
+  handedOff: boolean;
   exportChunks?: string[];
   acknowledge?: (received: number) => void;
   touch?: () => void;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+}
+
+/** The socket accepted a send, but closed without a receipt. Never replay it. */
+export class SendDeliveryUnknownError extends Error {
+  readonly code = "CCGUI_SEND_DELIVERY_UNKNOWN";
+}
+
+const reconnectListeners = new Set<() => void>();
+
+/** Local bridge lifetime only. No subscription or new event on the wire. */
+export function onWebReconnect(check: () => void): () => void {
+  reconnectListeners.add(check);
+  return () => { reconnectListeners.delete(check); };
 }
 
 const RETRY_MAX_MS = 10_000;
@@ -118,6 +133,7 @@ class WebBridge {
       onOpen: () => {
         this.retryMs = 1000;
         resolve();
+        for (const check of reconnectListeners) check();
       },
       onMessage: (text) => this.onMessage(text),
       canDeliverImmediately: isTextExportChunkFrame,
@@ -224,7 +240,11 @@ class WebBridge {
     this.openResolve?.();
     this.openResolve = null;
     const error = disconnected();
-    for (const entry of this.pending.values()) entry.reject(error);
+    for (const entry of this.pending.values()) {
+      entry.reject(entry.cmd === "send_message" && entry.handedOff
+        ? new SendDeliveryUnknownError(error.message)
+        : error);
+    }
     this.pending.clear();
     // If no hello ever arrived (e.g. wrong token → 403), release version
     // waiters so the About/status bar UI does not hang on "…".
@@ -275,17 +295,21 @@ class WebBridge {
           }, HISTORY_TIMEOUT_MS);
         }
       : undefined;
-    this.pending.set(id, {
+    const entry: PendingReq = {
+      cmd,
+      handedOff: false,
       exportChunks: cmd === "load_all_session_messages" ? [] : undefined,
       acknowledge: windowed ? (received) => control("exportAck", received) : undefined,
       touch: cmd === "load_all_session_messages" ? armTimeout : undefined,
       resolve: resolve as (v: unknown) => void,
       reject,
-    });
+    };
+    this.pending.set(id, entry);
     signal?.addEventListener("abort", abort, { once: true });
     armTimeout?.();
     try {
       socket.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
+      entry.handedOff = true;
       return await promise;
     } catch (error) {
       control("exportCancel");

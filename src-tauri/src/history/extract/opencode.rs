@@ -36,7 +36,7 @@ const SCAN_OPENCODE_PART_READ_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A missing child directory is OpenCode's representation of zero records.
 /// All other I/O, malformed JSON and budget exhaustion are incomplete reads.
-fn read_json_file_opt(path: &Path, byte_cap: Option<u64>) -> Result<Option<Value>, String> {
+fn read_json_bytes_opt(path: &Path, byte_cap: Option<u64>) -> Result<Option<Vec<u8>>, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(byte_cap.unwrap_or(u64::MAX).saturating_add(1))
@@ -45,18 +45,17 @@ fn read_json_file_opt(path: &Path, byte_cap: Option<u64>) -> Result<Option<Value
     if byte_cap.is_some_and(|cap| bytes.len() as u64 > cap) {
         return Ok(None);
     }
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| format!("Parse {}: {e}", path.display()))
+    Ok(Some(bytes))
 }
 
 pub(super) fn read_json_file(path: &Path, byte_cap: Option<u64>) -> Result<Value, String> {
-    read_json_file_opt(path, byte_cap)?.ok_or_else(|| {
+    let bytes = read_json_bytes_opt(path, byte_cap)?.ok_or_else(|| {
         format!(
             "Incomplete OpenCode read: {} exceeds part budget",
             path.display()
         )
-    })
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("Parse {}: {e}", path.display()))
 }
 
 /// Scan mode skips an oversized part body while keeping one row so the
@@ -74,6 +73,14 @@ enum OpenCodeReadMode {
     /// Markdown export fails closed when a session exceeds budget caps so an
     /// incomplete transcript can never overwrite an existing export.
     StrictExport,
+}
+
+impl OpenCodeReadMode {
+    // Only the sidebar may skip an oversized body without parsing it.
+    // A full read must report a broken large part even alongside valid text.
+    fn tolerates_part_error(self, size: usize) -> bool {
+        self == Self::Tolerant && size as u64 <= SCAN_OPENCODE_PART_READ_BYTES
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +152,35 @@ fn opencode_usage(part: &Value) -> Option<Value> {
     }))
 }
 
+/// OpenCode v1.1.16 session/prompt.ts persists the assistant before its
+/// parts. processor.ts finalizes an interrupted run with time.completed
+/// and message-v2.ts maps AbortError to MessageAbortedError.
+fn cancelled_tail(message: &Value) -> Option<LineRow> {
+    if message["role"] != "assistant"
+        || message["error"]["name"] != "MessageAbortedError"
+        || !message["finish"].is_null()
+    {
+        return None;
+    }
+    let completed = message["time"]["completed"].as_i64()?;
+    if completed < 0
+        || message["time"]["created"]
+            .as_i64()
+            .is_some_and(|start| start > completed)
+    {
+        return None;
+    }
+    let reason = message["error"]["data"]["message"]
+        .as_str()
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or("MessageAbortedError");
+    Some(LineRow::new(
+        "error",
+        reason.to_owned(),
+        Some(completed.to_string()),
+    ))
+}
+
 struct OpenCodeMessages {
     entries: Vec<(Value, Vec<Value>)>,
     // A bounded prefix's last message is not the session's live tail.
@@ -178,6 +214,12 @@ fn opencode_rows(
                 "Incomplete OpenCode read {}: invalid message role",
                 session_path.display()
             ));
+        }
+        if parts.is_empty() && !messages.truncated && index + 1 == count {
+            if let Some(status) = cancelled_tail(&message) {
+                out.push(status);
+                continue;
+            }
         }
         // OpenCode publishes an assistant message before its first part. Only
         // that live tail may be absent from a browse/scan until the next read.
@@ -289,9 +331,19 @@ fn opencode_tree_messages(
             return Err("OpenCode message does not match its filename or session".into());
         }
         let mut parts = Vec::new();
+        let mut invalid_part = None;
         for path in list(root.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
-            let part =
-                read_json_file_opt(&path, part_byte_cap)?.unwrap_or_else(opencode_skipped_part);
+            let part = match read_json_bytes_opt(&path, part_byte_cap)? {
+                None => opencode_skipped_part(),
+                Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(part) => part,
+                    Err(error) if mode.tolerates_part_error(bytes.len()) => {
+                        invalid_part = Some(format!("Parse {}: {error}", path.display()));
+                        continue;
+                    }
+                    Err(error) => return Err(format!("Parse {}: {error}", path.display())),
+                },
+            };
             if part
                 .get("sessionID")
                 .is_some_and(|owner| owner != session_id)
@@ -303,6 +355,14 @@ fn opencode_tree_messages(
                 return Err("OpenCode part does not match its filename or owner".into());
             }
             parts.push(part);
+        }
+        if let Some(error) = invalid_part {
+            if !parts
+                .iter()
+                .any(|part| part["type"] == "text" && part["text"].is_string())
+            {
+                return Err(error);
+            }
         }
         out.push((message, parts));
     }
@@ -420,10 +480,7 @@ fn opencode_db_messages(
                 } else {
                     let part = match serde_json::from_str::<Value>(&data) {
                         Ok(value) => value,
-                        Err(error)
-                            if mode == OpenCodeReadMode::Tolerant
-                                && data.len() as u64 <= SCAN_OPENCODE_PART_READ_BYTES =>
-                        {
+                        Err(error) if mode.tolerates_part_error(data.len()) => {
                             invalid_part = Some(format!("part JSON: {error}"));
                             continue;
                         }
@@ -443,6 +500,9 @@ fn opencode_db_messages(
                             "part {part_id} does not match its message or session"
                         ));
                     }
+                    if part["type"] == "text" && part["text"].is_string() {
+                        invalid_part = None;
+                    }
                     parts.push(part);
                 }
                 if mode == OpenCodeReadMode::StrictExport
@@ -451,10 +511,8 @@ fn opencode_db_messages(
                     return Err("Incomplete OpenCode read: part budget exceeded".into());
                 }
             }
-            if !parts.iter().any(|part| part["type"] == "text") {
-                if let Some(error) = invalid_part {
-                    return Err(error);
-                }
+            if let Some(error) = invalid_part {
+                return Err(error);
             }
             out.push((message, parts));
         }
@@ -616,7 +674,7 @@ pub(super) fn parse_opencode_session_strict(
 ) -> Result<ParsedSession, String> {
     Ok(fold_rows(opencode_rows(
         path,
-        ImageMode::Collect,
+        ImageMode::CountOnly,
         None,
         OpenCodeReadMode::StrictExport,
         accepted_internal_frames,
@@ -757,14 +815,23 @@ mod dialog {
         } else {
             normalize_extracted_row
         };
-        for (message, parts) in messages {
+        let count = messages.len();
+        for (index, (message, parts)) in messages.into_iter().enumerate() {
+            if parts.is_empty() {
+                if index + 1 == count {
+                    if let Some(status) = cancelled_tail(&message) {
+                        out.push(status);
+                        continue;
+                    }
+                }
+                return Err("export_incomplete".into());
+            }
             if mode.strict
                 && (!matches!(message["role"].as_str(), Some("user" | "assistant"))
                     || parts.iter().any(|part| {
                         part["type"].as_str().is_none_or(str::is_empty)
                             || (part["type"] == "text" && !part["text"].is_string())
-                    })
-                    || (message["role"] == "user" && parts.is_empty()))
+                    }))
             {
                 return Err("export_incomplete".into());
             }

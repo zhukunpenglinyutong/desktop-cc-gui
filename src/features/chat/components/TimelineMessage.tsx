@@ -22,7 +22,7 @@ import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ResponseCheckBadge } from "./response-check-badge";
 import { CollapsibleMessage } from "./CollapsibleMessage";
-import { stripAgentBlock } from "./agent-block";
+import { isFramedAgentBlock, stripAgentBlock } from "./agent-block";
 import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
@@ -330,7 +330,19 @@ function AgentBadge({
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
 function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
-  const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
+  const stripped = useMemo(() => {
+    const { text, agentBadge, hostAppendedBot } = message;
+    // A quoted example can contain the old heading, even inside a fence.
+    // A complete generated suffix is still removable after such an example.
+    if (hostAppendedBot === false) return { text };
+    if (hostAppendedBot || isFramedAgentBlock(text)) return stripAgentBlock(text);
+    if (agentBadge || /(?:`{3}|~{3}|<!-- ccgui:agent-start:)/.test(text)) return { text };
+    return stripAgentBlock(text);
+  }, [message.text, message.agentBadge, message.hostAppendedBot]);
+  // Never fill a missing verified field from the prompt body.
+  const badge = message.agentBadge ?? (stripped.agentName
+    ? { name: stripped.agentName, icon: stripped.agentIcon, botId: stripped.botId }
+    : undefined);
   const renderedText = useMemo(() => {
     const root = workspacePath;
     if (!root || !stripped.text.includes("#L")) return stripped.text;
@@ -355,13 +367,7 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
   }, [stripped.text, workspacePath]);
   return (
     <div className="group -mr-1.5 ml-auto flex w-full min-w-0 flex-col items-end">
-      {stripped.agentName && (
-        <AgentBadge
-          name={stripped.agentName}
-          icon={stripped.agentIcon}
-          botId={stripped.botId}
-        />
-      )}
+      {badge && <AgentBadge name={badge.name} icon={badge.icon} botId={badge.botId} />}
       <div className="flex w-fit min-w-0 max-w-[72%] flex-col rounded-xl bg-bubble-user px-3.5 py-2.5 text-left text-body-regular whitespace-pre-wrap [overflow-wrap:anywhere] text-text-white max-md:max-w-[85%]">
         <CollapsibleMessage>
           {message.images && message.images.length > 0 && (
@@ -370,11 +376,8 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           {renderedText}
         </CollapsibleMessage>
       </div>
-      {/* 复制用 strip 之后的**显示文本**（`stripped.text`），与改动前的 UserMessageCopy
-          一致；而分叉锚点用 `message.text` 原文——后端要拿它算 sha256 与转录本比对，
-          转录本里含 sendPrompt 追加的 agent 区块。两者**故意不同源，不要"统一"**：
-          改成原文复制会让用户把 agent 区块一起复制走，改成 strip 文本做锚点则后端
-          定位不到该轮。用户气泡只有复制（hover 出现），没有分叉入口。 */}
+      {/* Copy only the visible prompt. Fork anchors independently use forkText
+          for live messages and the native visible text after reload. */}
       <UserCopyActions text={stripped.text} />
     </div>
   );

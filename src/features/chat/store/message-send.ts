@@ -1,4 +1,5 @@
 import { rememberSelection } from "./selection-persistence";
+import { pasteForSend } from "@/components/application/ai-chat/pasted-text-mention";
 import { ipc, type Message } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { newId } from "@/lib/id";
@@ -6,6 +7,7 @@ import i18n from "@/lib/i18n";
 import { sessionKey, type ActiveSession } from "./persistence";
 import {
   EMPTY_SESSION,
+  deliveryPending,
   type QueuedMessage,
   patchSession,
   resolveLaunchModel,
@@ -43,7 +45,7 @@ import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { EngineEventDeps } from "./engine-events";
-import { acceptLaunch } from "./message-ack";
+import { acceptLaunch, watchMissingReceipt } from "./message-ack";
 import { isResumeNudgeRow } from "../internal-rows";
 
 export type SendPrompt = (
@@ -54,11 +56,21 @@ export type SendPrompt = (
   queued?: QueuedMessage,
 ) => Promise<boolean>;
 
-export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
+/** Only local user input is retryable. Never retain the assembled prompt,
+ * a resolved permission, or a plugin callback as the retry source. */
+export interface RetryEntry {
+  confirmed: boolean;
+  input?: null | {
+    text: string;
+    images: string[];
+    options: Pick<SendOptions, "draftText" | "computerUse" | "pastedTexts">;
+  };
+}
+
+export interface SendContext extends Pick<MessagingDeps, "get" | "set" | "loadHistoryPage"> {
   events: typeof import("./engine-events");
   replayDeps: EngineEventDeps;
-  computerUseRows: WeakSet<object>;
-  pasteRecovery: WeakMap<Message, NonNullable<SendOptions["pastedTexts"]>>;
+  retryRows: WeakMap<Message, RetryEntry>;
   acceptUserRow: (key: string, row: Message, forkText?: string) => void;
   pendingSends: Map<string, { cancelled: boolean; runId: string }>;
   drainQueue: (key: string) => void;
@@ -98,7 +110,7 @@ function beginTurn(
   options?: SendOptions,
   queued?: QueuedMessage,
 ) {
-  const { set, get, pendingSends, computerUseRows } = context;
+  const { set, get, pendingSends } = context;
   const engine = tab.engine;
   const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
   if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
@@ -119,6 +131,7 @@ function beginTurn(
     ? historyRoute(get(), engine, tab.sessionId, tab.workspacePath)
     : undefined;
   const cached = get().bySession[key];
+  if (deliveryPending(cached)) return null;
   // Bot resolution may have awaited IPC after the user clicked "send now".
   if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
   const existingSource = cached?.historySource;
@@ -192,6 +205,7 @@ function beginTurn(
       error: null,
       codexProviderConflict: undefined,
       deliveryUncertain: false,
+      deliveryRunId: undefined,
       interrupted: false,
       turnStartedAt: Date.now(),
       activeModel: model,
@@ -209,9 +223,8 @@ function beginTurn(
     },
   );
   const optimisticRow = get().bySession[key]?.messages.at(-1);
-  if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
   return {
-    context, tab, composerText, prompt, images, options,
+    context, tab, composerText, draftText: options?.draftText ?? composerText, prompt, images, options,
     engine, key, workspace, hookRunId, priorRoutes, pendingSend,
     releaseUnacked, optimisticRow, model, effort, provider,
   };
@@ -222,7 +235,7 @@ export type PreparedTurn = NonNullable<ReturnType<typeof beginTurn>>;
 // Only the original row belongs to this request. An automatic reply or a
 // newly drained queue item may already follow it when the rejection lands.
 function withdrawUnsent(turn: PreparedTurn, target: string) {
-  const { context: { get, set }, pendingSend, optimisticRow, options, composerText, images } = turn;
+  const { context: { get, set }, pendingSend, optimisticRow, options, draftText, images } = turn;
   if (pendingSend.cancelled || !optimisticRow) return;
   const state = get();
   const session = state.bySession[target];
@@ -234,8 +247,8 @@ function withdrawUnsent(turn: PreparedTurn, target: string) {
     }),
   });
   if (options?.onStarted) return; // Host prompts never belong to the composer.
-  const originals = referencedPastes(options, composerText);
-  state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
+  const originals = referencedPastes(options, draftText);
+  state.setDraft(target, [draftText, state.drafts[target]].filter(Boolean).join("\n"));
   if (images.length || originals.length) {
     state.setComposerAttachments(target, mergeAttachments(
       { ...EMPTY_ATTACHMENTS, images, ...(originals.length ? { pastedTexts: Object.fromEntries(originals) } : {}) }, state.composerAttachments[target] ?? EMPTY_ATTACHMENTS,
@@ -312,6 +325,7 @@ function registerLaunch(
       model: turn.model, effort: turn.effort, provider: turn.provider,
     },
     priorTurnSettled: false,
+    receivedOutput: false,
   };
   const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
   // Refresh independently: a slow history read must not delay sending or Stop.
@@ -339,30 +353,48 @@ function referencedPastes(options: SendOptions | undefined, text: string) {
 
 const MAX_RETRY_PASTE_BYTES = 2 * 1024 * 1024;
 
+function rememberRetry(turn: PreparedTurn, originals: ReturnType<typeof referencedPastes>) {
+  const { optimisticRow: row, context, composerText, draftText, images, options } = turn;
+  if (!row) return;
+  const entry: RetryEntry = { confirmed: false };
+  context.retryRows.set(row, entry);
+  // Even an unavailable snapshot marks a local row. Never fall back to
+  // its model text if the budget is exceeded or the host owns the input.
+  if (options?.onStarted || options?.nativeCompact) {
+    entry.input = null;
+    return;
+  }
+  const encoder = new TextEncoder();
+  const size = (s: string) => encoder.encode(s).byteLength;
+  // The row already owns its text and image path strings. Count additional
+  // strings held by the retry, including mention keys and literal padding.
+  let bytes = composerText === row.text ? 0 : size(composerText);
+  if (draftText !== composerText) bytes += size(draftText);
+  if (bytes > MAX_RETRY_PASTE_BYTES) return;
+  for (const [mention, paste] of originals) {
+    bytes += size(mention) + size(paste.inserted) + size(paste.original);
+    if (bytes > MAX_RETRY_PASTE_BYTES) return;
+  }
+  entry.input = {
+    text: composerText,
+    images: [...images],
+    options: {
+      draftText,
+      computerUse: options?.computerUse === true,
+      ...(originals.length > 0 && { pastedTexts: structuredClone(Object.fromEntries(originals)) }),
+    },
+  };
+}
+
 function startTurn(
   turn: PreparedTurn,
   { promptContributions }: RegisteredLaunch,
   memoryBot: string | null,
 ) {
   const { context: { get }, tab, hookRunId, engine, workspace, prompt, images, options, model, effort, provider } = turn;
-  const { optimisticRow: userRow, context: { pasteRecovery } } = turn;
-  const originals = referencedPastes(options, prompt);
-  const pasteInFlight = originals.length > 0;
-  if (userRow && pasteInFlight) {
-    // Budget every retained string, including the reference and its
-    // surrounding padding. The snapshot doesn't store JSON escapes.
-    const encoder = new TextEncoder();
-    let bytes = 0;
-    for (const [mention, paste] of originals) {
-      bytes += encoder.encode(mention).byteLength
-        + encoder.encode(paste.inserted).byteLength
-        + encoder.encode(paste.original).byteLength;
-      if (bytes > MAX_RETRY_PASTE_BYTES) break;
-    }
-    if (bytes <= MAX_RETRY_PASTE_BYTES) {
-      pasteRecovery.set(userRow, structuredClone(Object.fromEntries(originals)));
-    }
-  }
+  const originals = referencedPastes(options, turn.composerText)
+    .map(([mention, paste]): [string, typeof paste] => [mention, pasteForSend(mention, paste)]);
+  rememberRetry(turn, originals);
   // Read-only launch observation, after the lifecycle registration so a
   // fast engine's events cannot precede it, and before the send so the
   // hook sees the turn start rather than its result. Same turnId as
@@ -382,7 +414,7 @@ function startTurn(
     sessionId: tab.sessionId,
     prompt,
     promptContributions,
-    ...(pasteInFlight ? { pastedTexts: Object.fromEntries(originals) } : {}),
+    ...(originals.length ? { pastedTexts: Object.fromEntries(originals) } : {}),
     nativeCompact: options?.nativeCompact === true,
     imagePaths: images.length ? images : null,
     model,
@@ -405,12 +437,26 @@ function rejectTurn(
 ): false {
   const { context, pendingSend, hookRunId, key, priorRoutes, options } = turn;
   const { get, set, pendingSends, drainQueue, events: { finishRunLifecycle, dropRunUsage } } = context;
+  // A terminal may precede either a receipt or a disconnect. Release the
+  // deferred hook without turning a completed run into a failed launch.
+  if (settledRuns.has(hookRunId)) {
+    if (turn.optimisticRow && !pendingSend.cancelled) context.acceptUserRow(key, turn.optimisticRow);
+    settleLaunch();
+    return false;
+  }
+  const receiptLost = error instanceof Error && "code" in error && error.code === "CCGUI_SEND_DELIVERY_UNKNOWN";
+  if (!pendingSend.cancelled && (receiptLost || lifecycle.receivedOutput)) {
+    // Keep routing by the requested run ID. The numeric socket request
+    // ID is gone and will never supply a replacement native ID.
+    context.events.bindRunLifecycle(hookRunId, hookRunId);
+    settleLaunch();
+    watchMissingReceipt(context, hookRunId, turn.optimisticRow);
+    if (options?.onStarted) throw error;
+    return false;
+  }
   if (pendingSend.cancelled) finishRunLifecycle(hookRunId, "cancelled");
   else finishRunLifecycle(hookRunId, "failed", String(error));
   settleLaunch();
-  // An authoritative terminal event already completed this turn. Its
-  // late transport error must not fail another turn using the same key.
-  if (settledRuns.has(hookRunId)) return false;
   const failedKey = runRouting.get(hookRunId) ?? key;
   runRouting.delete(hookRunId);
   const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
@@ -426,9 +472,7 @@ function rejectTurn(
   const ownsSend = !pendingSend.cancelled && (
     failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner
   );
-  if (!uncertain && (referencedPastes(options, turn.prompt).length > 0 || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
-    withdrawUnsent(turn, failedKey);
-  }
+  if (!uncertain) withdrawUnsent(turn, failedKey);
   untrackRun(hookRunId);
   dropRunUsage(hookRunId);
   if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
@@ -487,11 +531,12 @@ export async function sendPrompt(
   queued?: QueuedMessage,
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
+  if (deliveryPending(context.get().bySession[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)])) return false;
   const composerText = prompt;
   // A pinned bot's assembled prompt rides along as a tail block the
   // transcript keeps (the bubble strips it back out for display). Slash
-  // prompts ("/compact") never get it, and a re-sent committed message
-  // already carries its block, so re-injecting would duplicate it.
+  // prompts ("/compact") never get it. Grant retries enter here with
+  // original input and use the currently selected bot.
   //
   // The block is frozen on first send: the rest of this session reuses that
   // exact text, so editing the bot mid-conversation cannot change a prompt

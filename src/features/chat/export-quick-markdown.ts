@@ -1,6 +1,9 @@
 import { parse, postprocess, preprocess } from "micromark";
 import type { Message, SessionMeta } from "@/lib/ipc";
 import { isCompactCommandRow, isResumeNudgeRow } from "./internal-rows";
+import { isFramedAgentBlock, stripAgentBlock, stripAgentBlockTitle } from "./components/agent-block";
+
+export const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
 
 export type MarkdownSession = Pick<SessionMeta, "engine" | "sessionId" | "workspacePath"> &
   Partial<Pick<SessionMeta, "title" | "customTitle" | "createdAt" | "updatedAt" | "fileMtimeMs" | "remote" | "remotePath">>;
@@ -20,9 +23,11 @@ export interface MarkdownTurn {
   text: string;
   ts: string | null;
   imageCount: number;
+  /** Public identity only. Private bot instructions never enter a turn. */
+  agentName?: string;
 }
 
-const LEADING_CONTEXT = /^\s*(?:# AGENTS\.md instructions(?: for [^\n]*)?[ \t]*\n\s*(?=<INSTRUCTIONS>))?<(INSTRUCTIONS|environment_context|agents-instructions|user_instructions|skill|recommended_plugins|user_info|system-reminder|ide_selection|opened_file|workspace_path|image_files)>[\s\S]*?<\/\1>/;
+const LEADING_CONTEXT = /^\s*(?:# AGENTS\.md instructions(?: for [^\n]*)?[ \t]*\n\s*(?=<INSTRUCTIONS>))?<(INSTRUCTIONS|environment_context|agents-instructions|user_instructions|skill|recommended_plugins|user_info|system-reminder|ide_selection|opened_file|workspace_path|image_files)>/;
 const USER_QUERY = /^\s*<user_query>([\s\S]*)<\/user_query>\s*$/;
 const INTERNAL_TAIL = /^(?:\[CCGUI internal (?:system|request)-tail\]|<!-- ccgui:(?:agy|kimi|minimax)-image-attachments -->)[ \t]*$/;
 
@@ -44,10 +49,24 @@ function trimBlankLines(text: string): string {
 }
 
 function visibleUserText(text: string): string {
-  let wrapped: RegExpExecArray | null;
-  while ((wrapped = LEADING_CONTEXT.exec(text))) text = text.slice(wrapped[0].length);
-  text = USER_QUERY.exec(text)?.[1] ?? text;
+  // Context tags can nest. Keep incomplete examples verbatim.
+  for (;;) {
+    const tag = LEADING_CONTEXT.exec(text)?.[1];
+    if (!tag) break;
+    let depth = 0;
+    let end = 0;
+    for (const token of text.matchAll(new RegExp("</?" + tag + ">", "g"))) {
+      depth += token[0][1] === "/" ? -1 : 1;
+      if (depth === 0) {
+        end = token.index + token[0].length;
+        break;
+      }
+    }
+    if (!end) break;
+    text = text.slice(end);
+  }
 
+  text = USER_QUERY.exec(text)?.[1] ?? text;
   if (text.includes("[CCGUI internal ") || text.includes("<!-- ccgui:")) {
     const code = markdownBlocks(text).code;
     const lines = text.split("\n");
@@ -57,27 +76,44 @@ function visibleUserText(text: string): string {
       while (block < code.length && offset >= code[block].end) block++;
       if (INTERNAL_TAIL.test(line) && (!index || !lines[index - 1].trim())
         && (!code[block] || offset < code[block].start)) {
-        return text.slice(0, offset);
+        text = text.slice(0, offset);
+        break;
       }
       offset += line.length + 1;
     }
   }
-  return text;
+  return trimBlankLines(USER_QUERY.exec(text)?.[1] ?? text);
+}
+
+/** Quick snapshots already have native provenance checks. Only the configurable
+ * dialog can also contain legacy in-memory rows without hostAppendedBot. */
+export function exportUserContent(message: Message, allowLegacyLive = false) {
+  const text = message.text.replace(/\r\n?/g, "\n");
+  const legacy = allowLegacyLive && message.hostAppendedBot === undefined;
+  const stripped = message.hostAppendedBot || ((message.agentBadge || legacy) && isFramedAgentBlock(text))
+    ? stripAgentBlock(text)
+    : { text };
+  return {
+    text: visibleUserText(stripped.text),
+    agentName: message.agentBadge?.name ?? stripped.agentName,
+  };
 }
 
 /** Keep only user-visible conversation content. Tool results, reasoning and
  * status rows may carry private instructions, JSON or image bytes. */
 export function markdownTurn(message: Message): MarkdownTurn | null {
   if (message.role !== "user" && message.role !== "assistant") return null;
-  const normalized = message.text.replace(/\r\n?/g, "\n");
-  const text = trimBlankLines(message.role === "user" ? visibleUserText(normalized) : normalized);
+  const { text, agentName } = message.role === "user"
+    ? exportUserContent(message)
+    : { text: trimBlankLines(message.text.replace(/\r\n?/g, "\n")), agentName: undefined };
   if (isCompactCommandRow({ role: message.role, text }) || isResumeNudgeRow({ role: message.role, text })) return null;
-  const imageCount = message.images?.length ?? 0;
-  return text.trim() || imageCount ? { role: message.role, text, ts: message.ts, imageCount } : null;
+  const imageCount = message.imageCount ?? message.images?.length ?? 0;
+  if (!text.trim() && !(imageCount > 0)) return null;
+  return { role: message.role, text, ts: message.ts, imageCount, ...(agentName && { agentName }) };
 }
 
 export function markdownTitle(session: MarkdownSession, fallback: string): string {
-  return session.customTitle?.trim() || session.title?.trim() || fallback;
+  return session.customTitle?.trim() || stripAgentBlockTitle(session.title ?? "").trim() || fallback;
 }
 
 export function markdownFilename(title: string, fallback: string): string {
@@ -178,7 +214,12 @@ export function formatConversationMarkdown(
 
   let lastRole: MarkdownTurn["role"] | undefined;
   for (const turn of turns) {
-    if (turn.role === "user" || turn.role !== lastRole) sections.push("## " + labels[turn.role]);
+    if (turn.role === "user" || turn.role !== lastRole) {
+      const suffix = turn.role === "user" && turn.agentName
+        ? ` · *@${inlineText(turn.agentName)}*`
+        : "";
+      sections.push("## " + labels[turn.role] + suffix);
+    }
     if (turn.text.trim()) sections.push(containFence(turn.text));
     if (turn.imageCount) sections.push("_" + labels.images(turn.imageCount) + "_");
     lastRole = turn.role;

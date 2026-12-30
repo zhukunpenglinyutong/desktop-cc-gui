@@ -1,18 +1,28 @@
 import i18n from "@/lib/i18n";
 import { errorText } from "@/lib/errors";
-import { ipc } from "@/lib/ipc";
+import { ipc, type Message } from "@/lib/ipc";
 import { isWeb } from "@/lib/platform";
 import {
   formatConversationMarkdown,
   markdownFilename,
   markdownTitle,
   markdownTurn,
+  MAX_EXPORT_BYTES,
   type MarkdownSession,
   type MarkdownTurn,
 } from "./export-quick-markdown";
 import { useChatStore } from "./store";
 
-const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
+function validExportRow(row: Message): boolean {
+  if (!row || !Number.isSafeInteger(row.seq) || typeof row.role !== "string" || !row.role ||
+      typeof row.text !== "string" || (row.ts != null && typeof row.ts !== "string")) return false;
+  const { imageCount, images, agentBadge } = row;
+  return (imageCount == null || (Number.isSafeInteger(imageCount) && imageCount >= 0 && imageCount <= 0xffffffff)) &&
+    (images == null || (Array.isArray(images) && images.every(image => typeof image === "string"))) &&
+    (agentBadge == null || (typeof agentBadge.name === "string" && !!agentBadge.name.trim() &&
+      (agentBadge.icon == null || typeof agentBadge.icon === "string") &&
+      (agentBadge.botId == null || typeof agentBadge.botId === "string")));
+}
 
 export async function exportSessionMarkdown(session: MarkdownSession): Promise<void> {
   if (isWeb) return;
@@ -36,13 +46,18 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
     const encoder = new TextEncoder();
     const pages: MarkdownTurn[][] = [];
     let bodyBytes = 0;
+    let visibleTurns = 0;
     let before: number | null | undefined;
     for (;;) {
       const page = await ipc.loadMarkdownPage(token, before);
+      if (!Array.isArray(page?.messages) || !page.messages.every(validExportRow)) {
+        throw new Error(t("chat.exportMarkdownHistoryFailed"));
+      }
       const turns: MarkdownTurn[] = [];
       for (const message of page.messages) {
         const turn = markdownTurn(message);
         if (!turn) continue;
+        visibleTurns += 1;
         bodyBytes += encoder.encode(turn.text).length;
         if (bodyBytes > MAX_EXPORT_BYTES) throw new Error(t("chat.exportMarkdownTooLarge"));
         turns.push(turn);
@@ -54,6 +69,7 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
       }
       before = page.nextBefore;
     }
+    if (visibleTurns === 0) throw new Error(t("chat.exportMarkdownHistoryFailed"));
     const content = formatConversationMarkdown(session, pages.reverse().flat(), {
       untitled,
       engine: t("chat.exportMarkdownEngine"),
@@ -67,7 +83,12 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
     await ipc.exportMarkdownFile(token, content);
     token = null;
   } catch (error) {
-    useChatStore.setState({ actionError: t("chat.exportMarkdownFailed", { error: errorText(error) }) });
+    const reason = errorText(error);
+    useChatStore.setState({
+      actionError: t("chat.exportMarkdownFailed", {
+        error: reason === "export_source_mismatch" ? t("chat.exportMarkdown.sourceError") : reason,
+      }),
+    });
   } finally {
     // If preparing the export failed, release its destination and snapshot.
     // The backend also expires abandoned tokens if the window went away.

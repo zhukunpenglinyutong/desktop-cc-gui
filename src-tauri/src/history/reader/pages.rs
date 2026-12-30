@@ -85,6 +85,11 @@ fn todo_footprint(todos: &crate::engine::TodosPayload) -> usize {
 
 pub(super) fn message_footprint(m: &Message) -> usize {
     m.text.len()
+        + m.agent_badge.as_ref().map_or(0, |badge| {
+            badge.name.len()
+                + badge.icon.as_deref().map_or(0, str::len)
+                + badge.bot_id.as_deref().map_or(0, str::len)
+        })
         + m.images.iter().map(|i| i.len()).sum::<usize>()
         + m.ts.as_deref().map(str::len).unwrap_or(0)
         + m.path.as_deref().map(str::len).unwrap_or(0)

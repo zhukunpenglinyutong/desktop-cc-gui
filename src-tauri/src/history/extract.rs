@@ -1,4 +1,4 @@
-use super::{content_text, Message};
+use super::{content_text, AgentBadge, Message};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read};
@@ -39,7 +39,10 @@ use kimi::extract_kimi_line;
 use minimax::extract_minimax_line;
 use normalize::normalize_extracted_row;
 pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
-pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
+pub(super) use normalize::{
+    strip_internal_prompt_tail, strip_recorded_agent_prompt_with_badge,
+    strip_recorded_internal_frames,
+};
 pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, parse_opencode_session_strict, scan_opencode_summary};
 use pi::extract_pi_family_line;
@@ -130,6 +133,15 @@ pub(crate) fn parse_session_file_for_export(
     path: &Path,
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
+    parse_session_file_for_export_with_session(engine, path, None, accepted_internal_frames)
+}
+
+pub(super) fn parse_session_file_for_export_with_session(
+    engine: &str,
+    path: &Path,
+    session_id: Option<&str>,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
     if engine == "agy" {
         return super::agy::parse_agy_session_for_export(path, accepted_internal_frames);
     }
@@ -145,7 +157,13 @@ pub(crate) fn parse_session_file_for_export(
     let inspect_error = |e| format!("incomplete {label} transcript {source}: inspect source: {e}");
     let before = file.metadata().map_err(inspect_error)?;
     let mut raw = (&file).take(before.len());
-    let parsed = parse_export_stream(engine, Some(path), &mut raw, accepted_internal_frames);
+    let parsed = parse_export_stream(
+        engine,
+        Some(path),
+        &mut raw,
+        session_id,
+        accepted_internal_frames,
+    );
     // A parse error can stop early even on a stable file. Preserve that line
     // error unless the source itself changed while we were reading it.
     let unchanged = match export_source_unchanged(&file, &before, path) {
@@ -196,10 +214,19 @@ pub(super) fn parse_session_bytes_for_export(
     bytes: &[u8],
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
+    parse_session_bytes_for_export_with_session(engine, bytes, None, accepted_internal_frames)
+}
+
+pub(super) fn parse_session_bytes_for_export_with_session(
+    engine: &str,
+    bytes: &[u8],
+    session_id: Option<&str>,
+    accepted_internal_frames: &HashSet<String>,
+) -> Result<ParsedSession, String> {
     if matches!(engine, "agy" | "opencode") {
         return Err(format!("{engine} export requires a local session path"));
     }
-    parse_export_stream(engine, None, bytes, accepted_internal_frames)
+    parse_export_stream(engine, None, bytes, session_id, accepted_internal_frames)
 }
 
 /// Validate visible message structure before the tolerant history extractors
@@ -248,19 +275,21 @@ fn parse_export_stream(
     engine: &str,
     path: Option<&Path>,
     raw: impl Read,
+    session_id: Option<&str>,
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
     let label = export_engine_label(engine);
     let source = path.map_or_else(|| "remote".to_string(), |path| path.display().to_string());
     let reader = line_reader(engine, path, raw).map_err(|e| format!("zstd {source}: {e}"))?;
-    let extract = extractor_for(engine, ImageMode::Collect);
+    let extract = extractor_for(engine, ImageMode::CountOnly);
     let mut rows = Vec::new();
-    let mut emit = |value: &Value| {
-        for row in extract(value) {
-            if let Some(row) = normalize_extracted_row(row, accepted_internal_frames) {
+    let mut emit = |value: &Value| -> Result<(), String> {
+        for row in export::extract_export_rows(engine, value, &extract)? {
+            if let Some(row) = export::normalize_export_row(row, accepted_internal_frames) {
                 rows.push(row);
             }
         }
+        Ok(())
     };
     for (line, text) in reader.lines().enumerate() {
         let text = text.map_err(|error| {
@@ -285,22 +314,48 @@ fn parse_export_stream(
                 line + 1
             )
         })?;
-        validate_export_message(engine, &value).map_err(|error| {
+        validate_export_session_identity(engine, session_id, &value).map_err(|error| {
             format!(
                 "incomplete {label} transcript {source} line {}: {error}",
                 line + 1
             )
         })?;
-        emit(&value);
+        export::validate_record(engine, &value)
+            .and_then(|()| emit(&value))
+            .map_err(|error| {
+                format!(
+                    "incomplete {label} transcript {source} line {}: {error}",
+                    line + 1
+                )
+            })?;
     }
     // Flush any deferred extractor state (e.g. Codex's pending assistant row).
-    emit(&Value::Null);
-    if engine == "claude" && rows.is_empty() {
-        return Err(format!(
-            "incomplete Claude transcript {source}: no messages parsed"
-        ));
-    }
+    emit(&Value::Null)?;
     Ok(fold_rows(rows))
+}
+
+fn validate_export_session_identity(
+    engine: &str,
+    session_id: Option<&str>,
+    value: &Value,
+) -> Result<(), String> {
+    let Some(expected) = session_id.filter(|id| !id.trim().is_empty()) else {
+        return Ok(());
+    };
+    if engine != "codex" || value.get("type").and_then(Value::as_str) != Some("session_meta") {
+        return Ok(());
+    }
+    let Some(id) = value.get("payload").and_then(|payload| payload.get("id")) else {
+        // Older Codex records did not persist a session id. They remain
+        // readable when all other strict envelope checks pass.
+        return Ok(());
+    };
+    let Some(actual) = id.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+        return Err("export_source_mismatch".into());
+    };
+    (actual == expected.trim())
+        .then_some(())
+        .ok_or_else(|| "export_source_mismatch".into())
 }
 
 /// Everything the sidebar needs from a scan: title/preview/timestamps/count.
@@ -394,6 +449,8 @@ fn line_reader<'a>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ImageMode {
     Collect,
+    // Preserve tool receipts for the configurable export without loading pixels.
+    CountOnly,
     SkipDataUrls,
 }
 
@@ -777,11 +834,16 @@ struct LineRow {
     duration_ms: Option<i64>,
     images: Vec<String>,
     images_omitted: bool,
+    agent_badge: Option<AgentBadge>,
+    image_count: Option<u32>,
 }
 
 impl LineRow {
     fn has_content(&self) -> bool {
-        user_row_is_visible(&self.text, self.images_omitted || !self.images.is_empty())
+        user_row_is_visible(
+            &self.text,
+            self.images_omitted || self.image_count.unwrap_or(0) > 0 || !self.images.is_empty(),
+        )
     }
 
     /// A plain row without usage/model metadata.

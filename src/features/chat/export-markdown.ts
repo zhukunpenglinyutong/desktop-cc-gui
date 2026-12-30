@@ -14,6 +14,7 @@ import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ip
 import { isWeb } from "@/lib/platform";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { stripAgentBlockTitle } from "./components/agent-block";
+import { exportUserContent, MAX_EXPORT_BYTES } from "./export-quick-markdown";
 import { conversationTurnSummary, stripUserEnvelopes } from "./components/conversation-toc";
 import { isCompactCommandRow, isCompactSummaryRow, isResumeNudgeRow } from "./internal-rows";
 import { useChatStore } from "./store";
@@ -141,7 +142,10 @@ const exportParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).f
 // A block that would leak into the next turn consumes the probe heading.
 export function closeOpenFence(text: string, scope?: number): string {
   if (!/[\x60~<\[]|\$\$/.test(text)) return text;
-  const tree = exportParser.parse(text + "\n\n---\n\n## end");
+  // remark consumes a document BOM, but a BOM inside a turn is literal.
+  // Supply a disposable one so the offsets still index the original text.
+  const source = text.startsWith("\uFEFF") ? "\uFEFF" + text : text;
+  const tree = exportParser.parse(source + "\n\n---\n\n## end");
   const last = tree.children.at(-1);
   let closing = "";
   if (last?.type === "code" || last?.type === "math") {
@@ -353,9 +357,9 @@ export function formatSessionMarkdown(
     }
 
     if (message.role === "user") {
-      const stripped = stripUserEnvelopes(message.text);
-      const imageCount = message.images?.length ?? 0;
-      if (!stripped.text && imageCount === 0) continue;
+      const stripped = exportUserContent(message, true);
+      const imageCount = message.imageCount ?? message.images?.length ?? 0;
+      if (!stripped.text.trim() && !imageCount) continue;
       sections.push({
         kind: "user",
         text: closeOpenFence(stripped.text, exportedCount),
@@ -391,10 +395,12 @@ export function formatSessionMarkdown(
     }
 
     if (message.role === "assistant") {
-      if (!message.text.trim()) continue;
+      const imageCount = message.imageCount ?? message.images?.length ?? 0;
+      if (!message.text.trim() && imageCount === 0) continue;
       const trimmed = message.text.replace(/[ \t\r\n]+$/, "");
       const section = ensureAssistantSection(message);
-      section.parts.push({ kind: "text", text: closeOpenFence(trimmed, exportedCount) });
+      if (trimmed) section.parts.push({ kind: "text", text: closeOpenFence(trimmed, exportedCount) });
+      if (imageCount > 0) section.parts.push({ kind: "text", text: `*${labels.attachedImages(imageCount)}*` });
       exportedCount += 1;
     }
   }
@@ -464,10 +470,11 @@ export function formatSessionMarkdown(
     renderedSections.push(`${heading}\n\n${partStrings.join("\n\n")}`);
   }
 
-  return {
-    markdown: `${renderedSections.join("\n\n---\n\n")}\n`,
-    exportedCount,
-  };
+  const markdown = `${renderedSections.join("\n\n---\n\n")}\n`;
+  if (new TextEncoder().encode(markdown).length > MAX_EXPORT_BYTES) {
+    throw new Error(t("chat.exportMarkdownTooLarge"));
+  }
+  return { markdown, exportedCount };
 }
 
 /** Observed turns can arrive without their prompt (another client sent it). */
@@ -507,7 +514,7 @@ function sameLiveRow(savedRow: Message, liveRow: Message, allowGrowth: boolean):
   if (savedRow.role === "user") {
     return (
       savedRow.text === liveRow.text &&
-      (savedRow.images?.length ?? 0) === (liveRow.images?.length ?? 0)
+      (savedRow.imageCount ?? savedRow.images?.length ?? 0) === (liveRow.imageCount ?? liveRow.images?.length ?? 0)
     );
   }
   if (savedRow.role === "tool") {

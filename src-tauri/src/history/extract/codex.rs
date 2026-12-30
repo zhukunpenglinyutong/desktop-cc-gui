@@ -95,7 +95,7 @@ fn tool_call(payload: &Value, kind: &str, ts: Option<String>, images: ImageMode)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or("tool");
     let mut row = LineRow::new("tool", name.to_owned(), ts);
-    if images == ImageMode::Collect {
+    if images != ImageMode::SkipDataUrls {
         row.tool_call_id = crate::engine::tool_call_identity(payload["call_id"].as_str());
         if kind == "function_call" {
             row.codex_tool = Some(CodexTool::Function);
@@ -125,6 +125,20 @@ fn message_rows(payload: &Value, ts: Option<String>, images: ImageMode) -> LineR
     // content blocks: input_text / output_text
     let content = payload.get("content");
     let text = match content {
+        Some(Value::Array(parts)) if role == "user" => {
+            // Only complete, leading context segments may precede the
+            // registered prompt. Never search a flattened message for a suffix.
+            parts
+                .iter()
+                .filter(|p| p.get("text").is_some())
+                .skip_while(|p| {
+                    type_str(p) == "input_text"
+                        && p["text"].as_str().is_some_and(is_standalone_engine_context)
+                })
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        }
         Some(Value::Array(parts)) => text_of_parts(parts, false, ""),
         other => content_text(other),
     };
@@ -141,4 +155,12 @@ fn message_rows(payload: &Value, ts: Option<String>, images: ImageMode) -> LineR
     } else {
         vec![collected.into_row(&role, text, ts)]
     }
+}
+
+fn is_standalone_engine_context(text: &str) -> bool {
+    let text = text.trim();
+    text.starts_with('<')
+        && crate::history::INJECTED_LEADING_TAGS.iter().any(|tag| {
+            super::wrapped_tag_only(text, tag) && text.matches(&format!("</{tag}>")).count() == 1
+        })
 }

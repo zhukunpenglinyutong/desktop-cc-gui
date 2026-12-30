@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { clearPromptHistory, deletePrompt, getPromptHistory, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { clearPromptHistory, deletePrompt, extractPasteMentions, getPromptHistory, getPromptPasteRecovery, recordPrompt } from "./prompt-history";
 
 describe("prompt history paste recovery", () => {
   beforeEach(() => {
@@ -55,6 +55,7 @@ describe("prompt history paste recovery", () => {
     for (let index = 1; index <= 200; index += 1) recordPrompt(`prompt ${index}`);
 
     expect(getPromptPasteRecovery(evicted)).toBeUndefined();
+    expect(extractPasteMentions(evicted)).toEqual([mention]);
   });
 
   it("clears paste recovery when its prompt is deleted", () => {
@@ -107,5 +108,54 @@ describe("prompt history paste recovery", () => {
     expect(getPromptPasteRecovery(recalled)).toEqual({
       [mention]: { inserted: mention, original: "boundary payload" },
     });
+  });
+
+  it("does not classify ordinary pasted-text-like paths without an issued reference", () => {
+    const ordinary = "review @/work/project/pasted-texts/paste-notes.txt";
+    const uuidLooking = "review @/work/project/pasted-texts/paste-00000000-0000-0000-0000-000000000001.txt";
+    clearPromptHistory();
+    expect(extractPasteMentions(ordinary)).toEqual([]);
+    expect(extractPasteMentions(uuidLooking)).toEqual([]);
+    recordPrompt(ordinary);
+    expect(getPromptPasteRecovery(ordinary)).toBeUndefined();
+  });
+
+  it("classifies only the exact issued reference, including quoted Windows spelling", () => {
+    const quoted = String.raw`@"C:\tmp\pasted-texts\paste-issued-exact.txt"`;
+    const attachment = { inserted: quoted + " ", original: "issued" };
+    clearPromptHistory();
+    recordPrompt(`read ${quoted}`, { [quoted]: attachment });
+    expect(extractPasteMentions(`read ${quoted}`)).toEqual([quoted]);
+    expect(getPromptPasteRecovery(`read ${quoted}`)).toEqual({ [quoted]: attachment });
+    expect(getPromptPasteRecovery(`read ${quoted} later`)).toBeUndefined();
+  });
+
+  it("requires the whole issued path and returns just the spelling in the prompt", () => {
+    const file = "paste-e72d8f7e-031f-4304-bdaf-30673600be14.txt";
+    const mention = "@C:/Data/pasted-texts/" + file;
+    recordPrompt(mention, { [mention]: { inserted: mention, original: "clipboard" } });
+    deletePrompt(mention);
+    const backslashes = mention.replaceAll("/", "\\");
+    const quoted = '@"' + backslashes.slice(1) + '"';
+    for (const token of [mention, backslashes, quoted]) {
+      expect(extractPasteMentions("Read " + token)).toEqual([token]);
+    }
+    for (const ordinary of [mention + ".bak", mention + "/child", "@/project/pasted-texts/" + file, "@C:/Data/" + file]) {
+      expect(extractPasteMentions(ordinary)).toEqual([]);
+    }
+    expect(getPromptPasteRecovery(mention)).toBeUndefined();
+  });
+
+  it("remembers an issued identity after reload without persisting its clipboard bytes", async () => {
+    const mention = '@"C:/Data Dir/pasted-texts/paste-d32a6328-b232-4416-b475-b8557d874c4b.txt"';
+    const original = "private clipboard text 😀";
+    recordPrompt(mention, { [mention]: { inserted: mention + " ", original } });
+    deletePrompt(mention);
+    expect(JSON.stringify(localStorage)).not.toContain(original);
+    vi.resetModules();
+    const reloaded = await import("./prompt-history");
+    expect(reloaded.getPromptPasteRecovery(mention)).toBeUndefined();
+    expect(reloaded.extractPasteMentions(mention)).toEqual([mention]);
+    expect(reloaded.extractPasteMentions(mention.replace("Data Dir", "Project"))).toEqual([]);
   });
 });

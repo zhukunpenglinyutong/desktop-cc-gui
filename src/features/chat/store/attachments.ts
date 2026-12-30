@@ -133,12 +133,32 @@ export type ComposerAttachmentMove =
 export interface ComposerAttachmentMoves {
   seq: number;
   log: ComposerAttachmentMove[];
+  /** Live text reservations follow key moves even when a batch exceeds the
+   * image upload log. A reused key or a copied marker cannot claim a save. */
+  pendingPastes?: ReadonlyMap<string, { key: string; id: symbol }>;
 }
 
 export const NO_ATTACHMENT_MOVES: ComposerAttachmentMoves = { seq: 0, log: [] };
 
 /** A picker can stay open longer than the log. Never guess across a gap. */
 const ATTACHMENT_MOVE_LOG_LIMIT = 32;
+
+/** Only live operations need an owner. Keep the common no-paste path allocation-free. */
+export function updatePasteOwners(
+  moves: ComposerAttachmentMoves,
+  nextKey: (key: string, pending: string) => string | null,
+): ComposerAttachmentMoves {
+  if (!moves.pendingPastes) return moves;
+  let updated;
+  for (const [pending, owner] of moves.pendingPastes) {
+    const key = nextKey(owner.key, pending);
+    if (key === owner.key) continue;
+    updated ??= new Map(moves.pendingPastes);
+    if (key === null) updated.delete(pending);
+    else updated.set(pending, { ...owner, key });
+  }
+  return updated ? { ...moves, pendingPastes: updated.size ? updated : undefined } : moves;
+}
 
 /** Append fromKey → toKey to the move log (a same-key move is no move).
  *  Tolerates a missing log like moveComposerAttachments tolerates a missing
@@ -152,7 +172,8 @@ export function recordAttachmentMove(
   if (fromKey === toKey) return base;
   const seq = base.seq + 1;
   const log = [...base.log, { from: fromKey, to: toKey, seq }];
-  return { seq, log: log.slice(-ATTACHMENT_MOVE_LOG_LIMIT) };
+  const moved = updatePasteOwners(base, key => key === fromKey ? toKey : key);
+  return { ...moved, seq, log: log.slice(-ATTACHMENT_MOVE_LOG_LIMIT) };
 }
 
 /** Where an upload that started under `key` at move `since` must land:
@@ -223,12 +244,14 @@ export function dropComposerState(
   workspace?: string,
 ): ComposerAttachmentState {
   const removed = new Set(keys);
-  const base = s.composerAttachmentMoves;
+  const base = updatePasteOwners(s.composerAttachmentMoves, key =>
+    removed.has(key) || (workspace !== undefined && parseDraftSessionKey(key)?.workspacePath === workspace)
+      ? null : key);
   const seq = base.seq + 1;
   return {
     composerAttachments: withoutComposerAttachments(s.composerAttachments, removed),
     composerAttachmentMoves: removed.size || workspace !== undefined
-      ? { seq, log: [...base.log, { removed, workspace, seq }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
+      ? { ...base, seq, log: [...base.log, { removed, workspace, seq }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
       : base,
   };
 }

@@ -157,7 +157,10 @@ function handleKeyDown(event: ReactKeyboardEvent<HTMLDivElement>, props: Editabl
   if (event.key === "Tab" && completionSuffix) {
     event.preventDefault();
     const full = acceptCompletion();
-    if (full !== null) setEditableText(full);
+    if (full !== null) {
+      props.resetHistoryNavigation();
+      setEditableText(full);
+    }
     return;
   }
   // ArrowUp/ArrowDown recall submitted prompts from history.

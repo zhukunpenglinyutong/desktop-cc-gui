@@ -1,7 +1,7 @@
 name: Export and pasted text regressions
 on:
   pull_request:
-    branches: [main, v1.3.1, v1.3.2]
+    branches: [main, v1.3.1, v1.3.2, v1.3.3, v1.3.4]
   push:
     branches: [pr/long-paste-and-markdown-export]
   workflow_dispatch:
@@ -38,6 +38,10 @@ jobs:
           src/features/chat/export-paste-r4.test.ts
           src/features/chat/export-markdown.test.ts
           src/features/chat/export-quick-markdown.test.ts
+          src/features/chat/export-markdown-entries.test.tsx
+          src/features/chat/ExportSessionDialog.test.tsx
+          src/features/chat/pasted-text-draft.test.ts
+          src/lib/transport-send-delivery.test.ts
           src/features/chat/store-messaging.test.ts
           src/features/chat/export-session-markdown.test.ts
           src/features/chat/prompt-history.test.ts
@@ -47,24 +51,33 @@ jobs:
           src/features/chat/store.test.ts
           src/features/chat/grant.test.tsx
           src/features/chat/components/resolve-fork-anchor.test.ts
+          src/features/chat/components/MessageTimeline.fork.test.tsx
+          src/features/chat/components/timeline-agent-badge.test.tsx
+          src/i18n/catalog.test.ts
           src/features/chat/store/engine-events.lifecycle.test.ts
       - run: pnpm build
       - name: Export, freshness and provenance regressions
         working-directory: src-tauri
+        shell: bash
         run: |
-          cargo test --locked --lib markdown_export
-          cargo test --locked --lib -- export_snapshot strict_export remote_export_flushes history::agy::tests::export_ codex_zst_remote
-          cargo test --locked --lib agent_provenance_tests
-          cargo test --locked --lib agent_provenance_uses_claude
-          cargo test --locked --lib agent_provenance_with_image
-          cargo test --locked --lib force_reload_opencode
-          cargo test --locked --lib opencode
-          cargo test --locked --lib live_and_reloaded_bot_turn
-          cargo test --locked --lib pasted_text
-          cargo test --locked --lib history::edit::
-          cargo test --locked --lib settings::atomic::export_tests::export_
-          cargo test --locked --lib settings::atomic::export_tests::new_export_
-          cargo test --locked --lib settings::atomic::export_tests::successful_export
+          filters=(
+            markdown_export export_snapshot strict_export remote_export_flushes codex_zst_remote
+            history::agy::tests::protocol::export_ history::agy::tests::visibility::review_export_
+            history::reader::tests::export:: web::dispatch::tests::export_ web::tests::export_
+            web::tests::chunked_export_ web::tests::send_export_ web::tests::slow_export_
+            agent_provenance_tests agent_provenance_uses_claude agent_provenance_with_image
+            force_reload_opencode opencode live_and_reloaded_bot_turn pasted_text
+            history::edit:: settings::atomic::export_tests::
+          )
+          # libtest succeeds on an empty filter. Check each path before running the union.
+          cases=$(cargo test --locked --lib -- --list | grep ': test$')
+          for filter in "${filters[@]}"; do
+            count=$(grep -Fc "$filter" <<< "$cases" || true)
+            echo "$filter matched $count tests"
+            test "$count" -gt 0
+          done
+          grep -Fxq 'engine::pasted_text::tests::concurrent_writes_stay_inside_the_retention_cap: test' <<< "$cases"
+          cargo test --locked --lib -- "${filters[@]}"
           cargo check --locked --tests --keep-going
           cargo test --locked --test send_path
           cargo test --locked --test ask_live --no-run

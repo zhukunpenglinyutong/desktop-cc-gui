@@ -375,7 +375,15 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   // An open refresh check for this session must not trust its answer now.
   noteSessionActivity(key);
   if (isPlanEvent && state.archivedSessionKeys?.[key]) return;
-  if (!settled) recordFirstTerminal(event, key, state);
+  if (!settled) {
+    recordFirstTerminal(event, key, state);
+    // Only this run's terminal can release a lost-receipt hold. Do so
+    // before onDone/onError decide whether to drain the queue.
+    if ((event.kind === "done" || event.kind === "error") &&
+        state.bySession[key]?.deliveryRunId === event.runId) {
+      patchSession(deps.set, key, { deliveryRunId: undefined, deliveryUncertain: false });
+    }
+  }
   if (!isPlanEvent && !isCardSettlement &&
     (settled || state.bySession[key]?.settledRunIds?.includes(event.runId))) {
     handleTrailingEvent(event, key, deps, state);

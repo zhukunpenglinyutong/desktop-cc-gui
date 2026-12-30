@@ -8,6 +8,11 @@
 
 import { readStoredBool, readStoredJson, writeStored } from "@/lib/storage";
 import type { PastedTextAttachments } from "@/lib/ipc";
+import {
+  isIssuedPastedTextMention,
+  pasteForText,
+  registerIssuedPastedTextMention,
+} from "@/components/application/ai-chat/pasted-text-mention";
 
 const ITEMS_KEY = "ccgui-next.promptHistory";
 const COUNTS_KEY = "ccgui-next.promptHistoryCounts";
@@ -21,7 +26,7 @@ let cachedItems: string[] | null = null;
 let cachedCounts: Record<string, number> | null = null;
 // Recovery payloads stay in memory only: prompt history must never persist the
 // potentially very large clipboard contents in localStorage.
-const PASTE_MENTION_RE = /@(?:"[^"\r\n]*[\\/]pasted-texts[\\/]paste-[^"\r\n]+\.txt"|[^\s"]*[\\/]pasted-texts[\\/]paste-[^\s"]+\.txt)/g;
+const MENTION_TOKEN_RE = /@(?:"[^"\r\n]+"|[^\s"]+)/g;
 const pasteRecovery = new Map<string, PastedTextAttachments>();
 
 function validateItems(value: unknown): string[] | null {
@@ -36,35 +41,35 @@ function validateCounts(value: unknown): Record<string, number> | null {
 }
 
 export function extractPasteMentions(text: string): string[] {
-  PASTE_MENTION_RE.lastIndex = 0;
-  const mentions: string[] = [];
-  for (let match = PASTE_MENTION_RE.exec(text); match; match = PASTE_MENTION_RE.exec(text)) {
-    mentions.push(match[0]);
+  const mentions = new Set<string>();
+  MENTION_TOKEN_RE.lastIndex = 0;
+  for (let match = MENTION_TOKEN_RE.exec(text); match; match = MENTION_TOKEN_RE.exec(text)) {
+    if (isIssuedPastedTextMention(match[0])) mentions.add(match[0]);
   }
-  PASTE_MENTION_RE.lastIndex = 0;
-  return mentions;
+  MENTION_TOKEN_RE.lastIndex = 0;
+  return [...mentions];
 }
 
 function truncatePromptEntry(text: string): string {
   const trimmed = text.trim();
   if (trimmed.length <= MAX_TEXT_LENGTH) return trimmed;
   let limit = MAX_TEXT_LENGTH;
-  PASTE_MENTION_RE.lastIndex = 0;
-  for (let match = PASTE_MENTION_RE.exec(trimmed); match; match = PASTE_MENTION_RE.exec(trimmed)) {
-    const start = match.index;
-    const end = start + match[0].length;
+  for (const mention of extractPasteMentions(trimmed)) {
+    const start = trimmed.indexOf(mention);
+    const end = start + mention.length;
     if (start < limit && end > limit) {
       limit = end;
       break;
     }
   }
-  PASTE_MENTION_RE.lastIndex = 0;
   if (limit < trimmed.length && /[\uD800-\uDBFF]/.test(trimmed[limit - 1])) limit--;
   return trimmed.slice(0, limit).trimEnd();
 }
 
-function createPasteSnapshot(mention: string, attachment: unknown): PastedTextAttachments {
-  return Object.fromEntries([[mention, structuredClone(attachment)]]) as PastedTextAttachments;
+function pasteSnapshot(text: string, attachments: PastedTextAttachments): PastedTextAttachments {
+  return Object.fromEntries(Object.entries(attachments)
+    .filter(([mention]) => text.includes(mention))
+    .map(([mention, paste]) => [mention, pasteForText(text, mention, paste, true)]));
 }
 
 function prunePasteRecovery(items: string[]): void {
@@ -87,32 +92,20 @@ export function getPromptCounts(): Record<string, number> {
 }
 
 export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments): void {
+  // Explicit mappings can also arrive from a queued send. Register before
+  // truncation so the boundary cannot split a known attachment.
+  for (const mention of Object.keys(pastedTexts ?? {})) {
+    if (text.includes(mention)) registerIssuedPastedTextMention(mention);
+  }
   const entry = truncatePromptEntry(text);
   if (!entry) return;
   const items = getPromptHistory();
   const existing = items.indexOf(entry);
   if (existing !== -1) items.splice(existing, 1);
   items.push(entry);
-  const entryMentions = new Set(extractPasteMentions(entry));
-  if (entryMentions.size > 0) {
-    const recoveredForEntry = {} as PastedTextAttachments;
-    let hasAttachment = false;
-    for (const mention of entryMentions) {
-      const attachment =
-        pastedTexts && Object.prototype.hasOwnProperty.call(pastedTexts, mention)
-          ? pastedTexts[mention]
-          : undefined;
-      if (attachment !== undefined) {
-        Object.assign(recoveredForEntry, createPasteSnapshot(mention, attachment));
-        hasAttachment = true;
-      }
-    }
-    if (hasAttachment) {
-      pasteRecovery.set(entry, recoveredForEntry);
-    } else {
-      pasteRecovery.delete(entry);
-    }
-  }
+  const snapshot = pastedTexts && pasteSnapshot(entry, pastedTexts);
+  if (snapshot && Object.keys(snapshot).length) pasteRecovery.set(entry, snapshot);
+  else pasteRecovery.delete(entry);
   while (items.length > MAX_ITEMS) {
     items.shift();
   }
@@ -128,8 +121,9 @@ export function recordPrompt(text: string, pastedTexts?: PastedTextAttachments):
 export function getPromptPasteRecovery(text: string): PastedTextAttachments | undefined {
   const entry = truncatePromptEntry(text);
   const snapshot = pasteRecovery.get(entry);
-  return snapshot ? structuredClone(snapshot) : undefined;
+  return snapshot ? pasteSnapshot(entry, snapshot) : undefined;
 }
+
 /** Remove one entry (and its usage count). */
 export function deletePrompt(text: string): void {
   const items = getPromptHistory();

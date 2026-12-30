@@ -9,6 +9,7 @@ import { useComposerActions } from "@/features/chat/components/use-composer-acti
 import { NO_ATTACHMENT_MOVES, dropComposerState, moveComposerState } from "@/features/chat/store/attachments";
 import { canAttachPastedText } from "@/features/chat/store/permissions";
 import { EMPTY_SESSION } from "@/features/chat/store/stream";
+import { clearPromptHistory, getPromptHistory, recordPrompt } from "@/features/chat/prompt-history";
 import { Composer, type ComposerInputHandle } from "./ai-chat-composer";
 import { extractText, getCaretOffset, setCaretOffset } from "./file-tags";
 import { hasPendingPastedText, pastedTextMention } from "./pasted-text-mention";
@@ -22,6 +23,12 @@ const mention = '@"C:/Data Dir/pasted-texts/paste-id.txt"';
 const original = "你好😀\r\n<div>$&</div>\n".repeat(500);
 const plain = original.replace(/\r\n/g, "\n");
 const onSubmit = vi.fn();
+const tab = { engine: "claude", sessionId: "target", workspacePath: "C:/ws" };
+const claude = {
+  id: "claude", enabled: true, available: true, supportsImages: true,
+  permissions: ["auto", "bypass"], pastedTextFilePermissions: ["bypass"],
+};
+const workspace = { id: "ws", path: tab.workspacePath, name: "ws", lastOpenedAt: null, sortOrder: null, groupId: null };
 
 function DraftComposer({ draftKey, enabled = true, allowPastedTextFiles }: {
   draftKey: string;
@@ -34,6 +41,7 @@ function DraftComposer({ draftKey, enabled = true, allowPastedTextFiles }: {
     value={draft}
     onValueChange={(value) => setDraft(draftKey, value)}
     onSubmit={onSubmit}
+    sessionIdentity={draftKey}
     pastedTextDraftKey={enabled ? draftKey : undefined}
     allowPastedTextFiles={allowPastedTextFiles}
   />;
@@ -77,7 +85,11 @@ function undoButton() {
 }
 
 beforeEach(() => {
-  useChatStore.setState({ drafts: {}, composerAttachments: {}, composerAttachmentMoves: NO_ATTACHMENT_MOVES });
+  clearPromptHistory();
+  useChatStore.setState({
+    drafts: {}, composerAttachments: {}, composerAttachmentMoves: NO_ATTACHMENT_MOVES,
+    active: tab, openTabs: [tab], engines: [claude], permission: "bypass", workspaces: [workspace],
+  });
   onSubmit.mockClear();
   vi.spyOn(ipc, "savePastedText").mockResolvedValue(path);
   container = document.createElement("div");
@@ -151,6 +163,37 @@ it("pastes plain text normally without an active local draft", async () => {
   expect(extractText(editable)).toBe(plain);
 });
 
+it.each([
+  ["disabled Claude in bypass mode", { engines: [{ ...claude, enabled: false }] }],
+  ["off-host workspace", { workspaces: [{ ...workspace, remote: true }] }],
+  ["removed workspace", { workspaces: [] }],
+  ["changed permission", { permission: "auto" as const }],
+  ["withdrawn file capability", { engines: [{ ...claude, pastedTextFilePermissions: [] }] }],
+])("checks live eligibility before I/O after a change to %s", async (_, change) => {
+  await render(key, true, true);
+  const unsubscribe = useChatStore.subscribe((state, previous) => {
+    if (state.drafts !== previous.drafts && hasPendingPastedText(state.drafts[key] ?? "")) {
+      useChatStore.setState(change);
+    }
+  });
+  try {
+    await paste(original);
+  } finally {
+    unsubscribe();
+  }
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe(plain);
+  expect(useChatStore.getState().drafts[key]).toBe(plain);
+  expect(undoButton()).toBeUndefined();
+});
+
+it("keeps an explicitly disabled paste inline", async () => {
+  await render(key, true, false);
+  await paste(original);
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+  expect(extractText(editable)).toBe(plain);
+});
+
 it("keeps a local agy paste inline with default permissions and no directory grant", async () => {
   const active = { engine: "agy", sessionId: "target", workspacePath: "C:/ws" };
   const engine = { id: "agy", available: true, enabled: true, supportsImages: true, permissions: ["auto", "plan", "bypass"], pastedTextFilePermissions: [] };
@@ -159,6 +202,83 @@ it("keeps a local agy paste inline with default permissions and no directory gra
   await paste(original);
   expect(ipc.savePastedText).not.toHaveBeenCalled();
   expect(extractText(editable)).toBe(plain);
+  expect(undoButton()).toBeUndefined();
+});
+
+it.each(["ArrowUp", "Tab"])("recalls local history via %s as literal text before remote edits", async (trigger) => {
+  const historyMention = "@/home/user/pasted-texts/paste-remote-recall.txt";
+  recordPrompt(`Read @/work/notes.md ${historyMention}`, {
+    [historyMention]: { inserted: historyMention + " ", original },
+  });
+  await render(key, false);
+  if (trigger === "Tab") {
+    vi.useFakeTimers();
+    try {
+      await act(async () => useChatStore.getState().setDraft(key, "Read"));
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(editable.dataset.completionSuffix).toBe(" @/work/notes.md " + historyMention);
+    } finally {
+      vi.useRealTimers();
+    }
+  }
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", {
+    key: trigger, bubbles: true, cancelable: true,
+  })));
+  expect(extractText(editable)).toBe("Read @/work/notes.md " + plain);
+  await act(async () => {
+    editable.append(" again");
+    editable.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  });
+  expect(useChatStore.getState().drafts[key]).toBe("Read @/work/notes.md " + plain + " again");
+  expect(editable.querySelectorAll("[data-mention]")).toHaveLength(1);
+  expect(useChatStore.getState().composerAttachments[key]).toBeUndefined();
+  expect(ipc.savePastedText).not.toHaveBeenCalled();
+});
+
+it("keeps A's paste and Undo when B recalls history and A receives ArrowDown", async () => {
+  recordPrompt("history");
+  await render();
+  await paste(original);
+  await render(siblingKey);
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+  expect(extractText(editable)).toBe("history");
+  await render(key);
+  const down = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+  await act(async () => editable.dispatchEvent(down));
+  expect(down.defaultPrevented).toBe(false);
+  expect(useChatStore.getState().composerAttachments[key].pastedTexts?.[mention].original).toBe(original);
+  await act(async () => undoButton()!.click());
+  expect(extractText(editable)).toBe(plain);
+});
+
+it("leaves a focused sibling's noncollapsed selection intact during background completion", async () => {
+  const writing = Promise.withResolvers<string>();
+  vi.mocked(ipc.savePastedText).mockReturnValueOnce(writing.promise);
+  useChatStore.getState().setDraft(siblingKey, "Other draft");
+  await act(async () => root.render(
+    <HashRouter><DraftComposer draftKey={key} /><DraftComposer draftKey={siblingKey} /></HashRouter>,
+  ));
+  const fields = container.querySelectorAll<HTMLDivElement>(".composer-editable");
+  editable = fields[0];
+  await paste(original);
+  editable = fields[1];
+  select(1, 5);
+  await act(async () => writing.resolve(path));
+  expect(extractText(fields[0])).toBe(mention + " ");
+  expect(document.activeElement).toBe(fields[1]);
+  expect(window.getSelection()?.toString()).toBe("ther");
+  expect(window.getSelection()?.anchorNode).toBe(fields[1].firstChild);
+});
+
+it("does not restore a deleted chip on a late save", async () => {
+  const writing = Promise.withResolvers<string>();
+  vi.mocked(ipc.savePastedText).mockReturnValueOnce(writing.promise);
+  await render();
+  await paste(original);
+  await act(async () => editable.querySelector<HTMLElement>(".composer-file-tag-close")!.click());
+  expect(useChatStore.getState().composerAttachmentMoves.pendingPastes).toBeUndefined();
+  await act(async () => writing.resolve(path));
+  expect(extractText(editable)).toBe("");
   expect(undoButton()).toBeUndefined();
 });
 
@@ -246,6 +366,26 @@ it("keeps two pastes in clipboard order when the saves finish out of order", asy
   await act(async () => first.resolve("C:\\paste-1.txt"));
   expect(extractText(editable)).toBe("@C:/paste-1.txt @C:/paste-2.txt ");
   expect(container.querySelectorAll('[role="status"]')).toHaveLength(2);
+  await act(async () => undoButton()!.click());
+  await act(async () => undoButton()!.click());
+  expect(extractText(editable)).toBe(plain + plain + "second");
+  expect(useChatStore.getState().composerAttachmentMoves.pendingPastes).toBeUndefined();
+});
+
+it("does not accept a previous tab's completion while the new prefix is debouncing", async () => {
+  recordPrompt("Read this");
+  useChatStore.setState({ drafts: { [key]: "Read", [siblingKey]: "Other" } });
+  vi.useFakeTimers();
+  try {
+    await render(key, false);
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(editable.dataset.completionSuffix).toBe(" this");
+    await render(siblingKey, false);
+    await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+    expect(extractText(editable)).toBe("Other");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("waits for a new IME composition to commit before replacing its neighboring chip", async () => {
@@ -318,7 +458,7 @@ it("carries the original paste from its draft through a queued send", async () =
   });
 });
 
-it.each(["ArrowUp", "Tab"])("keeps the original long paste after %s recall and editing surrounding text", async (key) => {
+it.each(["ArrowUp", "Tab", "Undo"])("keeps the original long paste through %s history and edits", async (key) => {
   const active: ActiveSession = { engine: "claude", sessionId: "tab-recall", workspacePath: "C:/ws" };
   const draftKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
   const prefix = "Read this ";
@@ -343,9 +483,10 @@ it.each(["ArrowUp", "Tab"])("keeps the original long paste after %s recall and e
 
   await act(async () => root.render(<HashRouter><QueuingComposer /></HashRouter>));
   editable = container.querySelector(".composer-editable")!;
-  if (key === "Tab") {
-    await act(async () => useChatStore.getState().setDraft(draftKey, prefix));
-    select(prefix.length, prefix.length);
+  if (key !== "ArrowUp") {
+    const start = key === "Undo" ? "abc" : prefix;
+    await act(async () => useChatStore.getState().setDraft(draftKey, start));
+    select(start.length, start.length);
   }
   await paste(original);
   await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
@@ -364,9 +505,18 @@ it.each(["ArrowUp", "Tab"])("keeps the original long paste after %s recall and e
       vi.useRealTimers();
     }
   }
-  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
+  await act(async () => editable.dispatchEvent(new KeyboardEvent("keydown", {
+    key: key === "Undo" ? "ArrowUp" : key, bubbles: true, cancelable: true,
+  })));
   expect(useChatStore.getState().drafts[draftKey]).toContain(mention);
   expect(useChatStore.getState().composerAttachments[draftKey]?.pastedTexts?.[mention]?.original).toBe(original);
+  if (key === "Undo") {
+    expect(getPromptHistory().at(-1)).toBe("abc " + mention);
+    await act(async () => undoButton()!.click());
+    expect(extractText(editable)).toBe("abc" + plain);
+    expect(useChatStore.getState().drafts[draftKey]).toBe("abc" + plain);
+    return;
+  }
 
   await act(async () => {
     editable.append(" again");

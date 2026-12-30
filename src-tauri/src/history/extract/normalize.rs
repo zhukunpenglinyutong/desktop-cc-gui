@@ -1,20 +1,64 @@
-use super::{HashSet, LineRow, Value, COMPACT_SUMMARY_ROLE};
+use super::{AgentBadge, HashSet, LineRow, Value, COMPACT_SUMMARY_ROLE};
 use sha2::{Digest, Sha256};
 
 const INTERNAL_PROMPT_MARKERS: [&str; 2] = [
     "\n\n[CCGUI internal system-tail]\n",
     "\n\n[CCGUI internal request-tail]\n",
 ];
+const INTERNAL_PROMPT_MARKERS_CRLF: [&str; 2] = [
+    "\r\n\r\n[CCGUI internal system-tail]\r\n",
+    "\r\n\r\n[CCGUI internal request-tail]\r\n",
+];
 
 /// agy records the full effective prompt (internal tail included) in its own
 /// history, so its user turns strip through the same helper every other
 /// engine's user rows already pass through.
 pub(in crate::history) fn strip_internal_prompt_tail(text: &str) -> &str {
-    INTERNAL_PROMPT_MARKERS
-        .iter()
-        .filter_map(|marker| text.find(marker))
-        .min()
-        .map_or(text, |index| &text[..index])
+    if !text.contains("[CCGUI internal ") {
+        return text;
+    }
+    // effective_prompt appends two line breaks, a complete marker line and
+    // a nonempty contribution. Ignore example lines inside Markdown fences.
+    let mut fence: Option<(u8, usize)> = None;
+    let mut offset: usize = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        let trimmed = body.trim_start_matches(' ');
+        if let Some(byte @ (b'`' | b'~')) = trimmed.bytes().next() {
+            let width = trimmed.bytes().take_while(|b| *b == byte).count();
+            if width >= 3 {
+                match fence {
+                    Some((ch, min))
+                        if ch == byte && width >= min && trimmed[width..].trim().is_empty() =>
+                    {
+                        fence = None
+                    }
+                    None if byte != b'`' || !trimmed[width..].contains('`') => {
+                        fence = Some((byte, width))
+                    }
+                    _ => {}
+                }
+            }
+        } else if fence.is_none() && body.starts_with("[CCGUI internal ") {
+            for marker in INTERNAL_PROMPT_MARKERS
+                .iter()
+                .chain(&INTERNAL_PROMPT_MARKERS_CRLF)
+            {
+                let prefix = marker.find('[').unwrap();
+                if let Some(index) = offset.checked_sub(prefix) {
+                    if text
+                        .get(index..)
+                        .and_then(|suffix| suffix.strip_prefix(marker))
+                        .is_some_and(|rest| !rest.trim().is_empty())
+                    {
+                        return &text[..index];
+                    }
+                }
+            }
+        }
+        offset += line.len();
+    }
+    text
 }
 
 fn valid_internal_nonce(nonce: &str) -> bool {
@@ -135,6 +179,16 @@ pub(in crate::history) fn strip_recorded_internal_frames(
 /// Agent provenance is the exact host-sent prompt, not a generated-looking marker.
 /// Old transcripts without a recorded identity are preserved, including templates.
 pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>) -> String {
+    strip_recorded_agent_prompt_with_badge(text, accepted).0
+}
+
+pub(in crate::history) fn strip_recorded_agent_prompt_with_badge(
+    text: &str,
+    accepted: &HashSet<String>,
+) -> (String, Option<AgentBadge>) {
+    if accepted.is_empty() || !text.contains("<!-- ccgui:agent-end:") {
+        return (text.to_owned(), None);
+    }
     let normalized = normalize_text_line_endings(text);
     if let Some(stripped) = verified_agent_prompt_prefix(&normalized, accepted) {
         return stripped;
@@ -154,10 +208,13 @@ pub(crate) fn strip_recorded_agent_prompt(text: &str, accepted: &HashSet<String>
             }
         }
     }
-    text.to_string()
+    (text.to_string(), None)
 }
 
-fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> Option<String> {
+fn verified_agent_prompt_prefix(
+    candidate: &str,
+    accepted: &HashSet<String>,
+) -> Option<(String, Option<AgentBadge>)> {
     // A pasted body or the bot itself can quote an internal marker. Only an
     // actual suffix following the complete frame may be omitted from the hash.
     let candidate = if let Some((_, footer)) = candidate.rsplit_once("\n<!-- ccgui:agent-end:") {
@@ -189,7 +246,35 @@ fn verified_agent_prompt_prefix(candidate: &str, accepted: &HashSet<String>) -> 
     if body[start..].encode_utf16().count() != length {
         return None;
     }
-    Some(body[..start].to_string())
+    let block = &body[start + prefix.len()..];
+    let badge = parse_agent_badge(block);
+    Some((body[..start].to_string(), badge))
+}
+
+fn parse_agent_badge(block: &str) -> Option<AgentBadge> {
+    // Read only the header slots emitted by buildBotBlock. Never search
+    // the instructions for a line that happens to look like metadata.
+    let mut fields = block
+        .strip_prefix("## Agent Role and Instructions\n\n")?
+        .split("\n\n");
+    let field = |line: &str, prefix: &str| {
+        line.strip_prefix(prefix)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\n'))
+            .map(str::to_owned)
+    };
+    let name = field(fields.next()?, "Agent Name:")?;
+    let icon = fields.next().unwrap_or_default();
+    let (icon, bot_id) = if icon.starts_with("Agent Icon:") {
+        (field(icon, "Agent Icon:"), fields.next())
+    } else {
+        (None, Some(icon))
+    };
+    Some(AgentBadge {
+        name,
+        icon,
+        bot_id: bot_id.and_then(|value| field(value, "Bot Id:")),
+    })
 }
 
 /// agy records `safe_prompt_arg` output verbatim: a single leading space is
@@ -431,12 +516,23 @@ pub(super) fn normalize_extracted_row(
     if row.role != "user" {
         return Some(row);
     }
-    row.text = strip_recorded_agent_prompt(&row.text, accepted_internal_frames);
+    if !accepted_internal_frames.is_empty() && row.text.contains("<!-- ccgui:agent-end:") {
+        let (text, badge) =
+            strip_recorded_agent_prompt_with_badge(&row.text, accepted_internal_frames);
+        row.text = text;
+        row.agent_badge = badge;
+    }
     let visible = strip_internal_prompt_tail(&row.text);
     let text = crate::history::clean_user_turn(visible);
     if crate::history::is_injected_user_context(&text) {
         return None;
     }
-    row.text = text;
+    // The context classifier trims for comparison. Preserve ordinary prose
+    // byte-for-byte, including indented code, blank lines and CRLF.
+    if visible.trim() == text {
+        row.text.truncate(visible.len());
+    } else {
+        row.text = text;
+    }
     row.has_content().then_some(row)
 }

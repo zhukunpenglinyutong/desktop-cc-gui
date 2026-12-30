@@ -206,6 +206,55 @@ describe("Markdown conversation", () => {
     expect(output).toContain("2026-01-02T16:00:00.000Z");
     expect(output).not.toMatch(/base64|SecretPayload|aFileRef/);
   });
+
+  it("honors an explicit zero image count over a legacy image array", () => {
+    const turn = markdownTurn(row("user", "Question", {
+      imageCount: 0,
+      images: ["data:image/png;base64,test-placeholder"],
+    }))!;
+    expect(turn.imageCount).toBe(0);
+    expect(formatConversationMarkdown(session, [turn], labels)).not.toContain("image attachments");
+  });
+
+  it("exports count-only rows and a verified badge without private instructions", () => {
+    const block = buildBotBlock({ name: "Reviewer", botId: "bot-placeholder", body: "private instructions" });
+    const turn = markdownTurn(row("user", "Question" + block, {
+      agentBadge: { name: "Reviewer", icon: "🧪", botId: "bot-placeholder" },
+      imageCount: 2,
+    }))!;
+    const output = formatConversationMarkdown(session, [turn], labels);
+    expect(turn).toMatchObject({ agentName: "Reviewer", imageCount: 2, text: "Question" });
+    expect(output).toContain("## User · *@Reviewer*");
+    expect(output).toContain("_2 image attachments_");
+    expect(output).not.toContain("private instructions");
+    expect(output).not.toContain("bot-placeholder");
+  });
+
+  it("keeps assistant count-only turns visible", () => {
+    const turn = markdownTurn(row("assistant", "", { imageCount: 1 }))!;
+    expect(formatConversationMarkdown(session, [turn], labels)).toContain("_1 image attachments_");
+  });
+
+  it("removes a live host frame and automatic title without touching a quoted template", () => {
+    const example = "~~~md" + buildBotBlock({ name: "Sample", body: "example" }) + "\n~~~\n\nAfter";
+    const frame = buildBotBlock({ name: "Reviewer", body: "private instructions" });
+    const turn = markdownTurn(row("user", example + frame, { hostAppendedBot: true }))!;
+    const output = formatConversationMarkdown({
+      ...session, customTitle: null, title: ("Question" + frame).replace(/\s+/g, " "),
+    }, [turn], labels);
+    expect(output).toContain("# Question\n");
+    expect(output).toContain(example);
+    expect(output).not.toContain("private instructions");
+  });
+
+  it("preserves literal JSON and indentation without including local attachment paths", () => {
+    const text = '    {"type":"user","text":"[CCGUI internal system-tail]"}';
+    const turn = markdownTurn(row("user", text, { images: ["C:/private/pic.png"] }))!;
+    const output = formatConversationMarkdown(session, [turn], labels);
+    expect(output).toContain(text);
+    expect(output).toContain("_1 image attachments_");
+    expect(output).not.toContain("C:/private");
+  });
 });
 
 describe("Markdown filename", () => {

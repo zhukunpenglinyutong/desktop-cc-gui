@@ -657,3 +657,60 @@ fn remote_codex_markdown_export_validates_and_expands_the_requested_rollout() {
         );
     }
 }
+
+#[test]
+fn selected_codex_id_is_checked_through_the_last_decoded_header() {
+    use base64::Engine as _;
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    for compressed in [false, true] {
+        let id = if compressed { "A-zstd" } else { "A" };
+        let path = scratch
+            .0
+            .join(if compressed { "a.jsonl.zst" } else { "a.jsonl" });
+        let encode = |data: &[u8]| {
+            if compressed {
+                zstd_rollout(data)
+            } else {
+                data.to_vec()
+            }
+        };
+        let good = codex_rollout(id, CODEX_USER_RECORD);
+        let wrong = codex_rollout("B", CODEX_USER_RECORD);
+        std::fs::write(&path, encode(&good)).unwrap();
+        register_history_source(&db, "codex", id, &path);
+        let read = || local_markdown_snapshot(&db, "codex", id);
+        assert_eq!(
+            page_from_cached(&read().unwrap(), None, None).messages[0].text,
+            "hello"
+        );
+        for bytes in [
+            CODEX_USER_RECORD.to_owned(),
+            format!(
+                "{}\n{CODEX_USER_RECORD}",
+                r#"{"type":"session_meta","payload":{}}"#
+            ),
+        ] {
+            std::fs::write(&path, encode(bytes.as_bytes())).unwrap();
+            assert_eq!(
+                page_from_cached(&read().unwrap(), None, None)
+                    .messages
+                    .len(),
+                1
+            );
+        }
+        let conflict = [good.as_slice(), b"\n", wrong.as_slice()].concat();
+        for data in [&wrong, &conflict] {
+            std::fs::write(&path, encode(data)).unwrap();
+            assert!(read().err().unwrap().contains("export_source_mismatch"));
+        }
+        let raw = base64::engine::general_purpose::STANDARD.encode(encode(&conflict));
+        let decoded = remote_export_bytes("codex", id, compressed, raw).unwrap();
+        assert!(
+            markdown_snapshot_from_source("codex", Some(id), &HashSet::new(), &decoded)
+                .err()
+                .unwrap()
+                .contains("export_source_mismatch")
+        );
+    }
+}

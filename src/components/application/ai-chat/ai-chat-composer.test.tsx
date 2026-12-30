@@ -266,6 +266,53 @@ describe("Composer 中文编辑与历史召回", () => {
   });
 });
 
+describe("Composer 会话身份导航", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    clearPromptHistory();
+    recordPrompt("共享历史");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    clearPromptHistory();
+  });
+
+  async function show(identity: string, value: string) {
+    await act(async () => root.render(
+      <HashRouter><Composer value={value} sessionIdentity={identity} /></HashRouter>,
+    ));
+    return container.querySelector<HTMLElement>(".composer-editable")!;
+  }
+
+  it("retains the saved pre-navigation draft across a controlled input echo", async () => {
+    const field = await show("A", " ");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    await show("A", "共享历史");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    expect(extractText(field)).toBe(" ");
+  });
+
+  it("resets the saved draft and cursor across equal remote drafts and rapid A/B/A switches", async () => {
+    const field = await show("A", "");
+    await act(async () => field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    expect(extractText(field)).toBe("共享历史");
+    await show("A", "共享历史");
+    await show("B", "共享历史");
+    await show("A", "共享历史");
+    const event = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+    await act(async () => field.dispatchEvent(event));
+    expect(event.defaultPrevented).toBe(false);
+    expect(extractText(field)).toBe("共享历史");
+  });
+});
+
 describe("long paste prompt history recovery", () => {
   afterEach(() => clearPromptHistory());
 

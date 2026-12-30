@@ -108,11 +108,17 @@ describe("resolveForkAnchors", () => {
       { ...msg(3, "user", "Question" + block), forkText: "Question" },
       msg(4, "assistant", "Second answer"),
     ];
-    const reload = live.map((row) => row.role === "user" ? msg(row.seq, row.role, "Question") : { ...row });
+    const reload = live.map((row) => row.role === "user" ? {
+      ...msg(row.seq, row.role, "Question"),
+      agentBadge: { name: "Bot", icon: "🔍", botId: "removed" },
+    } : { ...row });
+    const fork = reload.map(row => ({ ...row }));
     for (const index of [0, 1, 2, 3]) {
       const before = resolveForkAnchors(live).get(live[index])!;
       const after = resolveForkAnchors(reload).get(reload[index])!;
       expect(before).toEqual(after);
+      expect(resolveForkAnchors(fork).get(fork[index])).toEqual(after);
+      expect(after).toEqual({ text: "Question", seq: index < 2 ? 1 : 3, tail: index < 2 ? 1 : 0 });
       expect(sha256Hex(before.text)).toBe(sha256Hex(after.text));
     }
     expect(resolveForkAnchors(live).get(live[1])?.tail).toBe(1);

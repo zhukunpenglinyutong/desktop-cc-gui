@@ -54,8 +54,8 @@ import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { EMPTY_ATTACHMENTS } from "@/features/chat/store/attachments";
 import { getPromptPasteRecovery } from "@/features/chat/prompt-history";
-import { caretAfterPasteEdit, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
-import { hasPendingPastedText, plainPastedText } from "./pasted-text-mention";
+import { caretAfterPasteEdit, restorePastedText, savePastedTextForDraft } from "@/features/chat/pasted-text-draft";
+import { hasPendingPastedText } from "./pasted-text-mention";
 import { listenSettingsChanged } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { ASSUMED_CONTEXT_WINDOW } from "@/features/chat/usage";
@@ -130,6 +130,8 @@ export interface ComposerProps {
   workspacePath?: string;
   /** Identifies the draft in which a long paste should settle. */
   pastedTextDraftKey?: string;
+  /** Stable conversation identity, independent of local attachment eligibility. */
+  sessionIdentity?: string;
   allowPastedTextFiles?: boolean;
   /** Active session's engine. The `/` picker only lists engine-advertised
    *  (`kind: "cli"`) rows for the engine that reported them. */
@@ -171,11 +173,11 @@ function useComposerField(onValueChange: ComposerProps["onValueChange"]) {
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
   // restore) and by history recall / Tab accept below.
-  const replaceEditableText = useCallback((text: string, caret = text.length) => {
+  const replaceEditableText = useCallback((text: string, caret: number | null = text.length) => {
     const el = editableRef.current;
     if (!el) return;
     el.innerHTML = sanitizeEditableHtml(htmlFromText(text));
-    setCaretOffset(el, caret);
+    if (caret !== null) setCaretOffset(el, caret);
   }, []);
 
   // Replace the field's content and emit upward (history recall, Tab accept).
@@ -216,7 +218,13 @@ function useTagRemoval(field: ComposerField, isCollapsed: boolean) {
   }, [editableRef, emitChange, isCollapsed]);
 }
 
-function useDraftHistory(field: ComposerField, value: string | undefined, isCollapsed: boolean, pastedTextDraftKey?: string) {
+function useDraftHistory(
+  field: ComposerField,
+  value: string | undefined,
+  isCollapsed: boolean,
+  pastedTextDraftKey?: string,
+  sessionIdentity?: string,
+) {
   const {
     editableRef, isComposing, isComposingRef, setIsComposing,
     setEditableText, replaceEditableText, lastEmittedRef,
@@ -230,24 +238,27 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   // edits around the chip keep the original text attached.
   const recallEditableText = useCallback(
     (text: string) => {
-      if (pastedTextDraftKey) {
-        const recovered = getPromptPasteRecovery(text);
-        if (recovered) {
-          useChatStore.setState((state) => {
-            const current = state.composerAttachments[pastedTextDraftKey] ?? EMPTY_ATTACHMENTS;
-            return {
-              composerAttachments: {
-                ...state.composerAttachments,
-                [pastedTextDraftKey]: {
-                  ...current,
-                  pastedTexts: { ...current.pastedTexts, ...recovered },
-                },
+      let editableText = text;
+      const recovered = getPromptPasteRecovery(text);
+      if (recovered && pastedTextDraftKey) {
+        useChatStore.setState((state) => {
+          const current = state.composerAttachments[pastedTextDraftKey] ?? EMPTY_ATTACHMENTS;
+          return {
+            composerAttachments: {
+              ...state.composerAttachments,
+              [pastedTextDraftKey]: {
+                ...current,
+                pastedTexts: { ...current.pastedTexts, ...recovered },
               },
-            };
-          });
+            },
+          };
+        });
+      } else if (recovered) {
+        for (const [mention, paste] of Object.entries(recovered)) {
+          editableText = restorePastedText(editableText, mention, paste);
         }
       }
-      setEditableText(text);
+      setEditableText(editableText);
     },
     [pastedTextDraftKey, setEditableText],
   );
@@ -261,7 +272,8 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
 
   // Own echoes already live in the editable DOM. Collapse unmounts it, so
   // expansion must rebuild even an unchanged draft, including its file tags.
-  const previousDraftKey = useRef(pastedTextDraftKey);
+  const identity = sessionIdentity ?? pastedTextDraftKey ?? "";
+  const previousIdentity = useRef(identity);
   const previousEditable = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
     if (isCollapsed) {
@@ -269,22 +281,31 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
       isComposingRef.current = false;
       setIsComposing(false);
       resetHistoryNavigation();
+      previousIdentity.current = identity;
       return;
     }
-    const sameDraft = previousDraftKey.current === pastedTextDraftKey;
-    previousDraftKey.current = pastedTextDraftKey;
+    const sameDraft = previousIdentity.current === identity;
+    previousIdentity.current = identity;
+    if (!sameDraft) {
+      isComposingRef.current = false;
+      setIsComposing(false);
+    }
     const el = editableRef.current;
     const remounted = el !== previousEditable.current;
     previousEditable.current = el;
     if (!el) return;
     const v = value ?? "";
     const previous = lastEmittedRef.current;
-    if (v === previous && !remounted) return;
+    if (sameDraft && v === previous && !remounted) return;
     resetHistoryNavigation();
     lastEmittedRef.current = v;
-    const caret = sameDraft && !remounted && hasPendingPastedText(previous) ? getCaretOffset(el) : -1;
-    replaceEditableText(v, caret < 0 ? undefined : caretAfterPasteEdit(previous, v, caret));
-  }, [value, pastedTextDraftKey, isCollapsed, replaceEditableText, editableRef, lastEmittedRef, isComposingRef, setIsComposing, resetHistoryNavigation]);
+    if (sameDraft && !remounted && hasPendingPastedText(previous)) {
+      const caret = getCaretOffset(el, true);
+      replaceEditableText(v, caret < 0 ? null : caretAfterPasteEdit(previous, v, caret));
+    } else {
+      replaceEditableText(v);
+    }
+  }, [value, identity, isCollapsed, replaceEditableText, editableRef, lastEmittedRef, isComposingRef, setIsComposing, resetHistoryNavigation]);
 
   return {
     setEditableText: recallEditableText,
@@ -295,7 +316,7 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   };
 }
 
-function useComposerInput({ pastedTextDraftKey, value, onValueChange, inputRef, workspacePath }: ComposerProps) {
+function useComposerInput({ pastedTextDraftKey, sessionIdentity, value, onValueChange, inputRef, workspacePath }: ComposerProps) {
   const field = useComposerField(onValueChange);
   const { editableRef, isComposingRef, setIsComposing, emitChange, syncTags, lastEmittedRef } = field;
   const resize = useResizableComposer({ editableRef });
@@ -309,7 +330,7 @@ function useComposerInput({ pastedTextDraftKey, value, onValueChange, inputRef, 
     emitChange,
     syncTags,
   });
-  const history = useDraftHistory(field, value, resize.isCollapsed, pastedTextDraftKey);
+  const history = useDraftHistory(field, value, resize.isCollapsed, pastedTextDraftKey, sessionIdentity);
   useTagRemoval(field, resize.isCollapsed);
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
@@ -378,7 +399,8 @@ export function Composer(props: ComposerProps = {}) {
         void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
           // A DOM rebuild during IME would discard the candidate. Let the
           // composition commit first, then replace the chip in that draft.
-          if (isComposingRef.current && mountedPasteDraft.current === pastedTextDraftKey) {
+          const owner = useChatStore.getState().composerAttachmentMoves.pendingPastes?.get(pending);
+          if (isComposingRef.current && owner && mountedPasteDraft.current === owner.key) {
             deferredPasteEdits.current.push(apply);
           } else {
             apply();
@@ -452,10 +474,9 @@ export function Composer(props: ComposerProps = {}) {
                   const el = editableRef.current;
                   if (!el) return;
                   const draft = extractText(el);
-                  const target = draft.includes(paste.inserted) ? paste.inserted : mention;
-                  if (!draft.includes(target)) return;
+                  if (!draft.includes(paste.inserted) && !draft.includes(mention)) return;
                   el.focus();
-                  setEditableText(draft.replace(target, () => plainPastedText(paste.original)));
+                  setEditableText(restorePastedText(draft, mention, paste));
                 }}
               >
                 {t("chat.longPasteUndo")}

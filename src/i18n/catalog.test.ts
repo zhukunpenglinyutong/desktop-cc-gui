@@ -5,6 +5,19 @@ import { en } from "./en";
 import { ko } from "./ko";
 import { zh } from "./zh";
 
+it.each([
+  [zh.chat, "取消", "不会自动重发", "重新附加"],
+  [en.chat, "Cancelling", "won’t be resent automatically", "Reattach"],
+  [ko.chat, "취소", "자동으로 다시 보내지 않습니다", "다시 첨부"],
+] as const)("explains cancellation, uncertain sends and paste recovery in locale %#", (chat, cancel, delivery, retry) => {
+  expect(chat.exportMarkdown.privacy).toContain(cancel);
+  expect(chat.sendDeliveryUnknown).toContain(delivery);
+  expect(chat.longPasteReattach).toContain(retry);
+  expect(chat.exportMarkdownFailed).toContain("{{error}}");
+  expect(chat.exportMarkdownImages).toContain("{{count}}");
+  expect(chat.agentBadge).toContain("{{name}}");
+});
+
 it("materializes each resource group once, including when i18next reads fallback keys", async () => {
   const choose = vi.fn((chinese: string) => chinese);
   const resource = messages(choose);

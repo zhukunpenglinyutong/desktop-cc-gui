@@ -1,9 +1,14 @@
 import { sha256Hex } from "@/lib/sha256";
+import i18n from "@/lib/i18n";
+import { errorText } from "@/lib/errors";
+import { onWebReconnect } from "@/lib/transport";
+import { ipc, type Message, type SendResult } from "@/lib/ipc";
 import { stripAppendedAgentBlock } from "../components/agent-block";
 import { migrateAutoCompactSettings } from "../auto-compact-context";
 import { rememberSelection } from "./selection-persistence";
 import { persistTabs, sessionKey } from "./persistence";
 import {
+  beginRefreshCheck,
   moveSessionFlag,
   migratePendingStream,
   patchSession,
@@ -12,6 +17,8 @@ import {
   recordTerminal,
   runRouting,
   settledRuns,
+  stoppingRuns,
+  touchRun,
   untrackRun,
 } from "./stream";
 import { moveComposerState } from "./attachments";
@@ -23,9 +30,97 @@ import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
-import type { SendResult } from "@/lib/ipc";
-import type { PreparedTurn, RegisteredLaunch } from "./message-send";
+import type { PreparedTurn, RegisteredLaunch, SendContext } from "./message-send";
+import { runLifecycles } from "./engine-lifecycle";
+import { ambiguousEventSource, sessionForHistoryKey } from "./session-utils";
 import { adoptPendingTab, adoptPendingTabs, matchesPendingTab, migrateSessionDraft } from "./session-adoption";
+
+/** History may lag, contain an earlier identical prompt, or be from a
+ * different window. Only extend the same visible reply, never replace the
+ * live transcript wholesale or append an unrelated assistant snapshot. */
+function recoveredReply(messages: Message[], row: Message, history: Message[]): Message[] | undefined {
+  const saved = history.findLast(m => m.role === "user");
+  if (!saved || messages.findLast(m => m.role === "user") !== row) return;
+  const matches = (m: Message) => m.role === "user" && (m.forkText ?? m.text) === (row.forkText ?? row.text);
+  if (!matches(saved) || messages.filter(matches).length !== history.filter(matches).length) return;
+  const tail = messages.slice(messages.indexOf(row) + 1);
+  const reply = history.slice(history.indexOf(saved) + 1);
+  if (!reply.length || reply.some(m => m.role !== "assistant") || tail.length > reply.length) return;
+  if (!tail.every((m, i) => m.role === "assistant" && (i === tail.length - 1
+    ? reply[i].text.startsWith(m.text) : reply[i].text === m.text))) return;
+  const result = [...messages];
+  const last = tail.at(-1);
+  if (last) result[result.length - 1] = { ...last, text: reply[tail.length - 1].text };
+  let seq = last?.seq ?? row.seq;
+  for (const m of reply.slice(tail.length)) result.push({ ...m, seq: ++seq });
+  return result;
+}
+
+/** A lost Web receipt is neither a rejection nor permission to resend.
+ * This watcher owns only the run, never the old tab key or active tab. */
+export function watchMissingReceipt(context: SendContext, runId: string, row?: Message) {
+  const { get, set, events, loadHistoryPage, acceptUserRow } = context;
+  const lifecycle = runLifecycles.get(runId);
+  const key = runRouting.get(runId);
+  if (!key || !lifecycle || !row || !get().bySession[key]?.messages.includes(row)) return;
+  const warning = i18n.t(["chat.sendDeliveryUnknown", "common.webDisconnected"]);
+  if (lifecycle.receivedOutput) acceptUserRow(key, row);
+  patchSession(set, key, { deliveryUncertain: true, deliveryRunId: runId, error: warning });
+
+  lifecycle.stopDeliveryCheck = onWebReconnect(async () => {
+    const owner = runRouting.get(runId);
+    if (!owner || get().bySession[owner]?.deliveryRunId !== runId) return;
+    const check = beginRefreshCheck(owner);
+    const current = () => check.current() && !check.dirty && runRouting.get(runId) === owner &&
+      get().bySession[owner]?.deliveryRunId === runId && !get().archivedSessionKeys[owner] &&
+      !stoppingRuns.has(runId) && !events.interruptingRunTerminals.has(runId);
+    try {
+      // A second disconnect is not evidence of an idle host. Keep the
+      // route for the next open or explicit refresh.
+      const live = await ipc.liveRuns([runId]).catch(() => null);
+      if (!current()) return;
+      if (!live) {
+        patchSession(set, owner, { deliveryUncertain: true, error: warning });
+        return;
+      }
+      if (live.includes(runId)) {
+        touchRun(runId);
+        acceptUserRow(owner, row);
+        patchSession(set, owner, { deliveryUncertain: false, error: null });
+        return;
+      }
+      // A failed history read cannot keep a confirmed idle run alive.
+      const { engine, sessionId, workspace } = lifecycle;
+      const source = sessionForHistoryKey(get(), owner);
+      let history: Message[] | undefined;
+      let historyError: string | undefined;
+      if (sessionId && sessionKey(engine, sessionId, workspace.path) === owner &&
+          !ambiguousEventSource(get(), owner) && !source?.remotePathConflict &&
+          (!get().bySession[owner].historySource?.remote || source?.remote)) {
+        try {
+          history = (await loadHistoryPage(engine, sessionId, workspace.path, 100, null, source, true)).messages;
+        } catch (error) {
+          historyError = i18n.t("chat.sessionRefreshFailed", { error: errorText(error) });
+        }
+      }
+      if (!current()) return;
+      // Flush buffered deltas and retire the route without draining the queue.
+      events.settleOrphanedRuns(set, [[runId, owner]]);
+      const session = get().bySession[owner];
+      if (session?.deliveryRunId !== runId) return;
+      const messages = history && recoveredReply(session.messages, row, history);
+      const confirmed = !!messages || lifecycle.receivedOutput;
+      if (confirmed) acceptUserRow(owner, row);
+      patchSession(set, owner, {
+        ...(messages && { messages }),
+        deliveryRunId: undefined, deliveryUncertain: !confirmed,
+        error: confirmed ? historyError ?? null : warning,
+      });
+    } finally {
+      check.finish();
+    }
+  });
+}
 
 function bindAcknowledgement(
   turn: PreparedTurn,

@@ -1,7 +1,6 @@
 use super::{
     content_text, extractor_for, fold::collect_rows, normalize_extracted_row, open_line_reader,
-    strip_internal_prompt_tail, type_str, BufRead, HashSet, ImageMode, LineRow, LineRows, Message,
-    Path, Value,
+    type_str, BufRead, HashSet, ImageMode, LineRow, LineRows, Message, Path, Value,
 };
 
 /// Validate ownership on the very stream we export. Normal timeline reads
@@ -17,9 +16,10 @@ pub(in crate::history) fn export_line_messages(
     let _guard = (engine == "codex")
         .then(|| crate::history::codex_image_budget::read_guard(path))
         .transpose()?;
-    let counts_only = matches!(engine, "omp" | "pi" | "dsh");
-    let mode = if counts_only {
-        ImageMode::SkipDataUrls
+    // The configurable dialog retains timeline images and tool receipts for
+    // engines with local image data. Remote blob references must stay lazy.
+    let mode = if matches!(engine, "omp" | "pi" | "dsh" | "grok") {
+        ImageMode::CountOnly
     } else {
         ImageMode::Collect
     };
@@ -56,32 +56,21 @@ pub(in crate::history) fn export_line_messages(
                 }
                 saw_header = true;
             }
-            validate_record(engine, session_id, &value)?;
-            let mut rows = extract(&value);
-            // CodeBuddy emits rows immediately, including valid tool receipts.
-            // An empty result for a conversation message would erase a turn.
-            if engine == "codebuddy"
-                && kind == "message"
-                && matches!(value["role"].as_str(), Some("user" | "assistant"))
-                && rows.is_empty()
-            {
-                return Err("export_incomplete".into());
-            }
-            if counts_only {
-                count_user_images(&value, &mut rows)?;
-            }
+            validate_owner(engine, session_id, &value)?;
+            validate_record(engine, &value).map_err(|_| "export_incomplete")?;
+            let rows = extract_export_rows(engine, &value, &extract)?;
             for row in rows {
-                if let Some(row) = normalize_export_row(row, accepted) {
+                if let Some(row) = normalize_extracted_row(row, accepted) {
                     emit(row);
                 }
             }
         }
-        if !saw_header && (counts_only || engine == "codex") {
+        if !saw_header && matches!(engine, "omp" | "pi" | "dsh" | "codex") {
             return Err("export_incomplete".into());
         }
         // Flush the Codex extractor's deferred assistant row, as in walk_lines.
         for row in extract(&Value::Null) {
-            if let Some(row) = normalize_export_row(row, accepted) {
+            if let Some(row) = normalize_extracted_row(row, accepted) {
                 emit(row);
             }
         }
@@ -91,7 +80,7 @@ pub(in crate::history) fn export_line_messages(
     Ok(parsed.messages)
 }
 
-fn validate_record(engine: &str, session_id: &str, value: &Value) -> Result<(), String> {
+fn validate_owner(engine: &str, session_id: &str, value: &Value) -> Result<(), String> {
     if matches!(engine, "claude" | "qoder" | "qoder-cn" | "codebuddy") {
         for key in ["sessionId", "session_id", "sessionID"] {
             if value
@@ -102,6 +91,16 @@ fn validate_record(engine: &str, session_id: &str, value: &Value) -> Result<(), 
             }
         }
     }
+    Ok(())
+}
+
+/// Check the same native envelopes for quick and configurable exports. The
+/// latter translates detailed line errors to its existing error key.
+pub(super) fn validate_record(engine: &str, value: &Value) -> Result<(), String> {
+    if !value.is_object() {
+        return Err("export_incomplete".into());
+    }
+    super::validate_export_message(engine, value)?;
     let kind = type_str(value);
     let content = match (engine, kind) {
         ("codex" | "claude" | "omp" | "pi" | "dsh" | "qoder" | "qoder-cn" | "codebuddy", "") => {
@@ -123,6 +122,12 @@ fn validate_record(engine: &str, session_id: &str, value: &Value) -> Result<(), 
                 if kind == "user" && content.is_null() {
                     return validate_nonempty(&value["humanInput"]["text"]);
                 }
+            }
+            if value["message"]
+                .get("role")
+                .is_some_and(|role| role != kind)
+            {
+                return Err("export_incomplete".into());
             }
             content
         }
@@ -216,44 +221,80 @@ fn validate_nonempty(value: &Value) -> Result<(), String> {
     }
 }
 
-/// Preserve image-only prompts without resolving remote blob paths locally.
-fn count_user_images(value: &Value, rows: &mut LineRows) -> Result<(), String> {
-    let content = match type_str(value) {
-        "user/message" => &value["data"]["content"],
-        "message" if value["message"]["role"] == "user" => &value["message"]["content"],
-        _ => return Ok(()),
-    };
-    let count = content.as_array().map_or(0, |parts| {
-        parts
-            .iter()
-            .filter(|part| matches!(type_str(part), "image" | "image_url" | "input_image"))
-            .count()
-    });
-    if rows.is_empty() && count > 0 && content_text(Some(content)).trim().is_empty() {
-        rows.push(LineRow::new(
-            "user",
-            String::new(),
-            value["time"].as_i64().map(|t| t.to_string()),
-        ));
-    }
-    if type_str(value) == "message" && rows.is_empty() {
+/// Most adapters count while walking typed blocks. DSH and Grok otherwise
+/// discard image-only rows, and Pi's assistant adapter handles text and tools.
+pub(super) fn extract_export_rows(
+    engine: &str,
+    value: &Value,
+    extract: &super::LineExtractor<'_>,
+) -> Result<LineRows, String> {
+    let mut rows = extract(value);
+    let kind = type_str(value);
+    if engine == "codebuddy"
+        && kind == "message"
+        && matches!(value["role"].as_str(), Some("user" | "assistant"))
+        && rows.is_empty()
+    {
         return Err("export_incomplete".into());
     }
-    for row in rows.iter_mut().filter(|row| row.role == "user") {
-        row.images = vec![String::new(); count];
-    }
-    Ok(())
-}
-
-pub(super) fn normalize_export_row(row: LineRow, accepted: &HashSet<String>) -> Option<LineRow> {
-    let original =
-        (row.role == "user" && row.text.starts_with([' ', '\t'])).then(|| row.text.clone());
-    let mut row = normalize_extracted_row(row, accepted)?;
-    if let Some(text) = original {
-        let visible = strip_internal_prompt_tail(&text);
-        if visible.trim() == row.text {
-            row.text = visible.trim_end_matches(['\r', '\n']).to_owned();
+    let (role, content) = match (engine, kind) {
+        ("dsh", "user/message") => ("user", &value["data"]["content"]),
+        ("dsh", "assistant/message") => ("assistant", &value["data"]["message"]["content"]),
+        ("grok", "user" | "assistant") if value.get("synthetic_reason").is_none() => {
+            (kind, &value["content"])
+        }
+        ("pi" | "omp", "message") if value["message"]["role"] == "assistant" => {
+            ("assistant", &value["message"]["content"])
+        }
+        ("pi" | "omp", "message") if value["message"]["role"] == "user" && rows.is_empty() => {
+            return Err("export_incomplete".into());
+        }
+        _ => return Ok(rows),
+    };
+    let count = content
+        .get("parts")
+        .unwrap_or(content)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| matches!(type_str(part), "image" | "image_url" | "input_image"))
+        .count();
+    let count = if engine == "grok" && role == "user" {
+        let annotated = rows
+            .iter()
+            .find(|row| row.role == role)
+            .map_or(0, |row| super::grok::prompt_image_count(&row.text));
+        count.max(annotated)
+    } else {
+        count
+    };
+    if count > 0 {
+        let count = u32::try_from(count).map_err(|_| "export_incomplete")?;
+        if let Some(row) = rows.iter_mut().rev().find(|row| row.role == role) {
+            row.image_count = Some(count);
+        } else if content_text(Some(content)).trim().is_empty() {
+            let ts = super::ts_string(value, &["timestamp", "created_at", "createdAt"])
+                .or_else(|| value["time"].as_i64().map(|t| t.to_string()));
+            rows.insert(
+                0,
+                LineRow {
+                    image_count: Some(count),
+                    ..LineRow::new(role, String::new(), ts)
+                },
+            );
         }
     }
-    Some(row)
+    Ok(rows)
+}
+
+pub(super) fn normalize_export_row(
+    mut row: LineRow,
+    accepted: &HashSet<String>,
+) -> Option<LineRow> {
+    // Kimi and MiniMax carry their image annotations in the prompt itself.
+    if !row.images.is_empty() {
+        row.image_count = Some(row.images.len() as u32);
+        row.images.clear();
+    }
+    normalize_extracted_row(row, accepted)
 }

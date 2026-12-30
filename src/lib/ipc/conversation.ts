@@ -70,6 +70,17 @@ export interface QuestionSpec {
 
 export const AGENT_STATUS_ROLE = "__agent_status__";
 
+/** Public bot identity captured from a verified history row.
+ *
+ * This is deliberately display-only. It carries no prompt body or generated
+ * instructions, so a reloaded timeline can keep the badge without exposing
+ * the private bot block that produced the turn. */
+export interface AgentBadge {
+  name: string;
+  icon?: string;
+  botId?: string;
+}
+
 export interface Message {
   /** Live anchor after native paste recovery; reload already returns this text. */
   forkText?: string;
@@ -149,6 +160,11 @@ export interface Message {
   };
   /** Image attachments: data URLs render directly, absolute paths load via readFile. */
   images?: string[];
+  /** Verified public bot identity for a persisted user turn. */
+  agentBadge?: AgentBadge;
+  /** Export-only attachment count. It may be present when image bytes were not
+   * materialized, including for remote image-only turns. */
+  imageCount?: number;
 }
 
 export interface SessionPage {

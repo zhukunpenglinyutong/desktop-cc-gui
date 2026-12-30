@@ -28,6 +28,9 @@ interface RunLifecycle {
   initialSelection?: LaunchSelection;
   acceptedFrames?: string[];
   launchSettled?: boolean;
+  /** A reply from this very run is stronger evidence than a failed invoke. */
+  receivedOutput?: boolean;
+  stopDeliveryCheck?: () => void;
   /** A previous Claude turn settled while this send still owned the composer. */
   priorTurnSettled?: boolean;
   deferredAfterTurn?: AfterTurnEvent;
@@ -253,6 +256,7 @@ export function unregisterRunLifecycle(runId: string): void {
   // the frame hidden live but visible again on reload. A run that never
   // resolved a session id has no scope to record under and cannot be saved.
   const lifecycle = runLifecycles.get(runId);
+  lifecycle?.stopDeliveryCheck?.();
   if (lifecycle) persistAcceptedFrames(lifecycle);
   runLifecycles.delete(runId);
   captureBuffers.delete(runId);
@@ -429,6 +433,10 @@ export function flushInternalFrameDelta(runId: string): string {
 }
 
 export function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerminalFact): void {
+  const lifecycle = runLifecycles.get(event.runId);
+  if (!lifecycle) return;
+  if (event.kind === "delta" || event.kind === "thinking" || event.kind === "message" ||
+      event.kind === "question" || event.kind === "permission_denied") lifecycle.receivedOutput = true;
   // Live tool permission details belong to the approval card. Plan-review
   // events have no runtime-event projection.
   if (
@@ -438,8 +446,6 @@ export function dispatchNormalized(event: ChatEngineEvent, terminal?: EngineTerm
     event.kind === "plan_review_settled"
   )
     return;
-  const lifecycle = runLifecycles.get(event.runId);
-  if (!lifecycle) return;
   const normalized = normalizeEngineEvent(event as EngineEventPayload, {
     turnId: lifecycle.turnId,
     workspaceId: lifecycle.workspace.id,

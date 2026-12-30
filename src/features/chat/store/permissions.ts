@@ -38,7 +38,11 @@ export function canAttachPastedText(
   selected: ComposerPermission,
   workspaces: Pick<Workspace, "path" | "remote">[],
 ): boolean {
-  if (!active?.workspacePath || workspaces.some((w) => w.path === active.workspacePath && w.remote)) return false;
+  if (!active?.workspacePath) return false;
+  const workspace = workspaces.find((w) => w.path === active.workspacePath);
+  if (!workspace || workspace.remote) return false;
+  const engineInfo = engines.find((engine) => engine.id === active.engine);
+  if (!engineInfo?.enabled || !engineInfo.available) return false;
   const mode = effectivePermission(engines, active.engine, selected);
-  return engines.find((engine) => engine.id === active.engine)?.pastedTextFilePermissions?.includes(mode) ?? false;
+  return engineInfo.pastedTextFilePermissions?.includes(mode) ?? false;
 }

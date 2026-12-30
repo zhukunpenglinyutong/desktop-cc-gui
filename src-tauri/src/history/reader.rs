@@ -523,9 +523,15 @@ mod tests;
 fn parse_export_snapshot(
     engine: &str,
     path: &Path,
+    session_id: &str,
     accepted_frames: &HashSet<String>,
 ) -> Result<ParsedSession, String> {
-    super::extract::parse_session_file_for_export(engine, path, accepted_frames)
+    super::extract::parse_session_file_for_export_with_session(
+        engine,
+        path,
+        Some(session_id),
+        accepted_frames,
+    )
 }
 
 /// Force one fresh strict parse and retain it for every page of a local export.
@@ -536,14 +542,29 @@ pub(super) fn local_markdown_snapshot(
 ) -> Result<Arc<CachedSession>, String> {
     let path = session_file_path(db, engine, session_id)?;
     let (frames, _signature) = db.accepted_internal_frames(engine, session_id)?;
-    let mut parsed = parse_export_snapshot(engine, &path, &frames)?;
-    super::images::externalize_messages(&mut parsed.messages);
-    let fold = subagent_fold(&parsed.messages);
-    Ok(Arc::new(CachedSession {
+    let parsed = parse_export_snapshot(engine, &path, session_id, &frames)?;
+    Ok(markdown_snapshot(parsed))
+}
+
+pub(super) fn has_markdown_body(snapshot: &CachedSession) -> bool {
+    snapshot.parsed.messages.iter().any(|message| {
+        matches!(message.role.as_str(), "user" | "assistant")
+            && (!message.text.trim().is_empty() || message.image_count.unwrap_or(0) > 0)
+    })
+}
+
+/// Quick export only consumes conversation turns. In particular, never put
+/// tool arguments, image paths or cache references on its pages.
+fn markdown_snapshot(mut parsed: ParsedSession) -> Arc<CachedSession> {
+    parsed.messages.retain(|message| {
+        matches!(message.role.as_str(), "user" | "assistant" | "error")
+            && (!message.text.trim().is_empty() || message.image_count.unwrap_or(0) > 0)
+    });
+    Arc::new(CachedSession {
         parsed,
-        fold,
+        fold: Vec::new(),
         footprint: 0,
-    }))
+    })
 }
 
 async fn fetch_remote_transcript(
@@ -618,7 +639,7 @@ pub(super) async fn remote_markdown_snapshot(
     tauri::async_runtime::spawn_blocking(move || {
         let bytes = remote_export_bytes(&engine, &session_id, compressed_codex, raw)?;
         let (accepted_frames, _) = db.accepted_internal_frames(&engine, &session_id)?;
-        markdown_snapshot_from_bytes(&engine, &accepted_frames, &bytes)
+        markdown_snapshot_from_source(&engine, Some(&session_id), &accepted_frames, &bytes)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -629,15 +650,20 @@ pub(super) fn markdown_snapshot_from_bytes(
     accepted_frames: &HashSet<String>,
     bytes: &[u8],
 ) -> Result<Arc<CachedSession>, String> {
-    let mut parsed =
-        super::extract::parse_session_bytes_for_export(engine, bytes, accepted_frames)?;
-    parsed
-        .messages
-        .retain(|message| matches!(message.role.as_str(), "user" | "assistant"));
-    super::images::externalize_messages(&mut parsed.messages);
-    Ok(Arc::new(CachedSession {
-        parsed,
-        fold: Vec::new(),
-        footprint: 0,
-    }))
+    markdown_snapshot_from_source(engine, None, accepted_frames, bytes)
+}
+
+fn markdown_snapshot_from_source(
+    engine: &str,
+    session_id: Option<&str>,
+    accepted_frames: &HashSet<String>,
+    bytes: &[u8],
+) -> Result<Arc<CachedSession>, String> {
+    super::extract::parse_session_bytes_for_export_with_session(
+        engine,
+        bytes,
+        session_id,
+        accepted_frames,
+    )
+    .map(markdown_snapshot)
 }

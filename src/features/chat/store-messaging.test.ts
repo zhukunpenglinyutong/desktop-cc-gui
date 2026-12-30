@@ -2,11 +2,13 @@ import { clearSelectedBot, freezeSelectedBotBlock, selectSelectedBot } from "@/f
 import { buildBotBlock } from "./components/agent-block";
 import { sha256Hex } from "@/lib/sha256";
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as transport from "@/lib/transport";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 import { useChatStore } from "./store";
-import { EMPTY_SESSION, routeRun } from "./store/stream";
+import { EMPTY_SESSION, routeRun, runRouting, settledRuns, hasUnackedSend } from "./store/stream";
+import { pendingRuns, runLifecycles, unregisterRunLifecycle } from "./store/engine-lifecycle";
 import { listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents } from "./store/engine-events";
 import { registerRuntimeSwitchHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -727,6 +729,203 @@ describe("Claude parked send ownership", () => {
       remotePath: remoteMeta.remotePath,
       filePath: "",
     });
+  });
+});
+
+describe("Web send delivery ownership", () => {
+  const get = useChatStore.getState;
+  const tab = { engine: "claude", sessionId: "delivery", workspacePath: WS };
+  const key = "claude/delivery";
+  const mention = "@/home/pasted-texts/paste-00000000-0000-0000-0000-000000000004.txt";
+  const pastedTexts = { [mention]: { inserted: mention + " ", original: "文😀".repeat(4001) } };
+  const send = vi.mocked(ipc.sendMessage);
+  let reconnect: () => void;
+  const off = vi.fn();
+  const finished = vi.fn();
+  let dispose: () => void;
+  beforeEach(() => {
+    resetStore();
+    vi.clearAllMocks();
+    useChatStore.setState({ active: tab, openTabs: [tab], sessions: [], composerAttachments: {} });
+    vi.spyOn(transport, "onWebReconnect").mockImplementation(check => { reconnect = check; return off; });
+    dispose = registerTurnHooks("test.delivery", { afterTurn: finished });
+  });
+  afterEach(() => {
+    dispose();
+    for (const [args] of send.mock.calls) unregisterRunLifecycle(args.runId!);
+    vi.restoreAllMocks();
+  });
+
+  function answer(runId: string) {
+    handleEngineEvents([
+      { ...tab, runId, seq: 1, kind: "launch", data: { model: "test" } },
+      { ...tab, runId, seq: 2, kind: "message", data: { role: "assistant", text: "回答😀" } },
+    ], engineDeps());
+  }
+
+  function done(runId: string) {
+    const terminal = { ...tab, runId, seq: 3, kind: "done" as const, data: {} };
+    handleEngineEvents([terminal, terminal], engineDeps());
+  }
+
+  it.each([true, false])("keeps the pair and route across disconnect and an active reconnect (paste=%s)", async long => {
+    const text = long ? mention : "short";
+    send.mockImplementationOnce(async ({ runId }) => {
+      answer(runId!);
+      get().queueMessage("later", []);
+      throw new transport.SendDeliveryUnknownError();
+    });
+    await expect(get().send(text, [], long ? { pastedTexts } : undefined)).resolves.toBe(false);
+    const { runId } = send.mock.calls[0][0];
+    expect(runRouting.get(runId!)).toBe(key);
+    expect(pendingRuns.has(runId!)).toBe(false);
+    expect(hasUnackedSend(key)).toBe(false);
+    expect(get().bySession[key]).toMatchObject({ streaming: true, deliveryUncertain: true });
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([text, "回答😀"]);
+    expect(get().drafts[key]).toBeFalsy();
+    expect(get().composerAttachments[key]).toBeUndefined();
+    expect(await get().resendLastUser(key)).toBe(false);
+    expect(await get().send(text, [])).toBe(false);
+    expect(await get().sendQueuedNow(get().bySession[key].queue[0].id, key)).toBe(false);
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
+    expect(ipc.liveRuns).not.toHaveBeenCalled();
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([runId!]);
+    reconnect();
+    await vi.waitFor(() => expect(get().bySession[key].deliveryUncertain).toBe(false));
+    expect(ipc.liveRuns).toHaveBeenCalledExactlyOnceWith([runId]);
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(await get().send(text, [])).toBe(false);
+    done(runId!);
+    answer(runId!);
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledOnce());
+    expect(finished).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
+    expect(off).toHaveBeenCalledOnce();
+    expect(runRouting.has(runId!)).toBe(false);
+    expect(runLifecycles.has(runId!)).toBe(false);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([text, "回答😀"]);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("checks the adopted session when the owner is no longer running (saved=%s)", async saved => {
+    const pending = { ...tab, sessionId: null };
+    useChatStore.setState({ active: pending, openTabs: [pending] });
+    send.mockImplementationOnce(async ({ runId }) => {
+      handleEngineEvents([{ ...pending, runId: runId!, seq: 0, kind: "session", data: tab.sessionId }], engineDeps());
+      answer(runId!);
+      throw new transport.SendDeliveryUnknownError();
+    });
+    await get().send(mention, [], { pastedTexts });
+    const runId = send.mock.calls[0][0].runId!;
+    const other = { ...tab, sessionId: "other" };
+    useChatStore.setState({ active: other, openTabs: [tab, other], drafts: { "claude/other": "another draft" } });
+    const load = vi.mocked(ipc.loadSessionPage);
+    load.mockClear().mockResolvedValueOnce({
+      messages: saved ? [
+        { role: "user", text: mention, seq: 1, ts: null },
+        { role: "assistant", text: "回答😀 完整", seq: 2, ts: null },
+      ] : [], nextBefore: null, subagentHistory: [],
+    });
+    reconnect();
+    await vi.waitFor(() => expect(off).toHaveBeenCalledOnce());
+    expect(ipc.liveRuns).toHaveBeenCalledExactlyOnceWith([runId]);
+    expect(load).toHaveBeenCalledWith(tab.engine, tab.sessionId, expect.any(Number), null, true);
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(get().streamingByKey[key]).toBeFalsy();
+    expect(get().drafts).toEqual({ "claude/other": "another draft" });
+    expect(get().active).toEqual(other);
+    expect(runRouting.has(runId)).toBe(false);
+    expect(settledRuns.has(runId)).toBe(true);
+    done(runId);
+    answer(runId);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([mention, saved ? "回答😀 完整" : "回答😀"]);
+    expect(send).toHaveBeenCalledOnce();
+    expect(finished).toHaveBeenCalledOnce();
+  });
+
+  it.each(["disconnect before send", "explicit refusal"])("restores original input once on %s", async reason => {
+    send.mockRejectedValueOnce(new Error(reason));
+    const draftText = "  " + mention + "  ";
+    await get().send(mention, ["a.png"], { draftText, pastedTexts });
+    expect(get().bySession[key]).toMatchObject({ messages: [], streaming: false });
+    expect(get().drafts[key]).toBe(draftText);
+    expect(get().composerAttachments[key]).toMatchObject({ images: ["a.png"], pastedTexts });
+    expect(transport.onWebReconnect).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a send with no early events through a failed check and a second reconnect", async () => {
+    send.mockRejectedValueOnce(new transport.SendDeliveryUnknownError());
+    await get().send(mention, [], { pastedTexts });
+    const id = send.mock.calls[0][0].runId!;
+    expect(get().bySession[key]).toMatchObject({ streaming: true, deliveryUncertain: true });
+    vi.mocked(ipc.liveRuns).mockRejectedValueOnce(Error("offline")).mockResolvedValueOnce([]);
+    await reconnect();
+    expect(runRouting.get(id)).toBe(key);
+    expect(off).not.toHaveBeenCalled();
+    vi.mocked(ipc.loadSessionPage).mockRejectedValueOnce(Error("history unavailable"));
+    await reconnect();
+    expect(get().bySession[key]).toMatchObject({ streaming: false, deliveryUncertain: true });
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([mention]);
+    expect(get().drafts[key]).toBeFalsy();
+    expect(get().composerAttachments[key]).toBeUndefined();
+    expect(await get().resendLastUser(key)).toBe(false);
+    expect(off).toHaveBeenCalledOnce();
+    expect(runRouting.has(id)).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not put a rejected host launch into the user's draft or grant retry", async () => {
+    get().setDraft(key, "user draft");
+    send.mockRejectedValueOnce(Error("refused"));
+    const onStarted = vi.fn();
+    await expect(get().send("host input", ["host.png"], { onStarted })).rejects.toThrow("refused");
+    expect(onStarted).not.toHaveBeenCalled();
+    expect(get().drafts[key]).toBe("user draft");
+    expect(get().composerAttachments[key]).toBeUndefined();
+    expect(await get().resendLastUser(key)).toBe(false);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("does not withdraw an observed reply on a late error, and ignores a check overtaken by Stop", async () => {
+    send.mockImplementationOnce(async ({ runId }) => {
+      answer(runId!);
+      throw new Error("late failure");
+    });
+    await get().send(mention, [], { pastedTexts });
+    const id = send.mock.calls[0][0].runId!;
+    const activity = Promise.withResolvers<string[]>();
+    vi.mocked(ipc.liveRuns).mockReturnValueOnce(activity.promise);
+    reconnect();
+    await get().interrupt(tab);
+    expect(off).toHaveBeenCalledOnce();
+    expect(await get().send("replacement", [])).toBe(true);
+    activity.resolve([]);
+    await activity.promise;
+    done(id);
+    answer(id);
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([mention, "回答😀", "replacement"]);
+    expect(get().bySession[key].streaming).toBe(true);
+    expect(get().drafts[key]).toBeFalsy();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(finished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: "cancelled" }));
+  });
+
+  it.each(["ACK", "disconnect"])("settles a terminal before the %s only once", async result => {
+    send.mockImplementationOnce(async ({ runId }) => {
+      answer(runId!);
+      done(runId!);
+      if (result === "disconnect") throw new transport.SendDeliveryUnknownError();
+      return { runId: runId!, sessionId: tab.sessionId };
+    });
+    await get().send(mention, [], { pastedTexts });
+    await vi.waitFor(() => expect(finished).toHaveBeenCalledOnce());
+    expect(finished).toHaveBeenCalledWith(expect.objectContaining({ status: "completed" }));
+    expect(transport.onWebReconnect).not.toHaveBeenCalled();
+    expect(get().bySession[key].messages.map(m => m.text)).toEqual([mention, "回答😀"]);
+    expect(get().bySession[key].streaming).toBe(false);
+    expect(get().drafts[key]).toBeFalsy();
+    expect(send).toHaveBeenCalledOnce();
   });
 });
 

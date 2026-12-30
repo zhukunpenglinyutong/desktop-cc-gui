@@ -27,10 +27,66 @@ fn replacement_error(error: std::io::Error, preserved_path: Option<&Path>) -> Re
 /// export bytes before the stage is created, so a mutable stage cannot redefine
 /// what a successful publication means.
 pub(crate) struct StagedExport {
-    pub(crate) file: File,
+    file: File,
+    permissions: ExportPermissions,
     pub(crate) sha256: String,
     #[cfg(windows)]
-    pub(crate) original_identity: Option<(u32, u32, u32)>,
+    original_identity: Option<(u32, u32, u32)>,
+}
+
+impl StagedExport {
+    /// Freeze the source policy (or freshly secured private defaults) before
+    /// writing any transcript bytes or invoking the final selection callback.
+    pub(crate) fn prepare(
+        path: &Path,
+        writer: &File,
+        source: Option<&File>,
+        sha256: String,
+    ) -> Result<Self, String> {
+        let permissions = ExportPermissions::read(source.unwrap_or(writer))
+            .map_err(|e| format!("read export security metadata: {e}"))?;
+        Ok(Self {
+            file: pin_export_file(path, writer).map_err(|e| format!("pin staged export: {e}"))?,
+            permissions,
+            sha256,
+            #[cfg(windows)]
+            original_identity: source
+                .map(windows_file_identity)
+                .transpose()
+                .map_err(|e| format!("inspect original export identity: {e}"))?,
+        })
+    }
+
+    pub(crate) fn verify_permissions(&self, file: &File) -> Result<(), String> {
+        self.permissions
+            .verify(file)
+            .map_err(|e| format!("verify staged permissions: {e}"))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn preserve_export_windows_dacl(source: &File, staged: &File) -> Result<(), String> {
+    set_windows_dacl(source, staged, false)
+}
+
+pub(crate) fn pin_export_file(_path: &Path, writer: &File) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        // The exclusive writer prevents renames. Keep a zero-access handle
+        // to the same ID once it closes: ReplaceFileW requires exclusive data access.
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        let pin = OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(_path)?;
+        if windows_file_identity(&pin)? != windows_file_identity(writer)? {
+            return Err(std::io::Error::other("export file changed during writing"));
+        }
+        Ok(pin)
+    }
+    #[cfg(not(windows))]
+    writer.try_clone()
 }
 
 #[cfg(windows)]
@@ -97,11 +153,132 @@ fn hash_file(file: &File) -> std::io::Result<String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
+pub(crate) fn same_open_file(a: &File, b: &File) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (a, b) = (a.metadata()?, b.metadata()?);
+        Ok(a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(windows_file_identity(a)? == windows_file_identity(b)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    Err(std::io::Error::other("cannot verify export identity"))
+}
+
+#[cfg(windows)]
+pub(crate) fn delete_export_handle(file: &File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: the exclusive handle and disposition remain live throughout.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            std::ptr::from_ref(&disposition).cast(),
+            std::mem::size_of_val(&disposition) as u32,
+        )
+    }
+    .map_err(std::io::Error::other)
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_verified_export(
+    path: &Path,
+    verify: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+    };
+    // Hold the name against writes and renames, then delete by this very
+    // handle. The zero-access identity pin stays live during both operations.
+    let file = OpenOptions::new()
+        .access_mode((FILE_GENERIC_READ | DELETE).0)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    verify(&file)?;
+    delete_export_handle(&file)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn remove_verified_export(
+    path: &Path,
+    verify: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rustix::fs::{
+        mkdirat, openat, renameat_with, unlinkat, AtFlags, Mode, OFlags, RenameFlags,
+    };
+    use std::io::Error;
+    use std::os::unix::fs::MetadataExt;
+    // POSIX has no conditional unlink by inode. Claim the name in a private,
+    // pinned directory before verifying it. Never unlink the public pathname.
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::other("missing export directory"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::other("missing export file name"))?;
+    let dir = File::open(parent)?;
+    let private = format!(".ccgui-cleanup-{}", uuid::Uuid::new_v4().simple());
+    mkdirat(&dir, private.as_str(), Mode::RWXU)?;
+    let result = (|| -> std::io::Result<()> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let claim: File = openat(
+            &dir,
+            private.as_str(),
+            flags | OFlags::DIRECTORY,
+            Mode::empty(),
+        )?
+        .into();
+        let meta = claim.metadata()?;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+            return Err(Error::other("export cleanup directory is not private"));
+        }
+        #[cfg(target_os = "macos")]
+        secure_private_unix(&claim, 0o700).map_err(Error::other)?;
+        renameat_with(&dir, name, &claim, name, RenameFlags::NOREPLACE)?;
+        let remove = || -> std::io::Result<()> {
+            let file: File = openat(&claim, name, flags, Mode::empty())?.into();
+            verify(&file)?;
+            Ok(unlinkat(&claim, name, AtFlags::empty())?)
+        };
+        if let Err(error) = remove() {
+            if let Err(restore) = renameat_with(&claim, name, &dir, name, RenameFlags::NOREPLACE) {
+                return Err(Error::other(format!(
+                    "{error}; cannot restore name ({restore}), preserved at {}",
+                    parent.join(&private).join(name).display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    })();
+    let cleanup = unlinkat(&dir, private.as_str(), AtFlags::REMOVEDIR);
+    result?;
+    Ok(cleanup?)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub(crate) fn remove_verified_export(
+    _path: &Path,
+    _verify: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::other("cannot safely remove export file"))
+}
+
 fn staged_export_io_matches(path: &Path, staged: &StagedExport) -> std::io::Result<bool> {
     // Hash the pinned object. Check the name last so a replacement
     // during hashing (even one with identical bytes) also fails verification.
     #[cfg(windows)]
-    let digest = {
+    let reader = {
         // ReplaceFileW requires exclusive data access. Keep a zero-access
         // identity handle and open a short-lived reader for each verification.
         use std::os::windows::fs::OpenOptionsExt;
@@ -113,11 +290,17 @@ fn staged_export_io_matches(path: &Path, staged: &StagedExport) -> std::io::Resu
         if windows_file_identity(&reader)? != windows_file_identity(&staged.file)? {
             return Ok(false);
         }
-        hash_file(&reader)?
+        reader
     };
+    #[cfg(windows)]
+    let reader = &reader;
     #[cfg(not(windows))]
-    let digest = hash_file(&staged.file)?;
-    Ok(digest == staged.sha256 && same_export_file(path, &staged.file)?)
+    let reader = &staged.file;
+    if hash_file(reader)? != staged.sha256 {
+        return Ok(false);
+    }
+    staged.permissions.verify(reader)?;
+    same_export_file(path, &staged.file)
 }
 
 /// Verify that the pathname still refers to the retained staging handle and
@@ -132,6 +315,19 @@ pub(crate) fn verify_staged_export(path: &Path, staged: &StagedExport) -> Result
             "The staged export changed before publication: {error}"
         )),
     }
+}
+
+pub(crate) fn remove_staged_export(path: &Path, staged: &StagedExport) -> Result<(), String> {
+    verify_staged_export(path, staged)?;
+    remove_verified_export(path, |file| {
+        if !same_open_file(&staged.file, file)? || hash_file(file)? != staged.sha256 {
+            return Err(std::io::Error::other(
+                "staged export changed during cleanup",
+            ));
+        }
+        staged.permissions.verify(file)
+    })
+    .map_err(|e| format!("remove staged export: {e}"))
 }
 
 pub(crate) fn verify_published_export(path: &Path, staged: &StagedExport) -> std::io::Result<()> {
@@ -292,7 +488,7 @@ pub(crate) fn export_displaced_path(temp: &Path) -> PathBuf {
 /// Atomically exchange a staged export with the selected file, then verify the
 /// displaced object. A writer that wins after the final path check is put back
 /// byte-for-byte and the staged export is discarded as a conflict.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn replace_existing_if_unchanged(
     temp: &Path,
     path: &Path,
@@ -300,120 +496,27 @@ pub(crate) fn replace_existing_if_unchanged(
     expected_hash: &str,
     staged: &StagedExport,
 ) -> Result<(), ReplaceExistingError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    // renameat2(RENAME_EXCHANGE) on Linux, renameatx_np(RENAME_SWAP) on macOS.
+    let exchange = || -> std::io::Result<()> {
+        Ok(renameat_with(CWD, temp, CWD, path, RenameFlags::EXCHANGE)?)
+    };
     verify_staged_export(temp, staged)
         .map_err(|error| replacement_error(std::io::Error::other(error), Some(temp)))?;
-    let from = CString::new(temp.as_os_str().as_bytes())
-        .map_err(|_| replacement_error(std::io::Error::other("NUL in staged path"), None))?;
-    let to = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| replacement_error(std::io::Error::other("NUL in target path"), None))?;
-    if unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    } != 0
-    {
-        return Err(replacement_error(std::io::Error::last_os_error(), None));
-    }
+    exchange().map_err(|e| replacement_error(e, None))?;
+    let rollback = || {
+        if !same_export_file(path, &staged.file)? {
+            return Err(std::io::Error::other(
+                "published target replaced by another writer",
+            ));
+        }
+        exchange()
+    };
     if let Err(error) = verify_published_export(path, staged) {
-        return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
-            if unsafe {
-                libc::renameat2(
-                    libc::AT_FDCWD,
-                    from.as_ptr(),
-                    libc::AT_FDCWD,
-                    to.as_ptr(),
-                    libc::RENAME_EXCHANGE,
-                )
-            } != 0
-            {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
+        return rollback_after_publication_failure(temp, path, error, &staged.sha256, rollback);
     }
-    let matched = destination_matches(temp, expected, expected_hash);
-    finish_swapped_replacement(temp, path, matched, Some(&staged.sha256), || {
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_EXCHANGE,
-            )
-        } != 0
-        {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    })
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn replace_existing_if_unchanged(
-    temp: &Path,
-    path: &Path,
-    expected: &Metadata,
-    expected_hash: &str,
-    staged: &StagedExport,
-) -> Result<(), ReplaceExistingError> {
-    replace_existing_if_unchanged_macos(temp, path, expected, expected_hash, staged, None)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn replace_existing_if_unchanged_macos(
-    temp: &Path,
-    path: &Path,
-    expected: &Metadata,
-    expected_hash: &str,
-    staged: &StagedExport,
-    expected_acl: Option<Option<&str>>,
-) -> Result<(), ReplaceExistingError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    verify_staged_export(temp, staged)
-        .map_err(|error| replacement_error(std::io::Error::other(error), Some(temp)))?;
-    let from = CString::new(temp.as_os_str().as_bytes())
-        .map_err(|_| replacement_error(std::io::Error::other("NUL in staged path"), None))?;
-    let to = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| replacement_error(std::io::Error::other("NUL in target path"), None))?;
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
-        return Err(replacement_error(std::io::Error::last_os_error(), None));
-    }
-    if let Err(error) = verify_published_export(path, staged) {
-        return rollback_after_publication_failure(temp, path, error, &staged.sha256, || {
-            if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    let matched = destination_matches(temp, expected, expected_hash).and_then(|ok| {
-        if !ok {
-            return Ok(false);
-        }
-        if let Some(expected_acl) = expected_acl {
-            let displaced_acl = macos_acl_snapshot_path(temp)?;
-            return Ok(displaced_acl.as_deref() == expected_acl);
-        }
-        Ok(true)
-    });
-    finish_swapped_replacement(temp, path, matched, Some(&staged.sha256), || {
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) } != 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    })
+    let matched = destination_matches(temp, expected, expected_hash, staged);
+    finish_swapped_replacement(temp, path, matched, Some(&staged.sha256), rollback)
 }
 
 #[cfg(windows)]
@@ -487,34 +590,35 @@ pub(crate) fn replace_existing_if_unchanged(
     // The forward replacement consumes temp. Both rollback paths need its
     // name again, and neither may overwrite a file created there since.
     let rollback = || {
-        check_export_backup_name(temp)?;
-        if unsafe {
-            ReplaceFileW(
-                target_w.as_ptr(),
-                backup_w.as_ptr(),
-                staged_w.as_ptr(),
-                1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::MoveFileW;
+        if !same_export_file(path, &staged.file)? {
+            return Err(std::io::Error::other(
+                "published target replaced by another writer",
+            ));
         }
+        // A reverse ReplaceFileW would merge the possibly compromised DACL
+        // into the original. Neither move may overwrite a competing name.
+        // Both recovery locations are already recorded if either move fails.
+        // SAFETY: all three buffers are live NUL-terminated paths.
+        unsafe {
+            MoveFileW(PCWSTR(target_w.as_ptr()), PCWSTR(staged_w.as_ptr()))
+                .and_then(|()| MoveFileW(PCWSTR(backup_w.as_ptr()), PCWSTR(target_w.as_ptr())))
+        }
+        .map_err(std::io::Error::other)
     };
     if let Err(error) = verify_published_export(path, staged) {
         return rollback_after_publication_failure(temp, path, error, &staged.sha256, rollback);
     }
-    let matched = destination_matches(&displaced, expected, expected_hash).and_then(|matches| {
-        if !matches {
-            return Ok(false);
-        }
-        use std::os::windows::fs::OpenOptionsExt;
-        let original = OpenOptions::new().access_mode(0).open(&displaced)?;
-        Ok(Some(windows_file_identity(&original)?) == staged.original_identity)
-    });
+    let matched =
+        destination_matches(&displaced, expected, expected_hash, staged).and_then(|matches| {
+            if !matches {
+                return Ok(false);
+            }
+            use std::os::windows::fs::OpenOptionsExt;
+            let original = OpenOptions::new().access_mode(0).open(&displaced)?;
+            Ok(Some(windows_file_identity(&original)?) == staged.original_identity)
+        });
     if matches!(&matched, Ok(true)) {
         std::fs::remove_file(&displaced).map_err(|e| replacement_error(e, Some(&displaced)))
     } else {
@@ -563,6 +667,7 @@ fn destination_matches(
     path: &Path,
     expected: &Metadata,
     expected_hash: &str,
+    staged: &StagedExport,
 ) -> std::io::Result<bool> {
     let current = std::fs::symlink_metadata(path)?;
     if !current.is_file() || crate::paths::is_link_or_reparse_point(&current) {
@@ -588,5 +693,218 @@ fn destination_matches(
     {
         return Ok(false);
     }
-    staged_content_matches(path, expected_hash)
+    let file = File::open(path)?;
+    Ok(hash_file(&file)? == expected_hash
+        && ExportPermissions::read(&file)? == staged.permissions
+        && same_export_file(path, &file)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::test_support::Scratch;
+    use crate::settings::atomic_export_checked;
+
+    #[test]
+    fn cleanup_cannot_unlink_a_writer_arriving_during_verification() {
+        let scratch = Scratch::new();
+        let path = scratch.path("record.json");
+        std::fs::write(&path, "original").unwrap();
+        remove_verified_export(&path, |claimed| {
+            assert_eq!(
+                hash_file(claimed)?,
+                format!("{:x}", Sha256::digest(b"original"))
+            );
+            #[cfg(windows)]
+            {
+                // The deleting handle excludes both renames and writers.
+                assert!(std::fs::rename(&path, scratch.path("moved")).is_err());
+                assert!(File::create_new(&path).is_err());
+            }
+            #[cfg(unix)]
+            {
+                // A writer can reuse the public name once it has been claimed.
+                File::create_new(&path)?.write_all(b"competing")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        #[cfg(windows)]
+        assert!(!path.exists());
+        #[cfg(unix)]
+        assert_eq!(std::fs::read(&path).unwrap(), b"competing");
+    }
+
+    #[cfg(windows)]
+    fn make_private(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_READ, WRITE_DAC};
+        let file = OpenOptions::new()
+            .access_mode((FILE_GENERIC_READ | WRITE_DAC).0)
+            .open(path)
+            .unwrap();
+        secure_private_file(&file).unwrap();
+    }
+
+    #[test]
+    fn new_report_is_private_and_overwrite_preserves_the_entire_policy() {
+        let scratch = Scratch::new();
+        let target = scratch.path("report.md");
+        atomic_export_checked(&target, "private", None, || Ok(())).unwrap();
+        let private = ExportPermissions::read(&File::open(&target).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(&target).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, 0o600);
+            assert_eq!(metadata.uid(), rustix::process::geteuid().as_raw());
+            #[cfg(target_os = "linux")]
+            assert!(linux_access_acl(&File::open(&target).unwrap())
+                .unwrap()
+                .is_none());
+            #[cfg(target_os = "macos")]
+            assert!(macos_acl_snapshot_path(&target).unwrap().is_none());
+        }
+        #[cfg(windows)]
+        {
+            // Compare against a freshly applied owner-only protected DACL.
+            make_private(&target);
+            private.verify(&File::open(&target).unwrap()).unwrap();
+        }
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "updated", Some(&selected), || Ok(())).unwrap();
+        private.verify(&File::open(&target).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"updated");
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn add_access_acl(path: &Path) {
+        use std::os::fd::AsRawFd;
+        // Linux POSIX ACL xattr v2. Add a named user, retaining the original
+        // 0600 mask, so mode comparison alone cannot detect this change.
+        let file = File::open(path).unwrap();
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for (tag, perms, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 65534),
+            (4, 0, u32::MAX),
+            (16, 0, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(perms.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        }
+        // SAFETY: the fd, name and data buffer are live throughout the call.
+        let status = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                0,
+            )
+        };
+        assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(linux_access_acl(&file).unwrap(), Some(bytes));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn overwrite_keeps_the_source_access_acl() {
+        let scratch = Scratch::new();
+        let target = scratch.path("report.md");
+        std::fs::write(&target, b"old").unwrap();
+        #[cfg(target_os = "linux")]
+        add_access_acl(&target);
+        let before = ExportPermissions::read(&File::open(&target).unwrap()).unwrap();
+        let selected = std::fs::metadata(&target).unwrap();
+        atomic_export_checked(&target, "new", Some(&selected), || Ok(())).unwrap();
+        before.verify(&File::open(&target).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn acl_only_changes_rejected_on_stage_and_published_handle() {
+        for published in [false, true] {
+            let scratch = Scratch::new();
+            let target = scratch.path("report.md");
+            std::fs::write(&target, "original").unwrap();
+            #[cfg(target_os = "linux")]
+            secure_private_file(&File::open(&target).unwrap()).unwrap();
+            let original = ExportPermissions::read(&File::open(&target).unwrap()).unwrap();
+            let selected = std::fs::metadata(&target).unwrap();
+            #[cfg(target_os = "linux")]
+            let change = add_access_acl;
+            #[cfg(windows)]
+            let change = make_private;
+            let error = atomic_export_checked(&target, "export", Some(&selected), || {
+                if published {
+                    let path = target.clone();
+                    EXPORT_AFTER_EXCHANGE_HOOK.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || change(&path)));
+                    });
+                } else {
+                    let stage = std::fs::read_dir(&scratch.0)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .find(|p| p.extension().is_some_and(|ext| ext == "tmp"))
+                        .unwrap();
+                    change(&stage);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(error.contains("permissions or ACL changed"), "{error}");
+            let record = error.split_once("recovery record retained at ").unwrap().1;
+            let data: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+            let stage = data["staged"].as_str().unwrap();
+            assert_eq!(std::fs::read(stage).unwrap(), b"export");
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+            original.verify(&File::open(&target).unwrap()).unwrap();
+            assert!(original.verify(&File::open(stage).unwrap()).is_err());
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(std::fs::metadata(stage).unwrap().mode(), selected.mode());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pinned_permissions_reject_owner_and_group_changes_when_permitted() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        let scratch = Scratch::new();
+        let path = scratch.path("stage");
+        std::fs::write(&path, "unchanged").unwrap();
+        let file = File::open(&path).unwrap();
+        let metadata = file.metadata().unwrap();
+        let staged = StagedExport::prepare(
+            &path,
+            &file,
+            None,
+            format!("{:x}", Sha256::digest(b"unchanged")),
+        )
+        .unwrap();
+        let group = rustix::process::getgroups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.as_raw())
+            .find(|gid| *gid != metadata.gid());
+        if let Some(gid) = group.or_else(|| (metadata.uid() == 0).then_some(metadata.gid() ^ 1)) {
+            chown(&path, None, Some(gid)).unwrap();
+            assert!(verify_staged_export(&path, &staged).is_err());
+            chown(&path, None, Some(metadata.gid())).unwrap();
+            verify_staged_export(&path, &staged).unwrap();
+        }
+        if metadata.uid() == 0 {
+            chown(&path, Some(1), None).unwrap();
+            assert!(verify_published_export(&path, &staged).is_err());
+        }
+    }
 }

@@ -33,6 +33,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBadge {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -40,7 +50,8 @@ pub struct Message {
     /// Only present on a summary paired with a command in the same native turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_command_seq: Option<i64>,
-    pub role: String,
+    #[serde(flatten)]
+    pub role: MessageRole,
     pub text: String,
     pub ts: Option<String>,
     /// Target file of a tool call (read/edit/write/...); drives the file
@@ -76,6 +87,83 @@ pub struct Message {
     /// carries pixel bytes inline. Empty for every other row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+}
+
+/// Role-specific presentation data. Existing fork and Web callers construct
+/// plain roles with .into(). Keep that shorthand and the flat IPC shape.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRole {
+    role: String,
+    /// Public identity recovered only from an accepted host-sent agent frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_badge: Option<AgentBadge>,
+    /// Attachment count used by export-only rows when image bytes were not
+    /// materialized. Ordinary timeline rows keep using `images`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_count: Option<u32>,
+}
+
+impl MessageRole {
+    pub fn as_str(&self) -> &str {
+        &self.role
+    }
+}
+
+impl From<&str> for MessageRole {
+    fn from(role: &str) -> Self {
+        Self {
+            role: role.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for MessageRole {
+    fn from(role: String) -> Self {
+        Self {
+            role,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::ops::Deref for MessageRole {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.role
+    }
+}
+
+impl PartialEq for MessageRole {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role
+    }
+}
+
+impl PartialEq<&str> for MessageRole {
+    fn eq(&self, other: &&str) -> bool {
+        self.role == *other
+    }
+}
+
+impl std::fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.role.fmt(f)
+    }
+}
+
+impl rusqlite::ToSql for MessageRole {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        self.role.to_sql()
+    }
+}
+
+impl std::ops::Deref for Message {
+    type Target = MessageRole;
+    fn deref(&self) -> &Self::Target {
+        &self.role
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
