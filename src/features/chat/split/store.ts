@@ -1,9 +1,11 @@
 import { create } from "zustand";
 import i18n from "@/lib/i18n";
 import { readStoredJson, writeStored } from "@/lib/storage";
+import { isChatSurfaceInView } from "../center-surfaces";
 import { useChatStore } from "../store";
 import { composerSourceChanged, historyRoute, sessionsByKey, sourceConflict } from "../store/session-utils";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
+import { clearDraftPendingUnseen } from "../store/stream";
 import {
   findPane,
   listPanes,
@@ -69,9 +71,27 @@ function paneHolding(root: LayoutNode | null, session: ActiveSession | null): st
   return listPanes(root).find((pane) => keyOf(pane.session) === key)?.id ?? null;
 }
 
+function clearSessionUnseen(session: ActiveSession | null | undefined): void {
+  if (!isChatSurfaceInView()) return;
+  const key = keyOf(session);
+  if (!key) return;
+  if (parseDraftSessionKey(key)) {
+    clearDraftPendingUnseen(key);
+    return;
+  }
+  const { unseen = {}, unseenErrors = {} } = useChatStore.getState();
+  if (!unseen[key] && !unseenErrors[key]) return;
+  const nextUnseen = { ...unseen };
+  delete nextUnseen[key];
+  const nextErrors = { ...unseenErrors };
+  delete nextErrors[key];
+  useChatStore.setState({ unseen: nextUnseen, unseenErrors: nextErrors });
+}
+
 /** 激活一个会话：分屏里点格子、拖入会话、聚焦切换都走这里，页签条随之跟上。 */
 function activateSession(session: ActiveSession | null | undefined): void {
   if (!session) return;
+  clearSessionUnseen(session);
   const chat = useChatStore.getState();
   if (chat.active && keyOf(chat.active) === keyOf(session)) return;
   chat.focusTab(session.engine, session.sessionId, session.workspacePath);
@@ -136,6 +156,7 @@ function createDropActions(
         const second = zone === "left" || zone === "top" ? soloPane : droppedPane;
         commit({ root: makeBranch(direction, first, second), focusedPaneId: droppedPane.id });
         if (!sameActive) activateSession(session);
+        else clearSessionUnseen(session);
         return;
       }
 

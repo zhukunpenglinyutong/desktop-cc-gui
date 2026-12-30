@@ -96,12 +96,16 @@ function directoryActions({ get, set }: WorkspaceDeps): Pick<
   };
 }
 
-function removedSessionKeys(current: ChatStore, removedPath: string): Set<string> {
+function removedSessionKeys(
+  current: ChatStore,
+  removedPath: string,
+  preSessions: ChatStore["sessions"],
+): Set<string> {
   // Evict cached session state belonging to the removed workspace:
   // real session keys come from the list cache, pending-chat keys
   // carry the path in the key itself.
   const dead = new Set<string>();
-  for (const sess of current.sessions) {
+  for (const sess of [...preSessions, ...current.sessions]) {
     if (sess.workspacePath === removedPath) {
       dead.add(sessionKey(sess.engine, sess.sessionId, ""));
     }
@@ -116,6 +120,7 @@ function removedSessionKeys(current: ChatStore, removedPath: string): Set<string
     ...Object.keys(current.bySession),
     ...Object.keys(current.drafts),
     ...Object.keys(current.unseen),
+    ...Object.keys(current.unseenErrors ?? {}),
     // A pending chat may hold only pictures: no draft, no session yet.
     ...Object.keys(current.composerAttachments),
   ]) {
@@ -123,11 +128,16 @@ function removedSessionKeys(current: ChatStore, removedPath: string): Set<string
       dead.add(key);
     }
   }
-  // A native session key omits the path. Keep shared state while a
-  // second workspace still has the same conversation open.
+  // A native session key omits the path. Keep shared state while a second
+  // workspace still owns the same engine/sessionId (open tab or registered session).
   for (const tab of current.openTabs) {
     if (tab.workspacePath !== removedPath) {
       dead.delete(sessionKey(tab.engine, tab.sessionId, tab.workspacePath));
+    }
+  }
+  for (const sess of [...current.sessions, ...current.hiddenRemoteSessions]) {
+    if (sess.workspacePath !== removedPath) {
+      dead.delete(sessionKey(sess.engine, sess.sessionId, sess.workspacePath));
     }
   }
   return dead;
@@ -136,24 +146,28 @@ function removedSessionKeys(current: ChatStore, removedPath: string): Set<string
 function dropWorkspaceSessions(
   { set, get, activateTab, forgetClosedTabs }: WorkspaceDeps,
   removedPath: string,
+  preSessions: ChatStore["sessions"],
 ) {
-  const dead = removedSessionKeys(get(), removedPath);
+  const dead = removedSessionKeys(get(), removedPath, preSessions);
   if (dead.size > 0) {
     forgetClosedTabs(dead);
     set((s) => {
       const bySession = { ...s.bySession };
       const drafts = { ...s.drafts };
       const unseen = { ...s.unseen };
+      const unseenErrors = { ...s.unseenErrors };
       for (const key of dead) {
         delete bySession[key];
         delete drafts[key];
         delete unseen[key];
+        delete unseenErrors[key];
       }
       return {
         bySession,
         pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, dead),
         drafts,
         unseen,
+        unseenErrors,
         ...dropComposerState(s, dead, removedPath),
       };
     });
@@ -178,15 +192,21 @@ function removeWorkspaceAction(deps: WorkspaceDeps): ChatStore["removeWorkspace"
   return async (id) => {
     try {
       const removedPath = get().workspaces.find((w) => w.id === id)?.path;
+      const preSessions = get().sessions;
       await ipc.removeWorkspace(id);
       await get().refreshWorkspaces();
+      // refreshWorkspaces swallows listWorkspaces errors; drop the removed
+      // workspace locally so late events cannot resurrect its monitor items.
+      if (get().workspaces.some((w) => w.id === id)) {
+        set((s) => ({ workspaces: s.workspaces.filter((w) => w.id !== id) }));
+      }
       set({ actionError: null });
       if (!removedPath) return;
       // The composer's per-root picker caches die with the workspace.
       pruneMentionIndex(removedPath);
       pruneSlashCommands(removedPath);
       prunePrompts(removedPath);
-      dropWorkspaceSessions(deps, removedPath);
+      dropWorkspaceSessions(deps, removedPath, preSessions);
     } catch (error) {
       set({ actionError: errorText(error) });
     }

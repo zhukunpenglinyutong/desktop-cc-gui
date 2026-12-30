@@ -8,11 +8,12 @@ import { codexForkTarget } from "../fork";
 import { sessionKey, useChatStore, type ActiveSession } from "../store";
 import { ErrorBanner } from "./ErrorBanner";
 
-export function SessionErrorBanner({ active, channels, message, onDismiss }: {
+export function SessionErrorBanner({ active, channels, message, onDismiss, onRetry }: {
   active: ActiveSession;
   channels?: ChannelOption[];
   message: string;
   onDismiss: () => void;
+  onRetry?: () => void;
 }) {
   const { t } = useTranslation();
   const { engine, sessionId, workspacePath } = active;
@@ -31,6 +32,7 @@ export function SessionErrorBanner({ active, channels, message, onDismiss }: {
         className="mx-4 mt-3"
         message={message}
         onDismiss={onDismiss}
+        onRetry={onRetry}
         action={target && label ? {
           label: t("chat.codexForkChannel"),
           onClick: () => setConfirm({ target, label }),

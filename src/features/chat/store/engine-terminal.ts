@@ -302,7 +302,7 @@ export function onError(
   dropRunUsage(event.runId);
   // Failed turns can still create a transcript; index it just as onDone does.
   ipc.rescanSessions().catch(() => {});
-  deps.markUnseenIfBackground(key);
+  deps.markUnseenIfBackground(key, { failed: true, runId: event.runId });
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
   if (!prev.interrupted) {
@@ -501,7 +501,7 @@ export function onDone(
   scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
-  deps.markUnseenIfBackground(key);
+  deps.markUnseenIfBackground(key, { failed: false, runId: event.runId });
   // 一轮对话落定（正常完成或被用户中断）时计数；是否到节奏、用哪个 Bot
   // 复盘由记忆模块判断（features/bots/memory-review.ts）。
   deps.turnSettled?.(key);

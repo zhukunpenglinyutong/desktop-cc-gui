@@ -60,6 +60,7 @@ export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   computerUseRows: WeakSet<object>;
   pendingSends: Map<string, { cancelled: boolean; runId: string }>;
   drainQueue: (key: string) => void;
+  markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
 }
 
 function resolveSelection({ get }: SendContext, tab: ActiveSession, key: string) {

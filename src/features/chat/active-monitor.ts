@@ -2,10 +2,10 @@ import { pendingInteractions } from "./pending-interactions";
 import { sessionTitle } from "@/lib/session-title";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "./store/persistence";
 import type { ChatStore } from "./store/types";
-import { sessionsByKey } from "./store/session-utils";
+import { catalogCollisionKeys, matchesHistorySource, sessionsByKey } from "./store/session-utils";
 
 type MonitorStatus = "permission" | "question" | "plan" | "running";
-type StatusByKey = Partial<Record<string, MonitorStatus>>;
+export type StatusByKey = Partial<Record<string, MonitorStatus>>;
 
 interface ActiveMonitorItem {
   key: string;
@@ -15,6 +15,15 @@ interface ActiveMonitorItem {
   workspaceName: string;
   status: MonitorStatus;
   retrying: boolean;
+}
+
+export interface CompletedMonitorItem {
+  key: string;
+  engine: string;
+  title: string;
+  workspacePath: string;
+  workspaceName: string;
+  failed: boolean;
 }
 
 /** The status values stay shallow-equal while only message text is streaming. */
@@ -90,4 +99,103 @@ export function deriveActiveMonitorItems(
     a.key.localeCompare(b.key) ||
     originalOrder(a.key) - originalOrder(b.key),
   );
+}
+
+/** Unread finished sessions (completed or failed) carry the sidebar's `unseen`
+ *  flag; sessions back in an active state stay in ActiveMonitor. */
+export function deriveCompletedMonitorItems(
+  {
+    sessions,
+    openTabs = [],
+    bySession = {},
+    unseen,
+    unseenErrors = {},
+    workspaces = [],
+    archivedWorkspaces = [],
+    initialized = false,
+  }: Pick<ChatStore, "sessions" | "unseen"> &
+    Partial<
+      Pick<
+        ChatStore,
+        "openTabs" | "bySession" | "unseenErrors" | "workspaces" | "archivedWorkspaces" | "initialized"
+      >
+    >,
+  statuses: StatusByKey = {},
+  untitled = "",
+): CompletedMonitorItem[] {
+  let hasUnseen = false;
+  for (const key in unseen) {
+    if (unseen[key]) {
+      hasUnseen = true;
+      break;
+    }
+  }
+  if (!hasUnseen) return [];
+  const enforceRegistered = initialized || workspaces.length > 0;
+  const archivedIds = archivedWorkspaces.length > 0 ? new Set(archivedWorkspaces) : null;
+  const archivedPaths = new Set<string>();
+  const registeredPaths = new Set<string>();
+  for (const w of workspaces) {
+    registeredPaths.add(w.path);
+    if (archivedIds?.has(w.id)) archivedPaths.add(w.path);
+  }
+  const collisions = catalogCollisionKeys(sessions);
+  const openTabByKey = new Map<string, ActiveSession>();
+  for (const tab of openTabs) {
+    if (!tab.sessionId) continue;
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    if (!openTabByKey.has(key)) openTabByKey.set(key, tab);
+  }
+  const byKey = new Map<string, CompletedMonitorItem & { updatedAt: number }>();
+  for (const s of sessions) {
+    const key = sessionKey(s.engine, s.sessionId, s.workspacePath);
+    if (!unseen[key] || statuses[key]) continue;
+    // When multiple workspaces share one engine/sessionId, never guess by list
+    // order: attribute the unread mark to the recorded historySource (or open
+    // tab) that actually ran it.
+    const source = bySession[key]?.historySource;
+    if (source && !matchesHistorySource(s, source)) continue;
+    if (!source && collisions.has(key)) {
+      const tab = openTabByKey.get(key);
+      if (tab && tab.workspacePath !== s.workspacePath) continue;
+    }
+    if (archivedPaths.has(s.workspacePath)) continue;
+    if (enforceRegistered && !registeredPaths.has(s.workspacePath)) continue;
+    if (byKey.has(key)) continue;
+    byKey.set(key, {
+      key,
+      engine: s.engine,
+      title: sessionTitle(s, untitled),
+      workspacePath: s.workspacePath,
+      workspaceName: s.workspacePath.split(/[\\/]/).filter(Boolean).at(-1) ?? s.workspacePath,
+      failed: unseenErrors[key] === true,
+      updatedAt: s.updatedAt ?? 0,
+    });
+  }
+  // Open formal tabs bridge the gap before a new native session reaches the catalog.
+  for (const tab of openTabs) {
+    if (!tab.sessionId) continue;
+    const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    if (!unseen[key] || statuses[key] || byKey.has(key)) continue;
+    const source = bySession[key]?.historySource;
+    if (source && source.workspacePath !== tab.workspacePath) continue;
+    if (archivedPaths.has(tab.workspacePath)) continue;
+    if (enforceRegistered && !registeredPaths.has(tab.workspacePath)) continue;
+    byKey.set(key, {
+      key,
+      engine: tab.engine,
+      title: untitled,
+      workspacePath: tab.workspacePath,
+      workspaceName: tab.workspacePath.split(/[\\/]/).filter(Boolean).at(-1) ?? tab.workspacePath,
+      failed: unseenErrors[key] === true,
+      updatedAt: 0,
+    });
+  }
+  return [...byKey.values()]
+    .sort((a, b) =>
+      b.updatedAt - a.updatedAt ||
+      a.title.localeCompare(b.title) ||
+      a.key.localeCompare(b.key),
+    )
+    .map(({ updatedAt: _updatedAt, ...item }) => item);
 }

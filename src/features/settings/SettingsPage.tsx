@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
+import { registerFullscreenChatOverlay } from "@/features/chat/center-surfaces";
 import type { TFunction } from "i18next";
 import type { EngineInfo } from "@/lib/ipc";
 import { useTranslation } from "react-i18next";
@@ -194,6 +195,7 @@ function cliGroups(
  * (plan §4.2 #1).
  */
 export default function SettingsPage() {
+  useLayoutEffect(() => registerFullscreenChatOverlay(), []);
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();

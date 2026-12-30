@@ -14,7 +14,7 @@ import { isCompressedCodexSession } from "@/lib/session-file";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
 import { recentPointerAnchor } from "@/lib/pointer-anchor";
-import { matchesHistorySource, sessionsByKey } from "./store/session-utils";
+import { catalogThreadId, matchesHistorySource, sessionsByKey } from "./store/session-utils";
 import { resolveExportTarget } from "./export-target";
 import { parseDraftSessionKey, sessionKey, useChatStore } from "./store";
 import { claudeResumeCommand } from "./claude-resume-command";
@@ -140,20 +140,37 @@ function useThreadActions(
     return current;
   }, [sessionById, t]);
   const handleThreadSelect = useCallback(
-    (id: string) => {
+    (id: string, workspacePath?: string) => {
       navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces();
-      const row = thread(id);
+      const state = useChatStore.getState();
+      const lookupId =
+        workspacePath !== undefined
+          ? catalogThreadId(sessionsByKey(state.sessions), id, workspacePath)
+          : id;
+      const row = thread(lookupId);
       if (row === null) return;
-      const session = row ?? sessionFromThreadId(id) ??
-        useChatStore.getState().pendingPlanReviewsByKey[id]?.[0];
+      const matchedTab =
+        !row && workspacePath !== undefined
+          ? state.openTabs.find(
+              (t) =>
+                sessionKey(t.engine, t.sessionId, t.workspacePath) === id &&
+                t.workspacePath === workspacePath,
+            )
+          : undefined;
+      const session =
+        row ??
+        matchedTab ??
+        sessionFromThreadId(id) ??
+        state.pendingPlanReviewsByKey[id]?.[0];
       if (!session) return;
+      const targetWorkspace = workspacePath ?? session.workspacePath;
       if (session.sessionId === null) {
-        focusTab(session.engine, null, session.workspacePath);
+        focusTab(session.engine, null, targetWorkspace);
       } else {
-        void selectSession(session.engine, session.sessionId, session.workspacePath);
+        void selectSession(session.engine, session.sessionId, targetWorkspace);
       }
       collapseSidebarOnMobile();
     },

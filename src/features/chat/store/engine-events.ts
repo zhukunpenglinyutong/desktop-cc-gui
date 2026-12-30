@@ -99,7 +99,7 @@ export interface EngineEventDeps {
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
-  markUnseenIfBackground: (key: string) => void;
+  markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
   /** Insert/bump a freshly created session in the sidebar list cache. */
   upsertSessionMeta: (meta: SessionMeta) => void;
   /** Re-fetch the latest token usage from session history for the given session key. */

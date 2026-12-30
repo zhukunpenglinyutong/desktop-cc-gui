@@ -8,11 +8,13 @@ const AUTO_DISMISS_MS = 10_000;
 export function ErrorBanner({
   message,
   onDismiss,
+  onRetry,
   className,
   action,
 }: {
   message: string | null;
   onDismiss: () => void;
+  onRetry?: () => void;
   className?: string;
   action?: { label: string; onClick: () => void; pending: boolean };
 }) {
@@ -29,7 +31,7 @@ export function ErrorBanner({
   }, [message]);
 
   useEffect(() => {
-    if (!message || paused) return;
+    if (!message || paused || onRetry) return;
     startedAt.current = Date.now();
     const timer = window.setTimeout(() => {
       remainingMs.current = 0;
@@ -42,7 +44,7 @@ export function ErrorBanner({
         remainingMs.current - (Date.now() - startedAt.current),
       );
     };
-  }, [message, onDismiss, paused]);
+  }, [message, onDismiss, onRetry, paused]);
 
   if (!message) return null;
   return (
@@ -78,6 +80,15 @@ export function ErrorBanner({
           </button>
         )}
       </span>
+      {onRetry && (
+        <button
+          type="button"
+          onClick={onRetry}
+          className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-caption-1-medium underline-offset-2 hover:bg-background-tertiary-hover hover:underline"
+        >
+          {t("common.retry")}
+        </button>
+      )}
       <button
         type="button"
         aria-label={t("common.close")}

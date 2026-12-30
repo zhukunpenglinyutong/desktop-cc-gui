@@ -1,7 +1,7 @@
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
-import { sessionKey } from "./persistence";
+import { parseDraftSessionKey, sessionKey } from "./persistence";
 import {
   EMPTY_SESSION,
   applyPendingStream,
@@ -12,6 +12,7 @@ import {
   patchSession,
   rememberSettledRun,
   runRouting,
+  settledRuns,
   setSessionFlag,
   settleLiveRows,
   untrackRun,
@@ -49,6 +50,8 @@ export interface MessagingDeps {
   get: StoreGet;
   loadHistoryPage: LoadHistoryPage;
   subscribe: StoreSubscribe;
+  /** Returns true when `key` is currently rendered on screen (e.g. an open split pane). */
+  isSessionInView?: (key: string) => boolean;
 }
 
 /** The one answer value a question card sends. A multi-select pick arrives as
@@ -364,7 +367,7 @@ export function createMessagingActions(
   /** After a turn ends, send the oldest queued message for that session. */
   drainQueue: (key: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
-  markUnseenIfBackground: (key: string) => void;
+  markUnseenIfBackground: (key: string, options?: { failed?: boolean; runId?: string }) => void;
 } {
   const { set, get } = deps;
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
@@ -379,19 +382,50 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   const runtime: SendContext = {
-    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue, markUnseenIfBackground,
   };
   const stop = (key: string) => interruptByKey(runtime, key);
 
   /** Flag a finished background session as unseen so the sidebar shows the
-   * green dot until the user opens it; the watched active tab never flags. */
-  function markUnseenIfBackground(key: string) {
-    const active = get().active;
-    const activeKey = active
-      ? sessionKey(active.engine, active.sessionId, active.workspacePath)
-      : null;
-    if (key === activeKey) return;
-    set((s) => (s.unseen[key] ? {} : { unseen: { ...s.unseen, [key]: true } }));
+   * unread indicator until the user opens it; visible panes never flag.
+   * Unindexed `new:` draft keys never write to `unseen`, but defer onto the
+   * settled run so adoption can promote them onto the formal key. */
+  function markUnseenIfBackground(
+    key: string,
+    options?: { failed?: boolean; runId?: string },
+  ) {
+    if (deps.isSessionInView) {
+      if (deps.isSessionInView(key)) return;
+    } else {
+      const active = get().active;
+      const activeKey = active
+        ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+        : null;
+      if (key === activeKey) return;
+    }
+    const failed = options?.failed === true;
+    if (parseDraftSessionKey(key)) {
+      if (options?.runId) {
+        const terminal = settledRuns.get(options.runId);
+        if (terminal) terminal.pendingUnseen = { failed, key };
+      }
+      return;
+    }
+    set((s) => {
+      const prevErrors = s.unseenErrors ?? {};
+      const hadUnseen = s.unseen[key] === true;
+      const hadError = prevErrors[key] === true;
+      if (hadUnseen && hadError === failed) return {};
+      const unseen = hadUnseen ? s.unseen : { ...s.unseen, [key]: true };
+      let unseenErrors = prevErrors;
+      if (failed && !hadError) {
+        unseenErrors = { ...prevErrors, [key]: true };
+      } else if (!failed && hadError) {
+        unseenErrors = { ...prevErrors };
+        delete unseenErrors[key];
+      }
+      return { unseen, unseenErrors };
+    });
   }
 
   return {

@@ -160,7 +160,7 @@ function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: 
 }
 
 function activateSession(
-  { get, set }: SessionDeps,
+  { get, set, isChatSurfaceInView }: SessionDeps,
   key: string,
   engine: string,
   sessionId: string,
@@ -199,7 +199,10 @@ function activateSession(
         : s.openTabs;
     if (openTabs !== s.openTabs) persistTabs(openTabs, tab);
     else if (s.active !== tab) persistActiveTab(tab);
-    const unseen = key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
+    const clearUnseen = isChatSurfaceInView?.() ?? true;
+    const unseen = clearUnseen && key in s.unseen ? omitKey(s.unseen, key) : s.unseen;
+    const prevErrors = s.unseenErrors ?? {};
+    const unseenErrors = clearUnseen && key in prevErrors ? omitKey(prevErrors, key) : s.unseenErrors;
     shouldDispatchRestored = !s.restoredSessionKeys[key];
     const restoredSessionKeys = shouldDispatchRestored
       ? { ...s.restoredSessionKeys, [key]: true as const }
@@ -208,6 +211,7 @@ function activateSession(
       openTabs === s.openTabs &&
       s.active === tab &&
       unseen === s.unseen &&
+      unseenErrors === s.unseenErrors &&
       s.activeEngine === engine &&
       bySession === s.bySession &&
       restoredSessionKeys === s.restoredSessionKeys
@@ -218,6 +222,7 @@ function activateSession(
       openTabs,
       active: tab,
       unseen,
+      ...(unseenErrors !== s.unseenErrors ? { unseenErrors } : {}),
       activeEngine: engine,
       ...(bySession !== s.bySession ? { bySession } : {}),
       ...(restoredSessionKeys !== s.restoredSessionKeys
@@ -339,16 +344,20 @@ export class SessionHistory {
     // Defer the missing page until the next idle selection, so a disk
     // snapshot cannot overwrite live chunks.
     if (existing?.loading || (existing?.historyEvicted && existing.streaming)) return;
-    if (existing && !existing.historyEvicted && existing.messages.length > 0) {
+    if (existing && !existing.historyEvicted && existing.messages.length > 0 && !existing.historyLoadFailed) {
       void this.status.refreshSubagentStatus(key);
       return;
     }
+    // Retrying a failed first-page load must keep live messages observed before
+    // or during the failed read, deduplicating them against the loaded history.
+    const priorCount = existing?.historyLoadFailed ? 0 : (existing?.messages.length ?? 0);
     const reopened = get().pendingPlanReviewsByKey[key]?.find((review) => review.status === "deferred");
     const readId = ++this.historyReloadId;
     patchSession(set, key, {
       loading: true,
       historySource: source ?? cached?.historySource ?? { workspacePath },
       error: null,
+      historyLoadFailed: false,
       historyReadId: readId,
       ...(reopened && { planReviewResume: `${reopened.planId}:${reopened.revision}` }),
     });
@@ -366,9 +375,10 @@ export class SessionHistory {
       const pending = drainPending(key);
       const liveMessages = applyPendingStream(current, pending);
       patchSession(set, key, {
-        messages: mergeFirstPage(history, liveMessages, existing?.messages.length ?? 0),
+        messages: mergeFirstPage(history, liveMessages, priorCount),
         historyReceipts: undefined,
         historyEvicted: false,
+        historyLoadFailed: false,
         recoverEarlyHistory: undefined,
         subagentHistory: page.subagentHistory,
         nextBefore: page.nextBefore,
@@ -386,7 +396,12 @@ export class SessionHistory {
       set((s) => mergeReviews(s, key, plans));
     } catch (error) {
       if (this.ownsRead(key, readId, source)) {
-        patchSession(set, key, { loading: false, historyReceipts: undefined, error: get().bySession[key].error ?? String(error) });
+        patchSession(set, key, {
+          loading: false,
+          historyReceipts: undefined,
+          historyLoadFailed: true,
+          error: get().bySession[key].error ?? String(error),
+        });
       }
     }
   };
@@ -431,7 +446,7 @@ export class SessionHistory {
           [key]: {
             ...cur, messages, subagentHistory, nextBefore: before, usage, turnUsage: null,
             historySource: session,
-            loading: false, historyEvicted: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
+            loading: false, historyEvicted: false, historyLoadFailed: false, recoverEarlyHistory: undefined, historyReceipts: undefined,
           },
         },
         pendingPlanReviewsByKey: updatePendingPlanReviews(s.pendingPlanReviewsByKey, key, planReviewsIn(messages), cur.planReviewResume),

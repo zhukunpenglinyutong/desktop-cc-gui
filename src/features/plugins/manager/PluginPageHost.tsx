@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
+import { registerFullscreenChatOverlay } from "@/features/chat/center-surfaces";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams } from "react-router-dom";
 import X from "lucide-react/dist/esm/icons/x";
@@ -29,6 +30,11 @@ export default function PluginPageHost() {
   useEffect(() => {
     if (!entry) navigate("/", { replace: true });
   }, [entry, navigate]);
+
+  useLayoutEffect(() => {
+    if (!entry) return;
+    return registerFullscreenChatOverlay();
+  }, [entry]);
 
   if (!entry) return null;
 

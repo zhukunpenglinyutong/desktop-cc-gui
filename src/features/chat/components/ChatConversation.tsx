@@ -206,6 +206,7 @@ function ConversationBody({
   codexChannels,
   sessionKey: key,
   onDismissError,
+  onRetryLoad,
   onLoadEarlier,
 }: {
   active: ActiveSession | null;
@@ -214,6 +215,7 @@ function ConversationBody({
   codexChannels?: ChannelOption[];
   sessionKey: string;
   onDismissError: () => void;
+  onRetryLoad?: () => void;
   onLoadEarlier: (sessionKey: string) => void;
 }) {
   const { t } = useTranslation();
@@ -227,7 +229,14 @@ function ConversationBody({
   return (
     <>
       {active && hasSession && sessionError && (
-        <SessionErrorBanner key={key} active={active} channels={codexChannels} message={sessionError} onDismiss={onDismissError} />
+        <SessionErrorBanner
+          key={key}
+          active={active}
+          channels={codexChannels}
+          message={sessionError}
+          onDismiss={onDismissError}
+          onRetry={onRetryLoad}
+        />
       )}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {!showTimeline && (
@@ -263,7 +272,11 @@ function useSessionFields(key: string) {
   const sessionError = useChatStore((s) =>
     key ? (s.bySession[key]?.error ?? null) : null,
   );
+  const historyLoadFailed = useChatStore((s) =>
+    key ? (s.bySession[key]?.historyLoadFailed ?? false) : false,
+  );
   const dismissSessionError = useChatStore((s) => s.dismissSessionError);
+  const selectSession = useChatStore((s) => s.selectSession);
   const queue = useChatStore((s) =>
     key ? (s.bySession[key]?.queue ?? EMPTY_QUEUE) : EMPTY_QUEUE,
   );
@@ -273,7 +286,7 @@ function useSessionFields(key: string) {
   const hasSession = useChatStore((s) => key in s.bySession);
   const draft = useChatStore((s) => s.drafts[key] ?? "");
   const sendShortcut = useChatStore((s) => s.sendShortcut);
-  return { streaming, sessionError, dismissSessionError, queue, sessionUsage, hasSession, draft, sendShortcut };
+  return { streaming, sessionError, historyLoadFailed, dismissSessionError, selectSession, queue, sessionUsage, hasSession, draft, sendShortcut };
 }
 
 function useTimelineActions(key: string, prepareFollow: () => ReturnType<PrepareFollow>) {
@@ -493,7 +506,7 @@ export const ChatConversation = memo(function ChatConversation({
     key, session, actions, branch, attachments, composer, menus, codexChannels,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   } = useConversation(active, engines, composerInputRef);
-  const { streaming, sessionError, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
+  const { streaming, sessionError, historyLoadFailed, selectSession, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
   const { images, pasteImages } = attachments;
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } = menus;
 
@@ -521,6 +534,11 @@ export const ChatConversation = memo(function ChatConversation({
           codexChannels={codexChannels}
           sessionKey={key}
           onDismissError={handleDismissSessionError}
+          onRetryLoad={
+            historyLoadFailed && active?.sessionId
+              ? () => void selectSession(active.engine, active.sessionId!, active.workspacePath)
+              : undefined
+          }
           onLoadEarlier={actions.handleLoadEarlier}
         />
       </SendFollowContext.Provider>

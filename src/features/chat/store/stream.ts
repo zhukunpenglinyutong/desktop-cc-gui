@@ -95,6 +95,8 @@ export interface SessionState {
   /** Only this automatic continuation may finish during a local handoff. */
   resumedRunId?: string;
   error: string | null;
+  /** First-page history load failed; keeps a retry entry in the error banner. */
+  historyLoadFailed?: boolean;
   /** Only valid for the matching error from this failed turn. */
   codexProviderConflict?: {
     message: string;
@@ -255,7 +257,16 @@ export const runRouting = new Map<string, string>();
 
 /** Bounded by engine-events. If a closed transcript is evicted, its run
  * can still be explicitly resumed without retaining that transcript. */
-export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string }>();
+export const settledRuns = new Map<string, { kind: "done" | "error"; recovered?: boolean; evictedKey?: string; error?: string; sessionId?: string; pendingUnseen?: { failed: boolean; key: string } }>();
+
+/** Clear deferred unread flags for a draft tab once the user has actually viewed it. */
+export function clearDraftPendingUnseen(draftKey: string): void {
+  for (const terminal of settledRuns.values()) {
+    if (terminal.pendingUnseen?.key === draftKey) {
+      delete terminal.pendingUnseen;
+    }
+  }
+}
 
 // An older backend may allocate a different id after the user has already
 // stopped the pending launch. There may no longer be a session to mark.

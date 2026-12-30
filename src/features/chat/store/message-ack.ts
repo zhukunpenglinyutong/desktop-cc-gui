@@ -194,6 +194,15 @@ function adoptNativeSession(
   });
   persistTabs(get().openTabs, get().active);
   announceNative(turn, sessionId, activeWasPending);
+  // First turn may have finished (done/error) before result.sessionId
+  // arrived; promote its deferred unread flag onto the formal key unless
+  // the user already viewed the draft tab.
+  const terminal = settledRuns.get(runId);
+  if (terminal?.pendingUnseen) {
+    const deferred = terminal.pendingUnseen;
+    delete terminal.pendingUnseen;
+    turn.context.markUnseenIfBackground(newKey, { failed: deferred.failed });
+  }
 }
 
 function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string) {
@@ -251,6 +260,35 @@ export function acceptLaunch(
     // session can lose its tab to an archive and still need the new id for
     // Esc. Never resurrect a missing pending key after migration.
     void events.reapOrphanedRuns(set, routeRun(result.runId, key));
+  }
+  // Clear any previous turn's unread flag only after this send is confirmed
+  // live and still owns the session — BEFORE replaying buffered events so a
+  // buffered terminal event for this run can still set its own fresh unseen.
+  const preReplayKey = runRouting.get(result.runId) ?? knownKey ?? (
+    result.sessionId && !tab.sessionId
+      ? sessionKey(engine, result.sessionId, tab.workspacePath)
+      : key);
+  if (
+    !settled &&
+    !pendingSend.cancelled &&
+    pendingSends.get(key) === pendingSend &&
+    !get().bySession[preReplayKey]?.interrupted
+  ) {
+    set((s) => {
+      const prevErrors = s.unseenErrors ?? {};
+      const dropLive = preReplayKey in s.unseen || preReplayKey in prevErrors;
+      const dropOrig = key !== preReplayKey && (key in s.unseen || key in prevErrors);
+      if (!dropLive && !dropOrig) return {};
+      const unseen = { ...s.unseen };
+      const unseenErrors = { ...prevErrors };
+      delete unseen[preReplayKey];
+      delete unseenErrors[preReplayKey];
+      if (key !== preReplayKey) {
+        delete unseen[key];
+        delete unseenErrors[key];
+      }
+      return { unseen, unseenErrors };
+    });
   }
   events.replayBufferedEngineEvents(result.runId, replayDeps);
   // Stop can precede native spawn while invoke is still in flight; retry

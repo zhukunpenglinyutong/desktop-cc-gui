@@ -255,12 +255,14 @@ function reconcileSessions(
   const bySession = { ...s.bySession };
   const drafts = { ...s.drafts };
   const unseen = { ...s.unseen };
+  const unseenErrors = { ...s.unseenErrors };
   const streamingByKey = { ...s.streamingByKey };
   const retryingByKey = { ...s.retryingByKey };
   for (const key of Object.keys(archivedSessionKeys)) {
     delete bySession[key];
     delete drafts[key];
     delete unseen[key];
+    delete unseenErrors[key];
     delete streamingByKey[key];
     delete retryingByKey[key];
   }
@@ -320,6 +322,7 @@ function reconcileSessions(
     pendingPlanReviewsByKey: withoutPendingPlanReviews(s.pendingPlanReviewsByKey, Object.keys(archivedSessionKeys)),
     drafts,
     unseen,
+    unseenErrors,
     streamingByKey,
     retryingByKey,
     ...dropArchivedAttachments(s, archivedSessionKeys),

@@ -139,6 +139,7 @@ export function messages(text: Localize) {
       search: text("搜索", "Search", "검색"),
       loading: text("加载中…", "Loading…", "불러오는 중…"),
       error: text("错误", "Error", "오류"),
+      retry: text("重试", "Retry", "다시 시도"),
       refresh: text("刷新", "Refresh", "새로고침"),
       copied: text("已复制", "Copied", "복사됨"),
       confirmCloseApp: text(
