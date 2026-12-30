@@ -30,7 +30,7 @@ export function changelogEntryFor(version: string): ChangelogEntry | undefined {
 export const CHANGELOG_DATA: ChangelogEntry[] = [
   {
     version: "1.3.3",
-    date: "2026-12-27",
+    date: "2026-12-30",
     content: {
       zh: `✨ 会话导出与续聊
 - **会话可以复制或保存为 Markdown**（#1672）。右键点击侧栏会话或页签，选择「导出为 Markdown」，也可从聊天标题栏或命令面板导出。导出保留代码缩进。思考内容和工具调用默认不包含，可按需勾选。记录损坏或问答顺序不明时会停止导出并提示。
