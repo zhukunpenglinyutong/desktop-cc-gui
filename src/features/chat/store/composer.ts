@@ -74,7 +74,7 @@ export function createComposerActions(
       set({ actionError: null });
     },
     dismissSessionError: (key) => {
-      patchSession(set, key, { error: null });
+      patchSession(set, key, { error: null, codexProviderConflict: undefined });
     },
     setSessionError: (key, message) => {
       patchSession(set, key, { error: message });

@@ -3,6 +3,7 @@ import type { TFunction } from "i18next";
 import Archive from "lucide-react/dist/esm/icons/archive";
 import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import Copy from "lucide-react/dist/esm/icons/copy";
+import Download from "lucide-react/dist/esm/icons/download";
 import FilePenLine from "lucide-react/dist/esm/icons/file-pen-line";
 import FileDown from "lucide-react/dist/esm/icons/file-down";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
@@ -22,12 +23,17 @@ import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
 import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
+import { useChatStore } from "@/features/chat/store";
+import { matchesHistorySource, sessionsByKey } from "@/features/chat/store/session-utils";
+import type { SessionMeta } from "@/lib/ipc";
+import { isCompressedCodexSession } from "@/lib/session-file";
 import { isWeb } from "@/lib/platform";
 
 export interface ThreadMenuState {
   x: number;
   y: number;
   threadId: string;
+  source?: SessionMeta;
 }
 
 type MenuEntry = ContextMenuEntry | "separator";
@@ -45,6 +51,8 @@ function joinSections(sections: MenuEntry[][]): MenuEntry[] {
 
 // threadId 约定为 "<engine>/<sessionId>"（侧栏行 id），引擎段不含 "/"。
 function parseThreadTarget(threadId: string): SessionMenuTarget | null {
+  // A workspace-scoped key has no unambiguous target in the plugin API.
+  if (threadId.startsWith("[")) return null;
   const slash = threadId.indexOf("/");
   return slash > 0
     ? { engine: threadId.slice(0, slash), sessionId: threadId.slice(slash + 1) }
@@ -55,12 +63,14 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
 function buildHostSections({
   threadId,
   isDraft,
+  compressed,
   t,
   onThreadAction,
   onCopyId,
 }: {
   threadId: string;
   isDraft: boolean;
+  compressed: boolean;
   t: TFunction;
   onThreadAction?: (id: string, action: ThreadAction) => void;
   onCopyId?: (id: string) => void;
@@ -109,20 +119,28 @@ function buildHostSections({
         onSelect: () => onThreadAction(threadId, "reveal"),
       });
       actions.push({
-        id: "export-markdown",
-        label: t("chat.exportMarkdown"),
+        id: "quick-export-markdown",
+        label: t("chat.quickExportMarkdown"),
         icon: <FileDown className="size-4" aria-hidden />,
-        onSelect: () => onThreadAction(threadId, "exportMarkdown"),
+        onSelect: () => onThreadAction(threadId, "quickExportMarkdown"),
       });
     }
-    if (parseThreadTarget(threadId)?.engine !== "agy") {
+    if (target && target.engine !== "agy") {
       actions.push({
         id: "edit-session",
+        disabled: compressed,
+        title: compressed ? t("chat.sessionEditCompressed") : undefined,
         label: t("chat.editSession"),
         icon: <FilePenLine className="size-4" aria-hidden />,
         onSelect: () => onThreadAction(threadId, "edit"),
       });
     }
+    actions.push({
+      id: "export-markdown",
+      label: t("chat.exportSessionMarkdown"),
+      icon: <Download className="size-4" aria-hidden />,
+      onSelect: () => onThreadAction(threadId, "exportMarkdown"),
+    });
     actions.push({
       id: "refresh-rendering",
       label: t("chat.refreshSessionRendering"),
@@ -211,7 +229,10 @@ export function ThreadContextMenu({
   const pluginDefs = useRegistry(sessionMenuRegistry);
   const isDraft = menu.threadId.startsWith("new:");
 
+  const row = useChatStore((state) => sessionsByKey(state.sessions).get(menu.threadId));
+  const compressed = !!row && isCompressedCodexSession(row);
   const hostSections = buildHostSections({
+    compressed,
     threadId: menu.threadId,
     isDraft,
     t,
@@ -226,7 +247,17 @@ export function ThreadContextMenu({
     buildSplitEntries(menu.threadId, t),
     ...hostSections,
     pluginSection,
-  ]);
+  ]).map((entry) => {
+    if (entry === "separator" || !menu.source) return entry;
+    return { ...entry, onSelect: () => {
+      const current = sessionsByKey(useChatStore.getState().sessions).get(menu.threadId);
+      if (!current || !matchesHistorySource(current, menu.source)) {
+        useChatStore.setState({ actionError: t("chat.exportMarkdown.sourceError") });
+        return;
+      }
+      entry.onSelect();
+    } };
+  });
 
   return (
     <ContextMenu

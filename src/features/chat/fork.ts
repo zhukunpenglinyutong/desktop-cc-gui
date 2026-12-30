@@ -1,3 +1,22 @@
+import type { ChatStore } from "./store/types";
+import { sameTab, sessionKey, type ActiveSession } from "./store/persistence";
+import { resolveSessionProvider } from "./store/stream";
+import { sessionsByKey } from "./store/session-utils";
+
+/** Preserve the destination object's identity through the confirmation.
+ *  A later error, even with the same text, needs its own confirmation. */
+export function codexForkTarget(s: ChatStore, tab: ActiveSession) {
+  const { engine, sessionId, workspacePath } = tab;
+  if (engine !== "codex" || !sessionId || !s.active || !sameTab(s.active, engine, sessionId, workspacePath)) return;
+  const key = sessionKey(engine, sessionId, workspacePath);
+  const session = s.bySession[key];
+  const conflict = session?.codexProviderConflict;
+  if (!conflict || conflict.message !== session.error || session.streaming || s.streamingByKey[key] ||
+      s.archivedSessionKeys[key] || resolveSessionProvider(tab, session, s.providers.codex) !== conflict.channel.providerId) return;
+  const meta = sessionsByKey(s.sessions).get(key);
+  if (meta && !meta.remote && meta.workspacePath === workspacePath) return conflict.channel;
+}
+
 /**
  * 会话分叉入口的可用性判定。
  *

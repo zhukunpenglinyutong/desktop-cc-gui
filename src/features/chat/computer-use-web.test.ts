@@ -1,5 +1,6 @@
+import { computerUseIpc, engine } from "./chat-ipc-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type EngineInfo } from "@/lib/ipc";
+import { ipc } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
 
 /**
@@ -12,44 +13,13 @@ vi.mock("@/lib/platform", async (original) => ({
   ...(await original<typeof import("@/lib/platform")>()),
   isWeb: true,
 }));
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    interruptSession: vi.fn(async () => true),
-    computerUseSetActive: vi.fn(async () => {}),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-    refreshSessionUsage: vi.fn(async () => null),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
+vi.mock("@/lib/ipc", () => ({ ipc: computerUseIpc() }));
 const WS = "/tmp/ws";
 const { useChatStore } = await import("./store");
 const { sessionKey } = await import("./store/persistence");
 const { computerUseRefusalKey } = await import("./computer-use");
 
 const KEY = sessionKey("omp", "s-1", WS);
-
-function engine(id: string, supportsComputerUse: boolean): EngineInfo {
-  return {
-    id,
-    available: true,
-    enabled: true,
-    supportsImages: true,
-    supportsComputerUse,
-    permissions: ["auto"],
-  };
-}
 
 describe("computer use on a web-access client", () => {
   beforeEach(() => {

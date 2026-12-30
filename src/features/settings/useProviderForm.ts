@@ -1,9 +1,10 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
 import type { EngineId } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import {
+  CLAUDE_MODEL_SLOTS,
   DEFAULT_CODEX_AUTH_JSON,
   OFFICIAL_BASE_URL,
   OFFICIAL_CODEX_BASE_URL,
@@ -75,139 +76,114 @@ function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFor
   return base;
 }
 
-/** Claude model-slot values parsed out of a settings.json text. */
-function slotsFromJson(settingsJson: string): Record<ClaudeModelSlot, string> {
+type ChangeValue = Dispatch<SetStateAction<ProviderFormValue>>;
+type ModelSlots = Record<ClaudeModelSlot, string>;
+
+function objectValue(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function readClaudeSettings(text: string) {
   try {
-    const parsed: unknown = JSON.parse(settingsJson);
-    const env = (parsed as Record<string, unknown> | null)?.env;
-    if (!env || typeof env !== "object") return { ...EMPTY_SLOTS };
-    const read = (key: string) => {
-      const v = (env as Record<string, unknown>)[key];
-      return typeof v === "string" ? v : "";
-    };
-    return {
-      fable: read("ANTHROPIC_DEFAULT_FABLE_MODEL"),
-      sonnet: read("ANTHROPIC_DEFAULT_SONNET_MODEL"),
-      opus: read("ANTHROPIC_DEFAULT_OPUS_MODEL"),
-      haiku: read("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-    };
+    const settings: unknown = JSON.parse(text);
+    if (!objectValue(settings)) return null;
+    const env = settings.env === undefined ? {} : settings.env;
+    if (!objectValue(env)) return null;
+    return { settings, env };
   } catch {
-    return { ...EMPTY_SLOTS };
+    return null;
   }
 }
 
-/**
- * Form state + mutations for ProviderDialog: the flat ProviderFormValue, the
- * claude model slots mirrored into the JSON editor both ways, preset
- * selection, 拉取模型, and the per-engine validity/submit mapping. The dialog
- * component itself only wires these into the section components.
- */
-export function useProviderForm({
-  engine,
-  initial,
-  onSubmit,
-}: {
-  engine: EngineId;
-  initial?: ProviderFormValue;
-  onSubmit: (value: ProviderFormValue) => void;
-}): ProviderForm {
+function modelSlots(env: Record<string, unknown>): ModelSlots {
+  const slots = { ...EMPTY_SLOTS };
+  for (const { slot, envKey } of CLAUDE_MODEL_SLOTS) {
+    const model = env[envKey];
+    if (typeof model === "string") slots[slot] = model;
+  }
+  return slots;
+}
+
+function withClaudeEnv(value: ProviderFormValue, key: string, text: string): ProviderFormValue {
+  const parsed = readClaudeSettings(value.settingsJson);
+  if (!parsed) return value;
+  const env = { ...parsed.env };
+  if (text.trim()) env[key] = text;
+  else delete env[key];
+  const settings = { ...parsed.settings };
+  if (Object.keys(env).length) settings.env = env;
+  else delete settings.env;
+  return { ...value, settingsJson: JSON.stringify(settings, null, 2) };
+}
+
+function useClaudeFields(
+  isClaude: boolean,
+  initial: ProviderFormValue | undefined,
+  value: ProviderFormValue,
+  setValue: ChangeValue,
+) {
   const { t } = useTranslation();
-  const isClaude = engine === "claude";
-  const isCodex = engine === "codex";
-  const [value, setValue] = useState<ProviderFormValue>(() => initialForm(engine, initial));
-  // Model slots start empty on add (the template's env carries the defaults,
-  // same as the reference); on edit they mirror the stored settings.json.
-  const [slots, setSlots] = useState<Record<ClaudeModelSlot, string>>(() =>
-    isClaude && initial?.settingsJson ? slotsFromJson(initial.settingsJson) : { ...EMPTY_SLOTS },
+  const [slots, setSlots] = useState<ModelSlots>(() =>
+    modelSlots(isClaude && initial?.settingsJson ? readClaudeSettings(initial.settingsJson)?.env ?? {} : {}),
   );
   const [jsonError, setJsonError] = useState("");
-  const [authError, setAuthError] = useState("");
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
-  const [fetching, setFetching] = useState(false);
-  const [fetchError, setFetchError] = useState("");
+  const jsonValid = useMemo(
+    () => !isClaude || readClaudeSettings(value.settingsJson) !== null,
+    [isClaude, value.settingsJson],
+  );
 
-  const presets = PRESETS[engine] ?? [];
-  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
-
-  // ── claude JSON <-> field sync ────────────────────────────────────────────
-
-  /** Write one env key into the JSON editor's text. A text the user broke
-   *  (invalid JSON) is left untouched — the editor error is already shown. */
   const updateClaudeEnv = (key: string, val: string) => {
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = value.settingsJson ? (JSON.parse(value.settingsJson) as Record<string, unknown>) : {};
-    } catch {
-      return;
-    }
-    const prevEnv = (parsed.env ?? {}) as Record<string, unknown>;
-    const nextEnv = { ...prevEnv };
-    if (val.trim()) nextEnv[key] = val;
-    else delete nextEnv[key];
-    const next =
-      Object.keys(nextEnv).length > 0
-        ? { ...parsed, env: nextEnv }
-        : Object.fromEntries(Object.entries(parsed).filter(([k]) => k !== "env"));
-    patch({ settingsJson: JSON.stringify(next, null, 2) });
-    setJsonError("");
+    // Multiple changes can share a render. Merge against the latest JSON,
+    // leaving malformed text exactly as the user typed it.
+    setValue((current) => withClaudeEnv(current, key, val));
   };
 
   const onJsonChange = (text: string) => {
-    try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
-      const env = (parsed.env ?? {}) as Record<string, unknown>;
-      const read = (key: string) => {
-        const v = env[key];
-        return typeof v === "string" ? v : "";
-      };
-      setSlots({
-        fable: read("ANTHROPIC_DEFAULT_FABLE_MODEL"),
-        sonnet: read("ANTHROPIC_DEFAULT_SONNET_MODEL"),
-        opus: read("ANTHROPIC_DEFAULT_OPUS_MODEL"),
-        haiku: read("ANTHROPIC_DEFAULT_HAIKU_MODEL"),
-      });
-      setValue((v) => ({
-        ...v,
-        settingsJson: text,
-        baseUrl: read("ANTHROPIC_BASE_URL"),
-        apiKey: read("ANTHROPIC_AUTH_TOKEN") || read("ANTHROPIC_API_KEY"),
-      }));
-      setJsonError("");
-    } catch {
-      setValue((v) => ({ ...v, settingsJson: text }));
+    const parsed = readClaudeSettings(text);
+    if (!parsed) {
+      setValue((current) => ({ ...current, settingsJson: text }));
       setJsonError(t("settings.cliJsonError"));
+      return;
     }
+    const { env } = parsed;
+    const read = (key: string) => typeof env[key] === "string" ? env[key] : "";
+    setSlots(modelSlots(env));
+    setValue((current) => ({
+      ...current,
+      settingsJson: text,
+      baseUrl: read("ANTHROPIC_BASE_URL"),
+      apiKey: read("ANTHROPIC_AUTH_TOKEN") || read("ANTHROPIC_API_KEY"),
+    }));
+    setJsonError("");
   };
 
   const handleFormatJson = () => {
-    try {
-      patch({ settingsJson: JSON.stringify(JSON.parse(value.settingsJson), null, 2) });
-      setJsonError("");
-    } catch {
+    const parsed = readClaudeSettings(value.settingsJson);
+    if (!parsed) {
       setJsonError(t("settings.cliJsonError"));
+      return;
     }
+    setValue((current) => ({ ...current, settingsJson: JSON.stringify(parsed.settings, null, 2) }));
+    setJsonError("");
   };
 
-  const handleFormatAuthJson = () => {
-    try {
-      patch({ authJson: JSON.stringify(JSON.parse(value.authJson), null, 2) });
-      setAuthError("");
-    } catch {
-      setAuthError(t("settings.cliAuthJsonError"));
-    }
-  };
+  return { slots, setSlots, jsonError, setJsonError, jsonValid, updateClaudeEnv, onJsonChange, handleFormatJson };
+}
 
-  // ── presets ───────────────────────────────────────────────────────────────
+function usePresetSelection(
+  engine: EngineId,
+  setValue: ChangeValue,
+  { setSlots, setJsonError }: ReturnType<typeof useClaudeFields>,
+  resetFetch: () => void,
+) {
+  const isClaude = engine === "claude";
+  const isCodex = engine === "codex";
+  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
 
   const selectPreset = (preset: ProviderPreset) => {
     if (isClaude) {
       const slotEnv = preset.env ?? {};
-      setSlots({
-        fable: slotEnv.ANTHROPIC_DEFAULT_FABLE_MODEL ?? "",
-        sonnet: slotEnv.ANTHROPIC_DEFAULT_SONNET_MODEL ?? "",
-        opus: slotEnv.ANTHROPIC_DEFAULT_OPUS_MODEL ?? "",
-        haiku: slotEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL ?? "",
-      });
+      setSlots(modelSlots(slotEnv));
       setValue((v) => ({
         ...v,
         name: preset.name,
@@ -270,17 +246,29 @@ export function useProviderForm({
     }
     resetFetch();
   };
+  return { selectPreset, selectOfficial, selectCustom };
+}
 
-  // ── fetch models ──────────────────────────────────────────────────────────
-
-  function resetFetch() {
+function useModelFetch(baseUrl: string, apiKey: string) {
+  const { t } = useTranslation();
+  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [fetching, setFetching] = useState(false);
+  const [fetchError, setFetchError] = useState("");
+  const request = useRef(0);
+  const resetFetch = useCallback(() => {
+    request.current++;
     setFetchedModels([]);
     setFetchError("");
-  }
+    setFetching(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    resetFetch();
+    return () => { request.current++; };
+  }, [baseUrl, apiKey, resetFetch]);
 
   const handleFetchModels = async () => {
-    const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl.trim();
-    const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey;
+    const id = ++request.current;
     if (!baseUrl) {
       setFetchError(t("settings.cliFetchModelsNeedUrl"));
       return;
@@ -289,46 +277,89 @@ export function useProviderForm({
     setFetchError("");
     try {
       const result = await ipc.fetchProviderModels(baseUrl, apiKey);
+      if (id !== request.current) return;
       setFetchedModels(result.models);
       if (result.models.length === 0) setFetchError(t("settings.cliFetchModelsEmpty"));
     } catch (e) {
+      if (id !== request.current) return;
       const message = e instanceof Error ? e.message : String(e);
       setFetchError(message || t("settings.cliFetchModelsError"));
     } finally {
-      setFetching(false);
+      if (id === request.current) setFetching(false);
     }
   };
+  return { fetchedModels, fetching, fetchError, resetFetch, handleFetchModels };
+}
 
-  // ── validity & submit ─────────────────────────────────────────────────────
+function canParseJson(text: string) {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function submissionValue(isCodex: boolean, value: ProviderFormValue): ProviderFormValue {
+  if (!isCodex) return value;
+  // Mirror the visible Codex fields without reserializing either native file.
+  return {
+    ...value,
+    baseUrl: tomlBaseUrl(value.configToml),
+    apiKey: authJsonApiKey(value.authJson),
+    model: tomlModel(value.configToml),
+  };
+}
+
+
+/**
+ * Form state + mutations for ProviderDialog: the flat ProviderFormValue, the
+ * claude model slots mirrored into the JSON editor both ways, preset
+ * selection, 拉取模型, and the per-engine validity/submit mapping. The dialog
+ * component itself only wires these into the section components.
+ */
+export function useProviderForm({
+  engine,
+  initial,
+  onSubmit,
+}: {
+  engine: EngineId;
+  initial?: ProviderFormValue;
+  onSubmit: (value: ProviderFormValue) => void;
+}) {
+  const { t } = useTranslation();
+  const isClaude = engine === "claude";
+  const isCodex = engine === "codex";
+  const [value, setValue] = useState<ProviderFormValue>(() => initialForm(engine, initial));
+  const [authError, setAuthError] = useState("");
+  const presets = PRESETS[engine] ?? [];
+  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
+  const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl;
+  const { resetFetch, ...models } = useModelFetch(
+    isCodex ? baseUrl : baseUrl.trim(),
+    isCodex ? authJsonApiKey(value.authJson) : value.apiKey,
+  );
+  const claude = useClaudeFields(isClaude, initial, value, setValue);
+  const { slots, setSlots, jsonError, jsonValid, updateClaudeEnv, onJsonChange, handleFormatJson } = claude;
+  const selection = usePresetSelection(engine, setValue, claude, resetFetch);
+
+  const handleFormatAuthJson = () => {
+    try {
+      patch({ authJson: JSON.stringify(JSON.parse(value.authJson), null, 2) });
+      setAuthError("");
+    } catch {
+      setAuthError(t("settings.cliAuthJsonError"));
+    }
+  };
 
   const official = isClaude
     ? value.baseUrl === OFFICIAL_BASE_URL
     : isCodex
-      ? tomlBaseUrl(value.configToml) === OFFICIAL_CODEX_BASE_URL
+      ? baseUrl === OFFICIAL_CODEX_BASE_URL
       : false;
-  const matchedPreset = findMatchedPreset(
-    presets,
-    isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl,
-  );
+  const matchedPreset = findMatchedPreset(presets, baseUrl);
 
-  const jsonValid = (() => {
-    if (!isClaude) return true;
-    try {
-      JSON.parse(value.settingsJson || "{}");
-      return true;
-    } catch {
-      return false;
-    }
-  })();
-  const authValid = (() => {
-    if (!isCodex || !value.authJson.trim()) return true;
-    try {
-      JSON.parse(value.authJson);
-      return true;
-    } catch {
-      return false;
-    }
-  })();
+  const authValid = !isCodex || !value.authJson.trim() || canParseJson(value.authJson);
   const valid =
     value.name.trim() !== "" &&
     (isCodex ? value.configToml.trim() !== "" : value.baseUrl.trim() !== "") &&
@@ -337,18 +368,7 @@ export function useProviderForm({
 
   const submit = () => {
     if (!valid) return;
-    if (isCodex) {
-      // Flat mirrors for the row display and model picker; the backend
-      // applies the TOML/auth.json themselves.
-      onSubmit({
-        ...value,
-        baseUrl: tomlBaseUrl(value.configToml),
-        apiKey: authJsonApiKey(value.authJson),
-        model: tomlModel(value.configToml),
-      });
-      return;
-    }
-    onSubmit(value);
+    onSubmit(submissionValue(isCodex, value));
   };
 
   return {
@@ -359,9 +379,8 @@ export function useProviderForm({
     jsonError,
     authError,
     setAuthError,
-    fetchedModels,
-    fetching,
-    fetchError,
+    ...models,
+    ...selection,
     presets,
     official,
     matchedPreset,
@@ -372,40 +391,10 @@ export function useProviderForm({
     onJsonChange,
     handleFormatJson,
     handleFormatAuthJson,
-    selectPreset,
-    selectOfficial,
-    selectCustom,
-    handleFetchModels,
     submit,
   };
 }
 
 /** State + handler bundle returned by useProviderForm; the section
  *  components take it as a single `form` prop. */
-export interface ProviderForm {
-  value: ProviderFormValue;
-  patch: (p: Partial<ProviderFormValue>) => void;
-  slots: Record<ClaudeModelSlot, string>;
-  setSlots: Dispatch<SetStateAction<Record<ClaudeModelSlot, string>>>;
-  jsonError: string;
-  authError: string;
-  setAuthError: Dispatch<SetStateAction<string>>;
-  fetchedModels: string[];
-  fetching: boolean;
-  fetchError: string;
-  presets: ProviderPreset[];
-  official: boolean;
-  matchedPreset: ProviderPreset | undefined;
-  jsonValid: boolean;
-  authValid: boolean;
-  valid: boolean;
-  updateClaudeEnv: (key: string, val: string) => void;
-  onJsonChange: (text: string) => void;
-  handleFormatJson: () => void;
-  handleFormatAuthJson: () => void;
-  selectPreset: (preset: ProviderPreset) => void;
-  selectOfficial: () => void;
-  selectCustom: () => void;
-  handleFetchModels: () => Promise<void>;
-  submit: () => void;
-}
+export type ProviderForm = ReturnType<typeof useProviderForm>;

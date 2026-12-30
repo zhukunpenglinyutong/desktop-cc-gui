@@ -148,6 +148,53 @@ describe("SplitLayout", () => {
     expect(paneElements()[0].dataset.splitPane).toBe("solo");
   });
 
+  it("only the initiating pointer controls the divider and restores body styles", async () => {
+    const { left } = setTwoPanes();
+    useSplitStore.getState().splitPane(left.id, "col");
+    await render();
+    const [first, second] = node.querySelectorAll<HTMLElement>('[role="separator"]');
+    const { cursor, userSelect } = document.body.style;
+    const fire = (element: EventTarget, type: string, pointerId: number) => act(() => {
+      const e = new MouseEvent(type, { bubbles: true, button: 0 });
+      element.dispatchEvent(Object.assign(e, { pointerId, isPrimary: pointerId === 1 }));
+    });
+    try {
+      fire(first, "pointerdown", 1);
+      const resizing = document.body.style.cursor;
+      expect(resizing).toMatch(/-resize$/);
+      fire(second, "pointerdown", 2);
+      fire(window, "pointerup", 2);
+      expect(document.body.style.cursor).toBe(resizing);
+      fire(window, "pointercancel", 1);
+      expect(document.body.style.cursor).toBe(cursor);
+      expect(document.body.style.userSelect).toBe(userSelect);
+    } finally {
+      fire(window, "pointercancel", 1);
+      Object.assign(document.body.style, { cursor, userSelect });
+    }
+  });
+
+  it("releases the resize gesture when the divider disappears before pointerup", async () => {
+    setTwoPanes();
+    await render();
+    const divider = node.querySelector<HTMLElement>('[role="separator"]')!;
+    const { cursor, userSelect } = document.body.style;
+    try {
+      document.body.style.cursor = "pointer";
+      await act(async () => {
+        divider.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+      });
+      expect(document.body.style.cursor).toBe("col-resize");
+      await act(async () => useSplitStore.getState().resetLayout());
+      expect(node.querySelector('[role="separator"]')).toBeNull();
+      expect(document.body.style.cursor).toBe("pointer");
+      expect(document.body.style.userSelect).toBe(userSelect);
+    } finally {
+      await act(async () => { window.dispatchEvent(new MouseEvent("pointercancel")); });
+      Object.assign(document.body.style, { cursor, userSelect });
+    }
+  });
+
   it("resizes a split from the divider keyboard controls", async () => {
     setTwoPanes();
     await render();

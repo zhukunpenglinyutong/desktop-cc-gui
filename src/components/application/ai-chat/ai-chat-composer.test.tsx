@@ -51,6 +51,69 @@ describe("Composer 草稿恢复", () => {
     return el!;
   }
 
+  function resize(key: string) {
+    const handle = container.querySelector('[role="separator"]')!;
+    act(() => {
+      handle.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key }));
+    });
+  }
+
+  it("折叠再展开仍显示多行草稿和文件引用，末尾光标准确", async () => {
+    const draft = "建议😀\n@/tmp/文件.md 详细说明";
+    const previous = localStorage.getItem("composer:size-v1");
+    localStorage.removeItem("composer:size-v1");
+    try {
+      await render(draft);
+      resize("ArrowDown");
+      expect(container.querySelector(".composer-editable")).toBeNull();
+      resize("ArrowUp");
+      const field = container.querySelector<HTMLElement>(".composer-editable")!;
+      expect(extractText(field)).toBe(draft);
+      expect(getCaretOffset(field)).toBe(draft.length);
+      expect(field.querySelector("[data-mention]")?.textContent).toContain("文件.md");
+    } finally {
+      if (previous === null) localStorage.removeItem("composer:size-v1");
+      else localStorage.setItem("composer:size-v1", previous);
+    }
+  });
+
+  it("折叠期间切换草稿后展开时使用最新正文", async () => {
+    const previous = localStorage.getItem("composer:size-v1");
+    localStorage.removeItem("composer:size-v1");
+    try {
+      await render("旧工作区的草稿");
+      resize("ArrowDown");
+      await act(async () => {
+        root.render(<HashRouter><Composer value="新工作区😀" /></HashRouter>);
+      });
+      resize("ArrowUp");
+      const field = container.querySelector<HTMLElement>(".composer-editable")!;
+      expect(extractText(field)).toBe("新工作区😀");
+    } finally {
+      if (previous === null) localStorage.removeItem("composer:size-v1");
+      else localStorage.setItem("composer:size-v1", previous);
+    }
+  });
+
+  it("外部草稿恢复时退出历史浏览，向下键不会清空新草稿", async () => {
+    clearPromptHistory();
+    recordPrompt("历史输入");
+    try {
+      const field = await render("");
+      act(() => {
+        field.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+      });
+      expect(extractText(field)).toBe("历史输入");
+      await render("新草稿");
+      const event = new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true });
+      act(() => { field.dispatchEvent(event); });
+      expect(event.defaultPrevented).toBe(false);
+      expect(extractText(field)).toBe("新草稿");
+    } finally {
+      clearPromptHistory();
+    }
+  });
+
   it("挂载即带草稿时光标落在文本末尾", async () => {
     const el = await render(PREFILL);
     expect(extractText(el)).toBe(PREFILL);

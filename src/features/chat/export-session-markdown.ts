@@ -9,7 +9,7 @@ import {
   markdownTurn,
   type MarkdownSession,
   type MarkdownTurn,
-} from "./export-markdown";
+} from "./export-quick-markdown";
 import { useChatStore } from "./store";
 
 const MAX_EXPORT_BYTES = 32 * 1024 * 1024;
@@ -27,7 +27,7 @@ export async function exportSessionMarkdown(session: MarkdownSession): Promise<v
     if (remote && !remotePath) throw new Error(t("chat.exportMarkdownHistoryFailed"));
     const source = { workspacePath, engine, sessionId, ...(remotePath ? { remotePath } : {}) };
     token = await ipc.beginMarkdownExport(
-      t("chat.exportMarkdown"),
+      t("chat.exportSessionMarkdown"),
       markdownFilename(markdownTitle(session, untitled), untitled),
       source,
     );

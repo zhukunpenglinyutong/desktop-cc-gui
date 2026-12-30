@@ -41,7 +41,11 @@ export function ExecutionPicker({
   /** 运行视图传入当前运行：显示启动时固定的快照，不再可编辑。 */
   run?: MissionRun | null;
 }) {
-  const { t } = useTranslation();
+  if (run?.execution) return <ExecutionSnapshotChip execution={run.execution} />;
+  return <FlowExecutionPicker flow={flow} />;
+}
+
+function useFlowExecution(flow: MissionFlow) {
   const { engines, workspaces, active } = useChatStore(
     useShallow((s) => ({ engines: s.engines, workspaces: s.workspaces, active: s.active })),
   );
@@ -50,18 +54,11 @@ export function ExecutionPicker({
     () => resolveMissionExecution(flow),
     [flow, engines, workspaces, active],
   );
-  const [open, setOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDialogElement>(null);
-  useDismissOnOutsidePress(open, () => setOpen(false), [triggerRef, popoverRef]);
-
   const effective = resolution.execution;
   const usableEngines = useMemo(
     () => engines.filter((info) => info.available && info.enabled),
     [engines],
   );
-  const catalogState = useEngineCatalog(open, effective?.engine, effective?.workspacePath);
-  const snapshot = run?.execution ?? null;
   const pinned = flow.execution !== null && flow.execution !== undefined;
 
   const apply = useCallback(
@@ -77,13 +74,18 @@ export function ExecutionPicker({
     },
     [effective, usableEngines, workspaces, setFlowExecution, flow.id],
   );
-  const unpin = useCallback((): void => {
-    setFlowExecution(flow.id, null);
-    setOpen(false);
-  }, [flow.id, setFlowExecution]);
+  const unpin = useCallback(() => setFlowExecution(flow.id, null), [flow.id, setFlowExecution]);
+  return { resolution, effective, usableEngines, workspaces, pinned, apply, unpin };
+}
 
-  // 运行快照：只读展示，说明这次跑在什么环境上。
-  if (run && snapshot) return <ExecutionSnapshotChip execution={snapshot} />;
+function FlowExecutionPicker({ flow }: { flow: MissionFlow }) {
+  const { t } = useTranslation();
+  const { resolution, effective, usableEngines, workspaces, pinned, apply, unpin } = useFlowExecution(flow);
+  const [open, setOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  useDismissOnOutsidePress(open, () => setOpen(false), [pickerRef]);
+  const catalogState = useEngineCatalog(open, effective?.engine, effective?.workspacePath);
+
   if (resolution.invalidReason) {
     return (
       <ExecutionProblemChip reason={resolution.invalidReason} stored={flow.execution} />
@@ -98,9 +100,8 @@ export function ExecutionPicker({
   );
 
   return (
-    <div className="relative">
+    <div ref={pickerRef} className="relative">
       <button
-        ref={triggerRef}
         type="button"
         aria-label={t("mission.executionTitle")}
         aria-expanded={open}
@@ -128,15 +129,22 @@ export function ExecutionPicker({
           pinned={pinned}
           engines={usableEngines}
           workspaces={workspaces}
-          catalog={catalogState.catalog}
-          loading={catalogState.loading}
-          loadFailed={catalogState.loadFailed}
+          {...catalogState}
           onApply={apply}
-          onUnpin={unpin}
+          onUnpin={() => {
+            unpin();
+            setOpen(false);
+          }}
         />
       )}
     </div>
   );
+}
+
+interface CatalogState {
+  catalog: EngineCatalog | null;
+  loading: boolean;
+  loadFailed: boolean;
 }
 
 /** 打开弹层时拉取所选引擎/工作区的模型目录（失败降级为「默认模型」）。 */
@@ -144,36 +152,35 @@ function useEngineCatalog(
   open: boolean,
   engine: string | undefined,
   workspacePath: string | undefined,
-): { catalog: EngineCatalog | null; loading: boolean; loadFailed: boolean } {
-  const [catalog, setCatalog] = useState<EngineCatalog | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [loadFailed, setLoadFailed] = useState(false);
+): CatalogState {
+  const [result, setResult] = useState<(CatalogState & {
+    engine: string;
+    workspacePath: string;
+  }) | null>(null);
 
   useEffect(() => {
     if (!open || !engine || !workspacePath) return;
     let cancelled = false;
-    setLoading(true);
-    setLoadFailed(false);
-    void ipc
-      .listEngineModels(engine, workspacePath)
-      .then((result) => {
-        if (!cancelled) setCatalog(result);
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setCatalog(null);
-          setLoadFailed(true);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    const source = { engine, workspacePath };
+    setResult({ ...source, catalog: null, loading: true, loadFailed: false });
+    void ipc.listEngineModels(engine, workspacePath).then(
+      (catalog) => {
+        if (!cancelled) setResult({ ...source, catalog, loading: false, loadFailed: false });
+      },
+      () => {
+        if (!cancelled) setResult({ ...source, catalog: null, loading: false, loadFailed: true });
+      },
+    );
     return () => {
       cancelled = true;
     };
   }, [open, engine, workspacePath]);
 
-  return { catalog, loading, loadFailed };
+  // The chip can outlive the dialog. Never use labels from another engine or workspace.
+  if (result && result.engine === engine && result.workspacePath === workspacePath) {
+    return result;
+  }
+  return { catalog: null, loading: !!(open && engine && workspacePath), loadFailed: false };
 }
 
 function executionChipLabel(
@@ -233,6 +240,15 @@ function NoEnginesChip() {
   );
 }
 
+interface ExecutionPopoverProps extends CatalogState {
+  effective: MissionRunExecution | null;
+  pinned: boolean;
+  engines: EngineInfo[];
+  workspaces: Workspace[];
+  onApply: (patch: Partial<MissionRunExecution>) => void;
+  onUnpin: () => void;
+}
+
 /** 执行环境弹层：引擎 / 模型 / 工作区三个下拉 + 跟随会话说明。 */
 function ExecutionPopover({
   effective,
@@ -244,17 +260,7 @@ function ExecutionPopover({
   loadFailed,
   onApply,
   onUnpin,
-}: {
-  effective: MissionRunExecution | null;
-  pinned: boolean;
-  engines: EngineInfo[];
-  workspaces: Workspace[];
-  catalog: EngineCatalog | null;
-  loading: boolean;
-  loadFailed: boolean;
-  onApply: (patch: Partial<MissionRunExecution>) => void;
-  onUnpin: () => void;
-}) {
+}: ExecutionPopoverProps) {
   const { t } = useTranslation();
   return (
     <dialog
@@ -303,54 +309,13 @@ function ExecutionPopover({
           </select>
         </label>
 
-        <label className="block">
-          <span className="text-caption-1-medium text-text-secondary">
-            {t("mission.executionModel")}
-          </span>
-          <select
-            className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
-            value={effective?.model ?? ""}
-            disabled={loading}
-            onChange={(event) => onApply({ model: event.target.value || null })}
-          >
-            <option value="">{t("mission.executionModelDefault")}</option>
-            {(catalog?.models ?? []).map((model) => (
-              <option key={model.id} value={model.id}>
-                {model.name ?? model.id}
-              </option>
-            ))}
-            {/* 已固定但目录里不存在的模型（例如远端 catalog 变化）仍可选回。 */}
-            {effective?.model &&
-              !(catalog?.models ?? []).some((model) => model.id === effective.model) && (
-                <option value={effective.model}>{effective.model}</option>
-              )}
-          </select>
-        </label>
-
-        <label className="block">
-          <span className="text-caption-1-medium text-text-secondary">
-            {t("mission.executionWorkspace")}
-          </span>
-          <select
-            className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
-            value={effective?.workspacePath ?? ""}
-            disabled={workspaces.length === 0}
-            onChange={(event) => onApply({ workspacePath: event.target.value })}
-          >
-            {workspaces.length === 0 && <option value="">{t("mission.executionNoWorkspace")}</option>}
-            {workspaces.map((workspace) => (
-              <option key={workspace.path} value={workspace.path}>
-                {workspace.name}
-              </option>
-            ))}
-            {effective &&
-              !workspaces.some((workspace) => workspace.path === effective.workspacePath) && (
-                <option value={effective.workspacePath}>
-                  {effective.workspacePath}
-                </option>
-              )}
-          </select>
-        </label>
+        <ModelSelector
+          effective={effective}
+          onApply={onApply}
+          catalog={catalog}
+          loading={loading}
+        />
+        <WorkspaceSelector effective={effective} workspaces={workspaces} onApply={onApply} />
       </div>
 
       {loadFailed && (
@@ -362,5 +327,73 @@ function ExecutionPopover({
         {t("mission.executionHint")}
       </p>
     </dialog>
+  );
+}
+
+function ModelSelector({
+  effective,
+  onApply,
+  catalog,
+  loading,
+}: Pick<ExecutionPopoverProps, "effective" | "onApply" | "catalog" | "loading">) {
+  const { t } = useTranslation();
+  return (
+    <label className="block">
+      <span className="text-caption-1-medium text-text-secondary">
+        {t("mission.executionModel")}
+      </span>
+      <select
+        className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
+        value={effective?.model ?? ""}
+        disabled={loading}
+        onChange={(event) => onApply({ model: event.target.value || null })}
+      >
+        <option value="">{t("mission.executionModelDefault")}</option>
+        {(catalog?.models ?? []).map((model) => (
+          <option key={model.id} value={model.id}>
+            {model.name ?? model.id}
+          </option>
+        ))}
+        {/* 已固定但目录里不存在的模型（例如远端 catalog 变化）仍可选回。 */}
+        {effective?.model &&
+          !(catalog?.models ?? []).some((model) => model.id === effective.model) && (
+            <option value={effective.model}>{effective.model}</option>
+          )}
+      </select>
+    </label>
+  );
+}
+
+function WorkspaceSelector({
+  effective,
+  onApply,
+  workspaces,
+}: Pick<ExecutionPopoverProps, "effective" | "onApply" | "workspaces">) {
+  const { t } = useTranslation();
+  return (
+    <label className="block">
+      <span className="text-caption-1-medium text-text-secondary">
+        {t("mission.executionWorkspace")}
+      </span>
+      <select
+        className="mt-1 w-full rounded-md border border-border-button-default bg-background-primary-default px-2 py-1.5 text-body-2-regular text-text-primary outline-none focus:border-status-blue-text/60 disabled:opacity-60"
+        value={effective?.workspacePath ?? ""}
+        disabled={workspaces.length === 0}
+        onChange={(event) => onApply({ workspacePath: event.target.value })}
+      >
+        {workspaces.length === 0 && <option value="">{t("mission.executionNoWorkspace")}</option>}
+        {workspaces.map((workspace) => (
+          <option key={workspace.path} value={workspace.path}>
+            {workspace.name}
+          </option>
+        ))}
+        {effective &&
+          !workspaces.some((workspace) => workspace.path === effective.workspacePath) && (
+            <option value={effective.workspacePath}>
+              {effective.workspacePath}
+            </option>
+          )}
+      </select>
+    </label>
   );
 }

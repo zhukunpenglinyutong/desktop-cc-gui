@@ -30,22 +30,14 @@ export const ConversationToc = memo(function ConversationToc(props: Conversation
   );
 });
 
-function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocProps) {
-  const { t } = useTranslation();
-  const panelId = useId();
-  const progressId = `${panelId}-progress`;
+function useDirectoryMenu() {
   const navRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const listRef = useRef<HTMLOListElement>(null);
   // Mount the list on its first open and keep it mounted for the exit transition.
   const [mode, setMode] = useState<"preview" | "activated" | "closed" | null>(null);
   const hasOpened = mode !== null;
   const expanded = mode === "preview" || mode === "activated";
   const preview = () => setMode(current => current === "activated" ? current : "preview");
-  const summaries = useMemo(
-    () => hasOpened ? turns.map((turn) => conversationTurnSummary(turn.text)) : [],
-    [hasOpened, turns],
-  );
 
   const close = useCallback(() => {
     const focused = document.activeElement;
@@ -72,8 +64,19 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
       document.removeEventListener("pointerdown", onPointerDown);
     };
   }, [close, expanded]);
+  const activate = () => mode === "activated" ? close() : setMode("activated");
+  const dismiss = () => setMode("closed");
+  return { navRef, triggerRef, hasOpened, expanded, preview, activate, close, dismiss };
+}
 
-  const label = t("chat.conversationToc");
+function useDirectoryList(
+  { turns, activeTurnId }: ConversationTocProps, hasOpened: boolean, expanded: boolean,
+) {
+  const listRef = useRef<HTMLOListElement>(null);
+  const summaries = useMemo(
+    () => hasOpened ? turns.map((turn) => conversationTurnSummary(turn.text)) : [],
+    [hasOpened, turns],
+  );
   const activeIndex = turns.findIndex(({ id }) => id === activeTurnId);
   const progress = activeIndex < 0 ? String(turns.length) : `${activeIndex + 1}/${turns.length}`;
 
@@ -88,6 +91,17 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
     if (item.top < view.top) list.scrollTop += item.top - view.top;
     else if (item.bottom > view.bottom) list.scrollTop += item.bottom - view.bottom;
   }, [expanded, activeIndex]);
+  return { listRef, progress, summaries };
+}
+
+function TurnDirectory(props: ConversationTocProps) {
+  const { turns, activeTurnId, onJumpToTurn } = props;
+  const { t } = useTranslation();
+  const panelId = useId();
+  const progressId = `${panelId}-progress`;
+  const label = t("chat.conversationToc");
+  const { navRef, triggerRef, hasOpened, expanded, preview, activate, close, dismiss } = useDirectoryMenu();
+  const { listRef, progress, summaries } = useDirectoryList(props, hasOpened, expanded);
 
   return (
     <nav
@@ -97,7 +111,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         if (expanded && event.pointerType === "mouse") close();
       }}
       onBlur={(event) => {
-        if (expanded && !event.currentTarget.contains(event.relatedTarget)) setMode("closed");
+        if (expanded && !event.currentTarget.contains(event.relatedTarget)) dismiss();
       }}
     >
       <button
@@ -114,7 +128,7 @@ function TurnDirectory({ turns, activeTurnId, onJumpToTurn }: ConversationTocPro
         onFocus={(event) => {
           if (event.currentTarget.matches(":focus-visible")) preview();
         }}
-        onClick={() => mode === "activated" ? close() : setMode("activated")}
+        onClick={activate}
         className="pointer-events-auto flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-full border border-separator-border/80 bg-background-primary-default/90 px-2 py-1.5 text-text-secondary shadow-xs backdrop-blur-sm hover:text-text-primary focus-visible:outline-2 focus-visible:outline-border-focus-ring"
       >
         <List className="size-3.5 shrink-0" aria-hidden />

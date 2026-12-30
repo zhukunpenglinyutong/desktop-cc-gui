@@ -1,6 +1,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipc } from "@/lib/ipc";
 import { ChangesPanel } from "./ChangesPanel";
 import { useGitStore } from "./store";
 
@@ -52,6 +53,9 @@ describe("ChangesPanel tree view and checkbox selection", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    vi.spyOn(ipc, "gitStage").mockResolvedValue(undefined);
+    vi.spyOn(ipc, "gitUnstage").mockResolvedValue(undefined);
+    vi.spyOn(ipc, "gitCommit").mockResolvedValue("commit-hash-123");
     useGitStore.setState({
       statusByWorkspace: {
         "/repo": {
@@ -69,10 +73,7 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       },
       refresh: vi.fn().mockResolvedValue(undefined),
       loadBranches: vi.fn().mockResolvedValue(undefined),
-      stage: vi.fn().mockResolvedValue(undefined),
-      unstage: vi.fn().mockResolvedValue(undefined),
       discard: vi.fn().mockResolvedValue(undefined),
-      commit: vi.fn().mockResolvedValue("commit-hash-123"),
       openDiff: vi.fn(),
     });
 
@@ -228,10 +229,12 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       commitBtn.click();
     });
 
-    // It should have auto-staged the selected unstaged file
-    expect(useGitStore.getState().stage).toHaveBeenCalledWith("/repo", ["src/features/git/ChangesPanel.tsx"]);
-    // And called commit with message
-    expect(useGitStore.getState().commit).toHaveBeenCalledWith("/repo", "feat: new tree view");
+    // Only the native commit may change the index.
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+    expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: new tree view", {
+      branch: "main", files: ["staged-root.ts", "src/features/git/ChangesPanel.tsx"],
+      toStage: ["src/features/git/ChangesPanel.tsx"], toUnstage: [], deletions: [],
+    });
   });
 
   function typeCommitMessage(text: string) {
@@ -246,12 +249,12 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     });
   }
 
-  function clickCommitButton() {
+  async function clickCommitButton() {
     const commitBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("git.commit"),
     )!;
     expect(commitBtn.disabled).toBe(false);
-    act(() => {
+    await act(async () => {
       commitBtn.click();
     });
   }
@@ -261,6 +264,49 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       (b) => b.textContent === "confirm" || b.textContent === "cancel",
     );
   }
+
+  it("drops an unconfirmed commit plan and recomputes selection when the repository changes", async () => {
+    const render = (repoPath: string) =>
+      act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath={repoPath} />));
+    useGitStore.setState(({ statusByWorkspace }) => ({
+      statusByWorkspace: { ...statusByWorkspace, "/repo/nested": statusByWorkspace["/repo"] },
+    }));
+    render("/repo");
+    const staged = () => container.querySelector<HTMLInputElement>('input[aria-label="staged-root.ts"]')!;
+    const unstaged = () => container.querySelector<HTMLInputElement>('input[aria-label="new-file.ts"]')!;
+    act(() => staged().click());
+    act(() => unstaged().click());
+    typeCommitMessage("only in the parent repository");
+    await clickCommitButton();
+    expect(commitDialogButtons()).toHaveLength(2);
+
+    render("/repo/nested");
+    expect(commitDialogButtons()).toHaveLength(0);
+    expect(staged().checked).toBe(true);
+    expect(unstaged().checked).toBe(false);
+    render("/repo");
+    expect(commitDialogButtons()).toHaveLength(0);
+    expect(container.querySelector("textarea")!.value).toBe("only in the parent repository");
+    expect(ipc.gitCommit).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+  });
+
+  it.each(["next draft", "first commit\n\n"])("keeps the edited draft %j when a previous commit finishes", async (draft) => {
+    let finish!: (hash: string) => void;
+    vi.mocked(ipc.gitCommit).mockReturnValueOnce(
+      new Promise((resolve) => { finish = resolve; }),
+    );
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    typeCommitMessage("  first commit");
+    await clickCommitButton();
+    expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "first commit", {
+      branch: "main", files: ["staged-root.ts"], toStage: [], toUnstage: [], deletions: [],
+    });
+    typeCommitMessage(draft);
+    await act(async () => finish("123"));
+    expect(container.querySelector("textarea")!.value).toBe(draft);
+  });
 
   it("asks for confirmation before unstaging staged-but-unselected files", async () => {
     act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
@@ -278,12 +324,12 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     });
     typeCommitMessage("feat: only the checked file");
 
-    clickCommitButton();
+    await clickCommitButton();
 
     // Nothing mutating may run before the user confirms
-    expect(useGitStore.getState().commit).not.toHaveBeenCalled();
-    expect(useGitStore.getState().unstage).not.toHaveBeenCalled();
-    expect(useGitStore.getState().stage).not.toHaveBeenCalled();
+    expect(ipc.gitCommit).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitStage).not.toHaveBeenCalled();
     expect(commitDialogButtons().length).toBeGreaterThan(0);
 
     const confirmBtn = commitDialogButtons().find((b) => b.textContent === "confirm")!;
@@ -291,14 +337,15 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       confirmBtn.click();
     });
 
-    expect(useGitStore.getState().unstage).toHaveBeenCalledWith("/repo", ["staged-root.ts"]);
-    expect(useGitStore.getState().stage).toHaveBeenCalledWith("/repo", [
-      "src/features/git/ChangesPanel.tsx",
-    ]);
-    expect(useGitStore.getState().commit).toHaveBeenCalledWith("/repo", "feat: only the checked file");
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+    expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: only the checked file", {
+      branch: "main", files: ["src/features/git/ChangesPanel.tsx"],
+      toStage: ["src/features/git/ChangesPanel.tsx"], toUnstage: ["staged-root.ts"], deletions: [],
+    });
   });
 
-  it("canceling the dialog leaves the index and worktree untouched", () => {
+  it("canceling the dialog leaves the index and worktree untouched", async () => {
     act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
 
     const stagedCheckbox = container.querySelector<HTMLInputElement>('input[aria-label="staged-root.ts"]')!;
@@ -313,7 +360,7 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     });
     typeCommitMessage("feat: unchecked staged file");
 
-    clickCommitButton();
+    await clickCommitButton();
     expect(commitDialogButtons().length).toBeGreaterThan(0);
 
     const cancelBtn = commitDialogButtons().find((b) => b.textContent === "cancel")!;
@@ -321,11 +368,46 @@ describe("ChangesPanel tree view and checkbox selection", () => {
       cancelBtn.click();
     });
 
-    expect(useGitStore.getState().commit).not.toHaveBeenCalled();
-    expect(useGitStore.getState().unstage).not.toHaveBeenCalled();
-    expect(useGitStore.getState().stage).not.toHaveBeenCalled();
+    expect(ipc.gitCommit).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitStage).not.toHaveBeenCalled();
     // Dialog closed
     expect(commitDialogButtons().length).toBe(0);
+  });
+
+  it.each(["keep", "cancel", "confirm"])("preserves cached-removal intent on %s", async decision => {
+    useGitStore.setState({ statusByWorkspace: {
+      "/repo": {
+        branch: "main",
+        staged: [{ path: "README.md", status: "deleted" }],
+        unstaged: [],
+        untracked: [{ path: "README.md", status: "added" }, { path: "B", status: "added" }],
+      },
+    } });
+    act(() => root.render(<ChangesPanel workspacePath="/repo" repoPath="/repo" />));
+    expect(container.querySelectorAll('input[aria-label="README.md"]')).toHaveLength(2);
+    if (decision !== "keep") {
+      act(() => container.querySelector<HTMLInputElement>('input[aria-label="README.md"]')!.click());
+    }
+    act(() => container.querySelector<HTMLInputElement>('input[aria-label="B"]')!.click());
+    typeCommitMessage("selected");
+    await clickCommitButton();
+    if (decision !== "keep") {
+      expect(ipc.gitCommit).not.toHaveBeenCalled();
+      await act(async () => commitDialogButtons().find(b => b.textContent === decision)!.click());
+    }
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    if (decision === "cancel") {
+      expect(ipc.gitCommit).not.toHaveBeenCalled();
+      expect(container.querySelector("textarea")!.value).toBe("selected");
+    } else {
+      expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "selected", {
+        branch: "main", files: decision === "keep" ? ["README.md", "B"] : ["B"],
+        toStage: ["B"], toUnstage: decision === "keep" ? [] : ["README.md"],
+        deletions: decision === "keep" ? ["README.md"] : [],
+      });
+    }
   });
 
   it("stages a partially staged file in full so it commits whole", async () => {
@@ -348,12 +430,12 @@ describe("ChangesPanel tree view and checkbox selection", () => {
     // Staged file is selected by default; committing must not silently
     // include only its indexed half.
     typeCommitMessage("feat: whole file");
-    clickCommitButton();
+    await clickCommitButton();
 
-    await act(async () => {});
-
-    expect(useGitStore.getState().stage).toHaveBeenCalledWith("/repo", ["partial.ts"]);
-    expect(useGitStore.getState().unstage).not.toHaveBeenCalled();
-    expect(useGitStore.getState().commit).toHaveBeenCalledWith("/repo", "feat: whole file");
+    expect(ipc.gitStage).not.toHaveBeenCalled();
+    expect(ipc.gitUnstage).not.toHaveBeenCalled();
+    expect(ipc.gitCommit).toHaveBeenCalledWith("/repo", "feat: whole file", {
+      branch: "main", files: ["partial.ts"], toStage: ["partial.ts"], toUnstage: [], deletions: [],
+    });
   });
 });

@@ -138,12 +138,12 @@ it("exports the right-clicked conversation and skips draft and file tabs", async
 
   for (const key of ["new:c", "file:d"]) {
     await open(key);
-    expect(menuItems()).not.toContain("chat.exportMarkdown");
+    expect(menuItems()).not.toContain("chat.quickExportMarkdown");
     await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
   }
   await open("b");
   const entry = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
-    (item) => item.textContent === "chat.exportMarkdown",
+    (item) => item.textContent === "chat.quickExportMarkdown",
   )!;
   await act(async () => entry.click());
   expect(exportSessionMarkdown).toHaveBeenCalledExactlyOnceWith({ ...target, title: "Beta" });
@@ -211,7 +211,7 @@ it("renders batch close and split options on session tab right-click", async () 
     "chat.closeAllTabs",
     "chat.splitRight",
     "chat.splitDown",
-    "chat.exportMarkdown",
+    "chat.quickExportMarkdown",
   ]);
 
   const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
@@ -253,7 +253,7 @@ it("offers Refresh rendering for a session tab and re-reads only that session", 
       "chat.refreshSessionRendering",
       "chat.splitRight",
       "chat.splitDown",
-      "chat.exportMarkdown",
+      "chat.quickExportMarkdown",
     ]);
     const refresh = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')][1];
     await act(async () => refresh.click());

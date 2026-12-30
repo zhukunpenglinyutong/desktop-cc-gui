@@ -4,7 +4,11 @@
  * (so the transcript the CLI sees matches ours), but the user bubble strips
  * it and shows a small badge instead.
  */
-const AGENT_BLOCK_HEADER = "## Agent Role and Instructions";
+const AGENT_BLOCK_TITLE_LABEL = "Agent Role and Instructions";
+const AGENT_BLOCK_HEADER = `## ${AGENT_BLOCK_TITLE_LABEL}`;
+const AGENT_BLOCK_SINGLE_LINE_REGEX = /(?:^|\s)##\s*Agent Role and Instructions(?:\s|$)[\s\S]*$/;
+const AGENT_BLOCK_TRUNCATED_HEADING_REGEX = /(?:^|\s)##\s+([^\r\n]+)$/;
+const MIN_TRUNCATED_AGENT_PREFIX_LEN = "Agent".length;
 
 /** Tail block: two blank-line separated `## Agent Role and Instructions`
  *  through end of text, or the same header opening the whole message. The
@@ -79,6 +83,25 @@ export function frameLegacyAgentBlock(block: string): string {
   const legacy = block.replace(/\r\n?/g, "\n").replace(/^\n+/, "");
   const frame = `\n\n<!-- ccgui:agent-start:${identity} -->\n${legacy}`;
   return `${frame}\n<!-- ccgui:agent-end:${identity}:${frame.length} -->`;
+}
+
+/** Strip a flattened or character-truncated `## Agent Role and Instructions`
+ *  marker that scanners may capture when deriving a one-line session title. */
+export function stripAgentBlockTitle(title: string): string {
+  // The history scanner folds whitespace and may cut through a host frame.
+  title = title.replace(/\s*<!-- ccgui:agent-start:[\da-f-]+(?: -->.*)?$/i, "");
+
+  const withoutFull = title.replace(AGENT_BLOCK_SINGLE_LINE_REGEX, "");
+  const match = AGENT_BLOCK_TRUNCATED_HEADING_REGEX.exec(withoutFull);
+  if (!match || match.index < 0) return withoutFull;
+  const fragment = match[1].replace(/(?:\.\.\.|…)?\s*$/, "");
+  if (
+    fragment.length >= MIN_TRUNCATED_AGENT_PREFIX_LEN &&
+    AGENT_BLOCK_TITLE_LABEL.startsWith(fragment)
+  ) {
+    return withoutFull.slice(0, match.index).replace(/\s+$/, "");
+  }
+  return withoutFull;
 }
 
 export function stripAgentBlock(text: string): StrippedAgentBlock {

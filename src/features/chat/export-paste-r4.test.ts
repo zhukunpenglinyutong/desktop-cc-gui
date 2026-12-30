@@ -3,7 +3,7 @@ import type { Message } from "@/lib/ipc";
 import ReactMarkdown from "react-markdown";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { formatConversationMarkdown, markdownTurn, type MarkdownLabels } from "./export-markdown";
+import { formatConversationMarkdown, markdownTurn, type MarkdownLabels } from "./export-quick-markdown";
 
 const labels: MarkdownLabels = {
   untitled: "Conversation",

@@ -37,6 +37,8 @@ jobs:
           pnpm exec vitest run
           src/features/chat/export-paste-r4.test.ts
           src/features/chat/export-markdown.test.ts
+          src/features/chat/export-quick-markdown.test.ts
+          src/features/chat/store-messaging.test.ts
           src/features/chat/export-session-markdown.test.ts
           src/features/chat/prompt-history.test.ts
           src/components/application/ai-chat/composer-long-paste.test.tsx
@@ -60,9 +62,9 @@ jobs:
           cargo test --locked --lib live_and_reloaded_bot_turn
           cargo test --locked --lib pasted_text
           cargo test --locked --lib history::edit::
-          cargo test --locked --lib settings::tests::export_
-          cargo test --locked --lib settings::tests::new_export_
-          cargo test --locked --lib settings::tests::successful_export
+          cargo test --locked --lib settings::atomic::export_tests::export_
+          cargo test --locked --lib settings::atomic::export_tests::new_export_
+          cargo test --locked --lib settings::atomic::export_tests::successful_export
           cargo check --locked --tests --keep-going
           cargo test --locked --test send_path
           cargo test --locked --test ask_live --no-run

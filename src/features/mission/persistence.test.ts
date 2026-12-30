@@ -218,6 +218,44 @@ describe("initMissionPersistence", () => {
     expect(state.canvasMode).toBe("run");
   });
 
+  it("rebuilds run references from retained snapshots and clears obsolete selections", () => {
+    resetMissionStore();
+    useMissionStore.setState({
+      selectedFlowId: "removed", selectedRunId: "old",
+      selectedNodeKey: "task:gone", selectedInboxId: "gone",
+    });
+    const current = { ...flow(), runIds: ["pruned", "run-1", "foreign"] };
+    const other = { ...flow(), id: "flow-2", runIds: [] };
+    useMissionStore.getState().hydrate({
+      flows: [current, other],
+      runs: [run({}), run({ id: "foreign", flowId: other.id })],
+      inbox: [],
+    });
+
+    const state = useMissionStore.getState();
+    expect(state).toMatchObject({
+      selectedFlowId: current.id, selectedRunId: "run-1",
+      selectedNodeKey: null, selectedInboxId: null, canvasMode: "run",
+    });
+    expect(state.flows.map((item) => item.runIds)).toEqual([["run-1"], ["foreign"]]);
+    state.selectFlow(other.id);
+    expect(useMissionStore.getState().selectedRunId).toBe("foreign");
+    state.selectFlow(current.id);
+    expect(useMissionStore.getState().selectedRunId).toBe("run-1");
+  });
+
+  it("never shows another flow's run when given a stale explicit selection", () => {
+    resetMissionStore();
+    const state = useMissionStore.getState();
+    state.upsertFlow(flow());
+    state.upsertRun(run({}));
+    state.upsertRun(run({ id: "foreign", flowId: "flow-2" }));
+    state.selectFlow("flow-1", "run", "foreign");
+    expect(useMissionStore.getState().selectedRunId).toBe("run-1");
+    state.selectFlow("flow-1", "definition", null);
+    expect(useMissionStore.getState().selectedRunId).toBeNull();
+  });
+
   it("hydrates on bind and persists store changes after the debounce", () => {
     vi.useFakeTimers();
     let flows: MissionFlow[] = [];

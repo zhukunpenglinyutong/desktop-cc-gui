@@ -61,6 +61,7 @@ export interface SettingsSearchHit {
 }
 
 const entries: SettingsSearchEntry[] = [];
+const anchorsByPage = new Map<string, Set<string>>();
 
 /** Add one page's rows; called from `sections.tsx` next to that page's
  *  `settingsRegistry.register`. Re-registering the same (page, anchor) is a
@@ -70,11 +71,14 @@ export function registerSettingsSearchEntries(
   next: readonly SettingsSearchEntry[],
 ): void {
   for (const entry of next) {
-    const seen = entries.some(
-      (existing) =>
-        existing.page === entry.page && existing.anchor === entry.anchor,
-    );
-    if (!seen) entries.push(entry);
+    let anchors = anchorsByPage.get(entry.page);
+    if (!anchors) {
+      anchors = new Set();
+      anchorsByPage.set(entry.page, anchors);
+    }
+    if (anchors.has(entry.anchor)) continue;
+    anchors.add(entry.anchor);
+    entries.push(entry);
   }
 }
 
@@ -91,31 +95,37 @@ function resultLabel(text: string): string {
 }
 
 /**
- * Case-insensitive substring match over the row label, the card heading and
- * the aliases. Matching the card heading is deliberate: 「外观」/「行为」 are
- * the names users remember, and every hit of that section then reads as a
- * path (`通用 › 外观 › 主题`) explaining why it matched. Hits keep declaration
- * order, so a page's results are in that page's own row order.
+ * One lazy index per mounted rail and translation snapshot. Repeated CLI
+ * labels and card headings translate once. Index fields separately so a
+ * substring cannot match across a label/alias boundary.
  */
-export function matchSettingsSearch(
+export function createSettingsSearch(
   entries: readonly SettingsSearchEntry[],
-  query: string,
   translate: (key: string) => string,
-): SettingsSearchHit[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [];
-  const hits: SettingsSearchHit[] = [];
-  for (const entry of entries) {
-    const label = resultLabel(
-      entry.labelText ?? translate(entry.labelKey as string),
-    );
-    const section = entry.sectionKey
-      ? resultLabel(translate(entry.sectionKey))
-      : null;
-    const haystack = [label, section ?? "", ...(entry.keywords ?? [])];
-    if (haystack.some((text) => text.toLowerCase().includes(needle))) {
-      hits.push({ entry, label, section });
-    }
+) {
+  function build() {
+    const labels = new Map<string, string>();
+    const resolve = (key: string) => {
+      if (!labels.has(key)) labels.set(key, resultLabel(translate(key)));
+      return labels.get(key)!;
+    };
+    return entries.map((entry) => {
+      const label = entry.labelText == null ? resolve(entry.labelKey) : resultLabel(entry.labelText);
+      const section = entry.sectionKey ? resolve(entry.sectionKey) : null;
+      const terms = [label, section ?? "", ...(entry.keywords ?? [])].map((s) => s.toLowerCase());
+      return { hit: { entry, label, section }, terms };
+    });
   }
-  return hits;
+
+  let index: ReturnType<typeof build> | undefined;
+  return (query: string): SettingsSearchHit[] => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    index ??= build();
+    const hits: SettingsSearchHit[] = [];
+    for (const { hit, terms } of index) {
+      if (terms.some((text) => text.includes(needle))) hits.push(hit);
+    }
+    return hits;
+  };
 }

@@ -1,3 +1,4 @@
+import { updateSettings } from "./settings-write";
 import { create } from "zustand";
 import { ipc } from "@/lib/ipc";
 
@@ -44,23 +45,31 @@ interface BetaFeaturesState {
   setFeature: (id: BetaFeatureId, enabled: boolean) => Promise<void>;
 }
 
+// Roll back to the last committed snapshot, never to an optimistic render.
+// The shared settings queue settles these writes in submission order.
+let pending = 0;
+let revision = 0;
+let saved: Record<string, boolean> = {};
+
 export const useBetaFeaturesStore = create<BetaFeaturesState>((set, get) => ({
   features: {},
   hydrate: (features) => set({ features: features ? { ...features } : {} }),
   setFeature: async (id, enabled) => {
     const previous = get().features;
+    if (!pending) saved = previous;
+    pending++;
+    revision++;
     // Apply in memory first so the entry appears/disappears without a reload;
     // a failed write rolls the switch back instead of faking a saved state.
     set({ features: { ...previous, [id]: enabled } });
     try {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({
-        ...settings,
+      const committed = await updateSettings((settings) => ({
         betaFeatures: { ...(settings.betaFeatures ?? {}), [id]: enabled },
-      });
-    } catch (error) {
-      set({ features: previous });
-      throw error;
+      }));
+      saved = committed.betaFeatures ?? {};
+    } finally {
+      pending--;
+      if (!pending) set({ features: saved });
     }
   },
 }));
@@ -78,8 +87,10 @@ export function useBetaFeature(id: BetaFeatureId): boolean {
 /** Load the persisted flags from settings. At startup this shares the
  *  cached settings promise (ipc.ts), so it adds no IPC round-trip. */
 export async function hydrateBetaFeatures(): Promise<void> {
+  const start = revision;
   try {
     const settings = await ipc.getAppSettings();
+    if (pending || start !== revision) return;
     useBetaFeaturesStore.getState().hydrate(settings.betaFeatures);
   } catch {
     // Default off: an unreadable settings file never reveals beta entries.

@@ -49,6 +49,7 @@ import {
   sanitizeEditableHtml,
   setCaretOffset,
 } from "@/components/application/ai-chat/file-tags";
+import { updateSettings } from "@/features/settings/settings-write";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import { EMPTY_ATTACHMENTS } from "@/features/chat/store/attachments";
@@ -64,7 +65,7 @@ import {
   usePromptHistoryNav,
 } from "@/components/application/ai-chat/use-prompt-history";
 import { cx } from "@/utils/cx";
-import { useDismissOnOutsidePress, useTriggerToggle } from "@/utils/use-dismiss-on-outside-press";
+import { usePopoverState } from "@/utils/use-dismiss-on-outside-press";
 import {
   compareByOrder,
   composerStatusRegistry,
@@ -139,29 +140,7 @@ export interface ComposerProps {
   placeholder?: string;
 }
 
-export function Composer({
-  className,
-  value,
-  onValueChange,
-  onSubmit,
-  sendShortcut = "enter",
-  onStop,
-  streaming = false,
-  disabled = false,
-  disabledReason,
-  addMenu,
-  cliMenu,
-  permissionMenu,
-  inputRef,
-  onPasteImages,
-  onPastePaths,
-  workspacePath,
-  pastedTextDraftKey,
-  allowPastedTextFiles = true,
-  engine,
-  placeholder,
-}: ComposerProps = {}) {
-  const { t } = useTranslation();
+function useComposerField(onValueChange: ComposerProps["onValueChange"]) {
   const editableRef = useRef<HTMLDivElement>(null);
   // Track active IME composition synchronously; ComposerEditable also checks
   // keyCode 229 for WebKit's candidate-confirming Enter after compositionend.
@@ -169,45 +148,6 @@ export function Composer({
   // Reactive mirror of isComposingRef: gates the ghost completion so IME
   // candidates never produce a suggestion.
   const [isComposing, setIsComposing] = useState(false);
-
-  // Top-edge drag resize (desktop-cc-gui parity): the handle fixes the field
-  // at an explicit height; without a manual size the field keeps auto-growing.
-  const { isResizing, isCollapsed, manualHeightPx, getHandleProps, nudge } =
-    useResizableComposer({ editableRef });
-
-  const pastedTexts = useChatStore((s) => pastedTextDraftKey
-    ? s.composerAttachments[pastedTextDraftKey]?.pastedTexts
-    : undefined);
-  const savingPastedText = hasPendingPastedText(value ?? "");
-  const deferredPasteEdits = useRef<(() => void)[]>([]);
-  const mountedPasteDraft = useRef<string | undefined>(undefined);
-  const flushPasteEdits = useCallback(() => {
-    for (const apply of deferredPasteEdits.current.splice(0)) apply();
-  }, []);
-  useLayoutEffect(() => {
-    mountedPasteDraft.current = isCollapsed ? undefined : pastedTextDraftKey;
-    return () => {
-      mountedPasteDraft.current = undefined;
-      flushPasteEdits();
-    };
-  }, [pastedTextDraftKey, isCollapsed, flushPasteEdits]);
-  const onPasteLongText = pastedTextDraftKey && allowPastedTextFiles
-    ? (pending: string, text: string) => {
-        void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
-          // A DOM rebuild during IME would discard the candidate. Let the
-          // composition commit first, then replace the chip in that draft.
-          if (isComposingRef.current && mountedPasteDraft.current === pastedTextDraftKey) {
-            deferredPasteEdits.current.push(apply);
-          } else {
-            apply();
-          }
-        });
-      }
-    : undefined;
-  const handleComposition = (composing: boolean) => {
-    setIsComposing(composing);
-    if (!composing) flushPasteEdits();
-  };
 
   /** Last text we emitted upward; the value-sync effect skips our own echoes. */
   const lastEmittedRef = useRef("");
@@ -228,39 +168,6 @@ export function Composer({
     if (el && !isComposingRef.current) renderFileTags(el);
   }, []);
 
-  // `@` mention / `/` slash / `#` bot / `!` prompt pickers: trigger
-  // tracking, priority arbitration, and select actions live in
-  // useComposerPickers. The parent owns the wrapper ref (root div + popover
-  // anchor).
-  const wrapperRef = useRef<HTMLDivElement>(null);
-  const pickers = useComposerPickers({
-    editableRef,
-    wrapperRef,
-    workspacePath,
-    value,
-    lastEmittedRef,
-    emitChange,
-    syncTags,
-  });
-  const {
-    mention,
-    slash,
-    bot,
-    prompt,
-    mentionMenuRef,
-    slashMenuRef,
-    botMenuRef,
-    promptMenuRef,
-    updateSlashTrigger,
-    updateTriggers,
-    selectedBot,
-    clearSelectedBot,
-  } = pickers;
-
-  // Ghost-text completion from prompt history (desktop-cc-gui parity):
-  // suffix is painted via data-completion-suffix and accepted with Tab.
-  const completion = usePromptCompletion(isComposing ? "" : (value ?? ""));
-
   // Replace the field's content programmatically: rebuild DOM from text and
   // put the caret at its end. Shared by the external-value sync (draft
   // restore) and by history recall / Tab accept below.
@@ -280,6 +187,43 @@ export function Composer({
     },
     [replaceEditableText, emitChange, syncTags],
   );
+
+  return {
+    editableRef, lastEmittedRef, isComposingRef, isComposing, setIsComposing,
+    emitChange, syncTags, replaceEditableText, setEditableText,
+  };
+}
+
+type ComposerField = ReturnType<typeof useComposerField>;
+
+function useTagRemoval(field: ComposerField, isCollapsed: boolean) {
+  const { editableRef, emitChange } = field;
+  // Chip × removal via delegation (chips are raw DOM, not React).
+  useEffect(() => {
+    if (isCollapsed) return;
+    const el = editableRef.current;
+    if (!el) return;
+    const onClick = (event: MouseEvent) => {
+      const close = (event.target as HTMLElement).closest?.(`.${FILE_TAG_CLASS}-close`);
+      if (!close) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close.closest(`.${FILE_TAG_CLASS}`)?.remove();
+      emitChange();
+    };
+    el.addEventListener("click", onClick);
+    return () => el.removeEventListener("click", onClick);
+  }, [editableRef, emitChange, isCollapsed]);
+}
+
+function useDraftHistory(field: ComposerField, value: string | undefined, isCollapsed: boolean, pastedTextDraftKey?: string) {
+  const {
+    editableRef, isComposing, isComposingRef, setIsComposing,
+    setEditableText, replaceEditableText, lastEmittedRef,
+  } = field;
+  // Ghost-text completion from prompt history (desktop-cc-gui parity):
+  // suffix is painted via data-completion-suffix and accepted with Tab.
+  const completion = usePromptCompletion(isComposing ? "" : (value ?? ""));
 
   // ArrowUp/ArrowDown recall and Tab completion of submitted prompts. Bind any
   // in-memory long-paste attachments directly onto the draft so subsequent
@@ -315,18 +259,18 @@ export function Composer({
     setText: recallEditableText,
   });
 
-  // External value changes (draft restore on tab switch, clear on submit,
-  // 插件中心「创建插件」预填命令): the effect below rebuilds the DOM from text;
-  // the mention picker resets itself on the same signal (see useMentionPicker).
-  // Own emissions are already in the DOM and skip both paths through
-  // lastEmittedRef.
-  //
-  // 光标必须我们自己落位：DOM 一重建，浏览器手里的插入点就没了，随后的
-  // focus()（例如 creator flow 的 focusComposerWhenVisible）会把光标放到
-  // 内容开头。落到文本末尾，用户可以直接接着敲需求。
+  // Own echoes already live in the editable DOM. Collapse unmounts it, so
+  // expansion must rebuild even an unchanged draft, including its file tags.
   const previousDraftKey = useRef(pastedTextDraftKey);
   const previousEditable = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
+    if (isCollapsed) {
+      previousEditable.current = null;
+      isComposingRef.current = false;
+      setIsComposing(false);
+      resetHistoryNavigation();
+      return;
+    }
     const sameDraft = previousDraftKey.current === pastedTextDraftKey;
     previousDraftKey.current = pastedTextDraftKey;
     const el = editableRef.current;
@@ -336,35 +280,118 @@ export function Composer({
     const v = value ?? "";
     const previous = lastEmittedRef.current;
     if (v === previous && !remounted) return;
+    resetHistoryNavigation();
     lastEmittedRef.current = v;
     const caret = sameDraft && !remounted && hasPendingPastedText(previous) ? getCaretOffset(el) : -1;
     replaceEditableText(v, caret < 0 ? undefined : caretAfterPasteEdit(previous, v, caret));
-  }, [value, pastedTextDraftKey, isCollapsed, replaceEditableText]);
+  }, [value, pastedTextDraftKey, isCollapsed, replaceEditableText, editableRef, lastEmittedRef, isComposingRef, setIsComposing, resetHistoryNavigation]);
 
+  return {
+    setEditableText: recallEditableText,
+    completionSuffix: completion.suffix,
+    acceptCompletion: completion.accept,
+    handleHistoryKeyDown,
+    resetHistoryNavigation,
+  };
+}
+
+function useComposerInput({ pastedTextDraftKey, value, onValueChange, inputRef, workspacePath }: ComposerProps) {
+  const field = useComposerField(onValueChange);
+  const { editableRef, isComposingRef, setIsComposing, emitChange, syncTags, lastEmittedRef } = field;
+  const resize = useResizableComposer({ editableRef });
+  const wrapperRef = useRef<HTMLDivElement>(null);
+  const pickers = useComposerPickers({
+    editableRef,
+    wrapperRef,
+    workspacePath,
+    value,
+    lastEmittedRef,
+    emitChange,
+    syncTags,
+  });
+  const history = useDraftHistory(field, value, resize.isCollapsed, pastedTextDraftKey);
+  useTagRemoval(field, resize.isCollapsed);
   // Expose the field handle (focus + mention insertion from the file tree).
   useComposerInputHandle({
     inputRef,
     editableRef,
     emitChange,
     syncTags,
-    updateSlashTrigger,
+    updateSlashTrigger: pickers.updateSlashTrigger,
   });
 
-  // Chip × removal via delegation (chips are raw DOM, not React).
-  useEffect(() => {
-    const el = editableRef.current;
-    if (!el) return;
-    const onClick = (event: MouseEvent) => {
-      const close = (event.target as HTMLElement).closest?.(`.${FILE_TAG_CLASS}-close`);
-      if (!close) return;
-      event.preventDefault();
-      event.stopPropagation();
-      close.closest(`.${FILE_TAG_CLASS}`)?.remove();
-      emitChange();
+  return {
+    setEditableText: field.setEditableText,
+    wrapperRef,
+    resize,
+    pickers,
+    editable: {
+      ...history,
+      editableRef,
+      isComposingRef,
+      setIsComposing,
+      emitChange,
+      syncTags,
+      mentionOpen: pickers.mention !== null,
+      slashOpen: pickers.slash !== null,
+      botOpen: pickers.bot !== null,
+      promptOpen: pickers.prompt !== null,
+      mentionMenuRef: pickers.mentionMenuRef,
+      slashMenuRef: pickers.slashMenuRef,
+      botMenuRef: pickers.botMenuRef,
+      promptMenuRef: pickers.promptMenuRef,
+      updateTriggers: pickers.updateTriggers,
+    },
+  };
+}
+
+export function Composer(props: ComposerProps = {}) {
+  const {
+    className, value, onSubmit, onStop, sendShortcut = "enter", streaming = false,
+    disabled = false, disabledReason, addMenu, cliMenu, permissionMenu, onPasteImages,
+    onPastePaths, workspacePath, engine, placeholder,
+  } = props;
+  const { wrapperRef, resize, pickers, editable, setEditableText } = useComposerInput(props);
+  const { isCollapsed, getHandleProps, nudge, isResizing, manualHeightPx } = resize;
+  const { selectedBot, clearSelectedBot } = pickers;
+  const { editableRef, isComposingRef, setIsComposing } = editable;
+  const { pastedTextDraftKey, allowPastedTextFiles = true } = props;
+  const { t } = useTranslation();
+  const pastedTexts = useChatStore((s) => pastedTextDraftKey
+    ? s.composerAttachments[pastedTextDraftKey]?.pastedTexts
+    : undefined);
+  const savingPastedText = hasPendingPastedText(value ?? "");
+  const deferredPasteEdits = useRef<(() => void)[]>([]);
+  const mountedPasteDraft = useRef<string | undefined>(undefined);
+  const flushPasteEdits = useCallback(() => {
+    for (const apply of deferredPasteEdits.current.splice(0)) apply();
+  }, []);
+  useLayoutEffect(() => {
+    mountedPasteDraft.current = isCollapsed ? undefined : pastedTextDraftKey;
+    return () => {
+      mountedPasteDraft.current = undefined;
+      flushPasteEdits();
     };
-    el.addEventListener("click", onClick);
-    return () => el.removeEventListener("click", onClick);
-  }, [emitChange]);
+  }, [pastedTextDraftKey, isCollapsed, flushPasteEdits]);
+  const onPasteLongText = pastedTextDraftKey && allowPastedTextFiles
+    ? (pending: string, text: string) => {
+        void savePastedTextForDraft(pastedTextDraftKey, pending, text, (apply) => {
+          // A DOM rebuild during IME would discard the candidate. Let the
+          // composition commit first, then replace the chip in that draft.
+          if (isComposingRef.current && mountedPasteDraft.current === pastedTextDraftKey) {
+            deferredPasteEdits.current.push(apply);
+          } else {
+            apply();
+          }
+        });
+      }
+    : undefined;
+  const handleComposition = (composing: boolean) => {
+    setIsComposing(composing);
+    if (!composing) flushPasteEdits();
+  };
+
+
 
   return (
     <div
@@ -398,26 +425,9 @@ export function Composer({
 
       {!isCollapsed && (
         <ComposerEditable
-          editableRef={editableRef}
-          sendShortcut={sendShortcut}
-          mentionOpen={mention != null}
-          slashOpen={slash != null}
-          botOpen={bot != null}
-          promptOpen={prompt != null}
-          completionSuffix={completion.suffix}
-          acceptCompletion={completion.accept}
-          setEditableText={recallEditableText}
-          handleHistoryKeyDown={handleHistoryKeyDown}
-          resetHistoryNavigation={resetHistoryNavigation}
-          mentionMenuRef={mentionMenuRef}
-          slashMenuRef={slashMenuRef}
-          botMenuRef={botMenuRef}
-          promptMenuRef={promptMenuRef}
-          isComposingRef={isComposingRef}
+          {...editable}
           setIsComposing={handleComposition}
-          emitChange={emitChange}
-          syncTags={syncTags}
-          updateTriggers={updateTriggers}
+          sendShortcut={sendShortcut}
           disabled={disabled || savingPastedText}
           onSubmit={onSubmit}
           onPasteImages={onPasteImages}
@@ -519,10 +529,10 @@ function ProxyQuickToggle() {
     }
     setBusy(true);
     try {
-      const latest = await ipc.getAppSettings();
-      const next = !(latest.systemProxyEnabled ?? false);
-      await ipc.updateAppSettings({ ...latest, systemProxyEnabled: next });
-      setState({ enabled: next, url: latest.systemProxyUrl ?? null });
+      const next = await updateSettings((settings) => ({
+        systemProxyEnabled: !settings.systemProxyEnabled,
+      }));
+      setState({ enabled: !!next.systemProxyEnabled, url: next.systemProxyUrl ?? null });
     } catch {
       // Persist failed: keep the old glyph, the settings page is where the
       // reason is shown.
@@ -585,27 +595,7 @@ function ContextRing({ pct }: { pct: number }) {
   );
 }
 
-export function StatusBar({
-  branch,
-  branches,
-  branchRepoName,
-  onBranchSelect,
-  folders,
-  selectedFolder,
-  onFolderSelect,
-  usagePct,
-  contextMax,
-  contextSegments,
-  onCompactContext,
-  onRefreshUsage,
-  compacting,
-  refreshing,
-  canCompact,
-  autoCompact,
-  autoCompactDisabled,
-  onAutoCompactEnabledChange,
-  onAutoCompactThresholdChange,
-}: {
+interface WorkspaceProps {
   branch?: string;
   branches?: BranchMenuItem[];
   branchRepoName?: string;
@@ -613,6 +603,9 @@ export function StatusBar({
   folders?: string[];
   selectedFolder?: string;
   onFolderSelect?: (index: number) => void;
+}
+
+interface ContextProps {
   usagePct?: number;
   contextMax?: number;
   contextSegments?: ContextSegment[];
@@ -626,26 +619,72 @@ export function StatusBar({
   autoCompactDisabled?: boolean;
   onAutoCompactEnabledChange?: (enabled: boolean) => void;
   onAutoCompactThresholdChange?: (threshold: number) => void;
-}) {
-  const { t } = useTranslation();
-  // `isNonModal` popovers don't dismiss on outside press (react-aria couples
-  // the two); restore it manually — same fix as Select (see the hook doc).
-  const [contextOpen, setContextOpen] = useState(false);
-  const contextTriggerRef = useRef<HTMLButtonElement>(null);
-  const contextPopoverRef = useRef<HTMLElement>(null);
-  useDismissOnOutsidePress(contextOpen, () => setContextOpen(false), [
-    contextTriggerRef,
-    contextPopoverRef,
-  ]);
-  const allowContextOpenChange = useTriggerToggle(contextOpen, contextTriggerRef);
+}
+
+function StatusPlugins() {
   // Plugin chips (SDK 0.3.9, permission ui:composer-status) render in the
   // left group after the branch switcher, each behind its own boundary.
   const pluginItems = useRegistry(composerStatusRegistry);
-  const limitsContext = useMemo(
-    () => ({ max: contextMax ?? ASSUMED_CONTEXT_WINDOW, segments: contextSegments ?? [] }),
-    [contextMax, contextSegments],
+  return (
+    <>
+      {[...pluginItems].sort(compareByOrder).map((def) => {
+        const pluginId = pluginIdFromRegistryKey(def.id);
+        const Chip = def.component;
+        return (
+          <PluginBoundary key={def.id} pluginId={pluginId}>
+            <Chip />
+          </PluginBoundary>
+        );
+      })}
+    </>
   );
-  const limitsText = useMemo(
+}
+
+function WorkspaceStatus({
+  branch,
+  branches,
+  branchRepoName,
+  onBranchSelect,
+  folders,
+  selectedFolder,
+  onFolderSelect,
+}: WorkspaceProps) {
+  return (
+    <div className="flex min-w-0 items-center gap-3">
+      {folders && folders.length > 0 && (
+        <ProjectFolderMenu
+          folders={folders}
+          selectedName={selectedFolder}
+          onSelect={onFolderSelect}
+        />
+      )}
+      {branch &&
+        (onBranchSelect ? (
+          <BranchMenu
+            branches={branches ?? []}
+            currentName={branch}
+            repoName={branchRepoName}
+            onSelect={onBranchSelect}
+          />
+        ) : (
+          <span className="flex items-center gap-1">
+            <GitMerge
+              className="size-3.5 shrink-0 -scale-y-100 text-foreground-icon-tertiary"
+              aria-hidden
+            />
+            <span className="text-caption-1-regular whitespace-nowrap text-text-tertiary">
+              {branch}
+            </span>
+          </span>
+        ))}
+      <StatusPlugins />
+    </div>
+  );
+}
+
+function useContextLabels() {
+  const { t } = useTranslation();
+  return useMemo(
     () => ({
       contextWindow: t("chat.contextWindow"),
       freeSpace: t("chat.freeSpace"),
@@ -664,94 +703,84 @@ export function StatusBar({
     }),
     [t],
   );
+}
+
+function ContextPopover({
+  usagePct,
+  contextMax,
+  contextSegments,
+  onCompactContext,
+  onRefreshUsage,
+  compacting,
+  refreshing,
+  canCompact,
+  autoCompact,
+  autoCompactDisabled,
+  onAutoCompactEnabledChange,
+  onAutoCompactThresholdChange,
+}: ContextProps) {
+  const { t } = useTranslation();
+  const limitsText = useContextLabels();
+  const { isOpen, setOpen, triggerRef, popoverRef } = usePopoverState();
+  const limitsContext = useMemo(
+    () => ({ max: contextMax ?? ASSUMED_CONTEXT_WINDOW, segments: contextSegments ?? [] }),
+    [contextMax, contextSegments],
+  );
+  return (
+    <AriaDialogTrigger isOpen={isOpen} onOpenChange={setOpen}>
+      <AriaButton
+        ref={triggerRef}
+        aria-label={t("chat.contextWindow")}
+        className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      >
+        <ContextRing pct={usagePct ?? 0} />
+        <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
+          {usagePct ?? 0}%
+        </span>
+      </AriaButton>
+      <AriaPopover
+        ref={popoverRef}
+        isNonModal
+        placement="top end"
+        offset={8}
+        className={CONTEXT_POPOVER_CLASSES}
+      >
+        <AriaDialog aria-label={t("chat.contextWindow")} className="outline-none">
+          <AgentLimitsCard
+            context={limitsContext}
+            plan={EMPTY_PLAN}
+            limits={EMPTY_LIMITS}
+            text={limitsText}
+            onCompact={onCompactContext}
+            onRefresh={onRefreshUsage}
+            compacting={compacting}
+            refreshing={refreshing}
+            canCompact={canCompact}
+            autoCompact={
+              autoCompact
+                ? {
+                    ...autoCompact,
+                    disabled: autoCompactDisabled === true,
+                    onEnabledChange: onAutoCompactEnabledChange ?? (() => {}),
+                    onThresholdChange: onAutoCompactThresholdChange ?? (() => {}),
+                  }
+                : undefined
+            }
+          />
+        </AriaDialog>
+      </AriaPopover>
+    </AriaDialogTrigger>
+  );
+}
+
+export function StatusBar(props: WorkspaceProps & ContextProps) {
   return (
     <div className="flex h-[26px] w-full items-center justify-between select-none">
-      <div className="flex min-w-0 items-center gap-3">
-        {folders && folders.length > 0 && (
-          <ProjectFolderMenu
-            folders={folders}
-            selectedName={selectedFolder}
-            onSelect={onFolderSelect}
-          />
-        )}
-        {branch &&
-          (onBranchSelect ? (
-            <BranchMenu
-              branches={branches ?? []}
-              currentName={branch}
-              repoName={branchRepoName}
-              onSelect={onBranchSelect}
-            />
-          ) : (
-            <span className="flex items-center gap-1">
-              <GitMerge
-                className="size-3.5 shrink-0 -scale-y-100 text-foreground-icon-tertiary"
-                aria-hidden
-              />
-              <span className="text-caption-1-regular whitespace-nowrap text-text-tertiary">
-                {branch}
-              </span>
-            </span>
-          ))}
-        {[...pluginItems].sort(compareByOrder).map((def) => {
-          const pluginId = pluginIdFromRegistryKey(def.id);
-          const Chip = def.component;
-          return (
-            <PluginBoundary key={def.id} pluginId={pluginId}>
-              <Chip />
-            </PluginBoundary>
-          );
-        })}
-      </div>
+      <WorkspaceStatus {...props} />
       <div className="flex shrink-0 items-center gap-3">
         <ProxyQuickToggle />
         {/* Context meter is always on: 0% until the first usage report. */}
-        <AriaDialogTrigger
-          isOpen={contextOpen}
-          onOpenChange={(o) => allowContextOpenChange(o) && setContextOpen(o)}
-        >
-          <AriaButton
-            ref={contextTriggerRef}
-            aria-label={t("chat.contextWindow")}
-            className="flex cursor-pointer items-center gap-1 rounded-[40px] py-1 pr-2 pl-1.5 outline-none transition-colors duration-150 ease focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-          >
-            <ContextRing pct={usagePct ?? 0} />
-            <span className="text-body-2-medium whitespace-nowrap text-text-secondary">
-              {usagePct ?? 0}%
-            </span>
-          </AriaButton>
-          <AriaPopover
-            ref={contextPopoverRef}
-            isNonModal
-            placement="top end"
-            offset={8}
-            className={CONTEXT_POPOVER_CLASSES}
-          >
-            <AriaDialog aria-label={t("chat.contextWindow")} className="outline-none">
-              <AgentLimitsCard
-                context={limitsContext}
-                plan={EMPTY_PLAN}
-                limits={EMPTY_LIMITS}
-                text={limitsText}
-                onCompact={onCompactContext}
-                onRefresh={onRefreshUsage}
-                compacting={compacting}
-                refreshing={refreshing}
-                canCompact={canCompact}
-                autoCompact={
-                  autoCompact
-                    ? {
-                        ...autoCompact,
-                        disabled: autoCompactDisabled === true,
-                        onEnabledChange: onAutoCompactEnabledChange ?? (() => {}),
-                        onThresholdChange: onAutoCompactThresholdChange ?? (() => {}),
-                      }
-                    : undefined
-                }
-              />
-            </AriaDialog>
-          </AriaPopover>
-        </AriaDialogTrigger>
+        <ContextPopover {...props} />
       </div>
     </div>
   );

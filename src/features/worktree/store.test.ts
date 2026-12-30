@@ -1,10 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeCreateArgs, WorktreeCreateProgress } from "@/lib/ipc";
 
+const removeMock = vi.fn();
+const removeTerminalWorkspace = vi.fn();
+const unregisterWorkspace = vi.fn();
+vi.mock("@/features/terminal/store", () => ({
+  useTerminalStore: { getState: () => ({ removeWorkspace: removeTerminalWorkspace }) },
+}));
+
 const createMock = vi.fn();
 const cancelMock = vi.fn();
 vi.mock("@/lib/ipc", () => ({
   ipc: {
+    gitWorktreeRemove: (...args: unknown[]) => removeMock(...args),
     gitWorktreeCreate: (...args: unknown[]) => createMock(...args),
     gitWorktreeCreateCancel: (...args: unknown[]) => cancelMock(...args),
   },
@@ -22,6 +30,7 @@ let archivedWorkspaces: string[] = [];
 vi.mock("@/features/chat/store", () => ({
   useChatStore: {
     getState: () => ({
+      removeWorkspace: unregisterWorkspace,
       refreshWorkspaces: refreshWorkspacesMock,
       startNewChat: startNewChatMock,
       setWorkspaceArchived: setWorkspaceArchivedMock,
@@ -67,6 +76,9 @@ describe("worktree store", () => {
   beforeEach(() => {
     localStorage.clear();
     useWorktreeStore.setState({ pending: [], prefs: { location: null, openSessionAfter: true } });
+    removeMock.mockReset();
+    unregisterWorkspace.mockReset();
+    removeTerminalWorkspace.mockReset();
     createMock.mockReset().mockResolvedValue(undefined);
     cancelMock.mockReset().mockResolvedValue(undefined);
     listenMock.mockReset().mockResolvedValue(() => {});
@@ -77,7 +89,7 @@ describe("worktree store", () => {
     dismissCenterSurfacesMock.mockReset();
   });
 
-  it("start registers a pending row and launches the backend pipeline", () => {
+  it("start registers a pending row and launches the backend pipeline", async () => {
     const id = startOne();
     const state = useWorktreeStore.getState();
     expect(state.pending).toHaveLength(1);
@@ -87,7 +99,7 @@ describe("worktree store", () => {
       branch: "pr-1842-x",
       stage: "validate",
     });
-    expect(createMock).toHaveBeenCalledWith(id, ARGS);
+    await vi.waitFor(() => expect(createMock).toHaveBeenCalledWith(id, ARGS));
     expect(listenMock).toHaveBeenCalledWith("worktree://create-progress", expect.any(Function));
   });
 
@@ -153,13 +165,54 @@ describe("worktree store", () => {
     expect(row).toMatchObject({ stage: "failed", errorKind: "fetch_failed", error: "boom" });
   });
 
-  it("cancel forwards to the backend cancellation registry", () => {
+  it.each(["failed", "canceled"] as const)("does not revive a %s creation on late progress", (stage) => {
     const id = startOne();
+    const store = useWorktreeStore.getState();
+    store.applyProgress(progress(id, stage, { message: "settled" }));
+    const terminal = useWorktreeStore.getState().pending;
+    store.applyProgress(progress(id, "add"));
+    expect(useWorktreeStore.getState().pending).toBe(terminal);
+    store.applyProgress(progress(id, "done"));
+    expect(useWorktreeStore.getState().pending).toBe(terminal);
+    store.retry(id);
+    const retry = useWorktreeStore.getState().pending;
+    expect(retry[0].creationId).not.toBe(id);
+    expect(retry[0].detail).toBeUndefined();
+    store.applyProgress(progress(id, "done"));
+    expect(useWorktreeStore.getState().pending).toBe(retry);
+  });
+
+  it("accepts the precise backend failure after an invoke fallback, without a second completion", async () => {
+    const onResult = vi.fn();
+    createMock.mockRejectedValueOnce(new Error("invoke"));
+    const store = useWorktreeStore.getState();
+    const id = store.start(ARGS, { parentPath: ARGS.repoPath, openSessionAfter: false, onResult });
+    await vi.waitFor(() => expect(onResult).toHaveBeenCalledOnce());
+    store.applyProgress(progress(id, "failed", { errorKind: "dir_exists", error: "target exists" }));
+    expect(useWorktreeStore.getState().pending[0].errorKind).toBe("dir_exists");
+    expect(onResult).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the terminal and workspace registered when removal fails", async () => {
+    removeMock.mockRejectedValueOnce("WORKTREE_CHANGED");
+    const onResult = vi.fn();
+    useWorktreeStore.getState().remove({
+      workspaceId: "child", worktreePath: ARGS.worktreePath, repoPath: ARGS.repoPath,
+      branch: ARGS.branch, deleteBranch: false, silent: true, onResult,
+    });
+    await vi.waitFor(() => expect(onResult).toHaveBeenCalledWith({ ok: false, error: "WORKTREE_CHANGED" }));
+    expect(unregisterWorkspace).not.toHaveBeenCalled();
+    expect(removeTerminalWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("cancel forwards to the backend cancellation registry", async () => {
+    const id = startOne();
+    await vi.waitFor(() => expect(createMock).toHaveBeenCalledWith(id, ARGS));
     useWorktreeStore.getState().cancel(id);
     expect(cancelMock).toHaveBeenCalledWith(id);
   });
 
-  it("retry relaunches a failed creation with a fresh id and the same args", () => {
+  it("retry relaunches a failed creation with a fresh id and the same args", async () => {
     const id = startOne();
     useWorktreeStore.getState().applyProgress(progress(id, "failed", { errorKind: "unknown" }));
 
@@ -169,10 +222,10 @@ describe("worktree store", () => {
     expect(state.pending).toHaveLength(1);
     expect(state.pending[0].creationId).not.toBe(id);
     expect(state.pending[0].stage).toBe("validate");
-    expect(createMock).toHaveBeenLastCalledWith(state.pending[0].creationId, ARGS);
+    await vi.waitFor(() => expect(createMock).toHaveBeenLastCalledWith(state.pending[0].creationId, ARGS));
   });
 
-  it("retry after a name clash renames with a fresh 3-digit suffix", () => {
+  it("retry after a name clash renames with a fresh 3-digit suffix", async () => {
     const id = startOne();
     useWorktreeStore
       .getState()
@@ -184,13 +237,13 @@ describe("worktree store", () => {
     expect(row.branch).toMatch(/^pr-1842-x-\d{3}$/);
     expect(row.branch).not.toBe(ARGS.branch);
     // 目录跟着分支名走，否则重试还会撞 dir_exists
-    expect(createMock).toHaveBeenLastCalledWith(
+    await vi.waitFor(() => expect(createMock).toHaveBeenLastCalledWith(
       row.creationId,
       expect.objectContaining({
         branch: row.branch,
         worktreePath: `/repo/app-worktrees/${row.branch}`,
       }),
-    );
+    ));
   });
 
   it("retry replaces an existing suffix instead of stacking a second one", () => {
@@ -206,8 +259,9 @@ describe("worktree store", () => {
     expect(row.branch).not.toBe("pr-1842-x-482");
   });
 
-  it("retry on a still-running creation is a no-op", () => {
+  it("retry on a still-running creation is a no-op", async () => {
     const id = startOne();
+    await vi.waitFor(() => expect(createMock).toHaveBeenCalledWith(id, ARGS));
     createMock.mockClear();
     useWorktreeStore.getState().retry(id);
     expect(createMock).not.toHaveBeenCalled();
@@ -235,5 +289,44 @@ describe("worktree store", () => {
     const raw = localStorage.getItem("ccgui-next.worktreePrefs:v1");
     expect(raw).toBeTruthy();
     expect(JSON.parse(raw!)).toEqual({ location: "/custom/dir", openSessionAfter: false });
+  });
+});
+
+describe("worktree creation during progress subscription", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    createMock.mockReset().mockResolvedValue(undefined);
+    cancelMock.mockReset().mockResolvedValue(undefined);
+    listenMock.mockReset();
+  });
+
+  it("fails without starting Git when subscription fails, then retries with a fresh listener", async () => {
+    const { useWorktreeStore: fresh } = await import("./store");
+    const onResult = vi.fn();
+    listenMock.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(() => {});
+    const id = fresh.getState().start(ARGS, { parentPath: ARGS.repoPath, openSessionAfter: false, onResult });
+    await vi.waitFor(() => expect(fresh.getState().pending[0].stage).toBe("failed"));
+    expect(onResult).toHaveBeenCalledOnce();
+    expect(createMock).not.toHaveBeenCalled();
+    fresh.getState().retry(id);
+    await vi.waitFor(() => expect(createMock).toHaveBeenCalledOnce());
+    expect(listenMock).toHaveBeenCalledTimes(2);
+    expect(createMock).toHaveBeenCalledWith(fresh.getState().pending[0].creationId, ARGS);
+  });
+
+  it("cancels only the requested row while the shared listener is pending", async () => {
+    const { useWorktreeStore: fresh } = await import("./store");
+    const listener = Promise.withResolvers<() => void>();
+    listenMock.mockReturnValueOnce(listener.promise);
+    const start = () => fresh.getState().start(ARGS, { parentPath: ARGS.repoPath, openSessionAfter: false });
+    const cancelled = start();
+    const keep = start();
+    fresh.getState().cancel(cancelled);
+    listener.resolve(() => {});
+    await vi.waitFor(() => expect(createMock).toHaveBeenCalledWith(keep, ARGS));
+    expect(createMock).toHaveBeenCalledOnce();
+    expect(cancelMock).not.toHaveBeenCalled();
+    expect(listenMock).toHaveBeenCalledOnce();
+    expect(fresh.getState().pending[0].stage).toBe("canceled");
   });
 });
