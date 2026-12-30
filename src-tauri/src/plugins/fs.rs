@@ -218,6 +218,77 @@ pub(crate) fn artwork_data_url(plugins_dir: &Path, id: &str, rel: &str) -> Resul
     Ok(format!("data:{mime};base64,{encoded}"))
 }
 
+fn stage_plugin(
+    source: &Path,
+    files: &[(PathBuf, u64)],
+    staging: &Path,
+    on_progress: impl Fn(crate::event_sink::InstallProgress),
+) -> Result<(), String> {
+    // Step 1: fresh staging copy. Same-fs temp means the later rename is atomic.
+    // Self-throttled byte progress (~50 events per run, mirroring the history
+    // scanner) so the manager UI can show how a large bundle is moving.
+    let total: u64 = files.iter().map(|(_, size)| size).sum();
+    let step = (total / 50).max(1);
+    if total > 0 {
+        on_progress(crate::event_sink::InstallProgress {
+            done: 0,
+            total,
+            finished: false,
+        });
+    }
+    let mut copied = 0u64;
+    let mut next_emit = step;
+    if let Err(error) = copy_files(source, files, staging, &mut |bytes: u64| {
+        copied += bytes;
+        if copied >= next_emit {
+            next_emit = copied + step;
+            on_progress(crate::event_sink::InstallProgress {
+                done: copied,
+                total,
+                finished: false,
+            });
+        }
+    }) {
+        let _ = remove_dir_if_exists(staging);
+        return Err(error);
+    }
+    if total > 0 {
+        on_progress(crate::event_sink::InstallProgress {
+            done: copied,
+            total,
+            finished: true,
+        });
+    }
+
+    Ok(())
+}
+
+fn swap_install(staging: &Path, backup: &Path, target: &Path) -> Result<(), String> {
+    // Step 2: swap. Existing install moves aside first so any failure before
+    // the final rename can put it back untouched.
+    let had_previous = target.exists();
+    if had_previous {
+        if let Err(error) =
+            std::fs::rename(target, backup).map_err(|e| format!("rename {}: {e}", target.display()))
+        {
+            let _ = remove_dir_if_exists(staging);
+            return Err(error);
+        }
+    }
+    if let Err(e) = std::fs::rename(staging, target) {
+        if had_previous {
+            let _ = std::fs::rename(backup, target);
+        }
+        let _ = remove_dir_if_exists(staging);
+        return Err(format!("rename {}: {e}", staging.display()));
+    }
+    if had_previous {
+        remove_dir_if_exists(backup)?;
+    }
+
+    Ok(())
+}
+
 /// Install transaction (plan §4.4): copy into `.staging-<id>/` next to the
 /// target, validate there, then swap with rename and roll the backup back in
 /// on failure. Renames within one directory are atomic, so a crash leaves at
@@ -255,64 +326,8 @@ pub(crate) fn install_from(
     let target = plugins_dir.join(&id);
     heal_crash_window(&staging, &backup, &target)?;
 
-    // Step 1: fresh staging copy. Same-fs temp means the later rename is atomic.
-    // Self-throttled byte progress (~50 events per run, mirroring the history
-    // scanner) so the manager UI can show how a large bundle is moving.
-    let total: u64 = files.iter().map(|(_, size)| size).sum();
-    let step = (total / 50).max(1);
-    if total > 0 {
-        on_progress(crate::event_sink::InstallProgress {
-            done: 0,
-            total,
-            finished: false,
-        });
-    }
-    let mut copied = 0u64;
-    let mut next_emit = step;
-    if let Err(error) = copy_files(source, &files, &staging, &mut |bytes: u64| {
-        copied += bytes;
-        if copied >= next_emit {
-            next_emit = copied + step;
-            on_progress(crate::event_sink::InstallProgress {
-                done: copied,
-                total,
-                finished: false,
-            });
-        }
-    }) {
-        let _ = remove_dir_if_exists(&staging);
-        return Err(error);
-    }
-    if total > 0 {
-        on_progress(crate::event_sink::InstallProgress {
-            done: copied,
-            total,
-            finished: true,
-        });
-    }
-
-    // Step 2: swap. Existing install moves aside first so any failure before
-    // the final rename can put it back untouched.
-    let had_previous = target.exists();
-    if had_previous {
-        if let Err(error) = std::fs::rename(&target, &backup)
-            .map_err(|e| format!("rename {}: {e}", target.display()))
-        {
-            let _ = remove_dir_if_exists(&staging);
-            return Err(error);
-        }
-    }
-    if let Err(e) = std::fs::rename(&staging, &target) {
-        if had_previous {
-            let _ = std::fs::rename(&backup, &target);
-        }
-        let _ = remove_dir_if_exists(&staging);
-        return Err(format!("rename {}: {e}", staging.display()));
-    }
-    if had_previous {
-        remove_dir_if_exists(&backup)?;
-    }
-
+    stage_plugin(source, &files, &staging, on_progress)?;
+    swap_install(&staging, &backup, &target)?;
     // Step 3: record. A reinstall keeps the original enabled flag and install
     // time; quarantine state and the stored error always reset on fresh bits.
     // The state lock covers this read→mutate→write only — the copy phase
@@ -343,6 +358,19 @@ mod tests {
     use super::*;
     use crate::plugins::state::{read_state, update_record};
     use crate::plugins::test_support::{valid_manifest, write_plugin, Scratch};
+
+    #[test]
+    fn failed_publish_restores_previous_install_when_staging_disappears() {
+        let scratch = Scratch::new();
+        let staging = scratch.path(".staging-plugin");
+        let backup = scratch.path(".backup-plugin");
+        let target = scratch.path("plugin");
+        write_plugin(&target, &valid_manifest("plugin"));
+        let saved = std::fs::read(target.join("manifest.json")).unwrap();
+        assert!(swap_install(&staging, &backup, &target).is_err());
+        assert_eq!(std::fs::read(target.join("manifest.json")).unwrap(), saved);
+        assert!(!backup.exists());
+    }
 
     #[test]
     fn crash_window_self_heal_restores_backup_and_clears_litter() {

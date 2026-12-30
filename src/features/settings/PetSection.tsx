@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { queueSettingsEdit } from "./settings-write";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Key } from "react";
 
@@ -18,16 +19,14 @@ import { PET_SCALE_OPTIONS, normalizePetScale } from "@/features/pet/pet-scale";
 /** Compact select trigger (h 32, radius/lg) per the Figma settings rows. */
 const SELECT_TRIGGER = "h-8 w-auto gap-1 rounded-lg px-2 py-1.5";
 
-/** App-settings + pet-package state for the 桌面宠物 page. Kept JSX-free so
- *  the component below only composes the card. */
-function usePetState() {
+function usePetPreferences() {
   const { t } = useTranslation();
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pets, setPets] = useState<PetSummary[]>([]);
+  const [loadingPets, setLoadingPets] = useState(true);
   const [petBusy, setPetBusy] = useState(false);
-  // Pet pending destructive confirmation; null = no dialog open.
-  const [removingPet, setRemovingPet] = useState<PetSummary | null>(null);
+  const saving = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -44,28 +43,90 @@ function usePetState() {
       .then((list) => {
         if (!cancelled) setPets(list);
       })
-      .catch((e) => console.warn("[settings] pet list failed", e));
+      .catch((e) => console.warn("[settings] pet list failed", e))
+      .finally(() => { if (!cancelled) setLoadingPets(false); });
     return () => {
       cancelled = true;
     };
   }, []);
 
+  // Import, selection, visibility and scale all mutate the same native settings.
+  // A ref covers a second activation before React commits the disabled controls.
+  const run = async (operation: () => Promise<void>) => {
+    if (loadingPets || saving.current) return;
+    saving.current = true;
+    setPetBusy(true);
+    setError(null);
+    try {
+      await operation();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      saving.current = false;
+      setPetBusy(false);
+    }
+  };
+
   // Read-modify-write: the local `settings` descends from a mount-time
   // snapshot; persisting it whole would clobber concurrent edits (CLI config
   // page, chat-side model pinning). Apply each patch onto a fresh read.
-  const save = useCallback(async (patch: Partial<AppSettings>): Promise<boolean> => {
+  const save = (patch: Partial<AppSettings>) => queueSettingsEdit(async () => {
+    const latest = await ipc.refreshAppSettings();
+    const next = { ...latest, ...patch };
+    await ipc.updateAppSettings(next);
+    setSettings(next);
+    return next;
+  });
+
+  const onPetScaleChange = (key: Key | null) => run(async () => {
+    if (!settings || key == null) return;
+    const next = normalizePetScale(Number(key));
+    const previous = normalizePetScale(settings.petScale);
+    if (next === previous) return;
+    setSettings({ ...settings, petScale: next });
     try {
-      const latest = await ipc.getAppSettings();
-      const next = { ...latest, ...patch };
-      await ipc.updateAppSettings(next);
-      setSettings(next);
+      const applied = await queueSettingsEdit(() => ipc.setPetScale(next));
+      setSettings((current) => (current ? { ...current, petScale: normalizePetScale(applied) } : current));
       setError(null);
-      return true;
     } catch (e) {
-      setError(String(e));
-      return false;
+      setSettings((current) => (current ? { ...current, petScale: previous } : current));
+      setError(petErrorMessage(e, t));
     }
-  }, []);
+  });
+
+  return {
+    settings, pets, setPets, error, setError, run, save,
+    petBusy: loadingPets || petBusy,
+    onPetScaleChange,
+  };
+}
+
+/** App-settings + pet-package state for the 桌面宠物 page. Kept JSX-free so
+ *  the component below only composes the card. */
+function usePetState() {
+  const { t } = useTranslation();
+  const {
+    settings, pets, setPets, error, setError, run, save, petBusy, onPetScaleChange,
+  } = usePetPreferences();
+  // Pet pending destructive confirmation; null = no dialog open.
+  const [removingPet, setRemovingPet] = useState<PetSummary | null>(null);
+
+  const showPet = async (visible: boolean) => {
+    try {
+      await ipc.setPetVisible(visible);
+    } catch (error) {
+      setError(petErrorMessage(error, t));
+    }
+  };
+
+  const selectPet = async (petId: string) => {
+    const next = await save({ petId });
+    // Recreate the window only when the latest persisted toggle is enabled.
+    if (next.petEnabled) {
+      await ipc.setPetVisible(false);
+      await showPet(true);
+    }
+  };
 
   const onPetEnabledChange = (enabled: boolean) => {
     if (!settings) return;
@@ -73,71 +134,43 @@ function usePetState() {
       setError(t("settings.petImportRequired"));
       return;
     }
-    setSettings({ ...settings, petEnabled: enabled });
-    void save({ petEnabled: enabled }).then((ok) => {
-      if (ok) void ipc.setPetVisible(enabled).catch((e) => setError(petErrorMessage(e, t)));
+    void run(async () => {
+      await save({ petEnabled: enabled });
+      await showPet(enabled);
     });
   };
-  const onPetScaleChange = async (key: Key | null) => {
-    if (!settings || key == null) return;
-    const next = normalizePetScale(Number(key));
-    const previous = normalizePetScale(settings.petScale);
-    if (next === previous) return;
-    setSettings({ ...settings, petScale: next });
+
+  const onPetChange = (key: Key | null) => run(async () => {
+    if (!settings || key == null || String(key) === settings.petId) return;
+    await selectPet(String(key));
+  });
+
+  const importPet = () => run(async () => {
     try {
-      const applied = await ipc.setPetScale(next);
-      setSettings((current) => (current ? { ...current, petScale: normalizePetScale(applied) } : current));
-      setError(null);
-    } catch (e) {
-      setSettings((current) => (current ? { ...current, petScale: previous } : current));
-      setError(petErrorMessage(e, t));
-    }
-  };
-  const onPetChange = async (key: Key | null) => {
-    if (!settings || key == null) return;
-    const petId = String(key);
-    setSettings({ ...settings, petId });
-    const saved = await save({ petId });
-    if (!saved) return;
-    // Recreate the overlay so the selected package is loaded immediately.
-    try {
-      await ipc.setPetVisible(false);
-      await ipc.setPetVisible(settings.petEnabled ?? false);
-    } catch (e) {
-      setError(petErrorMessage(e, t));
-    }
-  };
-  const importPet = async () => {
-    const path = await pickDirectory(t("settings.petImportHint"));
-    if (!path) return;
-    setPetBusy(true);
-    try {
+      const path = await pickDirectory(t("settings.petImportHint"));
+      if (!path) return;
       const imported = await ipc.importPet(path);
       setPets((current) => [...current.filter((pet) => pet.id !== imported.id), imported]);
-      setSettings((current) => (current ? { ...current, petId: imported.id } : current));
-      const saved = await save({ petId: imported.id });
-      if (saved && settings?.petEnabled) {
-        await ipc.setPetVisible(false);
-        await ipc.setPetVisible(true);
-      }
+      await selectPet(imported.id);
     } catch (e) {
       setError(`${t("settings.petImportFailed")}: ${petErrorMessage(e, t)}`);
-    } finally {
-      setPetBusy(false);
     }
-  };
-  const removePet = async (pet: PetSummary) => {
+  });
+
+  const removePet = (pet: PetSummary) => run(async () => {
     try {
+      const latest = await ipc.refreshAppSettings();
       await ipc.removePet(pet.id);
       setPets((current) => current.filter((item) => item.id !== pet.id));
-      if (settings?.petId === pet.id) {
-        if (settings.petEnabled) await ipc.setPetVisible(false).catch(() => {});
+      if (latest.petId === pet.id) {
+        if (latest.petEnabled) await showPet(false);
         await save({ petId: "", petEnabled: false });
       }
     } catch (e) {
       setError(petErrorMessage(e, t));
     }
-  };
+  });
+
   const selectedPetId = settings?.petId?.trim() ?? "";
   const selectedPet = pets.find((pet) => pet.id === selectedPetId);
 
@@ -226,6 +259,7 @@ function PetCard({
               <Button
                 size="small"
                 variant="ghost"
+                disabled={petBusy}
                 onClick={() => void onRemovePet(selectedPet)}
               >
                 {t("settings.petRemove")}
@@ -240,6 +274,7 @@ function PetCard({
           <Select
             aria-label={t("settings.petScale")}
             selectedKey={String(normalizePetScale(settings.petScale))}
+            isDisabled={petBusy}
             onSelectionChange={onPetScaleChange}
             triggerClassName={SELECT_TRIGGER}
           >

@@ -127,6 +127,57 @@ async function type(value: string) {
   });
 }
 
+it("leaves the closed catalog untouched and formats fresh timestamps on reopening", async () => {
+  let reads = 0;
+  const updatedAt = Date.now() - 120_000;
+  const rows = [{ ...repos[0], get threads() {
+    reads++;
+    return [{ id: "recent", label: "Recent", time: updatedAt }];
+  } }];
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  await render(true, vi.fn(), rows);
+  expect(options()[0].textContent).toContain("Recenttime.minutes");
+  await type("missing");
+  await render(false);
+  reads = 0;
+  await render(false, vi.fn(), rows);
+  expect(reads).toBe(0);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(updatedAt + 3_600_000);
+  try {
+    await render(true, vi.fn(), rows);
+    expect(options()[0].textContent).toContain("Recenttime.hours");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it("updates both open search lanes on one clock without rerunning the search", async () => {
+  const now = new Date(2026, 11, 27, 16, 57).getTime();
+  vi.useFakeTimers({ now });
+  try {
+    const rows = [{ ...repos[0], threads: [{ id: "recent", label: "Recent title", time: now }] }];
+    vi.mocked(ipc.searchMessages).mockResolvedValue(
+      page({ hits: [contentHit({ title: "Another hit", updatedAt: now + 60_000 })] }),
+    );
+    await render(true, vi.fn(), rows);
+    await type("Recent");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(options()[0].textContent).toContain("time.now");
+    expect(options()[1].textContent).toContain("16:58");
+    expect(vi.getTimerCount()).toBe(1);
+    await act(async () => { vi.advanceTimersByTime(59_650); });
+    expect(options()[0].textContent).toContain("time.minutes");
+    expect(options()[1].textContent).toContain("time.now");
+    expect(ipc.searchMessages).toHaveBeenCalledTimes(1);
+    await render(false, vi.fn(), rows);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    await act(async () => root.render(null));
+    vi.useRealTimers();
+  }
+});
+
 it("lists sessions newest-first on open and jumps on click", async () => {
   const { onThreadSelect, onClose } = await render(true);
   expect(options().map((el) => el.textContent)).toEqual([
@@ -410,6 +461,27 @@ it("drops a stale content response that lands after a newer one", async () => {
     expect(options()).toHaveLength(1);
     expect(options()[0].textContent).toContain("新查询结果");
     expect(options()[0].textContent).not.toContain("旧查询结果");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the first result selectable after ArrowDown during a pending content search", async () => {
+  vi.useFakeTimers();
+  try {
+    const pending = Promise.withResolvers<MessageSearchPage>();
+    vi.mocked(ipc.searchMessages).mockReturnValueOnce(pending.promise);
+    const { onThreadSelect, onClose } = await render(true);
+    await type("正文命中");
+    await act(async () => { vi.advanceTimersByTime(350); });
+    expect(options()).toHaveLength(0);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })); });
+    await act(async () => { pending.resolve(page({ hits: [contentHit({})] })); });
+    expect(options()[0]?.getAttribute("aria-selected")).toBe("true");
+
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" })); });
+    expect(onThreadSelect).toHaveBeenCalledWith("claude/s-1");
+    expect(onClose).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
   }

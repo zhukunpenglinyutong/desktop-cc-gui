@@ -99,7 +99,7 @@ export function removePluginWorktree(
       reject(new Error(`remove_failed: ${pluginId} worktrees.remove timed out`));
     }, 120000);
     useWorktreeStore.getState().remove({
-      workspaceId: workspace ? workspace.id : "",
+      workspaceId: workspace?.id ?? null,
       worktreePath,
       repoPath,
       branch,

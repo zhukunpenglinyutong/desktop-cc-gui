@@ -67,12 +67,7 @@ function silhouette(c: AvatarConfig, phase: number) {
   return path;
 }
 
-/** Colors here are editable artwork, independent of the surrounding UI theme. */
-function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number], cssSize: number, entranceSeconds = ENTRANCE_SECONDS, workingSeconds = WORKING_SECONDS, shapeMorph?: ShapeMorph, workingCycles = 1) {
-  const size = ctx.canvas.width;
-  ctx.clearRect(0, 0, size, size);
-  ctx.save();
-  ctx.scale(size / 200, size / 200);
+function applyEntrance(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, entranceSeconds: number) {
   const entrance = entrancePose(entranceSeconds);
   const entrySide = c.family === "fold" && c.foldDirection === "left" ? -1 : 1;
   ctx.translate(100 + entrance.x * entrySide, 100 + entrance.y);
@@ -84,13 +79,24 @@ function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: numbe
   ctx.rotate(Math.sin(phase) * c.motion / 2400);
   const breath = 1 + Math.sin(phase) * c.motion / 4000;
   ctx.scale(breath, breath);
-  if (c.family === "fold") {
-    const work = workingPose(workingSeconds, workingCycles);
-    ctx.translate(0, work.y);
-    ctx.rotate(work.tilt * entrySide);
-    drawFold(ctx, c, phase, rig, gaze, cssSize, grainTile(), entrance.fold, entrance.faceOpacity, work.turn, shapeMorph);
-    ctx.restore(); return;
+  return { entrance, entrySide };
+}
+
+function ribbonPath(c: AvatarConfig, phase: number, drift: number, width: number, i: number) {
+  const p = new Path2D();
+  for (let side = 0; side < 2; side++) {
+    for (let j = 0; j <= 50; j++) {
+      const y = (side === 0 ? j : 50 - j) / 50 * 320 - 160;
+      const bend = c.material === "prism" ? Math.abs(y) * .75 : Math.sin(y / 54 + Math.sin(phase) * drift) * 34;
+      const x = -120 + (i + side) * width + bend;
+      if (side === 0 && j === 0) p.moveTo(x, y); else p.lineTo(x, y);
+    }
   }
+  p.closePath();
+  return p;
+}
+
+function drawBackground(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, size: number) {
   ctx.save(); ctx.clip(silhouette(c, phase));
   const color = (offset: number, light: number, alpha = 1) => `hsla(${c.hue + offset},${c.saturation}%,${light}%,${alpha})`;
   ctx.fillStyle = color(0, c.material === "solid" ? 55 : 58);
@@ -115,16 +121,7 @@ function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: numbe
     ctx.rotate(c.seed * .12 + Math.sin(phase) * drift * .25);
     const width = 240 / c.complexity;
     for (let i = -8; i < c.complexity + 8; i++) {
-      const p = new Path2D();
-      for (let side = 0; side < 2; side++) {
-        for (let j = 0; j <= 50; j++) {
-          const y = (side === 0 ? j : 50 - j) / 50 * 320 - 160;
-          const bend = c.material === "prism" ? Math.abs(y) * .75 : Math.sin(y / 54 + Math.sin(phase) * drift) * 34;
-          const x = -120 + (i + side) * width + bend;
-          if (side === 0 && j === 0) p.moveTo(x, y); else p.lineTo(x, y);
-        }
-      }
-      p.closePath();
+      const p = ribbonPath(c, phase, drift, width, i);
       const offset = ((i % 3 + 3) % 3 - 1) * c.spread;
       const g = ctx.createLinearGradient(-70, -100, 90, 100);
       g.addColorStop(0, color(offset, 77)); g.addColorStop(.5, color(offset + 12, 57)); g.addColorStop(1, color(offset, 39));
@@ -143,6 +140,23 @@ function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: numbe
     ctx.restore();
   }
   ctx.restore();
+}
+
+/** Colors here are editable artwork, independent of the surrounding UI theme. */
+function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: number, rig: FaceRig, gaze: [number, number], cssSize: number, entranceSeconds = ENTRANCE_SECONDS, workingSeconds = WORKING_SECONDS, shapeMorph?: ShapeMorph, workingCycles = 1) {
+  const size = ctx.canvas.width;
+  ctx.clearRect(0, 0, size, size);
+  ctx.save();
+  ctx.scale(size / 200, size / 200);
+  const { entrance, entrySide } = applyEntrance(ctx, c, phase, rig, entranceSeconds);
+  if (c.family === "fold") {
+    const work = workingPose(workingSeconds, workingCycles);
+    ctx.translate(0, work.y);
+    ctx.rotate(work.tilt * entrySide);
+    drawFold(ctx, c, phase, rig, gaze, cssSize, grainTile(), entrance.fold, entrance.faceOpacity, work.turn, shapeMorph);
+    ctx.restore(); return;
+  }
+  drawBackground(ctx, c, phase, size);
   if (c.face) {
     ctx.save(); ctx.clip(silhouette(c, phase));
     drawFace(ctx, c, phase, rig, gaze, cssSize);
@@ -152,20 +166,150 @@ function drawAvatar(ctx: CanvasRenderingContext2D, c: AvatarConfig, phase: numbe
   ctx.restore();
 }
 
+type AvatarMotion = {
+  phase: number;
+  blink: BlinkState;
+  shapeMorph: ShapeMorph;
+  face: FaceRig;
+  expression: FaceRig;
+  expressionVelocity: Partial<FaceRig>;
+  gaze: [number, number];
+  wander: WanderState;
+  attention: AttentionState;
+  entrance: { key?: number; elapsed: number };
+  working: { key?: number; elapsed: number };
+};
+
+function createMotion(config: AvatarConfig, appearance: AvatarConfig, target: FaceRig): AvatarMotion {
+  // Each visible instance has its own attention. Editing controls keeps its rhythm.
+  const wander = createWander(crypto.getRandomValues(new Uint32Array(1))[0] ^ config.seed, config.family === "fold");
+  const seed = crypto.getRandomValues(new Uint32Array(1))[0];
+  const blink = createBlink(seed);
+  const phase = seed / 4294967296 * TAU;
+  const attention = createAttention(crypto.getRandomValues(new Uint32Array(1))[0] ^ config.seed);
+  return {
+    phase, blink, wander, attention,
+    shapeMorph: { started: 0, active: false },
+    face: target,
+    expression: target,
+    expressionVelocity: {},
+    gaze: gazeAngles(appearance, phase, target, wander.point),
+    entrance: { elapsed: ENTRANCE_SECONDS },
+    working: { elapsed: WORKING_SECONDS },
+  };
+}
+
+function syncTimers(
+  motion: AvatarMotion, config: AvatarConfig, paused: boolean, workingDuration: number,
+  entranceKey?: number, workingKey?: number,
+) {
+  if (motion.entrance.key !== entranceKey) motion.entrance = { key: entranceKey, elapsed: entranceKey === undefined || paused ? ENTRANCE_SECONDS : 0 };
+  if (motion.working.key !== workingKey) {
+    motion.working = { key: workingKey, elapsed: workingKey === undefined || paused ? workingDuration : 0 };
+    if (workingKey !== undefined) motion.entrance.elapsed = ENTRANCE_SECONDS;
+  }
+  if (config.idle || workingKey === undefined) motion.working.elapsed = workingDuration;
+}
+
+function advanceMotion(
+  motion: AvatarMotion, config: AvatarConfig, appearance: AvatarConfig, target: FaceRig,
+  workingDuration: number, elapsedMs: number,
+) {
+  const delta = Math.min(elapsedMs, 64);
+  const seconds = delta / 1000;
+  motion.entrance.elapsed = Math.min(ENTRANCE_SECONDS, motion.entrance.elapsed + seconds);
+  motion.working.elapsed = Math.min(workingDuration, motion.working.elapsed + seconds);
+  const base = easeFace(motion.expression ?? target, target, motion.expressionVelocity, seconds);
+  motion.expression = base;
+  let transitioning = (Object.keys(target) as (keyof FaceRig)[]).some((key) => base[key] !== target[key]) || motion.shapeMorph.active;
+  motion.face = config.family === "fold" || base.smile > .2
+    ? advanceAttention(motion.attention, seconds * 8 / config.duration, base, appearance)
+    : base;
+  motion.face.blink = config.idle ? 1 : advanceBlink(motion.blink, seconds);
+  transitioning ||= motion.blink.blinking;
+  motion.phase = (motion.phase + seconds * TAU / config.duration) % TAU;
+  if (!config.idle && config.lookAt === "wander") {
+    advanceWander(motion.wander, seconds * 8 / config.duration, config.family === "fold");
+  }
+  const aim = gazeAngles(appearance, motion.phase, motion.face, motion.wander.point);
+  const ease = 1 - Math.exp(-delta / 85);
+  motion.gaze = aim.map((v, i) => motion.gaze[i] + (v - motion.gaze[i]) * ease) as [number, number];
+  return transitioning;
+}
+
+function watchAvatar(
+  canvas: HTMLCanvasElement, reduced: MediaQueryList, paused: boolean, config: AvatarConfig,
+  drawInitial: () => void, advance: (elapsedMs: number) => boolean,
+) {
+  let stop: (() => void) | null = null;
+  let last = 0;
+  let visible = true;
+  let transitioning = true;
+  const tick = (now: number) => {
+    if (!last) last = now;
+    if (now - last < (transitioning ? 16 : 32)) return;
+    if (visible && !document.hidden) transitioning = advance(now - last);
+    last = now;
+  };
+  // Whether the frame loop should currently run: motion allowed, on screen,
+  // and the window visible. The initial `visible = true` is the default the
+  // observer confirms asynchronously — start() subscribes off it, and the
+  // observer callback that fires at observe() time must not subscribe a
+  // second time when it reports the same state.
+  const shouldRun = () =>
+    !paused && !reduced.matches && config.motion > 0 && visible && !document.hidden;
+  const syncSubscription = () => {
+    if (shouldRun()) {
+      if (!stop) {
+        last = 0;
+        stop = subscribeFrame(tick);
+      }
+    } else if (stop) {
+      stop();
+      stop = null;
+    }
+  };
+  const start = () => {
+    stop?.();
+    stop = null;
+    last = 0;
+    drawInitial();
+    syncSubscription();
+  };
+  // A kept timeline can still intersect the viewport while CSS hides it.
+  // Until the paused prop changes it needs only its static canvas.
+  if (paused) {
+    start();
+    return;
+  }
+  let disposed = false;
+  const observer = new IntersectionObserver(([entry]) => {
+    // The callback fires once at observe() time with the current state.
+    // start() already subscribed against the initial `visible = true`, so a
+    // same-state callback must not run syncSubscription again (it would
+    // re-ensure the subscription; a no-op for the guard here, but the real
+    // double-subscribe risk is start() + observer both arming). Only react to
+    // an actual intersection flip.
+    if (disposed || visible === entry.isIntersecting) return;
+    visible = entry.isIntersecting;
+    syncSubscription();
+  });
+  observer.observe(canvas);
+  document.addEventListener("visibilitychange", syncSubscription);
+  reduced.addEventListener("change", start); start();
+  return () => {
+    disposed = true;
+    stop?.();
+    observer.disconnect();
+    document.removeEventListener("visibilitychange", syncSubscription);
+    reduced.removeEventListener("change", start);
+  };
+}
+
 export type AvatarProps = { config: AvatarConfig; size?: number; paused?: boolean; label?: string; interactive?: boolean; portrait?: boolean; entranceKey?: number; workingKey?: number; workingCycles?: number };
 export function AgentAvatar({ config, size = 64, paused = false, label = "Agent avatar", entranceKey, workingKey, workingCycles = 1 }: AvatarProps) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const phase = useRef(0);
-  const blink = useRef<BlinkState | null>(null);
-  const shapeMorph = useRef<ShapeMorph>({ started: 0, active: false });
-  const face = useRef<FaceRig | null>(null);
-  const expression = useRef<FaceRig | null>(null);
-  const expressionVelocity = useRef<Partial<FaceRig>>({});
-  const gaze = useRef<[number, number] | null>(null);
-  const wander = useRef<WanderState | null>(null);
-  const attention = useRef<AttentionState | null>(null);
-  const entrance = useRef<{ key?: number; elapsed: number }>({ elapsed: ENTRANCE_SECONDS });
-  const working = useRef<{ key?: number; elapsed: number }>({ elapsed: WORKING_SECONDS });
+  const state = useRef<AvatarMotion | null>(null);
   useEffect(() => {
     const canvas = ref.current;
     if (!canvas) return;
@@ -179,116 +323,34 @@ export function AgentAvatar({ config, size = 64, paused = false, label = "Agent 
     const cycles = Math.max(1, Math.floor(workingCycles));
     const workingDuration = WORKING_SECONDS * cycles;
     const appearance = faceAtSize(config, size);
-    if (entrance.current.key !== entranceKey) entrance.current = { key: entranceKey, elapsed: entranceKey === undefined || paused ? ENTRANCE_SECONDS : 0 };
-    if (working.current.key !== workingKey) {
-      working.current = { key: workingKey, elapsed: workingKey === undefined || paused ? workingDuration : 0 };
-      if (workingKey !== undefined) entrance.current.elapsed = ENTRANCE_SECONDS;
-    }
-    // Each visible instance has its own attention; editing controls keeps its rhythm.
-    wander.current ??= createWander(crypto.getRandomValues(new Uint32Array(1))[0] ^ config.seed, config.family === "fold");
-    if (!blink.current) {
-      const seed = crypto.getRandomValues(new Uint32Array(1))[0];
-      blink.current = createBlink(seed);
-      phase.current = seed / 4294967296 * TAU;
-    }
-    attention.current ??= createAttention(crypto.getRandomValues(new Uint32Array(1))[0] ^ config.seed);
-    let stop: (() => void) | null = null, last = 0, visible = true, transitioning = true;
     const target = expressionRig(appearance);
-    expression.current ??= face.current ?? target;
-    face.current ??= target;
-    gaze.current ??= gazeAngles(appearance, phase.current, target, wander.current.point);
-    if (config.idle || workingKey === undefined) working.current.elapsed = workingDuration;
-    const draw = () => drawAvatar(ctx, appearance, phase.current, face.current ?? target, gaze.current ?? [0, 0], size, entrance.current.elapsed, working.current.elapsed, paused || reduced.matches || config.motion === 0 ? undefined : shapeMorph.current, cycles);
-    const tick = (now: number) => {
-      if (!last) last = now;
-      if (now - last >= (transitioning ? 16 : 32)) {
-        if (visible && !document.hidden) {
-          const seconds = Math.min(now - last, 64) / 1000;
-          entrance.current.elapsed = Math.min(ENTRANCE_SECONDS, entrance.current.elapsed + seconds);
-          working.current.elapsed = Math.min(workingDuration, working.current.elapsed + seconds);
-          const base = easeFace(expression.current ?? target, target, expressionVelocity.current, seconds);
-          expression.current = base;
-          transitioning = (Object.keys(target) as (keyof FaceRig)[]).some((key) => base[key] !== target[key]) || shapeMorph.current.active;
-          face.current = (config.family === "fold" || base.smile > .2) && attention.current
-            ? advanceAttention(attention.current, seconds * 8 / config.duration, base, appearance)
-            : base;
-          if (blink.current && face.current) {
-            face.current.blink = config.idle ? 1 : advanceBlink(blink.current, seconds);
-            transitioning ||= blink.current.blinking;
-          }
-          phase.current = (phase.current + Math.min(now - last, 64) / 1000 * TAU / config.duration) % TAU;
-          if (!config.idle && config.lookAt === "wander" && wander.current) advanceWander(wander.current, seconds * 8 / config.duration, config.family === "fold");
-          const aim = gazeAngles(appearance, phase.current, face.current, wander.current?.point);
-          const ease = 1 - Math.exp(-Math.min(now - last, 64) / 85);
-          gaze.current = aim.map((v, i) => (gaze.current?.[i] ?? v) + (v - (gaze.current?.[i] ?? v)) * ease) as [number, number];
-          draw();
-        }
-        last = now;
-      }
-    };
-    // Whether the frame loop should currently run: motion allowed, on screen,
-    // and the window visible. The initial `visible = true` is the default the
-    // observer confirms asynchronously — start() subscribes off it, and the
-    // observer callback that fires at observe() time must not subscribe a
-    // second time when it reports the same state.
-    const shouldRun = () =>
-      !paused && !reduced.matches && config.motion > 0 && visible && !document.hidden;
-    const syncSubscription = () => {
-      if (shouldRun()) {
-        if (!stop) {
-          last = 0;
-          stop = subscribeFrame(tick);
-        }
-      } else if (stop) {
-        stop();
-        stop = null;
-      }
-    };
-    const start = () => {
-      stop?.(); stop = null; last = 0;
+    const motion = state.current ??= createMotion(config, appearance, target);
+    syncTimers(motion, config, paused, workingDuration, entranceKey, workingKey);
+
+    const draw = () => drawAvatar(
+      ctx, appearance, motion.phase, motion.face, motion.gaze, size, motion.entrance.elapsed,
+      motion.working.elapsed, paused || reduced.matches || config.motion === 0 ? undefined : motion.shapeMorph, cycles,
+    );
+    const drawInitial = () => {
       if (reduced.matches || config.motion === 0) {
-        entrance.current.elapsed = ENTRANCE_SECONDS;
-        working.current.elapsed = workingDuration;
+        motion.entrance.elapsed = ENTRANCE_SECONDS;
+        motion.working.elapsed = workingDuration;
       }
       if (paused || reduced.matches || config.motion === 0) {
-        shapeMorph.current = { started: 0, active: false };
-        face.current = target;
-        expression.current = target;
-        expressionVelocity.current = {};
+        motion.shapeMorph = { started: 0, active: false };
+        motion.face = target;
+        motion.expression = target;
+        motion.expressionVelocity = {};
         // Keep the exact gaze on pause; explicit direction changes still render immediately.
-        if (!paused || config.lookAt !== "wander") gaze.current = gazeAngles(appearance, phase.current, target, wander.current?.point);
+        if (!paused || config.lookAt !== "wander") motion.gaze = gazeAngles(appearance, motion.phase, target, motion.wander.point);
       }
       draw();
-      syncSubscription();
     };
-    // A kept timeline can still intersect the viewport while CSS hides it.
-    // Until the paused prop changes it needs only its static canvas.
-    if (paused) {
-      start();
-      return;
-    }
-    let disposed = false;
-    const observer = new IntersectionObserver(([entry]) => {
-      // The callback fires once at observe() time with the current state.
-      // start() already subscribed against the initial `visible = true`, so a
-      // same-state callback must not run syncSubscription again (it would
-      // re-ensure the subscription; a no-op for the guard here, but the real
-      // double-subscribe risk is start() + observer both arming). Only react to
-      // an actual intersection flip.
-      if (disposed || visible === entry.isIntersecting) return;
-      visible = entry.isIntersecting;
-      syncSubscription();
+    return watchAvatar(canvas, reduced, paused, config, drawInitial, (elapsedMs) => {
+      const transitioning = advanceMotion(motion, config, appearance, target, workingDuration, elapsedMs);
+      draw();
+      return transitioning;
     });
-    observer.observe(canvas);
-    document.addEventListener("visibilitychange", syncSubscription);
-    reduced.addEventListener("change", start); start();
-    return () => {
-      disposed = true;
-      stop?.();
-      observer.disconnect();
-      document.removeEventListener("visibilitychange", syncSubscription);
-      reduced.removeEventListener("change", start);
-    };
   }, [config, size, paused, entranceKey, workingKey, workingCycles]);
   return <canvas ref={ref} role="img" aria-label={label} style={{ width: size, height: size, maxWidth: "100%", objectFit: "contain" }} />;
 }

@@ -1,6 +1,6 @@
 import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
+import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
-import { useShallow } from "zustand/react/shallow";
 import { Button } from "@/components/base/buttons/button";
 import { ConfirmDialog, ConfirmPopover, ModalShell, PromptDialog } from "@/components/dialogs";
 import { fileName, useFilesStore } from "@/features/files/store";
@@ -13,6 +13,7 @@ import { useChatStore } from "./store";
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
   | { kind: "rename"; session: SessionMeta }
+  | { kind: "exportMarkdown"; session: SessionMeta }
   // anchor: pointer position of the delete click — the confirmation opens
   // next to the cursor (ConfirmPopover) instead of screen center; absent
   // (keyboard/no recent pointer) falls back to the centered ConfirmDialog.
@@ -68,28 +69,16 @@ function RenameSessionDialog({ session, onClose }: { session: SessionMeta; onClo
 /** Session rename/delete, dirty-file close, and workspace removal
  * confirmations, rendered above the chat page. */
 export function ChatPageDialogs({
+  onSavingChange,
   dialog,
   onClose,
 }: {
   dialog: ChatPageDialog | null;
+  onSavingChange?: (saving: boolean) => void;
   onClose: () => void;
 }) {
-  const { t } = useTranslation();
-  const { removeWorkspace, setWorkspaceAlias, setWorkspaceArchived } = useChatStore(
-    useShallow((s) => ({
-      removeWorkspace: s.removeWorkspace,
-      setWorkspaceAlias: s.setWorkspaceAlias,
-      setWorkspaceArchived: s.setWorkspaceArchived,
-    })),
-  );
   const unavailable = useChatStore((s) => s.unavailableNewChat);
   const dismissUnavailable = useChatStore((s) => s.dismissUnavailableNewChat);
-  const workspaces = useChatStore((s) => s.workspaces);
-  const workspaceAliases = useChatStore((s) => s.workspaceAliases);
-  const closeFile = useFilesStore((s) => s.closeFile);
-  const dirtyFileName = useFilesStore((s) => dialog?.kind === "closeFile" ? s.fileStates[dialog.path]?.name ?? fileName(dialog.path) : "");
-  const removeTerminalWorkspace = useTerminalStore((s) => s.removeWorkspace);
-
   return (
     <>
       {unavailable && <WorkspaceEngineDialog key={unavailable.workspacePath} unavailable={unavailable} onClose={dismissUnavailable} />}
@@ -99,119 +88,147 @@ export function ChatPageDialogs({
       {dialog?.kind === "delete" && (
         <DeleteSessionConfirm dialog={dialog} onClose={onClose} />
       )}
-      {dialog?.kind === "closeFile" && (
-        <ConfirmDialog
-          danger
-          message={t("files.confirmCloseDirty", { name: dirtyFileName })}
-          onConfirm={() => {
-            closeFile(dialog.path);
-            onClose();
-          }}
-          onCancel={onClose}
-        />
+      {dialog?.kind === "exportMarkdown" && (
+        <ExportSessionDialog onSavingChange={onSavingChange} session={dialog.session} onClose={onClose} />
       )}
-      {dialog?.kind === "workspaceAlias" && (
-        <PromptDialog
-          allowEmpty
-          title={t("chat.workspaceAliasTitle")}
-          hint={t("chat.workspaceAliasHint")}
-          placeholder={t("chat.workspaceAliasPlaceholder")}
-          initial={workspaceAliases[dialog.workspaceId] ?? ""}
-          onSubmit={(alias) => {
-            onClose();
-            void setWorkspaceAlias(dialog.workspaceId, alias);
-          }}
-          onCancel={onClose}
-        />
+      {dialog?.kind === "closeFile" && <DirtyFileDialog path={dialog.path} onClose={onClose} />}
+      {dialog?.kind === "workspaceAlias" && <AliasDialog workspaceId={dialog.workspaceId} onClose={onClose} />}
+      {(dialog?.kind === "createWorktree" || dialog?.kind === "deleteWorktree") && (
+        <WorktreeDialog dialog={dialog} onClose={onClose} />
       )}
-      {dialog?.kind === "createWorktree" &&
-        (() => {
-          const parent = workspaces.find((w) => w.id === dialog.workspaceId);
-          return parent ? (
-            <WorktreeCreateDialog parent={parent} onClose={onClose} />
-          ) : null;
-        })()}
-      {dialog?.kind === "deleteWorktree" &&
-        (() => {
-          const workspace = workspaces.find((w) => w.id === dialog.workspaceId);
-          return workspace ? (
-            <DeleteWorktreeDialog workspace={workspace} onClose={onClose} />
-          ) : null;
-        })()}
-      {dialog?.kind === "removeWorkspace" &&
-        (() => {
-          const parent = workspaces.find((w) => w.id === dialog.workspaceId);
-          const children = workspaces.filter((w) => w.parentId === dialog.workspaceId);
-          const removeOne = async (id: string) => {
-            const target = workspaces.find((w) => w.id === id);
-            if (target) removeTerminalWorkspace(target.path);
-            await removeWorkspace(id);
-          };
-          // 级联提示（确认决策）：父行带 worktree 子项时列出受影响分支，
-          // 确认后先移除子项登记再移除父行；磁盘目录不动。
-          if (parent && children.length > 0) {
-            return (
-              <ConfirmDialog
-                danger
-                confirmLabel={t("worktree.cascadeConfirm")}
-                message={t("worktree.cascadeMessage", {
-                  name: parent.name,
-                  count: children.length,
-                })}
-                onConfirm={() => {
-                  onClose();
-                  void (async () => {
-                    // 顺序执行（非并行）：每次 removeWorkspace 都会整体刷新工作区
-                    // 列表，并行的刷新可能乱序返回，把已注销的兄弟行又写回 state。
-                    await children.reduce(
-                      (chain, child) => chain.then(() => removeOne(child.id)),
-                      Promise.resolve(),
-                    );
-                    await removeOne(parent.id);
-                  })();
-                }}
-                onCancel={onClose}
-              >
-                <ul className="mt-2 flex flex-col gap-0.5 text-caption-1-regular text-text-secondary">
-                  {children.map((child) => (
-                    <li key={child.id}>{worktreeMetaOf(child)?.branch ?? child.name}</li>
-                  ))}
-                </ul>
-              </ConfirmDialog>
-            );
-          }
-          return (
-            <ConfirmDialog
-              message={t("chat.confirmRemoveWorkspace")}
-              onConfirm={() => {
-                onClose();
-                void removeOne(dialog.workspaceId);
-              }}
-              onCancel={onClose}
-            />
-          );
-        })()}
-      {dialog?.kind === "archiveWorkspace" &&
-        (() => {
-          const parent = workspaces.find((w) => w.id === dialog.workspaceId);
-          const children = workspaces.filter((w) => w.parentId === dialog.workspaceId);
-          if (!parent || children.length === 0) return null;
-          return (
-            <ConfirmDialog
-              confirmLabel={t("worktree.cascadeArchiveConfirm")}
-              message={t("worktree.cascadeArchiveMessage", {
-                name: parent.name,
-                count: children.length,
-              })}
-              onConfirm={() => {
-                onClose();
-                void setWorkspaceArchived([parent.id, ...children.map((child) => child.id)], true);
-              }}
-              onCancel={onClose}
-            />
-          );
-        })()}
+      {dialog?.kind === "removeWorkspace" && <RemoveWorkspaceDialog workspaceId={dialog.workspaceId} onClose={onClose} />}
+      {dialog?.kind === "archiveWorkspace" && <ArchiveWorkspaceDialog workspaceId={dialog.workspaceId} onClose={onClose} />}
     </>
+  );
+}
+
+type WorkspaceDialogProps = { workspaceId: string; onClose: () => void };
+
+function DirtyFileDialog({ path, onClose }: { path: string; onClose: () => void }) {
+  const { t } = useTranslation();
+  const closeFile = useFilesStore((s) => s.closeFile);
+  const dirtyFileName = useFilesStore((s) => s.fileStates[path]?.name ?? fileName(path));
+  return (
+    <ConfirmDialog
+      danger
+      message={t("files.confirmCloseDirty", { name: dirtyFileName })}
+      onConfirm={() => {
+        closeFile(path);
+        onClose();
+      }}
+      onCancel={onClose}
+    />
+  );
+}
+
+function AliasDialog({ workspaceId, onClose }: WorkspaceDialogProps) {
+  const { t } = useTranslation();
+  const setWorkspaceAlias = useChatStore((s) => s.setWorkspaceAlias);
+  const workspaceAliases = useChatStore((s) => s.workspaceAliases);
+  return (
+    <PromptDialog
+      allowEmpty
+      title={t("chat.workspaceAliasTitle")}
+      hint={t("chat.workspaceAliasHint")}
+      placeholder={t("chat.workspaceAliasPlaceholder")}
+      initial={workspaceAliases[workspaceId] ?? ""}
+      onSubmit={(alias) => {
+        onClose();
+        void setWorkspaceAlias(workspaceId, alias);
+      }}
+      onCancel={onClose}
+    />
+  );
+}
+
+function WorktreeDialog({ dialog, onClose }: {
+  dialog: Extract<ChatPageDialog, { kind: "createWorktree" | "deleteWorktree" }>;
+  onClose: () => void;
+}) {
+  const workspace = useChatStore((s) => s.workspaces.find((w) => w.id === dialog.workspaceId));
+  if (!workspace) return null;
+  return dialog.kind === "createWorktree"
+    ? <WorktreeCreateDialog parent={workspace} onClose={onClose} />
+    : <DeleteWorktreeDialog workspace={workspace} onClose={onClose} />;
+}
+
+function RemoveWorkspaceDialog({ workspaceId, onClose }: WorkspaceDialogProps) {
+  const { t } = useTranslation();
+  const removeWorkspace = useChatStore((s) => s.removeWorkspace);
+  const workspaces = useChatStore((s) => s.workspaces);
+  const removeTerminalWorkspace = useTerminalStore((s) => s.removeWorkspace);
+  const parent = workspaces.find((w) => w.id === workspaceId);
+  const children = workspaces.filter((w) => w.parentId === workspaceId);
+  const removeOne = async (id: string) => {
+    const target = workspaces.find((w) => w.id === id);
+    if (target) removeTerminalWorkspace(target.path);
+    await removeWorkspace(id);
+  };
+  // 级联提示（确认决策）：父行带 worktree 子项时列出受影响分支，
+  // 确认后先移除子项登记再移除父行；磁盘目录不动。
+  if (parent && children.length > 0) {
+    return (
+      <ConfirmDialog
+        danger
+        confirmLabel={t("worktree.cascadeConfirm")}
+        message={t("worktree.cascadeMessage", {
+          name: parent.name,
+          count: children.length,
+        })}
+        onConfirm={() => {
+          onClose();
+          void (async () => {
+            // 顺序执行（非并行）：每次 removeWorkspace 都会整体刷新工作区
+            // 列表，并行的刷新可能乱序返回，把已注销的兄弟行又写回 state。
+            await children.reduce(
+              (chain, child) => chain.then(() => removeOne(child.id)),
+              Promise.resolve(),
+            );
+            await removeOne(parent.id);
+          })();
+        }}
+        onCancel={onClose}
+      >
+        <ul className="mt-2 flex flex-col gap-0.5 text-caption-1-regular text-text-secondary">
+          {children.map((child) => (
+            <li key={child.id}>{worktreeMetaOf(child)?.branch ?? child.name}</li>
+          ))}
+        </ul>
+      </ConfirmDialog>
+    );
+  }
+  return (
+    <ConfirmDialog
+      message={t("chat.confirmRemoveWorkspace")}
+      onConfirm={() => {
+        onClose();
+        void removeOne(workspaceId);
+      }}
+      onCancel={onClose}
+    />
+  );
+}
+
+function ArchiveWorkspaceDialog({ workspaceId, onClose }: WorkspaceDialogProps) {
+  const { t } = useTranslation();
+  const setWorkspaceArchived = useChatStore((s) => s.setWorkspaceArchived);
+  const workspaces = useChatStore((s) => s.workspaces);
+  const parent = workspaces.find((w) => w.id === workspaceId);
+  const children = workspaces.filter((w) => w.parentId === workspaceId);
+  if (!parent || children.length === 0) return null;
+  return (
+    <ConfirmDialog
+      confirmLabel={t("worktree.cascadeArchiveConfirm")}
+      message={t("worktree.cascadeArchiveMessage", {
+        name: parent.name,
+        count: children.length,
+      })}
+      onConfirm={() => {
+        onClose();
+        void setWorkspaceArchived([parent.id, ...children.map((child) => child.id)], true);
+      }}
+      onCancel={onClose}
+    />
   );
 }
 /** Session delete confirmation: pointer-anchored popover when the delete
@@ -228,10 +245,11 @@ function DeleteSessionConfirm({
   const deleteSession = useChatStore((s) => s.deleteSession);
   const props = {
     danger: true,
+    confirmLabel: t("common.confirm"),
     message: t(dialog.session.engine === "claude" && !dialog.session.remote ? "chat.confirmDeleteClaudeSession" : "chat.confirmDeleteSession"),
     onConfirm: () => {
       onClose();
-      void deleteSession(dialog.session.engine, dialog.session.sessionId);
+      void deleteSession(dialog.session.engine, dialog.session.sessionId, dialog.session);
     },
     onCancel: onClose,
   };

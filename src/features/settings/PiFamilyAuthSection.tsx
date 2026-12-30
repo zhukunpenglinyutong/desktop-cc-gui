@@ -19,7 +19,8 @@
  * After every write `notifyCliConfigChanged()` re-probes the chat model
  * catalogs — the CLIs filter available models by stored credentials.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { ConfirmDialog } from "@/components/dialogs";
@@ -47,62 +48,53 @@ import {
   replaceProviderBlock,
   setProviderField,
 } from "./piFamilyModelsBlocks";
-import { launchPiFamilyLogin, launchPiFamilyLogout, waitForPiFamilyLogout } from "./piFamilyLogin";
+import {
+  confirmPiFamilyLogouts,
+  launchPiFamilyLogin,
+  launchPiFamilyLogout,
+  notePiFamilyLogout,
+} from "./piFamilyLogin";
 import { PiFamilyOauthSection } from "./PiFamilyOauthSection";
 import { notifyCliConfigChanged } from "./providers";
 
-/** All credential-store / custom-provider state and handlers. Kept JSX-free so
- *  the component below only composes the three groups and their dialogs. */
-function usePiFamilyAuthState(
-  engine: "pi" | "omp",
-  openCustomEditorSignal?: number,
-) {
-  const { t } = useTranslation();
-  const navigate = useNavigate();
+interface PiFamilyAuthProps {
+  engine: "pi" | "omp";
+  /** Bump to open the 自定义供应商 editor from the 官方配置 row's 编辑
+   *  entry (pi/omp official files are never cc-gui-managed, so no gate). */
+  openCustomEditorSignal?: number;
+}
+
+function useSnapshots(engine: PiFamilyAuthProps["engine"]) {
   const [snapshot, setSnapshot] = useState<PiFamilyAuthListResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
-  const [showAll, setShowAll] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draftKey, setDraftKey] = useState("");
-  const [draftVisible, setDraftVisible] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<PiFamilyAuthUiProvider | null>(null);
-  const [logoutTarget, setLogoutTarget] = useState<PiFamilyOauthProvider | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  // ── custom providers (models.json / models.yml) ──
   const [modelsConfig, setModelsConfig] = useState<PiFamilyModelsConfigReadResult | null>(null);
-  const [modelsEditorOpen, setModelsEditorOpen] = useState(false);
-  const [modelsDraft, setModelsDraft] = useState("");
-  const [modelsSaving, setModelsSaving] = useState(false);
-  const [modelsError, setModelsError] = useState<string | null>(null);
-  const [customQuery, setCustomQuery] = useState("");
-  const [customEditingId, setCustomEditingId] = useState<string | null>(null);
-  const [customDraft, setCustomDraft] = useState("");
-  const [customSaving, setCustomSaving] = useState(false);
-  const [customError, setCustomError] = useState<string | null>(null);
-  const [customDeleteTarget, setCustomDeleteTarget] = useState<PiFamilyCustomProviderSummary | null>(null);
-  const [customEditingField, setCustomEditingField] = useState<{
-    id: string;
-    field: CustomProviderField;
-  } | null>(null);
-  const [customFieldDraft, setCustomFieldDraft] = useState("");
-  const [customFieldError, setCustomFieldError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const sequence = useRef(0);
 
-  const oauthProviders = PI_FAMILY_OAUTH_PROVIDERS[engine];
-  const storePath = snapshot?.store.path ?? "";
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      sequence.current++;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
+    // A write can finish after the user has left the page.
+    if (!mounted.current) return;
+    const token = ++sequence.current;
     try {
       const [authResult, modelsResult] = await Promise.all([
         ipc.piFamilyAuthList(engine),
         ipc.piFamilyModelsConfigRead(engine),
       ]);
+      if (token !== sequence.current) return;
+      if (confirmPiFamilyLogouts(engine, authResult.oauthProviders)) notifyCliConfigChanged();
       setSnapshot(authResult);
       setModelsConfig(modelsResult);
       setLoadError(null);
     } catch (error) {
+      if (token !== sequence.current) return;
       setLoadError(String(error));
     }
   }, [engine]);
@@ -115,6 +107,89 @@ function usePiFamilyAuthState(
     void refresh();
   }, [refresh]);
 
+  function invalidateModels() {
+    ++sequence.current;
+    setModelsConfig(null);
+  }
+
+  return { engine, mounted, snapshot, loadError, modelsConfig, refresh, invalidateModels };
+}
+
+type Snapshots = ReturnType<typeof useSnapshots>;
+
+function OAuthPanel({ data }: { data: Snapshots }) {
+  const { engine, mounted, snapshot } = data;
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const [logoutTarget, setLogoutTarget] = useState<PiFamilyOauthProvider | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const oauthProviders = PI_FAMILY_OAUTH_PROVIDERS[engine];
+  const oauthActive = useMemo(() => new Set(snapshot?.oauthProviders ?? []), [snapshot]);
+
+  // The CLI owns the interactive OAuth flow: close the settings overlay so
+  // the user sees the terminal the login runs in.
+  const handleLaunchLogin = useCallback(
+    (provider: PiFamilyOauthProvider) => {
+      void launchPiFamilyLogin(engine, provider.loginArg).then((launched) => {
+        if (!mounted.current) return;
+        if (launched) {
+          navigate("/");
+        } else {
+          setNotice(t("settings.piAuthLoginNoWorkspace"));
+        }
+      });
+    },
+    [engine, mounted, navigate, t],
+  );
+
+  const handleConfirmLogout = useCallback(async () => {
+    if (!logoutTarget) return;
+    const providerId = logoutTarget.statusIds.find((id) => oauthActive.has(id));
+    setLogoutTarget(null);
+    if (!providerId) return;
+    try {
+      const launched = await launchPiFamilyLogout(engine, providerId);
+      if (launched) {
+        notePiFamilyLogout(engine, logoutTarget.statusIds);
+        if (mounted.current) navigate("/");
+      } else setNotice(t("settings.piAuthLogoutNoWorkspace"));
+    } catch (error) {
+      setNotice(String(error));
+    }
+  }, [engine, mounted, logoutTarget, navigate, oauthActive, t]);
+
+  return (
+    <>
+      {notice && (
+        <p role="status" className="text-body-regular text-text-secondary">
+          {notice}
+        </p>
+      )}
+
+      {/* ── 订阅授权 (read-only + terminal hand-off) ── */}
+      <PiFamilyOauthSection
+        engine={engine}
+        providers={oauthProviders}
+        oauthActive={oauthActive}
+        onLaunchLogin={handleLaunchLogin}
+        onLaunchLogout={setLogoutTarget}
+      />
+      {logoutTarget && (
+        <ConfirmDialog
+          danger
+          confirmLabel={t(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout")}
+          message={t(engine === "pi" ? "settings.piAuthGoToLogoutConfirm" : "settings.piAuthLogoutConfirm", { name: logoutTarget.name })}
+          onConfirm={() => void handleConfirmLogout()}
+          onCancel={() => setLogoutTarget(null)}
+        />
+      )}
+    </>
+  );
+}
+
+function useKeyFilters(snapshot: Snapshots["snapshot"]) {
+  const [query, setQuery] = useState("");
+  const [showAll, setShowAll] = useState(false);
   const byId = useMemo(() => {
     const map = new Map<string, PiFamilyAuthProviderSnapshot>();
     for (const item of snapshot?.providers ?? []) {
@@ -122,8 +197,6 @@ function usePiFamilyAuthState(
     }
     return map;
   }, [snapshot]);
-
-  const oauthActive = useMemo(() => new Set(snapshot?.oauthProviders ?? []), [snapshot]);
 
   const visibleProviders = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -143,17 +216,18 @@ function usePiFamilyAuthState(
     });
   }, [query, showAll, byId]);
 
-  const visibleCustomProviders = useMemo(() => {
-    const normalized = customQuery.trim().toLowerCase();
-    const providers = modelsConfig?.providers ?? [];
-    if (!normalized) {
-      return providers;
-    }
-    return providers.filter((provider) =>
-      [provider.id, provider.name ?? "", provider.baseUrl ?? "", provider.api ?? ""]
-        .some((value) => value.toLowerCase().includes(normalized)),
-    );
-  }, [customQuery, modelsConfig]);
+  const toggleShowAll = useCallback(() => setShowAll((value) => !value), []);
+  return { query, setQuery, showAll, toggleShowAll, visibleProviders, byId };
+}
+
+function useCredentialActions({ engine, refresh }: Snapshots) {
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftKey, setDraftKey] = useState("");
+  const [draftVisible, setDraftVisible] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PiFamilyAuthUiProvider | null>(null);
+  const writing = useRef(false);
 
   const closeEditor = useCallback(() => {
     setEditingId(null);
@@ -176,458 +250,65 @@ function usePiFamilyAuthState(
     [editingId, closeEditor],
   );
 
-  const handleSave = useCallback(
-    async (provider: PiFamilyAuthUiProvider) => {
-      const key = draftKey.trim();
-      if (!key) {
-        // Empty = cancel, leave the credential untouched.
-        closeEditor();
-        return;
-      }
-      setSaving(true);
-      setActionError(null);
-      try {
-        await ipc.piFamilyAuthSetApiKey(engine, provider.id, key);
-        // Credentials gate the CLI's live model catalog — make the chat
-        // pickers re-probe.
-        notifyCliConfigChanged();
-        closeEditor();
-        await refresh();
-      } catch (error) {
-        setActionError(String(error));
-      } finally {
-        setSaving(false);
-      }
-    },
-    [engine, draftKey, closeEditor, refresh],
-  );
-
-  const handleDelete = useCallback(async () => {
-    if (!deleteTarget) {
-      return;
-    }
+  async function writeCredential(write: () => Promise<unknown>, success: () => void) {
+    if (writing.current) return;
+    writing.current = true;
+    setSaving(true);
+    setActionError(null);
     try {
-      await ipc.piFamilyAuthDeleteCredential(engine, deleteTarget.id);
+      await write();
       notifyCliConfigChanged();
-      setDeleteTarget(null);
+      success();
       await refresh();
     } catch (error) {
-      setDeleteTarget(null);
+      // Pi's OAUTH_MANAGED error includes the provider and CLI logout command.
       setActionError(String(error));
-    }
-  }, [engine, deleteTarget, refresh]);
-
-  const closeCustomProviderEditor = useCallback(() => {
-    setCustomEditingId(null);
-    setCustomDraft("");
-    setCustomError(null);
-  }, []);
-
-  const closeCustomFieldEditor = useCallback(() => {
-    setCustomEditingField(null);
-    setCustomFieldDraft("");
-    setCustomFieldError(null);
-  }, []);
-
-  const showModelsEditor = useCallback(
-    (error: string | null = null) => {
-      closeCustomProviderEditor();
-      closeCustomFieldEditor();
-      const existing = modelsConfig?.text ?? "";
-      setModelsDraft(existing.trim() ? existing : (modelsConfig?.template ?? ""));
-      setModelsError(error);
-      setModelsEditorOpen(true);
-    },
-    [closeCustomFieldEditor, closeCustomProviderEditor, modelsConfig],
-  );
-
-  const openModelsEditor = useCallback(() => {
-    if (modelsEditorOpen) {
-      setModelsEditorOpen(false);
-      setModelsDraft("");
-      setModelsError(null);
-      return;
-    }
-    showModelsEditor();
-  }, [modelsEditorOpen, showModelsEditor]);
-
-  const openCustomProviderEditor = useCallback(
-    (id: string) => {
-      if (customEditingId === id) {
-        closeCustomProviderEditor();
-        return;
-      }
-      const format = modelsConfig?.file.format ?? "yaml";
-      const block = extractProviderBlock(modelsConfig?.text ?? "", format, id);
-      if (!block) {
-        showModelsEditor(t("settings.piAuthCustomEditNotFound", { id }));
-        return;
-      }
-      setModelsEditorOpen(false);
-      setModelsDraft("");
-      setModelsError(null);
-      setCustomEditingId(id);
-      setCustomDraft(block.text);
-      setCustomError(null);
-    },
-    [closeCustomProviderEditor, customEditingId, modelsConfig, showModelsEditor, t],
-  );
-
-  const handleCustomProviderSave = useCallback(async () => {
-    if (!customEditingId || !modelsConfig?.text) {
-      return;
-    }
-    setCustomSaving(true);
-    setCustomError(null);
-    try {
-      const format = modelsConfig.file.format;
-      const block = extractProviderBlock(modelsConfig.text, format, customEditingId);
-      if (!block) {
-        setCustomError(t("settings.piAuthCustomEditNotFound", { id: customEditingId }));
-        return;
-      }
-      const nextText = replaceProviderBlock(modelsConfig.text, block, customDraft);
-      if (!extractProviderBlock(nextText, format, customEditingId)) {
-        setCustomError(t("settings.piAuthCustomEditProviderMissing", { id: customEditingId }));
-        return;
-      }
-      await ipc.piFamilyModelsConfigWrite(engine, nextText);
-      notifyCliConfigChanged();
-      closeCustomProviderEditor();
-      await refresh();
-    } catch (error) {
-      setCustomError(String(error));
     } finally {
-      setCustomSaving(false);
+      setDeleteTarget(null);
+      setSaving(false);
+      writing.current = false;
     }
-  }, [closeCustomProviderEditor, customDraft, customEditingId, engine, modelsConfig, refresh, t]);
-
-  const openCustomFieldEditor = useCallback(
-    (id: string, field: CustomProviderField) => {
-      if (customEditingField?.id === id && customEditingField.field === field) {
-        closeCustomFieldEditor();
-        return;
-      }
-      const provider = modelsConfig?.providers.find((item) => item.id === id);
-      if (!provider) {
-        return;
-      }
-      closeCustomProviderEditor();
-      setCustomEditingField({ id, field });
-      setCustomFieldDraft(
-        field === "baseUrl" ? (provider.baseUrl ?? "") : provider.id,
-      );
-      setCustomFieldError(null);
-    },
-    [closeCustomFieldEditor, closeCustomProviderEditor, customEditingField, modelsConfig],
-  );
-
-  const handleCustomFieldSave = useCallback(async () => {
-    if (!customEditingField || !modelsConfig?.text) {
-      return;
-    }
-    const { id, field } = customEditingField;
-    const value = customFieldDraft.trim();
-    if (field === "baseUrl" && value === "") {
-      setCustomFieldError(t("settings.piAuthCustomFieldEmptyUrl"));
-      return;
-    }
-    if (field === "id" && value === "") {
-      setCustomFieldError(t("settings.piAuthCustomFieldEmptyId"));
-      return;
-    }
-    if (
-      field === "id" &&
-      modelsConfig.providers.some((item) => item.id !== id && item.id === value)
-    ) {
-      setCustomFieldError(t("settings.piAuthCustomFieldDuplicateId", { id: value }));
-      return;
-    }
-    setCustomSaving(true);
-    setCustomFieldError(null);
-    try {
-      const nextText = setProviderField(
-        modelsConfig.text,
-        modelsConfig.file.format,
-        id,
-        field,
-        value,
-      );
-      if (!nextText) {
-        setCustomFieldError(t("settings.piAuthCustomEditNotFound", { id }));
-        return;
-      }
-      if (nextText === modelsConfig.text) {
-        closeCustomFieldEditor();
-        return;
-      }
-      await ipc.piFamilyModelsConfigWrite(engine, nextText);
-      notifyCliConfigChanged();
-      closeCustomFieldEditor();
-      await refresh();
-    } catch (error) {
-      setCustomFieldError(String(error));
-    } finally {
-      setCustomSaving(false);
-    }
-  }, [
-    closeCustomFieldEditor,
-    customEditingField,
-    customFieldDraft,
-    engine,
-    modelsConfig,
-    refresh,
-    t,
-  ]);
-
-  const handleCustomProviderDelete = useCallback(async () => {
-    const target = customDeleteTarget;
-    if (!target || !modelsConfig?.text) {
-      return;
-    }
-    setCustomSaving(true);
-    setCustomError(null);
-    try {
-      const format = modelsConfig.file.format;
-      const block = extractProviderBlock(modelsConfig.text, format, target.id);
-      if (!block) {
-        setCustomError(t("settings.piAuthCustomEditNotFound", { id: target.id }));
-        return;
-      }
-      const nextText = removeProviderBlock(modelsConfig.text, block, format);
-      await ipc.piFamilyModelsConfigWrite(engine, nextText);
-      notifyCliConfigChanged();
-      setCustomDeleteTarget(null);
-      if (customEditingId === target.id) {
-        closeCustomProviderEditor();
-      }
-      if (customEditingField?.id === target.id) {
-        closeCustomFieldEditor();
-      }
-      await refresh();
-    } catch (error) {
-      setCustomDeleteTarget(null);
-      setCustomError(String(error));
-    } finally {
-      setCustomSaving(false);
-    }
-  }, [closeCustomFieldEditor, closeCustomProviderEditor, customDeleteTarget, customEditingField, customEditingId, engine, modelsConfig, refresh, t]);
-
-  // The 官方配置 row's 编辑 entry bumps this signal to open the models
-  // editor. Adjusting state during render (React's recommended pattern,
-  // comparing against the previous signal) fires exactly once per bump —
-  // modelsConfig refreshes can't re-fire it while the signal stays set.
-  const openSignal = openCustomEditorSignal ?? 0;
-  const [prevOpenSignal, setPrevOpenSignal] = useState(openSignal);
-  if (openSignal !== prevOpenSignal) {
-    setPrevOpenSignal(openSignal);
-    const existing = modelsConfig?.text ?? "";
-    setModelsDraft(existing.trim() ? existing : (modelsConfig?.template ?? ""));
-    setModelsError(null);
-    setModelsEditorOpen(true);
   }
 
-  const handleModelsSave = useCallback(async () => {
-    setModelsSaving(true);
-    setModelsError(null);
-    try {
-      await ipc.piFamilyModelsConfigWrite(engine, modelsDraft);
-      // Custom providers join the CLI's model catalog too.
-      notifyCliConfigChanged();
-      setModelsEditorOpen(false);
-      setModelsDraft("");
-      await refresh();
-    } catch (error) {
-      setModelsError(String(error));
-    } finally {
-      setModelsSaving(false);
-    }
-  }, [engine, modelsDraft, refresh]);
+  function handleSave(provider: PiFamilyAuthUiProvider) {
+    const key = draftKey.trim();
+    if (!key) return closeEditor();
+    return writeCredential(() => ipc.piFamilyAuthSetApiKey(engine, provider.id, key), closeEditor);
+  }
 
-  // The CLI owns the interactive OAuth flow: close the settings overlay so
-  // the user sees the terminal the login runs in.
-  const handleLaunchLogin = useCallback(
-    (provider: PiFamilyOauthProvider) => {
-      void launchPiFamilyLogin(engine, provider.loginArg).then((launched) => {
-        if (launched) {
-          navigate("/");
-        } else {
-          setNotice(t("settings.piAuthLoginNoWorkspace"));
-        }
-      });
-    },
-    [engine, navigate, t],
-  );
+  function handleDelete() {
+    if (!deleteTarget) return;
+    return writeCredential(
+      () => ipc.piFamilyAuthDeleteCredential(engine, deleteTarget.id),
+      () => {
+        if (editingId === deleteTarget.id) closeEditor();
+        setDeleteTarget(null);
+      },
+    );
+  }
 
-  const handleConfirmLogout = useCallback(async () => {
-    if (!logoutTarget) return;
-    const providerId = logoutTarget.statusIds.find((id) => oauthActive.has(id));
-    setLogoutTarget(null);
-    if (!providerId) return;
-    try {
-      const launched = await launchPiFamilyLogout(engine, providerId);
-      if (launched) {
-        navigate("/");
-        void waitForPiFamilyLogout(engine, logoutTarget.statusIds).then((changed) => {
-          if (changed) notifyCliConfigChanged();
-        });
-      } else setNotice(t("settings.piAuthLogoutNoWorkspace"));
-    } catch (error) {
-      setNotice(String(error));
-    }
-  }, [engine, logoutTarget, navigate, oauthActive, t]);
-
-  const toggleShowAll = useCallback(() => setShowAll((value) => !value), []);
   const toggleDraftVisible = useCallback(() => setDraftVisible((visible) => !visible), []);
-
   return {
-    notice,
-    oauthProviders,
-    oauthActive,
-    handleLaunchLogin,
-    logoutTarget,
-    setLogoutTarget,
-    handleConfirmLogout,
-    loadError,
-    storePath,
-    query,
-    setQuery,
-    showAll,
-    toggleShowAll,
-    visibleProviders,
-    byId,
-    editingId,
-    openEditor,
-    deleteTarget,
-    setDeleteTarget,
-    handleDelete,
-    draftKey,
-    setDraftKey,
-    draftVisible,
-    toggleDraftVisible,
-    saving,
-    actionError,
-    handleSave,
-    closeEditor,
-    modelsConfig,
-    modelsEditorOpen,
-    modelsDraft,
-    setModelsDraft,
-    modelsSaving,
-    modelsError,
-    openModelsEditor,
-    handleModelsSave,
-    customQuery,
-    setCustomQuery,
-    visibleCustomProviders,
-    customEditingId,
-    customDraft,
-    setCustomDraft,
-    customSaving,
-    customError,
-    openCustomProviderEditor,
-    handleCustomProviderSave,
-    closeCustomProviderEditor,
-    customDeleteTarget,
-    setCustomDeleteTarget,
-    handleCustomProviderDelete,
-    customEditingField,
-    customFieldDraft,
-    setCustomFieldDraft,
-    customFieldError,
-    openCustomFieldEditor,
-    handleCustomFieldSave,
-    closeCustomFieldEditor,
+    editingId, openEditor, closeEditor, deleteTarget, setDeleteTarget, handleDelete,
+    draftKey, setDraftKey, draftVisible, toggleDraftVisible, saving, actionError, handleSave,
   };
 }
 
-export function PiFamilyAuthSection({
-  engine,
-  openCustomEditorSignal,
-}: {
-  engine: "pi" | "omp";
-  /** Bump to open the 自定义供应商 editor from the 官方配置 row's 编辑
-   *  entry (pi/omp official files are never cc-gui-managed, so no gate). */
-  openCustomEditorSignal?: number;
-}) {
+function ApiKeyPanel({ data }: { data: Snapshots }) {
   const { t } = useTranslation();
+  const { snapshot, loadError } = data;
+  const storePath = snapshot?.store.path ?? "";
+  const { query, setQuery, showAll, toggleShowAll, visibleProviders, byId } = useKeyFilters(snapshot);
   const {
-    notice,
-    oauthProviders,
-    oauthActive,
-    handleLaunchLogin,
-    logoutTarget,
-    setLogoutTarget,
-    handleConfirmLogout,
-    loadError,
-    storePath,
-    query,
-    setQuery,
-    showAll,
-    toggleShowAll,
-    visibleProviders,
-    byId,
-    editingId,
-    openEditor,
-    deleteTarget,
-    setDeleteTarget,
-    handleDelete,
-    draftKey,
-    setDraftKey,
-    draftVisible,
-    toggleDraftVisible,
-    saving,
-    actionError,
-    handleSave,
-    closeEditor,
-    modelsConfig,
-    modelsEditorOpen,
-    modelsDraft,
-    setModelsDraft,
-    modelsSaving,
-    modelsError,
-    openModelsEditor,
-    handleModelsSave,
-    customQuery,
-    setCustomQuery,
-    visibleCustomProviders,
-    customEditingId,
-    customDraft,
-    setCustomDraft,
-    customSaving,
-    customError,
-    openCustomProviderEditor,
-    handleCustomProviderSave,
-    closeCustomProviderEditor,
-    customDeleteTarget,
-    setCustomDeleteTarget,
-    handleCustomProviderDelete,
-    customEditingField,
-    customFieldDraft,
-    setCustomFieldDraft,
-    customFieldError,
-    openCustomFieldEditor,
-    handleCustomFieldSave,
-    closeCustomFieldEditor,
-  } = usePiFamilyAuthState(engine, openCustomEditorSignal);
+    editingId, openEditor, closeEditor, deleteTarget, setDeleteTarget, handleDelete,
+    draftKey, setDraftKey, draftVisible, toggleDraftVisible, saving, actionError, handleSave,
+  } = useCredentialActions(data);
+
+  // Search and collapse can both hide a row. Never retain a revealed key offscreen.
+  if (editingId && !visibleProviders.some((item) => item.id === editingId)) closeEditor();
 
   return (
-    <div className="flex w-full flex-col gap-6" data-testid="pi-family-auth-section">
-      {notice && (
-        <p role="status" className="text-body-regular text-text-secondary">
-          {notice}
-        </p>
-      )}
-
-      {/* ── 订阅授权 (read-only + terminal hand-off) ── */}
-      <PiFamilyOauthSection
-        engine={engine}
-        providers={oauthProviders}
-        oauthActive={oauthActive}
-        onLaunchLogin={handleLaunchLogin}
-        onLaunchLogout={setLogoutTarget}
-      />
-
+    <>
       {/* ── API Key ── */}
       <PiFamilyApiKeySection
         loadError={loadError}
@@ -651,38 +332,6 @@ export function PiFamilyAuthSection({
         onSave={(provider) => void handleSave(provider)}
         onCloseEditor={closeEditor}
       />
-
-      {/* ── 自定义供应商 (models.json / models.yml) ── */}
-      <PiFamilyCustomSection
-        modelsConfig={modelsConfig}
-        editorOpen={modelsEditorOpen}
-        draft={modelsDraft}
-        saving={modelsSaving}
-        error={modelsError}
-        onToggleEditor={openModelsEditor}
-        onDraftChange={setModelsDraft}
-        onSave={() => void handleModelsSave()}
-        query={customQuery}
-        onQueryChange={setCustomQuery}
-        providers={visibleCustomProviders}
-        editingProviderId={customEditingId}
-        providerDraft={customDraft}
-        providerSaving={customSaving}
-        providerError={customError}
-        onOpenProviderEditor={openCustomProviderEditor}
-        onProviderDraftChange={setCustomDraft}
-        onProviderSave={() => void handleCustomProviderSave()}
-        onCloseProviderEditor={closeCustomProviderEditor}
-        onDeleteProvider={setCustomDeleteTarget}
-        editingField={customEditingField}
-        fieldDraft={customFieldDraft}
-        fieldError={customFieldError}
-        onOpenFieldEditor={openCustomFieldEditor}
-        onFieldDraftChange={setCustomFieldDraft}
-        onFieldSave={() => void handleCustomFieldSave()}
-        onCloseFieldEditor={closeCustomFieldEditor}
-      />
-
       {deleteTarget && (
         <ConfirmDialog
           danger
@@ -691,24 +340,248 @@ export function PiFamilyAuthSection({
           onCancel={() => setDeleteTarget(null)}
         />
       )}
-      {logoutTarget && (
-        <ConfirmDialog
-          danger
-          message={t(engine === "pi" ? "settings.piAuthGoToLogoutConfirm" : "settings.piAuthLogoutConfirm", { name: logoutTarget.name })}
-          onConfirm={() => void handleConfirmLogout()}
-          onCancel={() => setLogoutTarget(null)}
-        />
-      )}
-      {customDeleteTarget && (
+    </>
+  );
+}
+
+type ModelEditor =
+  | { kind: "file"; text: string }
+  | { kind: "provider"; id: string; text: string }
+  | { kind: "field"; id: string; field: CustomProviderField; text: string };
+
+function useModelEditor(config: Snapshots["modelsConfig"], signal: number, saving: boolean) {
+  const { t } = useTranslation();
+  const [editor, setEditor] = useState<ModelEditor | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [previousSignal, setPreviousSignal] = useState(signal);
+  const [requested, setRequested] = useState(false);
+
+  function open(next: ModelEditor | null, message: string | null = null) {
+    setEditor(next);
+    setError(message);
+  }
+
+  function openFile(message?: string) {
+    if (!config) return;
+    const text = config.text?.trim() ? config.text : config.template;
+    open({ kind: "file", text }, message);
+  }
+
+  // An edit request may arrive before the initial read. Only consume it
+  // once we can seed a draft from the correct file, never from a placeholder.
+  if (config && !saving && (requested || signal !== previousSignal)) {
+    setPreviousSignal(signal);
+    setRequested(false);
+    openFile();
+  }
+
+  function toggleFile() {
+    if (saving) return;
+    if (!config) return setRequested(true);
+    if (editor?.kind === "file") return open(null);
+    openFile();
+  }
+
+  function openProvider(id: string) {
+    if (editor?.kind === "provider" && editor.id === id) return open(null);
+    if (!config) return;
+    const block = extractProviderBlock(config.text ?? "", config.file.format, id);
+    if (!block) return openFile(t("settings.piAuthCustomEditNotFound", { id }));
+    open({ kind: "provider", id, text: block.text });
+  }
+
+  function openField(id: string, field: CustomProviderField) {
+    if (editor?.kind === "field" && editor.id === id && editor.field === field) return open(null);
+    const provider = config?.providers.find((item) => item.id === id);
+    if (!provider) return;
+    const text = field === "baseUrl" ? (provider.baseUrl ?? "") : provider.id;
+    open({ kind: "field", id, field, text });
+  }
+
+  function change(text: string) {
+    if (editor && !saving) setEditor({ ...editor, text });
+  }
+
+  function close() {
+    open(null);
+  }
+
+  return { editor, change, error, setError, openProvider, openField, toggleFile, close };
+}
+
+function editField(
+  config: PiFamilyModelsConfigReadResult,
+  editor: Extract<ModelEditor, { kind: "field" }>,
+  t: TFunction,
+): string {
+  const { id, field } = editor;
+  const value = editor.text.trim();
+  if (!value) {
+    throw new Error(t(field === "id" ? "settings.piAuthCustomFieldEmptyId" : "settings.piAuthCustomFieldEmptyUrl"));
+  }
+  if (field === "id" && config.providers.some((item) => item.id !== id && item.id === value)) {
+    throw new Error(t("settings.piAuthCustomFieldDuplicateId", { id: value }));
+  }
+  const next = setProviderField(config.text ?? "", config.file.format, id, field, value);
+  if (!next) throw new Error(t("settings.piAuthCustomEditNotFound", { id }));
+  return next;
+}
+
+function editProvider(
+  config: PiFamilyModelsConfigReadResult,
+  editor: Extract<ModelEditor, { kind: "provider" }> | { kind: "delete"; id: string },
+  t: TFunction,
+): string {
+  const { id } = editor;
+  const format = config.file.format;
+  const text = config.text ?? "";
+  const block = extractProviderBlock(text, format, id);
+  if (!block) throw new Error(t("settings.piAuthCustomEditNotFound", { id }));
+  if (editor.kind === "delete") return removeProviderBlock(text, block, format);
+  const next = replaceProviderBlock(text, block, editor.text);
+  if (!extractProviderBlock(next, format, id)) {
+    throw new Error(t("settings.piAuthCustomEditProviderMissing", { id }));
+  }
+  return next;
+}
+
+function useModelActions(data: Snapshots, signal: number) {
+  const { engine, refresh, modelsConfig } = data;
+  const { t } = useTranslation();
+  const [saving, setSaving] = useState(false);
+  const writing = useRef(false);
+  const [deleteTarget, setDeleteTarget] = useState<PiFamilyCustomProviderSummary | null>(null);
+  const draft = useModelEditor(modelsConfig, signal, saving);
+  const { editor, close, setError } = draft;
+
+  // All three editors and deletion write the same file. Keep one lock until
+  // the snapshot for the next edit has been refreshed.
+  async function commit(next: () => string, onSaved: () => void) {
+    if (writing.current) return;
+    writing.current = true;
+    setSaving(true);
+    setError(null);
+    try {
+      await ipc.piFamilyModelsConfigWrite(engine, next());
+      // Subsequent edits rewrite the whole file. Never seed another draft
+      // with pre-save bytes, even when the follow-up auth read fails.
+      if (data.mounted.current) data.invalidateModels();
+      notifyCliConfigChanged();
+      onSaved();
+      await refresh();
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeleteTarget(null);
+      setSaving(false);
+      writing.current = false;
+    }
+  }
+
+  function save() {
+    if (!editor || !modelsConfig) return;
+    if (editor.kind === "file") return commit(() => editor.text, close);
+    if (editor.kind === "provider") return commit(() => editProvider(modelsConfig, editor, t), close);
+    let text: string;
+    try {
+      text = editField(modelsConfig, editor, t);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+      return;
+    }
+    if (text === modelsConfig.text) return close();
+    return commit(() => text, close);
+  }
+
+  function confirmDelete() {
+    if (!deleteTarget || !modelsConfig) return;
+    const { id } = deleteTarget;
+    return commit(
+      () => editProvider(modelsConfig, { kind: "delete", id }, t),
+      () => {
+        setDeleteTarget(null);
+        if (editor && editor.kind !== "file" && editor.id === id) close();
+      },
+    );
+  }
+
+  return { draft, saving, save, deleteTarget, setDeleteTarget, confirmDelete };
+}
+
+function CustomPanel({ data, signal }: { data: Snapshots; signal: number }) {
+  const { t } = useTranslation();
+  const { modelsConfig } = data;
+  const { draft, save, saving, deleteTarget, setDeleteTarget, confirmDelete } = useModelActions(data, signal);
+  const { editor, error, change, close } = draft;
+  const [customQuery, setCustomQuery] = useState("");
+  const visibleCustomProviders = useMemo(() => {
+    const normalized = customQuery.trim().toLowerCase();
+    const providers = modelsConfig?.providers ?? [];
+    if (!normalized) {
+      return providers;
+    }
+    return providers.filter((provider) =>
+      [provider.id, provider.name ?? "", provider.baseUrl ?? "", provider.api ?? ""]
+        .some((value) => value.toLowerCase().includes(normalized)),
+    );
+  }, [customQuery, modelsConfig]);
+
+  return (
+    <>
+      <PiFamilyCustomSection
+        modelsConfig={modelsConfig}
+        editorOpen={editor?.kind === "file"}
+        draft={editor?.kind === "file" ? editor.text : ""}
+        saving={saving}
+        error={editor?.kind === "file" ? error : null}
+        onToggleEditor={draft.toggleFile}
+        onDraftChange={change}
+        onSave={save}
+        query={customQuery}
+        onQueryChange={setCustomQuery}
+        providers={visibleCustomProviders}
+        editingProviderId={editor?.kind === "provider" ? editor.id : null}
+        providerDraft={editor?.kind === "provider" ? editor.text : ""}
+        providerSaving={saving}
+        providerError={!editor || editor.kind === "provider" ? error : null}
+        onOpenProviderEditor={draft.openProvider}
+        onProviderDraftChange={change}
+        onProviderSave={save}
+        onCloseProviderEditor={close}
+        onDeleteProvider={setDeleteTarget}
+        editingField={editor?.kind === "field" ? editor : null}
+        fieldDraft={editor?.kind === "field" ? editor.text : ""}
+        fieldError={editor?.kind === "field" ? error : null}
+        onOpenFieldEditor={draft.openField}
+        onFieldDraftChange={change}
+        onFieldSave={save}
+        onCloseFieldEditor={close}
+      />
+      {deleteTarget && (
         <ConfirmDialog
           danger
           message={t("settings.piAuthCustomDeleteConfirm", {
-            name: customDeleteTarget.name ?? customDeleteTarget.id,
+            name: deleteTarget.name ?? deleteTarget.id,
           })}
-          onConfirm={() => void handleCustomProviderDelete()}
-          onCancel={() => setCustomDeleteTarget(null)}
+          onConfirm={() => void confirmDelete()}
+          onCancel={() => setDeleteTarget(null)}
         />
       )}
+    </>
+  );
+}
+
+function PiAuthPage({ engine, openCustomEditorSignal }: PiFamilyAuthProps) {
+  const data = useSnapshots(engine);
+  return (
+    <div className="flex w-full flex-col gap-6" data-testid="pi-family-auth-section">
+      <OAuthPanel data={data} />
+      <ApiKeyPanel data={data} />
+      <CustomPanel data={data} signal={openCustomEditorSignal ?? 0} />
     </div>
   );
+}
+
+export function PiFamilyAuthSection(props: PiFamilyAuthProps) {
+  return <PiAuthPage key={props.engine} {...props} />;
 }

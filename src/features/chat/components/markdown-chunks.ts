@@ -56,6 +56,85 @@ function countDollars(line: string): number {
   return count;
 }
 
+interface Fence {
+  char: string;
+  length: number;
+}
+
+function closesFence(line: string, inList: boolean, fence: Fence) {
+  const close = (inList ? LIST_FENCE : FENCE).exec(line);
+  return close &&
+    close[1][0] === fence.char &&
+    close[1].length >= fence.length &&
+    line.slice(close[0].length).trim() === "";
+}
+
+function openingFence(line: string, inList: boolean): Fence | null {
+  const open = (inList ? LIST_FENCE : FENCE).exec(line);
+  // A backtick fence's info string cannot contain a backtick (CommonMark
+  // 4.5): "```js` ..." is paragraph text. Taking it for a fence would invert
+  // the open/close pairing and cut a later real code block in half.
+  if (!open || (open[1][0] === "`" && line.slice(open[0].length).includes("`"))) return null;
+  return { char: open[1][0], length: open[1].length };
+}
+
+function htmlTerminator(line: string, trimmed: string): RegExp | null {
+  if (trimmed.startsWith("<!--")) return line.includes("-->") ? null : /-->/;
+  const htmlMatch = HTML_OPEN_TAG.exec(line);
+  if (!htmlMatch) return null;
+  const tag = htmlMatch[1].toLowerCase();
+  if (/\/>\s*$/.test(line) || HTML_VOID_TAGS[tag]) return null;
+  const close = new RegExp(`</${tag}\\s*>`, "i");
+  return close.test(line) ? null : close;
+}
+
+class BlockContinuity {
+  inList = false;
+  private inQuote = false;
+  private inIndented = false;
+  private readonly softMax: number;
+  private readonly forceMax: number;
+
+  constructor(target: number) {
+    // Past `softMax` a long list/quote/indented run may be cut, but only before
+    // a line that starts at column 0 (the next top-level item): cutting before
+    // an indented continuation would make a fresh chunk read 4 spaces as an
+    // indented code block. A run with no such line before `forceMax` is
+    // pathological (unfenced code with list-like comments) and is cut anyway.
+    this.softMax = target * 2;
+    this.forceMax = target * 3;
+  }
+
+  reset() {
+    this.inList = false;
+    this.inQuote = false;
+    this.inIndented = false;
+  }
+
+  observe(line: string) {
+    this.inList = this.inList || LIST_ITEM.test(line);
+    this.inQuote = QUOTE.test(line);
+    this.inIndented = !this.inList && INDENTED.test(line);
+  }
+
+  canBreak(line: string, end: number, lineEnd: number, chunkStart: number) {
+    // An indented line after a blank continues the previous list item or
+    // code block. Starting a list/quote while already inside one continues
+    // that same list/quote. Neither is a document boundary unless the chunk
+    // has already grown past the caps above.
+    const overHardCap =
+      (end - chunkStart >= this.softMax && !/^\s/.test(line)) ||
+      lineEnd - chunkStart > this.forceMax;
+    const continuesIndented = !overHardCap && this.inIndented && INDENTED.test(line);
+    const continuesList =
+      !overHardCap &&
+      this.inList &&
+      (LIST_ITEM.test(line) || LIST_CONTINUATION.test(line));
+    const continuesQuote = !overHardCap && this.inQuote && QUOTE.test(line);
+    return !continuesIndented && !continuesList && !continuesQuote;
+  }
+}
+
 /**
  * Split a Markdown document at top-level blank lines. Boundaries inside
  * fenced code, display math, lists, blockquotes, indented code or raw HTML
@@ -74,20 +153,10 @@ export function splitMarkdown(
 
   const chunks: MarkdownChunk[] = [];
   let chunkStart = 0;
-  let lineStart = 0;
-  // Past `softMax` a long list/quote/indented run may be cut, but only before
-  // a line that starts at column 0 (the next top-level item): cutting before
-  // an indented continuation would make a fresh chunk read 4 spaces as an
-  // indented code block. A run with no such line before `forceMax` is
-  // pathological (unfenced code with list-like comments) and is cut anyway.
-  const softMax = target * 2;
-  const forceMax = target * 3;
-  let fence: { char: string; length: number } | null = null;
+  let fence: Fence | null = null;
   let mathOpen = false;
   let htmlCloseRe: RegExp | null = null;
-  let inList = false;
-  let inQuote = false;
-  let inIndented = false;
+  const block = new BlockContinuity(target);
   // End of the blank-line run after the previous non-blank line. A break is
   // committed only after the next non-blank line proves the block ended.
   let blankEnd: number | null = null;
@@ -97,9 +166,10 @@ export function splitMarkdown(
     chunkStart = end;
   };
 
-  while (lineStart < text.length) {
+  let lineEnd: number;
+  for (let lineStart = 0; lineStart < text.length; lineStart = lineEnd + 1) {
     const newline = text.indexOf("\n", lineStart);
-    const lineEnd = newline === -1 ? text.length : newline;
+    lineEnd = newline === -1 ? text.length : newline;
     const line = text.slice(lineStart, lineEnd);
     const trimmed = line.trimStart();
 
@@ -107,7 +177,6 @@ export function splitMarkdown(
       if (!fence && !mathOpen && !htmlCloseRe && lineEnd >= chunkStart) {
         blankEnd = Math.min(lineEnd + 1, text.length);
       }
-      lineStart = lineEnd + 1;
       continue;
     }
 
@@ -116,55 +185,25 @@ export function splitMarkdown(
         htmlCloseRe = null;
       }
       blankEnd = null;
-      lineStart = lineEnd + 1;
       continue;
     }
 
     if (fence) {
-      const close = (inList ? LIST_FENCE : FENCE).exec(line);
-      if (
-        close &&
-        close[1][0] === fence.char &&
-        close[1].length >= fence.length &&
-        line.slice(close[0].length).trim() === ""
-      ) {
-        fence = null;
-      }
+      if (closesFence(line, block.inList, fence)) fence = null;
       blankEnd = null;
-      lineStart = lineEnd + 1;
       continue;
     }
 
     if (blankEnd !== null) {
-      // An indented line after a blank continues the previous list item or
-      // code block. Starting a list/quote while already inside one continues
-      // that same list/quote. Neither is a document boundary unless the chunk
-      // has already grown past the caps above.
-      const overHardCap =
-        (blankEnd - chunkStart >= softMax && !/^\s/.test(line)) ||
-        lineEnd - chunkStart > forceMax;
-      const continuesIndented = !overHardCap && inIndented && INDENTED.test(line);
-      const continuesList =
-        !overHardCap &&
-        inList &&
-        (LIST_ITEM.test(line) || LIST_CONTINUATION.test(line));
-      const continuesQuote = !overHardCap && inQuote && QUOTE.test(line);
-      if (!continuesIndented && !continuesList && !continuesQuote) {
+      if (block.canBreak(line, blankEnd, lineEnd, chunkStart)) {
         commit(blankEnd);
-        inList = false;
-        inQuote = false;
-        inIndented = false;
+        block.reset();
       }
       blankEnd = null;
     }
 
-    const open = (inList ? LIST_FENCE : FENCE).exec(line);
-    // A backtick fence's info string cannot contain a backtick (CommonMark
-    // 4.5): "```js` ..." is paragraph text. Taking it for a fence would invert
-    // the open/close pairing and cut a later real code block in half.
-    if (open && !(open[1][0] === "`" && line.slice(open[0].length).includes("`"))) {
-      fence = { char: open[1][0], length: open[1].length };
-      lineStart = lineEnd + 1;
+    fence = openingFence(line, block.inList);
+    if (fence) {
       continue;
     }
     const dollars = countDollars(line);
@@ -174,38 +213,18 @@ export function splitMarkdown(
       // pairs opens and closes in one line.
       mathOpen = mathOpen ? dollars % 2 === 0 : dollars % 2 === 1;
       blankEnd = null;
-      lineStart = lineEnd + 1;
       continue;
     }
 
     if (CROSS_CHUNK_SYNTAX.test(line)) {
       return [{ text, start: 0 }];
     }
-    if (line.startsWith("<!--") || trimmed.startsWith("<!--")) {
-      if (!line.includes("-->")) {
-        htmlCloseRe = /-->/;
-        blankEnd = null;
-        lineStart = lineEnd + 1;
-        continue;
-      }
-    } else {
-      const htmlMatch = HTML_OPEN_TAG.exec(line);
-      if (htmlMatch) {
-        const tag = htmlMatch[1].toLowerCase();
-        const selfClosing = /\/>\s*$/.test(line) || Boolean(HTML_VOID_TAGS[tag]);
-        const closeRe = new RegExp(`</${tag}\\s*>`, "i");
-        if (!selfClosing && !closeRe.test(line)) {
-          htmlCloseRe = closeRe;
-          blankEnd = null;
-          lineStart = lineEnd + 1;
-          continue;
-        }
-      }
+    htmlCloseRe = htmlTerminator(line, trimmed);
+    if (htmlCloseRe) {
+      blankEnd = null;
+      continue;
     }
-    inList = inList || LIST_ITEM.test(line);
-    inQuote = QUOTE.test(line);
-    inIndented = !inList && INDENTED.test(line);
-    lineStart = lineEnd + 1;
+    block.observe(line);
   }
 
   if (chunkStart < text.length) {

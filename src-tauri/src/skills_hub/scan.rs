@@ -185,49 +185,83 @@ pub(super) fn exec_bit_of(_meta: &fs::Metadata) -> u8 {
 /// `"<rel>\0<execBit>\0" + 文件字节 + "\0"`；目录不进 hash；stat 失败跳过、
 /// 读失败跳过内容但仍加尾部 NUL。
 pub(super) fn hash_directory(dir: &Path) -> String {
-    fn walk(base: &Path, rel_dir: &str, hasher: &mut Sha256) {
-        let abs_dir = if rel_dir.is_empty() {
-            base.to_path_buf()
-        } else {
-            base.join(rel_dir)
-        };
+    directory_hash(dir, false).0
+}
+
+/// A matching discovery hash is insufficient to replace a managed source or
+/// target when an entry (including a symlink) was skipped or could not be read.
+pub(super) fn complete_directory_hash(dir: &Path) -> Option<String> {
+    let (hash, complete) = directory_hash(dir, true);
+    complete.then_some(hash)
+}
+
+fn directory_hash(dir: &Path, strict: bool) -> (String, bool) {
+    fn walk(base: &Path, rel_dir: &str, hasher: &mut Sha256, strict: bool) -> bool {
+        let abs_dir = base.join(rel_dir);
         let Ok(read_dir) = fs::read_dir(&abs_dir) else {
-            return;
+            return false;
         };
-        let mut entries: Vec<_> = read_dir.filter_map(|entry| entry.ok()).collect();
+        let mut complete = true;
+        let mut entries = Vec::new();
+        for item in read_dir {
+            match item {
+                Ok(entry) => entries.push(entry),
+                Err(_) => complete = false,
+            }
+        }
+        // Empty directories do not contribute to the legacy hash either.
+        if entries.is_empty() {
+            complete = false;
+        }
         entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         for entry in entries {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if HASH_IGNORE.contains(&name.as_str()) {
+            let Ok(name) = entry.file_name().into_string() else {
+                complete = false;
+                continue;
+            };
+            // Discovery ignores metadata. A managed snapshot must account
+            // for ordinary files such as an upstream .gitignore, but never
+            // traverse or authorize overwriting a repository's Git data.
+            if (strict && name.eq_ignore_ascii_case(".git"))
+                || (!strict && HASH_IGNORE.contains(&name.as_str()))
+            {
+                complete = false;
                 continue;
             }
             let rel = if rel_dir.is_empty() {
-                name.clone()
+                name
             } else {
                 format!("{rel_dir}/{name}")
             };
             let Ok(file_type) = entry.file_type() else {
+                complete = false;
                 continue;
             };
             if file_type.is_dir() {
-                walk(base, &rel, hasher);
+                complete &= walk(base, &rel, hasher, strict);
             } else if file_type.is_file() {
                 let abs = base.join(&rel);
                 let Ok(meta) = fs::metadata(&abs) else {
+                    complete = false;
                     continue;
                 };
                 let exec_bit = exec_bit_of(&meta);
                 hasher.update(format!("{rel}\0{exec_bit}\0"));
                 if let Ok(bytes) = fs::read(&abs) {
                     hasher.update(&bytes);
+                } else {
+                    complete = false;
                 }
                 hasher.update(b"\0");
+            } else {
+                complete = false;
             }
         }
+        complete
     }
     let mut hasher = Sha256::new();
-    walk(dir, "", &mut hasher);
-    format!("{:x}", hasher.finalize())
+    let complete = walk(dir, "", &mut hasher, strict);
+    (format!("{:x}", hasher.finalize()), complete)
 }
 
 /// upstream sourceSignatureFromTree：tree 中 sourceDir 前缀内 blob 的

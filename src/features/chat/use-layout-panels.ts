@@ -20,13 +20,7 @@ function readStoredWidth(key: string, min: number, max: number, fallback: number
   return raw >= min && raw <= max ? raw : fallback;
 }
 
-/** Sidebar + side-panel chrome: persisted widths and collapse flags, the
- * files/changes panel tab, and full-height edge drag-resizing. Both edges
- * resize the same way: press anywhere on the strip, drag, release. Width is
- * mutated directly during the drag; committing to state once on pointerup
- * avoids a re-render per pointermove. */
-export function useLayoutPanels() {
-  const [panelWidth, setPanelWidth] = useState(() => readStoredWidth(PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH, PANEL_DEFAULT_WIDTH));
+function usePanelVisibility() {
   const [panelCollapsed, setPanelCollapsed] = useState(
     () => readStoredBool(PANEL_COLLAPSED_KEY, false),
   );
@@ -54,6 +48,26 @@ export function useLayoutPanels() {
       return true;
     });
   }, []);
+
+  return { panelCollapsed, togglePanelCollapsed, sidebarCollapsed, toggleSidebarCollapsed, collapseSidebarOnMobile };
+}
+
+function resizedWidth(panel: boolean, startWidth: number, deltaX: number): number {
+  // The panel grows leftward, the sidebar rightward.
+  const width = startWidth + (panel ? -deltaX : deltaX);
+  const min = panel ? PANEL_MIN_WIDTH : SIDEBAR_MIN_WIDTH;
+  const max = panel ? PANEL_MAX_WIDTH : SIDEBAR_MAX_WIDTH;
+  return Math.min(max, Math.max(min, width));
+}
+
+/** Sidebar + side-panel chrome: persisted widths and collapse flags, the
+ * files/changes panel tab, and full-height edge drag-resizing. Both edges
+ * resize the same way: press anywhere on the strip, drag, release. Width is
+ * mutated directly during the drag; committing to state once on pointerup
+ * avoids a re-render per pointermove. */
+export function useLayoutPanels() {
+  const [panelWidth, setPanelWidth] = useState(() => readStoredWidth(PANEL_WIDTH_KEY, PANEL_MIN_WIDTH, PANEL_MAX_WIDTH, PANEL_DEFAULT_WIDTH));
+  const visibility = usePanelVisibility();
   const [dragging, setDragging] = useState<"sidebar" | "panel" | null>(null);
   const [sidebarWidth, setSidebarWidth] = useState(() => readStoredWidth(SIDEBAR_WIDTH_KEY, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH));
   const [panelTab, setPanelTab] = useState("files");
@@ -85,14 +99,8 @@ export function useLayoutPanels() {
     // The panel's titlebar header tracks live drags so its border never
     // lags the panel edge on pointerup.
     const header = isPanel ? panelHeaderRef.current : null;
-    const min = isPanel ? PANEL_MIN_WIDTH : SIDEBAR_MIN_WIDTH;
-    const max = isPanel ? PANEL_MAX_WIDTH : SIDEBAR_MAX_WIDTH;
     const onMove = (e: PointerEvent) => {
-      // The panel grows leftward, the sidebar rightward.
-      const delta = isPanel
-        ? dragStartX.current - e.clientX
-        : e.clientX - dragStartX.current;
-      const next = Math.min(max, Math.max(min, widthAtDragStart.current + delta));
+      const next = resizedWidth(isPanel, widthAtDragStart.current, e.clientX - dragStartX.current);
       dragWidth.current = next;
       if (sized) sized.style.width = `${next}px`;
       if (resizer) resizer.style.left = `${next}px`;
@@ -121,13 +129,9 @@ export function useLayoutPanels() {
 
   return {
     panelWidth,
-    panelCollapsed,
-    togglePanelCollapsed,
+    ...visibility,
     panelTab,
     setPanelTab,
-    sidebarCollapsed,
-    toggleSidebarCollapsed,
-    collapseSidebarOnMobile,
     sidebarWidth,
     dragging,
     handleResizeStart,

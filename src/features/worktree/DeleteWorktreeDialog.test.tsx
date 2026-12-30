@@ -15,7 +15,7 @@ const removeWorkspaceMock = vi.fn(async () => {});
 vi.mock("@/lib/ipc", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc")>()),
   ipc: {
-    gitStatus: (...args: unknown[]) => gitStatusMock(...args),
+    gitWorktreeRemovalStatus: (...args: unknown[]) => gitStatusMock(...args),
     gitBranchMerged: (...args: unknown[]) => gitBranchMergedMock(...args),
     gitWorktreeList: (...args: unknown[]) => gitWorktreeListMock(...args),
     gitWorktreeRemove: (...args: unknown[]) => gitWorktreeRemoveMock(...args),
@@ -82,10 +82,10 @@ describe("DeleteWorktreeDialog", () => {
     vi.clearAllMocks();
     useChatStore.setState({ workspaces: [PARENT, WT], openTabs: [], streamingByKey: {} });
     useTerminalStore.setState({ tabsByWorkspace: {} });
-    useWorktreeStore.setState({ lockedPaths: {}, missingPaths: {} });
+    useWorktreeStore.setState({ gitByParent: {} });
     gitStatusMock.mockResolvedValue({
       branch: "pr-1842-fix",
-      ahead: 1,
+      head: "aaa", headSaved: true, revision: "version", ahead: 1,
       staged: [{ path: "src/session.rs", status: "M" }],
       unstaged: [{ path: "README.md", status: "M" }],
       untracked: [],
@@ -108,6 +108,36 @@ describe("DeleteWorktreeDialog", () => {
     removeWorkspaceMock.mockClear();
   });
 
+  it.each(["status", "list", "detached", "missing"])("refuses unsafe removal (%s)", async mode => {
+    const workspace = mode === "detached" ? { ...WT, meta: undefined } : WT;
+    if (mode === "status") gitStatusMock.mockRejectedValue(new Error("status failed"));
+    if (mode === "list") gitWorktreeListMock.mockRejectedValue(new Error("list failed"));
+    if (mode === "missing") gitWorktreeListMock.mockResolvedValue([]);
+    if (mode === "detached") {
+      gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch: null, head: "abc", isMain: false }]);
+      gitStatusMock.mockResolvedValue({ branch: "HEAD", head: "abc", headSaved: false, revision: "detached", staged: [], unstaged: [], untracked: [] });
+    }
+    render(workspace);
+    await act(async () => {});
+    expect(bodyText()).not.toContain("没有未提交或未推送的改动");
+    expect(button("删除 Worktree")!.disabled).toBe(true);
+    expect(button("仅移除登记")).not.toBeNull();
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+  });
+
+  it("只在分离提交已有持久引用时允许移除，并保留引用", async () => {
+    gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch: null, head: "abc", isMain: false }]);
+    gitStatusMock.mockResolvedValue({
+      branch: "HEAD", head: "abc", headSaved: true, revision: "saved",
+      staged: [], unstaged: [], untracked: [],
+    });
+    render({ ...WT, meta: undefined });
+    await act(async () => {});
+    expect(bodyText()).toContain("分离 HEAD");
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(button("删除 Worktree")!.disabled).toBe(false);
+  });
+
   it("预检展示未提交/未推送/未合入三类警告", async () => {
     render();
     await act(async () => {});
@@ -115,21 +145,55 @@ describe("DeleteWorktreeDialog", () => {
     expect(text).toContain("2 个文件有未提交变更");
     expect(text).toContain("1 个提交未推送");
     expect(text).toContain("未合入 main");
-    expect(gitStatusMock).toHaveBeenCalledWith(WT.path);
+    expect(gitStatusMock).toHaveBeenCalledWith(PARENT.path, WT.path);
     expect(gitBranchMergedMock).toHaveBeenCalledWith(PARENT.path, "pr-1842-fix", "main");
   });
 
   it("全干净时只显示安全提示", async () => {
-    gitStatusMock.mockResolvedValue({ branch: "b", staged: [], unstaged: [], untracked: [] });
+    gitStatusMock.mockResolvedValue({ branch: "pr-1842-fix", head: "aaa", headSaved: true, revision: "version", ahead: 0, staged: [], unstaged: [], untracked: [] });
     gitBranchMergedMock.mockResolvedValue(true);
     render();
     await act(async () => {});
     const text = bodyText();
     expect(text).toContain("没有未提交或未推送的改动");
-    // 不出现三类警告行（分支勾选提示里本来就含「未合入」字样，不能粗暴断言）。
+    // 不出现三类警告行。
     expect(text).not.toContain("有未提交变更");
     expect(text).not.toContain("个提交未推送");
     expect(text).not.toContain("分支 pr-1842-fix 未合入");
+  });
+
+  it.each([null, "new-branch"])("外部切换到 %s 后不会提供删除原分支的选项", async (branch) => {
+    gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch, head: "aaa", isMain: false }]);
+    render();
+    await act(async () => {});
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(bodyText()).not.toContain("pr-1842-fix 未合入");
+    expect(button("删除 Worktree")!.disabled).toBe(true);
+  });
+
+  it("无上游不显示已推送，分支切换后只移除登记", async () => {
+    gitStatusMock.mockResolvedValue({ branch: "pr-1842-fix", head: "aaa", headSaved: true, revision: "v", staged: [], unstaged: [], untracked: [] });
+    gitBranchMergedMock.mockResolvedValue(true);
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("无法确认推送状态");
+    expect(bodyText()).not.toContain("没有未提交或未推送的改动");
+    expect(button("删除 Worktree")!.disabled).toBe(false);
+    useChatStore.setState({ removeWorkspace: removeWorkspaceMock } as never);
+    render({ ...WT, meta: undefined });
+    await act(async () => {});
+    await act(async () => button("仅移除登记")!.click());
+    await vi.waitFor(() => expect(removeWorkspaceMock).toHaveBeenCalledWith(WT.id));
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+  });
+
+  it("合并状态查询失败时会保留分支", async () => {
+    gitBranchMergedMock.mockRejectedValue(new Error("missing base"));
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("无法确认合并状态");
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(button("删除 Worktree")!.disabled).toBe(false);
   });
 
   it("locked 的 worktree 禁提交并说明原因", async () => {
@@ -168,6 +232,8 @@ describe("DeleteWorktreeDialog", () => {
       WT.path,
       "pr-1842-fix",
       true,
+      "version",
+      false,
     ));
   });
 
@@ -175,7 +241,7 @@ describe("DeleteWorktreeDialog", () => {
     render();
     await act(async () => {});
     const hint = [...document.body.querySelectorAll("span")].find(
-      (el) => el.textContent === "未合入 main 的分支删除后不可恢复；不勾选则分支保留在仓库里",
+      (el) => el.textContent === "请先确认分支已合入 main。如果 Git 拒绝删除，将保留分支。",
     );
     expect(hint).toBeDefined();
     const input = document.body.querySelector<HTMLInputElement>('input[type="checkbox"]')!;

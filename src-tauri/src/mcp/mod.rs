@@ -15,6 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) mod config;
@@ -206,11 +207,41 @@ pub(crate) struct McpSourceError {
     pub(crate) message: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct McpConfigSection {
     pub(crate) entries: Vec<McpConfigEntry>,
     pub(crate) errors: Vec<McpSourceError>,
+}
+
+impl McpConfigSection {
+    // 清单已收集完毕。条目和错误直接移入分区，避免对每个引擎重扫并复制整份配置。
+    fn into_engine_sections(self) -> HashMap<String, Self> {
+        let mut sections: HashMap<String, Self> = HashMap::new();
+        for entry in self.entries {
+            sections
+                .entry(entry.engine.clone())
+                .or_default()
+                .entries
+                .push(entry);
+        }
+        for error in self.errors {
+            if let Some(engine) = engine_of_source(&error.source) {
+                sections
+                    .entry(engine.to_owned())
+                    .or_default()
+                    .errors
+                    .push(error);
+            }
+        }
+        // 保持来源及名称排序。同一来源下大小写折叠后相同的名称维持原次序。
+        for section in sections.values_mut() {
+            section
+                .entries
+                .sort_by_cached_key(|entry| (entry.source.clone(), entry.name.to_lowercase()));
+        }
+        sections
+    }
 }
 
 /// 运行时条目：来自实际会话（Claude init 事件），带采集时间与所属会话。
@@ -377,27 +408,9 @@ pub(crate) async fn mcp_inventory(
     launch::annotate(&mut config, workspace.as_deref());
     let collected_at = now_ms();
 
-    let by_engine = |engine: &str, runtime: McpRuntimeSection| {
-        let mut section = McpConfigSection {
-            entries: config
-                .entries
-                .iter()
-                .filter(|entry| entry.engine == engine)
-                .cloned()
-                .collect(),
-            errors: config
-                .errors
-                .iter()
-                .filter(|error| engine_of_source(&error.source) == Some(engine))
-                .cloned()
-                .collect(),
-        };
-        // 稳定排序：来源 → 名称，保证列表顺序不随文件里的键序变化。
-        section.entries.sort_by(|a, b| {
-            a.source
-                .cmp(&b.source)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+    let mut sections = config.into_engine_sections();
+    let mut by_engine = |engine: &str, runtime: McpRuntimeSection| {
+        let mut section = sections.remove(engine).unwrap_or_default();
         let mut sources = crate::mcp::config::engine_source_infos(engine, workspace.as_deref());
         sources.extend(sources::engine_source_infos(engine, workspace.as_deref()));
         for entry in &mut section.entries {
@@ -570,6 +583,71 @@ pub(crate) fn parse_json(text: &str, path: &str) -> Result<Value, McpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        pub(super) fn new(tag: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("ccgui-mcp-{tag}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        pub(super) fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inventory_groups_keep_stable_ties_and_error_order() {
+        let mut config = McpConfigSection::default();
+        for (source, name) in [
+            ("omp_user", "Z"),
+            ("omp_user", "Ä"),
+            ("omp_user", "ä"),
+            ("omp_project", "y"),
+            ("kimi_user", "x"),
+        ] {
+            config.entries.push(McpConfigEntry {
+                source: source.into(),
+                engine: engine_of_source(source).unwrap().into(),
+                name: name.into(),
+                ..Default::default()
+            });
+        }
+        for source in ["omp_user", "unknown", "codex_project", "omp_project"] {
+            config.errors.push(McpSourceError {
+                source: source.into(),
+                path: String::new(),
+                message: String::new(),
+            });
+        }
+        let sections = config.into_engine_sections();
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections["codex"].errors[0].source, "codex_project");
+        let omp = &sections["omp"];
+        assert_eq!(
+            omp.entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            ["y", "Z", "Ä", "ä"]
+        );
+        assert_eq!(
+            omp.errors
+                .iter()
+                .map(|e| e.source.as_str())
+                .collect::<Vec<_>>(),
+            ["omp_user", "omp_project"]
+        );
+    }
 
     #[test]
     fn runtime_snapshot_is_workspace_scoped_and_marks_session_end() {

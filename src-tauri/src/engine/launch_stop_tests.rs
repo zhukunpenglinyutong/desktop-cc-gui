@@ -26,12 +26,22 @@ fn isolated(test: &str) -> bool {
         return true;
     }
     let root = std::env::temp_dir().join(format!("ccgui-launch-stop-{}", uuid::Uuid::new_v4()));
-    for dir in ["workspace", "installation", "roaming/npm", "local/fnm_multishells", "temp"] {
+    for dir in [
+        "workspace",
+        "installation",
+        "roaming/npm",
+        "local/fnm_multishells",
+        "temp",
+    ] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([&format!("engine::launch_stop_tests::{test}"), "--exact", "--nocapture"])
+        .args([
+            &format!("engine::launch_stop_tests::{test}"),
+            "--exact",
+            "--nocapture",
+        ])
         .env_clear()
         .env("SystemRoot", &windows)
         .env("ComSpec", windows.join("System32").join("cmd.exe"))
@@ -76,8 +86,11 @@ impl Sender {
 
     /// Install the fake CLI where only a link from an old terminal leads.
     fn install_behind_link(&self, name: &str) {
-        std::fs::write(self.root.join("installation").join(format!("{name}.cmd")), FAKE_CLI)
-            .unwrap();
+        std::fs::write(
+            self.root.join("installation").join(format!("{name}.cmd")),
+            FAKE_CLI,
+        )
+        .unwrap();
         let link = self.links().join("1_1");
         if !link.exists() {
             assert!(std::process::Command::new("cmd")
@@ -126,7 +139,11 @@ impl Sender {
     }
 
     fn is_live(&self, run: &str) -> bool {
-        !self.state().processes.live_run_ids(&[run.to_string()]).is_empty()
+        !self
+            .state()
+            .processes
+            .live_run_ids(&[run.to_string()])
+            .is_empty()
     }
 
     fn recorded(&self, what: &str, name: &str) -> String {
@@ -155,7 +172,10 @@ impl Sender {
 async fn eventually(what: &str, mut holds: impl FnMut() -> bool) {
     let started = Instant::now();
     while !holds() {
-        assert!(started.elapsed() < PATIENCE, "timed out waiting for: {what}");
+        assert!(
+            started.elapsed() < PATIENCE,
+            "timed out waiting for: {what}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -170,20 +190,32 @@ async fn stopping_one_waiting_send_leaves_the_other_alone() {
     let held = resolve::hold_link_scan(&sender.links());
     let stopped = sender.send("claude", "stopped");
     let kept = sender.send("claude", "kept");
-    eventually("both runs reserved", || sender.is_live("stopped") && sender.is_live("kept")).await;
+    eventually("both runs reserved", || {
+        sender.is_live("stopped") && sender.is_live("kept")
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!stopped.is_finished() && !kept.is_finished());
 
-    assert!(interrupt_run(sender.state(), "stopped".into()).await.unwrap());
+    assert!(interrupt_run(sender.state(), "stopped".into())
+        .await
+        .unwrap());
     // The scan is still held: the stop itself has to end the send.
-    let result = tokio::time::timeout(PATIENCE, stopped).await.unwrap().unwrap();
+    let result = tokio::time::timeout(PATIENCE, stopped)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(result.err().as_deref(), Some(SEND_CANCELLED));
     assert!(!sender.is_live("stopped"));
     assert!(!kept.is_finished() && sender.is_live("kept"));
     assert_eq!(sender.recorded("started", "claude"), "");
 
     drop(held);
-    let sent = tokio::time::timeout(PATIENCE, kept).await.unwrap().unwrap().unwrap();
+    let sent = tokio::time::timeout(PATIENCE, kept)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(sent.run_id, "kept");
     eventually("the answer", || !sender.is_live("kept")).await;
     // One start and one message, both from the send that was not stopped.
@@ -206,7 +238,9 @@ async fn a_known_program_is_sent_to_while_links_are_read() {
     let sent = tokio::time::timeout(PATIENCE, sender.send("claude", "run")).await;
     sent.unwrap().unwrap().unwrap();
     eventually("the message", || {
-        sender.recorded("input", "claude").contains("hello from run")
+        sender
+            .recorded("input", "claude")
+            .contains("hello from run")
     })
     .await;
 }
@@ -227,8 +261,17 @@ async fn no_engine_starts_after_a_stop_during_the_search() {
     for engine in &engines {
         let send = sender.send(engine, engine);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!send.is_finished(), "{engine}: {:?}", send.await.map(|sent| sent.err()));
-        assert!(interrupt_run(sender.state(), engine.to_string()).await.unwrap(), "{engine}");
+        assert!(
+            !send.is_finished(),
+            "{engine}: {:?}",
+            send.await.map(|sent| sent.err())
+        );
+        assert!(
+            interrupt_run(sender.state(), engine.to_string())
+                .await
+                .unwrap(),
+            "{engine}"
+        );
         let result = tokio::time::timeout(PATIENCE, send).await.unwrap().unwrap();
         assert_eq!(result.err().as_deref(), Some(SEND_CANCELLED), "{engine}");
         assert!(!sender.is_live(engine), "{engine}");
@@ -240,13 +283,18 @@ async fn no_engine_starts_after_a_stop_during_the_search() {
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     for engine in &engines {
-        assert_eq!(sender.recorded("started", cli_binary_name(engine)), "", "{engine}");
+        assert_eq!(
+            sender.recorded("started", cli_binary_name(engine)),
+            "",
+            "{engine}"
+        );
     }
     assert_eq!(sender.staged_files(), Vec::<PathBuf>::new());
 }
 
 /// Drivers with a transport of their own start the CLI later, in their task.
-#[tokio::test(flavor = "multi_thread")]
+/// On a single thread that task cannot run before the stop is in place.
+#[tokio::test]
 async fn no_driver_starts_a_run_stopped_before_it_took_over() {
     if !isolated("no_driver_starts_a_run_stopped_before_it_took_over") {
         return;
@@ -293,27 +341,24 @@ async fn no_driver_starts_a_run_stopped_before_it_took_over() {
             )
             .unwrap()
         });
-        assert!(launch.bin.starts_with(&*sender.root.to_string_lossy()), "{}", launch.bin);
+        assert!(
+            launch.bin.starts_with(&*sender.root.to_string_lossy()),
+            "{}",
+            launch.bin
+        );
         let run = format!("driven-{engine}");
-        send_host_stream(
-            &state,
-            Arc::clone(&state.sink),
-            launch,
-            engine.into(),
-            run.clone(),
-            Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            Arc::default(),
-            spec,
-        )
-        .await
-        .unwrap();
+        send::hand_to_stopped_driver(&state, engine, &run, launch, spec).unwrap();
         eventually(&format!("{engine} to settle"), || !sender.is_live(&run)).await;
         driven.push(engine);
     }
     assert!(driven.len() >= 7, "{driven:?}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     for engine in driven {
-        assert_eq!(sender.recorded("started", cli_binary_name(engine)), "", "{engine}");
+        assert_eq!(
+            sender.recorded("started", cli_binary_name(engine)),
+            "",
+            "{engine}"
+        );
     }
 }
 
@@ -328,13 +373,13 @@ async fn a_stopped_run_never_gets_its_message() {
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            let input = ChildInput::take(&mut child, keep_open);
-            let kept = input.kept();
-            assert_eq!(kept.is_some(), keep_open);
-            input.write(
-                "hello".into(),
+            let kept = spawn_stdin_writer(
+                &mut child,
+                Some("hello".into()),
+                keep_open,
                 Arc::new(std::sync::atomic::AtomicBool::new(stopped)),
             );
+            assert_eq!(kept.is_some(), keep_open);
             tokio::time::sleep(Duration::from_millis(200)).await;
             if let Some(stdin) = kept {
                 stdin.lock().await.take();
@@ -344,7 +389,11 @@ async fn a_stopped_run_never_gets_its_message() {
                 .expect("stdin closed")
                 .unwrap();
             let received = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            assert_eq!(received, if stopped { "" } else { "hello" }, "keep_open={keep_open}");
+            assert_eq!(
+                received,
+                if stopped { "" } else { "hello" },
+                "keep_open={keep_open}"
+            );
         }
     }
 }

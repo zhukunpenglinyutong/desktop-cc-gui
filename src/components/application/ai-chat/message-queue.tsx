@@ -46,6 +46,97 @@ export interface MessageQueueProps {
   className?: string;
 }
 
+function QueuedMessagePreview({ item }: { item: QueuedMessage }) {
+  const { t } = useTranslation();
+  return (
+    <span
+      className="min-w-0 truncate text-body-regular text-text-primary"
+      title={item.text}
+      aria-label={item.text}
+    >
+      {item.images.length > 0 && (
+        <span
+          className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
+          title={t("chat.queueImages", { count: item.images.length })}
+        >
+          <ImageIcon className="size-3" aria-hidden />
+          {item.images.length}
+        </span>
+      )}
+      {preview(item.text)}
+    </span>
+  );
+}
+
+type QueuedRowProps = Pick<MessageQueueProps, "onRemove" | "onMove" | "onSendNow"> & {
+  item: QueuedMessage;
+  reversedIndex: number;
+  count: number;
+};
+
+function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: QueuedRowProps) {
+  const { t } = useTranslation();
+  const position = count - reversedIndex;
+  // Top row is the last queued message, bottom row the next to send.
+  const canMoveUp = reversedIndex > 0;
+  const canMoveDown = reversedIndex < count - 1;
+  return (
+    <div
+      className="group grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
+    >
+      <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-button-primary text-caption-2-medium text-text-white">
+        {position}
+      </span>
+      <QueuedMessagePreview item={item} />
+      <span className="flex shrink-0 items-center gap-0.5">
+        {onMove && count > 1 && (
+          <>
+            <button
+              type="button"
+              aria-label={t("chat.queueMoveUp")}
+              title={t("chat.queueMoveUp")}
+              disabled={!canMoveUp}
+              onClick={() => onMove(item.id, "up")}
+              className={REORDER_BUTTON}
+            >
+              <ChevronUp className="size-3.5" aria-hidden />
+            </button>
+            <button
+              type="button"
+              aria-label={t("chat.queueMoveDown")}
+              title={t("chat.queueMoveDown")}
+              disabled={!canMoveDown}
+              onClick={() => onMove(item.id, "down")}
+              className={REORDER_BUTTON}
+            >
+              <ChevronDown className="size-3.5" aria-hidden />
+            </button>
+          </>
+        )}
+        {onSendNow && (
+          <button
+            type="button"
+            aria-label={t("chat.queueSendNow")}
+            onClick={() => onSendNow(item.id)}
+            className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
+          >
+            <SendHorizontal className="size-3.5" aria-hidden />
+          </button>
+        )}
+        <button
+          type="button"
+          aria-label={t("chat.queueRemove")}
+          title={t("chat.queueRemove")}
+          onClick={() => onRemove(item.id)}
+          className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-text-error-primary"
+        >
+          <X className="size-3.5" aria-hidden />
+        </button>
+      </span>
+    </div>
+  );
+}
+
 export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, className }: MessageQueueProps) {
   const { t } = useTranslation();
   if (queue.length === 0) return null;
@@ -76,83 +167,17 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
         )}
       </div>
       <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto px-1.5 pb-1.5">
-        {[...queue].reverse().map((item, reversedIndex) => {
-          const position = queue.length - reversedIndex;
-          // Top row is the last queued message, bottom row the next to send.
-          const canMoveUp = reversedIndex > 0;
-          const canMoveDown = reversedIndex < queue.length - 1;
-          return (
-            <div
-              key={item.id}
-              className="group grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
-            >
-              <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-button-primary text-caption-2-medium text-text-white">
-                {position}
-              </span>
-              <span
-                className="min-w-0 truncate text-body-regular text-text-primary"
-                title={item.text}
-                aria-label={item.text}
-              >
-                {item.images.length > 0 && (
-                  <span
-                    className="mr-1.5 inline-flex items-center gap-0.5 rounded-md bg-background-tertiary-default px-1 py-px align-middle text-caption-1-medium text-text-secondary"
-                    title={t("chat.queueImages", { count: item.images.length })}
-                  >
-                    <ImageIcon className="size-3" aria-hidden />
-                    {item.images.length}
-                  </span>
-                )}
-                {preview(item.text)}
-              </span>
-              <span className="flex shrink-0 items-center gap-0.5">
-                {onMove && queue.length > 1 && (
-                  <>
-                    <button
-                      type="button"
-                      aria-label={t("chat.queueMoveUp")}
-                      title={t("chat.queueMoveUp")}
-                      disabled={!canMoveUp}
-                      onClick={() => onMove(item.id, "up")}
-                      className={REORDER_BUTTON}
-                    >
-                      <ChevronUp className="size-3.5" aria-hidden />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={t("chat.queueMoveDown")}
-                      title={t("chat.queueMoveDown")}
-                      disabled={!canMoveDown}
-                      onClick={() => onMove(item.id, "down")}
-                      className={REORDER_BUTTON}
-                    >
-                      <ChevronDown className="size-3.5" aria-hidden />
-                    </button>
-                  </>
-                )}
-                {onSendNow && (
-                  <button
-                    type="button"
-                    aria-label={t("chat.queueSendNow")}
-                    onClick={() => onSendNow(item.id)}
-                    className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
-                  >
-                    <SendHorizontal className="size-3.5" aria-hidden />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  aria-label={t("chat.queueRemove")}
-                  title={t("chat.queueRemove")}
-                  onClick={() => onRemove(item.id)}
-                  className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-text-error-primary"
-                >
-                  <X className="size-3.5" aria-hidden />
-                </button>
-              </span>
-            </div>
-          );
-        })}
+        {[...queue].reverse().map((item, reversedIndex) => (
+          <QueuedRow
+            key={item.id}
+            item={item}
+            reversedIndex={reversedIndex}
+            count={queue.length}
+            onMove={onMove}
+            onSendNow={onSendNow}
+            onRemove={onRemove}
+          />
+        ))}
       </div>
     </div>
   );

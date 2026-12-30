@@ -247,23 +247,7 @@ function validateNodeConfig(
   }
 }
 
-/**
- * 校验整份流程定义。foreach 子流程单独校验（ID 作用域独立）。
- */
-export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidationIssue[] {
-  const issues: MissionValidationIssue[] = [];
-
-  if (!Number.isFinite(flow.settings.concurrency) || flow.settings.concurrency < 1 || flow.settings.concurrency > 10) {
-    issues.push(issue("concurrencyRange", "error"));
-  }
-  if (!Number.isFinite(flow.settings.retries) || flow.settings.retries < 0 || flow.settings.retries > 3) {
-    issues.push(issue("retriesRange", "error"));
-  }
-  if (flow.nodes.length === 0) {
-    issues.push(issue("emptyFlow", "error"));
-    return issues;
-  }
-
+function validateTopLevelNodes(flow: MissionFlowDefinition, issues: MissionValidationIssue[]): void {
   const nodeIds = new Set<string>();
   for (const node of flow.nodes) {
     if (nodeIds.has(node.id)) issues.push(issue("duplicateNode", "error", { id: node.id }));
@@ -274,8 +258,9 @@ export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidat
     }
     validateNodeConfig(node, issues);
   }
-  validateEdges(flow.nodes, flow.edges, issues);
+}
 
+function validateConnectivity(flow: MissionFlowDefinition, issues: MissionValidationIssue[]): void {
   // 除 input 外，顶层节点必须有入边。
   const incoming = new Map<string, number>();
   for (const edge of flow.edges) incoming.set(edge.to, (incoming.get(edge.to) ?? 0) + 1);
@@ -296,7 +281,11 @@ export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidat
       issues.push(issue("danglingBranch", "warning", { node: node.title || node.id }, node.id));
     }
   }
+}
 
+function validateLoopBodies(flow: MissionFlowDefinition, issues: MissionValidationIssue[]): void {
+  // Share the upstream map across all loops. Flows without a loop skip it.
+  let upstream: Map<string, Set<string>> | undefined;
   // foreach 子流程。
   for (const node of flow.nodes) {
     if (node.type !== "foreach" || !node.foreach) continue;
@@ -314,14 +303,16 @@ export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidat
       validateNodeConfig(child, issues);
     }
     validateEdges(body.nodes, body.edges, issues);
-    const ancestors = ancestorsOf(flow.nodes, flow.edges).get(node.id) ?? new Set<string>();
-    if (!ancestors.has(node.foreach.over)) {
+    upstream ??= ancestorsOf(flow.nodes, flow.edges);
+    if (!upstream.get(node.id)?.has(node.foreach.over)) {
       issues.push(
         issue("foreachUnknownOver", "error", { node: node.title || node.id, over: node.foreach.over }, node.id),
       );
     }
   }
+}
 
+function warnSimulatedOnly(flow: MissionFlowDefinition, issues: MissionValidationIssue[]): void {
   // 全演示流程给 warning，UI 展示「演示」标记。
   const usedCapabilities = flow.nodes.flatMap((node) => {
     const ids = [node.input?.capabilityId, node.tool?.capabilityId];
@@ -337,17 +328,36 @@ export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidat
   ) {
     issues.push(issue("simulatedOnly", "warning"));
   }
+}
+
+/**
+ * 校验整份流程定义。foreach 子流程单独校验（ID 作用域独立）。
+ */
+export function validateMissionFlow(flow: MissionFlowDefinition): MissionValidationIssue[] {
+  const issues: MissionValidationIssue[] = [];
+
+  if (!Number.isFinite(flow.settings.concurrency) || flow.settings.concurrency < 1 || flow.settings.concurrency > 10) {
+    issues.push(issue("concurrencyRange", "error"));
+  }
+  if (!Number.isFinite(flow.settings.retries) || flow.settings.retries < 0 || flow.settings.retries > 3) {
+    issues.push(issue("retriesRange", "error"));
+  }
+  if (flow.nodes.length === 0) {
+    issues.push(issue("emptyFlow", "error"));
+    return issues;
+  }
+
+  validateTopLevelNodes(flow, issues);
+  validateEdges(flow.nodes, flow.edges, issues);
+  validateConnectivity(flow, issues);
+  validateLoopBodies(flow, issues);
+  warnSimulatedOnly(flow, issues);
 
   return issues;
 }
 
 export function hasBlockingIssues(issues: MissionValidationIssue[]): boolean {
   return issues.some((item) => item.severity === "error");
-}
-
-/** 是否有能力缺口（草稿可保存，但不可运行）。 */
-export function hasUnavailableCapabilities(issues: MissionValidationIssue[]): boolean {
-  return issues.some((item) => item.severity === "unavailable");
 }
 
 /** 是否可运行：无结构错误且无能力缺口。 */

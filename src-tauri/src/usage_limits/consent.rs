@@ -78,7 +78,8 @@ fn require_at(path: &Path) -> Result<(), String> {
 
 pub(crate) enum CredentialAccess<'a> {
     CliLogins,
-    McpConfig {
+    /// A desktop editor confirms the exact resolved file for this edit only.
+    ConfigFile {
         path: &'a Path,
         confirmed_path: Option<&'a str>,
     },
@@ -87,7 +88,7 @@ pub(crate) enum CredentialAccess<'a> {
 pub(crate) fn require(access: CredentialAccess<'_>) -> Result<(), String> {
     match access {
         CredentialAccess::CliLogins => require_at(&consent_path()),
-        CredentialAccess::McpConfig {
+        CredentialAccess::ConfigFile {
             path,
             confirmed_path,
         } => {
@@ -139,8 +140,8 @@ pub fn cli_credential_consent_get() -> bool {
 ///
 /// Not an isolation boundary: the plugin IPC guard (plugins/runtime/
 /// hardening.ts) cannot wrap Tauri >= 2.11's non-writable `invoke`, so any
-/// same-origin plugin code can call this — or `official_config_read`, which
-/// returns raw CLI auth files — directly. Consent is the disclosure step for
+/// same-origin plugin code can call this or supply an editor path directly.
+/// Consent is the disclosure step for
 /// the host's own lookup path; real plugin isolation is tracked in
 /// docs/security-incidents/2026-11-security-audit.zh-CN.md. A native OS
 /// confirm here was rejected: it would focus "Allow" by default, re-opening

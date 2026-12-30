@@ -8,6 +8,8 @@ import {
 import type { MissionValidationIssue } from "../../engine/validator";
 import type {
   MissionFlowDefinition,
+  MissionFlowEdge,
+  MissionForeachConfig,
   MissionFlowNode,
   MissionRun,
   MissionTaskInstance,
@@ -179,162 +181,183 @@ function isSimulatedNode(node: MissionFlowNode): boolean {
   return capabilityId.startsWith("demo.");
 }
 
-export function buildMissionCanvas(input: MissionCanvasInput): {
+interface MissionCanvas {
   nodes: MissionCanvasNode[];
   edges: Edge[];
-} {
-  const { definition, run, mode, selectedNodeKey, issues } = input;
+}
+
+const topKey = (id: string) => `node:${id}`;
+const bodyKey = (parent: string, id: string) => `body:${parent}:${id}`;
+
+function canvasEdge(edge: MissionFlowEdge, group?: string): Edge {
+  const key = (id: string) => group === undefined ? topKey(id) : bodyKey(group, id);
+  return {
+    id: group === undefined ? `edge:${edge.id}` : `body-edge:${group}:${edge.id}`,
+    source: key(edge.from),
+    target: key(edge.to),
+    label: edge.label,
+    animated: edge.kind === "feedback",
+    style: edge.kind === "recovery" || edge.kind === "feedback" ? { strokeDasharray: "5 5" } : undefined,
+  };
+}
+
+function runItemGrid(count: number) {
+  const columns = Math.min(Math.max(count, 1), 6);
+  const cardWidth = 136;
+  const cardHeight = 82;
+  const gap = 14;
+  const width = columns * (cardWidth + gap) - gap + MISSION_GROUP_PADDING * 2;
+  const rows = Math.ceil(count / columns);
+  const height = Math.max(rows, 1) * (cardHeight + gap) - gap + MISSION_GROUP_HEADER + MISSION_GROUP_PADDING;
+  const position = (index: number) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    return {
+      x: MISSION_GROUP_PADDING + column * (cardWidth + gap),
+      y: MISSION_GROUP_HEADER + row * (cardHeight + gap),
+    };
+  };
+  return { width, height, position };
+}
+
+function appendRunGroup(
+  { nodes }: MissionCanvas,
+  { selectedNodeKey, definition }: MissionCanvasInput,
+  run: MissionRun,
+  node: MissionFlowNode,
+  foreach: MissionForeachConfig,
+) {
   const selectedTaskId = selectedNodeKey?.startsWith("task:")
     ? selectedNodeKey.slice("task:".length)
     : null;
-  const nodes: MissionCanvasNode[] = [];
-  const edges: Edge[] = [];
-  const renderedTop = new Set<string>();
-
-  for (const node of definition.nodes) {
-    renderedTop.add(node.id);
-  }
-
-  for (const node of definition.nodes) {
-    const isRun = mode === "run" && run !== null;
-    const status = isRun ? runStatusForNode(run, node) : null;
-    if (node.type === "foreach" && node.foreach) {
-      const foreach = node.foreach;
-      if (isRun) {
-        const items = deriveRunItems(run, node.id);
-        const runningCount = items.filter((item) => item.status === "running").length;
-        const columns = Math.min(Math.max(items.length, 1), 6);
-        const cardWidth = 136;
-        const cardHeight = 82;
-        const gap = 14;
-        const width = columns * (cardWidth + gap) - gap + MISSION_GROUP_PADDING * 2;
-        const rows = Math.ceil(items.length / columns);
-        const height = Math.max(rows, 1) * (cardHeight + gap) - gap + MISSION_GROUP_HEADER + MISSION_GROUP_PADDING;
-        nodes.push({
-          id: `node:${node.id}`,
-          type: "missionGroup",
-          position: node.position,
-          draggable: false,
-          selectable: true,
-          style: { width, height },
-          data: {
-            kind: "group",
-            node,
-            itemCount: items.length,
-            runningCount,
-            concurrency: node.foreach.concurrency,
-          },
-        });
-        items.forEach((item, index) => {
-          const column = index % columns;
-          const row = Math.floor(index / columns);
-          nodes.push({
-            id: `item:${item.itemId}`,
-            type: "missionItem",
-            parentId: `node:${node.id}`,
-            extent: "parent",
-            position: {
-              x: MISSION_GROUP_PADDING + column * (cardWidth + gap),
-              y: MISSION_GROUP_HEADER + row * (cardHeight + gap),
-            },
-            draggable: false,
-            data: {
-              kind: "item",
-              item,
-              selected:
-                selectedTaskId !== null &&
-                item.tasks.some((task) => task.id === selectedTaskId),
-              stageTitles: foreach.body.nodes.map((child) => child.title),
-              stageTitle: bodyNodeTitle(definition, node.id, item.stageNodeId),
-            },
-          });
-        });
-      } else {
-        const size = groupSize(
-          foreach.body.nodes,
-          MISSION_BODY_NODE_WIDTH,
-          MISSION_BODY_NODE_HEIGHT,
-        );
-        nodes.push({
-          id: `node:${node.id}`,
-          type: "missionGroup",
-          position: node.position,
-          draggable: false,
-          selectable: true,
-          style: size,
-          data: {
-            kind: "group",
-            node,
-            itemCount: foreach.body.nodes.length,
-            runningCount: 0,
-            concurrency: foreach.concurrency,
-          },
-        });
-        for (const child of foreach.body.nodes) {
-          nodes.push({
-            id: `body:${node.id}:${child.id}`,
-            type: child.type,
-            parentId: `node:${node.id}`,
-            extent: "parent",
-            position: child.position,
-            draggable: false,
-            selectable: true,
-            data: {
-              kind: "definition",
-              node: child,
-              status: null,
-              unavailableReason: unavailableReasonFor(child, issues),
-              simulated: isSimulatedNode(child),
-              selected: selectedNodeKey === `body:${node.id}:${child.id}`,
-              hasFeedback: false,
-            },
-          });
-        }
-        for (const edge of foreach.body.edges) {
-          edges.push({
-            id: `body-edge:${node.id}:${edge.id}`,
-            source: `body:${node.id}:${edge.from}`,
-            target: `body:${node.id}:${edge.to}`,
-            label: edge.label,
-            animated: edge.kind === "feedback",
-            style: edge.kind === "recovery" || edge.kind === "feedback" ? { strokeDasharray: "5 5" } : undefined,
-          });
-        }
-      }
-      continue;
-    }
-
-    const tasks = run?.tasks.filter((task) => task.nodeId === node.id) ?? [];
-    const hasFeedback = tasks.some((task) => task.feedback.length > 0);
+  const items = deriveRunItems(run, node.id);
+  const runningCount = items.filter((item) => item.status === "running").length;
+  const { width, height, position } = runItemGrid(items.length);
+  nodes.push({
+    id: topKey(node.id),
+    type: "missionGroup",
+    position: node.position,
+    draggable: false,
+    selectable: true,
+    style: { width, height },
+    data: {
+      kind: "group",
+      node,
+      itemCount: items.length,
+      runningCount,
+      concurrency: foreach.concurrency,
+    },
+  });
+  items.forEach((item, index) => {
     nodes.push({
-      id: `node:${node.id}`,
-      type: node.type,
-      position: node.position,
+      id: `item:${item.itemId}`,
+      type: "missionItem",
+      parentId: topKey(node.id),
+      extent: "parent",
+      position: position(index),
+      draggable: false,
+      data: {
+        kind: "item",
+        item,
+        selected:
+          selectedTaskId !== null &&
+          item.tasks.some((task) => task.id === selectedTaskId),
+        stageTitles: foreach.body.nodes.map((child) => child.title),
+        stageTitle: bodyNodeTitle(definition, node.id, item.stageNodeId),
+      },
+    });
+  });
+}
+
+function appendDefinitionGroup(
+  { nodes, edges }: MissionCanvas,
+  { selectedNodeKey, issues }: MissionCanvasInput,
+  node: MissionFlowNode,
+  foreach: MissionForeachConfig,
+) {
+  const size = groupSize(
+    foreach.body.nodes,
+    MISSION_BODY_NODE_WIDTH,
+    MISSION_BODY_NODE_HEIGHT,
+  );
+  nodes.push({
+    id: topKey(node.id),
+    type: "missionGroup",
+    position: node.position,
+    draggable: false,
+    selectable: true,
+    style: size,
+    data: {
+      kind: "group",
+      node,
+      itemCount: foreach.body.nodes.length,
+      runningCount: 0,
+      concurrency: foreach.concurrency,
+    },
+  });
+  for (const child of foreach.body.nodes) {
+    nodes.push({
+      id: bodyKey(node.id, child.id),
+      type: child.type,
+      parentId: topKey(node.id),
+      extent: "parent",
+      position: child.position,
       draggable: false,
       selectable: true,
       data: {
         kind: "definition",
-        node,
-        status,
-        unavailableReason: unavailableReasonFor(node, issues),
-        simulated: isSimulatedNode(node),
-        selected: selectedNodeKey === `node:${node.id}`,
-        hasFeedback,
+        node: child,
+        status: null,
+        unavailableReason: unavailableReasonFor(child, issues),
+        simulated: isSimulatedNode(child),
+        selected: selectedNodeKey === bodyKey(node.id, child.id),
+        hasFeedback: false,
       },
     });
   }
+  for (const edge of foreach.body.edges) edges.push(canvasEdge(edge, node.id));
+}
 
+function definitionNode(
+  { run, mode, issues, selectedNodeKey }: MissionCanvasInput,
+  node: MissionFlowNode,
+): MissionCanvasNode {
+  const status = mode === "run" && run ? runStatusForNode(run, node) : null;
+  const hasFeedback = run?.tasks.some((task) => task.nodeId === node.id && task.feedback.length > 0) ?? false;
+  return {
+    id: topKey(node.id),
+    type: node.type,
+    position: node.position,
+    draggable: false,
+    selectable: true,
+    data: {
+      kind: "definition",
+      node,
+      status,
+      unavailableReason: unavailableReasonFor(node, issues),
+      simulated: isSimulatedNode(node),
+      selected: selectedNodeKey === topKey(node.id),
+      hasFeedback,
+    },
+  };
+}
+
+export function buildMissionCanvas(input: MissionCanvasInput): MissionCanvas {
+  const { definition, mode, run } = input;
+  const canvas: MissionCanvas = { nodes: [], edges: [] };
+  const renderedTop = new Set(definition.nodes.map((node) => node.id));
+  for (const node of definition.nodes) {
+    if (node.type !== "foreach" || !node.foreach) {
+      canvas.nodes.push(definitionNode(input, node));
+    } else if (mode === "run" && run) {
+      appendRunGroup(canvas, input, run, node, node.foreach);
+    } else {
+      appendDefinitionGroup(canvas, input, node, node.foreach);
+    }
+  }
   for (const edge of definition.edges) {
     if (!renderedTop.has(edge.from) || !renderedTop.has(edge.to)) continue;
-    edges.push({
-      id: `edge:${edge.id}`,
-      source: `node:${edge.from}`,
-      target: `node:${edge.to}`,
-      label: edge.label,
-      animated: edge.kind === "feedback",
-      style: edge.kind === "recovery" || edge.kind === "feedback" ? { strokeDasharray: "5 5" } : undefined,
-    });
+    canvas.edges.push(canvasEdge(edge));
   }
-
-  return { nodes, edges };
+  return canvas;
 }

@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   setClipboardFilePaths: vi.fn(),
   pasteClipboardItems: vi.fn(),
   pasteItem: vi.fn(),
+  renameItem: vi.fn(),
+  readFile: vi.fn(),
   listDir: vi.fn(async () => []),
   gitTreeStatus: vi.fn(async () => ({ repositories: [], fileColors: {} })),
   gitRepositorySummaries: vi.fn(async () => []),
@@ -98,11 +100,13 @@ describe("file tree clipboard sync", () => {
     vi.clearAllMocks();
     mocks.clipboardFileSnapshot.mockResolvedValue({ paths: [], changeCount: null });
     mocks.clipboardChangeCount.mockResolvedValue(null);
+    mocks.renameItem.mockResolvedValue(undefined);
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "source", dataUrl: null, truncated: false });
     mocks.setClipboardFilePaths.mockResolvedValue(undefined);
     mocks.pasteClipboardItems.mockResolvedValue({ created: [], failed: [] });
     mocks.pasteItem.mockResolvedValue({ path: "/repo/notes.md", isDir: false });
     useFilesStore.setState({
-      root: "/repo",
+      root: "/repo", openFiles: [], fileStates: {}, dirtyPaths: {}, activeFilePath: null,
       // No cached listing: revealInTree's invalidateDir then has nothing to
       // re-read, keeping the assertions to the clipboard calls.
       children: {},
@@ -137,6 +141,62 @@ describe("file tree clipboard sync", () => {
       await flush();
     });
   }
+
+  async function renameFromMenu(from: string, name: string, dir = false) {
+    const hook = renderHook(() => useFileTreeOperations());
+    unmount = hook.unmount;
+    act(() => hook.result.current.openContextMenu(contextMenuEvent(), node(from, dir)));
+    act(() => hook.result.current.startRename());
+    await act(async () => {
+      hook.result.current.submitPrompt(name);
+      await flush();
+    });
+    return hook.result;
+  }
+
+  it.each([false, true])("blocks rename into an open target before IPC, including children (%s)", async (directory) => {
+    const path = directory ? "/repo/new/draft.txt" : "/repo/new";
+    await useFilesStore.getState().openFile(path);
+    useFilesStore.getState().setFileDirty(path, true);
+    const result = await renameFromMenu("/repo/old", "new", directory);
+    expect(mocks.renameItem).not.toHaveBeenCalled();
+    expect(result.current.notice).toBe("files.renameConflict");
+    expect(useFilesStore.getState().dirtyPaths).toEqual({ [path]: true });
+  });
+
+  it("reports a native rename conflict without remapping the source", async () => {
+    await useFilesStore.getState().openFile("/repo/a");
+    mocks.renameItem.mockRejectedValueOnce("RENAME_TARGET_EXISTS");
+    const result = await renameFromMenu("/repo/a", "b");
+    expect(mocks.renameItem).toHaveBeenCalledExactlyOnceWith("/repo/a", "/repo/b");
+    expect(result.current.notice).toBe("files.renameConflict");
+    expect(useFilesStore.getState().openFiles).toEqual(["/repo/a"]);
+    await useFilesStore.getState().openFile("/repo/b");
+    expect(useFilesStore.getState().openFiles).toEqual(["/repo/a", "/repo/b"]);
+  });
+
+  it("preserves the source tab when the rename target opens during IPC", async () => {
+    const transfer = deferred<void>();
+    mocks.renameItem.mockReturnValueOnce(transfer.promise);
+    const from = "/repo/note";
+    const to = "/repo/Note";
+    await useFilesStore.getState().openFile(from);
+    const source = useFilesStore.getState().fileStates[from];
+    useFilesStore.getState().setFileDirty(from, true);
+    await renameFromMenu(from, "Note");
+    expect(mocks.renameItem).toHaveBeenCalledExactlyOnceWith(from, to);
+    await act(async () => {
+      const open = useFilesStore.getState().openFile(to);
+      transfer.resolve();
+      await open;
+      await flush();
+    });
+    const state = useFilesStore.getState();
+    expect(state.openFiles).toEqual([to]);
+    expect(state.fileStates[to].editorId).toBe(source.editorId);
+    expect(state.dirtyPaths).toEqual({ [to]: true });
+    expect(mocks.readFile).toHaveBeenCalledTimes(1);
+  });
 
   it("Copy stages the item, puts the file on the OS clipboard and records the generation", async () => {
     mocks.clipboardChangeCount.mockResolvedValue(8);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ExternalLink from "lucide-react/dist/esm/icons/external-link";
 import {
@@ -29,50 +29,51 @@ import {
   type PromptViewState,
 } from "./BuiltInAgentSections";
 
-/**
- * Built-in agent catalog tab: summary (enabled count, source link,
- * revision), search / enabled-only / division filters, and card rows with
- * an enable switch, a prompt viewer, and copy-as-custom. The catalog is
- * read-only and bundled; enabled ids persist in app settings. Toggles
- * reload the catalog and revalidate useBotStore so the composer `#`
- * menu picks up the change.
- */
-export function BuiltInBotsPane({
-  onCopied,
-}: {
+interface CatalogProps {
   /** The copy landed: hand the new bot back so the caller can open it. */
   onCopied: (bot: BotConfig) => void;
-}) {
-  const { t, i18n } = useTranslation();
+}
+
+function useCatalog() {
+  const { i18n } = useTranslation();
   const [catalog, setCatalog] = useState<BuiltInAgentCatalogView | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [search, setSearch] = useState("");
-  const [enabledOnly, setEnabledOnly] = useState(false);
-  const [divisionId, setDivisionId] = useState<string | null>(null);
-
-  /** Per-agent toggle in flight; the switch stays disabled meanwhile. */
-  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
-  const [divisionPending, setDivisionPending] = useState(false);
-  const [copyingId, setCopyingId] = useState<string | null>(null);
-  const [promptView, setPromptView] = useState<PromptViewState | null>(null);
-
+  const request = useRef(0);
+  const mounted = useRef(false);
   const load = useCallback(async () => {
+    if (!mounted.current) return;
+    const token = ++request.current;
     try {
-      setCatalog(await ipc.listBuiltInAgents(currentCatalogLocale()));
+      const next = await ipc.listBuiltInAgents(currentCatalogLocale());
+      if (token !== request.current) return;
+      setCatalog(next);
       setError(null);
-    } catch (e) {
-      setError(errorText(e));
+    } catch (error) {
+      if (token === request.current) setError(errorText(error));
     } finally {
-      setLoading(false);
+      if (token === request.current) setLoading(false);
     }
   }, []);
 
-  // Catalog strings are localized: reload when the UI language changes.
+  // A response for the previous locale must not replace the current one.
   useEffect(() => {
+    mounted.current = true;
     void load();
+    return () => {
+      mounted.current = false;
+      request.current++;
+    };
   }, [load, i18n.language]);
+
+  return { catalog, loading, error, setError, load };
+}
+
+function useFilters(catalog: BuiltInAgentCatalogView | null) {
+  const [search, setSearch] = useState("");
+  const [enabledOnly, setEnabledOnly] = useState(false);
+  const [divisionId, setDivisionId] = useState<string | null>(null);
 
   const divisionById = useMemo(() => {
     const map = new Map<string, BuiltInAgentDivisionView>();
@@ -102,6 +103,20 @@ export function BuiltInBotsPane({
     });
   }, [catalog, search, enabledOnly, divisionId, divisionById]);
 
+  return {
+    search, setSearch, enabledOnly, setEnabledOnly, divisionId, setDivisionId,
+    divisionById, enabledCount, visibleAgents,
+  };
+}
+
+type Catalog = ReturnType<typeof useCatalog>;
+type Filters = ReturnType<typeof useFilters>;
+
+function useCatalogToggles({ load, setError }: Catalog, divisionId: string | null) {
+  /** Per-agent toggle in flight; the switch stays disabled meanwhile. */
+  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const [divisionPending, setDivisionPending] = useState(false);
+
   /** Every mutation funnel: apply, reload the catalog, and revalidate the
    *  composer-facing store. */
   const mutate = useCallback(
@@ -114,7 +129,7 @@ export function BuiltInBotsPane({
         setError(errorText(e));
       }
     },
-    [load],
+    [load, setError],
   );
 
   const toggleAgent = useCallback(
@@ -142,74 +157,71 @@ export function BuiltInBotsPane({
     [divisionId, mutate],
   );
 
+  return { pending, divisionPending, toggleAgent, toggleDivision };
+}
+
+type Toggles = ReturnType<typeof useCatalogToggles>;
+
+function useAgentPrompts({ onCopied }: CatalogProps, setError: Catalog["setError"]) {
+  const [copyingId, setCopyingId] = useState<string | null>(null);
+  const [promptView, setPromptView] = useState<PromptViewState | null>(null);
+
+  const copy = useRef(0);
+  useEffect(() => () => { copy.current++; }, []);
+
   const viewPrompt = useCallback((agent: BuiltInAgentView) => {
-    setPromptView({ agent, prompt: null, error: null });
-    ipc
-      .getBuiltInAgentPrompt(agent.id)
-      .then((prompt) => setPromptView({ agent, prompt, error: null }))
-      .catch((e: unknown) =>
-        setPromptView({ agent, prompt: null, error: errorText(e) }),
-      );
+    const request = { agent, prompt: null, error: null };
+    setPromptView(request);
+    ipc.getBuiltInAgentPrompt(agent.id).then(
+      (prompt) => setPromptView((current) => current === request ? { ...request, prompt } : current),
+      (error) => setPromptView((current) => current === request ? { ...request, error: errorText(error) } : current),
+    );
   }, []);
 
-  const copyAsCustom = useCallback(
-    (agent: BuiltInAgentView) => {
-      setCopyingId(agent.id);
-      ipc
-        .getBuiltInAgentPrompt(agent.id)
-        .then(({ prompt }) =>
-          useBotStore.getState().create({
-            name: agent.name,
-            // The catalog description is the bot's one-line intro; the prompt
-            // becomes its 人格 (same mapping the v1 migration uses).
-            description: agent.description,
-            avatar: agent.icon
-              ? { type: "emoji" as const, value: agent.icon }
-              : undefined,
-            soul: prompt,
-            source: "builtin" as const,
-            builtinId: agent.id,
-          }),
-        )
-        .then((bot) => {
-          setPromptView(null);
-          onCopied(bot);
-        })
-        .catch((e: unknown) => setError(errorText(e)))
-        .finally(() => setCopyingId(null));
-    },
-    [onCopied],
-  );
+  const copyAsCustom = async (agent: BuiltInAgentView) => {
+    if (copyingId) return;
+    const token = ++copy.current;
+    setCopyingId(agent.id);
+    try {
+      const { prompt } = await ipc.getBuiltInAgentPrompt(agent.id);
+      if (token !== copy.current) return;
+      const bot = await useBotStore.getState().create({
+        name: agent.name,
+        // The catalog description is the bot's one-line intro; the prompt
+        // becomes its 人格 (same mapping the v1 migration uses).
+        description: agent.description,
+        avatar: agent.icon
+          ? { type: "emoji" as const, value: agent.icon }
+          : undefined,
+        soul: prompt,
+        source: "builtin" as const,
+        builtinId: agent.id,
+      });
+      if (token !== copy.current) return;
+      setPromptView(null);
+      onCopied(bot);
+    } catch (e) {
+      if (token === copy.current) setError(errorText(e));
+    } finally {
+      if (token === copy.current) setCopyingId(null);
+    }
+  };
 
-  if (loading) {
-    return (
-      <p className="text-body-regular text-text-tertiary">{t("common.loading")}</p>
-    );
-  }
-  if (!catalog) {
-    return (
-      <EmptyState className="flex-col gap-2 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
-        <p role="alert" className="text-body-regular text-text-error-primary">
-          {t("settings.agentBuiltInLoadFailed")}
-          {error ? `: ${error}` : ""}
-        </p>
-        <Button size="small" variant="secondary" onClick={() => void load()}>
-          {t("settings.agentBuiltInRetry")}
-        </Button>
-      </EmptyState>
-    );
-  }
+  return { promptView, setPromptView, copyingId, viewPrompt, copyAsCustom };
+}
 
+function CatalogToolbar({ catalog, filters, toggles }: {
+  catalog: BuiltInAgentCatalogView;
+  filters: Filters;
+  toggles: Toggles;
+}) {
+  const { t } = useTranslation();
+  const { search, setSearch, enabledOnly, setEnabledOnly, divisionId, setDivisionId, enabledCount } = filters;
+  const { pending, divisionPending, toggleDivision } = toggles;
   const { provider } = catalog;
 
   return (
-    <div className="flex w-full flex-col gap-2">
-      {error && (
-        <p role="alert" className="text-body-regular text-text-error-primary">
-          {t("common.error")}: {error}
-        </p>
-      )}
-
+    <>
       <SettingsSectionLabel>
         {t("settings.agentBuiltInSummary", {
           enabled: enabledCount,
@@ -254,10 +266,60 @@ export function BuiltInBotsPane({
         selectedId={divisionId}
         enabledCount={enabledCount}
         totalCount={catalog.agents.length}
-        divisionPending={divisionPending}
+        divisionPending={divisionPending || pending.size > 0}
         onSelect={setDivisionId}
         onToggleDivision={toggleDivision}
       />
+    </>
+  );
+}
+
+/**
+ * Built-in agent catalog tab: summary (enabled count, source link,
+ * revision), search / enabled-only / division filters, and card rows with
+ * an enable switch, a prompt viewer, and copy-as-custom. The catalog is
+ * read-only and bundled; enabled ids persist in app settings. Toggles
+ * reload the catalog and revalidate useBotStore so the composer `#`
+ * menu picks up the change.
+ */
+export function BuiltInBotsPane(props: CatalogProps) {
+  const { t } = useTranslation();
+  const state = useCatalog();
+  const { catalog, loading, error, setError, load } = state;
+  const filters = useFilters(catalog);
+  const { divisionById, visibleAgents } = filters;
+  const toggles = useCatalogToggles(state, filters.divisionId);
+  const { pending, divisionPending, toggleAgent } = toggles;
+  const { promptView, setPromptView, copyingId, viewPrompt, copyAsCustom } = useAgentPrompts(props, setError);
+
+  if (loading) {
+    return (
+      <p className="text-body-regular text-text-tertiary">{t("common.loading")}</p>
+    );
+  }
+  if (!catalog) {
+    return (
+      <EmptyState className="flex-col gap-2 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
+        <p role="alert" className="text-body-regular text-text-error-primary">
+          {t("settings.agentBuiltInLoadFailed")}
+          {error ? `: ${error}` : ""}
+        </p>
+        <Button size="small" variant="secondary" onClick={() => void load()}>
+          {t("settings.agentBuiltInRetry")}
+        </Button>
+      </EmptyState>
+    );
+  }
+
+  return (
+    <div className="flex w-full flex-col gap-2">
+      {error && (
+        <p role="alert" className="text-body-regular text-text-error-primary">
+          {t("common.error")}: {error}
+        </p>
+      )}
+
+      <CatalogToolbar catalog={catalog} filters={filters} toggles={toggles} />
 
       {visibleAgents.length === 0 ? (
         <EmptyState className="flex-col gap-1 rounded-2xl border border-dashed border-border-button-default px-4 py-8">
@@ -272,8 +334,8 @@ export function BuiltInBotsPane({
               key={agent.id}
               agent={agent}
               division={divisionById.get(agent.divisionId)}
-              pending={pending.has(agent.id)}
-              copying={copyingId === agent.id}
+              pending={divisionPending || pending.has(agent.id)}
+              copying={copyingId !== null}
               onViewPrompt={viewPrompt}
               onCopy={copyAsCustom}
               onToggle={toggleAgent}
@@ -285,7 +347,7 @@ export function BuiltInBotsPane({
       {promptView && (
         <PromptPreviewModal
           state={promptView}
-          copying={copyingId === promptView.agent.id}
+          copying={copyingId !== null}
           onClose={() => setPromptView(null)}
           onCopy={copyAsCustom}
         />

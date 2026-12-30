@@ -16,7 +16,24 @@ it("localizes provider migration conflicts from native and web errors", async ()
 
 it("preserves unknown and malformed errors", () => {
   expect(errorText("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid")).toBe("CCGUI_PROVIDER_MIGRATION_CONFLICT:invalid");
+  const malformed = 'CCGUI_CODEX_PROVIDER_CONFLICT:{"modelProvider":"new"}';
+  expect(errorText(malformed)).toBe(malformed);
   expect(errorText(new Error("disk full"))).toBe("disk full");
+});
+
+it.each(["zh", "en", "ko"])("localizes Codex provider changes for plan decisions in %s", async language => {
+  await i18n.changeLanguage(language);
+  const message = "CCGUI_CODEX_PROVIDER_CONFLICT:" + JSON.stringify({
+    requiredProvider: "custom", modelProvider: "relay", providerId: "channel-12",
+  });
+  const localized = errorText(new Error(message));
+  expect(localized).toContain("custom");
+  expect(localized).toContain("relay");
+  expect(localized).not.toContain("channel-12");
+  expect(errorText("CCGUI_CODEX_PROVIDER_MISSING:custom")).not.toContain("CCGUI_CODEX");
+  expect(errorText("CCGUI_CODEX_PROVIDER_CHECK_FAILED")).not.toContain("CCGUI_CODEX");
+  expect(errorText("CCGUI_CODEX_CHANNEL_CHANGED")).not.toContain("CCGUI_CODEX");
+  expect(errorText("CCGUI_CODEX_FORK_SOURCE_CHANGED")).not.toContain("CCGUI_CODEX");
 });
 
 it("distinguishes git ownership failures from a missing repository", async () => {
@@ -75,4 +92,12 @@ it.each([
   const partial = errorText(new Error("CCGUI_CODEX_TITLE_INDEX_FAILED: database locked"));
   expect(partial).toContain(saved);
   expect(partial).toContain("database locked");
+});
+
+it.each(["zh", "en", "ko"])("localizes unsafe discard and partial Git commit errors in %s", async language => {
+  await i18n.changeLanguage(language);
+  expect(errorText("GIT_DISCARD_UNSAFE")).toBe(i18n.t("git.discardUnsafe"));
+  const message = errorText(new Error("GIT_COMMIT_INDEX_FAILED:123abc (access denied)"));
+  expect(message).not.toContain("GIT_COMMIT_INDEX_FAILED");
+  expect(message).toContain("123abc (access denied)");
 });

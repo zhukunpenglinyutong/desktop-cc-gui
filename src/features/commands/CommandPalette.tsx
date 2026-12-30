@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import Search from "lucide-react/dist/esm/icons/search";
 import { cx } from "@/utils/cx";
@@ -7,6 +7,7 @@ import type { CommandDef } from "@ccgui/plugin-sdk";
 // Side-effect import: registers the builtin commands into commandRegistry.
 import "./builtins";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
+import { useImeComposition } from "@/hooks/use-ime-composition";
 import { isModalDialogOpen, hideModalDialog, showModalDialog } from "@/lib/engine-compat";
 
 /**
@@ -27,15 +28,41 @@ interface CommandMatch {
   keywords: string[];
 }
 
-export function CommandPalette() {
-  const { t, i18n } = useTranslation();
+function useCommandMatches(query: string) {
+  const { i18n } = useTranslation();
   const commands = useRegistry(commandRegistry);
+  return useMemo<CommandMatch[]>(() => {
+    const resolved = commands.map((def) => ({
+      def,
+      title: def.title(),
+      keywords: def.keywords?.() ?? [],
+    }));
+    const q = query.trim().toLowerCase();
+    if (!q) return resolved;
+    return resolved.filter(
+      ({ title, keywords }) =>
+        title.toLowerCase().includes(q) ||
+        keywords.some((keyword) => keyword.toLowerCase().includes(q)),
+    );
+    // Titles/keywords are i18n thunks — re-resolve on language flips.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commands, query, i18n.language]);
+}
+
+function usePaletteDialog() {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
-  const listRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const { ownsKey, inputProps, reset: resetComposition } = useImeComposition();
+  const imeEscape = useRef(false);
+  const releaseTimer = useRef<number>();
+  const clearImeEscape = useCallback(() => {
+    window.clearTimeout(releaseTimer.current);
+    releaseTimer.current = undefined;
+    imeEscape.current = false;
+  }, []);
 
   // Palette toggle key lives in the shortcut runtime (default ⌘K,
   // configurable in Settings → Shortcuts).
@@ -60,38 +87,11 @@ export function CommandPalette() {
     setQuery("");
     setActiveIndex(0);
     inputRef.current?.focus();
-  }, [open]);
-
-  const matches = useMemo<CommandMatch[]>(() => {
-    const resolved = commands.map((def) => ({
-      def,
-      title: def.title(),
-      keywords: def.keywords?.() ?? [],
-    }));
-    const q = query.trim().toLowerCase();
-    if (!q) return resolved;
-    return resolved.filter(
-      ({ title, keywords }) =>
-        title.toLowerCase().includes(q) ||
-        keywords.some((keyword) => keyword.toLowerCase().includes(q)),
-    );
-    // Titles/keywords are i18n thunks — re-resolve on language flips.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [commands, query, i18n.language]);
-
-  // The filtered list can shrink under the cursor; clamp the active row.
-  const active = Math.min(activeIndex, Math.max(0, matches.length - 1));
-
-  const runCommand = (def: CommandDef) => {
-    try {
-      def.run();
-    } catch (error) {
-      // A broken command must never take the palette down with it.
-      console.error(`[commands] "${def.id}" failed`, error);
-      return;
-    }
-    setOpen(false);
-  };
+    return () => {
+      resetComposition();
+      clearImeEscape();
+    };
+  }, [open, resetComposition, clearImeEscape]);
 
   // Backdrop press-to-close: with showModal() the dialog element itself is
   // the full-screen overlay, so a press whose target is the dialog (not its
@@ -106,30 +106,78 @@ export function CommandPalette() {
     return () => window.removeEventListener("pointerdown", onPointerDown);
   }, [open]);
 
+  const handleKeyUp = () => {
+    // WebKit may queue cancel behind keyup. A new keydown always wins immediately.
+    if (imeEscape.current && releaseTimer.current === undefined) {
+      releaseTimer.current = window.setTimeout(clearImeEscape, 0);
+    }
+  };
+
+  return {
+    open, setOpen, query, setQuery, activeIndex, setActiveIndex,
+    dialogRef, inputRef, inputProps, ownsKey, imeEscape, clearImeEscape, handleKeyUp,
+  };
+}
+
+function usePaletteNavigation(
+  { open, setOpen, activeIndex, setActiveIndex, ownsKey, imeEscape, clearImeEscape }: ReturnType<typeof usePaletteDialog>,
+  matches: CommandMatch[],
+) {
+  const listRef = useRef<HTMLDivElement>(null);
+  // The filtered list can shrink under the cursor; clamp the active row.
+  const active = Math.min(activeIndex, Math.max(0, matches.length - 1));
+
+  // Several confirmations may reach the window before React closes the
+  // dialog. Mouse and keyboard share a single execution per opening.
+  const executed = useRef(false);
+  useEffect(() => {
+    if (open) executed.current = false;
+  }, [open]);
+
+  const runCommand = useCallback((def: CommandDef) => {
+    if (!open || executed.current) return;
+    executed.current = true;
+    try {
+      def.run();
+    } catch (error) {
+      executed.current = false;
+      // A broken command must never take the palette down with it.
+      console.error(`[commands] "${def.id}" failed`, error);
+      return;
+    }
+    setOpen(false);
+  }, [open, setOpen]);
+
   // Keyboard navigation lives on window too: Esc/↑/↓/Enter work regardless
   // of which element inside the palette currently holds focus.
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      // The browser can request native dialog dismissal after this keydown,
+      // even if compositionend has already fired. Leave the key itself to the IME.
+      if (imeEscape.current) clearImeEscape();
+      if (ownsKey(e)) {
+        imeEscape.current = e.key === "Escape" || e.code === "Escape";
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         setOpen(false);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIndex((i) => Math.min(i + 1, matches.length - 1));
+        setActiveIndex((i) => Math.min(i + 1, Math.max(0, matches.length - 1)));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setActiveIndex((i) => Math.max(i - 1, 0));
       } else if (e.key === "Enter") {
         e.preventDefault();
-        const match = matches[Math.min(activeIndex, Math.max(0, matches.length - 1))];
+        const match = matches[active];
         if (match) runCommand(match.def);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, matches, activeIndex]);
+  }, [open, matches, active, ownsKey, clearImeEscape, imeEscape, runCommand, setOpen, setActiveIndex]);
 
   // Keep the keyboard-highlighted row visible while arrowing through a
   // scrolled list.
@@ -137,6 +185,19 @@ export function CommandPalette() {
     if (!open) return;
     listRef.current?.children[active]?.scrollIntoView?.({ block: "nearest" });
   }, [open, active]);
+
+  return { listRef, active, runCommand };
+}
+
+export function CommandPalette() {
+  const { t } = useTranslation();
+  const dialog = usePaletteDialog();
+  const {
+    open, setOpen, query, setQuery, setActiveIndex, dialogRef, inputRef,
+    inputProps, imeEscape, clearImeEscape, handleKeyUp,
+  } = dialog;
+  const matches = useCommandMatches(query);
+  const { listRef, active, runCommand } = usePaletteNavigation(dialog, matches);
 
   return (
     <dialog
@@ -146,13 +207,23 @@ export function CommandPalette() {
         "fixed inset-0 z-110 m-0 h-full max-h-none w-full max-w-none items-start justify-center bg-overlay-backdrop px-4 pt-[15vh]",
         open ? "flex" : "hidden",
       )}
-      onCancel={() => setOpen(false)}
+      onKeyUp={handleKeyUp}
+      onBlur={clearImeEscape}
+      onCancel={(event) => {
+        if (imeEscape.current && event.cancelable) {
+          clearImeEscape();
+          event.preventDefault();
+          return;
+        }
+        setOpen(false);
+      }}
     >
       <div className="w-[560px] max-w-full overflow-hidden rounded-2xl border border-border-button-default bg-background-primary-default shadow-dropdown">
         <div className="flex items-center gap-2 border-b border-separator-border px-3">
           <Search className="size-4 shrink-0 text-foreground-icon-tertiary" aria-hidden />
           <input
             ref={inputRef}
+            {...inputProps}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);

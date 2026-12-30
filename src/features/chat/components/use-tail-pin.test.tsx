@@ -70,6 +70,15 @@ describe("tail pin paint ordering", () => {
     expect(top).toBe(772);
   });
 
+  it("pins a cold mount into an already running turn without changing follow intent", () => {
+    following = false;
+    act(() => root.render(createElement(Probe, { count: 3 })));
+    expect(top).toBe(600);
+    height = 1600;
+    act(() => resize());
+    expect(top).toBe(600);
+  });
+
   it("leaves history untouched while paused and disconnects on unmount", () => {
     act(() => root.render(createElement(Probe, { count: 1 })));
     following = false;

@@ -619,8 +619,11 @@ impl MultishellScanner {
                         state.conclusion = Some(LinkScan::Complete);
                     } else {
                         // The part not read may be where these came from.
-                        let read: HashSet<OsString> =
-                            state.found.iter().map(|found| path_key(&found.dir)).collect();
+                        let read: HashSet<OsString> = state
+                            .found
+                            .iter()
+                            .map(|found| path_key(&found.dir))
+                            .collect();
                         let unread = previous
                             .into_iter()
                             .filter(|found| !read.contains(&path_key(&found.dir)));
@@ -845,19 +848,13 @@ mod tests {
         link_many(&root, "a", 1, &first);
         link_many(&root, "b", 1, &second);
         let scanner = quiet_scanner(root.clone());
-        assert_eq!(
-            scanner.dirs(STALE),
-            vec![first.clone(), second.clone()]
-        );
+        assert_eq!(scanner.dirs(STALE), vec![first.clone(), second.clone()]);
 
         // `fnm use` replaces the link under the same name.
         std::thread::sleep(Duration::from_millis(20));
         unlink(&root.join("a1"));
         link_many(&root, "a", 1, &third);
-        assert_eq!(
-            scanner.dirs(STALE),
-            vec![second.clone(), third.clone()]
-        );
+        assert_eq!(scanner.dirs(STALE), vec![second.clone(), third.clone()]);
 
         unlink(&root.join("b1"));
         assert_eq!(scanner.dirs(STALE), vec![third]);
@@ -884,10 +881,7 @@ mod tests {
         let root = temp.dir("multishells");
         let plain = temp.dir("multishells/copied-install");
         std::fs::write(root.join("notes.txt"), "x").unwrap();
-        assert_eq!(
-            quiet_scanner(root).dirs(FRESH),
-            vec![plain]
-        );
+        assert_eq!(quiet_scanner(root).dirs(FRESH), vec![plain]);
     }
 
     #[test]
@@ -921,10 +915,14 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&calls);
         let sender = Mutex::new(sender);
-        let scanner = MultishellScanner::new(root.clone(), |_| None, move |change| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            sender.lock().unwrap().send(change.dirs.clone()).unwrap();
-        });
+        let scanner = MultishellScanner::new(
+            root.clone(),
+            |_| None,
+            move |change| {
+                counted.fetch_add(1, Ordering::SeqCst);
+                sender.lock().unwrap().send(change.dirs.clone()).unwrap();
+            },
+        );
         scanner.dirs(STALE);
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -1068,7 +1066,11 @@ mod tests {
         scanner.lock().record_failure();
         scanner.lock().failures = 9;
         let known = scanner.complete_dirs(STALE, None).unwrap();
-        assert_eq!(known.scan, LinkScan::Failed, "long backoff is not waited out");
+        assert_eq!(
+            known.scan,
+            LinkScan::Failed,
+            "long backoff is not waited out"
+        );
         assert_eq!(known.dirs.len(), 2);
     }
 
@@ -1101,9 +1103,13 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let sender = Mutex::new(sender);
         let paused = testing::PausedScan::new(&root);
-        let scanner = MultishellScanner::new(root, |_| None, move |change| {
-            sender.lock().unwrap().send(change.conclusion).unwrap();
-        });
+        let scanner = MultishellScanner::new(
+            root,
+            |_| None,
+            move |change| {
+                sender.lock().unwrap().send(change.conclusion).unwrap();
+            },
+        );
         assert_eq!(scanner.known_dirs(FRESH).scan, LinkScan::Running);
         assert!(scanner.report_running());
         drop(paused);
@@ -1131,8 +1137,11 @@ mod tests {
     #[test]
     fn an_npm_dir_is_shared_and_ends_with_its_install() {
         let temp = TempDir::new();
-        let (root, install, global) =
-            (temp.dir("multishells"), temp.dir("node"), temp.dir("npm-global"));
+        let (root, install, global) = (
+            temp.dir("multishells"),
+            temp.dir("node"),
+            temp.dir("npm-global"),
+        );
         link_many(&root, "a", 1, &install);
         let asked = Arc::new(AtomicUsize::new(0));
         let (counted, answer) = (Arc::clone(&asked), global.clone());

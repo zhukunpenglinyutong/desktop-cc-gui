@@ -18,7 +18,7 @@ vi.mock("@/features/terminal/sessions", () => ({
 
 import type { CliVersionStatus } from "@/lib/ipc";
 import type { EngineId } from "./providers";
-import { useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
+import { refreshCodexPath, useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
 
 // React 18's act() requires this flag to be set by the test environment.
 declare global {
@@ -83,8 +83,8 @@ describe("useCliVersionStatus session store", () => {
   }
 
   it("dedupes concurrent consumers into one probe", async () => {
-    // Never settles: any second probe would also be observable here.
-    mocks.cliVersionStatus.mockReturnValue(Promise.withResolvers<CliVersionStatus>().promise);
+    const pending = Promise.withResolvers<CliVersionStatus>();
+    mocks.cliVersionStatus.mockReturnValue(pending.promise);
     const twoConsumers = createRoot(container);
     root = twoConsumers;
     await act(async () => {
@@ -98,6 +98,20 @@ describe("useCliVersionStatus session store", () => {
     expect(mocks.cliVersionStatus).toHaveBeenCalledTimes(1);
     expect(mocks.cliVersionStatus).toHaveBeenCalledWith("codex");
     expect(latest.loading).toBe(true);
+    await act(async () => pending.resolve(versionStatus("codex")));
+  });
+
+  it("a late result from an old install cannot replace the new Codex executable", async () => {
+    const old = Promise.withResolvers<CliVersionStatus>();
+    const next = versionStatus("codex", { executablePath: "/new/codex.exe" });
+    mocks.cliVersionStatus.mockReturnValueOnce(old.promise).mockResolvedValueOnce(next);
+    await render("codex");
+    await act(async () => refreshCodexPath());
+    expect(mocks.cliVersionStatus).toHaveBeenLastCalledWith("codex", true);
+    expect(latest.status).toBe(next);
+    await act(async () => old.resolve(versionStatus("codex", { executablePath: "/old/codex.exe" })));
+    expect(latest.status).toBe(next);
+    expect(latest.loading).toBe(false);
   });
 
   it("repaints the cached status instantly on remount, soft-refreshing behind it", async () => {
