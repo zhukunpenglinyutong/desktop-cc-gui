@@ -1,5 +1,5 @@
 //! Managed-CLI lifecycle behind the CLI 管理 settings header: local version
-//! probe (`<bin> --version`), npm registry latest probe, and one-click
+//! probe (`<bin> --version`), source-specific release lookup, and one-click
 //! install/update. Generalizes the retired dsh-only dsh_cli_version /
 //! dsh_cli_update pair to every engine.
 //!
@@ -11,10 +11,12 @@
 //! — never on a timer: `npm view` is a network call and every probe spawns
 //! processes, so polling would keep the machine awake for nothing.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::terminal::InstallTab;
+use semver::Version;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tokio::process::Command;
@@ -105,6 +107,7 @@ const CHANGED: &str = "CLI_PLAN_CHANGED";
 const VERIFY_FAILED: &str = "CLI_VERIFY_FAILED";
 const PATH_MISMATCH: &str = "CLI_PATH_MISMATCH";
 const VERSION_MISMATCH: &str = "CLI_VERSION_MISMATCH";
+const NATIVE_UNAVAILABLE: &str = "CLI_NATIVE_VERSION_UNAVAILABLE";
 
 fn platform_name() -> &'static str {
     std::env::consts::OS
@@ -311,12 +314,12 @@ async fn selection(engine: &str, refresh_paths: bool) -> Result<Selection, Strin
         // engine_bin returns the bare command name when resolution misses.
         let path = Path::new(&bin).is_absolute().then_some(bin);
         let source = source(&engine, path.as_deref());
-        let npm = if source == Source::None {
-            None
-        } else {
+        let npm = if matches!(source, Source::Npm(_)) {
             resolve::find_cli_binary("npm", None)
                 .filter(|p| p.is_absolute())
                 .and_then(|p| p.into_os_string().into_string().ok())
+        } else {
+            None
         };
         Ok(Selection { path, source, npm })
     })
@@ -330,11 +333,37 @@ pub(crate) struct CliProbe {
     error: Option<&'static str>,
 }
 
-/// `<bin> --version`: first non-empty stdout line, 10s cap. A spawn failure
-/// means not installed; a successful run with no version line still counts
-/// as installed (we just have nothing to display).
+/// Resolve wrappers and the PATH used by engine launches off the async
+/// executor. Even an absolute script can need a separately installed runtime.
+async fn cli_command(bin: &str) -> Result<Command, String> {
+    let bin = bin.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut command = command_for_binary(&bin);
+        command.env("PATH", resolve::cli_search_path());
+        command
+    })
+    .await
+    .map_err(|_| VERIFY_FAILED.into())
+}
+
+/// Allow a single line terminator from a CLI, never a second value or notice.
+fn single_line(text: &str) -> Option<&str> {
+    let line = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text);
+    (!line.is_empty() && !line.contains(['\r', '\n'])).then_some(line)
+}
+
+/// A launched CLI with ambiguous output still counts as installed.
 pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
-    let mut command = command_for_binary(bin);
+    let Ok(mut command) = cli_command(bin).await else {
+        return CliProbe {
+            installed: false,
+            version: None,
+            error: Some("launchFailed"),
+        };
+    };
     command.arg("--version");
     let output = match run_capture(&mut command, CLI_VERSION_TIMEOUT).await {
         Ok(output) => output,
@@ -348,12 +377,7 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
             };
         }
     };
-    let version = output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(str::to_string);
+    let version = single_line(&output.stdout).map(str::to_owned);
     let failed =
         output.timed_out || !output.status.is_some_and(|s| s.success()) || version.is_none();
     CliProbe {
@@ -364,8 +388,8 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
 }
 
 /// Do not let a workspace's .npmrc select the registry or install prefix.
-fn npm_command(npm: &str) -> Result<Command, String> {
-    let mut command = command_for_binary(npm);
+async fn npm_command(npm: &str) -> Result<Command, String> {
+    let mut command = cli_command(npm).await?;
     command.current_dir(dirs::home_dir().ok_or(VERIFY_FAILED)?);
     Ok(command)
 }
@@ -373,21 +397,141 @@ fn npm_command(npm: &str) -> Result<Command, String> {
 /// Only a successful, single-valued npm response is authoritative. In
 /// particular a warning or an error with digits is not a version.
 async fn npm_value(npm: &str, args: &[&str]) -> Option<String> {
-    let mut command = npm_command(npm).ok()?;
+    let mut command = npm_command(npm).await.ok()?;
     command.args(args);
     let output = run_capture(&mut command, NPM_VIEW_TIMEOUT).await.ok()?;
-    let value = output.stdout.trim();
-    (!output.timed_out
-        && output.status.is_some_and(|s| s.success())
-        && !value.is_empty()
-        && !value.contains(['\r', '\n']))
-    .then(|| value.to_owned())
+    if output.timed_out || !output.status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    single_line(&output.stdout).map(str::to_owned)
 }
 
-async fn latest_version(engine: &str, npm: Option<&str>) -> Option<String> {
-    let version = npm_value(npm?, &["view", npm_package(engine)?, "version"]).await?;
-    registry_version(&version)?;
-    Some(version)
+// These are the official native installers' latest release channels. Read
+// only data at fixed origins, never an installer body or a URL from a manifest.
+const CLAUDE_RELEASES: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
+const CODEX_LATEST: &str = "https://api.github.com/repos/openai/codex/releases/latest";
+const METADATA_LIMIT: usize = 1024 * 1024;
+
+async fn read_metadata(url: String) -> Option<Vec<u8>> {
+    // An explicit installer override does not follow releases/latest.
+    if url == CODEX_LATEST
+        && std::env::var_os("CODEX_RELEASE").is_some_and(|s| !s.is_empty() && s != "latest")
+    {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .user_agent(concat!("ccgui/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let mut response = client.get(url).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|n| n > METADATA_LIMIT as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > METADATA_LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+fn native_artifact(engine: &str) -> Option<String> {
+    use std::env::consts::{ARCH, OS};
+    let arch = match ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        _ => return None,
+    };
+    match (engine, OS) {
+        ("claude", "windows") => Some(format!("win32-{arch}")),
+        ("claude", "macos") => Some(format!("darwin-{arch}")),
+        ("claude", "linux") if cfg!(target_env = "musl") => Some(format!("linux-{arch}-musl")),
+        ("claude", "linux") => Some(format!("linux-{arch}")),
+        // Both official installers select the standalone package, including
+        // its runtime companions, for the platform's vendor target.
+        ("codex", "windows") => Some(format!("codex-package-{ARCH}-pc-windows-msvc.tar.gz")),
+        ("codex", "macos") => Some(format!("codex-package-{ARCH}-apple-darwin.tar.gz")),
+        ("codex", "linux") => Some(format!("codex-package-{ARCH}-unknown-linux-musl.tar.gz")),
+        _ => None,
+    }
+}
+
+async fn native_version<F: Future<Output = Option<Vec<u8>>>>(
+    engine: &str,
+    read: impl Fn(String) -> F,
+) -> Option<String> {
+    let artifact = native_artifact(engine)?;
+    match engine {
+        "claude" => {
+            let latest = read(format!("{CLAUDE_RELEASES}/latest")).await?;
+            let version = single_line(std::str::from_utf8(&latest).ok()?)?;
+            if !registry_version(version)?.pre.is_empty() {
+                return None;
+            }
+            let manifest = read(format!("{CLAUDE_RELEASES}/{version}/manifest.json")).await?;
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
+            let file = &manifest["platforms"][&artifact];
+            let checksum = file["checksum"].as_str()?;
+            (manifest["version"] == version
+                && file["binary"] == format!("claude{}", std::env::consts::EXE_SUFFIX)
+                && file["size"].as_u64()? > 0
+                && checksum.len() == 64
+                && checksum.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| version.to_owned())
+        }
+        "codex" => {
+            let release = read(CODEX_LATEST.to_owned()).await?;
+            let release: serde_json::Value = serde_json::from_slice(&release).ok()?;
+            let tag = release["tag_name"].as_str()?;
+            let version = tag.strip_prefix("rust-v")?;
+            if release["draft"] != false
+                || release["prerelease"] != false
+                || !registry_version(version)?.pre.is_empty()
+            {
+                return None;
+            }
+            let url = format!("https://github.com/openai/codex/releases/download/{tag}/{artifact}");
+            release["assets"]
+                .as_array()?
+                .iter()
+                .any(|asset| {
+                    asset["name"] == artifact
+                        && asset["browser_download_url"] == url
+                        && asset["size"].as_u64().is_some_and(|n| n > 0)
+                })
+                .then(|| version.to_owned())
+        }
+        _ => None,
+    }
+}
+
+async fn latest_version<F: Future<Output = Option<Vec<u8>>>>(
+    engine: &str,
+    selected: &Selection,
+    read: impl Fn(String) -> F,
+) -> Option<String> {
+    match selected.source {
+        Source::Npm(_) => {
+            let version = npm_value(
+                selected.npm.as_deref()?,
+                &["view", npm_package(engine)?, "version"],
+            )
+            .await?;
+            registry_version(&version)?;
+            Some(version)
+        }
+        Source::Native(_) => native_version(engine, read).await,
+        Source::Manual | Source::None => None,
+    }
 }
 
 fn checked_engine(engine: &str) -> Result<String, String> {
@@ -406,6 +550,14 @@ pub async fn cli_version_status(
 ) -> Result<CliVersionStatus, String> {
     let engine = checked_engine(&engine)?;
     let selected = selection(&engine, refresh_paths.unwrap_or(true)).await?;
+    Ok(status_for_selection(engine, selected, read_metadata).await)
+}
+
+async fn status_for_selection<F: Future<Output = Option<Vec<u8>>>>(
+    engine: String,
+    selected: Selection,
+    read: impl Fn(String) -> F,
+) -> CliVersionStatus {
     let bundled = engine == "codex"
         && selected
             .path
@@ -422,26 +574,28 @@ pub async fn cli_version_status(
                 },
             }
         },
-        latest_version(&engine, selected.npm.as_deref())
+        latest_version(&engine, &selected, read)
     );
     let mut probe_error = local.error;
     if selected.source.kind().is_some()
         && local
             .version
             .as_deref()
-            .is_some_and(|s| parse_version(s).is_none())
+            .is_some_and(|s| parse_version(&engine, s).is_none())
     {
         probe_error = Some("versionFailed");
     }
     let local_version = local.version.filter(|_| probe_error.is_none());
     let update_available = match (
-        local_version.as_deref().and_then(parse_version),
+        local_version
+            .as_deref()
+            .and_then(|s| parse_version(&engine, s)),
         latest.as_deref().and_then(registry_version),
     ) {
-        (Some(local), Some(target)) => local < target,
+        (Some(local), Some(target)) => local.cmp_precedence(&target).is_lt(),
         _ => false,
     };
-    Ok(CliVersionStatus {
+    CliVersionStatus {
         platform: platform_name(),
         update_kind: selected.source.kind(),
         executable_path: selected.path,
@@ -452,7 +606,7 @@ pub async fn cli_version_status(
         local_version,
         latest_version: latest,
         update_available,
-    })
+    }
 }
 
 /// Pin both the package and the global prefix. The npm executable on PATH
@@ -463,6 +617,7 @@ fn npm_install_argv(
     package: &str,
     target: &str,
 ) -> Result<Vec<String>, String> {
+    registry_version(target).ok_or(VERIFY_FAILED)?;
     let prefix_text = prefix.to_str().ok_or(MANUAL)?;
     if !resolve::valid_npm_prefix(prefix)
         || (cfg!(windows) && prefix_text.contains(['%', '!', '&', '^']))
@@ -489,15 +644,47 @@ pub async fn cli_update_plan(
     state: State<'_, AppState>,
 ) -> Result<CliUpdatePlan, String> {
     let engine = checked_engine(&engine)?;
-    build_plan(engine, &state).await
+    build_plan(engine, &state, None).await
 }
 
-async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, String> {
-    let Selection { path, source, npm } = selection(&engine, true).await?;
+async fn build_plan(
+    engine: String,
+    state: &AppState,
+    confirmed: Option<&ExpectedUpdate>,
+) -> Result<CliUpdatePlan, String> {
+    let selected = selection(&engine, true).await?;
+    if confirmed.is_some_and(|expected| {
+        expected.selected_path != selected.path
+            || selected.source.kind() != Some(expected.kind.as_str())
+    }) {
+        return Err(CHANGED.into());
+    }
+    let plan = plan_for_selection(engine, &selected, &state.opencode_server, read_metadata).await?;
+    if plan.can_run {
+        // Release and prefix queries may take seconds. Check ownership again
+        // after those awaits. Native identity never depends on finding npm.
+        let current = selection(&plan.engine, true).await?;
+        if current.path != selected.path
+            || current.source != selected.source
+            || (matches!(selected.source, Source::Npm(_)) && current.npm != selected.npm)
+        {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(plan)
+}
+
+async fn plan_for_selection<F: Future<Output = Option<Vec<u8>>>>(
+    engine: String,
+    selected: &Selection,
+    server: &crate::engine::opencode_server::OpencodeServerState,
+    read: impl Fn(String) -> F,
+) -> Result<CliUpdatePlan, String> {
+    let Selection { path, source, npm } = selected;
     let mut expected = ExpectedUpdate {
         action: if path.is_some() { "update" } else { "install" }.into(),
         kind: source.kind().unwrap_or("none").into(),
-        selected_path: path,
+        selected_path: path.clone(),
         target_version: None,
         will_stop_idle: false,
         command: Vec::new(),
@@ -506,51 +693,47 @@ async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, S
     let mut manual_command = String::new();
     let mut terminal_command = None;
     let mut destination = source.clone();
-    if matches!(destination, Source::Manual | Source::None) {
-        blockers.push(MANUAL.to_owned());
-    } else {
-        if engine == "opencode" {
-            expected.will_stop_idle = state.opencode_server.update_requires_stop(Path::new(
-                expected.selected_path.as_deref().unwrap_or("opencode"),
-            ))?;
-        }
-        let target = latest_version(&engine, npm.as_deref())
-            .await
-            .ok_or(VERIFY_FAILED)?;
-        expected.command = match &mut destination {
-            Source::Npm(prefix) => {
-                let npm = npm.as_deref().ok_or(VERIFY_FAILED)?;
-                if prefix.is_none() {
-                    *prefix = Some(PathBuf::from(
-                        npm_value(npm, &["prefix", "-g"])
-                            .await
-                            .ok_or(VERIFY_FAILED)?,
-                    ));
-                }
-                npm_install_argv(
-                    npm,
-                    prefix.as_deref().ok_or(VERIFY_FAILED)?,
-                    npm_package(&engine).ok_or(MANUAL)?,
-                    &target,
-                )?
+    match &mut destination {
+        Source::Npm(prefix) => {
+            if engine == "opencode" {
+                expected.will_stop_idle = server
+                    .update_requires_stop(Path::new(path.as_deref().unwrap_or("opencode")))?;
             }
-            Source::Native(_) => native_argv(&engine)?,
-            _ => return Err(MANUAL.into()),
-        };
-        // npm view/prefix may take seconds. Re-read the effective executable
-        // and ownership after those awaits, before retiring a service or
-        // writing to what may no longer be the user's selected prefix.
-        let current = selection(&engine, true).await?;
-        if current.path != expected.selected_path || current.source != source || current.npm != npm
-        {
-            return Err(CHANGED.into());
+            let target = latest_version(&engine, selected, read)
+                .await
+                .ok_or(VERIFY_FAILED)?;
+            let npm = npm.as_deref().ok_or(VERIFY_FAILED)?;
+            if prefix.is_none() {
+                *prefix = Some(PathBuf::from(
+                    npm_value(npm, &["prefix", "-g"])
+                        .await
+                        .ok_or(VERIFY_FAILED)?,
+                ));
+            }
+            let prefix = prefix.clone().ok_or(VERIFY_FAILED)?;
+            let package = npm_package(&engine).ok_or(MANUAL)?;
+            let npm = npm.to_owned();
+            let version = target.clone();
+            (expected.command, manual_command) =
+                installer_commands(move || npm_install_argv(&npm, &prefix, package, &version))
+                    .await?;
+            expected.target_version = Some(target);
         }
-        expected.target_version = Some(target);
-        let shell = shell_kind(&crate::terminal::resolve_shell_path());
-        manual_command = manual_invocation(&expected.command, shell)?;
-        if matches!(destination, Source::Native(_)) {
-            terminal_command = Some(manual_command.clone());
+        Source::Native(_) => {
+            // A failed release query must never take the copyable route away.
+            let name = engine.clone();
+            let (argv, manual) = installer_commands(move || native_argv(&name)).await?;
+            manual_command = manual;
+            if let Some(target) = latest_version(&engine, selected, read).await {
+                expected.command = argv;
+                expected.target_version = Some(target);
+                terminal_command = Some(manual_command.clone());
+            } else {
+                expected.kind = "manual".into();
+                blockers.push(NATIVE_UNAVAILABLE.to_owned());
+            }
         }
+        Source::Manual | Source::None => blockers.push(MANUAL.to_owned()),
     }
     Ok(CliUpdatePlan {
         engine,
@@ -562,6 +745,25 @@ async fn build_plan(engine: String, state: &AppState) -> Result<CliUpdatePlan, S
         blockers,
         platform: platform_name(),
     })
+}
+
+// Shell selection reads settings and discovers interpreters. Prefix
+// validation also touches the filesystem, so keep both off the executor.
+async fn installer_commands(
+    make: impl FnOnce() -> Result<Vec<String>, String> + Send + 'static,
+) -> Result<(Vec<String>, String), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let argv = make()?;
+        let manual = manual_invocation(&argv, shell_kind(&crate::terminal::resolve_shell_path()))?;
+        Ok((argv, manual))
+    })
+    .await
+    .map_err(|_| VERIFY_FAILED)?
+}
+
+enum Installer {
+    Native(InstallTab),
+    Npm(Command),
 }
 
 impl CliUpdatePlan {
@@ -592,20 +794,58 @@ impl CliUpdatePlan {
         Ok(())
     }
 
+    async fn require_pending(&self) -> Result<(), String> {
+        let Some(path) = &self.expected.selected_path else {
+            // The resolver may still miss a newly created, non-launchable
+            // entry. Never overwrite it on a first-install confirmation.
+            let entry = match &self.destination {
+                Source::Native(entry) => entry.clone(),
+                Source::Npm(Some(prefix)) => {
+                    if cfg!(windows) {
+                        prefix.join(format!("{}.cmd", self.engine))
+                    } else {
+                        prefix.join("bin").join(&self.engine)
+                    }
+                }
+                _ => return Err(CHANGED.into()),
+            };
+            return match tokio::fs::symlink_metadata(entry).await {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(VERIFY_FAILED.into()),
+                Ok(_) => Err(CHANGED.into()),
+            };
+        };
+        let probe = probe_local_version(path).await;
+        let (_, order) =
+            compare_probe(&self.engine, probe, self.expected.target_version.as_deref())?;
+        if !order.is_lt() {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     async fn execute(
         &self,
         state: &AppState,
         run_id: String,
-        terminal: Option<InstallTab>,
+        installer: Installer,
     ) -> Result<UpdateResult, String> {
-        // Use only the newly computed backend argv, even after equality checks.
-        let argv = &self.expected.command;
-        if let Some(tab) = terminal {
-            crate::terminal::run_visible_installer(state, &tab, argv).await?;
-        } else {
-            let reporter =
-                ProgressReporter::new(state.emitters.clone(), run_id, self.engine.clone());
-            run_npm_install(argv, &reporter).await?;
+        match installer {
+            Installer::Native(tab) => {
+                crate::terminal::run_visible_installer(state, &tab, &self.expected.command).await?;
+            }
+            Installer::Npm(mut command) => {
+                // Windows may have waited for the managed service to exit after
+                // the first check. Do not write through a changed selection.
+                if self.expected.will_stop_idle {
+                    let fresh = selection(&self.engine, true).await?;
+                    self.verify_identity(&fresh).map_err(|_| CHANGED)?;
+                    self.require_pending().await?;
+                }
+                let reporter =
+                    ProgressReporter::new(state.emitters.clone(), run_id, self.engine.clone());
+                run_npm_install(&mut command, &reporter).await?;
+            }
         }
         // The files have been replaced even if the subsequent probe fails.
         if self.engine == "omp" {
@@ -617,7 +857,7 @@ impl CliUpdatePlan {
         self.verify_identity(&fresh)?;
         let executable_path = fresh.path.ok_or(PATH_MISMATCH)?;
         let probe = probe_local_version(&executable_path).await;
-        let version = verify_version(probe, self.expected.target_version.as_deref())?;
+        let version = verify_version(&self.engine, probe, self.expected.target_version.as_deref())?;
         Ok(UpdateResult {
             ok: true,
             version,
@@ -626,13 +866,23 @@ impl CliUpdatePlan {
     }
 }
 
-fn verify_version(probe: CliProbe, target: Option<&str>) -> Result<String, String> {
+fn compare_probe(
+    engine: &str,
+    probe: CliProbe,
+    target: Option<&str>,
+) -> Result<(String, std::cmp::Ordering), String> {
     let target = target.and_then(registry_version).ok_or(VERIFY_FAILED)?;
     let version = probe
         .version
         .filter(|_| probe.installed && probe.error.is_none())
         .ok_or(VERIFY_FAILED)?;
-    if parse_version(&version).ok_or(VERIFY_FAILED)? < target {
+    let installed = parse_version(engine, &version).ok_or(VERIFY_FAILED)?;
+    Ok((version, installed.cmp_precedence(&target)))
+}
+
+fn verify_version(engine: &str, probe: CliProbe, target: Option<&str>) -> Result<String, String> {
+    let (version, order) = compare_probe(engine, probe, target)?;
+    if order.is_lt() {
         return Err(VERSION_MISMATCH.into());
     }
     Ok(version)
@@ -647,18 +897,65 @@ pub async fn cli_update(
     state: State<'_, AppState>,
 ) -> Result<UpdateResult, String> {
     let engine = checked_engine(&engine)?;
-    let plan = build_plan(engine, &state).await?;
-    plan.validate(&expected, terminal.is_some())?;
-    let update = plan.execute(&state, run_id, terminal);
-    if plan.engine == "opencode" {
-        let selected = Path::new(plan.expected.selected_path.as_deref().unwrap_or("opencode"));
-        state
-            .opencode_server
-            .with_idle_update(selected, plan.expected.will_stop_idle, update)
-            .await
-    } else {
-        update.await
+    let state = state.inner();
+    run_confirmed(
+        &engine,
+        &expected,
+        terminal,
+        build_plan(engine.clone(), state, Some(&expected)),
+        |plan, installer| async move {
+            let update = plan.execute(state, run_id, installer);
+            if plan.engine == "opencode" {
+                let selected =
+                    Path::new(plan.expected.selected_path.as_deref().unwrap_or("opencode"));
+                state
+                    .opencode_server
+                    .with_idle_update(selected, plan.expected.will_stop_idle, update)
+                    .await
+            } else {
+                update.await
+            }
+        },
+    )
+    .await
+}
+
+/// Serialize by engine so first installs, aliases and npm shim variants
+/// cannot bypass one another. Hold the guard through post-exit verification.
+/// Rebuild is a lazy future: waiters see the previous installer's result.
+async fn run_confirmed<T, F: Future<Output = Result<T, String>>>(
+    engine: &str,
+    expected: &ExpectedUpdate,
+    terminal: Option<InstallTab>,
+    rebuild: impl Future<Output = Result<CliUpdatePlan, String>>,
+    execute: impl FnOnce(CliUpdatePlan, Installer) -> F,
+) -> Result<T, String> {
+    static GATES: [tokio::sync::Mutex<()>; crate::config::ENGINES.len()] =
+        [const { tokio::sync::Mutex::const_new(()) }; crate::config::ENGINES.len()];
+    let index = crate::config::ENGINES
+        .iter()
+        .position(|&id| id == engine)
+        .ok_or(CHANGED)?;
+    let _guard = GATES[index].lock().await;
+    if terminal.is_some() != (expected.kind == "native") {
+        return Err(CHANGED.into());
     }
+    // Only preflight errors can release an unused tab. Verification errors
+    // after binding must keep the installer output available for inspection.
+    let reserved = terminal.is_some();
+    let preflight_error = |error: String| if reserved { CHANGED.into() } else { error };
+    let plan = rebuild.await.map_err(preflight_error)?;
+    plan.validate(expected, terminal.is_some())?;
+    // Finish all blocking wrapper/PATH discovery before the last local probe.
+    let installer = match terminal {
+        Some(tab) => Installer::Native(tab),
+        None => Installer::Npm(npm_install_command(&plan.expected.command).await?),
+    };
+    // Reject before polling with_idle_update (which may stop a service), a
+    // PTY bind, or an npm spawn. The caller releases its exact unused tab on
+    // this error; closing by id here could instead close a reused terminal.
+    plan.require_pending().await.map_err(preflight_error)?;
+    execute(plan, installer).await
 }
 
 /// The shell that owns the built-in terminal, for typing a line it accepts.
@@ -819,11 +1116,15 @@ fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String
     Ok(words.join(" "))
 }
 
-async fn run_npm_install(argv: &[String], reporter: &ProgressReporter) -> Result<(), String> {
+async fn npm_install_command(argv: &[String]) -> Result<Command, String> {
     let (npm, args) = argv.split_first().ok_or(VERIFY_FAILED)?;
-    let mut command = npm_command(npm)?;
+    let mut command = npm_command(npm).await?;
     command.args(args);
-    let output = run_streaming(&mut command, INSTALL_TIMEOUT, reporter)
+    Ok(command)
+}
+
+async fn run_npm_install(command: &mut Command, reporter: &ProgressReporter) -> Result<(), String> {
+    let output = run_streaming(command, INSTALL_TIMEOUT, reporter)
         .await
         .map_err(|e| {
             if e.kind() == std::io::ErrorKind::TimedOut {
@@ -861,41 +1162,37 @@ fn tail(text: &str, cap: usize) -> &str {
 
 // ==================== Version compare ====================
 
-/// Registry targets must be exact stable releases, never arbitrary npm
-/// selectors. Local prereleases sort below the corresponding stable build.
-type Version = (u64, u64, u64, bool);
-
+/// Only a complete, exact version may be appended to a package name.
 fn registry_version(text: &str) -> Option<Version> {
-    let mut parts = text.split('.');
-    let mut next = || {
-        let part = parts.next()?;
-        if !part.bytes().all(|c| c.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
-            return None;
-        }
-        part.parse::<u64>().ok()
-    };
-    let version = (next()?, next()?, next()?, true);
-    parts.next().is_none().then_some(version)
+    Version::parse(text).ok()
 }
 
-fn parse_version(text: &str) -> Option<Version> {
+fn parse_version(engine: &str, text: &str) -> Option<Version> {
     static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        // Never treat an update notice or a runtime requirement as the
-        // installed version just because it contains a larger number.
+        // Strip only known banners and normalize the local major.minor
+        // shorthand. Leave all numeric and identifier validation to SemVer.
         regex::Regex::new(concat!(
-            r"(?i)^(?:(?:codex(?:-cli)?|claude(?: code)?|kimi(?: code)?|pi|omp|dsh|opencode)",
-            r"(?: version)?[ /:]+)?v?([0-9]+)\.([0-9]+)(?:\.([0-9]+))?",
-            r"(-[a-z0-9.-]+)?(?:\+[a-z0-9.-]+)?(?:\s+\([^()\r\n]+\))?$"
+            r"(?i)^(?:(codex(?:-cli)?|claude(?: code)?|kimi(?: code)?|pi|omp|dsh|opencode)",
+            r"(?: version)?[ /:]+)?v?([0-9]+\.[0-9]+)(\.[0-9]+)?",
+            r"([-+][a-z0-9.+-]+)?(?: +\(([^()\r\n]+)\))?$"
         ))
         .expect("static CLI version pattern")
     });
     let v = VERSION.captures(text)?;
-    Some((
-        v[1].parse().ok()?,
-        v[2].parse().ok()?,
-        v.get(3).map_or("0", |part| part.as_str()).parse().ok()?,
-        v.get(4).is_none(),
-    ))
+    for label in [v.get(1), v.get(5)].into_iter().flatten() {
+        let name = label.as_str().to_ascii_lowercase();
+        if name != engine
+            && !matches!(
+                (engine, name.as_str()),
+                ("codex", "codex-cli") | ("claude", "claude code") | ("kimi", "kimi code")
+            )
+        {
+            return None;
+        }
+    }
+    let patch = v.get(3).map_or(".0", |m| m.as_str());
+    let suffix = v.get(4).map_or("", |m| m.as_str());
+    registry_version(&format!("{}{patch}{suffix}", &v[2]))
 }
 
 #[cfg(test)]

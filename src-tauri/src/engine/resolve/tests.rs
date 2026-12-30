@@ -1,5 +1,230 @@
 use super::*;
 
+struct TerminalBins(PathBuf);
+
+impl TerminalBins {
+    fn new() -> Self {
+        // Unix settings reject /tmp and macOS's per-user temporary directory.
+        let root = dirs::cache_dir()
+            .unwrap()
+            .join(format!("ccgui bins {}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        Self(strip_verbatim(root.canonicalize().unwrap()))
+    }
+
+    fn write(&self, dir: &str, name: &str, version: &str) -> PathBuf {
+        let mut bin = self.0.join(dir).join(name);
+        if cfg!(windows) && bin.extension().is_none() {
+            bin.set_extension("cmd");
+        }
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        #[cfg(windows)]
+        std::fs::write(&bin, format!("@echo {version}\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&bin, format!("#!/bin/sh\necho {version}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        bin
+    }
+}
+
+impl Drop for TerminalBins {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn per_command_override_beats_earlier_sibling() {
+    let bins = TerminalBins::new();
+    let claude = bins.write("A", "claude", "1.0");
+    let old = bins.write("A", "codex", "1.0");
+    let codex = bins.write("B", "codex", "2.0");
+    let mut settings = crate::settings::AppSettings::default();
+    settings
+        .bin_overrides
+        .insert("claudeBin".into(), serde_json::json!(claude));
+    settings
+        .bin_overrides
+        .insert("codexBin".into(), serde_json::json!(codex));
+    let a = old.parent().unwrap();
+    let b = codex.parent().unwrap();
+    for order in [[a, b], [b, a]] {
+        let base = std::env::join_paths(order).unwrap();
+        let path = terminal_search_path(&settings, Some(&base)).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        assert_eq!(&dirs[..2], &[b, a]);
+        assert!(paths_equal(
+            Path::new(&super::super::engine_bin(&settings, "codex")),
+            &codex
+        ));
+    }
+}
+
+#[test]
+fn crossed_overrides_report_conflict() {
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let claude = bins.write("A", "claude", "2.0");
+    let codex = bins.write("B", "codex", "2.0");
+    bins.write("A", "codex", "1.0");
+    bins.write("B", "claude", "1.0");
+    settings
+        .bin_overrides
+        .insert("claudeBin".into(), serde_json::json!(claude));
+    settings
+        .bin_overrides
+        .insert("codexBin".into(), serde_json::json!(codex));
+    assert_eq!(
+        terminal_search_path(&settings, None).err().as_deref(),
+        Some("CLI_PATH_CONFLICT")
+    );
+}
+
+#[test]
+fn clearing_overrides_restores_home_then_ordinary_commands_and_keeps_aliases() {
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let claude = bins.write("A", "claude", "1.0");
+    bins.write("A", "codex", "1.0");
+    bins.write("A", "mcode", "1.0");
+    bins.write("A", "qoderclicn", "1.0");
+    let custom = bins.write("custom", "codex", "2.0");
+    let renamed = bins.write("renamed", "different", "3.0");
+    bins.write("home/bin", "codex", "4.0");
+    bins.write("normal", "codex", "5.0");
+    let minimax = bins.write("M", "mcode", "2.0");
+    let qoder = bins.write("Q", "qoderclicn", "2.0");
+    // Promoting the ordinary Codex directory must not shadow ordinary Pi.
+    bins.write("normal", "pi", "1.0");
+    bins.write("P", "pi", "2.0");
+    let dirs = |names: &[&str]| names.iter().map(|s| bins.0.join(s)).collect::<Vec<_>>();
+    let normal = dirs(&["one", "P", "two", "normal", "three"]);
+    let resolve = |settings: &crate::settings::AppSettings| {
+        let path = terminal_path_with_dirs(settings, normal.clone(), &[".cmd".to_owned()]).unwrap();
+        std::env::split_paths(&path).collect::<Vec<_>>()
+    };
+    settings.codex_home = Some(bins.0.join("home").to_string_lossy().into_owned());
+    for (key, path) in [
+        ("claudeBin", claude),
+        ("codexBin", custom),
+        ("minimaxBin", minimax),
+        ("qoderCnBin", qoder),
+    ] {
+        settings
+            .bin_overrides
+            .insert(key.into(), serde_json::json!(path));
+    }
+    assert_eq!(&resolve(&settings)[..4], dirs(&["custom", "Q", "M", "A"]));
+    settings.bin_overrides.remove("codexBin");
+    assert_eq!(&resolve(&settings)[..4], dirs(&["Q", "M", "home/bin", "A"]));
+    settings
+        .bin_overrides
+        .insert("codexBin".into(), serde_json::json!(renamed));
+    assert!(paths_equal(
+        Path::new(&super::super::engine_bin(&settings, "codex")),
+        &renamed
+    ));
+    assert!(!resolve(&settings).contains(&bins.0.join("renamed")));
+    settings.codex_home = None;
+    settings
+        .bin_overrides
+        .insert("codexBin".into(), serde_json::json!(""));
+    assert_eq!(
+        resolve(&settings),
+        dirs(&["Q", "M", "P", "normal", "A", "one", "two", "three"])
+    );
+    settings.bin_overrides.clear();
+    assert_eq!(resolve(&settings), normal);
+}
+
+#[cfg(unix)]
+#[test]
+fn non_executable_sibling_is_not_a_competitor() {
+    use std::os::unix::fs::PermissionsExt;
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let claude = bins.write("A", "claude", "1.0");
+    let codex = bins.write("B", "codex", "2.0");
+    bins.write("A", "codex", "1.0");
+    let inert = bins.write("B", "claude", "1.0");
+    std::fs::set_permissions(inert, std::fs::Permissions::from_mode(0o600)).unwrap();
+    settings
+        .bin_overrides
+        .insert("claudeBin".into(), serde_json::json!(claude));
+    settings
+        .bin_overrides
+        .insert("codexBin".into(), serde_json::json!(codex));
+    let path = terminal_path_with_dirs(&settings, vec![], &[]).unwrap();
+    assert_eq!(
+        std::env::split_paths(&path).next().unwrap(),
+        bins.0.join("B")
+    );
+    std::fs::set_permissions(codex, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        terminal_path_with_dirs(&settings, vec![], &[])
+            .err()
+            .as_deref(),
+        Some("CLI_PATH_CONFLICT")
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_old_npm_cmd_does_not_shadow_selected_exe() {
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let claude = bins.write("npm", "ClAuDe.CMD", "1.0");
+    bins.write("npm", "CoDeX.cMd", "1.0");
+    let codex = bins.write("native", "CODEX.ExE", "2.0");
+    settings
+        .bin_overrides
+        .insert("claudeBin".into(), serde_json::json!(claude));
+    settings.bin_overrides.insert(
+        "codexBin".into(),
+        serde_json::json!(codex.to_string_lossy().replace('\\', "/")),
+    );
+    let path = terminal_search_path(&settings, None).unwrap();
+    let first = std::env::split_paths(&path).next().unwrap();
+    assert!(paths_equal(&first, codex.parent().unwrap()));
+    bins.write("native", "codex.Ps1", "1.0");
+    bins.write("native", "codex.cmd", "1.0");
+    let resolve = |program: &str, pathext: &str| {
+        let extensions = shell_extensions(Path::new(program), Some(OsStr::new(pathext)));
+        terminal_path_with_dirs(&settings, vec![], &extensions)
+    };
+    for shell in ["pwsh.exe", "PowerShell.EXE"] {
+        assert_eq!(
+            resolve(shell, ".EXE;.CMD").err().as_deref(),
+            Some("CLI_PATH_CONFLICT")
+        );
+    }
+    assert!(resolve("cmd.exe", ".EXE;.CMD").is_ok());
+    assert_eq!(
+        resolve("CMD.EXE", ".CMD;.EXE").err().as_deref(),
+        Some("CLI_PATH_CONFLICT")
+    );
+
+    // Clearing the explicit Codex override still leaves the npm sibling in
+    // the Claude directory. Normal CLI discovery selects the native exe.
+    settings.bin_overrides.remove("codexBin");
+    let ordinary = vec![bins.0.join("native"), bins.0.join("npm")];
+    for shell in ["pwsh.exe", "powershell.exe", "cmd.exe"] {
+        let extensions = shell_extensions(Path::new(shell), Some(OsStr::new(".EXE;.CMD")));
+        let result = terminal_path_with_dirs(&settings, ordinary.clone(), &extensions);
+        if shell == "cmd.exe" {
+            assert_eq!(
+                std::env::split_paths(&result.unwrap()).next(),
+                Some(ordinary[0].clone())
+            );
+        } else {
+            assert_eq!(result.unwrap_err(), CLI_PATH_CONFLICT);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn fake_npm(script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;

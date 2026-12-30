@@ -8,9 +8,9 @@ const mocks = vi.hoisted(() => ({
 }));
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
 
-import type { CliVersionStatus, ExpectedUpdate } from "@/lib/ipc";
+import type { CliVersionStatus, ExpectedUpdate, UpdateResult } from "@/lib/ipc";
 import type { EngineId } from "./providers";
-import { refreshCodexPath, useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
+import { refreshCliPath, refreshCodexPath, useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
 
 // React 18's act() requires this flag to be set by the test environment.
 declare global {
@@ -135,7 +135,55 @@ describe("useCliVersionStatus session store", () => {
     kind: "npm", action: "update", selectedPath: "/bin/cli", targetVersion: "2.1.267",
     willStopIdle: false, command: ["npm", "install", "pkg@2.1.267"],
   };
-  const verified = { ok: true, version: "2.1.267", executablePath: "/bin/cli" };
+  const verified: UpdateResult = { ok: true, version: "2.1.267", executablePath: "/bin/cli" };
+
+  it.each(["success", "failure"])("ignores late A %s after B without invalidating other engines", async (outcome) => {
+    const old = Promise.withResolvers<CliVersionStatus>();
+    const fresh = Promise.withResolvers<CliVersionStatus>();
+    const b = versionStatus("pi", { executablePath: "/B/pi", localVersion: "2.0.0" });
+    const other = versionStatus("kimi", { executablePath: "/A/kimi" });
+    let kimi!: CliVersionStatusView;
+    mocks.cliVersionStatus.mockReturnValueOnce(old.promise).mockResolvedValueOnce(other)
+      .mockReturnValueOnce(fresh.promise);
+    root = createRoot(container);
+    const consumers = <>
+      <Probe engine="pi" capture={capture} />
+      <Probe engine="kimi" capture={(view) => { kimi = view; }} />
+    </>;
+    await act(async () => root!.render(<>{consumers}{null}</>));
+    await act(async () => {
+      void refreshCliPath("pi");
+      root!.render(<>{consumers}<Probe engine="pi" capture={capture} /></>);
+    });
+    expect(latest.status).toBeNull();
+    expect(latest.loading).toBe(true);
+    expect(mocks.cliVersionStatus.mock.calls).toEqual([["pi"], ["kimi"], ["pi", true]]);
+    await act(async () => fresh.resolve(b));
+    await act(async () => {
+      if (outcome === "failure") old.reject(new Error("obsolete"));
+      else old.resolve(versionStatus("pi", { executablePath: "/A/pi" }));
+    });
+    expect(latest.status).toBe(b);
+    expect(latest.error).toBeNull();
+    expect(latest.loading).toBe(false);
+    expect(kimi.status).toBe(other);
+  });
+
+  it("clears the path during installation and lets the installer do the only rescan", async () => {
+    const pending = Promise.withResolvers<UpdateResult>();
+    mocks.cliVersionStatus.mockResolvedValueOnce(versionStatus("grok", { executablePath: "/A" }))
+      .mockResolvedValueOnce(versionStatus("grok", { executablePath: "/B" }));
+    mocks.cliUpdate.mockReturnValue(pending.promise);
+    await render("grok");
+    let done!: Promise<void>;
+    await act(async () => { done = latest.update("install", expected); });
+    await act(async () => refreshCliPath("grok"));
+    expect(latest.status).toBeNull();
+    expect(mocks.cliVersionStatus).toHaveBeenCalledOnce();
+    await act(async () => { pending.resolve(verified); await done; });
+    expect(latest.status?.executablePath).toBe("/B");
+    expect(mocks.cliVersionStatus.mock.calls).toEqual([["grok"], ["grok", true]]);
+  });
 
   it("invalidates a scheduled refresh before it can launch a probe during installation", async () => {
     mocks.cliVersionStatus.mockResolvedValue(versionStatus("pi"));

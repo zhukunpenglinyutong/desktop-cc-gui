@@ -181,25 +181,109 @@ describe("terminal login outcomes", () => {
 
   it("fails readiness when the user closes the PTY", async () => {
     vi.useFakeTimers();
-    const result = waitForCliReady("term-1", 0, 3, 1000);
+    const result = waitForCliReady("term-1", {
+      instanceId: "original", baseline: "", launchCommand: "pi", engine: "pi",
+    }, 1000);
     mocks.sessions.delete("term-1");
     await vi.advanceTimersByTimeAsync(200);
     await expect(result).resolves.toBe(false);
   });
 
-  it("delivers the slash command only after readiness output", async () => {
+  const piScreen = "pi v0.65.0\r\nesc interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash";
+  const buddyScreen = "CodeBuddy Code v2.191.0\r\n❯ Try \"fix typecheck errors\"\r\n? for shortcuts";
+
+  it("delivers the slash command only after the CodeBuddy input UI draws across chunks", async () => {
     vi.useFakeTimers();
     mocks.backlogs.set("term-1", "prompt");
-    mocks.terminalWrite.mockImplementation(async () => {
-      mocks.backlogs.set("term-1", "x".repeat(200));
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlogs.set("term-1", "promptcode\x1b[");
     });
     const result = runCliLogin("term-1", "codebuddy", "/login");
-    await vi.advanceTimersByTimeAsync(400);
+    await vi.advanceTimersByTimeAsync(600);
+    mocks.backlogs.set("term-1", mocks.backlogs.get("term-1") + "32mbuddy\r\nCodeBu\x1b[0mddy Code v2.191.0\r\n❯ Try \"fix typecheck errors\"\r\n? for sh");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
+    mocks.backlogs.set("term-1", mocks.backlogs.get("term-1") + "ortcuts");
+    await vi.advanceTimersByTimeAsync(500);
     await expect(result).resolves.toBe(true);
     expect(mocks.terminalWrite.mock.calls).toEqual([
       ["term-1", "codebuddy\r", "original"],
       ["term-1", "/login\r", "original"],
     ]);
+  });
+
+  it("long_powershell_failure_never_sends_slash_command", async () => {
+    vi.useFakeTimers();
+    const launch = "& 'C:\\Tools\\pi.ps1'";
+    const prompt = "PS C:\\project> ";
+    const denial = "File C:\\Tools\\pi.ps1 cannot be loaded because running scripts is disabled on this system.";
+    mocks.backlogs.set("term-1", prompt);
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlogs.set("term-1", prompt + launch + "\r\n\x1b[31");
+    });
+    const result = runCliLogin("term-1", launch, "/logout");
+    await vi.advanceTimersByTimeAsync(600);
+    const output = mocks.backlogs.get("term-1") + "m" + denial +
+      "\r\nCategoryInfo : SecurityError: (:) [], PSSecurityException\x1b[0m\r\n" + prompt;
+    mocks.backlogs.set("term-1", output);
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", launch + "\r", "original");
+    expect(mocks.backlogs.get("term-1")).toContain(denial);
+    expect(mocks.closeTab).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["missing interpreter", "/usr/bin/env: 'node': No such file or directory\r\n" + piScreen],
+    ["execution policy", piScreen + "\r\nPSSecurityException: UnauthorizedAccess"],
+    ["launch failure", piScreen + "\r\nError: launch failed"],
+    ["returned PowerShell", piScreen + "\r\nPS C:\\project> "],
+    ["short PowerShell prompt", piScreen + "\r\nPS> "],
+    ["returned cmd", piScreen + "\r\nC:\\project>"],
+    ["returned shell", piScreen + "\r\nuser@host:/project$ "],
+    ["unknown UI", "unrecognized screen ".repeat(100)],
+    ["wrong CLI", buddyScreen],
+    ["escape payload", "\x1b]0;" + piScreen + "\x07"],
+    ["silence", ""],
+  ])("rejects %s and ignores the pre-launch screen", async (_name, output) => {
+    vi.useFakeTimers();
+    const baseline = piScreen + "\r\nshell$ ";
+    mocks.backlogs.set("term-1", baseline);
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlogs.set("term-1", baseline + "pi\r\n" + output);
+    });
+    const result = runCliLogin("term-1", "pi", "/logout");
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "pi\r", "original");
+    expect(mocks.backlogs.get("term-1")).toBe(baseline + "pi\r\n" + output);
+  });
+
+  it.each(["", "\r\n", "\r\nshell$ "])("ignores the launch echo after %j even when the quoted path contains UI hints", async (redraw) => {
+    vi.useFakeTimers();
+    const command = "'/opt/CodeBuddy Code v2.191.0/? for shortcuts/codebuddy'";
+    mocks.backlogs.set("term-1", "shell$ ");
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlogs.set("term-1", "shell$ " + redraw + command.replace("CodeBuddy", "Code\x1b[32mBuddy") + "\r\n");
+    });
+    const result = runCliLogin("term-1", command, "/login");
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
+  });
+
+  it("does not accept a prompt that returns just after a convincing screen", async () => {
+    vi.useFakeTimers();
+    mocks.backlogs.set("term-1", "shell$ ");
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlogs.set("term-1", "shell$ pi\r\n" + piScreen);
+    });
+    const result = runCliLogin("term-1", "pi", "/logout");
+    await vi.advanceTimersByTimeAsync(400);
+    mocks.backlogs.set("term-1", mocks.backlogs.get("term-1") + "\r\nshell$ ");
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
   });
 
   it("fails instead of reporting success when the first write rejects", async () => {
@@ -217,11 +301,11 @@ describe("terminal login outcomes", () => {
     mocks.backlogs.set("term-1", "prompt");
     mocks.terminalWrite
       .mockImplementationOnce(async () => {
-        mocks.backlogs.set("term-1", "x".repeat(200));
+        mocks.backlogs.set("term-1", "promptcodebuddy\r\n" + buddyScreen);
       })
       .mockRejectedValueOnce(new Error("PTY closed"));
     const result = runCliLogin("term-1", "codebuddy", "/login");
-    await vi.advanceTimersByTimeAsync(400);
+    await vi.advanceTimersByTimeAsync(800);
     await expect(result).resolves.toBe(false);
     expect(mocks.terminalWrite).toHaveBeenCalledTimes(2);
   });
@@ -252,7 +336,7 @@ describe("terminal login outcomes", () => {
     mocks.backlogs.set("term-1", "prompt");
     mocks.terminalWrite.mockImplementationOnce(async () => {
       mocks.instanceId = "replacement";
-      mocks.backlogs.set("term-1", "unrelated".repeat(80));
+      mocks.backlogs.set("term-1", "prompt" + piScreen);
     });
     const result = runCliLogin("term-1", "pi", "/logout");
     await vi.advanceTimersByTimeAsync(500);

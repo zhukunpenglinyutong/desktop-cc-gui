@@ -1403,9 +1403,14 @@ export function settingsMessages(text: Localize) {
     cliUpdateLaunching: text("正在打开安装终端…", "Opening the installation terminal…", "설치 터미널 여는 중…"),
     cliUpdateErrors: {
       OPENCODE_BUSY: text(
-        "OpenCode 正在启动、生成内容或等待用户回答，请在会话结束后重试。",
-        "OpenCode is starting, generating a response, or waiting for your answer. Try again after the session ends.",
-        "OpenCode가 시작 중이거나 응답을 생성하고 있거나 사용자의 답변을 기다리고 있습니다. 세션이 끝난 후 다시 시도하세요.",
+        "OpenCode 正在启动、处理请求或等待回答，也可能尚未确认任务已结束。请在服务空闲后重试。",
+        "OpenCode is starting, working, waiting for an answer, or has not confirmed that a task ended. Try again when the service is idle.",
+        "OpenCode가 시작 중이거나 요청을 처리 중이거나 답변을 기다리고 있습니다. 작업 종료가 확인되지 않은 경우도 있습니다. 서비스가 유휴 상태가 되면 다시 시도하세요.",
+      ),
+      OPENCODE_RESTART_REQUIRED: text(
+        "无法安全切换到选定的 OpenCode 程序。请在当前任务结束后重启 CC GUI。",
+        "CC GUI cannot safely switch to the selected OpenCode executable. Restart CC GUI after the current task finishes.",
+        "선택한 OpenCode 실행 파일로 안전하게 전환할 수 없습니다. 현재 작업이 끝나면 CC GUI를 다시 시작하세요.",
       ),
       OPENCODE_UPDATING: text(
         "OpenCode 正在更新，请稍后重试。",
@@ -1441,6 +1446,16 @@ export function settingsMessages(text: Localize) {
         "安装路径或更新计划已变化，请重新确认。",
         "The installation path or update plan changed. Review and confirm the new plan.",
         "설치 경로나 업데이트 계획이 변경되었습니다. 새 계획을 확인하고 다시 승인하세요.",
+      ),
+      CLI_NATIVE_VERSION_UNAVAILABLE: text(
+        "无法验证官方安装程序的目标版本，尚未开始安装。可复制下方命令手动安装，然后刷新版本信息。",
+        "The target version of the official installer could not be verified. Installation has not started. Copy the command below to install manually, then refresh the version.",
+        "공식 설치 프로그램의 대상 버전을 확인할 수 없어 설치를 시작하지 않았습니다. 아래 명령을 복사해 직접 설치한 후 버전 정보를 새로 고치세요.",
+      ),
+      CLI_PATH_CONFLICT: text(
+        "不同 CLI 的程序路径有冲突。请在「设置 → CLI 管理」中检查自定义路径，避免同名程序互相覆盖，然后重新打开终端。",
+        "CLI paths conflict. Check custom paths in Settings → CLI Management for commands with the same name, then reopen the terminal.",
+        "CLI 실행 경로가 충돌합니다. 설정 → CLI 관리에서 같은 이름의 명령을 가리키는 사용자 지정 경로를 확인한 후 터미널을 다시 여세요.",
       ),
       CLI_PATH_MISMATCH: text(
         "更新后实际使用的程序与预期不一致，请检查可执行文件路径。",
@@ -1773,7 +1788,11 @@ export function settingsMessages(text: Localize) {
       "Open a project first: the login runs in a workspace terminal",
       "먼저 작업공간을 여세요. 로그인은 내장 터미널에서 실행됩니다",
     ),
-    codebuddyLoginFailed: text("无法打开登录终端", "Could not open the login terminal", "로그인 터미널을 열지 못했습니다"),
+    codebuddyLoginFailed: text(
+      "未能启动 CodeBuddy 登录。请查看内置终端输出并检查 CLI 路径。",
+      "Could not start CodeBuddy sign-in. Check the built-in terminal output and the CLI path.",
+      "CodeBuddy 로그인을 시작하지 못했습니다. 내장 터미널 출력과 CLI 경로를 확인하세요.",
+    ),
     piAuthOauthTitle: text("订阅授权", "Subscription Authorization", "구독 인증"),
     piAuthOauthHint: text(
       "OAuth 登录，token 自动刷新，由 CLI 自身存储",
@@ -1796,14 +1815,14 @@ export function settingsMessages(text: Localize) {
       "Pi에서 {{name}} 로그아웃할까요? CLI에서 계정을 선택하세요. 완료 후 이 페이지를 다시 열어 인증 상태를 확인하세요.",
     ),
     piAuthLogoutNoWorkspace: text(
-      "请先打开一个项目，登出需要在内置终端中完成",
-      "Open a project first; sign-out runs in the built-in terminal",
-      "먼저 프로젝트를 여세요. 로그아웃은 내장 터미널에서 실행됩니다",
+      "未能启动登出。请先打开一个项目，若已打开，请查看内置终端输出。",
+      "Could not start sign-out. Open a project first. If one is already open, check the built-in terminal output.",
+      "로그아웃을 시작하지 못했습니다. 먼저 프로젝트를 여세요. 이미 열려 있다면 내장 터미널 출력을 확인하세요.",
     ),
     piAuthLoginNoWorkspace: text(
-      "请先打开一个项目，OAuth 登录需要在内置终端中完成",
-      "Open a project first — OAuth sign-in runs in the built-in terminal",
-      "먼저 프로젝트를 여세요 — OAuth 로그인은 내장 터미널에서 실행됩니다",
+      "未能启动 OAuth 登录。请先打开一个项目，若已打开，请查看内置终端输出。",
+      "Could not start OAuth sign-in. Open a project first. If one is already open, check the built-in terminal output.",
+      "OAuth 로그인을 시작하지 못했습니다. 먼저 프로젝트를 여세요. 이미 열려 있다면 내장 터미널 출력을 확인하세요.",
     ),
     piAuthOauthDescClaude: text("Claude Pro / Max 订阅", "Claude Pro / Max subscription", "Claude Pro / Max 구독"),
     piAuthOauthDescCodex: text("ChatGPT Plus / Pro 订阅", "ChatGPT Plus / Pro subscription", "ChatGPT Plus / Pro 구독"),

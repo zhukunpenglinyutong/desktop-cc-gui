@@ -5,6 +5,178 @@ use std::sync::Mutex as StdMutex;
 mod mock_server;
 mod submission;
 use mock_server::*;
+
+use opencode_server::managed_stub::{stats, Binary};
+
+struct ManagedTurn {
+    state: Arc<OpencodeServerState>,
+    handle: ServerHandle,
+    registry: Arc<ProcessRegistry>,
+    emitter: Arc<CollectingEmitter>,
+    turn: tokio::task::JoinHandle<()>,
+    bin: Binary,
+}
+
+impl ManagedTurn {
+    async fn start(api: ApiFlavor, options: Value) -> Self {
+        let bin = Binary::new("1.0", api);
+        let state = Arc::new(OpencodeServerState::default());
+        let handle = opencode_server::ensure_server(&state, &bin.path, 0)
+            .await
+            .unwrap();
+        handle.post("/test", "", Some(options)).await.unwrap();
+        let (core, mut req, emitter) = fixture("managed");
+        req.session_id = Some("ses_mock1".into());
+        let registry = core.registry.clone();
+        let entry = registry.get("managed").unwrap();
+        let turn = tokio::spawn(run_server_turn_with_probe_port(
+            core,
+            req,
+            bin.path.clone(),
+            state.clone(),
+            state.try_begin_turn().unwrap(),
+            entry.killed,
+            entry.pid,
+            0,
+        ));
+        let running = Self {
+            state,
+            handle,
+            registry,
+            emitter,
+            turn,
+            bin,
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats(&running.handle).await["prompts"] == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("managed stub never received the prompt");
+        running
+    }
+
+    async fn finish(&mut self) {
+        tokio::time::timeout(Duration::from_secs(6), &mut self.turn)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(self.registry.get("managed").is_none());
+        assert!(self.registry.get("ses_mock1").is_none());
+    }
+
+    async fn assert_blocked(&self) {
+        let selected = self.bin.selected();
+        assert_eq!(
+            self.state.update_requires_stop(selected),
+            Err("OPENCODE_BUSY".into())
+        );
+        assert_eq!(
+            self.state
+                .with_idle_update(selected, true, async {
+                    panic!("polled update while remote work is unsettled")
+                })
+                .await,
+            Err::<(), _>("OPENCODE_BUSY".into())
+        );
+        assert_eq!(stats(&self.handle).await["busy"], true);
+    }
+
+    async fn wait_for_check(&self, after: u64) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while stats(&self.handle).await["checks"].as_u64().unwrap() <= after {
+                // The previous pass may still be completing when we retry.
+                assert_eq!(
+                    self.state.update_requires_stop(self.bin.selected()),
+                    Err("OPENCODE_BUSY".into())
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("missing status check");
+    }
+
+    async fn recover(&self) {
+        self.handle
+            .post("/test", "", Some(json!({"busy":false,"fail":false})))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match self.state.update_requires_stop(self.bin.selected()) {
+                    Ok(true) => break,
+                    Err(error) if error == "OPENCODE_BUSY" => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    result => panic!("unexpected update gate: {result:?}"),
+                }
+            }
+        })
+        .await
+        .expect("an idle session must become updatable on retry");
+        assert_eq!(
+            self.state
+                .with_idle_update(self.bin.selected(), true, async { Ok(7) })
+                .await,
+            Ok(7)
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_eof_after_204_blocks_update_until_idle() {
+    let mut run = ManagedTurn::start(ApiFlavor::V1, json!({"mode":"eof","fail":true})).await;
+    run.finish().await;
+    assert!(events(&run.emitter).iter().any(|(k, _)| k == "error"));
+    run.assert_blocked().await;
+    run.wait_for_check(0).await;
+    run.handle
+        .post("/test", "", Some(json!({"fail":false})))
+        .await
+        .unwrap();
+    run.assert_blocked().await;
+    run.wait_for_check(1).await;
+    run.assert_blocked().await;
+    assert_eq!(stats(&run.handle).await["aborts"], 0);
+    run.recover().await;
+}
+
+#[tokio::test]
+async fn late_idle_cannot_unlock_successor() {
+    let mut run = ManagedTurn::start(ApiFlavor::V1, json!({"mode":"eof","delay":true})).await;
+    run.finish().await;
+    run.assert_blocked().await;
+    run.wait_for_check(0).await;
+
+    // A new run on the same session is accepted while the old idle snapshot is in flight.
+    let (core, mut req, _) = fixture("next");
+    req.session_id = Some("ses_mock1".into());
+    let entry = core.registry.get("next").unwrap();
+    run_server_turn_with_probe_port(
+        core,
+        req,
+        run.bin.path.clone(),
+        run.state.clone(),
+        run.state.try_begin_turn().unwrap(),
+        entry.killed,
+        entry.pid,
+        0,
+    )
+    .await;
+    assert_eq!(stats(&run.handle).await["prompts"], 2);
+    run.handle
+        .post("/test", "", Some(json!({"delay":false})))
+        .await
+        .unwrap();
+    run.assert_blocked().await;
+    run.wait_for_check(1).await;
+    run.assert_blocked().await;
+    assert_eq!(stats(&run.handle).await["aborts"], 0);
+    run.recover().await;
+}
+
 struct CollectingEmitter(StdMutex<Vec<String>>);
 impl crate::event_sink::Emit for CollectingEmitter {
     fn emit_json(&self, _name: &str, raw_json: &str) {
@@ -208,14 +380,21 @@ async fn exercise_question_turn(reassigned: bool, cancel: bool) {
     let parked = parked_question(&registry).await;
     let selected = std::path::Path::new("opencode");
     assert_eq!(
-        server.with_idle_update(selected, true, async { Ok(()) }).await,
+        server
+            .with_idle_update(selected, true, async { Ok(()) })
+            .await,
         Err("OPENCODE_BUSY".into())
     );
     if cancel {
         assert!(registry.kill("oc-test-run"));
-        tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .unwrap()
+            .unwrap();
         server_task.abort();
-        assert!(events(&emitter).iter().any(|(k, _)| k == "question_settled"));
+        assert!(events(&emitter)
+            .iter()
+            .any(|(k, _)| k == "question_settled"));
         assert!(registry.get("oc-test-run").is_none());
         assert!(registry.get("ses_mock1").is_none());
         assert_eq!(server.update_requires_stop(selected), Ok(false));
@@ -483,21 +662,10 @@ fn sse_delimiters_accept_lf_and_crlf() {
 
 #[tokio::test]
 async fn form_and_permission_reply_failures_interrupt_the_session_and_settle() {
-    use crate::event_sink::{Emit, EventSink};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    struct Sink;
-    impl Emit for Sink {
-        fn emit_json(&self, _: &str, _: &str) {}
-    }
-    let core = TurnCore {
-        sink: EventSink::new(Arc::new(Sink)),
-        registry: Arc::default(),
-        engine_id: "opencode".into(),
-        run_id: "test".into(),
-        db: None,
-        followup: None,
-    };
+    let (core, _, _) = fixture("test");
+    core.registry.rekey("test", "ses_1".into());
     let form = json!({"type":"form.created","data":{"form":{
         "id":"frm_1","sessionID":"ses_1","fields":[{"key":"a","type":"string","hidden":true}]
     }}});

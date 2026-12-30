@@ -131,11 +131,11 @@ function PlanSummary({ engine, plan, confirming }: {
         <p className="text-body-2-regular text-text-secondary">{t("settings.cliUpdateOmpService")}</p>
       )}
 
-      {manual && !blockers.includes(manualHint) && (
+      {manual && !plan.blockers.includes("CLI_NATIVE_VERSION_UNAVAILABLE") && !blockers.includes(manualHint) && (
         <p className="text-body-2-regular text-text-secondary">{manualHint}</p>
       )}
       {blockers.length > 0 && (
-        <div className="flex flex-col gap-1">
+        <div role="alert" className="flex flex-col gap-1">
           {blockers.map((blocker) => (
             <p key={blocker} className="whitespace-pre-line text-body-2-regular text-text-error-primary">
               {blocker}
@@ -357,7 +357,7 @@ function PlanCommand({ label, command }: { label: string; command: string }) {
   return (
     <div className="flex flex-col gap-1">
       <p className="text-body-2-medium text-text-secondary">{label}</p>
-      <pre className="rounded-lg bg-background-secondary-default p-2 font-mono text-xs whitespace-pre-wrap break-all text-text-primary">
+      <pre className="select-text rounded-lg bg-background-secondary-default p-2 font-mono text-xs whitespace-pre-wrap break-all text-text-primary">
         {command}
       </pre>
     </div>

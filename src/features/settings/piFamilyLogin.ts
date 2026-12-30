@@ -1,5 +1,6 @@
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
+import { getOpenedTerminal } from "@/features/terminal/sessions";
 import {
   buildShellInvocation,
   closeLoginTab,
@@ -43,6 +44,7 @@ async function launchPiFamilyAuth(
     const executable = host.authExecutable;
     if (engine === "omp") {
       const command = buildShellInvocation(executable, ["auth-broker", action, provider], host);
+      if (getOpenedTerminal(id)?.instanceId !== host.instanceId) return false;
       await ipc.terminalWrite(id, command + ENTER, host.instanceId);
       launched = true;
     } else {

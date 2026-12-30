@@ -10,9 +10,11 @@
 //! [`OpencodeServerState`] and killed on app exit; an adopted server (the
 //! user's own `opencode serve`) is never touched.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -257,6 +259,9 @@ pub struct OpencodeServerState {
     cached: Mutex<Option<CachedServer>>,
     /// Serializes ensure so concurrent sends never spawn twice.
     ensure: tokio::sync::Mutex<()>,
+    /// A failed or cancelled wait must not make an unconfirmed retirement
+    /// look like an empty cache to the next installer or conversation.
+    retirement_unconfirmed: AtomicBool,
 }
 
 struct CachedServer {
@@ -269,9 +274,125 @@ struct ManagedServer {
     bin: String,
     port: u16,
     child: Child,
+    work: RemoteWork,
     // The last job handle owns the entire process tree, including npm shims.
     #[cfg(windows)]
     job: Option<Arc<crate::engine::job::KillOnCloseJob>>,
+}
+
+/// Each managed child owns one generation. A late status response can mark
+/// only the exact submissions captured before the request, never a later
+/// turn using the same session (or a replacement server on the same port).
+#[derive(Default)]
+struct RemoteWork {
+    pending: HashMap<(String, String, String), Arc<RemoteRun>>,
+    recovery: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteRun {
+    settled: AtomicBool,
+}
+
+impl RemoteRun {
+    pub(super) fn confirm(&self) {
+        self.settled.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for RemoteWork {
+    fn drop(&mut self) {
+        if let Some(task) = self.recovery.take() {
+            task.abort();
+        }
+    }
+}
+
+impl RemoteWork {
+    fn prune(&mut self) {
+        self.pending
+            .retain(|_, run| !run.settled.load(Ordering::Acquire));
+    }
+
+    // The plan API is synchronous. Start at most one bounded pass per
+    // generation and report busy until a subsequent attempt observes idle.
+    // Never transfer a turn lease to recovery or interrupt a successor.
+    fn busy(&mut self, server: &ServerHandle) -> bool {
+        self.prune();
+        if self.pending.is_empty() {
+            return false;
+        }
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return true;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return true;
+        };
+        let mut groups = HashMap::<String, Vec<_>>::new();
+        for ((directory, session, _), run) in &self.pending {
+            // V1 status is directory-scoped. V2 reports all active sessions.
+            let scope = if server.api == ApiFlavor::V1 {
+                directory.clone()
+            } else {
+                String::new()
+            };
+            groups
+                .entry(scope)
+                .or_default()
+                .push((session.clone(), run.clone()));
+        }
+        let server = server.clone();
+        self.recovery = Some(runtime.spawn(async move {
+            for (directory, runs) in groups {
+                let result = match server.api {
+                    ApiFlavor::V1 => {
+                        server
+                            .get_json(
+                                "/session/status",
+                                &[("directory", &directory)],
+                                HEALTH_TIMEOUT,
+                            )
+                            .await
+                    }
+                    ApiFlavor::V2 => {
+                        server
+                            .get_json("/api/session/active", &[], HEALTH_TIMEOUT)
+                            .await
+                    }
+                };
+                let Ok(body) = result else { continue };
+                let Some(statuses) = session_statuses(server.api, &body) else {
+                    continue;
+                };
+                for (session, run) in runs {
+                    // Idle sessions disappear from both maps. Retry is active.
+                    if statuses.get(&session).is_none_or(|s| s["type"] == "idle") {
+                        run.confirm();
+                    }
+                }
+            }
+        }));
+        true
+    }
+}
+
+fn session_statuses(api: ApiFlavor, body: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let statuses = match api {
+        ApiFlavor::V1 => body.as_object()?,
+        ApiFlavor::V2 => body.get("data")?.as_object()?,
+    };
+    // A JSON error / unexpected envelope is not an empty status map.
+    statuses
+        .values()
+        .all(|s| match api {
+            ApiFlavor::V1 => matches!(s["type"].as_str(), Some("busy" | "retry" | "idle")),
+            ApiFlavor::V2 => s["type"] == "running",
+        })
+        .then_some(statuses)
 }
 
 impl ManagedServer {
@@ -330,28 +451,55 @@ impl OpencodeServerState {
         })
     }
 
-    fn requires_stop(&self, selected: &Path) -> bool {
-        let cached = lock(&self.cached);
-        let Some(managed) = cached.as_ref().and_then(|s| s.managed.as_ref()) else {
-            return false;
+    /// Called with the turn lease held, immediately before polling the POST.
+    /// Dropping the caller without a confirmed outcome leaves this record live.
+    pub(super) fn begin_submission(
+        &self,
+        directory: &str,
+        session: &str,
+        run_id: &str,
+    ) -> Result<Option<Arc<RemoteRun>>, String> {
+        let mut cached = lock(&self.cached);
+        let Some(managed) = cached.as_mut().and_then(|s| s.managed.as_mut()) else {
+            return Ok(None);
         };
-        let bin = Path::new(&managed.bin);
-        resolve::paths_equal(bin, selected)
-            || crate::cli_lifecycle::same_npm_installation("opencode", bin, selected)
-            || matches!(
-                (dunce::canonicalize(bin), dunce::canonicalize(selected)),
-                (Ok(a), Ok(b)) if a == b
-            )
+        managed.work.prune();
+        let key = (directory.to_owned(), session.to_owned(), run_id.to_owned());
+        let std::collections::hash_map::Entry::Vacant(slot) = managed.work.pending.entry(key)
+        else {
+            return Err("CCGUI_OPENCODE_SESSION_BUSY".into());
+        };
+        Ok(Some(slot.insert(Arc::default()).clone()))
     }
 
-    pub(crate) fn update_requires_stop(&self, selected: &Path) -> Result<bool, String> {
+    fn requires_stop(&self) -> Result<bool, String> {
+        if self.retirement_unconfirmed.load(Ordering::Acquire) {
+            return Err("OPENCODE_RESTART_REQUIRED".into());
+        }
+        let mut cached = lock(&self.cached);
+        let Some(CachedServer {
+            handle,
+            managed: Some(managed),
+        }) = cached.as_mut()
+        else {
+            return Ok(false);
+        };
+        if managed.work.busy(handle) {
+            return Err("OPENCODE_BUSY".into());
+        }
+        // Replacing the selected installation and switching from another
+        // installation both require consent to retire the idle child.
+        Ok(true)
+    }
+
+    pub(crate) fn update_requires_stop(&self, _selected: &Path) -> Result<bool, String> {
         let _exclusive = self.try_update()?;
-        Ok(self.requires_stop(selected))
+        self.requires_stop()
     }
 
     pub(crate) async fn with_idle_update<T, F>(
         &self,
-        selected: &Path,
+        _selected: &Path,
         allow_stop: bool,
         update: F,
     ) -> Result<T, String>
@@ -360,7 +508,7 @@ impl OpencodeServerState {
     {
         let _exclusive = self.try_update()?;
         // A turn may have started a server since the confirmation was shown.
-        if !self.requires_stop(selected) {
+        if !self.requires_stop()? {
             return update.await;
         }
         if !allow_stop {
@@ -374,8 +522,12 @@ impl OpencodeServerState {
             .take()
             .and_then(|s| s.managed)
             .ok_or("CLI_PLAN_CHANGED")?;
+        self.retirement_unconfirmed.store(true, Ordering::Release);
         managed.terminate();
         let stopped = managed.wait_for_exit().await;
+        if stopped.is_ok() {
+            self.retirement_unconfirmed.store(false, Ordering::Release);
+        }
         #[cfg(not(windows))]
         // The files are already installed and verified. Never tell the user
         // that installation was cancelled or that another install is needed.
@@ -481,6 +633,35 @@ fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("no free port for opencode serve: {e}"))
 }
 
+fn same_installation(bin: &Path, selected: &Path) -> bool {
+    resolve::paths_equal(bin, selected)
+        || crate::cli_lifecycle::same_npm_installation("opencode", bin, selected)
+        || matches!(
+            (dunce::canonicalize(bin), dunce::canonicalize(selected)),
+            (Ok(a), Ok(b)) if resolve::paths_equal(&a, &b)
+        )
+}
+
+fn cached_handle(
+    state: &OpencodeServerState,
+    resolved: &str,
+) -> Result<Option<ServerHandle>, String> {
+    if state.retirement_unconfirmed.load(Ordering::Acquire) {
+        return Err("OPENCODE_RESTART_REQUIRED".into());
+    }
+    let cached = lock(&state.cached);
+    let Some(server) = cached.as_ref() else {
+        return Ok(None);
+    };
+    if let Some(managed) = &server.managed {
+        if !same_installation(Path::new(&managed.bin), Path::new(resolved)) {
+            // The caller holds a read lease. Only the consented updater may retire A.
+            return Err("OPENCODE_RESTART_REQUIRED".into());
+        }
+    }
+    Ok(Some(server.handle.clone()))
+}
+
 /// Ensure an opencode server answers and return its endpoint. Adopt a healthy
 /// server on `probe_port` (the user's own, never killed by us); otherwise
 /// spawn `opencode serve` on a free port and wait for health. The port is a
@@ -491,12 +672,13 @@ pub(crate) async fn ensure_server(
     probe_port: u16,
 ) -> Result<ServerHandle, String> {
     let _access = state.try_begin_turn()?;
-    if let Some(server) = lock(&state.cached).as_ref() {
-        return Ok(server.handle.clone());
+    let resolved = resolve::resolve_launchable_cli_binary(bin);
+    if let Some(handle) = cached_handle(state, &resolved)? {
+        return Ok(handle);
     }
     let _serialize = state.ensure.lock().await;
-    if let Some(server) = lock(&state.cached).as_ref() {
-        return Ok(server.handle.clone());
+    if let Some(handle) = cached_handle(state, &resolved)? {
+        return Ok(handle);
     }
 
     let default_origin = format!("http://127.0.0.1:{probe_port}");
@@ -512,7 +694,7 @@ pub(crate) async fn ensure_server(
             managed: None,
         }
     } else {
-        spawn_managed(resolve::resolve_launchable_cli_binary(bin)).await?
+        spawn_managed(resolved).await?
     };
     let handle = server.handle.clone();
     *lock(&state.cached) = Some(server);
@@ -552,6 +734,7 @@ async fn spawn_managed(resolved: String) -> Result<CachedServer, String> {
     let mut managed = ManagedServer {
         bin: resolved,
         port,
+        work: RemoteWork::default(),
         #[cfg(windows)]
         job: crate::engine::job::assign_kill_on_close(&child),
         child,
@@ -587,8 +770,307 @@ async fn spawn_managed(resolved: String) -> Result<CachedServer, String> {
 }
 
 #[cfg(test)]
+pub(super) mod managed_stub {
+    use super::*;
+    use std::path::PathBuf;
+
+    // Exercise real launch, process-tree retirement and HTTP discovery on both platforms.
+    pub(crate) struct Binary {
+        root: PathBuf,
+        pub(crate) path: String,
+    }
+
+    impl Binary {
+        pub(crate) fn new(version: &str, api: ApiFlavor) -> Self {
+            let root = std::env::temp_dir().join(format!("ccgui-oc-{}", uuid::Uuid::new_v4()));
+            let package = root.join("node_modules/opencode-ai");
+            std::fs::create_dir_all(&package).unwrap();
+            std::fs::write(
+                package.join("package.json"),
+                r#"{"name":"opencode-ai","bin":{"opencode":"server.cjs"}}"#,
+            )
+            .unwrap();
+            std::fs::write(package.join("version"), version).unwrap();
+            std::fs::write(package.join("api"), api.as_str()).unwrap();
+            std::fs::write(package.join("server.cjs"), r#"
+const read = name => require('fs').readFileSync(__dirname + '/' + name, 'utf8')
+const v2 = read('api') === 'v2'
+const stats = { version: read('version'), pid: process.pid, busy: false, prompts: 0, aborts: 0, checks: 0 }
+let stream, delayed
+require('http').createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost')
+  const path = url.pathname
+  const json = value => {
+    res.setHeader('Content-Type', 'application/json')
+    res.end(JSON.stringify(value))
+  }
+  if (path === '/global/health') return json({healthy: !v2})
+  if (path === '/api/session') return json({data: []})
+  if (path === '/test') {
+    let text = ''
+    for await (const chunk of req) text += chunk
+    if (text) Object.assign(stats, JSON.parse(text))
+    if (delayed && !stats.delay) { delayed({}); delayed = undefined }
+    return json(stats)
+  }
+  if (path === '/event' || path === '/api/event') {
+    stream = res
+    res.writeHead(200, {'Content-Type':'text/event-stream'})
+    return res.flushHeaders()
+  }
+  if (path === '/session/ses_mock1/prompt_async' || path === '/api/session/ses_mock1/prompt') {
+    stats.prompts++
+    if (stats.mode === 'reject') { res.writeHead(409); return res.end() }
+    stats.busy = true
+    if (stats.mode === 'pending') return
+    if (stats.mode === 'lost') return res.destroy()
+    if (v2) json({data:{sessionID:'ses_mock1'}})
+    else { res.writeHead(204); res.end() }
+    if (stats.mode === 'eof') stream.end()
+    if (stats.mode === 'idle') {
+      stats.busy = false
+      stream.end('data: {"type":"session.status","properties":{"sessionID":"ses_mock1","status":{"type":"idle"}}}\n\n')
+    }
+    return
+  }
+  if (path === '/session/ses_mock1/abort' || path === '/api/session/ses_mock1/interrupt') {
+    stats.aborts++
+    if (stats.abort === 'timeout') return
+    if (stats.abort === 'disconnect') return res.destroy()
+    if (stats.abort === 'refuse') return json(false)
+    stats.busy = false
+    if (v2) { res.writeHead(204); return res.end() }
+    return json(true)
+  }
+  if (path === '/session/status' || path === '/api/session/active') {
+    stats.checks++
+    if (stats.fail) { res.writeHead(503); return res.end() }
+    if (stats.delay) { delayed = json; return }
+    if (v2) return json({data: stats.busy ? {ses_mock1:{type:'running'}} : {}})
+    if (url.searchParams.get('directory') !== '/tmp') { res.writeHead(400); return res.end() }
+    return json(stats.busy ? {ses_mock1:{type:'busy'}} : {})
+  }
+  json({})
+}).listen(Number(process.argv[process.argv.indexOf('--port') + 1]), '127.0.0.1')
+"#).unwrap();
+            #[cfg(windows)]
+            let path = {
+                let path = root.join("opencode.cmd");
+                std::fs::write(
+                    &path,
+                    "@echo off\r\nnode \"%~dp0node_modules/opencode-ai/server.cjs\" %*\r\n",
+                )
+                .unwrap();
+                path
+            };
+            #[cfg(unix)]
+            let path = {
+                use std::os::unix::fs::PermissionsExt;
+                let path = root.join("opencode");
+                std::fs::write(&path, "#!/bin/sh\nexec node \"$(dirname \"$0\")/node_modules/opencode-ai/server.cjs\" \"$@\"\n").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                path
+            };
+            Self {
+                root,
+                path: path.to_string_lossy().into_owned(),
+            }
+        }
+
+        pub(crate) fn selected(&self) -> &Path {
+            Path::new(&self.path)
+        }
+    }
+
+    impl Drop for Binary {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub(crate) async fn stats(server: &ServerHandle) -> Value {
+        server.get_json("/test", &[], HEALTH_TIMEOUT).await.unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use managed_stub::{stats, Binary};
+
+    #[test]
+    fn status_recovery_rejects_negative_and_unknown_envelopes() {
+        for body in [
+            json!(false),
+            json!({"busy":true}),
+            json!({"error":"unavailable"}),
+            json!([]),
+        ] {
+            for api in [ApiFlavor::V1, ApiFlavor::V2] {
+                assert!(session_statuses(api, &body).is_none());
+            }
+        }
+        assert!(session_statuses(ApiFlavor::V2, &json!({})).is_none());
+        assert!(session_statuses(ApiFlavor::V1, &json!({"ses_mock1":{"type":"retry"}})).is_some());
+    }
+
+    #[tokio::test]
+    async fn same_installation_alias_reuses_the_managed_process() {
+        let bin = Binary::new("1.0", ApiFlavor::V1);
+        let state = OpencodeServerState::default();
+        let first = ensure_server(&state, &bin.path, 0).await.unwrap();
+        let dir = bin.selected().parent().unwrap();
+        let alias = dir
+            .join("node_modules")
+            .join("..")
+            .join(bin.selected().file_name().unwrap());
+        let reused = ensure_server(&state, alias.to_str().unwrap(), 0)
+            .await
+            .unwrap();
+        assert_eq!(stats(&reused).await["pid"], stats(&first).await["pid"]);
+        #[cfg(windows)]
+        {
+            let ps1 = dir.join("opencode.ps1");
+            std::fs::write(
+                &ps1,
+                r#"& node "$basedir/node_modules/opencode-ai/server.cjs" $args"#,
+            )
+            .unwrap();
+            assert!(same_installation(bin.selected(), &ps1));
+            let reused = ensure_server(&state, ps1.to_str().unwrap(), 0)
+                .await
+                .unwrap();
+            assert_eq!(stats(&reused).await["pid"], stats(&first).await["pid"]);
+        }
+        state.kill_spawned();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_stop_never_permits_a_second_install_or_restart() {
+        let state = OpencodeServerState::default();
+        // Simulate a wrapper exiting while its listener remains reachable.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = tokio::process::Command::new("node")
+            .args(["-e", ""])
+            .spawn()
+            .unwrap();
+        child.wait().await.unwrap();
+        *lock(&state.cached) = Some(CachedServer {
+            handle: ServerHandle {
+                origin: format!("http://127.0.0.1:{port}"),
+                api: ApiFlavor::V1,
+                auth: None,
+            },
+            managed: Some(ManagedServer {
+                bin: "a".into(),
+                port,
+                child,
+                work: RemoteWork::default(),
+                #[cfg(windows)]
+                job: None,
+            }),
+        });
+        let selected = Path::new("b");
+        let mut ran = false;
+        let result = state
+            .with_idle_update(selected, true, async {
+                ran = true;
+                Ok(())
+            })
+            .await;
+        assert_eq!(ran, cfg!(not(windows)));
+        assert_eq!(
+            result.unwrap_err(),
+            if cfg!(windows) {
+                "OPENCODE_STOP_FAILED"
+            } else {
+                "OPENCODE_RETIRE_FAILED"
+            }
+        );
+        assert_eq!(
+            state.update_requires_stop(selected).unwrap_err(),
+            "OPENCODE_RESTART_REQUIRED"
+        );
+        assert_eq!(
+            ensure_server(&state, "b", 0).await.unwrap_err(),
+            "OPENCODE_RESTART_REQUIRED"
+        );
+        assert_eq!(
+            state
+                .with_idle_update(selected, true, async {
+                    panic!("installer ran after an unconfirmed stop")
+                })
+                .await,
+            Err::<(), _>("OPENCODE_RESTART_REQUIRED".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_a_to_b_never_reuses_a() {
+        let a = Binary::new("1.0", ApiFlavor::V1);
+        let b = Binary::new("2.0", ApiFlavor::V1);
+        let state = OpencodeServerState::default();
+        let first = ensure_server(&state, &a.path, 0).await.unwrap();
+        let original = stats(&first).await;
+        assert_eq!(original["version"], "1.0");
+        assert_eq!(state.update_requires_stop(b.selected()), Ok(true));
+        assert_eq!(
+            state
+                .with_idle_update(b.selected(), false, async {
+                    panic!("unconfirmed installer was polled")
+                })
+                .await,
+            Err::<(), _>("CLI_PLAN_CHANGED".into())
+        );
+        let turn = state.try_begin_turn().unwrap();
+        let error = ensure_server(&state, &b.path, 0).await.unwrap_err();
+        assert!(error.contains("OPENCODE_RESTART_REQUIRED"));
+        assert!(!error.contains(&first.origin));
+        assert_eq!(
+            state
+                .with_idle_update(b.selected(), true, async {
+                    panic!("installer ran during a turn")
+                })
+                .await,
+            Err::<(), _>("OPENCODE_BUSY".into())
+        );
+        drop(turn);
+
+        // Force the second cache lookup after another initializer publishes A.
+        let serial = state.ensure.lock().await;
+        let cached = lock(&state.cached).take();
+        let pending = ensure_server(&state, &b.path, 0);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("initialization bypassed serialization"),
+            _ = std::future::ready(()) => {}
+        }
+        *lock(&state.cached) = cached;
+        drop(serial);
+        assert!(pending
+            .await
+            .unwrap_err()
+            .contains("OPENCODE_RESTART_REQUIRED"));
+        let same = ensure_server(&state, &a.path, 0).await.unwrap();
+        assert_eq!(stats(&same).await["pid"], original["pid"]);
+        state
+            .with_idle_update(b.selected(), true, async {
+                assert_eq!(state.try_begin_turn().unwrap_err(), "OPENCODE_UPDATING");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(first.get_json("/test", &[], HEALTH_TIMEOUT).await.is_err());
+        let next = ensure_server(&state, &b.path, 0).await.unwrap();
+        let current = stats(&next).await;
+        assert_ne!(current["pid"], original["pid"]);
+        assert_eq!(current["version"], "2.0");
+        state.kill_spawned();
+    }
 
     #[tokio::test]
     async fn concurrent_turns_block_updates_until_the_last_lease_drops() {
@@ -682,6 +1164,7 @@ mod tests {
         let mut managed = ManagedServer {
             bin: "node".into(),
             port: 0,
+            work: RemoteWork::default(),
             child,
             #[cfg(windows)]
             job: None,
@@ -715,6 +1198,7 @@ mod tests {
             managed: Some(ManagedServer {
                 bin: "/usr/bin/opencode".into(),
                 port,
+                work: RemoteWork::default(),
                 child,
             }),
         });
@@ -736,38 +1220,19 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn managed_server_requires_matching_consent_and_recovers_after_failed_install() {
-        let dir = std::env::temp_dir().join(format!("ccgui-oc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&dir).unwrap();
-        let bin = dir.join("opencode.cmd");
-        std::fs::write(&bin, "@echo off\r\nnode \"%~dp0server.cjs\" %*\r\n").unwrap();
-        std::fs::write(
-            dir.join("server.cjs"),
-            r#"
-const port = Number(process.argv[process.argv.indexOf('--port') + 1]);
-require('http').createServer((req, res) => {
-  res.setHeader('Content-Type', 'application/json');
-  res.end(JSON.stringify({healthy: true}));
-}).listen(port, '127.0.0.1');
-"#,
-        )
-        .unwrap();
+    async fn managed_server_requires_consent_and_recovers_after_failed_install() {
+        let a = Binary::new("1.0", ApiFlavor::V1);
+        let b = Binary::new("2.0", ApiFlavor::V1);
+        let bin = a.selected();
         let state = OpencodeServerState::default();
-        let running = spawn_managed(bin.to_string_lossy().into_owned())
-            .await
-            .unwrap();
+        let running = spawn_managed(a.path.clone()).await.unwrap();
         let original_port = running.managed.as_ref().unwrap().port;
         *lock(&state.cached) = Some(running);
-        let other = dir.join("other.cmd");
-        assert_eq!(state.update_requires_stop(&other), Ok(false));
-        assert_eq!(
-            state.with_idle_update(&other, true, async { Ok(()) }).await,
-            Ok(())
-        );
-        assert_eq!(state.update_requires_stop(&bin), Ok(true));
+        assert_eq!(state.update_requires_stop(b.selected()), Ok(true));
+        assert_eq!(state.update_requires_stop(bin), Ok(true));
         assert_eq!(
             state
-                .with_idle_update(&bin, false, async { Ok(()) })
+                .with_idle_update(bin, false, async { Ok(()) })
                 .await
                 .unwrap_err(),
             "CLI_PLAN_CHANGED"
@@ -776,7 +1241,7 @@ require('http').createServer((req, res) => {
             .await
             .is_ok());
         let result = state
-            .with_idle_update(&bin, true, async {
+            .with_idle_update(b.selected(), true, async {
                 assert_eq!(state.try_begin_turn().unwrap_err(), "OPENCODE_UPDATING");
                 assert!(tokio::net::TcpStream::connect(("127.0.0.1", original_port))
                     .await
@@ -785,13 +1250,14 @@ require('http').createServer((req, res) => {
             })
             .await;
         assert_eq!(result.unwrap_err(), "CLI_VERIFY_FAILED");
-        assert_eq!(state.update_requires_stop(&bin), Ok(true));
-        let restored = ensure_server(&state, "unused", 0).await.unwrap();
+        assert_eq!(state.update_requires_stop(bin), Ok(true));
+        let restored = ensure_server(&state, &a.path, 0).await.unwrap();
         assert!(healthy_v1(&restored.origin, restored.auth.as_deref()).await);
+        assert_eq!(stats(&restored).await["version"], "1.0");
 
         let result = state
-            .with_idle_update(&bin, true, async {
-                std::fs::write(&bin, "@exit /b 1\r\n").unwrap();
+            .with_idle_update(bin, true, async {
+                std::fs::write(bin, "@exit /b 1\r\n").unwrap();
                 Err::<(), _>("CLI_INSTALL_FAILED".into())
             })
             .await;
@@ -799,9 +1265,8 @@ require('http').createServer((req, res) => {
             result.unwrap_err(),
             "CLI_INSTALL_FAILED\nOPENCODE_RESTORE_FAILED"
         );
-        assert_eq!(state.update_requires_stop(&bin), Ok(false));
+        assert_eq!(state.update_requires_stop(bin), Ok(false));
         assert!(lock(&state.cached).is_none());
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

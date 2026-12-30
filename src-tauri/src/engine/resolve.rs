@@ -885,53 +885,228 @@ fn build_seed_search_paths(extra_paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
-/// Shells use the same policy as engine launches. Only a matching executable
-/// name can be selected through PATH. A renamed override must be invoked by
-/// its absolute path, never by exposing unrelated tools from its directory.
+pub(crate) const CLI_PATH_CONFLICT: &str = "CLI_PATH_CONFLICT";
+
+/// External commands are searched directory first, then extension. PowerShell
+/// tries scripts before PATHEXT even when .PS1 is absent from that list.
+#[cfg(windows)]
+fn shell_extensions(program: &Path, pathext: Option<&OsStr>) -> Vec<String> {
+    let mut extensions = Vec::new();
+    if program.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe")
+    }) {
+        extensions.push(".ps1".to_owned());
+    }
+    for ext in pathext
+        .and_then(OsStr::to_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+    {
+        if ext.starts_with('.') && !ext.contains(['/', '\\', ':']) {
+            extensions.push(ext.to_owned());
+        }
+    }
+    extensions
+}
+
+/// The CLI resolver and the shell can prefer different files in the same
+/// directory. Select the intended file independently of the shell's PATHEXT.
+fn ordinary_candidate(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let bin = prefer_windows_executable_variant(dir.join(name));
+        (bin.extension().is_some() && bin.is_file()).then_some(bin)
+    }
+    #[cfg(not(windows))]
+    {
+        // An empty PATH entry means cwd. Asking which for a bare name here
+        // would instead search the entire parent PATH.
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        which::which(dir.join(name)).ok()
+    }
+}
+
+fn shell_candidate(dir: &Path, name: &str, extensions: &[String]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        extensions
+            .iter()
+            .map(|ext| dir.join(format!("{name}{ext}")))
+            .find(|bin| bin.is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = extensions;
+        ordinary_candidate(dir, name)
+    }
+}
+
+/// Only a matching command can be selected through PATH. Renamed binaries
+/// remain absolute-only overrides and private runtimes stay out of the shell.
+fn terminal_override(name: &str, bin: &str) -> Option<PathBuf> {
+    let path = strip_verbatim(upgrade_executable_variant(
+        crate::settings::validate_bin_override(bin).ok()?,
+    ));
+    #[cfg(windows)]
+    let matches = !windows_codex::is_bundled(&path)
+        && path
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(name));
+    #[cfg(not(windows))]
+    let matches = path.file_name() == Some(OsStr::new(name));
+    matches.then_some(path)
+}
+
+fn terminal_path_with_dirs(
+    settings: &crate::settings::AppSettings,
+    ordinary: Vec<PathBuf>,
+    extensions: &[String],
+) -> Result<OsString, String> {
+    #[cfg(windows)]
+    let ordinary: Vec<_> = ordinary
+        .into_iter()
+        .filter(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir))
+        .collect();
+    let mut winners = std::collections::HashMap::new();
+    let mut priority = Vec::new();
+    for engine in crate::config::ENGINES {
+        let name = super::cli_binary_name(engine);
+        if let Some(bin) = settings
+            .bin_override(engine)
+            .and_then(|s| terminal_override(name, s))
+        {
+            push_unique_path(&mut priority, bin.parent().unwrap().to_owned());
+            winners.insert(name, bin);
+        }
+    }
+    if !winners.contains_key("codex") {
+        if let Some(bin) = super::discovery::codex_bin_from_home(settings) {
+            let bin = PathBuf::from(bin);
+            if let Some(dir) = bin.parent().filter(|dir| dir.is_absolute()) {
+                #[cfg(windows)]
+                let eligible = !windows_codex::is_bundled(dir) && bin.extension().is_some();
+                #[cfg(not(windows))]
+                let eligible = which::which(&bin).is_ok();
+                if eligible {
+                    push_unique_path(&mut priority, dir.to_owned());
+                    winners.insert("codex", bin);
+                }
+            }
+        }
+    }
+
+    // Promoting a directory can shadow another command with no override.
+    // Protect its ordinary winner too. Each additional directory comes from
+    // a previously unseen command, so even transitive collisions are bounded.
+    let mut dependencies = Vec::new();
+    while dependencies.len() < priority.len() {
+        let index = dependencies.len();
+        let mut before = Vec::new();
+        for engine in crate::config::ENGINES {
+            let name = super::cli_binary_name(engine);
+            if shell_candidate(&priority[index], name, extensions).is_none() {
+                continue;
+            }
+            let bin = match winners.entry(name) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let Some(bin) = ordinary
+                        .iter()
+                        .find_map(|dir| ordinary_candidate(dir, name))
+                    else {
+                        continue;
+                    };
+                    entry.insert(bin)
+                }
+            };
+            let selected = bin.parent().unwrap();
+            if !paths_equal(&priority[index], selected) {
+                push_unique_path(&mut priority, selected.to_owned());
+                before.push(selected.to_owned());
+            }
+        }
+        dependencies.push(before);
+    }
+
+    // A competing directory must follow the chosen one. Take the first
+    // unblocked directory each time to preserve priority on ties.
+    let mut ordered: Vec<PathBuf> = Vec::new();
+    while !priority.is_empty() {
+        let next = dependencies
+            .iter()
+            .position(|before| {
+                before
+                    .iter()
+                    .all(|dir| ordered.iter().any(|other| paths_equal(other, dir)))
+            })
+            .ok_or(CLI_PATH_CONFLICT)?;
+        dependencies.remove(next);
+        ordered.push(priority.remove(next));
+    }
+    let prefix = ordered.len();
+    for dir in ordinary {
+        if !ordered[..prefix]
+            .iter()
+            .any(|first| paths_equal(first, &dir))
+        {
+            ordered.push(dir);
+        }
+    }
+    // Directory order alone cannot fix e.g. a .ps1 ahead of a selected .exe
+    // in the very same directory. Never silently substitute another file.
+    for (name, selected) in winners {
+        let actual = ordered
+            .iter()
+            .find_map(|dir| shell_candidate(dir, name, extensions));
+        if !actual.is_some_and(|bin| paths_equal(&bin, &selected)) {
+            return Err(CLI_PATH_CONFLICT.into());
+        }
+    }
+    std::env::join_paths(ordered).map_err(|_| CLI_PATH_CONFLICT.to_owned())
+}
+
+pub(crate) fn terminal_search_path_for_shell(
+    settings: &crate::settings::AppSettings,
+    base: Option<&OsStr>,
+    program: &Path,
+    pathext: Option<&OsStr>,
+) -> Result<OsString, String> {
+    let mut ordinary = build_seed_search_paths(&cached_extra_search_paths());
+    if let Some(base) = base {
+        for dir in std::env::split_paths(base) {
+            push_unique_path(&mut ordinary, dir);
+        }
+    }
+    #[cfg(windows)]
+    let extensions = shell_extensions(program, pathext);
+    #[cfg(not(windows))]
+    let extensions = {
+        let _ = (program, pathext);
+        Vec::new()
+    };
+    terminal_path_with_dirs(settings, ordinary, &extensions)
+}
+
 pub(crate) fn terminal_search_path(
     settings: &crate::settings::AppSettings,
     base: Option<&OsStr>,
 ) -> Result<OsString, String> {
-    let mut paths = Vec::new();
-    for engine in crate::config::ENGINES {
-        let Some(bin) = settings
-            .bin_override(engine)
-            .filter(|bin| !bin.trim().is_empty())
-        else {
-            continue;
-        };
-        let Ok(path) = crate::settings::validate_bin_override(bin) else {
-            continue;
-        };
-        let path = strip_verbatim(upgrade_executable_variant(path));
-        #[cfg(windows)]
-        let matches = path
-            .file_stem()
-            .is_some_and(|s| s.eq_ignore_ascii_case(OsStr::new(super::cli_binary_name(engine))));
-        #[cfg(not(windows))]
-        let matches = path.file_name() == Some(OsStr::new(super::cli_binary_name(engine)));
-        if matches {
-            if let Some(parent) = path.parent() {
-                push_unique_path(&mut paths, parent.to_owned());
-            }
-        }
-    }
-    if let Some(bin) = super::discovery::codex_bin_from_home(settings) {
-        if let Some(parent) = Path::new(&bin).parent().filter(|dir| dir.is_absolute()) {
-            push_unique_path(&mut paths, parent.to_owned());
-        }
-    }
-    for dir in build_seed_search_paths(&cached_extra_search_paths()) {
-        push_unique_path(&mut paths, dir);
-    }
-    if let Some(base) = base {
-        for dir in std::env::split_paths(base) {
-            push_unique_path(&mut paths, dir);
-        }
-    }
-    #[cfg(windows)]
-    paths.retain(|dir| dir.is_absolute() && !windows_codex::is_bundled(dir));
-    std::env::join_paths(paths).map_err(|e| format!("invalid terminal PATH: {e}"))
+    let shell = settings
+        .terminal_shell_path
+        .as_deref()
+        .unwrap_or("powershell.exe");
+    terminal_search_path_for_shell(
+        settings,
+        base,
+        Path::new(shell),
+        std::env::var_os("PATHEXT").as_deref(),
+    )
 }
 
 /// PATH for child processes that may run shebang shims (`#!/usr/bin/env …`).
@@ -1067,7 +1242,7 @@ pub(crate) fn command_for_binary(bin: &str) -> Command {
 /// settings validator canonicalizes bin overrides) — cmd.exe cannot parse
 /// verbatim paths, so a wrapped spawn would fail on them. UNC shares keep
 /// their prefix (stripping would change the path's meaning).
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(stripped) = s.strip_prefix(r"\\?\") {
         if !stripped.starts_with(r"UNC\") {
@@ -1113,9 +1288,7 @@ pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<Pa
             let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
             return windows_codex::find(local.as_deref(), dirs);
         }
-        dirs.into_iter()
-            .map(|dir| prefer_windows_executable_variant(dir.join(name)))
-            .find(|bin| bin.extension().is_some() && bin.is_file())
+        dirs.iter().find_map(|dir| ordinary_candidate(dir, name))
     }
     #[cfg(not(windows))]
     {

@@ -162,6 +162,8 @@ const fontMocks = vi.hoisted(() => {
 
 
 import i18n from "@/lib/i18n";
+import { runLaunchScript } from "@/features/launch-script/run";
+import { useTerminalStore } from "./store";
 import { TerminalView } from "./TerminalView";
 import { computedMonoFontStack, terminalFontFamily, terminalFontSize } from "./appearance";
 import {
@@ -435,6 +437,13 @@ describe("TerminalView wiring", () => {
     expect(ipcMocks.terminalOpen).toHaveBeenCalledWith(expect.objectContaining({ purpose: "legacyCmd" }));
   });
 
+  it("translates CLI path conflicts on terminal open", async () => {
+    ipcMocks.terminalOpen.mockRejectedValueOnce(new Error("CLI_PATH_CONFLICT"));
+    await mount();
+    expect(container?.textContent).toContain(i18n.t("settings.cliUpdateErrors.CLI_PATH_CONFLICT"));
+    expect(ipcMocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
   it("retains Ctrl+C during a slow installer reservation without sending other bytes", async () => {
     let finish!: () => void;
     ipcMocks.terminalOpen.mockImplementationOnce(() => new Promise((resolve) => {
@@ -472,6 +481,65 @@ describe("TerminalView wiring", () => {
     expect(ipcMocks.terminalWrite.mock.calls).toEqual([
       [ID, "ab", "pty-1"],
       [ID, "c", "pty-1"],
+    ]);
+  });
+
+  it("tab_remount_preserves_enter_and_orders_new_input", async () => {
+    const first = Promise.withResolvers<void>();
+    ipcMocks.terminalWrite.mockReturnValueOnce(first.promise);
+    await mount();
+    xtermMocks.instances[0].emitData("echo 1");
+    xtermMocks.instances[0].emitData("\r");
+    await unmount();
+    await mount();
+    xtermMocks.instances[1].emitData("echo 2\r");
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([[ID, "echo 1", "pty-1"]]);
+    await act(async () => first.resolve());
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledOnce();
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([
+      [ID, "echo 1", "pty-1"], [ID, "\recho 2\r", "pty-1"],
+    ]);
+  });
+
+  it("reports a delayed write error only to the newly attached view", async () => {
+    const first = Promise.withResolvers<void>();
+    ipcMocks.terminalWrite.mockReturnValueOnce(first.promise);
+    await mount();
+    xtermMocks.instances[0].emitData("x");
+    await unmount();
+    await mount();
+    await act(async () => first.reject(new Error("write denied")));
+    expect(container?.textContent).toContain("write denied");
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledOnce();
+  });
+
+  it("restart_invalidates_input_before_close_ack", async () => {
+    const first = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    await mount();
+    useTerminalStore.setState({
+      open: true,
+      tabsByWorkspace: { [CWD]: [{ id: ID, purpose: "interactive" }] },
+      activeByWorkspace: { [CWD]: ID },
+    });
+    localStorage.setItem("ccgui-next.launchTerminal.interactive." + CWD, JSON.stringify(ID));
+    ipcMocks.terminalWrite.mockReturnValueOnce(first.promise);
+    ipcMocks.terminalClose.mockReturnValueOnce(closing.promise);
+    ipcMocks.terminalOpen.mockResolvedValueOnce({ instanceId: "pty-2", host: null });
+    xtermMocks.instances[0].emitData("first");
+    xtermMocks.instances[0].emitData("stale\r");
+    const running = runLaunchScript(CWD, {
+      id: "run", shell: "default", label: "", script: "script\r\n",
+    });
+    expect(ipcMocks.terminalClose).toHaveBeenCalledExactlyOnceWith(ID);
+    await act(async () => first.reject(new Error("Terminal session not found")));
+    xtermMocks.instances[0].emitData("during close");
+    await flush();
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledOnce();
+    await act(async () => { closing.resolve(); await running; });
+    expect(ipcMocks.terminalOpen).toHaveBeenCalledTimes(2);
+    expect(ipcMocks.terminalWrite.mock.calls).toEqual([
+      [ID, "first", "pty-1"], [ID, "script\r", "pty-2"],
     ]);
   });
 

@@ -32,7 +32,7 @@ fn prepare_prompt(
     directory: &str,
     session_id: &str,
     req: &SendRequest,
-) -> Result<(String, reqwest::RequestBuilder), String> {
+) -> Result<reqwest::RequestBuilder, String> {
     let body = match server.api {
         ApiFlavor::V1 => {
             let mut parts = vec![json!({ "type": "text", "text": req.prompt })];
@@ -82,26 +82,23 @@ fn prepare_prompt(
         ApiFlavor::V2 => format!("/api/session/{session_id}/prompt"),
     };
 
-    let request =
-        server.prepare_request(reqwest::Method::POST, &path, Some(directory), Some(body))?;
-    Ok((path, request))
+    server.prepare_request(reqwest::Method::POST, &path, Some(directory), Some(body))
 }
 
 // The server interrupt API addresses a whole session. Once its alias has
 // transferred, a delayed cancellation must never target the next turn.
-pub(super) async fn stop(
+pub(super) async fn interrupt_owned(
     core: &TurnCore,
-    state: &mut TurnState,
     server: &ServerHandle,
     directory: &str,
     session_id: &str,
     killed: &AtomicBool,
-) {
+) -> bool {
     let owns_session = core.registry.get(session_id).is_some_and(|entry| {
         entry.run_id == core.run_id && std::ptr::eq(entry.killed.as_ref(), killed)
     });
     // Leave time for local cleanup before the registry's forced abort.
-    if owns_session
+    owns_session
         && matches!(
             tokio::time::timeout(
                 Duration::from_secs(3),
@@ -110,7 +107,19 @@ pub(super) async fn stop(
             .await,
             Ok(Ok(()))
         )
-    {
+}
+
+pub(super) async fn stop(
+    core: &TurnCore,
+    state: &mut TurnState,
+    view: &mut TurnView,
+    server: &ServerHandle,
+    directory: &str,
+    session_id: &str,
+    killed: &AtomicBool,
+) {
+    if interrupt_owned(core, server, directory, session_id, killed).await {
+        view.confirm_remote();
         return;
     }
     core.dispatch_event(
@@ -122,29 +131,41 @@ pub(super) async fn stop(
 pub(super) async fn prompt(
     core: &TurnCore,
     state: &mut TurnState,
+    view: &mut TurnView,
+    lifecycle: &OpencodeServerState,
     server: &ServerHandle,
     directory: &str,
     session_id: &str,
     req: &SendRequest,
     killed: &AtomicBool,
 ) -> Result<bool, String> {
-    let (path, request) = prepare_prompt(server, directory, session_id, req)?;
+    let request = prepare_prompt(server, directory, session_id, req)?;
     // Image reads may race Stop. Until submission starts, there is nothing
     // owned by this turn to abort on the server.
     if killed.load(Ordering::SeqCst) {
         return Ok(false);
     }
+    // The POST may reach the child even if the task is cancelled before
+    // reqwest sees any response. The managed generation retains the record.
+    view.remote = lifecycle.begin_submission(directory, session_id, &core.run_id)?;
     let error = tokio::select! {
         biased;
         result = request.send() => match result {
             Ok(response) => {
-                // A definite rejection (e.g. session busy) is not our turn.
-                return ServerHandle::check_post_response(&path, response).await
-                    .map(|()| true)
-                    .map_err(|e| format!("opencode 任务下发失败:{e}"));
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(true);
+                }
+                // Validation, authorization and session conflicts occur before
+                // admission. A server-side failure may follow admission.
+                if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 409 | 422) {
+                    view.confirm_remote();
+                }
+                return Err(format!("opencode 任务下发失败 ({status})"));
             }
             Err(e) if e.is_connect() || e.is_builder() => {
-                return Err(format!("opencode 任务下发失败:{e}"));
+                view.confirm_remote();
+                return Err(format!("opencode 任务下发失败:{}", e.without_url()));
             }
             Err(e) => Some(e),
         },
@@ -152,7 +173,7 @@ pub(super) async fn prompt(
     };
     // A timeout or dropped connection can hide a successful submission.
     // Do not retry the prompt. Interrupt it before releasing the session.
-    stop(core, state, server, directory, session_id, killed).await;
+    stop(core, state, view, server, directory, session_id, killed).await;
     match error {
         Some(error) if !state.saw_error => Err(format!(
             "CCGUI_OPENCODE_RECEIPT_LOST: {}",

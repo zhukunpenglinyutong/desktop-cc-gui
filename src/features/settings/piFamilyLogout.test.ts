@@ -57,7 +57,7 @@ describe("Pi family subscription logout", () => {
   it("runs OMP logout for the selected credential id in a new terminal tab", async () => {
     expect(await launchPiFamilyLogout("omp", "openai-codex")).toBe(true);
     expect(newTab).toHaveBeenCalledWith("/project");
-    expect(terminalWrite).toHaveBeenCalledWith(
+    expect(terminalWrite).toHaveBeenCalledExactlyOnceWith(
       "term-1",
       "'/opt/bin/omp' 'auth-broker' 'logout' 'openai-codex'\r", "pty-1",
     );
@@ -74,10 +74,30 @@ describe("Pi family subscription logout", () => {
     const result = launchPiFamilyLogout("pi", "openai-codex");
     await vi.advanceTimersByTimeAsync(2500);
     expect(terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "'/opt/bin/pi'\r", "pty-1");
-    backlog.mockReturnValue("TUI".repeat(80));
-    await vi.advanceTimersByTimeAsync(200);
+    const header = "prompt'/opt/bin/pi'\r\npi v0.65.0\r\nesc to interrupt\r\n/ for comm";
+    backlog.mockReturnValue(header);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(terminalWrite).toHaveBeenCalledOnce();
+    backlog.mockReturnValue(header + "ands\r\n! to run bash");
+    await vi.advanceTimersByTimeAsync(500);
     await expect(result).resolves.toBe(true);
     expect(terminalWrite).toHaveBeenCalledWith("term-1", "/logout\r", "pty-1");
+    expect(piFamilyAuthList).not.toHaveBeenCalled();
+  });
+
+  it("leaves a denied script visible and does not start a logout or poll", async () => {
+    vi.useFakeTimers();
+    const error = "File pi.ps1 cannot be loaded because running scripts is disabled on this system.";
+    terminalWrite.mockImplementationOnce(async () => {
+      backlog.mockReturnValue("prompt\r\n" + error + "\r\nPSSecurityException\r\nPS C:\\project> ");
+    });
+    const result = launchPiFamilyLogout("pi", "anthropic");
+    await vi.advanceTimersByTimeAsync(18_000);
+    await expect(result).resolves.toBe(false);
+    expect(terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "'/opt/bin/pi'\r", "pty-1");
+    expect(closeTab).not.toHaveBeenCalled();
+    expect(backlog()).toContain(error);
+    expect(piFamilyAuthList).not.toHaveBeenCalled();
   });
 
   it("closes only its tab on timeout without typing /logout into the shell", async () => {
@@ -92,12 +112,14 @@ describe("Pi family subscription logout", () => {
   it("waits for delivery of /logout and reports a rejected write", async () => {
     vi.useFakeTimers();
     terminalWrite.mockImplementationOnce(async () => {
-      backlog.mockReturnValue("TUI".repeat(80));
+      backlog.mockReturnValue("prompt\r\npi v0.65.0\r\nesc to interrupt\r\n/ for commands\r\n! to run bash");
     }).mockRejectedValueOnce(new Error("closed"));
     const result = launchPiFamilyLogout("pi", "anthropic");
-    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(800);
     await expect(result).resolves.toBe(false);
-    expect(closeTab).toHaveBeenCalledWith("/project", "term-1");
+    expect(terminalWrite).toHaveBeenCalledTimes(2);
+    expect(closeTab).not.toHaveBeenCalled();
+    expect(backlog()).toContain("/ for commands");
   });
 
   it("quotes a custom binary for the host Git Bash shell", async () => {

@@ -114,11 +114,15 @@ export async function waitForSession(id: string, timeoutMs = 5000): Promise<bool
 interface LoginTab {
   id: string;
   instanceId?: string;
+  beforeLaunch?: string;
 }
 
 export function closeLoginTab(workspace: string, tab: LoginTab) {
   const current = getOpenedTerminal(tab.id);
   if (current && current.instanceId !== tab.instanceId) return;
+  // A rejected launch can leave its only diagnostic in the PTY, even if it
+  // already exited. Discard only unused tabs, never the user's evidence.
+  if (tab.beforeLaunch !== undefined && (!current || terminalBacklog(tab.id) !== tab.beforeLaunch)) return;
   useTerminalStore.getState().closeTab(workspace, tab.id);
 }
 
@@ -132,6 +136,7 @@ export async function waitForSessionHost(tab: LoginTab, engine: "pi" | "omp" | "
   const host = await ipc.terminalHostInfo(id, engine, instanceId);
   if (!host.authExecutable || !absoluteExecutable(host.authExecutable, host.platform) ||
       getOpenedTerminal(id)?.instanceId !== instanceId) return null;
+  tab.beforeLaunch = terminalBacklog(id);
   return { ...host, authExecutable: host.authExecutable, instanceId };
 }
 
@@ -140,9 +145,7 @@ export async function waitForSessionHost(tab: LoginTab, engine: "pi" | "omp" | "
  *
  * Taking the baseline as soon as the PTY exists raced the shell prompt:
  * `terminal_open` resolves when the shell is spawned, so the baseline was
- * usually 0, and a starship/zsh prompt (100–300 bytes of escapes) already
- * exceeded the readiness threshold below — `/login` was typed before the CLI
- * had started. Waiting for a quiet period puts the prompt inside the baseline.
+ * usually 0. Waiting for a quiet period puts the prompt inside the baseline.
  * A completely silent PTY is not "settled": wait until the bounded deadline.
  */
 export async function settleTerminalBacklog(id: string, timeoutMs = 2000): Promise<number> {
@@ -164,26 +167,67 @@ export async function settleTerminalBacklog(id: string, timeoutMs = 2000): Promi
   return terminalBacklog(id).length;
 }
 
-/**
- * Wait until the CLI has actually started before typing into it: output must
- * grow well past the echoed launch command (the CLI clears the screen and
- * draws its TUI). Timeout or a vanished PTY is a failed outcome, never
- * permission to type the next command into the shell.
- */
+interface Launch {
+  instanceId: string;
+  baseline: string;
+  launchCommand: string;
+  engine: "pi" | "codebuddy";
+}
+
+// Re-read the bounded suffix so escape sequences, echoes and hints split
+// across PTY events are matched together. OSC titles are not screen text.
+const ANSI = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const LAUNCH_FAILURE = /\b(?:error|failed|fatal|denied|ENOENT|not recognized|not found|cannot find|no such file|bad interpreter|cannot execute)\b/i;
+const POWERSHELL_FAILURE = /PSSecurityException|UnauthorizedAccess|CommandNotFoundException|ExecutionPolicy|cannot be loaded|running scripts is disabled|禁止运行脚本|无法加载文件|无法将.+识别为|找不到|拒绝访问/i;
+
+function isShellPrompt(line: string) {
+  const text = line.trim();
+  // PowerShell and cmd include the current directory. A trailing percentage
+  // in a TUI usage meter must not be mistaken for a zsh prompt.
+  return /^(?:PS(?: .*)?|[a-z]:[\\/].*)>$/i.test(text) || /[$#]$|(?:^|\D)%$/.test(text);
+}
+
+function readiness(output: string, launch: Launch): "ready" | "wait" | "failed" {
+  const plain = output.replace(ANSI, "");
+  // Do not interpret the payload of an unfinished escape as visible text.
+  if (plain.includes("\x1b")) return "wait";
+  // A shell can redraw its prompt and echo the command on a later line.
+  // Keep any diagnostic prefix, but never count the quoted path as UI text.
+  const lines = plain.split(/[\r\n]+/).map((line) => {
+    const text = line.trimEnd();
+    if (!text.endsWith(launch.launchCommand)) return line;
+    const prefix = text.slice(0, -launch.launchCommand.length);
+    return isShellPrompt(prefix) ? "" : prefix;
+  });
+  const screen = lines.join("\n");
+  const prompt = launch.baseline.replace(ANSI, "").trimEnd().split(/[\r\n]+/).pop();
+  if (LAUNCH_FAILURE.test(screen) || POWERSHELL_FAILURE.test(screen) || lines.some(isShellPrompt) ||
+      (prompt && screen.trimEnd().endsWith(prompt))) return "failed";
+
+  // Pi's compact and expanded startup help both pair the version banner
+  // with a slash-command hint. CodeBuddy's composer has a shortcuts footer.
+  const ready = launch.engine === "pi"
+    ? /\bpi v\d+\.\d+\.\d+\b/i.test(screen) && /\/\s+(?:for )?commands\b/i.test(screen)
+    : /\bCodeBuddy Code\b/i.test(screen) && /\?\s+for shortcuts\b/i.test(screen);
+  return ready ? "ready" : "wait";
+}
+
 export async function waitForCliReady(
   id: string,
-  baseline: number,
-  echoLength: number,
+  launch: Launch,
   timeoutMs = 15_000,
-  instanceId = getOpenedTerminal(id)?.instanceId,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  // Echo of the launch line plus shell control bytes; real CLI output (TUI
-  // redraw) is far larger than this slack.
-  const threshold = baseline + echoLength + 80;
+  let sawScreen = false;
   while (Date.now() < deadline) {
-    if (!instanceId || getOpenedTerminal(id)?.instanceId !== instanceId) return false;
-    if (terminalBacklog(id).length > threshold) return true;
+    if (getOpenedTerminal(id)?.instanceId !== launch.instanceId) return false;
+    const backlog = terminalBacklog(id);
+    if (!backlog.startsWith(launch.baseline) || backlog.length - launch.baseline.length > 65_536) return false;
+    const result = readiness(backlog.slice(launch.baseline.length), launch);
+    if (result === "failed") return false;
+    // A banner may be immediately followed by an error or shell prompt.
+    if (result === "ready" && sawScreen) return true;
+    sawScreen = result === "ready";
     await delay(200);
   }
   return false;
@@ -203,14 +247,17 @@ export async function runCliLogin(
   if (!/^\/(?:logout|login(?: [\w.:-]+)?)$/.test(loginCommand)) return false;
   if (!instanceId) return false;
   await ensureTerminalOutputListener();
-  const baseline = await settleTerminalBacklog(id);
+  await settleTerminalBacklog(id);
   if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
+  const baseline = terminalBacklog(id);
   try {
     await ipc.terminalWrite(id, `${launchCommand}${ENTER}`, instanceId);
   } catch {
     return false;
   }
-  if (!(await waitForCliReady(id, baseline, launchCommand.length + ENTER.length, 15_000, instanceId))) return false;
+  // Only CodeBuddy uses a bare /login. Pi receives a provider or /logout.
+  const engine = loginCommand === "/login" ? "codebuddy" : "pi";
+  if (!(await waitForCliReady(id, { instanceId, baseline, launchCommand, engine }))) return false;
   if (getOpenedTerminal(id)?.instanceId !== instanceId) return false;
   try {
     await ipc.terminalWrite(id, `${loginCommand}${ENTER}`, instanceId);

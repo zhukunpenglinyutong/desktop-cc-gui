@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import type { CliUpdatePlan } from "@/lib/ipc";
 import { CliUpdateDialog } from "./CliUpdateDialog";
+import type { EngineId } from "./providers";
 import type { CliUpdateFlow, CliUpdateFlowState } from "./useCliUpdateFlow";
 
 void i18n;
@@ -52,7 +53,7 @@ async function render(value: CliUpdateFlow) {
   await act(async () =>
     root!.render(
       <MemoryRouter>
-        <CliUpdateDialog engine={value.state.plan?.engine === "opencode" ? "opencode" : "claude"} flow={value} />
+        <CliUpdateDialog engine={(value.state.plan?.engine ?? "claude") as EngineId} flow={value} />
       </MemoryRouter>,
     ),
   );
@@ -135,6 +136,26 @@ describe("CliUpdateDialog terminal installs", () => {
     expect(text()).not.toContain("确认执行");
   });
 
+  it.each(["claude", "codex"])("keeps the official %s command selectable and explains why installation did not start", async (engine) => {
+    const manualCommand = engine === "claude"
+      ? terminalPlan.manualCommand
+      : "curl -fsSL https://chatgpt.com/codex/install.sh | bash";
+    const value = flow({ plan: {
+      ...terminalPlan, engine, action: "install", kind: "manual", canRun: false,
+      blockers: ["CLI_NATIVE_VERSION_UNAVAILABLE"], manualCommand, terminalCommand: null,
+      targetVersion: null, command: [], selectedPath: null,
+    } });
+    await render(value);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("尚未开始安装");
+    expect(text()).not.toContain("CLI_NATIVE_VERSION_UNAVAILABLE");
+    const command = document.querySelector("pre");
+    expect(command?.textContent).toBe(manualCommand);
+    expect(command?.classList.contains("select-text")).toBe(true);
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateConfirm"));
+    expect(text()).not.toContain(i18n.t("settings.cliUpdateRunInTerminal"));
+    expect(value.confirm).not.toHaveBeenCalled();
+  });
+
   it("keeps the primary and recovery failures in order, with diagnostics intact", async () => {
     await render(flow({ status: "error", error: "CLI_INSTALL_FAILED\nOPENCODE_RESTORE_FAILED\ndetail" }));
     expect(document.querySelector('[role="alert"]')?.textContent).toBe(
@@ -163,6 +184,7 @@ describe("CliUpdateDialog terminal installs", () => {
       for (const code of [
         "OPENCODE_BUSY", "OPENCODE_UPDATING", "OPENCODE_STOP_FAILED", "OPENCODE_RESTORE_FAILED",
         "OPENCODE_RETIRE_FAILED", "CLI_INVALID_NPM_PREFIX",
+        "OPENCODE_RESTART_REQUIRED", "CLI_PATH_CONFLICT", "CLI_NATIVE_VERSION_UNAVAILABLE",
         "CLI_MANUAL_UPDATE", "CLI_PLAN_CHANGED", "CLI_PATH_MISMATCH", "CLI_VERSION_MISMATCH",
         "CLI_VERIFY_FAILED", "CLI_INSTALL_FAILED", "CLI_INSTALL_CANCELLED", "CLI_TERMINAL_EXITED",
         "CLI_INSTALL_TIMEOUT", "TERMINAL_SPAWN_FAILED",

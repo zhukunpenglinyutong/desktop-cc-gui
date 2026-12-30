@@ -90,10 +90,14 @@ fn shell_candidates(settings: &AppSettings, purpose: TerminalPurpose) -> Vec<Pat
     {
         // Explicit executables (e.g. Git Bash) are user choices. Never try
         // a script as a Windows shell. Automatic choices have stricter roots.
-        let configured = configured.filter(|path| {
-            path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        });
+        // Windows PowerShell 5.1 exits during startup if the validated
+        // executable still carries canonicalize's local verbatim prefix.
+        let configured = configured
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            })
+            .map(resolve::strip_verbatim);
         let mut trusted = resolve::windows_shell_candidates();
         if purpose == TerminalPurpose::LegacyCmd {
             trusted.sort_by_key(|path| !path.ends_with("cmd.exe"));
@@ -257,21 +261,35 @@ fn build_command(
         cmd.env(key, &locale);
     }
     normalize_command_env(&mut cmd);
-    cmd.env(
-        "PATH",
-        resolve::terminal_search_path(settings, cmd.get_env("PATH"))?,
-    );
+    let path = if cfg!(windows) {
+        resolve::terminal_search_path_for_shell(
+            settings,
+            cmd.get_env("PATH"),
+            program,
+            cmd.get_env("PATHEXT"),
+        )?
+    } else {
+        resolve::terminal_search_path(settings, cmd.get_env("PATH"))?
+    };
+    cmd.env("PATH", path);
     Ok(cmd)
 }
 
 fn spawn_shell(
     slave: &dyn portable_pty::SlavePty,
     candidates: Vec<PathBuf>,
-    template: CommandBuilder,
+    first: CommandBuilder,
+    cwd: &Path,
+    settings: &AppSettings,
 ) -> Result<(Child, TerminalHostInfo), String> {
+    let mut first = Some(first);
     for path in candidates {
-        let mut cmd = template.clone();
-        cmd.get_argv_mut()[0] = path.as_os_str().to_owned();
+        // A fallback can change the shell's extension search order. Never
+        // silently switch shells to get around a path conflict.
+        let mut cmd = match first.take() {
+            Some(cmd) => cmd,
+            None => build_command(&path, cwd, settings)?,
+        };
         #[cfg(unix)]
         cmd.arg("-i");
         #[cfg(windows)]
@@ -318,6 +336,9 @@ fn spawn_installer(slave: &dyn portable_pty::SlavePty, argv: &[String]) -> Resul
     let candidates = [program];
     for path in candidates {
         let mut cmd = build_command(&path, &home, &settings).map_err(|err| {
+            if err == resolve::CLI_PATH_CONFLICT {
+                return err;
+            }
             eprintln!("[terminal] installer environment failed: {err}");
             SPAWN_FAILED.to_owned()
         })?;
@@ -761,7 +782,7 @@ async fn open(
             let candidates = shell_candidates(&settings, purpose);
             let first = candidates.first().ok_or_else(|| SPAWN_FAILED.to_owned())?;
             let command = build_command(first, &cwd, &settings)?;
-            Some((candidates, command))
+            Some((candidates, command, settings))
         };
         let mut sessions = registry.blocking_lock();
         if let Some(session) = sessions.get(&id) {
@@ -783,8 +804,9 @@ async fn open(
             .master
             .take_writer()
             .map_err(|e| format!("failed to open pty writer: {e}"))?;
-        let (launch, host, bind) = if let Some((candidates, command)) = shell {
-            let (child, host) = spawn_shell(pair.slave.as_ref(), candidates, command)?;
+        let (launch, host, bind) = if let Some((candidates, command, settings)) = shell {
+            let (child, host) =
+                spawn_shell(pair.slave.as_ref(), candidates, command, &cwd, &settings)?;
             (Launch::Shell(child), Some(host), None)
         } else {
             let (tx, rx) = oneshot::channel();
@@ -979,10 +1001,11 @@ mod tests {
         std::fs::write(&broken, b"invalid image").unwrap();
         settings.terminal_shell_path = Some(broken.to_string_lossy().into_owned());
         let candidates = shell_candidates(&settings, TerminalPurpose::LegacyCmd);
-        assert_eq!(candidates.first().unwrap(), &broken.canonicalize().unwrap());
+        assert_eq!(candidates[0], resolve::strip_verbatim(broken.canonicalize().unwrap()));
         let pair = native_pty_system().openpty(pty_size(80, 24)).unwrap();
         let template = build_command(&broken, &cwd, &settings).unwrap();
-        let (mut child, host) = spawn_shell(pair.slave.as_ref(), candidates, template).unwrap();
+        let (mut child, host) =
+            spawn_shell(pair.slave.as_ref(), candidates, template, &cwd, &settings).unwrap();
         assert_eq!(Path::new(&host.shell_path), legacy[0]);
         child.kill().unwrap();
         child.wait().unwrap();

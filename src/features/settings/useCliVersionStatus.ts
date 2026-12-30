@@ -12,6 +12,7 @@ import { notifyCliConfigChanged, type EngineId } from "./providers";
  */
 
 interface Entry {
+  generation: number;
   status: CliVersionStatus | null;
   /** A probe is in flight; a cached status stays visible meanwhile. */
   loading: boolean;
@@ -22,6 +23,7 @@ interface Entry {
 }
 
 const EMPTY: Entry = {
+  generation: 0,
   status: null,
   loading: false,
   error: null,
@@ -56,42 +58,54 @@ function refresh(engine: EngineId, refreshPaths = false): Promise<void> {
   const current = entries.get(engine) ?? EMPTY;
   // The installer owns the next authoritative refresh. A remount must
   // not launch a --version probe against files being replaced.
-  if (current.updating) return Promise.resolve();
+  if (current.updating) {
+    if (refreshPaths) patch(engine, { status: null, error: null, generation: current.generation + 1 });
+    return Promise.resolve();
+  }
   if (current.inflight && !refreshPaths) return current.inflight;
+  const generation = current.generation + 1;
+  const isCurrent = () => entries.get(engine)?.generation === generation;
   const task: Promise<void> = Promise.resolve()
     .then(() => {
-      if (entries.get(engine)?.inflight !== task) return;
+      if (!isCurrent()) return;
       return refreshPaths ? ipc.cliVersionStatus(engine, true) : ipc.cliVersionStatus(engine);
     })
     .then((status) => {
-      if (entries.get(engine)?.inflight !== task) return;
+      if (!isCurrent()) return;
       patch(engine, { status, loading: false, error: null, inflight: null });
     }, (e) => {
-      if (entries.get(engine)?.inflight !== task) return;
+      if (!isCurrent()) return;
       patch(engine, {
         status: null, loading: false, inflight: null,
         error: e instanceof Error ? e.message : String(e),
       });
     });
-  patch(engine, { loading: true, inflight: task, ...(refreshPaths && { status: null }) });
+  patch(engine, { generation, loading: true, inflight: task, ...(refreshPaths && { status: null, error: null }) });
   return task;
 }
 
+export function refreshCliPath(engine: EngineId): Promise<void> {
+  return refresh(engine, true);
+}
+
 export function refreshCodexPath() {
-  return refresh("codex", true);
+  return refreshCliPath("codex");
 }
 
 /** Reconcile the engine picker after a manual rescan or any install attempt. */
 async function recheck(engine: EngineId) {
-  await refresh(engine, true);
+  await refreshCliPath(engine);
   if (engine === "codex") notifyCliConfigChanged();
 }
 
 /** Both npm and visible installers finish through the backend. Keep their
  * result separate from the independent status probe, including on remount. */
 async function update(engine: EngineId, runId: string, expected: ExpectedUpdate, terminal?: InstallTab) {
-  if (entries.get(engine)?.updating) throw new Error("CLI_PLAN_CHANGED");
-  patch(engine, { updating: true, updateError: null, inflight: null, loading: false });
+  const current = entries.get(engine) ?? EMPTY;
+  if (current.updating) throw new Error("CLI_PLAN_CHANGED");
+  patch(engine, {
+    generation: current.generation + 1, updating: true, updateError: null, inflight: null, loading: false,
+  });
   try {
     const result = await ipc.cliUpdate(engine, runId, expected, terminal);
     if (!result?.ok || !result.version || !result.executablePath) {

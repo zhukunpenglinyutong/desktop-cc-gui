@@ -109,7 +109,10 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
   const { update, updating, refresh } = useCliVersionStatus(engine);
   const [state, setState] = useState<CliUpdateFlowState>(IDLE);
   const callbacksRef = useRef(callbacks);
+  // The ref invalidates async completions synchronously. Each rendered set
+  // of handlers also owns a generation, even if a retry returns the same plan.
   const generationRef = useRef(0);
+  const [viewGeneration, setViewGeneration] = useState(0);
   const planRef = useRef<CliUpdatePlan | null>(null);
   const active = useRef<{ status: "running" | "launching" } | null>(null);
   useUpdateLogs(state.status === "running", setState);
@@ -118,6 +121,7 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
   });
 
   useLayoutEffect(() => {
+    setViewGeneration(generationRef.current);
     setState(IDLE);
     return () => {
       generationRef.current++;
@@ -127,8 +131,9 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
   }, [engine]);
 
   const begin = useCallback(async () => {
-    if (updating || active.current?.status === "running") return;
+    if (viewGeneration !== generationRef.current || updating || active.current) return;
     const generation = ++generationRef.current;
+    setViewGeneration(generation);
     planRef.current = null;
     setState({ ...IDLE, status: "planning" });
     try {
@@ -139,14 +144,16 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
     } catch (e) {
       if (generation !== generationRef.current) return;
       const message = e instanceof Error ? e.message : String(e);
+      if (message === "CLI_PLAN_CHANGED") refresh();
       setState({ ...IDLE, status: "error", error: message });
       callbacksRef.current?.onError?.(message);
     }
-  }, [engine, updating]);
+  }, [engine, refresh, updating, viewGeneration]);
 
   const confirm = useCallback(async () => {
     const plan = state.plan;
-    if (state.status !== "ready" || !plan?.canRun || plan !== planRef.current || plan.engine !== engine ||
+    if (viewGeneration !== generationRef.current || state.status !== "ready" ||
+        !plan?.canRun || plan !== planRef.current || plan.engine !== engine ||
         (plan.kind !== "npm" && plan.kind !== "native") || updating || active.current) return;
 
     const run = { status: plan.kind === "native" ? "launching" as const : "running" as const };
@@ -179,14 +186,17 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
       await update(runId, expected, launch?.ok ? launch.tab : undefined);
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
-      if (!submitted) refresh();
-      // Validation may reject before the backend consumes a reservation.
-      // Preserve the output of actual installer runs, including failures.
-      if (launch?.ok && !/^CLI_(INSTALL_|TERMINAL_EXITED|PATH_MISMATCH|VERSION_MISMATCH)/.test(message)) {
+      // Only explicit preflight rejections prove the reservation is unused.
+      // Verification and transport errors can follow an actual installer run.
+      if (launch?.ok && ["CLI_PLAN_CHANGED", "CLI_MANUAL_UPDATE", "CLI_NATIVE_VERSION_UNAVAILABLE",
+        "CLI_PATH_CONFLICT"].includes(message)) {
         launch.release();
       }
       if (generation !== generationRef.current) return;
-      setState((cur) => ({ ...cur, status: "error", error: message }));
+      if (!submitted) refresh();
+      setState((cur) => ({
+        ...(message === "CLI_PLAN_CHANGED" ? IDLE : cur), status: "error", error: message,
+      }));
       callbacksRef.current?.onError?.(message);
       return;
     } finally {
@@ -195,14 +205,15 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
     if (generation !== generationRef.current) return;
     setState((cur) => ({ ...cur, status: "done" }));
     callbacksRef.current?.onSuccess?.();
-  }, [engine, refresh, state.plan, state.status, update, updating]);
+  }, [engine, refresh, state.plan, state.status, update, updating, viewGeneration]);
 
   const close = useCallback(() => {
-    if (active.current?.status === "running") return;
-    generationRef.current += 1;
+    if (viewGeneration !== generationRef.current || active.current?.status === "running") return;
+    setViewGeneration(++generationRef.current);
     planRef.current = null;
+    active.current = null;
     setState(IDLE);
-  }, []);
+  }, [viewGeneration]);
 
   return { state, begin, confirm, close };
 }

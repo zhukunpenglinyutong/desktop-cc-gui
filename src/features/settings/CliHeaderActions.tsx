@@ -23,8 +23,7 @@ import { useCliVersionStatus } from "./useCliVersionStatus";
  * small-button 32px height.
  *
  * Version data comes from the shared session store (useCliVersionStatus) —
- * probes run on mount and the refresh button only, so opening settings never
- * blocks on `npm view`.
+ * consumers share a probe on mount and after explicit path and version changes.
  */
 export function CliHeaderActions({ engine }: { engine: EngineId }) {
   const { t } = useTranslation();
@@ -145,7 +144,12 @@ function VersionStatusIcon({ status }: { status: CliVersionStatus }) {
 /** An available update without an automatic channel still needs a route to
  * the plan. A bundled CLI's lifecycle belongs to the desktop app. */
 function needsManualGuidance(status: CliVersionStatus): boolean {
-  const kind: string | null = status.updateKind;
+  const kind = status.updateKind;
+  // Native status still names its channel if the official version lookup
+  // fails. The plan supplies the official manual command for that case.
+  if (kind === "native" && !status.latestVersion && (!status.probeError || status.probeError === "notFound")) {
+    return true;
+  }
   return kind === "manual" || ((kind === null || kind === "none") && status.updateAvailable);
 }
 

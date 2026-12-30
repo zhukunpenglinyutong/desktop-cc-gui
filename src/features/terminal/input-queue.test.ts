@@ -76,4 +76,88 @@ describe("createInputQueue", () => {
     expect(reopen).not.toHaveBeenCalled();
     expect(write.mock.calls).toEqual([["a"], ["b"]]);
   });
+
+  it.each(["write", "reopen"] as const)("cancels during %s without retry or later input", async (phase) => {
+    const first = Promise.withResolvers<void>();
+    const opening = Promise.withResolvers<void>();
+    const write = vi.fn(() => first.promise);
+    const reopen = vi.fn(() => opening.promise);
+    const onError = vi.fn();
+    const queue = createInputQueue({ write, reopen, isSessionGone, onError });
+    const drain = queue.send("old");
+    void queue.send("\r");
+    if (phase === "write") queue.cancel();
+    first.reject(new Error("Terminal session not found"));
+    await Promise.resolve();
+    expect(reopen).toHaveBeenCalledTimes(phase === "reopen" ? 1 : 0);
+    queue.cancel();
+    opening.resolve();
+    await drain;
+    await queue.send("late");
+    expect(write).toHaveBeenCalledExactlyOnceWith("old");
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("bounds recovery after a second missing-session error even with queued bytes", async () => {
+    const gone = new Error("Terminal session not found");
+    const write = vi.fn().mockRejectedValue(gone);
+    const reopen = vi.fn(async () => {});
+    const onError = vi.fn();
+    const queue = createInputQueue({ write, reopen, isSessionGone, onError });
+    const drain = queue.send("x");
+    void queue.send("\r");
+    await drain;
+    expect(reopen).toHaveBeenCalledOnce();
+    expect(write.mock.calls).toEqual([["x"], ["x"]]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(gone);
+  });
+
+  it("keeps the script between earlier and later input during a blocked write", async () => {
+    const first = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const write = vi.fn(async (data: string) => {
+      calls.push(data);
+      if (data === "first") await first.promise;
+    });
+    const queue = createInputQueue({ write, reopen: vi.fn(), isSessionGone });
+    const drain = queue.send("first");
+    void queue.send("before");
+    const script = queue.submit(async () => { calls.push("script\r"); });
+    const last = queue.send("after");
+    void queue.send("\r");
+    expect(calls).toEqual(["first"]);
+    first.resolve();
+    await Promise.all([drain, script, last]);
+    expect(calls).toEqual(["first", "before", "script\r", "after\r"]);
+  });
+
+  it("drops a queued script and typing on cancellation", async () => {
+    const first = Promise.withResolvers<void>();
+    const write = vi.fn(() => first.promise);
+    const script = vi.fn(async () => {});
+    const queue = createInputQueue({ write, reopen: vi.fn(), isSessionGone });
+    const drain = queue.send("first");
+    const submitted = queue.submit(script);
+    void queue.send("after");
+    queue.cancel();
+    first.resolve();
+    await Promise.all([drain, submitted]);
+    expect(write).toHaveBeenCalledExactlyOnceWith("first");
+    expect(script).not.toHaveBeenCalled();
+  });
+
+  it("orders typing after a single startup command and propagates its failure without retry", async () => {
+    const script = Promise.withResolvers<void>();
+    const write = vi.fn(async () => {});
+    const reopen = vi.fn(async () => {});
+    const queue = createInputQueue({ write, reopen, isSessionGone });
+    const sent = queue.submit(() => script.promise);
+    const typed = queue.send("x");
+    expect(write).not.toHaveBeenCalled();
+    script.reject(new Error("Terminal session not found"));
+    await expect(sent).rejects.toThrow("Terminal session not found");
+    await typed;
+    expect(reopen).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledExactlyOnceWith("x");
+  });
 });

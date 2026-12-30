@@ -46,6 +46,8 @@ const KILL_POLL: Duration = Duration::from_millis(150);
 /// Per-turn projection state for the SSE stream.
 #[derive(Default)]
 struct TurnView {
+    /// Only a confirmed remote outcome can release the managed update gate.
+    remote: Option<Arc<opencode_server::RemoteRun>>,
     /// (messageID, partID) → part type, so deltas route text vs reasoning
     /// (both delta on the part's `text` field; the type only arrives with
     /// `message.part.updated`).
@@ -65,6 +67,14 @@ struct TurnView {
     tool_names: HashMap<String, String>,
     turn_ended: bool,
     saw_content: bool,
+}
+
+impl TurnView {
+    fn confirm_remote(&mut self) {
+        if let Some(run) = self.remote.take() {
+            run.confirm();
+        }
+    }
 }
 
 /// Drive one send as a server turn. Mirrors `run_host_turn`'s settle
@@ -145,7 +155,7 @@ async fn turn_inner(
     view: &mut TurnView,
     req: &SendRequest,
     bin: &str,
-    server: &Arc<OpencodeServerState>,
+    lifecycle: &OpencodeServerState,
     killed: &Arc<AtomicBool>,
     probe_port: u16,
 ) -> Result<(), String> {
@@ -160,7 +170,7 @@ async fn turn_inner(
         }
         state.native_session_id = Some(id.to_owned());
     }
-    let server = opencode_server::ensure_server(server, bin, probe_port).await?;
+    let server = opencode_server::ensure_server(lifecycle, bin, probe_port).await?;
     if killed.load(Ordering::SeqCst) {
         return Ok(());
     }
@@ -198,6 +208,7 @@ async fn turn_inner(
         state,
         view,
         req,
+        lifecycle,
         &server,
         &directory,
         &session_id,
@@ -211,6 +222,7 @@ async fn stream_prompt(
     state: &mut TurnState,
     view: &mut TurnView,
     req: &SendRequest,
+    lifecycle: &OpencodeServerState,
     server: &ServerHandle,
     directory: &str,
     session_id: &str,
@@ -237,7 +249,11 @@ async fn stream_prompt(
         return Ok(());
     }
 
-    if !submission::prompt(core, state, server, directory, session_id, req, killed).await? {
+    if !submission::prompt(
+        core, state, view, lifecycle, server, directory, session_id, req, killed,
+    )
+    .await?
+    {
         return Ok(());
     }
 
@@ -250,6 +266,13 @@ async fn stream_prompt(
                 Some(value) => {
                     handle_server_event(core, state, view, &value, server, directory, permission_reply).await;
                     if view.turn_ended {
+                        // Failed local replies also end the listener. Only remote
+                        // terminal frames (or the confirmed stop itself) settle it.
+                        if matches!(value["type"].as_str(), Some("session.status" | "session.idle"
+                            | "session.execution.succeeded" | "session.execution.interrupted"
+                            | "session.execution.failed")) {
+                            view.confirm_remote();
+                        }
                         return Ok(());
                     }
                 }
@@ -265,7 +288,7 @@ async fn stream_prompt(
             },
             _ = kill_poll.tick() => {
                 if killed.load(Ordering::SeqCst) {
-                    submission::stop(core, state, server, directory, session_id, killed).await;
+                    submission::stop(core, state, view, server, directory, session_id, killed).await;
                     return Ok(());
                 }
             }
@@ -288,7 +311,23 @@ async fn interrupt_session(
         ApiFlavor::V1 => format!("/session/{session_id}/abort"),
         ApiFlavor::V2 => format!("/api/session/{session_id}/interrupt"),
     };
-    server.post(&path, directory, None).await
+    let response = server
+        .prepare_request(reqwest::Method::POST, &path, Some(directory), None)?
+        .send()
+        .await
+        .map_err(|_| "CCGUI_OPENCODE_STOP_UNCONFIRMED")?;
+    // V1 returns a boolean, V2 returns No Content. Some compatible V2
+    // servers also return a boolean. A 200 alone does not acknowledge Stop.
+    let confirmed = match response.status() {
+        reqwest::StatusCode::NO_CONTENT => server.api == ApiFlavor::V2,
+        reqwest::StatusCode::OK => matches!(response.json::<bool>().await, Ok(true)),
+        _ => false,
+    };
+    if confirmed {
+        Ok(())
+    } else {
+        Err("CCGUI_OPENCODE_STOP_UNCONFIRMED".into())
+    }
 }
 
 /// No interactive card exists to retry an automatic reply. Do not replay an
@@ -302,9 +341,11 @@ async fn fail_waiting_request(
     directory: &str,
     mut error: String,
 ) {
-    if let Some(id) = &state.native_session_id {
-        if let Err(interrupt) = interrupt_session(server, directory, id).await {
-            error = format!("{error}; {interrupt}");
+    if let (Some(id), Some(owner)) = (&state.native_session_id, core.registry.get(&core.run_id)) {
+        if submission::interrupt_owned(core, server, directory, id, &owner.killed).await {
+            view.confirm_remote();
+        } else {
+            error.push_str(" (CCGUI_OPENCODE_STOP_UNCONFIRMED)");
         }
     }
     view.turn_ended = true;

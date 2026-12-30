@@ -60,11 +60,26 @@ describe("Pi family login", () => {
     expect(mocks.getOpenedTerminal).toHaveBeenCalledWith("term-1");
     expect(mocks.terminalHostInfo).toHaveBeenCalledWith("term-1", "pi", "pty-1");
     expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith("term-1", "& 'C:\\Tools\\pi.cmd'\r", "pty-1");
-    mocks.backlog += "TUI".repeat(80);
-    await vi.advanceTimersByTimeAsync(200);
+    mocks.backlog += "& 'C:\\Tools\\pi.cmd'\r\n\x1b[1mpi\x1b[0m v0.65.0\r\nesc interrupt · ctrl+c/ctrl+d clear/exit · /\x1b[";
+    await vi.advanceTimersByTimeAsync(400);
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
+    mocks.backlog += "0m commands · ! bash";
+    await vi.advanceTimersByTimeAsync(500);
     await expect(result).resolves.toBe(true);
     expect(mocks.terminalWrite).toHaveBeenLastCalledWith("term-1", "/login openai-codex\r", "pty-1");
     expect(mocks.closeTab).not.toHaveBeenCalled();
+  });
+
+  it("keeps the failed interpreter output on the original tab", async () => {
+    mocks.terminalWrite.mockImplementationOnce(async () => {
+      mocks.backlog += "\r\n'node' is not recognized as an internal or external command.\r\nPS C:\\project> ";
+    });
+    const result = launchPiFamilyLogin("pi", "anthropic");
+    await vi.advanceTimersByTimeAsync(16_000);
+    await expect(result).resolves.toBe(false);
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
+    expect(mocks.closeTab).not.toHaveBeenCalled();
+    expect(mocks.backlog).toContain("'node' is not recognized");
   });
 
   it("quotes a custom OMP executable and provider independently", async () => {

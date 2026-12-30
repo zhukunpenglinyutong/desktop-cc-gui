@@ -22,7 +22,7 @@ export type CodeBuddyLoginResult =
 /**
  * Open the terminal dock on exactly one fresh tab and start CodeBuddy login.
  * The result covers both PTY writes and the bounded CLI readiness wait; any
- * failure closes only the tab created by this launch.
+ * failure leaves diagnostic output on the original tab for inspection.
  */
 export async function launchCodeBuddyLogin(): Promise<CodeBuddyLoginResult> {
   const workspacePath = useChatStore.getState().active?.workspacePath;

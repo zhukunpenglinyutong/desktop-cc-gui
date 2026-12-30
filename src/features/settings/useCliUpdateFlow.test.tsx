@@ -266,11 +266,95 @@ describe("useCliUpdateFlow", () => {
     await act(async () => latest.confirm());
     expect(release).toHaveBeenCalledOnce();
     expect(latest.state.error).toBe("CLI_PLAN_CHANGED");
+    expect(latest.state.plan).toBeNull();
+    expect(mocks.cliVersionStatus.mock.calls).toEqual([["codex"], ["codex", true]]);
     await act(async () => latest.confirm());
     expect(mocks.cliUpdate).toHaveBeenCalledOnce();
     await act(async () => latest.begin());
     expect(mocks.cliUpdatePlan).toHaveBeenCalledTimes(2);
     expect(latest.state.status).toBe("ready");
+  });
+
+  it.each(["claude", "codex"] as const)("cannot submit a manual-only %s installation", async (engine) => {
+    mocks.cliUpdatePlan.mockResolvedValue({
+      ...plan(engine), action: "install", kind: "manual", canRun: false, selectedPath: null,
+      targetVersion: null, command: [], blockers: ["CLI_NATIVE_VERSION_UNAVAILABLE"],
+      manualCommand: "official manual command",
+    } satisfies CliUpdatePlan);
+    await render(engine);
+    await act(async () => latest.begin());
+    expect(latest.state.plan?.manualCommand).toBe("official manual command");
+    await act(async () => latest.confirm());
+    expect(terminalMocks.launchCliInstallInTerminal).not.toHaveBeenCalled();
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["CLI_INSTALL_FAILED", "CLI_VERIFY_FAILED", "CLI_VERSION_MISMATCH", "connection lost"])(
+    "does not release a potentially used installer tab on %s", async (message) => {
+      const release = vi.fn();
+      mocks.cliUpdatePlan.mockResolvedValue(native);
+      mocks.cliUpdate.mockRejectedValue(message);
+      terminalMocks.launchCliInstallInTerminal.mockResolvedValue({ ok: true, tab, release });
+      await render("codex");
+      await act(async () => latest.begin());
+      await act(async () => latest.confirm());
+      expect(latest.state.error).toBe(message);
+      expect(release).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects callbacks from the previous dialog even if the same plan object is returned", async () => {
+    mocks.cliUpdatePlan.mockResolvedValue(plan("pi"));
+    await render("pi");
+    await act(async () => latest.begin());
+    const previous = latest;
+    await act(async () => latest.close());
+    await act(async () => latest.begin());
+    await act(async () => { await previous.confirm(); previous.close(); });
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+    expect(latest.state.status).toBe("ready");
+  });
+
+  it("ignores stale callbacks when switching engines before a reservation resolves", async () => {
+    const opening = Promise.withResolvers<{ ok: true; tab: typeof tab; release: () => void }>();
+    const release = vi.fn();
+    terminalMocks.launchCliInstallInTerminal.mockReturnValue(opening.promise);
+    mocks.cliUpdatePlan.mockResolvedValueOnce(native).mockResolvedValue(plan("pi"));
+    await render("codex");
+    await act(async () => latest.begin());
+    const previous = latest;
+    await act(async () => { void previous.confirm(); });
+    await act(async () => root!.render(<Probe engine="pi" capture={capture} />));
+    await act(async () => latest.begin());
+    await act(async () => { previous.close(); await previous.begin(); await previous.confirm(); });
+    await act(async () => opening.resolve({ ok: true, tab, release }));
+    expect(release).toHaveBeenCalledOnce();
+    expect(mocks.cliUpdatePlan.mock.calls).toEqual([["codex"], ["pi"]]);
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+    expect(latest.state.plan?.engine).toBe("pi");
+    expect(latest.state.status).toBe("ready");
+  });
+
+  it("can confirm a reopened plan before a discarded reservation finishes", async () => {
+    const opening = Promise.withResolvers<{ ok: true; tab: typeof tab; release: () => void }>();
+    const releaseOld = vi.fn();
+    const releaseNew = vi.fn();
+    const replacement = { id: "tab-2", instanceId: "pty-2" };
+    mocks.cliUpdatePlan.mockResolvedValue(native);
+    mocks.cliUpdate.mockResolvedValue(verified);
+    terminalMocks.launchCliInstallInTerminal.mockReturnValueOnce(opening.promise)
+      .mockResolvedValueOnce({ ok: true, tab: replacement, release: releaseNew });
+    await render("codex");
+    await act(async () => latest.begin());
+    await act(async () => { void latest.confirm(); });
+    await act(async () => latest.close());
+    await act(async () => latest.begin());
+    await act(async () => latest.confirm());
+    await act(async () => opening.resolve({ ok: true, tab, release: releaseOld }));
+    expect(releaseOld).toHaveBeenCalledOnce();
+    expect(releaseNew).not.toHaveBeenCalled();
+    expect(mocks.cliUpdate).toHaveBeenCalledExactlyOnceWith("codex", expect.any(String), expect.anything(), replacement);
+    expect(latest.state.status).toBe("done");
   });
 
   it("closing before the PTY opens releases the reservation and never binds it", async () => {
@@ -286,6 +370,22 @@ describe("useCliUpdateFlow", () => {
     await act(async () => opening.resolve({ ok: true, tab, release }));
     expect(latest.state.status).toBe("idle");
     expect(release).toHaveBeenCalledOnce();
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not invalidate the reopened dialog on a late terminal failure", async () => {
+    const opening = Promise.withResolvers<never>();
+    mocks.cliUpdatePlan.mockResolvedValue(native);
+    terminalMocks.launchCliInstallInTerminal.mockReturnValueOnce(opening.promise);
+    await render("codex");
+    await act(async () => latest.begin());
+    await act(async () => { void latest.confirm(); });
+    await act(async () => latest.close());
+    await act(async () => latest.begin());
+    await act(async () => opening.reject(new Error("old terminal")));
+    expect(latest.state.status).toBe("ready");
+    expect(latest.state.error).toBeNull();
+    expect(mocks.cliVersionStatus).toHaveBeenCalledOnce();
     expect(mocks.cliUpdate).not.toHaveBeenCalled();
   });
 

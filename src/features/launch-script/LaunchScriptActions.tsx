@@ -144,8 +144,8 @@ function LaunchButtons({ workspacePath, editor }: { workspacePath: string; edito
       // A newer run or a user-opened draft owns the editor by now.
       if (intent.current !== request) return;
       const detail = error instanceof Error ? error.message : String(error);
-      const message = detail === "TERMINAL_SPAWN_FAILED"
-        ? t("settings.cliUpdateErrors.TERMINAL_SPAWN_FAILED")
+      const message = detail === "TERMINAL_SPAWN_FAILED" || detail === "CLI_PATH_CONFLICT"
+        ? t(`settings.cliUpdateErrors.${detail}`)
         : detail;
       openEditor(index, t("launchScript.runFailed", { message }));
     } finally {

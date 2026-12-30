@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
 
 import "@/lib/i18n";
-import type { CliVersionStatus } from "@/lib/ipc";
+import type { CliUpdatePlan, CliVersionStatus } from "@/lib/ipc";
 import { CliHeaderActions } from "./CliHeaderActions";
 import type { EngineId } from "./providers";
 
@@ -166,10 +166,46 @@ describe("CliHeaderActions", () => {
     expect(container.textContent).toContain("手动更新");
   });
 
+  it.each([
+    ["claude", "manual"], ["codex", "manual"], ["claude", "native"], ["codex", "native"],
+  ] as const)("opens manual instructions for missing %s without a target (%s)", async (engine, updateKind) => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus(engine, {
+      installed: false, probeError: "notFound", localVersion: null, latestVersion: null,
+      updateAvailable: false, updateKind,
+    }));
+    const manualCommand = engine === "claude"
+      ? "curl -fsSL https://claude.ai/install.sh | bash"
+      : "curl -fsSL https://chatgpt.com/codex/install.sh | bash";
+    mocks.cliUpdatePlan.mockResolvedValue({
+      engine, kind: "manual", action: "install", canRun: false, selectedPath: null, targetVersion: null,
+      command: [], manualCommand, terminalCommand: null, willStopIdle: false,
+      blockers: ["CLI_NATIVE_VERSION_UNAVAILABLE"], platform: "macos",
+    } satisfies CliUpdatePlan);
+    await render(engine);
+    const button = [...container.querySelectorAll("button")].find((b) => b.textContent === "手动安装");
+    expect(button).toBeDefined();
+    await act(async () => button!.click());
+    expect(mocks.cliUpdatePlan).toHaveBeenCalledExactlyOnceWith(engine);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("尚未开始安装");
+    expect(document.querySelector("pre")?.textContent).toBe(manualCommand);
+    expect(document.body.textContent).not.toContain("确认执行");
+    expect(document.body.textContent).not.toContain("在终端中运行");
+    expect(mocks.cliUpdate).not.toHaveBeenCalled();
+  });
+
   it("never offers a lifecycle action for desktop-bundled Codex", async () => {
     mocks.cliVersionStatus.mockResolvedValue(versionStatus("codex", { bundled: true, updateKind: null }));
     await render("codex");
     expect(container.querySelectorAll("button")).toHaveLength(2);
+  });
+
+  it.each(["claude", "codex"] as const)("keeps manual guidance reachable for installed %s without native metadata", async (engine) => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus(engine, {
+      updateKind: "native", latestVersion: null, updateAvailable: false,
+    }));
+    await render(engine);
+    expect(container.textContent).toContain("手动更新");
+    expect(container.querySelector('[aria-label="已是最新"]')).toBeNull();
   });
 
   it("surfaces a localized failure outside the closed dialog", async () => {

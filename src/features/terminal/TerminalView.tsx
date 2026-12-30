@@ -10,14 +10,13 @@ import { FONT_CHANGE_EVENT } from "@/features/settings/font";
 import { TYPOGRAPHY_CHANGE_EVENT } from "@/features/settings/interface-typography";
 import { createPathLinkProvider } from "./links";
 import { attachInputBridge } from "./input-bridge";
-import { createInputQueue } from "./input-queue";
 import { TerminalContextMenu, type TerminalMenuState } from "./TerminalContextMenu";
 import {
   getOpenedTerminal,
   hasTerminalSession,
-  markTerminalClosed,
   hasTerminalTab,
   openTerminalSession,
+  sendTerminalInput,
   setTerminalWriter,
   terminalBacklog,
 } from "./sessions";
@@ -193,7 +192,7 @@ function connectTerminal(
   const openSession = async () => {
     if (!hasTerminalTab(id)) return;
     const opened = await openTerminalSession({ id, cwd, cols: term.cols, rows: term.rows, purpose });
-    if (!disposed && opened) {
+    if (!disposed && opened && getOpenedTerminal(id) === opened) {
       layout.schedulePtyResize();
       onError(null);
     }
@@ -204,49 +203,13 @@ function connectTerminal(
     if (!disposed) onError(String(error));
   });
 
-  // One ordered write channel for typed input: xterm's onData plus the
-  // WKWebView/IME insertion fallback (input-bridge.ts).
-  // Bind before coalescing bytes. A launch script can replace the PTY
-  // while an earlier write is blocked, without remounting this view.
-  const queueFor = (instanceId: string) => {
-    const current = () => getOpenedTerminal(id)?.instanceId === instanceId;
-    const queue = createInputQueue({
-      write: async (data) => {
-        if (!current()) return;
-        try {
-          await ipc.terminalWrite(id, data, instanceId);
-        } catch (e) {
-          if (current() && !disposed) {
-            if (!String(e).includes("Terminal session not found")) onError(String(e));
-            else if (purpose === "installer") markTerminalClosed(id, instanceId);
-          }
-          throw e;
-        }
-      },
-      reopen: async () => {
-        if (!current()) return;
-        markTerminalClosed(id, instanceId);
-        try {
-          const reopened = await openSession();
-          if (reopened) instanceId = reopened.instanceId;
-        } catch (e) {
-          if (!disposed) onError(String(e));
-          throw e;
-        }
-      },
-      isSessionGone: (error) =>
-        purpose !== "installer" && current() && String(error).includes("Terminal session not found"),
-    });
-    return { current, send: queue.send };
-  };
-  let inputQueue: ReturnType<typeof queueFor> | undefined;
+  // Capture the instance synchronously when available. The session owns the
+  // drain, so hiding or remounting xterm never installs another write queue.
   const input = attachInputBridge(term, async (data) => {
     if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
     try {
       const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
-      if (!opened || getOpenedTerminal(id)?.instanceId !== opened.instanceId) return;
-      if (!inputQueue?.current()) inputQueue = queueFor(opened.instanceId);
-      await inputQueue.send(purpose === "installer" ? "\x03" : data);
+      if (opened && getOpenedTerminal(id) === opened) void sendTerminalInput(id, opened.instanceId, data);
     } catch (e) {
       if (!disposed) onError(String(e));
     }
@@ -343,10 +306,13 @@ export const TerminalView = memo(function TerminalView({
 
       const backlog = terminalBacklog(id);
       if (backlog) term.write(backlog);
-      setTerminalWriter(id, (data) => term.write(data));
-      resources.push({ dispose: () => setTerminalWriter(id, null) });
       const layout = terminalLayout(term, fit, id);
       resources.push(layout);
+      setTerminalWriter(id, (data) => term.write(data), (message) => {
+        if (message === null) layout.schedulePtyResize();
+        setError(message);
+      });
+      resources.push({ dispose: () => setTerminalWriter(id, null) });
       layout.refit();
       resources.push(connectTerminal(term, id, cwd, layout, purpose, setError));
       resources.push(watchFonts(term, layout.refit));
@@ -390,7 +356,11 @@ export const TerminalView = memo(function TerminalView({
       )}
       {error && (
         <div className="absolute inset-x-0 top-0 z-10 border-b border-separator-border bg-background-quaternary-error px-3 py-1.5 text-caption-1-medium text-text-error-primary">
-          {t("terminal.failed", { message: error })}
+          {t("terminal.failed", {
+            message: /^(Error: )?CLI_PATH_CONFLICT$/.test(error)
+              ? t("settings.cliUpdateErrors.CLI_PATH_CONFLICT")
+              : error,
+          })}
         </div>
       )}
     </div>

@@ -19,8 +19,9 @@ vi.mock("@/lib/ipc", () => ({
     piFamilyModelsConfigRead: mocks.modelsRead,
     piFamilyModelsConfigWrite: mocks.modelsWrite,
     piFamilyAuthSetApiKey: mocks.saveKey,
-    getAppSettings: async () => ({}),
-    terminalHostInfo: async () => ({ platform: "macos", shellPath: "/bin/zsh" }),
+    terminalHostInfo: async (_id: string, engine: string) => ({
+      platform: "macos", shellPath: "/bin/zsh", authExecutable: `/opt/bin/${engine}`,
+    }),
     terminalWrite: mocks.terminalWrite,
   },
 }));
@@ -30,14 +31,19 @@ vi.mock("@/features/chat/store", () => ({
 }));
 vi.mock("@/features/terminal/store", () => ({
   useTerminalStore: {
-    getState: () => ({ tabsByWorkspace: { "/fixture": [{ id: "fixture" }] } }),
+    getState: () => ({
+      open: true, newTab: vi.fn(), closeTab: vi.fn(),
+      activeByWorkspace: { "/fixture": "fixture" },
+    }),
   },
 }));
-vi.mock("./terminalLogin", () => ({
-  ENTER: "\r",
-  shellQuote: (value: string) => value,
-  openDedicatedTerminalTab: () => "fixture",
-  waitForSession: async () => true,
+vi.mock("@/features/terminal/sessions", () => ({
+  ensureTerminalOutputListener: vi.fn(),
+  hasTerminalSession: () => true,
+  getOpenedTerminal: () => ({ instanceId: "auth-pty" }),
+  terminalBacklog: () => mocks.terminalWrite.mock.calls.length
+    ? "prompt\r\npi v0.65.0\r\n/ for commands"
+    : "prompt",
 }));
 
 import { PiFamilyAuthSection } from "./PiFamilyAuthSection";
@@ -119,12 +125,19 @@ describe("PiFamilyAuthSection credential reads", () => {
       act(() => button(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout").click());
       const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
         .find(btn => btn.textContent === i18n.t(engine === "pi" ? "settings.piAuthGoToLogout" : "settings.piAuthLogout"))!;
-      await act(async () => confirm.click());
+      await act(async () => {
+        confirm.click();
+        await vi.advanceTimersByTimeAsync(1000);
+      });
       expect(mocks.navigate).toHaveBeenCalledWith("/");
       act(() => root!.render(null));
       await vi.advanceTimersByTimeAsync(61_000);
-      expect(mocks.terminalWrite).toHaveBeenCalledWith("fixture",
-        engine === "pi" ? "/logout\r" : "omp auth-broker logout openai-codex\r");
+      expect(mocks.terminalWrite.mock.calls).toEqual(engine === "pi" ? [
+        ["fixture", "'/opt/bin/pi'\r", "auth-pty"],
+        ["fixture", "/logout\r", "auth-pty"],
+      ] : [
+        ["fixture", "'/opt/bin/omp' 'auth-broker' 'logout' 'openai-codex'\r", "auth-pty"],
+      ]);
       expect(mocks.authList).toHaveBeenCalledTimes(1);
       expect(changed).not.toHaveBeenCalled();
       await render(engine === "pi" ? "omp" : "pi");

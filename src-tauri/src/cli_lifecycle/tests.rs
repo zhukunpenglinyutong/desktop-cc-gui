@@ -35,14 +35,83 @@ fn desktop_codex_is_not_updated_as_a_standalone_install() {
 }
 
 #[test]
-fn parse_version_extracts_first_digit_run() {
+fn local_versions_accept_only_the_selected_engine_banner() {
     assert_eq!(
-        parse_version("2.1.228 (Claude Code)"),
-        Some((2, 1, 228, true))
+        parse_version("claude", "2.1.228 (Claude Code)"),
+        Some(Version::new(2, 1, 228))
     );
-    assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3, true)));
-    assert_eq!(parse_version("1.2"), Some((1, 2, 0, true)));
-    assert_eq!(parse_version("no digits"), None);
+    assert_eq!(parse_version("pi", "v1.2.3"), Some(Version::new(1, 2, 3)));
+    assert_eq!(parse_version("pi", "1.2"), Some(Version::new(1, 2, 0)));
+    for bad in [
+        "no digits",
+        "codex-cli 1.0.0",
+        "1.2 (Claude Code)",
+        "pi 01.0",
+        "pi 1.2\n9.9",
+    ] {
+        assert_eq!(parse_version("pi", bad), None);
+    }
+}
+
+#[test]
+fn dsh_prerelease_round_trip() {
+    let versions = ["0.4.0-rc.1", "0.4.0-rc.2", "0.4.0-rc.10", "0.4.0"];
+    let prefix = fixture();
+    let package = npm_package("dsh").unwrap();
+    let probe = |version: &str| CliProbe {
+        installed: true,
+        version: Some(format!("dsh version {version}")),
+        error: None,
+    };
+    for pair in versions.windows(2) {
+        let lower = registry_version(pair[0]).expect("exact registry prerelease");
+        let higher = registry_version(pair[1]).expect("exact registry target");
+        assert!(lower.cmp_precedence(&higher).is_lt());
+        assert_eq!(
+            parse_version("dsh", &format!("DSH v{}", pair[0])),
+            Some(lower)
+        );
+        let argv = npm_install_argv("npm", &prefix, package, pair[1]).unwrap();
+        assert_eq!(
+            argv.last().unwrap(),
+            &format!("@deepseek-ai/dsh@{}", pair[1])
+        );
+        assert_eq!(
+            verify_version("dsh", probe(pair[0]), Some(pair[1])).unwrap_err(),
+            VERSION_MISMATCH
+        );
+        assert!(verify_version("dsh", probe(pair[1]), Some(pair[0])).is_ok());
+    }
+    let target = Some("0.4.0-rc.2+build.9");
+    let (_, order) = compare_probe("dsh", probe("0.4.0-rc.2+build.1"), target).unwrap();
+    assert!(order.is_eq());
+    assert!(verify_version("dsh", probe("0.4.0-rc.2"), target).is_ok());
+    for bad in [
+        "00.4.0",
+        "0.04.0",
+        "0.4.00",
+        "0.4.0-rc.02",
+        "0.4.0-rc..2",
+        "0.4.0-",
+        "0.4.0+",
+        "0.4.0-rc.2\n0.4.0",
+        "0.4.0\n",
+        "rc.2",
+        "0.4",
+        "v0.4.0",
+        "latest",
+        "^0.4.0",
+        "0.4.0 --force",
+    ] {
+        assert!(registry_version(bad).is_none(), "{bad}");
+        assert_eq!(
+            npm_install_argv("npm", &prefix, package, bad).unwrap_err(),
+            VERIFY_FAILED
+        );
+    }
+    assert!(parse_version("dsh", "dsh 0.4.0-rc.01").is_none());
+    assert!(single_line("0.4.0\n\n").is_none());
+    std::fs::remove_dir_all(prefix).unwrap();
 }
 
 #[test]
@@ -125,6 +194,352 @@ fn fixture() -> PathBuf {
     let root = std::env::temp_dir().join(format!("ccgui-lifecycle-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     root
+}
+
+/// All spawned test programs live in a disposable directory. No global
+/// packages or real installers are invoked.
+fn test_program(root: &Path, name: &str, windows: &str, unix: &str) -> String {
+    let path = root.join(if cfg!(windows) {
+        format!("{name}.cmd")
+    } else {
+        name.to_owned()
+    });
+    std::fs::write(&path, if cfg!(windows) { windows } else { unix }).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    path.to_str().unwrap().to_owned()
+}
+
+fn version_program(root: &Path, engine: &str, line: &str) -> String {
+    test_program(
+        root,
+        engine,
+        &format!("@echo {line}\r\n"),
+        &format!("#!/bin/sh\necho '{line}'\n"),
+    )
+}
+
+#[tokio::test]
+async fn sparse_path_finds_interpreter_in_all_cli_children() {
+    // Re-enter just this test in a fresh process. The resolver cache and
+    // inherited PATH must be isolated even when other tests run in parallel.
+    const CHILD: &str = "CCGUI_TEST_SPARSE_HOME";
+    let Some(home) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let home = fixture();
+        let scripts = home.join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli_lifecycle::tests::sparse_path_finds_interpreter_in_all_cli_children",
+            ])
+            .env(CHILD, &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("PATH", &scripts)
+            .env("NPM_CONFIG_PREFIX", home.join("prefix"))
+            .env("npm_config_cache", home.join("cache"))
+            .output()
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(home).unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "{output}"
+        );
+        return;
+    };
+
+    let scripts = home.join("scripts");
+    let runtime = home.join(".local/bin");
+    std::fs::create_dir_all(&runtime).unwrap();
+    // A unique interpreter name rules out any system or registry fallback.
+    let name = format!("runtime-{}", uuid::Uuid::new_v4());
+    test_program(&runtime, &name,
+        "@echo off\r\nif \"%~1\"==\"--version\" (echo 1.0.0&exit /b 0)\r\nif \"%~1\"==\"view\" (echo 2.0.0&exit /b 0)\r\nif \"%~1\"==\"prefix\" (echo local-prefix&exit /b 0)\r\nif \"%~1\"==\"install\" exit /b 0\r\nexit /b 1\r\n",
+        "#!/bin/sh\ncase \"$2\" in\n--version) echo 1.0.0;;\nview) echo 2.0.0;;\nprefix) echo local-prefix;;\ninstall) exit 0;;\n*) exit 1;;\nesac\n",
+    );
+    let shim = test_program(
+        &scripts,
+        "shim",
+        &format!("@{name}.cmd %*\r\n"),
+        &format!("#!/usr/bin/env {name}\n"),
+    );
+    let control = command_for_binary(&shim)
+        .arg("--version")
+        .output()
+        .await
+        .unwrap();
+    assert!(!control.status.success());
+    let probe = probe_local_version(&shim).await;
+    assert_eq!(probe.error, None);
+    assert_eq!(probe.version.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        npm_value(&shim, &["view", "pkg", "version"])
+            .await
+            .as_deref(),
+        Some("2.0.0")
+    );
+    assert_eq!(
+        npm_value(&shim, &["prefix", "-g"]).await.as_deref(),
+        Some("local-prefix")
+    );
+    struct Sink;
+    impl crate::event_sink::Emit for Sink {
+        fn emit_json(&self, _: &str, _: &str) {}
+    }
+    let reporter = ProgressReporter::new(
+        crate::event_sink::BroadcastEmit::new(Arc::new(Sink)),
+        "test".into(),
+        "dsh".into(),
+    );
+    let argv = npm_install_argv(&shim, &home, npm_package("dsh").unwrap(), "2.0.0").unwrap();
+    let mut command = npm_install_command(&argv).await.unwrap();
+    run_npm_install(&mut command, &reporter).await.unwrap();
+    assert!(std::env::var_os("PATH").as_deref() == Some(scripts.as_os_str()));
+}
+
+#[tokio::test]
+async fn stale_pi_confirmation_never_installs_older_target() {
+    use std::cell::Cell;
+
+    let root = fixture();
+    let server = Default::default();
+    let selected = Selection {
+        path: Some(version_program(&root, "pi", "pi 1.0")),
+        source: Source::Npm(Some(root.clone())),
+        npm: Some(version_program(&root, "test-npm", "2.0.0")),
+    };
+    let rebuild = || {
+        plan_for_selection("pi".into(), &selected, &server, |_| async {
+            panic!("npm must not read native release metadata")
+        })
+    };
+    let expected = rebuild().await.unwrap().expected;
+    assert_eq!(expected.target_version.as_deref(), Some("2.0.0"));
+    assert_eq!(
+        expected.command.last().unwrap(),
+        "@earendil-works/pi-coding-agent@2.0.0"
+    );
+    let never_start = |_, _| async {
+        panic!("stale plan reached service stop, PTY binding or installation");
+        #[allow(unreachable_code)]
+        Ok(())
+    };
+    for (line, error) in [
+        ("pi 3.0", CHANGED),
+        ("pi 2.0.0", CHANGED),
+        ("pi 2.0.0+build.1", CHANGED),
+        ("unknown", VERIFY_FAILED),
+        ("codex-cli 1.0", VERIFY_FAILED),
+    ] {
+        version_program(&root, "pi", line);
+        assert_eq!(
+            run_confirmed("pi", &expected, None, rebuild(), never_start)
+                .await
+                .unwrap_err(),
+            error
+        );
+    }
+    test_program(
+        &root,
+        "pi",
+        "@echo 1.0\r\n@exit /b 1\r\n",
+        "#!/bin/sh\necho 1.0\nexit 1\n",
+    );
+    assert_eq!(
+        run_confirmed("pi", &expected, None, rebuild(), never_start)
+            .await
+            .unwrap_err(),
+        VERIFY_FAILED
+    );
+
+    // Both confirmations were made at 1.0. The second rebuild must wait
+    // until the first installer has replaced the same entry and verified it.
+    version_program(&root, "pi", "pi 1.0");
+    let starts = &Cell::new(0);
+    let directory = &root;
+    let submit = || {
+        run_confirmed("pi", &expected, None, rebuild(), |plan, _| async move {
+            starts.set(starts.get() + 1);
+            tokio::task::yield_now().await;
+            let bin = version_program(directory, "pi", "pi 2.0");
+            verify_version(
+                "pi",
+                probe_local_version(&bin).await,
+                plan.expected.target_version.as_deref(),
+            )
+        })
+    };
+    let (a, b) = tokio::join!(submit(), submit());
+    assert_eq!(starts.get(), 1);
+    assert!(matches!((a,b), (Ok(_), Err(e)) | (Err(e), Ok(_)) if e == CHANGED));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn native_metadata(url: String) -> std::future::Ready<Option<Vec<u8>>> {
+    let bytes = if url == format!("{CLAUDE_RELEASES}/latest") {
+        b"2.0.0\n".to_vec()
+    } else if url == format!("{CLAUDE_RELEASES}/2.0.0/manifest.json") {
+        serde_json::to_vec(&serde_json::json!({
+            "version": "2.0.0",
+            "platforms": { (native_artifact("claude").unwrap()): {
+                "binary": format!("claude{}", std::env::consts::EXE_SUFFIX),
+                "size": 1, "checksum": "a".repeat(64)
+            }}
+        }))
+        .unwrap()
+    } else {
+        assert_eq!(url, CODEX_LATEST);
+        let target = match std::env::consts::OS {
+            "windows" => "pc-windows-msvc",
+            "macos" => "apple-darwin",
+            "linux" => "unknown-linux-musl",
+            _ => unreachable!(),
+        };
+        let asset = format!("codex-package-{}-{target}.tar.gz", std::env::consts::ARCH);
+        serde_json::to_vec(&serde_json::json!({
+            "tag_name": "rust-v2.0.0", "draft": false, "prerelease": false,
+            "assets": [{
+                "name": asset, "size": 1,
+                "browser_download_url": format!("https://github.com/openai/codex/releases/download/rust-v2.0.0/{asset}")
+            }]
+        })).unwrap()
+    };
+    std::future::ready(Some(bytes))
+}
+
+#[tokio::test]
+async fn native_plan_works_without_npm() {
+    let root = fixture();
+    let server = Default::default();
+    let failing_npm = test_program(&root, "test-npm", "@exit /b 1\r\n", "#!/bin/sh\nexit 1\n");
+    for engine in ["claude", "codex"] {
+        for installed in [false, true] {
+            let path = installed.then(|| version_program(&root, engine, "1.0.0"));
+            let mut selected = Selection {
+                source: Source::Native(
+                    path.as_ref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| root.join(engine)),
+                ),
+                path,
+                npm: None,
+            };
+            let plan = plan_for_selection(engine.into(), &selected, &server, native_metadata)
+                .await
+                .unwrap();
+            assert!(plan.can_run && plan.blockers.is_empty());
+            assert_eq!(plan.expected.kind, "native");
+            assert_eq!(
+                plan.expected.action,
+                if installed { "update" } else { "install" }
+            );
+            assert_eq!(plan.expected.target_version.as_deref(), Some("2.0.0"));
+            assert_eq!(plan.terminal_command.as_ref(), Some(&plan.manual_command));
+            assert!(plan.validate(&plan.expected, true).is_ok());
+            assert_eq!(plan.validate(&plan.expected, false).unwrap_err(), CHANGED);
+            selected.npm = Some(failing_npm.clone());
+            let rebuilt = plan_for_selection(engine.into(), &selected, &server, native_metadata)
+                .await
+                .unwrap();
+            assert_eq!(plan.expected, rebuilt.expected);
+            let status = status_for_selection(engine.into(), selected, native_metadata).await;
+            assert_eq!(status.latest_version.as_deref(), Some("2.0.0"));
+            assert_eq!(status.installed, installed);
+            assert_eq!(status.update_available, installed);
+            let tab = InstallTab {
+                id: "reserved".into(),
+                instance_id: "original".into(),
+            };
+            let never_bind = |_, _| async {
+                panic!("must not bind a reserved tab");
+                #[allow(unreachable_code)]
+                Ok(())
+            };
+            // A newly present entry or a newer version invalidates the tab
+            // before it can be bound to the official installer.
+            std::fs::write(
+                match &rebuilt.destination {
+                    Source::Native(entry) => entry,
+                    _ => unreachable!(),
+                },
+                "",
+            )
+            .unwrap();
+            if installed {
+                version_program(&root, engine, "3.0.0");
+            }
+            let result = run_confirmed(
+                engine,
+                &plan.expected,
+                Some(tab.clone()),
+                async { Ok(rebuilt) },
+                never_bind,
+            )
+            .await;
+            assert_eq!(result.unwrap_err(), CHANGED);
+            if installed {
+                version_program(&root, engine, "unknown");
+                let expected = plan.expected.clone();
+                let result =
+                    run_confirmed(engine, &expected, Some(tab), async { Ok(plan) }, never_bind)
+                        .await;
+                assert_eq!(result.unwrap_err(), CHANGED);
+            }
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn native_metadata_failure_keeps_manual_command() {
+    let server = Default::default();
+    for engine in ["claude", "codex"] {
+        let entry = native_entry(engine).unwrap();
+        for installed in [false, true] {
+            let selected = Selection {
+                path: installed.then(|| entry.to_string_lossy().into_owned()),
+                source: Source::Native(entry.clone()),
+                npm: None,
+            };
+            for response in [
+                None,
+                Some("not a version"),
+                Some("1.2.3\n3.2.1"),
+                Some("{}"),
+            ] {
+                let plan = plan_for_selection(engine.into(), &selected, &server, |_| {
+                    std::future::ready(response.map(|s| s.as_bytes().to_vec()))
+                })
+                .await
+                .unwrap();
+                assert_eq!(plan.expected.kind, "manual");
+                assert_eq!(
+                    plan.expected.action,
+                    if installed { "update" } else { "install" }
+                );
+                assert_eq!(plan.expected.selected_path, selected.path);
+                assert!(plan.expected.target_version.is_none() && plan.expected.command.is_empty());
+                assert!(!plan.expected.will_stop_idle && !plan.can_run);
+                assert!(plan.terminal_command.is_none());
+                let urls = installer_urls(engine);
+                assert!(plan
+                    .manual_command
+                    .contains(if cfg!(windows) { urls.1 } else { urls.0 }));
+                assert_eq!(plan.blockers, [NATIVE_UNAVAILABLE]);
+                assert_eq!(plan.validate(&plan.expected, false).unwrap_err(), MANUAL);
+                let mut forced = plan.expected.clone();
+                forced.kind = "native".into();
+                forced.target_version = Some("2.0.0".into());
+                assert_eq!(plan.validate(&forced, true).unwrap_err(), CHANGED);
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -251,7 +666,7 @@ async fn npm_shim_and_pinned_prefix_can_both_contain_spaces() {
     std::fs::write(&npm, "@echo [%~4]\r\n").unwrap();
     let prefix = Path::new(r"C:\O'Neil Apps\npm");
     let argv = npm_install_argv(npm.to_str().unwrap(), prefix, "opencode-ai", "1.2.3").unwrap();
-    let mut command = npm_command(&argv[0]).unwrap();
+    let mut command = npm_command(&argv[0]).await.unwrap();
     command.args(&argv[1..]);
     let output = run_capture(&mut command, CLI_VERSION_TIMEOUT)
         .await
@@ -517,35 +932,38 @@ fn exit_zero_alone_cannot_verify_an_update() {
         "1.2.3.4",
     ] {
         assert_eq!(
-            verify_version(probe(line), target).unwrap_err(),
+            verify_version("codex", probe(line), target).unwrap_err(),
             VERIFY_FAILED
         );
     }
     assert!(registry_version("01.2.3").is_none());
     for line in ["v1.2.2", "codex-cli 1.2.3-alpha.5"] {
         assert_eq!(
-            verify_version(probe(line), target).unwrap_err(),
+            verify_version("codex", probe(line), target).unwrap_err(),
             VERSION_MISMATCH
         );
     }
     for line in ["v1.2.3", "1.2.4 (Claude Code)"] {
-        assert_eq!(verify_version(probe(line), target).unwrap(), line);
+        assert_eq!(verify_version("claude", probe(line), target).unwrap(), line);
     }
     let failed = CliProbe {
         error: Some("versionFailed"),
         ..probe("1.2.3")
     };
-    assert_eq!(verify_version(failed, target).unwrap_err(), VERIFY_FAILED);
     assert_eq!(
-        verify_version(probe("error 404"), target).unwrap_err(),
+        verify_version("codex", failed, target).unwrap_err(),
         VERIFY_FAILED
     );
     assert_eq!(
-        verify_version(probe("1.2.3"), None).unwrap_err(),
+        verify_version("codex", probe("error 404"), target).unwrap_err(),
         VERIFY_FAILED
     );
     assert_eq!(
-        verify_version(probe("1.2.3"), Some("latest")).unwrap_err(),
+        verify_version("codex", probe("1.2.3"), None).unwrap_err(),
+        VERIFY_FAILED
+    );
+    assert_eq!(
+        verify_version("codex", probe("1.2.3"), Some("latest")).unwrap_err(),
         VERIFY_FAILED
     );
 }
