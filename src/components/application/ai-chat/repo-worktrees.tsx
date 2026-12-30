@@ -75,6 +75,8 @@ function WorktreeChildRow(props: WorktreeChildProps) {
       className={cx(
         WORKTREE_ROW_CLASS,
         "group/worktree",
+        // Keep both short captions readable even when Git, PR and the hover action share the row.
+        status && prNumber != null && badges.length > 1 && "@min-[226px]:@max-[290px]:gap-0.5",
         active ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
       )}
     >

@@ -7,6 +7,7 @@ mod remote;
 mod repository;
 mod status;
 mod tree;
+mod vcs_cache;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use status::git_status_blocking;
 pub(crate) use status::{repository_status, INDEX_ENTRY_SKIP_WORKTREE};
 pub use tree::file_tree_colors;
 use tree::{repository_summaries_blocking, tree_status_blocking, TreeSnapshots};
+pub(crate) use vcs_cache::{invalidate_workspace_vcs_metadata, workspace_vcs_metadata_cached};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,12 +229,22 @@ pub async fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
 /// exists, so it keeps to the registered workspaces like the file tree's
 /// create commands — the remote bridge routes here too.
 #[tauri::command]
-pub fn git_init(
+pub async fn git_init(
     db: tauri::State<'_, std::sync::Arc<crate::db::Db>>,
     path: String,
 ) -> Result<(), String> {
-    crate::files::ensure_allowed(&path, &db)?;
-    init_repository(&path)
+    let db = std::sync::Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let allowed = crate::files::ensure_allowed(&path, &db)?;
+        let path = dunce::simplified(&allowed)
+            .to_str()
+            .ok_or("invalid workspace path")?;
+        let gate = mutation::repo_write_gate(path);
+        let _queued = gate.lock();
+        init_repository(path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

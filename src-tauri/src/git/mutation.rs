@@ -97,23 +97,33 @@ pub(crate) fn git_discard_blocking(path: &str, files: &[String]) -> Result<(), S
         .workdir()
         .ok_or_else(|| "bare repository".to_string())?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
-    for file in files {
-        let file_path = Path::new(file);
-        if index.get_path(file_path, 0).is_some() {
-            let mut checkout = git2::build::CheckoutBuilder::new();
-            checkout.path(file).force();
-            repo.checkout_index(Some(&mut index), Some(&mut checkout))
-                .map_err(|e| e.to_string())?;
-        } else {
-            let abs = workdir.join(file_path);
-            if abs.is_dir() {
-                std::fs::remove_dir_all(&abs).map_err(|e| e.to_string())?;
-            } else if abs.exists() {
-                std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+    let mut mutated = false;
+    let result = (|| -> Result<(), String> {
+        for file in files {
+            let file_path = Path::new(file);
+            if index.get_path(file_path, 0).is_some() {
+                let mut checkout = git2::build::CheckoutBuilder::new();
+                checkout.path(file).force();
+                repo.checkout_index(Some(&mut index), Some(&mut checkout))
+                    .map_err(|e| e.to_string())?;
+                mutated = true;
+            } else {
+                let abs = workdir.join(file_path);
+                if abs.is_dir() {
+                    std::fs::remove_dir_all(&abs).map_err(|e| e.to_string())?;
+                    mutated = true;
+                } else if abs.exists() {
+                    std::fs::remove_file(&abs).map_err(|e| e.to_string())?;
+                    mutated = true;
+                }
             }
         }
+        Ok(())
+    })();
+    if mutated {
+        super::vcs_cache::invalidate_workspace_vcs_metadata(Path::new(path));
     }
-    Ok(())
+    result
 }
 
 pub(super) fn git_commit_blocking(path: &str, message: &str) -> Result<String, String> {
