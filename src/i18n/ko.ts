@@ -326,6 +326,8 @@ export const ko: Messages = {
     activeMonitorRunning: "실행 중",
     sessionUnseen: "읽지 않은 업데이트",
     engineNotInstalled: "설치되지 않았거나 PATH에 없음",
+    engineSearching: "찾는 중…",
+    engineSearchFailed: "찾기 실패, 보낼 때 재시도",
     noEngineEnabled: "활성화된 CLI 없음 — 설정 열기",
     sendBlockedNoSession: "보내기 전에 사이드바에서 세션을 시작하세요",
     sendBlockedNoEngine: "활성화된 CLI가 없어 보낼 수 없습니다",

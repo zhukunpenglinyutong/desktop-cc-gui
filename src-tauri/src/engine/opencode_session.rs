@@ -144,7 +144,13 @@ async fn turn_inner(
     killed: &Arc<AtomicBool>,
     probe_port: u16,
 ) -> Result<(), String> {
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let server = opencode_server::ensure_server(server, bin, probe_port).await?;
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let directory = req.workspace.to_string_lossy().to_string();
 
     // The context gauge needs the model's window; opencode's usage payload
@@ -177,6 +183,11 @@ async fn turn_inner(
             state,
             EngineEvent::Warn("事件流未就绪，本轮中的提问请求可能无法显示".to_string()),
         );
+    }
+    // The waits above can take seconds; a prompt sent after a Stop would run
+    // on the server with nobody listening.
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
     }
     prompt(&server, &directory, &session_id, req).await?;
 

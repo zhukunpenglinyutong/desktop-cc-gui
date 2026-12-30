@@ -16,6 +16,7 @@ import {
   useTranslationExecution,
 } from "@/features/plugins/hub/translation/execution-view";
 import { usePluginTranslationStore } from "@/features/plugins/hub/translation/store";
+import { mayBeInstalled } from "@/lib/engine-availability";
 import { ipc, type EngineModel } from "@/lib/ipc";
 
 /** Select 的「跟随会话 / 默认模型」占位值（Select 的 key 不能为空串）。 */
@@ -66,7 +67,7 @@ export function PluginTranslationSection() {
   const engineLabel = (id: string): string => {
     const name = CLI_DISPLAY_NAMES[id] ?? id;
     const info = engines.find((engine) => engine.id === id);
-    if (!info || !info.available) return t("settings.translationEngineMissing", { engine: name });
+    if (!info || !mayBeInstalled(info)) return t("settings.translationEngineMissing", { engine: name });
     if (!info.enabled) return t("settings.translationEngineDisabled", { engine: name });
     return name;
   };

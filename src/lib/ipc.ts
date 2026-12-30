@@ -325,7 +325,12 @@ export interface PrPreview {
 
 export interface EngineInfo {
   id: string;
+  /** The CLI was found on this machine. */
   available: boolean;
+  /** Why `available` is false: "searching" ends with an
+   *  `engine://search-paths-changed` event, "failed" means some locations
+   *  could not be read. Absent on older hosts. See engine-availability.ts. */
+  detection?: "found" | "searching" | "missing" | "failed";
   /** False when the user disabled this CLI in settings — hidden from the
    * picker and history lists; running sessions are unaffected. */
   enabled: boolean;
@@ -1338,7 +1343,7 @@ void listen<boolean>("dsh-host://changed", (event) => {
   }
 });
 // The backend lists engines without waiting for a long CLI search. When that
-// search finds more dirs, reuse the config-change refresh (CLI_CONFIG_CHANGED_EVENT)
+// search changes the answer (CLIs found, gone, or no longer "searching"), reuse the config-change refresh (CLI_CONFIG_CHANGED_EVENT)
 // so engines and their models are listed again.
 void listen("engine://search-paths-changed", () => {
   if (typeof window !== "undefined") {

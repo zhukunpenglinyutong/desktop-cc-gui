@@ -71,7 +71,7 @@ pub use registry::{ChildEntry, ProcessRegistry};
 pub use reader::sweep_staging_dirs;
 pub(crate) use reader::{
     cleanup_staged_files, read_line_capped, run_process_reader,
-    spawn_stderr_capture, spawn_stdin_writer,
+    spawn_stderr_capture, ChildInput,
     LineRead, RunContext, TurnCore, TurnState, VirtualRunGuard, MAX_LINE_BYTES,
 };
 
@@ -416,7 +416,9 @@ pub struct SendResult {
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {
     pub id: String,
+    /// The CLI was found. [`Self::detection`] says why not.
     pub available: bool,
+    pub detection: resolve::CliDetection,
     /// False when the user disabled this CLI in settings; the UI hides it
     /// from pickers and history lists rather than erroring on launch.
     pub enabled: bool,
@@ -465,6 +467,15 @@ pub(crate) fn cli_binary_name(engine_id: &str) -> &str {
     }
 }
 pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &str) -> String {
+    engine_bin_or_cancel(settings, engine_id, None)
+        .unwrap_or_else(|_| cli_binary_name(engine_id).to_string())
+}
+/// [`engine_bin`] for a send: `cancel` ends a wait for the CLI search.
+fn engine_bin_or_cancel(
+    settings: &crate::settings::AppSettings,
+    engine_id: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<String, resolve::Cancelled> {
     // An explicit bin override always wins: it predates the codex-home row
     // (hidden for codex in the UI), and a stale codexBin in an upgraded
     // settings.json must not be silently overridden by $home/bin/codex.
@@ -474,7 +485,9 @@ pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &st
             // Defense in depth: settings write validates too, but the file
             // may have been hand-edited since.
             match crate::settings::validate_bin_override(trimmed) {
-                Ok(path) => return resolve::resolve_launchable_cli_binary(&path.to_string_lossy()),
+                Ok(path) => {
+                    return resolve::resolve_launchable_or_cancel(&path.to_string_lossy(), cancel)
+                }
                 Err(reason) => {
                     eprintln!("[engine] ignoring invalid {engine_id} bin override: {reason}");
                 }
@@ -483,10 +496,10 @@ pub(crate) fn engine_bin(settings: &crate::settings::AppSettings, engine_id: &st
     }
     if engine_id == "codex" {
         if let Some(from_home) = codex_bin_from_home(settings) {
-            return from_home;
+            return Ok(from_home);
         }
     }
-    resolve::resolve_launchable_cli_binary(cli_binary_name(engine_id))
+    resolve::resolve_launchable_or_cancel(cli_binary_name(engine_id), cancel)
 }
 #[tauri::command]
 pub async fn list_engines() -> Result<Vec<EngineInfo>, String> {
@@ -498,22 +511,30 @@ pub async fn list_engines() -> Result<Vec<EngineInfo>, String> {
 fn list_engines_blocking() -> Vec<EngineInfo> {
     let settings = crate::settings::read_settings().unwrap_or_default();
     let config = crate::config::read_config().unwrap_or_default();
+    // Startup waits for this list, so a long link scan is not waited out: a CLI
+    // reported as `Searching` is settled by SEARCH_PATHS_CHANGED_EVENT.
+    let detect = resolve::cli_detector();
     crate::config::ENGINES
         .iter()
         .map(|id| {
             let engine = engine_by_id(id).expect("known engine");
-            let available = match settings.bin_override(id) {
+            let detection = match settings.bin_override(id) {
                 Some(custom) if !custom.trim().is_empty() => {
-                    crate::settings::validate_bin_override(custom).is_ok()
+                    if crate::settings::validate_bin_override(custom).is_ok() {
+                        resolve::CliDetection::Found
+                    } else {
+                        resolve::CliDetection::Missing
+                    }
                 }
-                _ if *id == "codex" && codex_bin_from_home(&settings).is_some() => true,
-                // Startup waits for this list. A CLI that only a still-running
-                // link scan can find arrives with SEARCH_PATHS_CHANGED_EVENT.
-                _ => resolve::find_known_cli_binary(cli_binary_name(id)).is_some(),
+                _ if *id == "codex" && codex_bin_from_home(&settings).is_some() => {
+                    resolve::CliDetection::Found
+                }
+                _ => detect(cli_binary_name(id)),
             };
             EngineInfo {
                 id: id.to_string(),
-                available,
+                available: detection == resolve::CliDetection::Found,
+                detection,
                 enabled: config.section(id).and_then(|s| s.current.as_deref())
                     != Some(crate::config::DISABLED_PROVIDER_ID),
                 supports_images: engine.supports_images(),
@@ -601,6 +622,8 @@ fn honors_native_compact(engine: &str) -> bool {
 
 /// Resolved launch parameters for one send: request, binary, built command.
 struct Launch {
+    /// PATH for the CLI process: its own dirs plus where its interpreter is.
+    search_path: std::ffi::OsString,
     claude_signature: Option<[u8; 32]>,
     comparison_model: Option<Option<String>>,
     req: SendRequest,
@@ -633,6 +656,7 @@ fn prepare_launch(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
     wsl: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Launch, String> {
     let engine_impl = engine_by_id(engine).ok_or_else(|| format!("unknown engine: {engine}"))?;
     // 停用 still gates sending. Channel settings apply to this child below;
@@ -748,7 +772,25 @@ fn prepare_launch(
         }
         LaunchPurpose::OmpPrewarm => {}
     }
-    let bin = engine_bin(&settings, engine);
+    // Both searches can wait for a long scan. They come before anything is
+    // staged on disk, so a send stopped here leaves nothing behind.
+    let bin = if wsl {
+        // The CLI of a remote workspace runs there; whether a slow search
+        // would still find a local one does not matter.
+        static NO_WAIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        engine_bin_or_cancel(&settings, engine, Some(&NO_WAIT))
+            .unwrap_or_else(|_| cli_binary_name(engine).to_string())
+    } else {
+        engine_bin_or_cancel(&settings, engine, cancel)?
+    };
+    let search_path = if wsl {
+        std::env::var_os("PATH").unwrap_or_default()
+    } else {
+        resolve::cli_search_path_or_cancel(&bin, cancel)?
+    };
+    if let Some(cancel) = cancel {
+        ensure_not_stopped(cancel)?;
+    }
     // Host-transport engines spawn through their driver instead: codex/grok
     // hand back the real app-server / ACP command the driver spawns verbatim
     // (channel flags and env land on it below, as for any child), while the
@@ -838,6 +880,7 @@ fn prepare_launch(
         None
     };
     Ok(Launch {
+        search_path,
         claude_signature,
         comparison_model,
         req,
@@ -1139,7 +1182,7 @@ async fn send_message_inner_with_sink(
         permission,
         provider_id,
         run_id,
-        killed,
+        Arc::clone(&killed),
         reader_abort,
         computer_use,
         memory_bot,
@@ -1147,10 +1190,59 @@ async fn send_message_inner_with_sink(
         no_tools,
     )
     .await;
-    if result.is_err() {
+    result.map_err(|error| {
         state.processes.remove_reservation(&reserved);
+        // Whatever step a Stop surfaced in, the caller hears "stopped". The
+        // follow-up codes stay: they say what became of the live process.
+        if killed.load(std::sync::atomic::Ordering::SeqCst) && !error.starts_with("CCGUI_") {
+            SEND_CANCELLED.into()
+        } else {
+            error
+        }
+    })
+}
+/// Returned by a send that was stopped before its message was handed over.
+pub(crate) const SEND_CANCELLED: &str = "CCGUI_SEND_CANCELLED";
+
+/// Fails once the run was stopped. Every step that starts a process or hands
+/// over the message goes through this first.
+pub(crate) fn ensure_not_stopped(killed: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+    if killed.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(SEND_CANCELLED.into());
     }
-    result
+    Ok(())
+}
+
+/// What a launch left on disk until something else takes it over. Dropping it
+/// removes the private files and restores the workspace MCP config, so no
+/// early return can leave them behind.
+#[derive(Default)]
+struct StagedLaunch {
+    files: Vec<PathBuf>,
+    mcp_restore: Option<crate::computer_use::McpRestore>,
+}
+
+impl StagedLaunch {
+    fn take_from(built: &mut BuiltCommand) -> Self {
+        Self {
+            files: std::mem::take(&mut built.cleanup_files),
+            mcp_restore: built.mcp_restore.take(),
+        }
+    }
+
+    fn give_back(mut self, built: &mut BuiltCommand) {
+        built.cleanup_files = std::mem::take(&mut self.files);
+        built.mcp_restore = self.mcp_restore.take();
+    }
+}
+
+impl Drop for StagedLaunch {
+    fn drop(&mut self) {
+        cleanup_staged_files(&self.files);
+        if let Some(restore) = &self.mcp_restore {
+            restore.restore();
+        }
+    }
 }
 /// Reserve a chat run id atomically before the first await: the placeholder
 /// owns the run's killed/reader_abort handles so Stop landing during launch
@@ -1265,12 +1357,13 @@ pub async fn prewarm_omp_session(
             None,
             false,
             false,
+            None,
         )?;
-        Ok(Some((launch, resolve::cli_search_path())))
+        Ok(Some(launch))
     })
     .await
     .map_err(|e| format!("prepare omp prewarm failed: {e}"))??;
-    let Some((mut launch, child_search_path)) = prepared else {
+    let Some(mut launch) = prepared else {
         return Ok(());
     };
     if let Some(restore) = &launch.built.mcp_restore {
@@ -1282,7 +1375,7 @@ pub async fn prewarm_omp_session(
         launch.bin,
         &launch.req,
         &launch.built.command,
-        Some(child_search_path),
+        Some(launch.search_path),
     )?;
     state
         .omp_daemon
@@ -1373,7 +1466,8 @@ async fn send_reserved(
     let engine_for_launch = engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
-    let (wsl_tp, mut launch, child_search_path, slash_catalog) =
+    let cancel = Arc::clone(&killed);
+    let (wsl_tp, mut launch, slash_catalog) =
         tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
             let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
             // 授权目录通过启动参数传递。无工具轮次不挂载目录。
@@ -1403,6 +1497,7 @@ async fn send_reserved(
                 allowed_tools,
                 no_tools,
                 wsl_tp.is_some(),
+                Some(&cancel),
             )?;
             // Capture the local registration before spawn. A late init must
             // never attach to a replacement workspace at the same path.
@@ -1413,10 +1508,12 @@ async fn send_reserved(
             } else {
                 None
             };
-            Ok((wsl_tp, launch, resolve::cli_search_path(), slash_catalog))
+            Ok((wsl_tp, launch, slash_catalog))
         })
         .await
         .map_err(|e| format!("prepare launch task failed: {e}"))??;
+    let mut staged = StagedLaunch::take_from(&mut launch.built);
+    ensure_not_stopped(&killed)?;
     let followup =
         (engine == "claude" && Arc::ptr_eq(&sink, &state.sink)).then(|| registry::FollowupPrefs {
             workspace: launch.req.workspace.clone(),
@@ -1435,10 +1532,6 @@ async fn send_reserved(
         };
         let sent = deliver_to_idle_followup(&state.processes, &waiting, &run_id, payload).await;
         if !matches!(sent, Ok(false)) {
-            cleanup_staged_files(&launch.built.cleanup_files);
-            if let Some(restore) = &launch.built.mcp_restore {
-                restore.restore();
-            }
             sent?;
             return Ok(SendResult {
                 run_id,
@@ -1451,19 +1544,17 @@ async fn send_reserved(
         // 只注入这次子进程；WSL 不带本机 env，跳过。
         pi_family_env::apply(&mut launch.built.command, &engine).await;
     }
+    ensure_not_stopped(&killed)?;
     // Eligible local OMP turns run on the shared long-lived `omp --mode acp`
     // daemon: single process across sessions & workspaces, zero cold start on
     // new chat / session switch / model switch, concurrent sessions supported.
     if omp_daemon::should_use_daemon(&engine, &launch.req, wsl_tp.is_some()) {
-        if let Some(restore) = &launch.built.mcp_restore {
-            restore.restore();
-        }
-        cleanup_staged_files(&launch.built.cleanup_files);
+        drop(staged);
         let spec = omp_daemon::OmpDaemonSpec::from_launch(
             launch.bin.clone(),
             &launch.req,
             &launch.built.command,
-            Some(child_search_path),
+            Some(launch.search_path.clone()),
         )?;
         return send_host_stream(
             state,
@@ -1482,13 +1573,7 @@ async fn send_reserved(
     // daemon's session lock file or cached state.
     if engine == "omp" {
         if let Some(sid) = launch.req.session_id.as_deref() {
-            if let Err(error) = state.omp_daemon.release_for_send(sid, &killed).await {
-                cleanup_staged_files(&launch.built.cleanup_files);
-                if let Some(restore) = &launch.built.mcp_restore {
-                    restore.restore();
-                }
-                return Err(error);
-            }
+            state.omp_daemon.release_for_send(sid, &killed).await?;
         }
     }
     // pi/omp: the injected extension observes the provider response's own
@@ -1498,6 +1583,8 @@ async fn send_reserved(
     // without the extension have nothing to write it.
     if wsl_tp.is_none() && pi_family::loads_served_model_bridge(&engine, &launch.req) {
         if let Some(path) = pi_family::prepare_served_models_file(&run_id) {
+            // The reader removes it; this covers a run that never gets one.
+            staged.files.push(path.clone());
             launch.engine_impl.set_served_models_file(&path);
             launch
                 .built
@@ -1524,10 +1611,9 @@ async fn send_reserved(
         if engine == "codex" && !codex_read_only::requested(&launch.req) {
             codex_provider_env::apply(&mut launch.built.command).await;
         }
-        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await {
-            cleanup_staged_files(&launch.built.cleanup_files);
-            return Err(error);
-        }
+        limit_codex_rollout_if_needed(&engine, false, &launch.built.command, &launch.req).await?;
+        ensure_not_stopped(&killed)?;
+        staged.give_back(&mut launch.built);
         return send_host_stream(
             state,
             sink,
@@ -1540,56 +1626,36 @@ async fn send_reserved(
         )
         .await;
     }
-    let (mut command, extra_cleanup, skip_local_cwd) = match &wsl_tp {
+    let (mut command, skip_local_cwd) = match &wsl_tp {
         Some(tp) => {
             // 注入的是本机 .omp/mcp.json 与本机 exe:WSL 远端 omp 都用不上,
             // 先恢复再拒绝,不留下被改过的工作区文件。
-            if let Some(restore) = &launch.built.mcp_restore {
-                restore.restore();
+            if staged.mcp_restore.is_some() {
                 return Err("操作电脑/记忆工具不支持远程工作区(WSL):注入的是本机程序".into());
             }
             // 依赖本机 staging 文件的引擎(grok 等 cleanup_files 非空):
-            // 远端 CLI 读不到本机文件,直接拒绝而非跑出莫名其妙的失败;
-            // 已写盘的 staging 文件顺手清掉,不 strand。
-            if !launch.built.cleanup_files.is_empty() {
-                for path in &launch.built.cleanup_files {
-                    let _ = std::fs::remove_file(path);
-                }
+            // 远端 CLI 读不到本机文件,直接拒绝而非跑出莫名其妙的失败。
+            if !staged.files.is_empty() {
                 return Err(format!(
                     "引擎 {engine} 不支持远程工作区(WSL):依赖本机临时文件"
                 ));
             }
-            match wsl_transport::wrap(launch.built.command, tp).await {
-                Ok(wrapped) => (
-                    wrapped.command,
-                    wrapped.cleanup_files,
-                    wrapped.skip_local_cwd,
-                ),
-                Err(error) => {
-                    // wrap 失败(ssh 上传失败等)同样不许 strand staging 文件。
-                    for path in &launch.built.cleanup_files {
-                        let _ = std::fs::remove_file(path);
-                    }
-                    return Err(error);
-                }
-            }
+            let wrapped = wsl_transport::wrap(launch.built.command, tp).await?;
+            staged.files.extend(wrapped.cleanup_files);
+            (wrapped.command, wrapped.skip_local_cwd)
         }
-        None => (launch.built.command, Vec::new(), false),
+        None => (launch.built.command, false),
     };
-    let mut cleanup_files = launch.built.cleanup_files;
-    cleanup_files.extend(extra_cleanup);
     // 本地 env 不跨 ssh:WSL 分支的 command 是本地 ssh 进程,apply 无意义
     // (还白跑一次登录 shell 解析);远端 codex 用发行版自己的配置。
     if engine == "codex" && wsl_tp.is_none() {
         // v1.0.0 switched codex to `codex exec --json`: a CLI that predates
         // the exec transport exits 1 before any event, surfacing as a bare
         // "exit code: 1" banner. Fail fast with an actionable message.
+        ensure_not_stopped(&killed)?;
         codex::check_exec_support(&launch.bin, launch.req.session_id.is_some()).await?;
         codex_provider_env::apply(&mut command).await;
-        if let Err(error) = limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await {
-            cleanup_staged_files(&cleanup_files);
-            return Err(error);
-        }
+        limit_codex_rollout_if_needed(&engine, false, &command, &launch.req).await?;
     }
     command
         .stdin(
@@ -1619,14 +1685,14 @@ async fn send_reserved(
     // find the interpreter. Same dirs find_cli_binary searched; appended
     // after the process PATH, so normal resolution order is unchanged.
     // Harmless for the WSL/ssh-wrapped command (local env doesn't cross).
-    command.env("PATH", child_search_path);
+    command.env("PATH", &launch.search_path);
 
     let signature = (engine == "codebuddy"
         && wsl_tp.is_none()
         && Arc::ptr_eq(&sink, &state.sink)
         && computer_use != Some(true)
         && launch.req.memory_bot.is_none())
-        .then(|| codebuddy::launch_signature(&command, &cleanup_files))
+        .then(|| codebuddy::launch_signature(&command, &staged.files))
         .flatten();
     if engine == "codebuddy" {
         if let Some(session_id) = launch.req.session_id.as_deref() {
@@ -1636,6 +1702,7 @@ async fn send_reserved(
                 Some((resume, idle.exited.clone()))
             });
             if let Some((resume, mut exited)) = idle {
+                ensure_not_stopped(&killed)?;
                 if let (Some(resume), Some(payload)) = (resume, launch.built.stdin_payload.as_ref()) {
                     let (accept, accepted) = tokio::sync::oneshot::channel();
                     let turn = codebuddy::ResumeTurn {
@@ -1649,7 +1716,6 @@ async fn send_reserved(
                         accept,
                     };
                     if resume.send(turn).is_ok() && accepted.await.is_ok() {
-                        cleanup_staged_files(&cleanup_files);
                         return Ok(SendResult {
                             run_id,
                             session_id: Some(session_id.to_string()),
@@ -1658,37 +1724,20 @@ async fn send_reserved(
                 }
                 // Reap a stale process before resuming from disk.
                 if tokio::time::timeout(reader::READER_SETTLE_GRACE, exited.changed()).await.is_err() {
-                    cleanup_staged_files(&cleanup_files);
                     return Err("Timed out waiting for the previous CodeBuddy process to exit".into());
                 }
             }
         }
     }
 
-    if parked_claude && killed.load(std::sync::atomic::Ordering::SeqCst) {
-        cleanup_staged_files(&cleanup_files);
-        if let Some(restore) = &launch.built.mcp_restore {
-            restore.restore();
-        }
-        return Err("send cancelled".into());
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            // Never strand the staging files build_command wrote (grok).
-            cleanup_staged_files(&cleanup_files);
-            if let Some(restore) = &launch.built.mcp_restore {
-                restore.restore();
-            }
-            return Err(format!("failed to spawn {}: {error}", launch.bin));
-        }
-    };
+    ensure_not_stopped(&killed)?;
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to spawn {}: {error}", launch.bin))?;
 
-    let kept_stdin = spawn_stdin_writer(
-        &mut child,
-        launch.built.stdin_payload,
-        launch.built.keep_stdin_open,
-    );
+    // The message is written further down, once a Stop can reach this child.
+    let input = ChildInput::take(&mut child, launch.built.keep_stdin_open);
+    let kept_stdin = input.kept();
     let questions: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
     let plans: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
 
@@ -1710,10 +1759,6 @@ async fn send_reserved(
             Some(pair) => pair,
             None => {
                 let _ = child.start_kill();
-                cleanup_staged_files(&cleanup_files);
-                if let Some(restore) = &launch.built.mcp_restore {
-                    restore.restore();
-                }
                 return Err("missing stdout/stderr pipe after spawn".to_string());
             }
         }
@@ -1748,6 +1793,24 @@ async fn send_reserved(
         );
     }
 
+    // A Stop from before the registration only raised the flag: nothing was
+    // sent yet, so end the child here. A later one finds the child itself.
+    if let Err(error) = ensure_not_stopped(&killed) {
+        #[cfg(windows)]
+        drop(tree_guard);
+        let _ = tokio::task::spawn_blocking(move || registry::kill_process_group(pid)).await;
+        {
+            let mut child = child.lock().await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(reader::READER_SETTLE_GRACE, child.wait()).await;
+        }
+        state.processes.remove_run_if_pid(&run_id, pid);
+        return Err(error);
+    }
+    if let Some(payload) = launch.built.stdin_payload {
+        input.write(payload, Arc::clone(&killed));
+    }
+
     let (stderr_buf, stderr_reset) = if signature.is_some() || followup.is_some() {
         let (buffer, reset) = reader::spawn_reusable_stderr_capture(stderr);
         (buffer, Some(reset))
@@ -1768,6 +1831,8 @@ async fn send_reserved(
     // MCP runtime snapshots are workspace-scoped; the event dispatcher only
     // has the run id, so remember the mapping for the run's lifetime.
     crate::mcp::register_run(&run_id, &launch.req.workspace.to_string_lossy());
+    let cleanup_files = std::mem::take(&mut staged.files);
+    let mcp_restore = staged.mcp_restore.take();
     let ctx = RunContext {
         core: TurnCore {
             sink: Arc::clone(&sink),
@@ -1786,7 +1851,7 @@ async fn send_reserved(
         child,
         killed,
         cleanup_files,
-        mcp_restore: launch.built.mcp_restore,
+        mcp_restore,
         stderr_buf,
         stdout_plain_buf: Arc::new(Mutex::new(String::new())),
         #[cfg(windows)]
@@ -1868,6 +1933,7 @@ async fn send_host_stream(
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
     omp_daemon_spec: Option<omp_daemon::OmpDaemonSpec>,
 ) -> Result<SendResult, String> {
+    // From here on the transport task honors a Stop and settles the turn.
     let pid = next_virtual_pid();
     let entry = ChildEntry {
         child: None,
@@ -2628,6 +2694,7 @@ mod launch_tests {
                     None,
                     false,
                     false,
+                    None,
                 )
                 .unwrap()
             };
@@ -2744,6 +2811,7 @@ mod launch_tests {
             None,
             false,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(launch.req.model, None);
@@ -3237,6 +3305,7 @@ mod permission_tests {
         let info = EngineInfo {
             id: "claude".into(),
             available: true,
+            detection: resolve::CliDetection::Searching,
             enabled: true,
             plan: PlanApproval::Legacy,
             supports_images: true,
@@ -3249,6 +3318,7 @@ mod permission_tests {
         let json = serde_json::to_value(&info).expect("EngineInfo serializes");
         assert_eq!(json["supportsComputerUse"], serde_json::json!(true));
         assert_eq!(json["supportsMemory"], serde_json::json!(true));
+        assert_eq!(json["detection"], serde_json::json!("searching"));
         assert!(json.get("supports_computer_use").is_none());
     }
 
@@ -4701,6 +4771,8 @@ mod codex_home_bin_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+#[cfg(all(test, windows))]
+mod launch_stop_tests;
 #[cfg(test)]
 mod plan_respond_tests {
     //! respond_plan_review 的交付路径测试:批准/修改帧真实写进子进程
@@ -4713,7 +4785,7 @@ mod plan_respond_tests {
     use std::sync::{Arc, Mutex};
     use tauri::Manager;
 
-    fn build_state(tag: &str) -> (tauri::App<tauri::test::MockRuntime>, Arc<crate::db::Db>) {
+    pub(super) fn build_state(tag: &str) -> (tauri::App<tauri::test::MockRuntime>, Arc<crate::db::Db>) {
         let app = tauri::test::mock_builder()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();

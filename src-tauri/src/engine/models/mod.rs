@@ -66,7 +66,8 @@ pub(crate) fn claude_comparison_model(
     let path = if remote {
         None
     } else {
-        super::resolve::find_cli_binary("claude", Some(bin))
+        // `bin` is the outcome of a full search; do not wait for another.
+        super::resolve::find_known_cli_binary("claude", Some(bin))
     };
     claude::comparison_model(selector, path.as_deref(), channel_env, workspace, remote)
 }
@@ -855,7 +856,7 @@ fn claude_catalog() -> EngineCatalog {
     // path feeds the embedded-registry read (alias → concrete model id).
     let settings = crate::settings::read_settings().unwrap_or_default();
     let bin = super::engine_bin(&settings, "claude");
-    let bin_path = super::resolve::find_cli_binary("claude", Some(&bin));
+    let bin_path = super::resolve::find_known_cli_binary("claude", Some(&bin));
     EngineCatalog::authoritative(claude::claude_models(bin_path.as_deref()))
 }
 

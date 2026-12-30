@@ -158,6 +158,8 @@ async fn turn_inner(
     command: &mut tokio::process::Command,
     killed: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    // Stopped before this task got to run: start nothing.
+    crate::engine::ensure_not_stopped(killed)?;
     let mut spawned = spawn_piped_acp(command, &core.engine_id, &req.workspace)?;
     // 审批帧经注册表里的这根 stdin 回写（respond_plan_review 的
     // route:"stdin" 路径），必须在握手前挂上。

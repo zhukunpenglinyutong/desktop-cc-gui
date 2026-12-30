@@ -153,6 +153,8 @@ async fn turn_inner(
     command: &mut Command,
     killed: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    // Stopped before this task got to run: start nothing.
+    super::ensure_not_stopped(killed)?;
     let mut spawned = spawn_piped_acp(command, &core.engine_id, &req.workspace)?;
     // The registry entry exists before this task runs, so a parked question's
     // answer always finds this child's stdin (and the session-id alias clones

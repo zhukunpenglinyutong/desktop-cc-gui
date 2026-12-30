@@ -361,6 +361,8 @@ export const en: Messages = {
     activeMonitorRunning: "Running",
     sessionUnseen: "Unread update",
     engineNotInstalled: "Not installed or not on PATH",
+    engineSearching: "Searching…",
+    engineSearchFailed: "Search failed, retried on send",
     noEngineEnabled: "No CLI enabled — open settings",
     sendBlockedNoSession: "Start a session in the sidebar before sending",
     sendBlockedNoEngine: "No CLI is enabled, so sending is unavailable",

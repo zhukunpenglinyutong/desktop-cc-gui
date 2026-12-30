@@ -295,6 +295,9 @@ async fn turn_inner(
 ) -> Result<(), String> {
     // The host must be up before anything else: ensure adopts or spawns it
     // (serialized internally, so a chat send racing autostart is safe).
+    if killed.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     let settings = crate::settings::read_settings().unwrap_or_default();
     let origin = crate::dsh_host::configured_origin(&settings);
     crate::dsh_host::ensure_host(host, &settings).await?;

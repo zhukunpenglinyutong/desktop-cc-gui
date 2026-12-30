@@ -20,6 +20,7 @@ import {
   useCliNavOrder,
   writeCliNavOrder,
 } from "@/lib/cli-nav-order";
+import { mayBeInstalled } from "@/lib/engine-availability";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { settingsSearchEntries } from "./settings-search";
 // Side-effect import: registers all builtin sections into settingsRegistry
@@ -149,10 +150,11 @@ export default function SettingsPage() {
     const enabledEngines = new Set(
       engines.flatMap((engine) => (engine.enabled ? [engine.id] : [])),
     );
-    /** Installed engine ids; empty while the probe is out, in which case
-     *  every CLI stays in the main rail. */
+    /** Installed engine ids, plus those still being searched for; empty
+     *  while the probe is out, in which case every CLI stays in the main
+     *  rail. */
     const availableEngines = new Set(
-      engines.flatMap((engine) => (engine.available ? [engine.id] : [])),
+      engines.flatMap((engine) => (mayBeInstalled(engine) ? [engine.id] : [])),
     );
     // Re-render the rail on language flips: labels are functions of i18n.
     return [...byGroup.entries()]

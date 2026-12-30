@@ -23,6 +23,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,25 @@ const NPM_PREFIX_MAX_BYTES: u64 = 16 * 1024;
 type SearchPathsCache = StdMutex<Option<(Vec<PathBuf>, Instant)>>;
 static EXTRA_SEARCH_PATHS_CACHE: SearchPathsCache = StdMutex::new(None);
 
+/// The caller stopped the send this lookup was for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Cancelled;
+
+impl From<Cancelled> for String {
+    fn from(_: Cancelled) -> Self {
+        super::SEND_CANCELLED.into()
+    }
+}
+
+/// Equal for two spellings of the same path: trailing and doubled separators
+/// are ignored, and so is case on Windows.
+fn path_key(path: &Path) -> std::ffi::OsString {
+    let key = path.components().collect::<PathBuf>().into_os_string();
+    #[cfg(windows)]
+    let key = key.to_ascii_lowercase();
+    key
+}
+
 /// Insertion-ordered paths without duplicates (case-insensitive on Windows).
 #[derive(Default)]
 struct UniquePaths {
@@ -51,11 +71,7 @@ struct UniquePaths {
 
 impl UniquePaths {
     fn push(&mut self, path: PathBuf) {
-        // Rebuilding from components ignores trailing and doubled separators.
-        let key = path.components().collect::<PathBuf>().into_os_string();
-        #[cfg(windows)]
-        let key = key.to_ascii_lowercase();
-        if self.seen.insert(key) {
+        if self.seen.insert(path_key(&path)) {
             self.paths.push(path);
         }
     }
@@ -115,14 +131,22 @@ fn reap_npm_probe(child: &mut tokio::process::Child, timeout: Duration) -> bool 
     }
 }
 
-fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
+fn find_npm(seed_paths: &[PathBuf]) -> Option<PathBuf> {
     let joined_paths = std::env::join_paths(seed_paths.iter()).ok()?;
     let cwd = std::env::current_dir().ok()?;
     let npm_bin = which::which_in("npm", Some(&joined_paths), &cwd)
         .ok()
         .or_else(|| which::which("npm").ok())?;
-    let npm_bin = strip_verbatim(upgrade_executable_variant(npm_bin));
+    Some(strip_verbatim(upgrade_executable_variant(npm_bin)))
+}
 
+fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
+    npm_global_bin_dir_of(&find_npm(seed_paths)?, seed_paths)
+}
+
+/// Ask one npm for its global bin dir.
+fn npm_global_bin_dir_of(npm_bin: &Path, seed_paths: &[PathBuf]) -> Option<PathBuf> {
+    let joined_paths = std::env::join_paths(seed_paths.iter()).ok()?;
     let mut command = command_for_binary(&npm_bin.to_string_lossy());
     command.env("PATH", &joined_paths);
     command.args(["config", "get", "prefix"]);
@@ -409,6 +433,11 @@ fn parse_registry_path_value(value: &str) -> Vec<PathBuf> {
 /// the registry always holds what a freshly opened terminal would see.
 #[cfg(windows)]
 fn registry_environment_paths() -> Vec<PathBuf> {
+    // Tests that launch a fake CLI must not reach the real one installed here.
+    #[cfg(test)]
+    if std::env::var_os("CCGUI_TEST_NO_REGISTRY_PATH").is_some() {
+        return Vec::new();
+    }
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     use winreg::RegKey;
 
@@ -429,15 +458,19 @@ fn registry_environment_paths() -> Vec<PathBuf> {
     paths.into_vec()
 }
 
+#[cfg(any(windows, test))]
+fn absolute_dir(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 /// Node installs managed by fnm. Its root is `FNM_DIR` or `%APPDATA%\fnm`;
 /// the other two are locations older versions used.
+///
+/// A relative value would resolve against whatever dir the app runs in, which
+/// can be an untrusted workspace, so only absolute ones count.
 #[cfg(windows)]
 fn fnm_installation_dirs() -> Vec<PathBuf> {
-    let dir = |key: &str| {
-        std::env::var_os(key)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
+    let dir = |key: &str| absolute_dir(std::env::var_os(key));
     let roots: Vec<PathBuf> = [
         dir("FNM_DIR"),
         dir("APPDATA").map(|dir| dir.join("fnm")),
@@ -535,8 +568,12 @@ fn cached_extra_search_paths() -> Vec<PathBuf> {
 
 /// How long a finished multishell scan serves callers that already found what
 /// they need. A failed lookup asks for a scan within [`RESOLUTION_CACHE_TTL`].
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const MULTISHELL_RESCAN_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// A link dir of ordinary size is scanned well within this, so listing CLIs
+/// waits that long before it reports "still searching".
+#[cfg(any(windows, test))]
+const MULTISHELL_SETTLE: Duration = Duration::from_millis(300);
 
 #[cfg(windows)]
 static MULTISHELL_SCANNER: StdMutex<Option<std::sync::Arc<fnm::MultishellScanner>>> =
@@ -544,54 +581,69 @@ static MULTISHELL_SCANNER: StdMutex<Option<std::sync::Arc<fnm::MultishellScanner
 
 static ON_SEARCH_PATHS_CHANGED: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
-/// Register the callback for "a background scan found dirs that earlier
-/// lookups did not search", so views that listed CLIs can list them again.
+/// Register the callback for "a background scan changed what lookups find":
+/// dirs appeared or disappeared, or a CLI reported as still being searched for
+/// can now be answered. Views that listed CLIs should list them again.
 pub(crate) fn on_search_paths_changed(callback: impl Fn() + Send + Sync + 'static) {
     let _ = ON_SEARCH_PATHS_CHANGED.set(Box::new(callback));
 }
 
 #[cfg(windows)]
-fn announce_new_dirs(dirs: &[PathBuf]) {
+fn announce_scan_change(change: &fnm::ScanChange) {
     let Some(callback) = ON_SEARCH_PATHS_CHANGED.get() else {
         return;
     };
-    let mut searched = UniquePaths::default();
-    searched.extend(cached_extra_search_paths());
-    let before = searched.paths.len();
-    searched.extend(dirs.iter().cloned());
-    if searched.paths.len() > before {
+    let relevant = change.conclusion || {
+        // Most links lead to installs that lookups search anyway.
+        let mut searched = UniquePaths::default();
+        searched.extend(cached_extra_search_paths());
+        let before = searched.paths.len();
+        searched.extend(change.dirs.iter().cloned());
+        searched.paths.len() > before
+    };
+    if relevant {
         callback();
     }
 }
 
+/// When no known dir has npm, ask one that a link leads to for its global dir:
+/// a custom npm prefix is recorded nowhere else. The npm must sit next to the
+/// Node it runs on, as in every Node install.
+#[cfg(any(windows, test))]
+fn npm_from_links(seed_paths: &[PathBuf], link_dirs: &[PathBuf]) -> Option<fnm::LinkedNpm> {
+    if find_npm(seed_paths).is_some() {
+        return None;
+    }
+    let (install, npm_bin) = link_dirs.iter().find_map(|dir| {
+        let npm_bin = dir.join("npm.cmd");
+        (dir.is_absolute() && dir.join("node.exe").is_file() && npm_bin.is_file())
+            .then(|| (dir.clone(), npm_bin))
+    })?;
+    let mut paths = vec![install.clone()];
+    paths.extend_from_slice(seed_paths);
+    let global_dir =
+        npm_global_bin_dir_of(&npm_bin, &paths).filter(|global_dir| global_dir.is_absolute())?;
+    Some(fnm::LinkedNpm {
+        install,
+        global_dir,
+    })
+}
+
 #[cfg(windows)]
 fn multishell_scanner() -> Option<std::sync::Arc<fnm::MultishellScanner>> {
-    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?)
-        .join("fnm_multishells");
+    let root = absolute_dir(std::env::var_os("LOCALAPPDATA"))?.join("fnm_multishells");
     let mut slot = MULTISHELL_SCANNER.lock().unwrap_or_else(|e| e.into_inner());
     if slot.as_ref().is_none_or(|scanner| scanner.root() != root) {
-        *slot = Some(fnm::MultishellScanner::new(root, announce_new_dirs));
+        *slot = Some(fnm::MultishellScanner::new(
+            root,
+            |dirs| {
+                let seeds = build_seed_search_paths(None, &cached_extra_search_paths());
+                npm_from_links(&seeds, dirs)
+            },
+            announce_scan_change,
+        ));
     }
     slot.clone()
-}
-
-/// Dirs behind fnm's per-shell links that are known right now. Never waits.
-fn known_multishell_dirs() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    if let Some(scanner) = multishell_scanner() {
-        return scanner.known_dirs(MULTISHELL_RESCAN_INTERVAL);
-    }
-    Vec::new()
-}
-
-/// Dirs behind *all* of fnm's per-shell links. With a very large link dir the
-/// first call can take minutes, so ask only after a lookup came up empty.
-fn all_multishell_dirs() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    if let Some(scanner) = multishell_scanner() {
-        return run_blocking(|| scanner.complete_dirs(RESOLUTION_CACHE_TTL));
-    }
-    Vec::new()
 }
 
 /// Run a long wait without taking an async worker away from other sessions:
@@ -610,6 +662,14 @@ fn run_blocking<T>(wait: impl FnOnce() -> T) -> T {
 // ── search path assembly ────────────────────────────────────────────────────
 
 fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) -> Vec<PathBuf> {
+    seed_search_paths(custom_bin, std::env::var_os("PATH").as_deref(), extra_paths)
+}
+
+fn seed_search_paths(
+    custom_bin: Option<&str>,
+    system_path: Option<&std::ffi::OsStr>,
+    extra_paths: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut all_paths = UniquePaths::default();
 
     if let Some(bin_path) = custom_bin.filter(|v| !v.trim().is_empty()) {
@@ -620,46 +680,72 @@ fn build_seed_search_paths(custom_bin: Option<&str>, extra_paths: &[PathBuf]) ->
             all_paths.push(parent.to_path_buf());
         }
     }
-    if let Some(system_path) = std::env::var_os("PATH") {
-        all_paths.extend(std::env::split_paths(&system_path));
+    if let Some(system_path) = system_path {
+        all_paths.extend(std::env::split_paths(system_path));
     }
     all_paths.extend(extra_paths.iter().filter(|extra| extra.is_dir()).cloned());
     all_paths.into_vec()
 }
 
-/// Well-known install dirs followed by `multishells`.
-fn extra_search_paths(multishells: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut paths = UniquePaths::default();
-    paths.extend(cached_extra_search_paths());
-    paths.extend(multishells);
-    paths.into_vec()
+/// PATH for a child process that runs `bin`. Same dirs [`find_cli_binary`]
+/// searches: process PATH + well-known install locations. Plugin exec must set
+/// this on the child — resolving an absolute shim path is not enough for
+/// `/usr/bin/env` (or an npm `.cmd`) to find the interpreter.
+pub(crate) fn cli_search_path(bin: &str) -> std::ffi::OsString {
+    let paths = Lookup::system().child_paths(bin, None).unwrap_or_default();
+    std::env::join_paths(paths).unwrap_or_default()
 }
 
-/// PATH for child processes that may run shebang shims (`#!/usr/bin/env …`).
-/// Same dirs [`find_cli_binary`] searches: process PATH + well-known install
-/// locations. Plugin exec must set this on the child — resolving an absolute
-/// shim path is not enough for `/usr/bin/env` to find the interpreter.
-pub(crate) fn cli_search_path() -> std::ffi::OsString {
-    let mut paths = build_seed_search_paths(None, &extra_search_paths(known_multishell_dirs()));
-    // An npm shim needs `node`; if no known dir has it, a link may.
-    #[cfg(windows)]
-    if !paths.iter().any(|dir| dir.join("node.exe").is_file()) {
-        paths = build_seed_search_paths(None, &extra_search_paths(all_multishell_dirs()));
-    }
-    std::env::join_paths(paths).unwrap_or_default()
+/// [`cli_search_path`] for a send: `cancel` ends a wait for the interpreter.
+pub(crate) fn cli_search_path_or_cancel(
+    bin: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<std::ffi::OsString, Cancelled> {
+    let paths = Lookup::system().child_paths(bin, cancel)?;
+    Ok(std::env::join_paths(paths).unwrap_or_default())
 }
 
 /// [`cli_search_path`] merged after a caller-supplied PATH: caller entries
 /// keep priority (its intent wins on conflicts), the CLI search dirs are
 /// appended so shebang shims still find their interpreter. Order-preserving,
 /// deduped.
-pub(crate) fn merge_cli_search_path(base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+pub(crate) fn merge_cli_search_path(
+    base: Option<&std::ffi::OsStr>,
+    bin: &str,
+) -> std::ffi::OsString {
     let mut all_paths = UniquePaths::default();
     if let Some(base) = base {
         all_paths.extend(std::env::split_paths(base));
     }
-    all_paths.extend(std::env::split_paths(&cli_search_path()));
+    all_paths.extend(std::env::split_paths(&cli_search_path(bin)));
     std::env::join_paths(all_paths.into_vec()).unwrap_or_default()
+}
+
+/// Whether `bin` is a script that looks for Node on the PATH. npm writes such
+/// wrappers for JavaScript CLIs; a wrapper around a native program, and any
+/// `.exe`, starts without Node.
+#[cfg(any(windows, test))]
+fn script_needs_node_on_path(bin: &Path) -> bool {
+    let is_script = bin
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ["cmd", "bat", "ps1"].iter().any(|s| ext.eq_ignore_ascii_case(s)));
+    if !is_script
+        || bin
+            .parent()
+            .is_some_and(|dir| dir.join("node.exe").is_file())
+    {
+        return false;
+    }
+    use std::io::Read;
+    let mut text = Vec::new();
+    let read = std::fs::File::open(bin)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut text));
+    // Waiting for Node is the safe answer for a script that cannot be read.
+    read.is_err()
+        || String::from_utf8_lossy(&text)
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .any(|word| ["node", "npm", "npx"].iter().any(|s| word.eq_ignore_ascii_case(s)))
 }
 
 // ── shim upgrade + batch wrapper ────────────────────────────────────────────
@@ -758,65 +844,214 @@ fn strip_verbatim(path: PathBuf) -> PathBuf {
     path
 }
 
-/// Find a CLI binary using the `which` crate over PATH + the well-known
-/// install dirs. On Windows the known dirs are checked for `<name>.<ext>`
-/// directly first (more reliable than PATH/PATHEXT), and any extensionless
-/// shim result is upgraded to its executable variant.
+/// Whether a CLI is installed, as far as can be told right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CliDetection {
+    Found,
+    /// Not found yet; [`on_search_paths_changed`] reports the outcome.
+    Searching,
+    Missing,
+    /// Not found, but some locations could not be read.
+    Failed,
+}
+
+/// One lookup's inputs. The order is fixed, so a scan that ends in between
+/// never changes which of two same-named programs is picked:
+///
+/// 1. the path the user configured,
+/// 2. the well-known install dirs (Windows only: they are more current than
+///    the PATH a GUI process inherited),
+/// 3. the process PATH, then the well-known dirs,
+/// 4. dirs that only an fnm link leads to, then the global dir of an npm found
+///    there.
+struct Lookup {
+    known: Vec<PathBuf>,
+    path: Option<std::ffi::OsString>,
+    /// Look for `<name>.<ext>` in dirs directly, the way Windows installs CLIs.
+    #[cfg(any(windows, test))]
+    windows: bool,
+    #[cfg(any(windows, test))]
+    links: Option<std::sync::Arc<fnm::MultishellScanner>>,
+}
+
+/// `<dir>/<name>.<ext>` for the first dir that has one.
+#[cfg(any(windows, test))]
+fn find_windows_program(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    dirs.iter().find_map(|dir| {
+        ["cmd", "exe", "bat", "com", "ps1"]
+            .iter()
+            .map(|ext| dir.join(format!("{name}.{ext}")))
+            .find(|candidate| candidate.exists())
+    })
+}
+
+impl Lookup {
+    fn system() -> Self {
+        Self {
+            known: cached_extra_search_paths(),
+            path: std::env::var_os("PATH"),
+            #[cfg(any(windows, test))]
+            windows: cfg!(windows),
+            #[cfg(windows)]
+            links: multishell_scanner(),
+            #[cfg(all(test, not(windows)))]
+            links: None,
+        }
+    }
+
+    /// Steps 1–3: everything that does not depend on the link scan.
+    fn find_known(&self, name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
+        if let Some(bin) = custom_bin.filter(|v| !v.trim().is_empty()) {
+            let bin_path = Path::new(bin.trim());
+            if bin_path.exists() {
+                return Some(strip_verbatim(upgrade_executable_variant(
+                    bin_path.to_path_buf(),
+                )));
+            }
+        }
+        #[cfg(any(windows, test))]
+        if self.windows {
+            if let Some(found) = find_windows_program(name, &self.known) {
+                return Some(found);
+            }
+        }
+        let paths = seed_search_paths(custom_bin, self.path.as_deref(), &self.known);
+        #[cfg(all(test, not(windows)))]
+        if self.windows {
+            return find_windows_program(name, &paths);
+        }
+        match (std::env::join_paths(paths), std::env::current_dir()) {
+            // These paths start with the process PATH, so a miss is final.
+            (Ok(paths), Ok(cwd)) => which::which_in(name, Some(&paths), &cwd),
+            _ => which::which(name),
+        }
+        .ok()
+        .map(upgrade_executable_variant)
+    }
+
+    /// Dirs behind fnm's links that are known right now. Never waits.
+    #[cfg(any(windows, test))]
+    fn known_links(&self) -> fnm::LinkDirs {
+        self.links.as_ref().map_or(fnm::LinkDirs::NONE, |links| {
+            links.known_dirs(MULTISHELL_RESCAN_INTERVAL)
+        })
+    }
+
+    /// Dirs behind *all* of fnm's links. With a very large link dir the first
+    /// call can take minutes, so ask only after a lookup came up empty.
+    #[cfg(any(windows, test))]
+    fn all_links(&self, cancel: Option<&AtomicBool>) -> Result<fnm::LinkDirs, Cancelled> {
+        self.links.as_ref().map_or(Ok(fnm::LinkDirs::NONE), |links| {
+            run_blocking(|| links.complete_dirs(RESOLUTION_CACHE_TTL, cancel))
+        })
+    }
+
+    fn find_without_waiting(&self, name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
+        let found = self.find_known(name, custom_bin);
+        #[cfg(any(windows, test))]
+        let found = found.or_else(|| find_windows_program(name, &self.known_links().dirs));
+        found
+    }
+
+    /// `None` is only returned once the links were scanned completely, or
+    /// could not be.
+    fn find(
+        &self,
+        name: &str,
+        custom_bin: Option<&str>,
+        #[cfg_attr(not(any(windows, test)), allow(unused))] cancel: Option<&AtomicBool>,
+    ) -> Result<Option<PathBuf>, Cancelled> {
+        let found = self.find_without_waiting(name, custom_bin);
+        #[cfg(any(windows, test))]
+        if found.is_none() && self.links.is_some() {
+            let links = self.all_links(cancel)?;
+            // The CLI may have been installed into any dir during the wait.
+            return Ok(self
+                .find_known(name, custom_bin)
+                .or_else(|| find_windows_program(name, &links.dirs)));
+        }
+        Ok(found)
+    }
+
+    fn detect(&self, name: &str) -> CliDetection {
+        #[cfg(any(windows, test))]
+        if let Some(scanner) = &self.links {
+            if self.find_known(name, None).is_some() {
+                return CliDetection::Found;
+            }
+            loop {
+                let links = scanner.known_dirs(MULTISHELL_RESCAN_INTERVAL);
+                if find_windows_program(name, &links.dirs).is_some() {
+                    return CliDetection::Found;
+                }
+                match links.scan {
+                    fnm::LinkScan::Complete => return CliDetection::Missing,
+                    fnm::LinkScan::Failed => return CliDetection::Failed,
+                    // False: it ended just now, so ask again.
+                    fnm::LinkScan::Running if scanner.report_running() => {
+                        return CliDetection::Searching;
+                    }
+                    fnm::LinkScan::Running => {}
+                }
+            }
+        }
+        match self.find_without_waiting(name, None) {
+            Some(_) => CliDetection::Found,
+            None => CliDetection::Missing,
+        }
+    }
+
+    /// PATH dirs for a child running `bin`. Link dirs are added only when no
+    /// other dir has Node: they are of no use otherwise, and a PATH that
+    /// changes when the scan ends would restart long-lived CLI processes.
+    fn child_paths(
+        &self,
+        #[cfg_attr(not(any(windows, test)), allow(unused))] bin: &str,
+        #[cfg_attr(not(any(windows, test)), allow(unused))] cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<PathBuf>, Cancelled> {
+        let paths = seed_search_paths(None, self.path.as_deref(), &self.known);
+        #[cfg(any(windows, test))]
+        {
+            let has_node =
+                |dirs: &[PathBuf]| dirs.iter().any(|dir| dir.join("node.exe").is_file());
+            if self.links.is_some() && !has_node(&paths) {
+                let mut links = self.known_links().dirs;
+                if !has_node(&links) && script_needs_node_on_path(Path::new(bin)) {
+                    links = self.all_links(cancel)?.dirs;
+                }
+                let mut all = UniquePaths::default();
+                all.extend(paths);
+                all.extend(links);
+                return Ok(all.into_vec());
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// Find a CLI binary: see [`Lookup`] for where and in which order. On Windows
+/// any extensionless shim result is upgraded to its executable variant.
 ///
 /// `None` is only returned after fnm's per-shell links were scanned
 /// completely; use [`find_known_cli_binary`] where waiting is not acceptable.
 pub(crate) fn find_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
-    let known = known_multishell_dirs();
-    find_in_search_paths(name, custom_bin, known.clone()).or_else(|| {
-        let all = all_multishell_dirs();
-        (all != known)
-            .then(|| find_in_search_paths(name, custom_bin, all))
-            .flatten()
-    })
+    Lookup::system().find(name, custom_bin, None).ok().flatten()
 }
 
-/// [`find_cli_binary`] over the dirs known right now. A running link scan may
-/// still add dirs; [`on_search_paths_changed`] reports when it does.
-pub(crate) fn find_known_cli_binary(name: &str) -> Option<PathBuf> {
-    find_in_search_paths(name, None, known_multishell_dirs())
+/// [`find_cli_binary`] over the dirs known right now.
+pub(crate) fn find_known_cli_binary(name: &str, custom_bin: Option<&str>) -> Option<PathBuf> {
+    Lookup::system().find_without_waiting(name, custom_bin)
 }
 
-fn find_in_search_paths(
-    name: &str,
-    custom_bin: Option<&str>,
-    multishells: Vec<PathBuf>,
-) -> Option<PathBuf> {
-    if let Some(bin) = custom_bin.filter(|v| !v.trim().is_empty()) {
-        let bin_path = Path::new(bin.trim());
-        if bin_path.exists() {
-            return Some(strip_verbatim(upgrade_executable_variant(
-                bin_path.to_path_buf(),
-            )));
-        }
+/// Answer "is it installed" for several CLIs without waiting for a long scan.
+pub(crate) fn cli_detector() -> impl Fn(&str) -> CliDetection {
+    let lookup = Lookup::system();
+    #[cfg(any(windows, test))]
+    if let Some(links) = &lookup.links {
+        links.settle(MULTISHELL_RESCAN_INTERVAL, MULTISHELL_SETTLE);
     }
-
-    let extra_paths = extra_search_paths(multishells);
-
-    #[cfg(windows)]
-    {
-        for search_path in &extra_paths {
-            for ext in ["cmd", "exe", "bat", "com", "ps1"] {
-                let candidate = search_path.join(format!("{name}.{ext}"));
-                if candidate.exists() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-
-    let search_paths = std::env::join_paths(build_seed_search_paths(custom_bin, &extra_paths));
-    match (search_paths, std::env::current_dir()) {
-        // These paths start with the process PATH, so a miss is final.
-        (Ok(search_paths), Ok(cwd)) => which::which_in(name, Some(&search_paths), &cwd),
-        _ => which::which(name),
-    }
-    .ok()
-    .map(upgrade_executable_variant)
+    move |name| lookup.detect(name)
 }
 
 /// Resolve a CLI name or path to something CreateProcess can actually launch:
@@ -824,23 +1059,39 @@ fn find_in_search_paths(
 /// [`find_cli_binary`], and missing path-like inputs pass through untouched
 /// (the spawn error names the path the user configured).
 pub(crate) fn resolve_launchable_cli_binary(name_or_path: &str) -> String {
+    resolve_launchable_or_cancel(name_or_path, None).unwrap_or_else(|_| name_or_path.to_string())
+}
+
+/// [`resolve_launchable_cli_binary`] for a send: `cancel` ends a wait for the
+/// link scan without stopping the scan for others.
+pub(crate) fn resolve_launchable_or_cancel(
+    name_or_path: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, Cancelled> {
     let trimmed = name_or_path.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
     let path = Path::new(trimmed);
     if path.exists() {
-        return strip_verbatim(upgrade_executable_variant(path.to_path_buf()))
+        return Ok(strip_verbatim(upgrade_executable_variant(path.to_path_buf()))
             .to_string_lossy()
-            .into_owned();
+            .into_owned());
     }
     let looks_like_path = path.is_absolute() || trimmed.contains('/') || trimmed.contains('\\');
     if looks_like_path {
-        return trimmed.to_string();
+        return Ok(trimmed.to_string());
     }
-    find_cli_binary(trimmed, None)
+    Ok(Lookup::system()
+        .find(trimmed, None, cancel)?
         .map(|found| found.to_string_lossy().into_owned())
-        .unwrap_or_else(|| trimmed.to_string())
+        .unwrap_or_else(|| trimmed.to_string()))
+}
+
+/// Keep scans of `links` from finishing until the value is dropped.
+#[cfg(all(test, windows))]
+pub(super) fn hold_link_scan(links: &Path) -> fnm::testing::PausedScan {
+    fnm::testing::PausedScan::new(links)
 }
 
 #[cfg(test)]
@@ -926,7 +1177,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cli_search_path_covers_well_known_unix_bins() {
-        let path = cli_search_path();
+        let path = cli_search_path("");
         let joined = path.to_string_lossy();
         assert!(
             joined.contains("/usr/local/bin")
@@ -941,7 +1192,7 @@ mod tests {
     fn merge_cli_search_path_keeps_caller_dirs_first_and_dedupes() {
         let merged = merge_cli_search_path(Some(std::ffi::OsStr::new(
             "/opt/plugin/bin:/opt/plugin/bin",
-        )));
+        )), "");
         let dirs: Vec<PathBuf> = std::env::split_paths(&merged).collect();
         assert_eq!(
             dirs.first(),
@@ -993,7 +1244,7 @@ mod tests {
 
         let mut dirs = UniquePaths::default();
         dirs.push(root.clone());
-        dirs.extend(std::env::split_paths(&cli_search_path()));
+        dirs.extend(std::env::split_paths(&cli_search_path("")));
         let enriched = std::env::join_paths(dirs.into_vec()).unwrap();
         let fixed = Command::new(&shim)
             .env("PATH", &enriched)
@@ -1356,5 +1607,300 @@ mod tests {
             "/definitely/missing/claude"
         };
         assert_eq!(resolve_launchable_cli_binary(missing), missing);
+    }
+
+    // ── lookups while the link scan is held ─────────────────────────────────
+
+    /// A Windows machine in a temp dir. Every dir is searched only because the
+    /// test says so, so this also runs on other systems.
+    struct Machine {
+        root: PathBuf,
+        known: Vec<PathBuf>,
+        path: Vec<PathBuf>,
+        links: std::sync::Arc<fnm::MultishellScanner>,
+    }
+
+    impl Machine {
+        fn new() -> Self {
+            Self::with_npm(|_| None)
+        }
+
+        fn with_npm(
+            npm: impl Fn(&[PathBuf]) -> Option<fnm::LinkedNpm> + Send + Sync + 'static,
+        ) -> Self {
+            let root = std::env::temp_dir().join(format!("ccgui-lookup-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(root.join("links")).unwrap();
+            let root = strip_verbatim(std::fs::canonicalize(&root).unwrap());
+            let links = fnm::MultishellScanner::new(root.join("links"), npm, |_| {});
+            let machine = Self {
+                known: vec![root.join("known")],
+                path: vec![root.join("path")],
+                links,
+                root,
+            };
+            machine.dir("known");
+            machine.dir("path");
+            machine
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            let dir = self.root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn file(&self, name: &str, text: &str) -> PathBuf {
+            let file = self.root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, text).unwrap();
+            file
+        }
+
+        fn link(&self, name: &str, target: &str) {
+            let (link, target) = (self.root.join("links").join(name), self.dir(target));
+            #[cfg(windows)]
+            assert!(std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+
+        fn hold_scan(&self) -> fnm::testing::PausedScan {
+            fnm::testing::PausedScan::new(&self.root.join("links"))
+        }
+
+        fn lookup(&self) -> Lookup {
+            Lookup {
+                known: self.known.clone(),
+                path: Some(std::env::join_paths(&self.path).unwrap()),
+                windows: true,
+                links: Some(std::sync::Arc::clone(&self.links)),
+            }
+        }
+
+        fn find(&self, name: &str) -> Option<PathBuf> {
+            self.lookup().find(name, None, None).unwrap()
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const NODE_SHIM: &str = "@ECHO off\r\nSET \"_prog=node\"\r\n\"%_prog%\" \"%~dp0\\cli.js\" %*\r\n";
+
+    /// Run `work` and report whether it returned while the scan was held.
+    fn returns_during_scan<T: Send>(
+        machine: &Machine,
+        work: impl FnOnce() -> T + Send,
+    ) -> (bool, T) {
+        let held = machine.hold_scan();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(work);
+            let started = Instant::now();
+            while !worker.is_finished() && started.elapsed() < Duration::from_millis(400) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let returned = worker.is_finished();
+            drop(held);
+            (returned, worker.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn only_a_script_that_lacks_node_waits_for_the_scan() {
+        // The same held scan for each: no dir has Node except behind a link.
+        for (name, text, waits) in [
+            ("known/claude.exe", "MZ", false),
+            // npm's wrapper around a native program names node_modules only.
+            (
+                "known/native.cmd",
+                "\"%~dp0\\node_modules\\@x\\cli\\bin\\cli.exe\" %*",
+                false,
+            ),
+            ("known/codex.cmd", NODE_SHIM, true),
+        ] {
+            let machine = Machine::new();
+            let bin = machine.file(name, text);
+            machine.file("node/node.exe", "MZ");
+            machine.link("shell", "node");
+            let node = machine.dir("node");
+            let lookup = machine.lookup();
+            let (returned, paths) = returns_during_scan(&machine, || {
+                lookup.child_paths(bin.to_str().unwrap(), None).unwrap()
+            });
+            assert_eq!(returned, !waits, "{name}");
+            assert_eq!(paths.contains(&node), waits, "{name}: {paths:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_next_to_node_or_with_node_known_does_not_wait() {
+        let machine = Machine::new();
+        let bin = machine.file("known/codex.cmd", NODE_SHIM);
+        machine.file("known/node.exe", "MZ");
+        let lookup = machine.lookup();
+        let (returned, before) = returns_during_scan(&machine, || {
+            lookup.child_paths(bin.to_str().unwrap(), None).unwrap()
+        });
+        assert!(returned);
+
+        // Nor does the PATH change once links are known: it would restart
+        // long-lived CLI processes for nothing.
+        machine.file("node/node.exe", "MZ");
+        machine.link("shell", "node");
+        machine.links.complete_dirs(Duration::ZERO, None).unwrap();
+        let after = lookup.child_paths(bin.to_str().unwrap(), None).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn the_scan_never_changes_which_program_is_picked() {
+        let machine = Machine::new();
+        let on_path = machine.file("path/claude.exe", "MZ");
+        machine.file("node/claude.exe", "MZ");
+        machine.link("shell", "node");
+        let (returned, before) = returns_during_scan(&machine, || machine.find("claude"));
+        assert!(returned, "a program on the PATH needs no scan");
+        machine.links.complete_dirs(Duration::ZERO, None).unwrap();
+        assert_eq!(before, Some(on_path.clone()));
+        assert_eq!(machine.find("claude"), Some(on_path));
+        assert_eq!(machine.lookup().detect("claude"), CliDetection::Found);
+
+        // The link is the fallback, and well-known dirs still come first.
+        std::fs::remove_file(machine.root.join("path/claude.exe")).unwrap();
+        assert_eq!(
+            machine.find("claude"),
+            Some(machine.root.join("node").join("claude.exe"))
+        );
+        let known = machine.file("known/claude.exe", "MZ");
+        machine.file("path/claude.exe", "MZ");
+        assert_eq!(machine.find("claude"), Some(known));
+    }
+
+    #[test]
+    fn a_cli_installed_during_the_wait_is_found_by_that_lookup() {
+        let machine = Machine::new();
+        let held = machine.hold_scan();
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| machine.find("claude"));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!lookup.is_finished());
+            // The searched dirs stay the same; only a file is new.
+            let installed = machine.file("path/claude.exe", "MZ");
+            drop(held);
+            assert_eq!(lookup.join().unwrap(), Some(installed));
+        });
+    }
+
+    #[test]
+    fn a_cancelled_lookup_returns_while_the_scan_goes_on() {
+        use std::sync::atomic::Ordering;
+        let machine = Machine::new();
+        machine.file("node/claude.exe", "MZ");
+        machine.link("shell", "node");
+        let held = machine.hold_scan();
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let stopped =
+                scope.spawn(|| machine.lookup().find("claude", None, Some(&cancel)));
+            let other = scope.spawn(|| machine.find("claude"));
+            std::thread::sleep(Duration::from_millis(100));
+            cancel.store(true, Ordering::SeqCst);
+            assert_eq!(stopped.join().unwrap(), Err(Cancelled));
+            assert!(!other.is_finished());
+            drop(held);
+            assert!(other.join().unwrap().is_some());
+        });
+    }
+
+    #[test]
+    fn detection_tells_searching_missing_and_failed_apart() {
+        let machine = Machine::new();
+        machine.file("node/claude.exe", "MZ");
+        machine.link("shell", "node");
+        let held = machine.hold_scan();
+        let lookup = machine.lookup();
+        assert_eq!(lookup.detect("claude"), CliDetection::Searching);
+        assert_eq!(lookup.detect("codex"), CliDetection::Searching);
+        drop(held);
+        machine.links.complete_dirs(MULTISHELL_RESCAN_INTERVAL, None).unwrap();
+        assert_eq!(lookup.detect("claude"), CliDetection::Found);
+        assert_eq!(lookup.detect("codex"), CliDetection::Missing);
+
+        let broken = Machine::new();
+        std::fs::remove_dir(broken.root.join("links")).unwrap();
+        std::fs::write(broken.root.join("links"), "x").unwrap();
+        broken.links.complete_dirs(Duration::ZERO, None).unwrap();
+        assert_eq!(broken.lookup().detect("codex"), CliDetection::Failed);
+    }
+
+    #[test]
+    fn only_absolute_dirs_are_taken_from_the_environment() {
+        let absolute = std::env::temp_dir();
+        assert_eq!(absolute_dir(Some(absolute.clone().into())), Some(absolute));
+        for value in ["", "fnm", "./fnm", "../fnm"] {
+            assert_eq!(absolute_dir(Some(value.into())), None, "{value:?}");
+        }
+        assert_eq!(absolute_dir(None), None);
+    }
+
+    /// npm itself is only reachable through a link, and the CLI is in a custom
+    /// npm prefix that nothing but that npm knows.
+    #[cfg(windows)]
+    #[test]
+    fn a_custom_npm_prefix_is_found_through_a_linked_npm() {
+        let root = std::env::temp_dir().join(format!("ccgui-linked-npm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("node")).unwrap();
+        std::fs::create_dir_all(root.join("custom prefix")).unwrap();
+        std::fs::create_dir_all(root.join("bait")).unwrap();
+        std::fs::write(root.join("node/node.exe"), "MZ").unwrap();
+        std::fs::write(
+            root.join("node/npm.cmd"),
+            "@echo off\r\necho %~dp0..\\custom prefix\r\n",
+        )
+        .unwrap();
+        // An npm without its Node is not an install.
+        std::fs::write(root.join("bait/npm.cmd"), "@echo off\r\necho C:\\bait\r\n").unwrap();
+        let dirs = [root.join("bait"), root.join("node")];
+        // Seeds without npm: `find_npm` also looks at the process PATH, which
+        // may have one, so ask the linked npm directly in that case.
+        let found = if find_npm(&[]).is_none() {
+            npm_from_links(&[], &dirs).map(|npm| npm.global_dir)
+        } else {
+            assert!(npm_from_links(&[], &dirs).is_none(), "a known npm wins");
+            npm_global_bin_dir_of(&dirs[1].join("npm.cmd"), &dirs)
+        };
+        let found = found.expect("npm must answer");
+        assert_eq!(
+            std::fs::canonicalize(found).unwrap(),
+            std::fs::canonicalize(root.join("custom prefix")).unwrap()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cli_in_a_linked_npms_prefix_is_found_last() {
+        let machine = Machine::with_npm(|dirs| {
+            let install = dirs.first()?.clone();
+            let global_dir = install.with_file_name("prefix");
+            Some(fnm::LinkedNpm {
+                install,
+                global_dir,
+            })
+        });
+        machine.link("shell", "node");
+        let in_prefix = machine.file("prefix/claude.cmd", NODE_SHIM);
+        assert_eq!(machine.find("claude"), Some(in_prefix));
+        let linked = machine.file("node/claude.cmd", NODE_SHIM);
+        assert_eq!(machine.find("claude"), Some(linked));
     }
 }

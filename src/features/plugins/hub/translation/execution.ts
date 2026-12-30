@@ -1,4 +1,5 @@
 import type { EngineInfo } from "@/lib/ipc";
+import { mayBeInstalled } from "@/lib/engine-availability";
 import type { TranslationExecution } from "./runner";
 import type { TranslationPreference } from "./store";
 
@@ -10,7 +11,7 @@ import type { TranslationPreference } from "./store";
 export const TOOL_LESS_ENGINES: readonly string[] = ["claude", "pi"];
 
 export function isEngineUsable(engines: EngineInfo[], id: string): boolean {
-  return engines.some((info) => info.id === id && info.available && info.enabled);
+  return engines.some((info) => info.id === id && mayBeInstalled(info) && info.enabled);
 }
 
 /**
@@ -58,7 +59,11 @@ export function resolveTranslationExecution(
       source: "session",
     };
   }
-  const fallback = TOOL_LESS_ENGINES.find((id) => isEngineUsable(engines, id));
+  // An automatic pick prefers an engine that was actually found.
+  const fallback =
+    TOOL_LESS_ENGINES.find((id) =>
+      engines.some((info) => info.id === id && info.available && info.enabled),
+    ) ?? TOOL_LESS_ENGINES.find((id) => isEngineUsable(engines, id));
   if (!fallback) return { execution: null, reason: "noEngine" };
   return { execution: { engine: fallback, model: null, providerId: null }, source: "default" };
 }

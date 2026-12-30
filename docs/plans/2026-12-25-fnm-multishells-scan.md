@@ -1,5 +1,7 @@
 # fnm_multishells 扫描阻塞 CLI 启动：修复计划
 
+> 评审后的修改见 [CLI 查找：评审问题修复计划](2026-12-29-cli-lookup-review-fixes.md)。查找顺序、缓存、停止发送和引擎列表状态以新计划为准。
+
 日期：2026-12-25。对应 [Issue #1678](https://github.com/zhukunpenglinyutong/desktop-cc-gui/issues/1678)。基线：`v1.3.2`（`da9cad417`）。
 
 ## 问题

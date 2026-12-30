@@ -1984,6 +1984,10 @@ async fn drive(
                 .map_err(|_| "Cannot verify isolated Codex home")?,
         );
     }
+    // Stopped before this task got to run: start nothing.
+    if killed.load(Ordering::SeqCst) {
+        return Err(CANCELLED.to_string());
+    }
     let mut spawned = spawn_app_server(command, &req.workspace)?;
     view.exit_unconfirmed = true;
     // The answer command writes a parked question's response on this same pipe,
@@ -2276,6 +2280,9 @@ async fn handshake_and_start(
     // `turn/completed` stream through the usual pump below. Either pump
     // can learn the turn id from `turn/started`, including during Stop.
     if req.native_compact && req.images.is_empty() {
+        if killed.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
         let key = server
             .request("thread/compact/start", json!({ "threadId": thread_id }))
             .await?;
@@ -2346,6 +2353,10 @@ async fn handshake_and_start(
         if let Some(model) = req.model.as_deref() {
             turn_params["model"] = json!(model);
         }
+    }
+    // Stopped after the last reply: the message itself must not go out.
+    if killed.load(Ordering::SeqCst) {
+        return Err(CANCELLED.to_string());
     }
     let key = server.request("turn/start", turn_params).await?;
     // A fast turn can be over before its own acknowledgement is read, so an

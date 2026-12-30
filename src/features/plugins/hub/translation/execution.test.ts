@@ -55,6 +55,27 @@ describe("resolveTranslationExecution", () => {
     ).toEqual({ execution: null, reason: "pinnedUnavailable", engine: "codex" });
   });
 
+  it("keeps a pinned engine while its CLI is still being located, until it is known to be missing", () => {
+    const resolve = (detection: EngineInfo["detection"]) =>
+      resolveTranslationExecution([engine("claude"), engine("pi", { available: false, detection })], null, {
+        engine: "pi",
+        model: null,
+      });
+    expect(resolve("searching")).toMatchObject({ source: "settings", execution: { engine: "pi" } });
+    expect(resolve("failed")).toMatchObject({ source: "settings", execution: { engine: "pi" } });
+    expect(resolve("missing")).toEqual({ execution: null, reason: "pinnedUnavailable", engine: "pi" });
+  });
+
+  it("an automatic pick takes an engine that was found before one still being located", () => {
+    const searching = engine("claude", { available: false, detection: "searching" });
+    expect(resolveTranslationExecution([searching, engine("pi")], null)).toMatchObject({
+      execution: { engine: "pi" },
+    });
+    expect(resolveTranslationExecution([searching], null)).toMatchObject({
+      execution: { engine: "claude" },
+    });
+  });
+
   it("follow-session preference behaves like no preference", () => {
     expect(
       resolveTranslationExecution([engine("claude")], session({ engine: "claude", model: "opus" }), {

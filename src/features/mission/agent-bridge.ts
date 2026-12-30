@@ -60,12 +60,14 @@ export interface MissionAgentRunHandle {
   interrupt(): void;
 }
 
+const newMissionRunId = (): string => `mission-${missionId("agent")}`;
+
 /** 启动一个 agent 轮次；先注册监听再 invoke，避免错过首批事件。 */
 export async function startMissionAgentRun(
   options: MissionAgentRunOptions,
+  runId = newMissionRunId(),
 ): Promise<MissionAgentRunHandle> {
   ensureBridged();
-  const runId = `mission-${missionId("agent")}`;
   listeners.set(runId, options.onEvent);
   try {
     const result = await ipc.missionAgentStart({
@@ -103,6 +105,12 @@ export function runMissionAgentPrompt(
   options: Omit<MissionAgentRunOptions, "onEvent"> & { signal?: AbortSignal },
 ): { promise: Promise<{ text: string }>; interrupt: () => void } {
   let handle: MissionAgentRunHandle | null = null;
+  const runId = newMissionRunId();
+  // 启动可能要先等 CLI 查找完成：此时还没有 handle，按 runId 中断后端的占位条目。
+  const interrupt = (): void => {
+    if (handle) handle.interrupt();
+    else void ipc.missionAgentInterrupt(runId).catch(() => {});
+  };
   let text = "";
   let messageText = "";
   let settled = false;
@@ -126,7 +134,7 @@ export function runMissionAgentPrompt(
   };
 
   const onAbort = (): void => {
-    handle?.interrupt();
+    interrupt();
     fail(new Error("agent run cancelled"));
   };
   if (options.signal) {
@@ -162,7 +170,7 @@ export function runMissionAgentPrompt(
           break;
       }
     },
-  })
+  }, runId)
     .then((created) => {
       handle = created;
       if (settled || options.signal?.aborted) created.interrupt();
@@ -173,8 +181,6 @@ export function runMissionAgentPrompt(
     promise: promise.finally(() => {
       options.signal?.removeEventListener("abort", onAbort);
     }),
-    interrupt: () => {
-      handle?.interrupt();
-    },
+    interrupt,
   };
 }

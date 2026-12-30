@@ -343,6 +343,8 @@ export const zh = {
     backToTop: "回到顶部",
     backToBottom: "回到底部",
     engineNotInstalled: "未安装或未加入 PATH",
+    engineSearching: "正在查找…",
+    engineSearchFailed: "查找失败，发送时重试",
     noEngineEnabled: "未启用 CLI，点击前往设置",
     sendBlockedNoSession: "先在侧栏新建一个会话，才能发送消息",
     sendBlockedNoEngine: "还没有启用任何 CLI，暂时无法发送",

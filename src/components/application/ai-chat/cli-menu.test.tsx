@@ -2,7 +2,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
-import { CliMenu } from "./cli-menu";
+import { CliMenu, type MenuOption } from "./cli-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true;
@@ -26,12 +26,12 @@ const CHANNELS = {
   ],
 };
 
-function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
+function Harness({ initialEngine = "claude", options = OPTIONS }: { initialEngine?: string; options?: MenuOption[] }) {
   const [engine, setEngine] = useState(initialEngine);
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
   return (
     <CliMenu
-      options={OPTIONS}
+      options={options}
       value={engine}
       onChange={setEngine}
       modelsByEngine={MODELS}
@@ -126,6 +126,18 @@ describe("CliMenu flyout switching", () => {
       await promise;
     });
   };
+
+  it("an engine still being located can be picked, and its note goes once it is found", async () => {
+    const withNote = (note?: string) =>
+      OPTIONS.map((option) => (option.id === "codex" ? { ...option, available: !note, note } : option));
+    act(() => root.render(<Harness options={withNote("正在查找")} />));
+    await openMenu();
+    const row = engineRow("Codex") as HTMLButtonElement;
+    expect(row.disabled).toBe(false);
+    expect(row.textContent).toContain("正在查找");
+    act(() => root.render(<Harness options={withNote()} />));
+    expect(engineRow("Codex")?.textContent).not.toContain("正在查找");
+  });
 
   const click = async (element: Element) => {
     await act(async () => {

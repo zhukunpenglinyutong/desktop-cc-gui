@@ -908,6 +908,11 @@ impl AcpProcess {
         cancel_session_id: Option<&str>,
         router: &mut LineRouter<'_>,
     ) -> Result<Value, String> {
+        // A Stop between two calls: the next one, possibly the prompt itself,
+        // must not be written first and cancelled after.
+        if killed.load(Ordering::SeqCst) {
+            return Err(CANCELLED.to_string());
+        }
         let id = self.next_id;
         self.next_id += 1;
         let expected_key = id.to_string();
@@ -1323,6 +1328,8 @@ async fn turn_inner(
     command
         .args(model_launch_args(requested_model))
         .args(effort_launch_args(req.effort.as_deref()));
+    // Stopped before this task got to run: start nothing.
+    super::ensure_not_stopped(killed)?;
     let mut spawned = spawn_piped_acp(&mut command, bin, &req.workspace)?;
     spawned.acp.qoder_login = QoderLoginWatch::Watching;
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;

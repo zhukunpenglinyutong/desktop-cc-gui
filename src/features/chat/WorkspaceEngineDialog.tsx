@@ -68,7 +68,7 @@ export function WorkspaceEngineDialog({ workspace, unavailable, onClose }: Props
           {configured && !options.some((option) => option.id === configured) && (
             <SelectItem id={configured} isDisabled>{t("chat.workspaceEngineUnavailable", { engine: label(configured) })}</SelectItem>
           )}
-          {options.map((option) => <SelectItem key={option.id} id={option.id}>{option.label}</SelectItem>)}
+          {options.map((option) => <SelectItem key={option.id} id={option.id}>{option.note ? `${option.label} · ${option.note}` : option.label}</SelectItem>)}
         </Select>
         {unavailable && (
           <Checkbox size="sm" isSelected={makeDefault} onChange={setMakeDefault} isDisabled={saving}>

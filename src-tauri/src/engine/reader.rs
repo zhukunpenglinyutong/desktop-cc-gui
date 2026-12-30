@@ -43,39 +43,57 @@ pub(crate) const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 // 任务归零不是续答完成。仅限制等待首个续答事件的时间，不限制后台任务的执行时间。
 const FOLLOWUP_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const TOOL_PERMISSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-/// Stdin payload writer: engines consuming stream-json stdin get the payload,
-/// then EOF (drop closes the pipe) — unless `keep_open`, where the handle is
-/// returned instead so control responses can follow on the same pipe.
-pub(crate) fn spawn_stdin_writer(
-    child: &mut Child,
-    payload: Option<String>,
-    keep_open: bool,
-) -> Option<Arc<TokioMutex<Option<tokio::process::ChildStdin>>>> {
-    if !keep_open {
-        let Some(payload) = payload else {
-            return None;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            tokio::spawn(async move {
-                let _ = stdin.write_all(payload.as_bytes()).await;
-                let _ = stdin.write_all(b"\n").await;
-                // drop closes stdin -> EOF
-            });
+/// A child's stdin between spawn and the first write: the caller registers the
+/// child in between, so a Stop never races a message already on its way.
+pub(crate) enum ChildInput {
+    /// Closed after the payload.
+    Once(Option<tokio::process::ChildStdin>),
+    /// Stays open for answers on the same pipe.
+    Kept(Arc<TokioMutex<Option<tokio::process::ChildStdin>>>),
+}
+
+impl ChildInput {
+    pub(crate) fn take(child: &mut Child, keep_open: bool) -> Self {
+        let stdin = child.stdin.take();
+        if keep_open {
+            Self::Kept(Arc::new(TokioMutex::new(stdin)))
+        } else {
+            Self::Once(stdin)
         }
-        return None;
     }
-    let keep = Arc::new(TokioMutex::new(child.stdin.take()));
-    if let Some(payload) = payload {
-        let handle = Arc::clone(&keep);
+
+    pub(crate) fn kept(&self) -> Option<Arc<TokioMutex<Option<tokio::process::ChildStdin>>>> {
+        match self {
+            Self::Once(_) => None,
+            Self::Kept(stdin) => Some(Arc::clone(stdin)),
+        }
+    }
+
+    /// Write `payload` and a newline in the background, unless the run was
+    /// stopped by then.
+    pub(crate) fn write(self, payload: String, killed: Arc<std::sync::atomic::AtomicBool>) {
         tokio::spawn(async move {
-            let mut guard = handle.lock().await;
-            if let Some(stdin) = guard.as_mut() {
-                let _ = stdin.write_all(payload.as_bytes()).await;
-                let _ = stdin.write_all(b"\n").await;
+            let mut kept;
+            let mut once;
+            let stdin = match self {
+                Self::Once(stdin) => {
+                    once = stdin;
+                    once.as_mut()
+                }
+                Self::Kept(stdin) => {
+                    kept = stdin.lock_owned().await;
+                    kept.as_mut()
+                }
+            };
+            let Some(stdin) = stdin else { return };
+            if killed.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
             }
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            // Dropping `once` closes stdin -> EOF.
         });
     }
-    Some(keep)
 }
 /// Diagnostics ring: keeps the last 4KB for the error banner.
 pub(crate) fn ring_push(buf: &Arc<Mutex<String>>, text: &str) {
