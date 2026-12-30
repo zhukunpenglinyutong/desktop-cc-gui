@@ -199,3 +199,112 @@ fn raw_values_precede_conventions_only_when_usable() {
     let probe = safe_provider_probe_config("codex", &provider);
     assert_eq!(probe.api_key.as_deref(), Some("fixture-auth"));
 }
+
+#[test]
+fn safe_provider_probe_config_matrix_across_all_13_engines() {
+    for engine in crate::config::ENGINES {
+        match engine {
+            "claude" | "kimi" | "grok" | "codebuddy" => {
+                let (url_key, api_key, model_key) = match engine {
+                    "claude" => ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"),
+                    "kimi" => ("KIMI_BASE_URL", "KIMI_API_KEY", "KIMI_MODEL_NAME"),
+                    "grok" => ("GROK_BASE_URL", "GROK_API_KEY", "GROK_MODEL"),
+                    "codebuddy" => ("CODEBUDDY_BASE_URL", "CODEBUDDY_API_KEY", "CODEBUDDY_MODEL"),
+                    _ => unreachable!(),
+                };
+                let provider = serde_json::json!({
+                    "name": format!("{engine}-relay"),
+                    "baseUrl": format!("https://flat-{engine}.example.invalid/v1"),
+                    "apiKey": "mock-flat-token",
+                    "model": format!("{engine}-flat-model"),
+                    "env": {
+                        url_key: format!("https://env-{engine}.example.invalid/v1"),
+                        api_key: "mock-env-token",
+                        model_key: format!("{engine}-env-model"),
+                    },
+                    "settingsConfig": {
+                        "env": {
+                            url_key: format!("https://nested-{engine}.example.invalid/v1"),
+                            api_key: "mock-nested-token",
+                            model_key: format!("{engine}-nested-model"),
+                        }
+                    }
+                });
+                let probe = safe_provider_probe_config(engine, &provider);
+                assert_eq!(
+                    probe.base_url.as_deref(),
+                    Some(format!("https://nested-{engine}.example.invalid/v1").as_str()),
+                    "{engine} probe base_url must prefer settingsConfig.env over flat"
+                );
+                assert_eq!(
+                    probe.api_key.as_deref(),
+                    Some("mock-nested-token"),
+                    "{engine} probe api_key must prefer settingsConfig.env over flat"
+                );
+                assert_eq!(
+                    probe.configured_model.as_deref(),
+                    Some(format!("{engine}-nested-model").as_str()),
+                    "{engine} probe model must prefer settingsConfig.env over flat"
+                );
+            }
+            "codex" => {
+                let provider = serde_json::json!({
+                    "name": "codex-relay",
+                    "baseUrl": "https://flat-codex.example.invalid/v1",
+                    "apiKey": "mock-flat-token",
+                    "model": "codex-flat-model",
+                    "settingsConfig": {
+                        "config": concat!(
+                            "model = \"codex-toml-model\"\n",
+                            "model_provider = \"relay\"\n",
+                            "[model_providers.relay]\n",
+                            "base_url = \"https://toml-codex.example.invalid/v1\"\n"
+                        ),
+                        "auth": { "OPENAI_API_KEY": "mock-auth-token" }
+                    }
+                });
+                let probe = safe_provider_probe_config(engine, &provider);
+                assert_eq!(
+                    probe.base_url.as_deref(),
+                    Some("https://toml-codex.example.invalid/v1")
+                );
+                assert_eq!(probe.api_key.as_deref(), Some("mock-auth-token"));
+                assert_eq!(probe.configured_model.as_deref(), Some("codex-toml-model"));
+            }
+            _ => {
+                let provider = serde_json::json!({
+                    "name": format!("{engine}-relay"),
+                    "baseUrl": format!("https://flat-{engine}.example.invalid/v1"),
+                    "apiKey": "mock-flat-token",
+                    "model": format!("{engine}-flat-model"),
+                });
+                let probe = safe_provider_probe_config(engine, &provider);
+                assert_eq!(
+                    probe.base_url.as_deref(),
+                    Some(format!("https://flat-{engine}.example.invalid/v1").as_str()),
+                    "{engine} flat base_url"
+                );
+                assert_eq!(probe.api_key.as_deref(), Some("mock-flat-token"));
+                assert_eq!(
+                    probe.configured_model.as_deref(),
+                    Some(format!("{engine}-flat-model").as_str()),
+                    "{engine} flat model"
+                );
+            }
+        }
+    }
+
+    // Claude-specific fallbacks: ANTHROPIC_API_KEY and settingsConfig.model.
+    let claude_fallback = serde_json::json!({
+        "name": "claude-fallback",
+        "baseUrl": "https://claude-fb.example.invalid",
+        "settingsConfig": {
+            "model": "claude-settings-model",
+            "env": { "ANTHROPIC_API_KEY": "mock-api-key-placeholder" }
+        }
+    });
+    let probe = safe_provider_probe_config("claude", &claude_fallback);
+    assert_eq!(probe.base_url.as_deref(), Some("https://claude-fb.example.invalid"));
+    assert_eq!(probe.api_key.as_deref(), Some("mock-api-key-placeholder"));
+    assert_eq!(probe.configured_model.as_deref(), Some("claude-settings-model"));
+}

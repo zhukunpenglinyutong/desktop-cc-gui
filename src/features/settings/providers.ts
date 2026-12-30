@@ -126,7 +126,7 @@ export function providerModel(engine: EngineId, raw: unknown): string {
   const env = key ? asString(channelEnv(raw)[key]).trim() : "";
   if (engine === "claude") return env || flat || asString(settings?.model).trim();
   if (engine === "codex") return tomlModel(codexConfigToml(raw)) || flat;
-  return flat || env;
+  return env || flat;
 }
 
 /**
@@ -261,7 +261,7 @@ export function providerModelConnection(engine: EngineId, entry: ProviderEntry) 
       baseUrl: flat
         ? asString(env[urlKey]).trim() || entry.baseUrl.trim()
         : typeof config === "string" ? codexEndpoint(config).baseUrl : "",
-      apiKey: asString(env[apiKeyKey]).trim() || entry.apiKey.trim() || authJsonApiKey(codexAuthJson(entry.raw)),
+      apiKey: authJsonApiKey(codexAuthJson(entry.raw)).trim() || entry.apiKey.trim() || asString(env[apiKeyKey]).trim(),
     };
   }
   return {

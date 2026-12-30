@@ -224,3 +224,54 @@ fn remote_claude_without_channel_keeps_remote_aliases_in_launch_args() {
             .map(|pair| pair[1].as_str()), Some(expected));
     }
 }
+
+#[test]
+fn launch_selection_matrix_across_all_13_engines() {
+    let desktop = "desktop-default".to_string();
+    let empty_env = HashMap::new();
+    for engine in crate::config::ENGINES {
+        // Local official inherits the desktop default model.
+        assert_eq!(
+            launch_model_selection(None, None, false, Some(&desktop)),
+            Some(desktop.clone()),
+            "{engine} local official must inherit desktop default"
+        );
+        // Explicit channel never inherits desktop default (local or WSL).
+        for wsl in [false, true] {
+            assert_eq!(
+                launch_model_selection(None, Some("channel-x"), wsl, Some(&desktop)),
+                None,
+                "{engine} explicit channel must not inherit desktop default (wsl={wsl})"
+            );
+            assert_eq!(
+                launch_model_selection(Some("chosen".into()), Some("channel-x"), wsl, Some(&desktop)),
+                Some("chosen".into()),
+                "{engine} explicit model must pass through (wsl={wsl})"
+            );
+            assert_eq!(
+                launch_provider_selection(Some("channel-x"), wsl),
+                Some("channel-x"),
+                "{engine} explicit provider preserved (wsl={wsl})"
+            );
+        }
+        // WSL without explicit provider forces LOCAL_PROVIDER_ID and never inherits desktop default.
+        assert_eq!(
+            launch_provider_selection(None, true),
+            Some(crate::config::LOCAL_PROVIDER_ID),
+            "{engine} WSL unset provider must force LOCAL_PROVIDER_ID"
+        );
+        assert_eq!(
+            launch_model_selection(None, None, true, Some(&desktop)),
+            None,
+            "{engine} WSL unset provider must not inherit desktop default"
+        );
+        // resolve_launch_model passes non-claude selectors through unchanged.
+        if engine != "claude" {
+            assert_eq!(
+                resolve_launch_model(engine, false, Some("custom/model".into()), None, &empty_env),
+                Some("custom/model".into()),
+                "{engine} resolve_launch_model passthrough"
+            );
+        }
+    }
+}

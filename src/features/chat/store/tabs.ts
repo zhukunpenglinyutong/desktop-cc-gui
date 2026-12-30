@@ -536,6 +536,8 @@ function retargetPendingTab(s: ChatStore, engine: string): Partial<ChatStore> {
       activeModel: undefined,
       requestedModel: undefined,
       reportedModel: undefined,
+      localModelPick: undefined,
+      providerChoice: undefined,
       pendingRunId: undefined,
     };
   }

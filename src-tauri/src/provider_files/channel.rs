@@ -123,7 +123,25 @@ pub(super) fn channel_field(engine: &str, provider: &Value, field: &str) -> Opti
     if var.is_empty() {
         return None;
     }
+    raw_env_value(provider, var)
+}
+
+/// Read a single non-empty raw env entry (`settingsConfig.env` wins over flat `env`).
+pub(super) fn raw_env_value(provider: &Value, var: &str) -> Option<String> {
     channel_env_maps(provider).find_map(|map| non_empty_str(map.get(var)))
+}
+
+/// One convention field for probe/UI parity with runtime `channel_env()`:
+/// raw env overrides flat fields, then falls back to the flat field.
+pub(super) fn probe_field(engine: &str, provider: &Value, field: &str) -> Option<String> {
+    if let Some((_, var)) = env_mapping(engine).into_iter().find(|(f, _)| *f == field) {
+        if !var.is_empty() {
+            if let Some(v) = raw_env_value(provider, var) {
+                return Some(v);
+            }
+        }
+    }
+    non_empty_str(provider.get(field))
 }
 
 pub(super) fn codex_api_key(provider: &Value) -> Option<String> {
