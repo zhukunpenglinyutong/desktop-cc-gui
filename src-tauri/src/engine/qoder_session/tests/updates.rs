@@ -33,6 +33,8 @@ fn maps_session_update_kinds() {
         QoderSessionUpdate::ToolCompleted {
             tool_id: "call-1".to_string(),
             tool_name: Some("read".to_string()),
+            snapshot: true,
+            input: None,
             output: Some(json!("ok")),
             error: None,
             failed: false,
@@ -44,6 +46,8 @@ fn maps_session_update_kinds() {
         QoderSessionUpdate::ToolCompleted {
             tool_id: "call-2".to_string(),
             tool_name: None,
+            snapshot: false,
+            input: None,
             output: Some(json!([{"type":"content","content":{"type":"text","text":"boom"}}])),
             error: Some("boom".to_string()),
             failed: true,
@@ -57,6 +61,8 @@ fn maps_session_update_kinds() {
         QoderSessionUpdate::ToolCompleted {
             tool_id: "call-2b".to_string(),
             tool_name: None,
+            snapshot: false,
+            input: None,
             output: None,
             error: None,
             failed: true,
@@ -68,6 +74,8 @@ fn maps_session_update_kinds() {
         QoderSessionUpdate::ToolCompleted {
             tool_id: "call-2c".to_string(),
             tool_name: Some("edit".to_string()),
+            snapshot: true,
+            input: Some(json!({"path":"a.md"})),
             output: None,
             error: None,
             failed: true,

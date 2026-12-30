@@ -103,6 +103,7 @@ export function onPermissionDenied(
   const path = data.path?.trim() || null;
   const message = (data.message ?? "").trim();
   const toolUseId = data.toolUseId?.trim() || null;
+  const observedTurn = deps.get().bySession[key]?.observedTurn;
   let rowSeq = -1;
   updateLiveMessages(deps, key, event, (messages) => {
     // The result line repeats the turn's denials, and its copy can disagree
@@ -112,6 +113,7 @@ export function onPermissionDenied(
     const dup = messages.some(
       (m) =>
         m.role === "grant" &&
+        m.observedTurn === observedTurn &&
         ((toolUseId !== null && m.grant?.toolUseId === toolUseId) ||
           ((path ? m.path === path : m.text === message) && m.grant?.status !== "declined")),
     );
@@ -120,6 +122,7 @@ export function onPermissionDenied(
     return [...messages, {
       seq: rowSeq,
       role: "grant",
+      ...(observedTurn != null && { observedTurn }),
       text: message,
       path,
       ts: new Date().toISOString(),

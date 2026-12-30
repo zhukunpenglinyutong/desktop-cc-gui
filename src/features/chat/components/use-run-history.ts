@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useCoalescedValue } from "@/hooks/use-throttled";
 import { useChatStore } from "../store";
@@ -7,17 +8,19 @@ import { sameSummaryHistory } from "./agent-task-steps";
 export const RUN_HISTORY_REFRESH_MS = 250;
 
 export function useRunHistory(key: string | undefined) {
-  const [liveMessages, liveSubagentHistory, streaming] = useChatStore(useShallow((state) => {
+  const [liveMessages, liveSubagentHistory, streaming, observedTurn] = useChatStore(useShallow((state) => {
     const session = (key ? state.bySession[key] : undefined) ?? EMPTY_SESSION;
     return [
       session.streaming ? historyBeforeTextGrowth(session.messages) : session.messages,
       session.subagentHistory ?? EMPTY_SESSION.subagentHistory,
       session.streaming,
+      session.observedTurn,
     ] as const;
   }));
   // On settle, use the committed timestamps for the completed turn's duration.
   const equal = streaming ? sameSummaryHistory : Object.is;
-  const messages = useCoalescedValue(liveMessages, RUN_HISTORY_REFRESH_MS, equal, streaming);
-  const subagentHistory = useCoalescedValue(liveSubagentHistory, RUN_HISTORY_REFRESH_MS, equal, streaming);
-  return { messages, subagentHistory, streaming };
+  const source = useMemo(() => ({ key, streaming, observedTurn }), [key, streaming, observedTurn]);
+  const messages = useCoalescedValue(liveMessages, RUN_HISTORY_REFRESH_MS, equal, source);
+  const subagentHistory = useCoalescedValue(liveSubagentHistory, RUN_HISTORY_REFRESH_MS, equal, source);
+  return { messages, subagentHistory, streaming, observedTurn: streaming ? observedTurn : undefined };
 }

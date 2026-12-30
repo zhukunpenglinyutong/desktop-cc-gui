@@ -137,8 +137,8 @@ fn session_aliases_and_cache_reads_are_dialect_specific() {
         .get("cacheRead")
         .is_none());
 }
-fn assert_edit_results(emitter: &CollectingEmitter) {
-    let events: Vec<Value> = emitter
+fn tool_messages(emitter: &CollectingEmitter) -> Vec<Value> {
+    emitter
         .0
         .lock()
         .unwrap()
@@ -146,7 +146,46 @@ fn assert_edit_results(emitter: &CollectingEmitter) {
         .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).expect("event json"))
         .filter(|event| event["kind"] == "message")
         .map(|event| event["data"].clone())
-        .collect();
+        .collect()
+}
+
+#[tokio::test]
+async fn swimlane_acp_snapshots_open_once_and_keep_the_final_input() {
+    for engine in ["kimi", "minimax", "grok", "qoder", "omp"] {
+        let (core, _, emitter) = test_core(engine);
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for update in [
+            json!({"sessionUpdate":"tool_call","toolCallId":"a","name":"Task","status":"pending"}),
+            json!({"sessionUpdate":"tool_call","toolCallID":"a","name":"Task","status":"in_progress"}),
+            json!({"sessionUpdate":"tool_call_update","tool_call_id":"a","rawInput":{"prompt":"first"}}),
+            json!({"sessionUpdate":"tool_call","toolCallId":"b","name":"Task","status":"failed",
+                "rawInput":{"prompt":"second"},"rawOutput":"failed"}),
+            json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+        ] {
+            handle_session_update(&core, &mut state, &mut view, &json!({"update":update}));
+        }
+        core.sink.flush();
+        let rows = tool_messages(&emitter);
+        let starts: Vec<_> = rows.iter().filter(|row| row["patch"] != true).collect();
+        assert_eq!(starts.len(), 2, "{engine}");
+        assert_eq!(starts[0]["toolCallId"], "a");
+        assert_eq!(starts[1]["toolCallId"], "b");
+        assert_eq!(starts[1]["args"]["prompt"], "second");
+        assert!(rows.iter().any(|row| row["toolCallId"] == "a"
+            && row["patch"] == true
+            && row["args"]["prompt"] == "first"));
+        assert!(rows
+            .iter()
+            .any(|row| row["toolCallId"] == "b" && row["result"]["isError"] == true));
+        let last = rows.last().unwrap();
+        assert_eq!(last["text"], "Task");
+        assert_eq!(last.get("result"), Some(&Value::Null));
+    }
+}
+
+fn assert_edit_results(emitter: &CollectingEmitter) {
+    let events = tool_messages(emitter);
     let ids: Vec<_> = events
         .iter()
         .map(|event| event["toolCallId"].as_str())

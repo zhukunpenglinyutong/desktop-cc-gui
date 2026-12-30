@@ -99,6 +99,8 @@ export interface Message {
   toolCallId?: string;
   /** Arrival order of a live receipt, independent of its original call's position. */
   receiptOrder?: number;
+  /** Runtime only. The turn stopped before this call received a result. */
+  toolInterrupted?: boolean;
   /** Native owner at dispatch, before the task id can be reused. */
   claudeStopTarget?: ClaudeStopTarget;
   todos?: TodosPayload;

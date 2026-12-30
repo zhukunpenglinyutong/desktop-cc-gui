@@ -1,6 +1,6 @@
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message, type TodoItem, type TodosPayload } from "@/lib/ipc";
-import { currentTurnMessages, joinedRunHistory, runRowsOf } from "./history";
+import { awaitingObservedOutput, currentTurnMessages, joinedRunHistory, runRowsOf } from "./history";
 
 /**
  * Fold todo tool payloads across the whole loaded session into the current
@@ -88,7 +88,11 @@ export function todoPayloadOf(message: Message): TodosPayload | null {
 const runTodosCache = new WeakMap<Message[], TodoItem[]>();
 
 /** Keep unfinished plans across turns, and hide a completed plan once a new turn starts. */
-export function deriveRunTodos(messages: Message[], subagentHistory: Message[]): TodoItem[] {
+export function deriveRunTodos(messages: Message[], subagentHistory: Message[], observedTurn?: number): TodoItem[] {
+  if (awaitingObservedOutput(messages, observedTurn)) {
+    const prior = deriveRunTodos(messages, subagentHistory);
+    return prior.some((item) => item.status !== "complete") ? prior : [];
+  }
   const history = joinedRunHistory(messages, subagentHistory);
   const cached = runTodosCache.get(history);
   if (cached) return cached;

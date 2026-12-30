@@ -302,17 +302,17 @@ function SessionRunStatus({
 }: RunStatusStripProps) {
   const { t } = useTranslation();
   const grantNavigation = useContext(GrantNavigationContext);
-  const { messages, subagentHistory, streaming } = useRunHistory(sessionKey);
+  const { messages, subagentHistory, streaming, observedTurn } = useRunHistory(sessionKey);
   const error = useChatStore((state) => state.bySession[sessionKey]?.error);
   const interrupted = useChatStore((state) => state.bySession[sessionKey]?.interrupted);
   const runStartedAt = useChatStore((state) => state.bySession[sessionKey]?.turnStartedAt);
-  const turn = useMemo(() => currentTurnMessages(messages), [messages]);
+  const turn = currentTurnMessages(messages, observedTurn);
   const graph = useMemo(
-    () => deriveSessionRunGraph(messages, subagentHistory, streaming, engine),
-    [messages, subagentHistory, streaming, engine],
+    () => deriveSessionRunGraph(messages, subagentHistory, streaming, engine, observedTurn),
+    [messages, subagentHistory, streaming, engine, observedTurn],
   );
   const files = useMemo(() => deriveEditedFiles(turn, workspacePath), [turn, workspacePath]);
-  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory), [messages, subagentHistory]);
+  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory, observedTurn), [messages, subagentHistory, observedTurn]);
   const buildEditStats = useMemo(() => createEditLineStatsBuilder(workspacePath), [workspacePath]);
   const lineStats = useMemo(() => {
     const stats = [...buildEditStats(turn).values()];
@@ -375,10 +375,10 @@ function SessionRunStatus({
   }, [todos.length]);
 
   const focusId = active?.key ?? turn[0]?.seq;
-  const clock = useRef<{ key: typeof focusId; start: number }>();
+  const clock = useRef<{ sessionKey: string; key: typeof focusId; start: number }>();
   if (streaming || active) {
-    if (!clock.current || clock.current.key !== focusId) {
-      clock.current = { key: focusId, start: active?.startedAtMs ?? userStartedAt ?? Date.now() };
+    if (!clock.current || clock.current.sessionKey !== sessionKey || clock.current.key !== focusId) {
+      clock.current = { sessionKey, key: focusId, start: active?.startedAtMs ?? userStartedAt ?? Date.now() };
     }
   } else {
     clock.current = undefined;

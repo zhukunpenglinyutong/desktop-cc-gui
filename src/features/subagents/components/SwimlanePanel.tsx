@@ -39,17 +39,17 @@ function SessionSwimlane({ target, scope, viewState }: {
   viewState: SwimlaneViewState;
 }) {
   const { t } = useTranslation();
-  const { messages, subagentHistory, streaming } = useRunHistory(scope);
+  const { messages, subagentHistory, streaming, observedTurn } = useRunHistory(scope);
   const turnStartedAt = useChatStore((state) => state.bySession[scope]?.turnStartedAt);
-  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory), [messages, subagentHistory]);
-  const turn = currentTurnMessages(messages);
+  const todos = useMemo(() => deriveRunTodos(messages, subagentHistory, observedTurn), [messages, subagentHistory, observedTurn]);
+  const turn = currentTurnMessages(messages, observedTurn);
   const startedAtMs = parseTimestampMs(turn[0]?.ts) ?? turnStartedAt ?? parseTimestampMs(turn.find((row) => row.ts)?.ts);
   const durationMs = turn.findLast((row) => row.durationMs != null)?.durationMs;
   const endedAtMs = startedAtMs !== undefined && durationMs != null
     ? startedAtMs + durationMs : parseTimestampMs(turn.findLast((row) => row.role !== AGENT_STATUS_ROLE && row.ts)?.ts);
   const graph = useMemo(
-    () => deriveSessionRunGraph(messages, subagentHistory, streaming, target.engine),
-    [messages, subagentHistory, streaming, target.engine],
+    () => deriveSessionRunGraph(messages, subagentHistory, streaming, target.engine, observedTurn),
+    [messages, subagentHistory, streaming, target.engine, observedTurn],
   );
   const prefix = laneStepId(scope, "");
   const selectedKey = useSubagentWorkbenchStore((state) =>

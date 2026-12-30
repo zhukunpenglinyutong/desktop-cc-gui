@@ -650,6 +650,42 @@ async fn project(api: ApiFlavor, frames: Vec<Value>) -> Vec<(String, Value)> {
 }
 
 #[tokio::test]
+async fn swimlane_opencode_snapshots_pair_parallel_tasks_by_call() {
+    for api in [ApiFlavor::V1, ApiFlavor::V2] {
+        let (core, _, emitter) = fixture("oc-tools");
+        let mut state = TurnState::new(Some("s1".into()));
+        let server = ServerHandle::from_json(&json!({"origin":"http://127.0.0.1:0","api":api.as_str()})).unwrap();
+        let mut view = TurnView::default();
+        for (id, status, kind) in [
+            ("a", "pending", "session.tool.input.started"),
+            ("b", "pending", "session.tool.input.started"),
+            ("a", "running", "session.tool.called"),
+            ("a", "error", "session.tool.failed"),
+            ("b", "completed", "session.tool.success"),
+        ] {
+            let event = match api {
+                ApiFlavor::V1 => json!({"type":"message.part.updated","properties":{"part":{
+                    "id":format!("part-{id}"),"callID":id,"messageID":"m","tool":"task","type":"tool",
+                    "state":{"status":status,"input":{"prompt":status},"error":"failed"}
+                }}}),
+                ApiFlavor::V2 => json!({"type":kind,"data":{"id":id,"name":"task","input":{"prompt":status}}}),
+            };
+            handle_server_event(&core, &mut state, &mut view, &event, &server, "", "once").await;
+        }
+        core.sink.flush();
+        let rows: Vec<_> = events(&emitter).into_iter().map(|(_, data)| data).collect();
+        assert_eq!(rows.iter().filter(|row| row["patch"] != true).count(), 2);
+        assert!(rows.iter().any(|row| row["toolCallId"] == "a" && row["patch"] == true
+            && row["args"]["prompt"] == "running"));
+        let receipts: Vec<_> = rows.iter().filter(|row| row.get("result").is_some()).collect();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0]["toolCallId"], "a");
+        assert_eq!(receipts[0]["result"]["isError"], true);
+        assert_eq!(receipts[1]["toolCallId"], "b");
+    }
+}
+
+#[tokio::test]
 async fn v1_and_v2_preserve_text_reasoning_and_model_usage() {
     let v1=project(ApiFlavor::V1,vec![
         json!({"type":"message.part.updated","properties":{"part":{"id":"p1","messageID":"m1","type":"reasoning"}}}),

@@ -74,6 +74,7 @@ const include = [
   "src/features/chat/store/tabs.test.ts",
   "src/features/chat/store/tool-batching.test.ts",
   "src/features/chat/swimlane-codex.test.ts",
+  "src/features/chat/swimlane-cross-engine.test.ts",
   "src/features/chat/swimlane-history.test.ts",
   "src/features/chat/swimlane-stop-queue-r4.test.ts",
   "src/features/chat/swimlane-ui-protocol-r4.test.ts",

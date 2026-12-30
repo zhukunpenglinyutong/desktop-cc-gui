@@ -125,16 +125,20 @@ fn tool_update(
     kind: &str,
     data: &Value,
 ) {
-    let Some(id) = data.get("id").and_then(Value::as_str) else {
+    let Some(id) = data["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
         return;
     };
-    if kind == "session.tool.input.started" {
-        let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
-        view.tool_names.insert(id.to_string(), name.to_string());
-        core.dispatch_event(
-            state,
-            crate::engine::tool_call_message_with_id(name, None, Some(id)),
-        );
+    let name = data["name"].as_str().unwrap_or("tool");
+    if let Some(event) =
+        crate::engine::events::tool_snapshot(&mut view.tool_names, id, name, data.get("input"))
+    {
+        core.dispatch_event(state, event);
+    }
+    if matches!(kind, "session.tool.input.started" | "session.tool.called") {
         return;
     }
 
@@ -143,13 +147,11 @@ fn tool_update(
         .get(id)
         .map(String::as_str)
         .unwrap_or("tool");
-    let event = if kind == "session.tool.called" {
-        crate::engine::tool_call_patch_with_id(name, data.get("input"), Some(id))
-    } else {
-        let result = v2_tool_result(data, kind == "session.tool.failed");
-        crate::engine::tool_result_patch_with_id(name, Some(&result), Some(id))
-    };
-    core.dispatch_event(state, event);
+    let result = v2_tool_result(data, kind == "session.tool.failed");
+    core.dispatch_event(
+        state,
+        crate::engine::tool_result_patch_with_id(name, Some(&result), Some(id)),
+    );
 }
 
 pub(super) fn v2_usage(tokens: &Value) -> Value {

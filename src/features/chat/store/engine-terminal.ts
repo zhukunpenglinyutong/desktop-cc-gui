@@ -14,6 +14,7 @@ import {
   drainPending,
   stoppingRuns,
   hasUnackedSend,
+  interruptOpenTools,
   staleRunKey,
   patchSession,
   rememberSettledRun,
@@ -142,7 +143,7 @@ export function settleOrphanedRuns(
       if (bySession === s.bySession) bySession = { ...s.bySession };
       bySession[key] = {
         ...cur,
-        messages: cancelPendingQuestions(messages, ids),
+        messages: cancelPendingQuestions(idle && cur.streaming ? interruptOpenTools(messages, cur.observedTurn) : messages, ids),
         settledRunIds: rememberSettledRun(cur, ...ids),
         ...(idle && { streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null }),
       };
@@ -275,6 +276,7 @@ export function onError(
       cur, pending, s.models[event.engine],
       pending && !pending.effort ? stampedEffort(deps, event.engine, key) : null,
     ));
+    if (!continuing && cur.streaming) messages = interruptOpenTools(messages, cur.observedTurn);
     const durationMs = cur.turnStartedAt
       ? Math.max(0, Date.now() - cur.turnStartedAt)
       : null;

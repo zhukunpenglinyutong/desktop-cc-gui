@@ -48,7 +48,7 @@ fn part_updated(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, par
     );
     view.part_types.insert(key, part_type.to_string());
     if part_type == "tool" {
-        handle_tool_part(core, state, part);
+        handle_tool_part(core, state, view, part);
     }
 }
 
@@ -138,33 +138,40 @@ fn session_status(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, p
     }
 }
 
-/// One tool part's state transition: "running" opens the row,
-/// completed/error patches its result (the pi row convention).
-fn handle_tool_part(core: &TurnCore, state: &mut TurnState, part: &Value) {
+fn handle_tool_part(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, part: &Value) {
     let name = part.get("tool").and_then(Value::as_str).unwrap_or("tool");
-    let tool_state = part.get("state").cloned().unwrap_or(Value::Null);
-    let status = tool_state
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    match status {
-        "completed" | "error" => {
-            let result = if status == "error" {
-                json!({
-                    "text": tool_state.get("error").and_then(Value::as_str).unwrap_or("tool error"),
-                    "isError": true,
-                })
-            } else {
-                tool_state.get("output").cloned().unwrap_or(Value::Null)
-            };
-            core.dispatch_event(state, crate::engine::tool_result_patch(name, Some(&result)));
+    let snapshot = &part["state"];
+    let terminal = match snapshot["status"].as_str() {
+        Some("pending" | "running") => false,
+        Some("completed" | "error") => true,
+        _ => return,
+    };
+    let id = crate::engine::tool_call_identity(part["callID"].as_str()).or_else(|| {
+        // Older parts only have an id scoped to their assistant message.
+        let part_id = part["id"].as_str().filter(|s| !s.trim().is_empty())?;
+        let message = part["messageID"].as_str().unwrap_or_default();
+        Some(format!("opencode:{message}:{part_id}"))
+    });
+    if let Some(id) = id.as_deref() {
+        if let Some(event) = crate::engine::events::tool_snapshot(
+            &mut view.tool_names,
+            id,
+            name,
+            snapshot.get("input"),
+        ) {
+            core.dispatch_event(state, event);
         }
-        "running" | "pending" => {
-            core.dispatch_event(
-                state,
-                crate::engine::tool_call_message(name, tool_state.get("input")),
-            );
-        }
-        _ => {}
+    } else if !terminal {
+        core.dispatch_event(
+            state,
+            crate::engine::tool_call_message(name, snapshot.get("input")),
+        );
+    }
+    if terminal {
+        let result = crate::engine::opencode::tool_part_result(snapshot);
+        core.dispatch_event(
+            state,
+            crate::engine::tool_result_patch_with_id(name, result.as_ref(), id.as_deref()),
+        );
     }
 }

@@ -135,7 +135,7 @@ export function commandOutput(value: unknown): { output?: string; stderr?: strin
 }
 
 export const RIPGREP = /^(?:rg|ripgrep)$/;
-const COMMAND_CRASH = /^(?:error|errored|aborted|cancelled|canceled|killed|timed_?out|timeout)$/;
+const COMMAND_CRASH = /^(?:error|errored|declined|timed_?out|timeout)$/;
 const SHELL_LAUNCH_ERROR = /command not found|CommandNotFoundException|is not recognized as (?:the name of|an internal or external command)|cannot execute|permission denied|no such file or directory|segmentation fault/i;
 
 /** A shell wrapper can return another operation's exit code. Only accept a
@@ -178,7 +178,7 @@ export function resultIndicatesFailure(result: unknown, command?: string): boole
   const record = result as Record<string, unknown>;
   const status = argText(record.status)?.toLowerCase() ?? "";
   const error = record.error;
-  if (record.isError === true || record.is_error === true || error === true ||
+  if (record.isError === true || record.is_error === true || record.success === false || error === true ||
       Boolean(argText(error)) || (error !== null && typeof error === "object")) return true;
   if (record.killed === true || record.signal || record.exitSignal || record.signal_code ||
       COMMAND_CRASH.test(status)) return true;

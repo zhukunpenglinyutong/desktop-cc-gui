@@ -1,7 +1,7 @@
 import type { Message } from "@/lib/ipc";
 import { argText, factsOf, parseTimestampMs, runRowsOf } from "./history";
 import {
-  agentState, applyTaskReceipt, claudeTaskReports, dispatchRefsFromArgs, isSubagentToolLabel, nativeTaskBinding,
+  agentState, applyTaskReceipt, claudeTaskReports, isSubagentToolLabel, nativeTaskBinding,
   resultIndicatesBackgroundRunning, taskControl, taskReceipt, toolHead,
 } from "./subagent-protocol";
 import {
@@ -22,7 +22,7 @@ import type { BackgroundTaskItem, BackgroundTaskState } from "./types";
 
 export function isBackgroundCommandTool(message: Message): boolean {
   if (message.role !== "tool") return false;
-  if (isSubagentToolLabel(message.text) || dispatchRefsFromArgs(message.args).length > 0) return false;
+  if (isSubagentToolLabel(message.text)) return false;
   const args = message.args && typeof message.args === "object" ? (message.args as Record<string, unknown>) : null;
   if (args && (args.run_in_background === true || args.background === true || args.is_background === true || args.isDaemon === true || args.persistent === true)) {
     return true;
@@ -59,21 +59,21 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
   const tasks: BackgroundTaskItem[] = [];
   const legacyByTaskId = new Map<string, BackgroundTaskItem | null>();
   const { turnStart, tools } = runRowsOf(messages);
-  const reports = claudeTaskReports(messages);
+  const reports = !engine || engine === "claude" ? claudeTaskReports(messages) : undefined;
 
   for (const { row: message, index: i } of tools) {
     const args = message.args && typeof message.args === "object" ? message.args as Record<string, unknown> : {};
     const control = taskControl(message);
     if (control) {
       const { id, runId, stop } = control;
-      if (!id || runId || message.claudeStopTarget || reports.byTaskId.has(id)) continue;
+      if (!reports || !id || runId || message.claudeStopTarget || reports.byTaskId.has(id)) continue;
       const legacy = legacyByTaskId.get(id);
       if (legacy) applyTaskReceipt(legacy, taskReceipt(message, stop, legacy.command));
       continue;
     }
 
     const head = message.text.split("·")[0].trim().toLowerCase().replace(/-/g, "_");
-    const report = message.toolCallId ? reports.byToolCall.get(message.toolCallId) : undefined;
+    const report = message.toolCallId ? reports?.byToolCall.get(message.toolCallId) : undefined;
     const reportedBackground = report && report.backgrounded !== false && (SHELLS.test(head) || COMMAND_TOOLS.test(head));
     const codex = engine === "codex" ? codexCommand(message) : undefined;
     if (!(factsOf(message).backgroundCommand ??= isBackgroundCommandTool(message)) &&
@@ -108,8 +108,10 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
       state = "complete";
     } else if (engine === "codex" && result?.partialResult === true && (!reported || reported === "active")) {
       state = isCurrentTurn && streaming ? "active" : "stopped";
-    } else if (message.result != null) {
-      state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? streaming ? "active" : "pending" : "complete");
+    } else if (message.result !== undefined) {
+      state = reported ?? (resultIndicatesBackgroundRunning(message.result) ? isCurrentTurn && streaming ? "active" : "pending" : "complete");
+    } else if (message.toolInterrupted) {
+      state = "stopped";
     } else {
       state = isCurrentTurn && streaming ? "active" : "pending";
     }
@@ -117,7 +119,7 @@ export function deriveBackgroundTasks(messages: Message[], streaming: boolean, e
     const item: BackgroundTaskItem = {
       key: `bg:${message.seq}`,
       taskId,
-      ...nativeTaskBinding(reports, message.toolCallId),
+      ...(reports ? nativeTaskBinding(reports, message.toolCallId) : { toolCallId: message.toolCallId }),
       label: label || undefined,
       operation,
       ...(command ? { command } : {}),

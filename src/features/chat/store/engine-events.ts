@@ -258,6 +258,8 @@ function adoptObservedRun(
       ...(cur ? {} : { historyEvicted: true }),
       streaming: true,
       observedTurn: ++nextObservedTurn,
+      ...(event.kind !== "turn_resumed" && !cur?.deliveryUncertain && { error: null, codexProviderConflict: undefined }),
+      interrupted: false,
       responseCheck: null,
       turnUsage: null,
       turnStartedAt: cur?.turnStartedAt ?? Date.now(),

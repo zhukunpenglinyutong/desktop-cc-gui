@@ -2,6 +2,7 @@ import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
 import { type Message } from "@/lib/ipc";
 import { argText, factsOf, parseTimestampMs, runRowsOf, statusRowDispatches, topLevelResultText } from "./history";
 import {
+  agentState,
   dispatchIdsFromProgress,
   dispatchRefsByIndex,
   extractSubagentTaskInfo,
@@ -34,11 +35,9 @@ export function deriveAgentTaskSteps(
   engine: string,
 ): AgentTaskStep[] {
   const { turnStart, tools, signals } = runRowsOf(messages);
-  const blockingSpawn = engine === "claude";
-  // A Codex sub-agent lives on the app-server of its turn, which the host
-  // tears down when the turn ends: a state still "running" after that is the
-  // last report before the teardown, not a live agent.
-  const turnScopedAgents = engine === "codex";
+  const hub = engine === "pi" || engine === "omp";
+  // Only pi/omp have a cross-turn roster. Claude's independent native tasks
+  // are applied by the graph after this fold, by original tool call id.
 
   // Pass 1 — one state per allocated agent. Dispatch progress supplies the
   // identity; later tool and hidden snapshots advance that identity's state.
@@ -83,11 +82,13 @@ export function deriveAgentTaskSteps(
   let canDelegate = false;
   for (const { row: message } of tools) {
     const facts = factsOf(message);
-    const refs = (facts.refs ??= dispatchRefsByIndex(message.args));
-    const waitIds = (facts.waitIds ??= waitIdsFromArgs(message.args));
+    const dispatch = isSubagentToolLabel(message.text);
+    const refs = dispatch ? (facts.refs ??= dispatchRefsByIndex(message.args)) : [];
+    const waitIds = hub && /^hub(?:\s|·|$)/i.test(message.text.trim())
+      ? (facts.waitIds ??= waitIdsFromArgs(message.args)) : [];
     for (const id of waitIds) waitNamed.add(id);
     const hasDispatch = refs.some((ref) => ref !== undefined);
-    if (hasDispatch || waitIds.length || isSubagentToolLabel(message.text)) canDelegate = true;
+    if (dispatch || waitIds.length) canDelegate = true;
     if (!hasDispatch) continue;
     dispatchesByMessage.set(message, refs);
     for (const ref of refs) {
@@ -127,6 +128,10 @@ export function deriveAgentTaskSteps(
     state?: AgentTaskStepState; observed: boolean; result?: string; activity?: AgentTaskStep["activity"]; model?: string;
   }>();
   for (const { row: message, index: i } of signals) {
+    // The adapters also emit dedicated status rows. A jobs array in an
+    // unrelated tool's output cannot change the state of another call.
+    const rosterTool = hub && /^hub(?:\s|·|$)/i.test(message.text.trim());
+    if (message.role !== AGENT_STATUS_ROLE && !rosterTool && !dispatchesByMessage.has(message)) continue;
     const facts = factsOf(message);
     if (message.role === "tool") {
       const refs = dispatchesByMessage.get(message) ?? [];
@@ -224,20 +229,23 @@ export function deriveAgentTaskSteps(
     // A rejected dispatch can have only a tool-level error. A refresh bound
     // by call or arguments can deliver that error after a same-name retry.
     const dispatch = message.role === "tool" ? dispatchesByMessage.get(message) : boundRefs;
-    if (dispatch && !snapshot.size && resultIndicatesFailure(message.result)) {
+    const launchStatus = agentState((message.result as { status?: unknown } | null)?.status);
+    const launchFailure = resultIndicatesFailure(message.result) ? "failed"
+      : launchStatus === "stopped" || launchStatus === "paused" ? launchStatus : undefined;
+    if (dispatch && !snapshot.size && launchFailure) {
       const result = dispatch.length === 1 ? topLevelResultText(message.result) : undefined;
       for (const ref of dispatch) {
         if (!ref) continue;
         const previous = archived.get(ref);
         if (previous) {
-          previous.state = "failed";
+          previous.state = launchFailure;
           previous.observed = true;
           previous.result = result ?? previous.result;
           continue;
         }
         const id = runtimeIds.get(ref) ?? ref.id;
         if (owners.get(id) !== ref) continue;
-        setAgentState(id, "failed");
+        setAgentState(id, launchFailure);
         observed.add(id);
         if (result) results.set(id, result);
         if (reportTime !== undefined) evidenceTime.set(id, reportTime);
@@ -290,7 +298,7 @@ export function deriveAgentTaskSteps(
     }
     if (message.role !== "tool") continue;
     const dispatchRefs = dispatchesByMessage.get(message) ?? [];
-    const waitIds = facts.waitIds ?? [];
+    const waitIds = hub ? facts.waitIds ?? [] : [];
     if (!dispatchRefs.length && !waitIds.length) continue;
     const refs = dispatchRefs.filter((ref): ref is SubagentRef => ref !== undefined);
     for (const ref of refs) {
@@ -351,24 +359,21 @@ export function deriveAgentTaskSteps(
     if (refs.length === 0 && (declaresTaskList || !isSubagentToolLabel(message.text))) continue;
 
     const isCurrentTurn = i >= turnStart;
-    let settled = !isCurrentTurn || !streaming;
-
-    if (!settled) {
-      if (message.result !== undefined && message.result !== null) {
-        settled = true;
-      } else {
-        settled = blockingSpawn ? i + 1 < messages.length : nextSettleRow[i] !== -1;
-      }
-    }
+    // A sibling tool, hidden status or parent delta cannot settle an
+    // identified call. Only legacy rows have to infer it from later output.
+    const settled = !isCurrentTurn || !streaming || message.result !== undefined ||
+      (!message.toolCallId && (engine === "claude" ? i + 1 < messages.length : nextSettleRow[i] !== -1));
     const hasLaterAssistant = nextAssistantRow[i] !== -1;
-    const settledTurn = !streaming && (!isCurrentTurn || hasLaterAssistant);
 
     const info = extractSubagentTaskInfo(message);
-    const state = settled ? "complete" : "active";
+    const interrupted = message.toolInterrupted && message.result === undefined;
+    const state = interrupted ? "stopped" : settled ? "complete" : "active";
     const startedAtMs = parseTimestampMs(message.ts);
     const nextRowTs = nextSettleRow[i] !== -1 ? parseTimestampMs(messages[nextSettleRow[i]].ts) : undefined;
     if (refs.length === 0) {
-      const soloState = resultIndicatesFailure(message.result) ? "failed" : settledTurn ? "complete" : state;
+      const reported = agentState((message.result as { status?: unknown } | null)?.status);
+      const soloState = resultIndicatesFailure(message.result) ? "failed"
+        : reported === "active" && (!isCurrentTurn || !streaming) ? "stopped" : reported ?? state;
       steps.push({
         key: String(message.seq),
         label: info.label,
@@ -386,7 +391,7 @@ export function deriveAgentTaskSteps(
       });
       continue;
     }
-    const dispatchCount = refs.length - (factsOf(message).waitIds?.length ?? 0);
+    const dispatchCount = dispatchesByMessage.get(message)?.filter(Boolean).length ?? 0;
     for (const [index, ref] of refs.entries()) {
       const runtimeId = runtimeIds.get(ref) ?? ref.id;
       // A worker name is reusable. Deduplicate a wait against the dispatch
@@ -402,10 +407,11 @@ export function deriveAgentTaskSteps(
       // A dispatch with no later reply may still be running after its turn
       // settles; only that fallback outranks the settle inference.
       const reportedState = hasReport || (!hasLaterAssistant && lastState === "active") ? lastState : undefined;
-      const finalState = turnScopedAgents && (!isCurrentTurn || !streaming) && reportedState !== "failed" && reportedState !== "stopped"
-        ? "complete"
-        : reportedState ?? state;
-      const pending = !previous && isCurrentTurn && !hasReport;
+      const finalState = interrupted && !hasReport ? "stopped"
+        : !hub && (!isCurrentTurn || !streaming) && reportedState === "active"
+          ? "complete"
+          : reportedState ?? state;
+      const pending = hub && !previous && isCurrentTurn && !hasReport;
       const dispatchedModel = ref.model ?? source?.model
         // The app-server's synthetic Codex dispatch puts the model in tasks[].agent.
         ?? (engine === "codex" && message.text === "spawn_agent" ? ref.agent : undefined);

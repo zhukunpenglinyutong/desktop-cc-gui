@@ -1,5 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
+import { turnStartIndex } from "../internal-rows";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import { AGENT_STATUS_ROLE } from "@/lib/message-roles";
@@ -612,6 +613,22 @@ export function applyPendingStream(
     session.messages, pending.parts, pending.model ?? fallbackModel,
     pending.effort ?? fallbackEffort, session.observedTurn,
   );
+}
+
+/** Preserve the difference between an interrupted call and an empty receipt.
+ * A real receipt or an independent background report still takes precedence. */
+export function interruptOpenTools(messages: Message[], observedTurn?: number): Message[] {
+  const start = turnStartIndex(messages, observedTurn);
+  let rows = messages;
+  for (let i = start; i < messages.length; i++) {
+    const row = messages[i];
+    if (row.role !== "tool" || row.result !== undefined || row.toolInterrupted) continue;
+    // Legacy tools without ids can only be inferred open at the tail.
+    if (!row.toolCallId && i + 1 < messages.length) continue;
+    if (rows === messages) rows = messages.slice();
+    rows[i] = { ...row, toolInterrupted: true };
+  }
+  return rows;
 }
 
 /** Clear the live flag on every row; identity-preserving when nothing is

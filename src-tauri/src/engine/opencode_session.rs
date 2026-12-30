@@ -60,8 +60,7 @@ struct TurnView {
     /// Latest model seen on a v2 step; used to attach the context window to
     /// the step's token report.
     last_model: Option<(String, String)>,
-    /// v2 tool call id → tool name, so the success/failure event can patch the
-    /// row opened by `session.tool.input.started`.
+    /// Both SSE versions can repeat a call before delivering its receipt.
     tool_names: HashMap<String, String>,
     turn_ended: bool,
     saw_content: bool,

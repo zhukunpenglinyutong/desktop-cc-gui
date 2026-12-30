@@ -49,7 +49,7 @@ const lanesByGraph = new WeakMap<SessionRunGraph, SubagentLane>();
  */
 export function buildSubagentLanes(
   openTabs: ActiveSession[],
-  bySession: Record<string, Pick<SessionState, "messages" | "subagentHistory" | "streaming">>,
+  bySession: Record<string, Pick<SessionState, "messages" | "subagentHistory" | "streaming" | "observedTurn">>,
   /** `${engine}/${sessionId}` → tab-strip title, the same lookup
    *  `use-chat-tabs` builds from `sessions` (`SessionMeta[]`). */
   sessionTitles: Record<string, string> = {},
@@ -59,7 +59,7 @@ export function buildSubagentLanes(
     const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
     const session = bySession[key];
     if (!session) continue;
-    const graph = deriveSessionRunGraph(session.messages, session.subagentHistory, session.streaming, tab.engine);
+    const graph = deriveSessionRunGraph(session.messages, session.subagentHistory, session.streaming, tab.engine, session.observedTurn);
     if (graph.subagents.length === 0 && graph.backgroundTasks.length === 0) continue;
     const title = tab.sessionId ? sessionTitles[`${tab.engine}/${tab.sessionId}`] : undefined;
     const cached = lanesByGraph.get(graph);

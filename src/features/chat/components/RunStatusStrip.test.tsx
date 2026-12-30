@@ -109,6 +109,40 @@ function sectionButton(label: string): Element {
 }
 
 describe("RunStatusStrip", () => {
+  it("drops an answered grant while the same turn is still streaming", async () => {
+    const grant = { ...msg(3, "grant", "allow"), grant: { status: "pending" as const } };
+    seed([...TURN.slice(0, 2), grant], true);
+    await renderStrip(true);
+    const status = () => container.querySelector('[role="status"]')?.textContent;
+    expect(status()).toContain(i18n.t("chat.runAwaitingApproval"));
+    await act(async () => seed([...TURN.slice(0, 2), { ...grant, grant: { status: "declined" } }], true));
+    expect(status()).not.toContain(i18n.t("chat.runAwaitingApproval"));
+  });
+
+  it("clears the previous strip immediately on a tab switch or an observed launch", async () => {
+    seed(TURN, true);
+    await renderStrip(true);
+    const strip = () => container.querySelector('[data-testid="run-status-strip"]');
+    expect(strip()).not.toBeNull();
+    const next = "pi/second";
+    await act(async () => {
+      useChatStore.setState({ bySession: {
+        [KEY]: { ...EMPTY_SESSION, streaming: true, messages: TURN, observedTurn: 2 },
+        [next]: { ...EMPTY_SESSION, streaming: true },
+      } });
+    });
+    expect(strip()).toBeNull();
+    await act(async () => {
+      useChatStore.setState({ bySession: {
+        [KEY]: { ...EMPTY_SESSION, streaming: true, messages: TURN },
+        [next]: { ...EMPTY_SESSION, streaming: true, messages: [msg(1, "user", "hi")] },
+      } });
+    });
+    expect(strip()).not.toBeNull();
+    await renderStrip(true, { sessionKey: next });
+    expect(strip()).toBeNull();
+  });
+
   it("opens the integrated strip by default and can minimize and restore it", async () => {
     seed([todoMsg(1, { replace: true, items: [{ content: "Check", status: "active" }] }), msg(2, "tool", "Read")], true);
     await renderStrip(true);

@@ -308,6 +308,24 @@ pub(crate) fn tool_call_identity(id: Option<&str>) -> Option<String> {
 pub(crate) fn tool_call_message(name: impl Into<String>, args: Option<&Value>) -> EngineEvent {
     tool_call_message_with_id(name, args, None)
 }
+
+/// ACP and OpenCode may send several snapshots of one call. Keep the name
+/// for the whole turn so a replay or a nameless receipt targets the same row.
+pub(super) fn tool_snapshot(
+    names: &mut std::collections::HashMap<String, String>,
+    id: &str,
+    name: &str,
+    input: Option<&Value>,
+) -> Option<EngineEvent> {
+    if let Some(original) = names.get(id) {
+        return input
+            .filter(|v| !v.is_null())
+            .map(|args| tool_call_patch_with_id(original, Some(args), Some(id)));
+    }
+    names.insert(id.to_owned(), name.to_owned());
+    Some(tool_call_message_with_id(name, input, Some(id)))
+}
+
 /// Same as [`tool_call_message`], carrying the engine's id for the call.
 pub(crate) fn tool_call_message_with_id(
     name: impl Into<String>,
@@ -514,11 +532,26 @@ pub(crate) fn tool_result_patch_with_id(
         path: None,
         todos,
         args: None,
-        result: result.cloned(),
+        // An output-less receipt still closes the call. Omitting the field
+        // altogether would turn it into an argument patch on the wire.
+        result: Some(result.cloned().unwrap_or(Value::Null)),
         patch: true,
         tool_call_id: tool_call_identity(tool_call_id),
     }
 }
+
+#[test]
+fn swimlane_empty_tool_result_is_distinct_from_an_input_patch() {
+    let result = tool_result_patch_with_id("task", None, Some("worker"));
+    assert!(matches!(result, EngineEvent::Message {
+        patch: true, result: Some(Value::Null), ..
+    }));
+    let patch = tool_call_patch_with_id("task", None, Some("worker"));
+    assert!(matches!(patch, EngineEvent::Message {
+        patch: true, result: None, ..
+    }));
+}
+
 /// A call that ended without a timeline result (see [`EngineEvent::ToolSettled`]).
 pub(crate) fn tool_settled(name: impl Into<String>, tool_call_id: Option<&str>) -> EngineEvent {
     EngineEvent::ToolSettled {

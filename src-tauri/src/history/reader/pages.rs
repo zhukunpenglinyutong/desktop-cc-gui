@@ -361,7 +361,7 @@ fn is_subagent_history_tool(message: &Message) -> bool {
         return true;
     }
     let first = head.split(|c: char| c.is_whitespace() || c == '/' || c == '\\').next().unwrap_or_default().replace('-', "_");
-    matches!(first.as_str(), "task" | "agent" | "spawn" | "spawn_agent" | "spawn_subagent"
+    matches!(first.as_str(), "task" | "agent" | "agentswarm" | "spawn" | "spawnagent" | "spawn_agent" | "spawn_subagent"
         | "workflow" | "run_workflow" | "pipeline" | "dispatch" | "dispatch_agent" | "delegate" | "todo")
         || ["spawn agent", "agent swarm", "agent_swarm", "workflow", "subagent", "todo"].iter().any(|name| head.contains(name))
 }
@@ -437,7 +437,7 @@ pub(super) fn summary_result(result: &serde_json::Value) -> serde_json::Value {
         }
     }
     let mut remaining = OUTPUT_PREVIEW_BYTES;
-    for key in ["aggregatedOutput", "stdout", "stderr", "output"] {
+    for key in ["aggregatedOutput", "stdout", "stderr", "output", "text"] {
         let text = result.get(key).and_then(Value::as_str).or_else(|| {
             if key == "aggregatedOutput" { result.as_str() } else { None }
         });
@@ -514,7 +514,7 @@ fn trim_previews(rows: &mut [Message], mut bytes: usize, budget: usize) -> usize
         };
         let before = json_bytes(result);
         let mut removed = false;
-        for key in ["aggregatedOutput", "stdout", "stderr", "output"] {
+        for key in ["aggregatedOutput", "stdout", "stderr", "output", "text"] {
             removed |= result.remove(key).is_some();
         }
         if !removed { continue; }

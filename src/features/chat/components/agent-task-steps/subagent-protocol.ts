@@ -19,14 +19,12 @@ export function isSubagentToolLabel(text: string): boolean {
   if (SHELLS.test(executable) || RIPGREP.test(executable) || COMMAND_TOOLS.test(executable.replace(/-/g, "_"))) return false;
   const first = head.split(/[\s/\\]+/)[0].replace(/-/g, "_");
   if (first === "task" || first === "agent" || first === "subagent") return true;
-  if (first === "spawn" || first === "spawn_agent" || first === "spawn_subagent") return true;
-  if (first === "workflow" || first === "run_workflow" || first === "pipeline") return true;
+  if (first === "spawn" || first === "spawn_agent" || first === "spawn_subagent" || first === "spawnagent") return true;
+  if (first === "workflow" || first === "run_workflow" || first === "runworkflow" || first === "pipeline") return true;
   if (first === "dispatch" || first === "dispatch_agent" || first === "delegate") return true;
   if (/^subagent\s*\d+/.test(head)) return true;
-  if (head.includes("spawn agent") || head.includes("spawn subagent")) return true;
-  if (head.includes("agent swarm") || head.includes("agent_swarm")) return true;
-  if (head.includes("workflow") || head.includes("subagent")) return true;
-  return false;
+  // Match the tool name, never a filename or search term in its title.
+  return /^(?:agent_?swarm|(?:run|spawn|dispatch|delegate)_?subagent)$/.test(first);
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
@@ -233,6 +231,7 @@ export function agentState(status: unknown): AgentTaskStepState | undefined {
     case "aborted":
     case "canceled":
     case "cancelled":
+    case "interrupted":
     case "killed":
     case "stopped":
       return "stopped";
@@ -452,7 +451,8 @@ function outputTaskState(
 export function taskReceipt(row: Message, stop: boolean, command?: string) {
   if (row.result == null) return;
   const result = recordOf(row.result);
-  if (stop && (resultIndicatesFailure(row.result, command) || result.subtype === "error" || result.success === false)) return;
+  if (stop && (resultIndicatesFailure(row.result, command) || result.subtype === "error" ||
+      /^(?:aborted|cancelled|canceled|interrupted|killed)$/i.test(argText(result.status) ?? ""))) return;
   const task = result.task && typeof result.task === "object" ? recordOf(result.task) : undefined;
   const logs = stop ? {} : commandOutput(row.result);
   const nested = !stop && task ? commandOutput(task) : undefined;

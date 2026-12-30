@@ -1,7 +1,7 @@
 import type { Message } from "@/lib/ipc";
 import { isBackgroundCommandTool } from "./background-tasks";
 import { argText, factsOf, isEditToolLabel, parseTimestampMs, runRowsOf } from "./history";
-import { agentState, claudeTaskReports, dispatchRefsByIndex, isSubagentToolLabel } from "./subagent-protocol";
+import { agentState, claudeTaskReports, isSubagentToolLabel } from "./subagent-protocol";
 import {
   codexCommand,
   codexCommandState,
@@ -50,7 +50,7 @@ function classifyMainTool(message: Message): MainTool {
   // put the MCP namespace directly in the tool label.
   const name = (argText(args.tool) ?? title).split(/__|[/:]/).at(-1)!.toLowerCase().replace(/-/g, "_");
   if (isEditToolLabel(name)) return { kind: "edit", label: "editCode", detail };
-  if (/^(?:read|view|ls|read_file|read_text_file|read_multiple_files|view_file|list_dir|list_directory)$/.test(name)) {
+  if (/^(?:read|view|ls|read_?file|read_text_file|read_multiple_files|view_file|list_dir|list_directory)$/.test(name)) {
     return { kind: "read", label: "readFiles", detail };
   }
   if (/(?:^|_)(?:grep|search|glob|find_by_name)(?:$|_)/.test(name)) {
@@ -97,6 +97,7 @@ function defaultStepState(
 ): MainFlowStepState {
   const result = row.result && typeof row.result === "object" ? row.result as Record<string, unknown> : undefined;
   const reported = agentState(result?.status);
+  if (row.toolInterrupted && row.result === undefined) return "stopped";
   if (resultIndicatesFailure(row.result, command)) return "failed";
   if (reported === "paused" || reported === "stopped") return reported;
   if (nativeState && nativeState !== "active") return nativeState;
@@ -105,7 +106,7 @@ function defaultStepState(
     return streaming ? "active" : "stopped";
   }
   const complete = !streaming || dispatch ||
-    (reported !== "active" && (row.result != null || (!row.toolCallId && followed)));
+    (reported !== "active" && (row.result !== undefined || (!row.toolCallId && followed)));
   return complete ? "complete" : "active";
 }
 
@@ -122,8 +123,7 @@ export function deriveMainFlowSteps(
     if (backgroundSeqs?.has(row.seq) || (facts.backgroundCommand ??= isBackgroundCommandTool(row)) ||
         (facts.controlTool ??= isTodoOrControlTool(row))) continue;
 
-    const dispatch = isSubagentToolLabel(row.text) ||
-      (facts.refs ??= dispatchRefsByIndex(row.args)).some((ref) => ref !== undefined);
+    const dispatch = isSubagentToolLabel(row.text);
     const codex = !dispatch && engine === "codex" ? codexCommand(row) : undefined;
     if (codex && persistentCommand(codex)) continue;
     // Only cache engine-independent facts. A raw legacy title needs a

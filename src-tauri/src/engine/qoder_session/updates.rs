@@ -18,9 +18,15 @@ pub(crate) enum QoderSessionUpdate {
         tool_name: String,
         input: Option<Value>,
     },
+    ToolInput {
+        tool_id: String,
+        input: Value,
+    },
     ToolCompleted {
         tool_id: String,
         tool_name: Option<String>,
+        snapshot: bool,
+        input: Option<Value>,
         output: Option<Value>,
         error: Option<String>,
         failed: bool,
@@ -136,15 +142,21 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
             // Only a full call provides a default name. A receipt without a
             // name must resolve against the original call in dispatch_update.
             let tool_name = extract_tool_name(update);
+            let input = update.get("rawInput").or_else(|| update.get("input"));
             if snapshot && matches!(status, "pending" | "in_progress") {
                 return QoderSessionUpdate::ToolStarted {
                     tool_id,
                     tool_name: tool_name.unwrap_or_else(|| "tool".to_string()),
-                    input: update
-                        .get("rawInput")
-                        .or_else(|| update.get("input"))
-                        .cloned(),
+                    input: input.cloned(),
                 };
+            }
+            if !snapshot && matches!(status, "pending" | "in_progress") {
+                if let Some(input) = input.filter(|v| !v.is_null()) {
+                    return QoderSessionUpdate::ToolInput {
+                        tool_id,
+                        input: input.clone(),
+                    };
+                }
             }
             // Replay may compress a start and its receipt into one snapshot.
             if !matches!(status, "completed" | "failed") {
@@ -162,6 +174,8 @@ pub(crate) fn map_session_update(update: &Value) -> QoderSessionUpdate {
             QoderSessionUpdate::ToolCompleted {
                 tool_id,
                 tool_name: tool_name.or_else(|| snapshot.then(|| "tool".to_owned())),
+                snapshot,
+                input: input.cloned(),
                 output,
                 error,
                 failed,
@@ -289,23 +303,46 @@ pub(crate) fn dispatch_update(
             tool_name,
             input,
         } => {
-            tool_names.insert(tool_id.clone(), tool_name.clone());
-            core.dispatch_event(
-                state,
-                crate::engine::tool_call_message_with_id(tool_name, input.as_ref(), Some(&tool_id)),
-            );
+            if let Some(event) = crate::engine::events::tool_snapshot(
+                tool_names,
+                &tool_id,
+                &tool_name,
+                input.as_ref(),
+            ) {
+                core.dispatch_event(state, event);
+            }
+        }
+        QoderSessionUpdate::ToolInput { tool_id, input } => {
+            if let Some(name) = tool_names.get(&tool_id) {
+                core.dispatch_event(
+                    state,
+                    crate::engine::tool_call_patch_with_id(name, Some(&input), Some(&tool_id)),
+                );
+            }
         }
         QoderSessionUpdate::ToolCompleted {
             tool_id,
             tool_name,
+            snapshot,
+            input,
             output,
             error,
             failed,
         } => {
-            let name = tool_names
-                .remove(&tool_id)
-                .or(tool_name)
-                .unwrap_or_else(|| "tool".to_string());
+            // A full terminal snapshot may be the only event for this call.
+            // A bare update cannot open a row or patch a previous turn's id.
+            if !snapshot && !tool_names.contains_key(&tool_id) {
+                return;
+            }
+            if let Some(event) = crate::engine::events::tool_snapshot(
+                tool_names,
+                &tool_id,
+                tool_name.as_deref().unwrap_or("tool"),
+                input.as_ref(),
+            ) {
+                core.dispatch_event(state, event);
+            }
+            let name = &tool_names[&tool_id];
             let result = tool_completed_result(output, error, failed);
             core.dispatch_event(
                 state,

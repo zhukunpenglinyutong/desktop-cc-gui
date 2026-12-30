@@ -1,6 +1,6 @@
 import type { Message } from "@/lib/ipc";
 import { deriveBackgroundTasks } from "./background-tasks";
-import { joinedRunHistory, runRowsOf } from "./history";
+import { awaitingObservedOutput, joinedRunHistory, runRowsOf } from "./history";
 import { deriveMainFlowSteps } from "./main-flow";
 import { shortTaskTitle } from "./shell-commands";
 import { claudeTaskReports, nativeTaskBinding } from "./subagent-protocol";
@@ -65,17 +65,19 @@ export function deriveSessionRunGraph(
   subagentHistory: Message[],
   streaming: boolean,
   engine: string,
+  observedTurn?: number,
 ): SessionRunGraph {
   let byHistory = graphs.get(messages);
   if (!byHistory) graphs.set(messages, byHistory = new WeakMap());
   let byRun = byHistory.get(subagentHistory);
   if (!byRun) byHistory.set(subagentHistory, byRun = new Map());
-  const runKey = engine + (streaming ? ":streaming" : ":settled");
+  const starting = streaming && awaitingObservedOutput(messages, observedTurn);
+  const runKey = engine + (starting ? ":starting" : streaming ? ":streaming" : ":settled");
   const cached = byRun.get(runKey);
   if (cached) return cached;
 
   const allHistory = joinedRunHistory(messages, subagentHistory);
-  let subagents = deriveAgentTaskSteps(allHistory, streaming, engine);
+  let subagents = deriveAgentTaskSteps(allHistory, streaming && !starting, engine);
   if (engine === "claude" && subagents.length) {
     const reports = claudeTaskReports(allHistory);
     const calls = new Map(runRowsOf(allHistory).tools.map(({ row }) => [row.seq, row.toolCallId]));
@@ -97,8 +99,8 @@ export function deriveSessionRunGraph(
       };
     });
   }
-  const backgroundTasks = deriveBackgroundTasks(allHistory, streaming, engine);
-  const mainSteps = deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)), engine);
+  const backgroundTasks = deriveBackgroundTasks(allHistory, streaming && !starting, engine);
+  const mainSteps = starting ? [] : deriveMainFlowSteps(messages, streaming, new Set(backgroundTasks.map((task) => task.seq)), engine);
   const phases = groupMainPhases(mainSteps);
   const persistentTasks = backgroundTasks.filter((task) => task.isPersistent && task.state === "active");
 

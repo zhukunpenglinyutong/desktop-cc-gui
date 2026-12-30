@@ -3,6 +3,20 @@ use super::*;
 use base64::Engine as _;
 
 #[test]
+fn swimlane_keeps_compact_dispatch_names_and_bounded_text_receipts() {
+    for label in ["AgentSwarm", "spawnAgent", "spawn_subagent"] {
+        let mut row = plain(1, "tool");
+        row.text = label.into();
+        row.result = Some(json!({ "text": "中".repeat(OUTPUT_PREVIEW_BYTES) }));
+        let history = subagent_history(&[row]);
+        assert_eq!(history.len(), 1, "{label}");
+        let result = history[0].result.as_ref().unwrap();
+        assert_eq!(result["text"], "中".repeat(OUTPUT_PREVIEW_BYTES / 3));
+        assert_eq!(result["outputTruncated"], true);
+    }
+}
+
+#[test]
 fn session_page_restores_subagents_older_than_the_visible_page() {
     let scratch = Scratch::new();
     let path = scratch.0.join("session.jsonl");

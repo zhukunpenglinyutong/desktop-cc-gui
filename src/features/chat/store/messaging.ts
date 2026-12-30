@@ -9,6 +9,7 @@ import {
   applyPendingStream,
   cancelPendingQuestions,
   drainPending,
+  interruptOpenTools,
   cancelRefreshCheck,
   stoppingRuns,
   patchSession,
@@ -285,7 +286,7 @@ export function createMessagingActions(
           ...s.bySession,
           [key]: {
             ...cur,
-            messages: cancelPendingQuestions(messages),
+            messages: cancelPendingQuestions(interruptOpenTools(messages, cur.observedTurn)),
             streaming: false,
             interrupted: true,
             queuePaused: true,
