@@ -102,6 +102,7 @@
 - **Windows 终端选择** 优先使用用户显式配置且可以启动的 shell。自动选择时按顺序尝试可信绝对路径下的 PowerShell 7（`pwsh.exe`）、Windows PowerShell 5.1（`powershell.exe`）和系统 `cmd.exe`。无法启动时显示终端设置指引。Web 访问端与桌面端都按具体页签的实际 shell 处理命令，不能根据浏览器系统或启动前的候选路径猜测。
 - **Windows CLI 查找与输入** 后端优先采用有效的显式程序路径，Codex 还会检查配置的 home 和安装目录。新终端优先加入同名程序的配置目录，改名的程序须用绝对路径调用。常规查找按用户 PATH、系统 PATH、已知安装目录、继承的 PATH 排序。已安装的官方原生程序优先于对应的旧脚本入口。cmd 和 Git Bash 遇到 `.ps1` 登录入口时用可信 PowerShell 绝对路径运行。排队输入和登录失败清理都只作用于原 PTY，替换实例后丢弃旧输入。
 - **多引擎路径冲突**　新终端按命令兼顾各引擎选定的程序，避免一个目录中的旧版 CLI 覆盖另一引擎的选择。若目录优先级互相矛盾，停止打开终端，提示到「设置 → CLI 管理」检查路径后重新打开。版本探测、npm 查询和安装与启动使用一致的搜索路径，包括脚本所需的解释器。
+- **Windows 脚本入口**　PowerShell 优先查找 `.ps1`，Git Bash 优先查找无扩展名的脚本。仅当 npm 包清单和脚本实际调用的文件都能证明它们属于同一安装时，允许这些入口与所选 `.cmd` 互换。Git Bash 下登录和复制 npm 命令遇到批处理文件时，使用可信 PowerShell 绝对路径转交命令，保留带空格、单引号的路径和退出码。
 - **终端登录与退出**　Pi 和 CodeBuddy 只识别本次启动后原 PTY 中的程序界面。忽略 shell 原有输出、命令回显和颜色控制序列。识别 Pi 的版本及命令提示或 CodeBuddy 的输入界面及快捷键提示后，才单独提交 `/login`。Pi 的 `/logout` 同样等待就绪，由用户在 CLI 中选择账号。执行策略拒绝、缺少解释器、返回 shell、界面无法确认、等待超过 15 秒、写入失败或实例变化时停止后续输入。设置页提示失败，保留原页签中的诊断信息，不关闭或写入替换实例。OMP 的 `auth-broker` 操作只提交一次，不轮询登出状态。登录和退出使用后端解析的绝对路径，程序和参数分别引用。PowerShell 用 `&` 调用单引号包裹的程序，cmd、POSIX shell 和 fish 各按自身规则转义。拒绝控制字符。见 `terminalLogin.ts`、`piFamilyLogin.ts` 和 `codebuddyLogin.ts`。
 - **启动脚本** 点击运行时重启专用 PTY，在发起关闭前作废旧输入队列。旧写入失败的迟到回执不得触发重发。逐行将换行转为 Enter 使用的 CR，末尾只提交一次 CR。新脚本使用当前终端设置。旧记录保留 `legacyCmd` 用途，Windows 未指定 shell 时优先使用 cmd，编辑或新增其他脚本也保留原记录的用途。重启失败时不向旧进程写入，编辑框保留脚本并显示失败原因。实现见 `src/features/launch-script/run.ts`，回归见 `LaunchScriptActions.test.tsx`。
 
@@ -133,6 +134,7 @@
 - **电脑操控与外网访问设置只在桌面端可用**：Web 访问端输入 `/ccgui-cua`（带不带内容都一样）在会话错误条显示 `chat.cuaDesktopOnly`，不当普通消息发出；后端 dispatch 也强制关闭电脑操控。Web 端的外网访问面板只显示 `settings.webWanDesktopOnly`：中继启停、无人值守、部署与设备批准都会被后端以 `desktop-only:` 拒绝，远端调 `update_app_settings` 时远程访问与统计相关字段保留桌面端现值；设备撤销仍可在 Web 端操作（只会收紧访问）。Web 端令牌从地址栏读到后移入当前标签页的 sessionStorage 并用 `history.replaceState` 清掉。
 - **CLI 更新确认与手动安装** 确认前显示渠道、平台、命令，以及计划中提供的程序路径和目标版本。计划标明 `willStopIdle` 时，明确提示将停止 CC GUI 启动的空闲 OpenCode 服务。Windows 在安装前停止，安装失败时尝试恢复。macOS 和 Linux 在验证成功后才停止旧服务，失败时保留原连接。启动、生成和等待用户回答期间提示稍后重试。重试重新获取计划，路径或计划变化后必须重新确认。只有能确认 npm 包归属和安装位置时才允许按原位置更新。原生 OMP 或安装来源不明且无法原地更新时，保留「手动更新」入口，提示使用原安装渠道。手动安装提示用户按官方文档安装后刷新版本，计划提供手动命令时原样展示。手动方案不提供自动执行按钮。桌面端自带的 Codex 由桌面端更新。
 - **安装目录与服务切换** npm 预览使用按 shell 转义的复制命令。安装目录无效时阻止执行并提示检查 `npm prefix -g`。OMP 更新前说明旧服务会等进行中的对话结束再退出。OpenCode 已验证更新但旧服务退出未确认时，提示重启 CC GUI，不再提供重复安装按钮。未收到安装请求的专用页签在 7 分钟后释放 PTY。
+- **CLI 版本显示与安装来源**　版本探测只接受成功退出的单行结果，去除颜色控制序列。仅在标准输出为空时接受可核对引擎的标准错误版本行。页头只给数字开头的版本补 `v`，保留 CLI 自带的名称和版本前缀。Windows 首次安装前若发现同名启动文件，停止执行并要求重新确认。链接到其他包管理器的依赖不通过 npm 原地覆盖。MiniMax、Qoder（含国内版）、Grok、CodeBuddy、Antigravity 仅检测本地版本。
 - **可见安装终端** npm 的输出在对话框内实时显示。官方安装脚本经确认后在当前工作区的专用终端页签运行，允许前往终端查看输出。没有活动工作区时提示先打开工作区，启动失败时引导检查终端设置或手动安装。Windows 安装程序按可信绝对路径选择 PowerShell 7 或 Windows PowerShell 5.1，不从工作区按裸名查找，不使用 `-ExecutionPolicy Bypass`。仅在需要的安装进程内启用 TLS 1.2，保留既有协议，不改变用户交互终端或系统的 TLS 设置。
 - **安装结果反馈** 打开页签、开始执行和验证成功分别显示。以实际进程结果和重新探测的程序路径、版本判断是否成功，不根据终端中打印的文本判定成功。取消、终端提前退出、超时、执行失败和验证失败要分别提示。安装期间不发起重复探测，每次尝试结束后重新检测路径和版本，刷新结果不能抹掉安装失败原因。OpenCode 恢复也失败时，在原错误下一行保留恢复失败说明。回归见 `CliUpdateDialog.test.tsx`、`CliHeaderActions.test.tsx`。
 - **DSH 只在明确可用时自动启动，从不结束别人的进程**：自动启动需要开关开启、CLI 管理里 dsh 已启用、dsh 已安装，任一不满足就完全不探测端口。端口被其他程序占用（含返回 401）时只提示「端口 X 已被其他程序占用」，不结束任何进程；「停止」只结束 CC GUI 自己启动的 `dsh web`。
@@ -543,7 +545,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | 文件树刷新 | `src/features/files/FileTreeRow.tsx` | `useRunningFeedback(filesStore.refreshing)` | 入口在工作区根行（合成根节点），随该行悬停出现（同该行「添加到聊天」加号）；刷新可能由别处触发，故走状态驱动 |
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error`。一次刷新同时重读索引与 `featured.json`（精选是软依赖：拉不到只清空轮播，不写 `error`） |
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
-| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx`、`CliEngineSettingsCard.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载、手动刷新、桌面端保存或清空 CLI 路径及 Codex 配置目录、安装尝试结束时共用页头反馈。手动刷新重查搜索目录，Codex 同步引擎列表。旧探测结果不得覆盖新路径 |
+| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx`、`CliEngineSettingsCard.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载、手动刷新、桌面端保存或清空 CLI 路径及 Codex 配置目录、安装尝试结束时共用页头反馈。各引擎手动刷新及安装尝试结束后重查搜索目录并同步引擎列表。旧探测结果不得覆盖新路径 |
 | 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈 |
 | 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | — |
 | 浏览器刷新 | `src/features/browser/BrowserPane.tsx` | `useActionFeedback` | webview 无加载完成事件，对号 = 指令已下发 |

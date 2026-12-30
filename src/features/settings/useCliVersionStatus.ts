@@ -94,8 +94,9 @@ export function refreshCodexPath() {
 
 /** Reconcile the engine picker after a manual rescan or any install attempt. */
 async function recheck(engine: EngineId) {
+  if (entries.get(engine)?.updating) return;
   await refreshCliPath(engine);
-  if (engine === "codex") notifyCliConfigChanged();
+  if (!entries.get(engine)?.updating) notifyCliConfigChanged();
 }
 
 /** Both npm and visible installers finish through the backend. Keep their

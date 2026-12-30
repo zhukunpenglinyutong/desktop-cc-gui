@@ -185,6 +185,8 @@ pub async fn terminal_host_info(
                 Path::new(bin)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
+                    || (resolve::is_windows_batch(bin)
+                        && resolve::is_windows_posix_shell(Path::new(&host.shell_path)))
             }) {
                 host.auth_interpreter = Some(
                     resolve::preferred_windows_powershell()?

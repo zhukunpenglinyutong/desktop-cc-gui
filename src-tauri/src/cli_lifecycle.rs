@@ -33,9 +33,8 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(420);
 /// Bytes of installer output quoted back in a failure error.
 const ERROR_TAIL_CAP: usize = 2048;
 
-/// npm-distributed engines → registry package. Grok / agy ship via their own
-/// installer scripts (no npm distribution), so they get a local-version probe
-/// only — no latest probe and no install/update action.
+/// Allowlisted npm channels. Other engines support local probes only,
+/// irrespective of how the user obtained the executable.
 fn npm_package(engine: &str) -> Option<&'static str> {
     match engine {
         "claude" => Some("@anthropic-ai/claude-code"),
@@ -179,7 +178,8 @@ fn npm_prefix(engine: &str, selected: &Path) -> Option<PathBuf> {
     let is_shim = selected
         .extension()
         .is_some_and(|ext| ["cmd", "ps1"].iter().any(|s| ext.eq_ignore_ascii_case(*s)));
-    let (prefix, modules) = if is_shim {
+    let posix_shim = cfg!(windows) && selected.file_name()?.eq_ignore_ascii_case(engine);
+    let (prefix, modules) = if is_shim || posix_shim {
         if !selected.file_stem()?.eq_ignore_ascii_case(engine) {
             return None;
         }
@@ -202,29 +202,52 @@ fn npm_prefix(engine: &str, selected: &Path) -> Option<PathBuf> {
         }
     };
     let root = modules.join(package);
+    // A linked dependency (e.g. a pnpm store entry or npm link) isn't a
+    // package npm may replace in place. Permit symlinks in the prefix itself.
+    let package_root = dunce::canonicalize(&root).ok()?;
+    if !same_path(
+        &package_root,
+        &dunce::canonicalize(&modules).ok()?.join(package),
+    ) {
+        return None;
+    }
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("package.json")).ok()?).ok()?;
     if manifest["name"].as_str()? != package {
         return None;
     }
     let bin = &manifest["bin"];
+    // A string-valued bin implicitly names the unscoped package, which
+    // may differ from the CLI (e.g. opencode-ai vs opencode).
     let relative = bin[engine]
         .as_str()
-        .or_else(|| bin.as_str())?
+        .or_else(|| {
+            bin.as_str()
+                .filter(|_| package.rsplit('/').next() == Some(engine))
+        })?
         .trim_start_matches("./");
     let entry = root.join(relative);
     let resolved = dunce::canonicalize(&entry).ok()?;
-    if !resolved.is_file() || !resolved.starts_with(dunce::canonicalize(&root).ok()?) {
+    if !resolved.is_file() || !resolved.starts_with(package_root) {
         return None;
     }
-    if is_shim {
+    if is_shim || posix_shim {
         let shim = std::fs::read_to_string(selected).ok()?.replace('\\', "/");
         let target = format!("node_modules/{package}/{relative}");
         // A comment, echo or unrelated string literal is not a dispatch.
         // Match the actual cmd-shim launcher and forwarding of the CLI args.
         let dispatches = shim.lines().any(|line| {
             let line = line.trim();
-            if selected
+            if posix_shim {
+                let Some((launcher, rest)) = line.split_once(&format!("\"$basedir/{target}\""))
+                else {
+                    return false;
+                };
+                matches!(
+                    launcher.trim(),
+                    "exec" | "exec node" | "exec \"$basedir/node\""
+                ) && rest.trim() == "\"$@\""
+            } else if selected
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
             {
@@ -268,7 +291,7 @@ fn npm_prefix(engine: &str, selected: &Path) -> Option<PathBuf> {
     Some(prefix.to_owned())
 }
 
-/// Windows npm emits distinct .cmd and .ps1 launchers for the same package.
+/// Windows npm emits distinct cmd, PowerShell and POSIX launchers.
 pub(crate) fn same_npm_installation(engine: &str, first: &Path, second: &Path) -> bool {
     matches!((npm_prefix(engine, first), npm_prefix(engine, second)),
         (Some(a), Some(b)) if same_path(&a, &b))
@@ -355,8 +378,22 @@ fn single_line(text: &str) -> Option<&str> {
     (!line.is_empty() && !line.contains(['\r', '\n'])).then_some(line)
 }
 
+/// Remove only SGR styling. Cursor movement, unfinished escapes, and
+/// multiple values must never turn into an authoritative version.
+fn version_line(text: &str) -> Option<String> {
+    static SGR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\x1b\[[0-9;:]*m").expect("static SGR pattern")
+    });
+    let plain = SGR.replace_all(single_line(text)?, "");
+    let line = plain.trim_matches([' ', '\t']);
+    (!line.is_empty()
+        && !line.chars().any(char::is_control)
+        && !line.contains(['\u{2028}', '\u{2029}']))
+    .then(|| line.to_owned())
+}
+
 /// A launched CLI with ambiguous output still counts as installed.
-pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
+pub(crate) async fn probe_local_version(engine: &str, bin: &str) -> CliProbe {
     let Ok(mut command) = cli_command(bin).await else {
         return CliProbe {
             installed: false,
@@ -377,13 +414,27 @@ pub(crate) async fn probe_local_version(bin: &str) -> CliProbe {
             };
         }
     };
-    let version = single_line(&output.stdout).map(str::to_owned);
-    let failed =
-        output.timed_out || !output.status.is_some_and(|s| s.success()) || version.is_none();
+    // A nonzero exit can still print a plausible version. Discard it at
+    // the source so even direct consumers (the DSH host card) see no value.
+    let version = if output.timed_out || !output.status.is_some_and(|s| s.success()) {
+        None
+    } else {
+        // Keep display-only CLIs' own stdout format. A stderr-only version
+        // must be unambiguous even when no update channel is available.
+        let stderr_only = output.stdout.is_empty();
+        let text = if stderr_only {
+            &output.stderr
+        } else {
+            &output.stdout
+        };
+        version_line(text).filter(|line| {
+            (!stderr_only && npm_package(engine).is_none()) || parse_version(engine, line).is_some()
+        })
+    };
     CliProbe {
         installed: true,
+        error: version.is_none().then_some("versionFailed"),
         version,
-        error: failed.then_some("versionFailed"),
     }
 }
 
@@ -403,7 +454,11 @@ async fn npm_value(npm: &str, args: &[&str]) -> Option<String> {
     if output.timed_out || !output.status.is_some_and(|s| s.success()) {
         return None;
     }
-    single_line(&output.stdout).map(str::to_owned)
+    if args.first() == Some(&"view") {
+        version_line(&output.stdout)
+    } else {
+        single_line(&output.stdout).map(str::to_owned)
+    }
 }
 
 // These are the official native installers' latest release channels. Read
@@ -566,7 +621,7 @@ async fn status_for_selection<F: Future<Output = Option<Vec<u8>>>>(
     let (local, latest) = tokio::join!(
         async {
             match &selected.path {
-                Some(path) => probe_local_version(path).await,
+                Some(path) => probe_local_version(&engine, path).await,
                 None => CliProbe {
                     installed: false,
                     version: None,
@@ -576,16 +631,8 @@ async fn status_for_selection<F: Future<Output = Option<Vec<u8>>>>(
         },
         latest_version(&engine, &selected, read)
     );
-    let mut probe_error = local.error;
-    if selected.source.kind().is_some()
-        && local
-            .version
-            .as_deref()
-            .is_some_and(|s| parse_version(&engine, s).is_none())
-    {
-        probe_error = Some("versionFailed");
-    }
-    let local_version = local.version.filter(|_| probe_error.is_none());
+    let probe_error = local.error;
+    let local_version = local.version;
     let update_available = match (
         local_version
             .as_deref()
@@ -798,24 +845,32 @@ impl CliUpdatePlan {
         let Some(path) = &self.expected.selected_path else {
             // The resolver may still miss a newly created, non-launchable
             // entry. Never overwrite it on a first-install confirmation.
-            let entry = match &self.destination {
-                Source::Native(entry) => entry.clone(),
+            let entries = match &self.destination {
+                Source::Native(entry) => vec![entry.clone()],
                 Source::Npm(Some(prefix)) => {
+                    let name = crate::engine::cli_binary_name(&self.engine);
                     if cfg!(windows) {
-                        prefix.join(format!("{}.cmd", self.engine))
+                        // npm writes three launchers. Other executable
+                        // variants can also shadow them in cmd or PowerShell.
+                        ["", ".cmd", ".ps1", ".exe", ".bat", ".com"]
+                            .map(|suffix| prefix.join(format!("{name}{suffix}")))
+                            .to_vec()
                     } else {
-                        prefix.join("bin").join(&self.engine)
+                        vec![prefix.join("bin").join(name)]
                     }
                 }
                 _ => return Err(CHANGED.into()),
             };
-            return match tokio::fs::symlink_metadata(entry).await {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(_) => Err(VERIFY_FAILED.into()),
-                Ok(_) => Err(CHANGED.into()),
-            };
+            for entry in entries {
+                match tokio::fs::symlink_metadata(entry).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(VERIFY_FAILED.into()),
+                    Ok(_) => return Err(CHANGED.into()),
+                }
+            }
+            return Ok(());
         };
-        let probe = probe_local_version(path).await;
+        let probe = probe_local_version(&self.engine, path).await;
         let (_, order) =
             compare_probe(&self.engine, probe, self.expected.target_version.as_deref())?;
         if !order.is_lt() {
@@ -856,7 +911,7 @@ impl CliUpdatePlan {
             .map_err(|_| VERIFY_FAILED)?;
         self.verify_identity(&fresh)?;
         let executable_path = fresh.path.ok_or(PATH_MISMATCH)?;
-        let probe = probe_local_version(&executable_path).await;
+        let probe = probe_local_version(&self.engine, &executable_path).await;
         let version = verify_version(&self.engine, probe, self.expected.target_version.as_deref())?;
         Ok(UpdateResult {
             ok: true,
@@ -1053,7 +1108,24 @@ fn manual_invocation(argv: &[String], shell: ShellKind) -> Result<String, String
     #[cfg(windows)]
     let wrapped;
     #[cfg(windows)]
-    let argv = if shell != ShellKind::PowerShell
+    let argv = if matches!(shell, ShellKind::Posix | ShellKind::Fish)
+        && argv
+            .first()
+            .is_some_and(|bin| resolve::is_windows_batch(bin))
+    {
+        // MSYS drops the outer quotes when dispatching spaced batch paths.
+        // Pass a single literal PowerShell command, including its exit code.
+        let invocation = manual_invocation(argv, ShellKind::PowerShell)?;
+        wrapped = vec![
+            resolve::preferred_windows_powershell()?
+                .to_string_lossy()
+                .into_owned(),
+            "-NoProfile".into(),
+            "-Command".into(),
+            format!("{invocation}; exit $LASTEXITCODE"),
+        ];
+        &wrapped[..]
+    } else if shell != ShellKind::PowerShell
         && argv
             .first()
             .is_some_and(|bin| bin.to_ascii_lowercase().ends_with(".ps1"))
@@ -1172,7 +1244,7 @@ fn parse_version(engine: &str, text: &str) -> Option<Version> {
         // Strip only known banners and normalize the local major.minor
         // shorthand. Leave all numeric and identifier validation to SemVer.
         regex::Regex::new(concat!(
-            r"(?i)^(?:(codex(?:-cli)?|claude(?: code)?|kimi(?: code)?|pi|omp|dsh|opencode)",
+            r"(?i)^(?:([a-z][a-z-]*(?: [a-z]+)*?)",
             r"(?: version)?[ /:]+)?v?([0-9]+\.[0-9]+)(\.[0-9]+)?",
             r"([-+][a-z0-9.+-]+)?(?: +\(([^()\r\n]+)\))?$"
         ))
@@ -1181,10 +1253,20 @@ fn parse_version(engine: &str, text: &str) -> Option<Version> {
     let v = VERSION.captures(text)?;
     for label in [v.get(1), v.get(5)].into_iter().flatten() {
         let name = label.as_str().to_ascii_lowercase();
-        if name != engine
+        if name != crate::engine::cli_binary_name(engine)
             && !matches!(
                 (engine, name.as_str()),
-                ("codex", "codex-cli") | ("claude", "claude code") | ("kimi", "kimi code")
+                ("codex", "codex-cli")
+                    | ("claude", "claude code")
+                    | (
+                        "kimi",
+                        "kimi code" | "kimi code cli" | "kimi cli" | "kimi-cli"
+                    )
+                    | ("codebuddy", "codebuddy code")
+                    | ("minimax", "minimax code")
+                    | ("agy", "antigravity cli")
+                    | ("grok", "grok cli")
+                    | ("qoder" | "qoder-cn", "qoder cli")
             )
         {
             return None;

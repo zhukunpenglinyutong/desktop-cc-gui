@@ -119,7 +119,9 @@ function VersionStatusLabel({
   return (
     <>
       <VersionStatusIcon status={status} />
-      {t("settings.cliVersionLabel", { version: status.localVersion })}
+      {/^\d/.test(status.localVersion)
+        ? t("settings.cliVersionLabel", { version: status.localVersion })
+        : status.localVersion}
     </>
   );
 }

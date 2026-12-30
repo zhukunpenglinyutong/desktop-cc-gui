@@ -116,6 +116,20 @@ describe("buildShellInvocation", () => {
     expect(() => buildShellInvocation(exe, [], WINDOWS_HOST)).toThrow();
   });
 
+  it.each(["bash.exe", "zsh.exe", "fish.exe"])("routes batch launchers through a trusted interpreter in %s", (shellPath) => {
+    const host = { ...WINDOWS_HOST, shellPath, authInterpreter: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" };
+    for (const [name, args] of [
+      ["pi.cmd", []], ["omp.bat", ["auth-broker", "login", "demo"]], ["codebuddy.cmd", []],
+    ] as const) {
+      const executable = "C:\\O'Neil Tools\\" + name;
+      const line = buildShellInvocation(executable, args, host);
+      expect(line).toMatch(/^'C:\/Program Files\/PowerShell\/7\/pwsh.exe' '-NoProfile' '-Command' /);
+      expect(line).toContain(name);
+      expect(line).toContain("$LASTEXITCODE");
+      expect(() => buildShellInvocation(executable, args, { ...host, authInterpreter: undefined })).toThrow();
+    }
+  });
+
   it("keeps POSIX shell metacharacters literal", () => {
     for (const value of ["/opt/$HOME;rm -rf /", "/opt/`whoami`", "/opt/a|b&c"]) {
       expect(buildShellInvocation(value, ["a b", "$x"], MAC_HOST)).toBe(`'${value}' 'a b' '$x'`);

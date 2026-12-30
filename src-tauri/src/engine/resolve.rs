@@ -251,12 +251,8 @@ fn resolve_npm_global_bin_dir_from_prefix(prefix: &str) -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        let normalized = if prefix_path.file_name() == Some(std::ffi::OsStr::new("bin")) {
-            prefix_path
-        } else {
-            prefix_path.join("bin")
-        };
-        Some(normalized)
+        // Even a prefix named "bin" gets its own bin/ subdirectory.
+        Some(prefix_path.join("bin"))
     }
 }
 
@@ -332,6 +328,11 @@ fn discover_npm_global_bin_dir(seed_paths: &[PathBuf]) -> Option<PathBuf> {
     NPM_PROBES.with(|count| count.set(count.get() + 1));
     let joined_paths = std::env::join_paths(seed_paths.iter()).ok()?;
     let home = dirs::home_dir()?;
+    #[cfg(windows)]
+    let npm_bin = seed_paths
+        .iter()
+        .find_map(|dir| ordinary_candidate(dir, "npm"))?;
+    #[cfg(not(windows))]
     let npm_bin = which::which_in("npm", Some(&joined_paths), &home).ok()?;
     let npm_bin = strip_verbatim(upgrade_executable_variant(npm_bin));
 
@@ -887,10 +888,24 @@ fn build_seed_search_paths(extra_paths: &[PathBuf]) -> Vec<PathBuf> {
 
 pub(crate) const CLI_PATH_CONFLICT: &str = "CLI_PATH_CONFLICT";
 
+#[cfg(windows)]
+pub(crate) fn is_windows_posix_shell(program: &Path) -> bool {
+    program.file_stem().is_some_and(|name| {
+        ["sh", "ash", "bash", "dash", "ksh", "zsh", "fish"]
+            .iter()
+            .any(|shell| name.eq_ignore_ascii_case(*shell))
+    })
+}
+
 /// External commands are searched directory first, then extension. PowerShell
 /// tries scripts before PATHEXT even when .PS1 is absent from that list.
 #[cfg(windows)]
 fn shell_extensions(program: &Path, pathext: Option<&OsStr>) -> Vec<String> {
+    if is_windows_posix_shell(program) {
+        // Git Bash resolves the extensionless shim before the native .exe.
+        // It does not consult PATHEXT for a bare command.
+        return vec![String::new(), ".exe".into()];
+    }
     let mut extensions = Vec::new();
     if program.file_name().is_some_and(|name| {
         name.eq_ignore_ascii_case("pwsh.exe") || name.eq_ignore_ascii_case("powershell.exe")
@@ -1064,7 +1079,23 @@ fn terminal_path_with_dirs(
         let actual = ordered
             .iter()
             .find_map(|dir| shell_candidate(dir, name, extensions));
-        if !actual.is_some_and(|bin| paths_equal(&bin, &selected)) {
+        // A script that can't be found by bare name in this shell is
+        // still usable via the login flow's absolute interpreter. A
+        // different winner, however, must prove it is the same package.
+        #[cfg(windows)]
+        if actual.is_none()
+            && (is_windows_batch(&selected.to_string_lossy())
+                || selected
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ps1")))
+        {
+            continue;
+        }
+        if !actual.is_some_and(|bin| {
+            paths_equal(&bin, &selected)
+                || (cfg!(windows)
+                    && crate::cli_lifecycle::same_npm_installation(name, &selected, &bin))
+        }) {
             return Err(CLI_PATH_CONFLICT.into());
         }
     }

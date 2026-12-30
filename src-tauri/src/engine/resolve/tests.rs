@@ -37,6 +37,50 @@ impl Drop for TerminalBins {
 }
 
 #[test]
+fn cross_cli_overrides_and_terminal_path_agree_for_every_binary() {
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let mut expected = Vec::new();
+    for id in crate::config::ENGINES {
+        let name = super::super::cli_binary_name(id);
+        let key = if id == "qoder-cn" {
+            "qoderCnBin".into()
+        } else {
+            format!("{id}Bin")
+        };
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        let selected = bins.write(id, &file, "2.0.0");
+        bins.write("old", &file, "1.0.0");
+        settings
+            .bin_overrides
+            .insert(key, serde_json::json!(selected));
+        let resolved = super::super::engine_bin(&settings, id);
+        assert!(paths_equal(Path::new(&resolved), &selected), "{id}");
+        expected.push((name, selected));
+    }
+    for shell in [
+        "powershell.exe",
+        "pwsh.exe",
+        "cmd.exe",
+        "bash.exe",
+        "zsh.exe",
+    ] {
+        #[cfg(windows)]
+        let extensions = shell_extensions(Path::new(shell), Some(OsStr::new(".EXE;.CMD")));
+        #[cfg(unix)]
+        let extensions = vec![];
+        let path =
+            terminal_path_with_dirs(&settings, vec![bins.0.join("old")], &extensions).unwrap();
+        for (name, selected) in &expected {
+            let actual = std::env::split_paths(&path)
+                .find_map(|dir| shell_candidate(&dir, name, &extensions))
+                .unwrap();
+            assert!(paths_equal(&actual, selected), "{shell} / {name}");
+        }
+    }
+}
+
+#[test]
 fn per_command_override_beats_earlier_sibling() {
     let bins = TerminalBins::new();
     let claude = bins.write("A", "claude", "1.0");
@@ -504,10 +548,77 @@ fn npm_probe_windows_sweeps_descendant_after_parent_exit() {
 fn npm_prefix_resolution_uses_bin_on_unix() {
     #[cfg(not(windows))]
     {
-        let resolved =
-            resolve_npm_global_bin_dir_from_prefix("/Users/demo/.npm-global").unwrap();
+        let resolved = resolve_npm_global_bin_dir_from_prefix("/Users/demo/.npm-global").unwrap();
         assert_eq!(resolved, PathBuf::from("/Users/demo/.npm-global/bin"));
+        assert_eq!(
+            resolve_npm_global_bin_dir_from_prefix("/Users/demo/bin").unwrap(),
+            PathBuf::from("/Users/demo/bin/bin")
+        );
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn cross_cli_shells_accept_only_verified_npm_siblings() {
+    let bins = TerminalBins::new();
+    let mut settings = crate::settings::AppSettings::default();
+    let cmd = bins.write("tools", "pi.cmd", "placeholder");
+    let dir = cmd.parent().unwrap();
+    let package = dir.join("node_modules/@earendil-works/pi-coding-agent");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","bin":{"pi":"./cli.js"}}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("cli.js"), "").unwrap();
+    let target = "node_modules/@earendil-works/pi-coding-agent/cli.js";
+    std::fs::write(&cmd, format!(r#"node "%dp0%/{target}" %*"#)).unwrap();
+    let ps = dir.join("pi.ps1");
+    let posix = dir.join("pi");
+    settings
+        .bin_overrides
+        .insert("piBin".to_owned(), serde_json::json!(cmd));
+    let bash = shell_extensions(Path::new("bash.exe"), Some(OsStr::new(".EXE;.CMD")));
+    assert!(shell_candidate(dir, "pi", &bash).is_none());
+    assert!(terminal_path_with_dirs(&settings, vec![], &bash).is_ok());
+    for (shell, launcher, dispatch) in [
+        (
+            "pwsh.exe",
+            &ps,
+            format!(r#"& "node$exe" "$basedir/{target}" $args"#),
+        ),
+        (
+            "powershell.exe",
+            &ps,
+            format!(r#"& "$basedir/node$exe" "$basedir/{target}" $args"#),
+        ),
+        (
+            "bash.exe",
+            &posix,
+            format!(r#"exec node "$basedir/{target}" "$@""#),
+        ),
+        (
+            "zsh.exe",
+            &posix,
+            format!(r#"exec "$basedir/node" "$basedir/{target}" "$@""#),
+        ),
+    ] {
+        let extensions = shell_extensions(Path::new(shell), Some(OsStr::new(".EXE;.CMD")));
+        std::fs::write(launcher, dispatch).unwrap();
+        assert!(
+            terminal_path_with_dirs(&settings, vec![], &extensions).is_ok(),
+            "{shell}"
+        );
+        std::fs::write(launcher, "unrelated").unwrap();
+        assert_eq!(
+            terminal_path_with_dirs(&settings, vec![], &extensions).unwrap_err(),
+            CLI_PATH_CONFLICT,
+            "{shell}"
+        );
+    }
+    let extensions = shell_extensions(Path::new("cmd.exe"), Some(OsStr::new(".EXE;.CMD")));
+    assert!(terminal_path_with_dirs(&settings, vec![], &extensions).is_ok());
 }
 
 #[test]

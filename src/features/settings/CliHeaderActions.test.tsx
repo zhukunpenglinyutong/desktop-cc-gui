@@ -64,6 +64,30 @@ describe("CliHeaderActions", () => {
     });
   }
 
+  it.each([
+    ["claude", "1.2.3 (Claude Code)", "v1.2.3 (Claude Code)", "native"],
+    ["codex", "codex-cli 1.2.3", "codex-cli 1.2.3", "native"],
+    ["opencode", "1.2.3", "v1.2.3", "npm"],
+    ["pi", "v1.2.3", "v1.2.3", "npm"],
+    ["omp", "omp 1.2.3", "omp 1.2.3", "npm"],
+    ["kimi", "Kimi Code CLI 1.2.3", "Kimi Code CLI 1.2.3", "npm"],
+    ["minimax", "mcode 1.2.3", "mcode 1.2.3", null],
+    ["qoder", "qodercli 1.2.3", "qodercli 1.2.3", null],
+    ["qoder-cn", "qoderclicn 1.2.3", "qoderclicn 1.2.3", null],
+    ["grok", "grok 1.2.3", "grok 1.2.3", null],
+    ["codebuddy", "CodeBuddy Code v1.2.3", "CodeBuddy Code v1.2.3", null],
+    ["dsh", "dsh version 1.2.3", "dsh version 1.2.3", "npm"],
+    ["agy", "agy 1.2.3", "agy 1.2.3", null],
+  ] as const)("shows the %s banner once and exposes only its supported action", async (engine, localVersion, label, updateKind) => {
+    mocks.cliVersionStatus.mockResolvedValue(versionStatus(engine, {
+      localVersion, updateKind, updateAvailable: !!updateKind, latestVersion: updateKind ? "2.0.0" : null,
+    }));
+    await render(engine);
+    expect(container.textContent).toBe(label + (updateKind ? "更新至 2.0.0" : ""));
+    expect(container.querySelectorAll("button")).toHaveLength(updateKind ? 3 : 2);
+    expect(mocks.cliUpdatePlan).not.toHaveBeenCalled();
+  });
+
   it("update available: version and CTA ride in one segmented pill", async () => {
     mocks.cliVersionStatus.mockResolvedValue(versionStatus("claude"));
     await render("claude");

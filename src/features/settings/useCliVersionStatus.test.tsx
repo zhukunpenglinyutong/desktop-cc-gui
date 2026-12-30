@@ -9,7 +9,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
 
 import type { CliVersionStatus, ExpectedUpdate, UpdateResult } from "@/lib/ipc";
-import type { EngineId } from "./providers";
+import { CLI_CONFIG_CHANGED_EVENT, ENGINE_IDS, type EngineId } from "./providers";
 import { refreshCliPath, refreshCodexPath, useCliVersionStatus, type CliVersionStatusView } from "./useCliVersionStatus";
 
 // React 18's act() requires this flag to be set by the test environment.
@@ -136,6 +136,21 @@ describe("useCliVersionStatus session store", () => {
     willStopIdle: false, command: ["npm", "install", "pkg@2.1.267"],
   };
   const verified: UpdateResult = { ok: true, version: "2.1.267", executablePath: "/bin/cli" };
+
+  it.each(ENGINE_IDS)("refreshes the engine picker after a manual %s rescan, never on mount", async (engine) => {
+    const changed = vi.fn();
+    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, changed);
+    try {
+      mocks.cliVersionStatus.mockResolvedValue(versionStatus(engine));
+      await render(engine);
+      expect(changed).not.toHaveBeenCalled();
+      await act(async () => latest.refresh());
+      expect(mocks.cliVersionStatus).toHaveBeenLastCalledWith(engine, true);
+      expect(changed).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, changed);
+    }
+  });
 
   it.each(["success", "failure"])("ignores late A %s after B without invalidating other engines", async (outcome) => {
     const old = Promise.withResolvers<CliVersionStatus>();

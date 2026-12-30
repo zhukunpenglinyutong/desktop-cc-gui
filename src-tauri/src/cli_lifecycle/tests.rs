@@ -6,18 +6,27 @@ use tokio::time::timeout;
 #[tokio::test]
 async fn version_probe_distinguishes_missing_failed_and_healthy_programs() {
     let absent = format!("no-codex-{}", uuid::Uuid::new_v4());
-    assert_eq!(probe_local_version(&absent).await.error, Some("notFound"));
+    assert_eq!(
+        probe_local_version("codex", &absent).await.error,
+        Some("notFound")
+    );
     let dir = std::env::temp_dir().join(&absent);
     std::fs::create_dir(&dir).unwrap();
     let bin = dir.join("codex");
     let path = bin.to_str().unwrap();
     std::fs::write(&bin, "#!/bin/sh\necho broken\nexit 1\n").unwrap();
-    assert_eq!(probe_local_version(path).await.error, Some("launchFailed"));
+    assert_eq!(
+        probe_local_version("codex", path).await.error,
+        Some("launchFailed")
+    );
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(probe_local_version(path).await.error, Some("versionFailed"));
+    assert_eq!(
+        probe_local_version("codex", path).await.error,
+        Some("versionFailed")
+    );
     std::fs::write(&bin, "#!/bin/sh\necho codex-cli 0.180.0-alpha.5.1\n").unwrap();
-    let valid = probe_local_version(path).await;
+    let valid = probe_local_version("codex", path).await;
     assert_eq!(valid.error, None);
     assert_eq!(
         valid.version.as_deref(),
@@ -222,6 +231,301 @@ fn version_program(root: &Path, engine: &str, line: &str) -> String {
     )
 }
 
+// Product, actual command, local banner, managed npm distribution. Keep the
+// expected names independent of the resolver and the lifecycle tables.
+const CLI_MATRIX: &[(&str, &str, &str, Option<&str>)] = &[
+    (
+        "claude",
+        "claude",
+        "1.2.3 (Claude Code)",
+        Some("@anthropic-ai/claude-code"),
+    ),
+    ("codex", "codex", "codex-cli 1.2.3", Some("@openai/codex")),
+    ("opencode", "opencode", "1.2.3", Some("opencode-ai")),
+    (
+        "pi",
+        "pi",
+        "pi v1.2.3",
+        Some("@earendil-works/pi-coding-agent"),
+    ),
+    ("omp", "omp", "omp 1.2.3", Some("@oh-my-pi/pi-coding-agent")),
+    (
+        "kimi",
+        "kimi",
+        "Kimi Code CLI 1.2.3",
+        Some("@moonshot-ai/kimi-code"),
+    ),
+    ("minimax", "mcode", "mcode 1.2.3", None),
+    ("qoder", "qodercli", "qodercli 1.2.3", None),
+    ("qoder-cn", "qoderclicn", "qoderclicn 1.2.3", None),
+    ("grok", "grok", "grok 1.2.3", None),
+    ("codebuddy", "codebuddy", "CodeBuddy Code v1.2.3", None),
+    ("dsh", "dsh", "dsh version 1.2.3", Some("@deepseek-ai/dsh")),
+    ("agy", "agy", "agy 1.2.3", None),
+];
+
+#[tokio::test]
+async fn cross_cli_channels_packages_and_confirmation_matrix() {
+    let root = fixture();
+    let server = Default::default();
+    let ids: std::collections::BTreeSet<_> = CLI_MATRIX.iter().map(|row| row.0).collect();
+    assert_eq!(ids, crate::config::ENGINES.into_iter().collect());
+    for &(engine, name, _, package) in CLI_MATRIX {
+        assert_eq!(crate::engine::cli_binary_name(engine), name);
+        assert_eq!(npm_package(engine), package);
+        let fresh = match engine {
+            "claude" | "codex" => Some("native"),
+            _ => package.map(|_| "npm"),
+        };
+        assert_eq!(source(engine, None).kind(), fresh, "{engine}");
+        for (dir, suffix) in [
+            ("pnpm", ".cmd"),
+            (".bun/bin", ""),
+            ("brew/Cellar/tools/bin", ""),
+            ("WinGet/Links", ".exe"),
+            ("custom", ".ps1"),
+        ] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join(format!("{name}{suffix}"));
+            if let (".cmd", Some(pkg)) = (suffix, package) {
+                // Even a matching package next to a pnpm launcher does
+                // not authorize updating it through npm.
+                npm_fixture(&dir, engine);
+                std::fs::write(
+                    &bin,
+                    format!(r#"node "%~dp0global/5/node_modules/{pkg}/cli.js" %*"#),
+                )
+                .unwrap();
+            } else {
+                std::fs::write(&bin, "external CLI").unwrap();
+            }
+            assert_eq!(
+                source(engine, bin.to_str()).kind(),
+                package.map(|_| "manual"),
+                "{engine} in {}",
+                dir.display()
+            );
+        }
+        let Some(package) = package else {
+            for path in [None, Some(root.join(name).to_string_lossy().into_owned())] {
+                let selected = Selection {
+                    source: source(engine, path.as_deref()),
+                    path,
+                    npm: None,
+                };
+                let plan = plan_for_selection(engine.into(), &selected, &server, |_| async {
+                    panic!("unmanaged CLI queried a native release")
+                })
+                .await
+                .unwrap();
+                assert!(!plan.can_run && plan.expected.command.is_empty());
+                assert_eq!(plan.expected.kind, "none");
+                assert!(plan.terminal_command.is_none() && plan.manual_command.is_empty());
+                assert_eq!(plan.validate(&plan.expected, false).unwrap_err(), MANUAL);
+            }
+            continue;
+        };
+        let npm = test_program(
+            &root,
+            "mock-npm",
+            &format!(
+                "@echo off\r\n\
+                 if \"%~1 %~2 %~3\"==\"view {package} version\" (echo 2.0.0&exit /b 0)\r\n\
+                 if \"%~1 %~2\"==\"prefix -g\" (echo %~dp0.&exit /b 0)\r\n\
+                 exit /b 2\r\n"
+            ),
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 'view {package} version') echo 2.0.0;;\n\
+                 'prefix -g') dirname \"$0\";;\n\
+                 *) exit 2;;\nesac\n"
+            ),
+        );
+        let shim = npm_fixture(&root, engine);
+        let selected = Selection {
+            source: source(engine, shim.to_str()),
+            path: Some(shim.to_string_lossy().into_owned()),
+            npm: Some(npm.clone()),
+        };
+        let plan = plan_for_selection(engine.into(), &selected, &server, |_| async {
+            panic!("npm upgrade queried a native release")
+        })
+        .await
+        .unwrap();
+        assert!(plan.can_run && plan.terminal_command.is_none(), "{engine}");
+        assert_eq!(plan.expected.action, "update");
+        assert_eq!(
+            &plan.expected.command[1..5],
+            ["install", "-g", "--prefix", root.to_str().unwrap()]
+        );
+        assert_eq!(
+            plan.expected.command.last().unwrap(),
+            &format!("{package}@2.0.0")
+        );
+        assert!(plan.validate(&plan.expected, false).is_ok());
+        assert_eq!(plan.validate(&plan.expected, true).unwrap_err(), CHANGED);
+        if fresh == Some("npm") {
+            let missing = Selection {
+                source: source(engine, None),
+                path: None,
+                npm: Some(npm),
+            };
+            let install = plan_for_selection(engine.into(), &missing, &server, |_| async {
+                panic!("npm install queried a native release")
+            })
+            .await
+            .unwrap();
+            assert_eq!(install.expected.action, "install");
+            assert_eq!(
+                install.expected.command.last(),
+                plan.expected.command.last()
+            );
+            #[cfg(unix)]
+            {
+                std::fs::create_dir_all(root.join("bin")).unwrap();
+                std::fs::write(root.join("bin").join(name), "").unwrap();
+            }
+            assert_eq!(install.require_pending().await.unwrap_err(), CHANGED);
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn cross_cli_probes_require_success_and_clean_one_colored_banner() {
+    let root = fixture();
+    for &(engine, name, banner, package) in CLI_MATRIX {
+        let line = format!("\x1b[1;32m{banner}\x1b[0m");
+        let path = test_program(
+            &root,
+            name,
+            &format!("@if not \"%~1\"==\"--version\" exit /b 2\r\n@echo {line}\r\n"),
+            &format!("#!/bin/sh\n[ \"$1\" = --version ] || exit 2\nprintf '%s\\n' '{line}'\n"),
+        );
+        let selected = Selection {
+            source: source(engine, Some(&path)),
+            path: Some(path.clone()),
+            npm: None,
+        };
+        let status = status_for_selection(engine.into(), selected, |_| async {
+            panic!("local CLI probe queried a native release")
+        })
+        .await;
+        assert_eq!(status.local_version.as_deref(), Some(banner), "{engine}");
+        assert_eq!(status.probe_error, None);
+        test_program(
+            &root,
+            name,
+            &format!("@echo {line} 1>&2\r\n"),
+            &format!("#!/bin/sh\nprintf '%s\\n' '{line}' >&2\n"),
+        );
+        let probe = probe_local_version(engine, &path).await;
+        assert_eq!(probe.version.as_deref(), Some(banner), "{engine} stderr");
+        if package.is_some() {
+            assert_eq!(
+                verify_version(engine, probe, Some("1.2.3")).unwrap(),
+                banner
+            );
+        }
+        test_program(
+            &root,
+            name,
+            "@echo 9.9.9\r\n@exit /b 7\r\n",
+            "#!/bin/sh\necho 9.9.9\nexit 7\n",
+        );
+        let failed = probe_local_version(engine, &path).await;
+        assert!(failed.installed);
+        assert_eq!(failed.error, Some("versionFailed"));
+        assert!(failed.version.is_none(), "{engine} exposed a failed probe");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn cross_cli_first_install_guards_all_generated_launchers() {
+    let prefix = fixture();
+    let npm = version_program(&prefix, "fixture-npm", "2.0.0");
+    let selected = Selection {
+        source: Source::Npm(Some(prefix.clone())),
+        path: None,
+        npm: Some(npm),
+    };
+    let plan = plan_for_selection("pi".into(), &selected, &Default::default(), |_| async {
+        None
+    })
+    .await
+    .unwrap();
+    plan.require_pending().await.unwrap();
+    #[cfg(windows)]
+    let entries = ["pi.ps1", "pi", "pi.cmd", "pi.exe", "pi.bat", "pi.com"];
+    #[cfg(unix)]
+    let entries = ["bin/pi"];
+    for name in entries {
+        let entry = prefix.join(name);
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&entry, "").unwrap();
+        assert_eq!(plan.require_pending().await.unwrap_err(), CHANGED, "{name}");
+        std::fs::remove_file(entry).unwrap();
+    }
+    std::fs::remove_dir_all(prefix).unwrap();
+}
+
+#[test]
+fn cross_cli_version_noise_never_becomes_a_target() {
+    for text in [
+        "\x1b[2K1.2.3",
+        "1.2.3\x1b[",
+        "\x1b[31m\x1b[0m",
+        "1.2.3\r2.0.0",
+        "1.2.3\n\n",
+    ] {
+        assert!(version_line(text).is_none(), "{text:?}");
+    }
+    for &(id, _, banner, _) in CLI_MATRIX {
+        for &(other, _, _, _) in CLI_MATRIX {
+            if other != id && banner != "1.2.3" {
+                assert!(
+                    parse_version(other, banner).is_none(),
+                    "{other} accepted {banner}"
+                );
+            }
+        }
+        assert_eq!(parse_version(id, banner), Some(Version::new(1, 2, 3)));
+    }
+    assert!(registry_version("\x1b[31m1.2.3\x1b[0m").is_none());
+}
+
+#[tokio::test]
+async fn cross_cli_registry_requires_a_successful_single_version() {
+    let root = fixture();
+    for (stdout, exit, expected) in [
+        ("\x1b[32m2.0.0-rc.1\x1b[0m", 0, Some("2.0.0-rc.1")),
+        ("2.0.0", 1, None),
+        ("update available 2.0.0", 0, None),
+        ("1.0.0 2.0.0", 0, None),
+    ] {
+        let npm = test_program(
+            &root,
+            "registry",
+            &format!("@echo {stdout}\r\n@exit /b {exit}\r\n"),
+            &format!("#!/bin/sh\necho '{stdout}'\nexit {exit}\n"),
+        );
+        let selected = Selection {
+            path: None,
+            source: Source::Npm(None),
+            npm: Some(npm),
+        };
+        assert_eq!(
+            latest_version("dsh", &selected, |_| async { None })
+                .await
+                .as_deref(),
+            expected
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn sparse_path_finds_interpreter_in_all_cli_children() {
     // Re-enter just this test in a fresh process. The resolver cache and
@@ -275,7 +579,7 @@ async fn sparse_path_finds_interpreter_in_all_cli_children() {
         .await
         .unwrap();
     assert!(!control.status.success());
-    let probe = probe_local_version(&shim).await;
+    let probe = probe_local_version("dsh", &shim).await;
     assert_eq!(probe.error, None);
     assert_eq!(probe.version.as_deref(), Some("1.0.0"));
     assert_eq!(
@@ -370,7 +674,7 @@ async fn stale_pi_confirmation_never_installs_older_target() {
             let bin = version_program(directory, "pi", "pi 2.0");
             verify_version(
                 "pi",
-                probe_local_version(&bin).await,
+                probe_local_version("pi", &bin).await,
                 plan.expected.target_version.as_deref(),
             )
         })
@@ -678,6 +982,85 @@ async fn npm_shim_and_pinned_prefix_can_both_contain_spaces() {
 
 #[cfg(windows)]
 #[test]
+fn cross_cli_copied_npm_command_preserves_argv_and_exit_in_windows_shells() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let root = fixture();
+    let prefix = root.join("O'Neil Tools");
+    std::fs::create_dir(&prefix).unwrap();
+    // Like npm.cmd, forward %* to Node. Batch positional parameters split
+    // on '=' and cannot tell us which options actually reached the CLI.
+    std::fs::write(
+        prefix.join("args.cjs"),
+        "console.log('mock-argv ' + JSON.stringify(process.argv.slice(2))); process.exitCode = 7;",
+    )
+    .unwrap();
+    let npm = test_program(
+        &prefix,
+        "mock-npm",
+        "@node \"%~dp0args.cjs\" %*\r\n@exit /b %ERRORLEVEL%\r\n",
+        "",
+    );
+    let argv = npm_install_argv(&npm, &prefix, "opencode-ai", "1.2.3").unwrap();
+    let mut shells = resolve::windows_shell_candidates();
+    // Git for Windows is optional. When installed, exercise its real MSYS
+    // argument conversion in addition to the Windows shells above.
+    if let Some(bash) = which::which("git.exe")
+        .ok()
+        .and_then(|git| Some(git.parent()?.parent()?.join("bin/bash.exe")))
+        .filter(|path| path.is_file())
+    {
+        shells.push(bash);
+    }
+    assert!(!shells.is_empty());
+    for shell in shells {
+        let kind = shell_kind(shell.to_str().unwrap());
+        let line = manual_invocation(&argv, kind).unwrap();
+        let mut command = Command::new(&shell);
+        command.current_dir(&root);
+        let result = match kind {
+            ShellKind::PowerShell => command
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("{line}; exit $LASTEXITCODE"),
+                ])
+                .output()
+                .unwrap(),
+            ShellKind::Cmd => {
+                let mut child = command
+                    .args(["/d", "/q"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                writeln!(child.stdin.take().unwrap(), "{line}\r\nexit %ERRORLEVEL%\r").unwrap();
+                child.wait_with_output().unwrap()
+            }
+            ShellKind::Posix => command
+                .args(["--noprofile", "--norc", "-c", &line])
+                .output()
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(result.status.code(), Some(7), "{kind:?}");
+        let text = String::from_utf8_lossy(&result.stdout);
+        let args: Vec<String> = text
+            .lines()
+            .find_map(|line| line.split_once("mock-argv "))
+            .and_then(|(_, json)| serde_json::from_str(json).ok())
+            .expect("fixture must report its argument vector");
+        assert_eq!(&args[..3], &argv[1..4], "{kind:?}");
+        assert!(same_path(Path::new(&args[3]), &prefix), "{kind:?}");
+        assert_eq!(&args[4..], &argv[5..], "{kind:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn invalid_npm_prefix_never_becomes_an_install_command() {
     for bad in [
         r"C:\bad*name",
@@ -744,6 +1127,12 @@ node "%dp0%\other.js" %*"#
     }
     std::fs::write(&shim, r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" "%dp0%\node_modules\opencode-ai\cli.js" %*"#).unwrap();
     assert_eq!(npm_prefix("opencode", &shim), Some(root.clone()));
+    std::fs::write(
+        root.join("node_modules/opencode-ai/package.json"),
+        r#"{"name":"opencode-ai","bin":"cli.js"}"#,
+    )
+    .unwrap();
+    assert_eq!(source("opencode", shim.to_str()), Source::Manual);
     std::fs::remove_dir_all(root).unwrap();
 }
 

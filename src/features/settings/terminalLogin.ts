@@ -25,6 +25,11 @@ function absoluteExecutable(path: string, platform: string): boolean {
     : path.startsWith("/");
 }
 
+function powershellInvocation(words: readonly string[]): string {
+  // Smart apostrophes delimit strings in both Windows PowerShell and pwsh.
+  return "& " + words.map((word) => "'" + word.replace(/['\u2018-\u201b]/g, "$&$&") + "'").join(" ");
+}
+
 /** Build one shell command for the actual PTY, never the browser platform.
  * Slash commands belong to the TUI and must not be passed in args. */
 export function buildShellInvocation(
@@ -34,35 +39,39 @@ export function buildShellInvocation(
 ): string {
   const shell = host.shellPath.split(/[\\/]/).pop()?.toLowerCase().replace(/\.exe$/, "");
   const words = [executable, ...args];
-  if (host.platform === "windows" && /\.ps1$/i.test(executable) && shell !== "pwsh" && shell !== "powershell") {
-    // cmd and Git Bash cannot invoke a PowerShell script as an executable.
-    const interpreter = host.authInterpreter;
-    if (!interpreter || !absoluteExecutable(interpreter, host.platform)) {
-      throw new Error("Missing PowerShell executable");
-    }
-    words.unshift(interpreter, "-NoProfile", "-File");
-  }
+  const powershell = shell === "pwsh" || shell === "powershell";
+  const batch = host.platform === "windows" && /\.(cmd|bat)$/i.test(executable);
   if (!executable.trim() || words.some((word) => TERMINAL_CONTROL.test(word))) {
     throw new Error("Invalid terminal command");
   }
-  if (host.platform === "windows" && /\.(cmd|bat)$/i.test(executable)) {
+  if (batch) {
     // Even PowerShell delegates batch files to cmd, which parses the
     // expanded arguments again. Providers are identifiers, never shell text.
     if (/["%!]/.test(executable) || args.some((arg) => !/^[a-zA-Z0-9_:@./-]+$/.test(arg))) {
       throw new Error("Invalid batch command");
     }
   }
-  if (host.platform === "windows" && shell !== "powershell" && shell !== "pwsh" && shell !== "cmd") {
-    words[0] = words[0].replace(/\\/g, "/");
+  if (host.platform === "windows" && !powershell) {
+    if (/\.ps1$/i.test(executable) || (batch && shell !== "cmd")) {
+      const interpreter = host.authInterpreter;
+      if (!interpreter || TERMINAL_CONTROL.test(interpreter) || !absoluteExecutable(interpreter, host.platform)) {
+        throw new Error("Missing PowerShell executable");
+      }
+      if (batch) {
+        // MSYS can lose the quotes around a spaced batch path when it
+        // delegates to cmd. Give a trusted PowerShell the literal invocation.
+        const script = powershellInvocation(words) + "; exit $LASTEXITCODE";
+        words.splice(0, words.length, interpreter, "-NoProfile", "-Command", script);
+      } else {
+        words.unshift(interpreter, "-NoProfile", "-File");
+      }
+    }
+    if (shell !== "cmd") words[0] = words[0].replace(/\\/g, "/");
   }
   switch (shell) {
     case "powershell":
     case "pwsh":
-      // PowerShell treats smart apostrophes as string delimiters too. A
-      // quoted path alone would just print a string without the call operator.
-      return "& " + words
-        .map((word) => "'" + word.replace(/['\u2018-\u201b]/g, "$&$&") + "'")
-        .join(" ");
+      return powershellInvocation(words);
     case "cmd":
       // cmd expands %variables% (and !variables! with delayed expansion)
       // even between quotes. A literal quote can also reopen shell syntax.
