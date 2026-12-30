@@ -156,7 +156,7 @@ it("待添加的分离 HEAD 可直接右键删除，确认后只移除所选目�
   const pending = Promise.withResolvers<{ orphanDirectory: boolean; branchDeleted: boolean }>();
   remove.mockReturnValueOnce(pending.promise);
   await act(async () => dialogButton("worktree.deleteSubmit").click());
-  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", null, false, "reviewed", true));
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", null, false, { reviewedRevision: "reviewed", expectUnregistered: true, force: false }));
   expect(row.disabled).toBe(true);
   // A list started by re-opening the group before deletion can arrive last.
   const stale = Promise.withResolvers<WorktreeInfo[]>();
@@ -186,7 +186,7 @@ it("外部 Worktree 取消不改登记，删除失败可重试且默认保留本
   remove.mockRejectedValueOnce("WORKTREE_CHANGED");
   await act(async () => dialogButton("worktree.deleteSubmit").click());
   await vi.waitFor(() => expect(useChatStore.getState().actionError).toBeTruthy());
-  expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", "feature/pr", false, "reviewed", true);
+  expect(remove).toHaveBeenCalledExactlyOnceWith("/app", "/trees/pr", "feature/pr", false, { reviewedRevision: "reviewed", expectUnregistered: true, force: false });
   expect(row.isConnected).toBe(true);
   expect(row.disabled).toBe(false);
   await rightClick(row);
@@ -199,32 +199,52 @@ it("外部 Worktree 取消不改登记，删除失败可重试且默认保留本
   expect(unregister).not.toHaveBeenCalled();
 });
 
-it("外部 Worktree 已锁定时右键说明原因，不能发起删除", async () => {
-  const { item, status, add } = await openExternalMenu(checkout("/trees/pr", null, { locked: true, lockReason: "busy" }));
-  expect(item.disabled).toBe(true);
-  expect(item.title).toBe("busy");
+it("外部 Worktree 已锁定时右键仍可删除，弹窗说明锁定原因", async () => {
+  const { item, remove, add } = await openExternalMenu(checkout("/trees/pr", null, { locked: true, lockReason: "busy" }));
+  expect(item.disabled).toBe(false);
   await act(async () => item.click());
-  expect(status).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("worktree.deleteLockedReason");
+  await act(async () => dialogButton("worktree.deleteSubmit").click());
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(
+    "/app", "/trees/pr", null, false, { expectUnregistered: true, force: true },
+  ));
   expect(add).not.toHaveBeenCalled();
 });
 
-it.each(["unsaved", "changed", "failed", "registered"])("外部 Worktree 预检不通过时既不能删除也没有登记可移除 (%s)", async mode => {
+it("其他窗口已经登记了外部目录时不能当作待添加项删除", async () => {
+  const entry = checkout("/trees/pr", null);
+  const { item, list, main, remove } = await openExternalMenu(entry);
+  list.mockResolvedValueOnce([main, { ...entry, registeredPaths: ["/alias/pr"] }]);
+  await act(async () => item.click());
+  expect(dialogButton("worktree.deleteSubmit").disabled).toBe(true);
+  expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeTruthy();
+  expect(remove).not.toHaveBeenCalled();
+});
+
+it.each(["unsaved", "changed", "failed"])("外部 Worktree 预检有风险时可直接删除，不登记 (%s)", async mode => {
   const entry = checkout("/trees/pr", null);
   const { item, list, main, status, remove, unregister } = await openExternalMenu(entry);
   if (mode === "failed") status.mockRejectedValueOnce("offline");
   else {
     const head = mode === "changed" ? "other" : entry.head;
-    const registeredPaths = mode === "registered" ? ["/alias/pr"] : undefined;
-    list.mockResolvedValueOnce([main, { ...entry, head, registeredPaths }]);
+    list.mockResolvedValueOnce([main, { ...entry, head }]);
     status.mockResolvedValueOnce({ branch: "HEAD", head, headSaved: mode !== "unsaved",
       revision: "v", staged: [], unstaged: [], untracked: [] });
   }
   await act(async () => item.click());
-  expect(dialogButton("worktree.deleteSubmit").disabled).toBe(true);
+  expect(dialogButton("worktree.deleteSubmit").disabled).toBe(false);
   expect(dialogButton("worktree.deleteUnregisterOnly")).toBeUndefined();
   expect(dialogButton("worktree.deleteUnregisterSubmit")).toBeUndefined();
   expect(document.querySelector('[role="dialog"] [role="alert"]')).toBeTruthy();
   expect(remove).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain(
+    mode === "unsaved" ? "worktree.deleteDetached" : "worktree.deleteUnknown",
+  );
+  list.mockResolvedValue([main]);
+  await act(async () => dialogButton("worktree.deleteSubmit").click());
+  await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(
+    "/app", "/trees/pr", null, false, { expectUnregistered: true, force: true },
+  ));
   expect(unregister).not.toHaveBeenCalled();
 });
 

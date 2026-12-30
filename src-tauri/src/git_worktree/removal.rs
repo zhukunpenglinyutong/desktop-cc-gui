@@ -47,8 +47,7 @@ fn reachable(repo: &Repository, head: Oid) -> Result<bool, String> {
     Ok(false)
 }
 
-fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
-    let target = Path::new(path);
+fn checkout_gitfile(target: &Path) -> Result<std::fs::Metadata, String> {
     let gitfile = target
         .join(".git")
         .symlink_metadata()
@@ -56,6 +55,20 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
     if !is_plain_dir(target) || !gitfile.is_file() {
         return Err(CHANGED.into());
     }
+    Ok(gitfile)
+}
+
+/// A directory-only confirmation does not depend on a readable index,
+/// branch name, or another ref retaining a detached commit.
+pub(super) fn validate_force_target(parent: &str, path: &str) -> Result<(), String> {
+    checkout_gitfile(Path::new(path))?;
+    super::discovery::open_linked_checkout(parent, path)?;
+    Ok(())
+}
+
+fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
+    let target = Path::new(path);
+    let gitfile = checkout_gitfile(target)?;
     let repo = Repository::open(target).map_err(|_| CHANGED)?;
     let head = repo.refname_to_id("HEAD").map_err(|_| CHANGED)?;
     let detached = repo.head_detached().map_err(|_| CHANGED)?;

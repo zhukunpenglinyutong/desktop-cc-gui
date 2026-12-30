@@ -90,14 +90,9 @@ pub(crate) fn ensure_unregistered(db: &crate::db::Db, path: &str) -> Result<(), 
     Ok(())
 }
 
-/// Attaching never runs worktree add or checkout. Check both sides of the
-/// link so a stale entry, another repository or the main checkout cannot
-/// become a deletable child workspace.
-pub(crate) fn validate_linked_checkout(
-    parent: &str,
-    path: &str,
-    branch: Option<&str>,
-) -> Result<(), String> {
+/// The two-way association with the parent is independent of HEAD, the
+/// current branch and the state of the index.
+pub(super) fn open_linked_checkout(parent: &str, path: &str) -> Result<git2::Repository, String> {
     const CHANGED: &str = "WORKTREE_CHANGED";
     if !Path::new(path).is_absolute() {
         return Err(CHANGED.into());
@@ -113,6 +108,19 @@ pub(crate) fn validate_linked_checkout(
     }
     let linked = git2::Worktree::open_from_repository(&target).map_err(|_| CHANGED)?;
     linked.validate().map_err(|_| CHANGED)?;
+    if !same_path(&linked.path().to_string_lossy(), path) {
+        return Err(CHANGED.into());
+    }
+    Ok(target)
+}
+
+pub(crate) fn validate_linked_checkout(
+    parent: &str,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    const CHANGED: &str = "WORKTREE_CHANGED";
+    let target = open_linked_checkout(parent, path)?;
     let head = target.head().map_err(|_| CHANGED)?;
     let current = if head.is_branch() {
         Some(
@@ -123,7 +131,7 @@ pub(crate) fn validate_linked_checkout(
     } else {
         None
     };
-    if current != branch || !same_path(&linked.path().to_string_lossy(), path) {
+    if current != branch {
         return Err(CHANGED.into());
     }
     Ok(())

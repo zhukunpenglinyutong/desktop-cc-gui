@@ -170,6 +170,17 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
     assert!(attach_worktree(&db, &args.worktree_path, Some(meta), parent.id).is_err());
     discovery::mark_registered(&db, &mut entries).unwrap();
     assert_eq!(entries[1].registered_paths, [child.path]);
+    let forced = remove_worktree(
+        Some(db.clone()),
+        args.repo_path.clone(),
+        args.worktree_path.clone(),
+        None,
+        false,
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(forced.unwrap_err(), "WORKTREE_CHANGED");
     let result = remove_worktree(
         Some(db),
         args.repo_path,
@@ -177,6 +188,7 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
         Some(args.branch),
         false,
         Some(review.revision),
+        false,
     )
     .await;
     assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");

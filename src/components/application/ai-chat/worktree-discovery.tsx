@@ -118,7 +118,6 @@ export function ExternalWorktreeRow({ entry, parentId }: { entry: WorktreeInfo; 
           {...overlay}
           ariaLabel={label}
           entries={workspacePathEntries(t, entry.path, {
-            lockReason: entry.locked ? entry.lockReason ?? "" : undefined,
             onDelete: () => setOverlay("delete"),
           })}
           onClose={() => setOverlay(null)}

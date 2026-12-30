@@ -109,6 +109,8 @@ interface WorktreeStore {
     branch: string | null;
     deleteBranch: boolean;
     reviewedRevision?: string;
+    /** Only set by the directory-only confirmation in DeleteWorktreeDialog. */
+    force?: boolean;
     silent?: boolean;
     onResult?: (
       outcome: { ok: true; value: WorktreeRemoveResult } | { ok: false; error: unknown },
@@ -171,7 +173,7 @@ const preferenceActions: WorktreeActions<"toggleGroupCollapsed" | "setPrefs"> = 
 });
 
 const removeWorktree: WorktreeStore["remove"] = ({
-  workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, silent, onResult,
+  workspaceId, worktreePath, repoPath, branch, deleteBranch, reviewedRevision, force = false, silent, onResult,
 }) => {
   if (useWorktreeStore.getState().removingPaths.has(worktreePath)) {
     onResult?.({ ok: false, error: "WORKTREE_CHANGED" });
@@ -188,7 +190,7 @@ const removeWorktree: WorktreeStore["remove"] = ({
       if (!silent && workspaceId === null) useChatStore.setState({ actionError: null });
       const result = await ipc.gitWorktreeRemove(
         repoPath, worktreePath, branch, deleteBranch,
-        reviewedRevision, workspaceId === null,
+        { reviewedRevision, expectUnregistered: workspaceId === null, force },
       );
       useTerminalStore.getState().removeWorkspace(worktreePath);
       if (workspaceId !== null) await useChatStore.getState().removeWorkspace(workspaceId);

@@ -56,12 +56,10 @@ export const repositoryCommands = {
     worktreePath: string,
     branch: string | null,
     deleteBranch: boolean,
-    reviewedRevision?: string,
-    expectUnregistered?: boolean,
+    options: { reviewedRevision?: string; expectUnregistered: boolean; force: boolean },
   ) =>
     invoke<WorktreeRemoveResult>("git_worktree_remove", {
-      reviewedRevision,
-      expectUnregistered,
+      ...options,
       repoPath,
       worktreePath,
       branch,
