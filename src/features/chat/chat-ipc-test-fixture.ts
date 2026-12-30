@@ -22,6 +22,8 @@ export function historyIpc() {
 export function sendIpc() {
   return {
     sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
+    rememberSessionProvider: vi.fn(async () => {}),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),

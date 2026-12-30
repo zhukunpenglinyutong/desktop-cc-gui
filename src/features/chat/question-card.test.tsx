@@ -138,13 +138,16 @@ function approvalDecisions() {
   });
 
   it("clears approval details when Stop finishes before the settle event", async () => {
+    // Stop retires the run ID for the lifetime of the event router.
+    const runId = "stopped-approval";
+    runRouting.clear();
     handleEngineEvents([{
-      ...questionEvent(),
+      ...questionEvent(), runId,
       data: { requestId: "stop-1", permission: { toolName: "Bash", input: { command: "pwd" } } },
     }], deps());
     act(() => root.render(<QuestionDock onStop={() => void useChatStore.getState().interrupt()} />));
     await act(async () => buttonByText("停止")!.click());
-    handleEngineEvents([settledEvent("stop-1")], deps());
+    handleEngineEvents([{ ...settledEvent("stop-1"), runId }], deps());
     expect(cardRows().at(-1)?.question?.status).toBe("cancelled");
     expect(cardRows().at(-1)?.question?.permission).toEqual({ toolName: "Bash" });
     expect(container.textContent).not.toContain("pwd");

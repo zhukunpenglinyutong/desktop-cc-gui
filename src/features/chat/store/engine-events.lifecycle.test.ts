@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { collectBeforeTurnContributions, registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./stream";
+import { beginPreparation, bufferedEarlyEvents, finishPreparation } from "./engine-lifecycle";
 import {
   bindRunLifecycle,
   finishRunLifecycle,
@@ -10,6 +11,7 @@ import {
   handleEngineEvents,
   registerPendingRunLifecycle,
   replayBufferedEngineEvents,
+  replayUnclaimedEvents,
   settleOrphanedRuns,
   settledRuns,
   unregisterRunLifecycle,
@@ -420,10 +422,12 @@ describe("binding a run that outran the send result", () => {
   }
 
   afterEach(() => {
+    settledRuns.clear();
     unregisterRunLifecycle("run-early");
     unregisterRunLifecycle("run-late");
     unregisterRunLifecycle("run-x");
     unregisterRunLifecycle("run-y");
+    unregisterRunLifecycle("run-z");
     unregisterRunLifecycle("placeholder-1");
     unregisterRunLifecycle("placeholder-2");
     unregisterRunLifecycle("placeholder-a");
@@ -438,6 +442,26 @@ describe("binding a run that outran the send result", () => {
     // The store's later bind is a no-op.
     bindRunLifecycle("placeholder-1", "run-early");
     expect(filterInternalFrameDelta("run-early", "")).toBe("");
+  });
+
+  it("keeps a new-session event unbound until its send result identifies the run id", async () => {
+    const settleLaunch = await pending("placeholder-2");
+    handleEngineEvents(
+      [{ runId: "run-late", sessionId: "phone-session", engine: "claude", seq: 1, kind: "delta", data: "" }],
+      fakeDeps(),
+    );
+
+    const frame = '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>';
+    expect(filterInternalFrameDelta("run-late", frame)).toBe(frame);
+    bindRunLifecycle("placeholder-2", "run-late", "desktop-session");
+    settleLaunch();
+    const deps = fakeDeps();
+    routeRun("run-late", "claude/desktop-session");
+    replayBufferedEngineEvents("run-late", deps as never);
+
+    // Once the desktop send result identifies this run, its buffered events
+    // are replayed onto the desktop session lifecycle.
+    expect(filterInternalFrameDelta("run-late", '<CCGUI_INTERNAL_abc123>{"ok":true}</CCGUI_INTERNAL_abc123>')).toBe("");
   });
 
   it("waits for the ACK before binding a different id even with one candidate", async () => {
@@ -618,7 +642,7 @@ describe("binding a run that outran the send result", () => {
 
     // Two same-engine sends make the first snapshot ambiguous: it is buffered.
     handleEngineEvents([snapshot(1, "first")], deps as never);
-    // The other send resolves, leaving exactly one owner candidate.
+    // The other send resolves, but that cannot identify this event's owner.
     bindRunLifecycle("placeholder-b", "run-late");
     // A unique candidate still cannot claim a broadcast from another client.
     handleEngineEvents([snapshot(2, "second")], deps as never);
@@ -633,6 +657,73 @@ describe("binding a run that outran the send result", () => {
     replayBufferedEngineEvents("run-y", deps as never);
     await Promise.resolve();
     unregisterRunLifecycle("run-y");
+
+    expect(state.bySession[key].messages.map((row) => row.text)).toEqual(["first", "second"]);
+  });
+
+  it("replays a buffered prefix once the send result identifies its run id", async () => {
+    await pending("placeholder-a");
+    await pending("placeholder-b");
+    const key = "new:claude:/tmp/workspace";
+    const state = {
+      bySession: {
+        [key]: {
+          messages: [] as Array<{ role: string; text: string }>,
+          queue: [],
+          streaming: true,
+          interrupted: false,
+          error: null,
+          turnStartedAt: null,
+          activeModel: null,
+          activeEffort: null,
+          usage: null,
+          turnUsage: null,
+          nextBefore: null,
+          loading: false,
+        },
+      },
+      openTabs: [{ engine: "claude", sessionId: null, workspacePath: workspace.path }],
+      active: { engine: "claude", sessionId: null, workspacePath: workspace.path },
+      models: {},
+      efforts: {},
+      streamingByKey: { [key]: true },
+      retryingByKey: {},
+    };
+    const deps = {
+      set: (update: (current: typeof state) => Partial<typeof state>) =>
+        Object.assign(state, update(state)),
+      get: () => state,
+      drainQueue: vi.fn(),
+      markUnseenIfBackground: vi.fn(),
+      upsertSessionMeta: vi.fn(),
+    };
+    const snapshot = (seq: number, text: string) => ({
+      runId: "run-z",
+      sessionId: null,
+      engine: "claude",
+      seq,
+      kind: "message" as const,
+      data: { role: "assistant", text },
+    });
+
+    // Two same-engine sends make the first snapshot ambiguous: it is buffered.
+    handleEngineEvents([snapshot(1, "first")], deps as never);
+    // The other send resolves, but that cannot identify this event's owner.
+    bindRunLifecycle("placeholder-b", "run-late");
+    // The initiating send result supplies the identity; replay its buffered
+    // prefix before accepting later events for that run.
+    bindRunLifecycle("placeholder-a", "run-z");
+    routeRun("run-z", key);
+    replayBufferedEngineEvents("run-z", deps as never);
+    handleEngineEvents([snapshot(2, "second")], deps as never);
+    // A terminal event settles the turn and cleans the run's lifecycle; the
+    // buffered prefix must already be part of the transcript.
+    handleEngineEvents(
+      [{ runId: "run-z", sessionId: null, engine: "claude", seq: 3, kind: "done", data: { usage: null } }],
+      deps as never,
+    );
+    await Promise.resolve();
+    unregisterRunLifecycle("run-z");
 
     expect(state.bySession[key].messages.map((row) => row.text)).toEqual(["first", "second"]);
   });
@@ -654,7 +745,7 @@ describe("terminal turn lifecycle", () => {
   });
 });
 
-describe("subagent status refresh lifecycle", () => {
+describe("observed run lifecycle", () => {
   function statusDeps(streaming = true) {
     const key = "omp/status-session";
     const state = {
@@ -685,6 +776,70 @@ describe("subagent status refresh lifecycle", () => {
       },
     };
   }
+
+  it("waits for matching preparations, orders the replay and settles a duplicate terminal once", () => {
+    const { key, state, deps } = statusDeps(false);
+    const runId = "foreign-ordered";
+    const e = { engine: "omp", runId, sessionId: "status-session" };
+    beginPreparation(key, "older");
+    beginPreparation(key, "replacement");
+    beginPreparation("omp/another", "unrelated");
+    const replay = () => replayUnclaimedEvents(deps as never);
+    const end = (id: string) => finishPreparation(key, id, "cancelled", replay);
+    try {
+      const prefix = { ...e, sessionId: null, seq: 1, kind: "delta" as const, data: "前" };
+      const done = { ...e, seq: 3, kind: "done" as const, data: { usage: null } };
+      handleEngineEvents([prefix, done, { ...e, seq: 2, kind: "delta", data: "后🙂" }, prefix, done], deps as never);
+      end("replacement");
+      end("replacement");
+      expect(state.bySession[key].messages).toEqual([]);
+      expect(bufferedEarlyEvents.has(runId)).toBe(true);
+      end("older");
+      end("older");
+      expect(state.bySession[key].messages.map(m => m.text)).toEqual(["前后🙂"]);
+      expect(state.bySession[key].streaming).toBe(false);
+      expect(runRouting.has(runId)).toBe(false);
+      expect(bufferedEarlyEvents.has(runId)).toBe(false);
+      expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(key, runId);
+      expect(deps.refreshSubagentStatus).toHaveBeenCalledOnce();
+    } finally {
+      end("older");
+      end("replacement");
+      finishPreparation("omp/another", "unrelated", "cancelled", replay);
+      settledRuns.delete(runId);
+    }
+  });
+
+  it.each(["bytes", "count"])("recovers an overflowing preparation buffer from idle history (%s)", async limit => {
+    const { key, state, deps } = statusDeps(false);
+    const runId = "overflow-" + limit;
+    const e = { engine: "omp", runId, sessionId: "status-session" };
+    const meta = { ...e, workspacePath: workspace.path, title: "local", updatedAt: 1, messageCount: 1 };
+    const reloadSession = vi.fn(async () => {});
+    Object.assign(state, { sessions: [meta], reloadSession });
+    beginPreparation(key, "desktop");
+    try {
+      const deltas = Array.from({ length: limit === "bytes" ? 1 : 5000 }, (_, index) => ({
+        ...e, kind: "delta" as const, seq: index + 1, data: limit === "bytes" ? "大".repeat(1024 * 1024) : "字",
+      }));
+      handleEngineEvents([
+        { ...e, seq: 0, kind: "launch", data: {} }, ...deltas,
+        { ...e, seq: 5001, kind: "done", data: { usage: null } },
+      ], deps as never);
+      expect(bufferedEarlyEvents.get(runId)?.incomplete).toBe(true);
+      expect(bufferedEarlyEvents.get(runId)!.events.length).toBeLessThan(5000);
+      expect(reloadSession).not.toHaveBeenCalled();
+      finishPreparation(key, "desktop", "rejected", () => replayUnclaimedEvents(deps as never));
+      await Promise.resolve();
+      expect(state.bySession[key]).toMatchObject({ streaming: false, historyEvicted: true, recoverEarlyHistory: true });
+      expect(reloadSession).toHaveBeenCalledExactlyOnceWith(meta);
+      expect(deps.drainQueue).toHaveBeenCalledExactlyOnceWith(key, runId);
+      expect(bufferedEarlyEvents.has(runId)).toBe(false);
+    } finally {
+      finishPreparation(key, "desktop", "rejected", () => replayUnclaimedEvents(deps as never));
+      settledRuns.delete(runId);
+    }
+  });
 
   it.each(["done", "error"] as const)("refreshes after %s settles streaming, but not for duplicate terminal events", (kind) => {
     const { key, state, deps } = statusDeps();

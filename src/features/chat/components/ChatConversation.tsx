@@ -10,6 +10,9 @@ import {
   type QueueMoveDirection,
 } from "../store";
 import type { SessionState } from "../store/stream";
+import { publishModelDecision } from "../store/model-resolution";
+import { sessionModelInput, sessionProvider } from "../store/selection";
+import { nextCatalogRevision } from "../store/selection-persistence";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
@@ -318,13 +321,14 @@ function useEngineSettings() {
   // Subscribe only to engine choices and their stable actions. Changes to
   // unrelated session content must not invalidate the model controls.
   return useChatStore(useShallow((s) => ({
-    activeEngine: s.activeEngine,
+    enginePreference: s.activeEngine,
     efforts: s.efforts,
     models: s.models,
     providers: s.providers,
     ompServiceTier: s.ompServiceTier,
     codexServiceTier: s.codexServiceTier,
     pinModels: s.pinModels,
+    resetTabModel: s.resetTabModel,
     setActiveEngine: s.setActiveEngine,
     setModel: s.setModel,
     setEffort: s.setEffort,
@@ -339,11 +343,12 @@ function useEngineSettings() {
 
 function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], key: string, sessionUsage: unknown) {
   const {
-    activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier,
+    enginePreference, efforts, models, providers, ompServiceTier, codexServiceTier,
     setActiveEngine, setEffort, setOmpServiceTier, setCodexServiceTier, setModel, setProvider,
-    pinModels, permission, setPermission,
+    pinModels, resetTabModel, permission, setPermission,
   } = useEngineSettings();
-  const { displayModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
+  const activeEngine = active?.engine ?? enginePreference;
+  const { requestModels, requestModel, tabProvider, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
     active,
     activeEngine,
     sessionKey: key,
@@ -356,9 +361,32 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     catalogs,
     modelsByEngine,
     channelsByEngine,
+    selectedChannels,
+    selectedModels,
+    modelResets,
     refresh: refreshModels,
     pendingEngines,
-  } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
+  } = useEngineModels(
+    engines, models, pinModels, active?.engine, displayProviders, active?.workspacePath, requestModels, providers,
+  );
+  const engineInfo = engines.find((e) => e.id === activeEngine);
+  const catalog = catalogs[activeEngine];
+  const selected = selectedModels[activeEngine];
+  const reset = modelResets[activeEngine];
+  useLayoutEffect(() => {
+    if (!active || !engineInfo?.enabled || selected === undefined) return;
+    const state = useChatStore.getState();
+    if (sessionProvider(state, active) !== tabProvider ||
+        sessionModelInput(state, active, tabProvider) !== requestModel) return;
+    const output = reset ?? (selected || requestModel);
+    // Stamp before publishing: resetTabModel compares against the current
+    // launch selector. The corrected tab also serves queues after unmount.
+    if (output !== undefined && output !== requestModel) resetTabModel(active, output, tabProvider);
+    return publishModelDecision({
+      key, workspacePath: active.workspacePath, engine: active.engine, provider: tabProvider ?? null,
+      input: requestModel, output, revision: nextCatalogRevision(),
+    });
+  }, [active, key, engineInfo?.enabled, tabProvider, requestModel, selected, reset, catalog, resetTabModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],
@@ -383,7 +411,6 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     }
   }, [observedWindow, activeEngine, contextModel]);
 
-  const engineInfo = engines.find((e) => e.id === activeEngine);
   const supportsImages = engineInfo?.supportsImages ?? false;
   // 插件桥给出该工作区的引擎允许表(meta 形状留在插件侧,宿主不解释);
   // null = 非接管工作区,按本机探针展示。
@@ -393,6 +420,10 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     () => workspaceAllowedEngines(active?.workspacePath),
     [uiHooks, active?.workspacePath],
   );
+  const setConversationModel = useCallback(
+    (engine: string, model: string) => setModel(engine, model, catalogs[engine] !== undefined && catalogs[engine].remote !== true),
+    [setModel, catalogs],
+  );
   return {
     supportsImages, contextMax,
     menu: {
@@ -401,16 +432,16 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
       activeEngine,
       allowedEngines,
       modelsByEngine,
-      displayModels,
+      displayModels: selectedModels,
       displayEfforts,
       channelsByEngine,
-      displayProviders,
+      displayProviders: selectedChannels,
       ompServiceTier,
       codexServiceTier,
       permission,
       setActiveEngine,
       setPermission,
-      setModel,
+      setModel: setConversationModel,
       setEffort,
       setProvider,
       setOmpServiceTier,

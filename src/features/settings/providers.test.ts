@@ -1,5 +1,23 @@
 import { describe, expect, it } from "vitest";
-import { familyAliasOfEnvKey, providerFamilyModels, stripConventionEnv } from "./providers";
+import {
+  familyAliasOfEnvKey, providerEntries, providerFamilyModels, providerModelConnection, stripConventionEnv,
+} from "./providers";
+
+it("uses the legacy Codex endpoint only for flat channels", () => {
+  const baseUrl = "http://127.0.0.1:4100/v1";
+  const override = "http://127.0.0.1:4200/v1";
+  const raw = { baseUrl, env: { OPENAI_BASE_URL: override } };
+  const providers = {
+    flat: { baseUrl },
+    legacy: raw,
+    broken: { ...raw, settingsConfig: { config: "[test-placeholder" } },
+    malformed: { ...raw, settingsConfig: { config: 42 } },
+    unresolved: { ...raw, settingsConfig: { config: "model_providers.endpoint-a.base_url = ''" } },
+  };
+  const entries = providerEntries("codex", { current: null, providers });
+  expect(entries.map((entry) => providerModelConnection("codex", entry).baseUrl))
+    .toEqual([baseUrl, override, "", "", ""]);
+});
 
 describe("familyAliasOfEnvKey", () => {
   it("derives the alias id from the CLI's family env key shape", () => {

@@ -160,7 +160,7 @@ fn deleting_a_session_drops_its_recorded_frame_identities() {
     )
     .unwrap();
     for session_id in ["sid-1", "kept"] {
-        db.remember_session_provider("omp", session_id, "provider", 1)
+        db.remember_session_provider("omp", session_id, "provider", 1, false)
             .unwrap();
         let session = SessionMeta {
             engine: "omp".into(),

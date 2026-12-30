@@ -14,10 +14,14 @@ pub(super) async fn select_route(
         .map(str::trim)
         .filter(|id| !id.is_empty())
     {
-        let (provider, model) = crate::engine::models::dsh_selector(origin, id).await?;
         if killed.load(Ordering::SeqCst) {
             return Ok(None);
         }
+        let resolved = crate::engine::models::dsh_selector(origin, id).await;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let (provider, model) = resolved?;
         let mut args =
             json!({ "request": { "sessionId": session_id, "provider": provider, "model": model } });
         if let Some(effort) = req
@@ -29,7 +33,11 @@ pub(super) async fn select_route(
             args["request"]["effort"] = json!(effort);
             args["request"]["reasoningEffort"] = json!(effort);
         }
-        match host_call(origin, "session/selectModel", args).await {
+        let receipt = host_call(origin, "session/selectModel", args).await;
+        if killed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match receipt {
             Ok(receipt) => {
                 // 旧宿主可能只确认操作成功。文字仍能用请求值核对快照，
                 // 图片要修改供应商设置，必须得到明确的选模回执。

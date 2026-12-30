@@ -106,21 +106,24 @@ fn apply_memory(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<
     Ok(())
 }
 
+const SELECTION_REQUIRED: &str = "CCGUI_CODEX_PROVIDER_SELECTION_REQUIRED";
+const INVALID_TOML: &str = "Invalid Codex channel config.toml";
+
+pub(crate) fn channel_document(provider: &Value) -> Result<toml::Table, String> {
+    let Some(text) = provider.pointer("/settingsConfig/config") else {
+        return Ok(toml::Table::new());
+    };
+    // Do not put parser diagnostics here: they can contain credentials from TOML.
+    toml::from_str(text.as_str().ok_or(INVALID_TOML)?).map_err(|_| INVALID_TOML.into())
+}
+
 pub(super) fn channel_config(
     provider: &Value,
     env: &std::collections::HashMap<String, String>,
 ) -> Result<toml::Table, String> {
     use toml::Value as Toml;
-    let text = provider
-        .pointer("/settingsConfig/config")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    // Do not put parser diagnostics here: they can contain credentials from TOML.
-    let mut config: toml::Table =
-        toml::from_str(text).map_err(|_| "Invalid Codex channel config.toml".to_string())?;
-    let api_key = env.get("OPENAI_API_KEY");
-    let base_url = env.get("OPENAI_BASE_URL");
-    if text.trim().is_empty() {
+    let mut config = channel_document(provider)?;
+    if config.is_empty() {
         if let Some(model) = provider
             .get("model")
             .and_then(Value::as_str)
@@ -129,31 +132,94 @@ pub(super) fn channel_config(
             config.insert("model".into(), Toml::String(model.into()));
         }
     }
-    // A flat channel must select its own provider, even when the native file
-    // selects a different relay. Credentials travel in env, never in argv.
-    if !config.contains_key("model_provider") && (base_url.is_some() || api_key.is_some()) {
-        config.insert("model_provider".into(), Toml::String("ccgui".into()));
-        let table = toml::Table::from_iter([
-            ("name".into(), Toml::String("CC GUI".into())),
-            (
-                "base_url".into(),
-                Toml::String(
+    if let Some((id, url)) = channel_endpoint(&config, Some(env))? {
+        let id = id.to_owned();
+        config.insert("model_provider".into(), Toml::String(id.clone()));
+        // Keep the selected table's protocol, headers and other options intact.
+        let entries = config
+            .entry("model_providers")
+            .or_insert_with(|| Toml::Table(Default::default()))
+            .as_table_mut()
+            .ok_or(SELECTION_REQUIRED)?;
+        let table = entries.entry(id.clone()).or_insert_with(|| {
+            Toml::Table(toml::Table::from_iter([
+                (
+                    "name".into(),
+                    Toml::String(if id == "ccgui" { "CC GUI".into() } else { id }),
+                ),
+                ("wire_api".into(), Toml::String("responses".into())),
+            ]))
+        });
+        table
+            .as_table_mut()
+            .ok_or(SELECTION_REQUIRED)?
+            .insert("base_url".into(), Toml::String(url));
+    }
+    Ok(config)
+}
+
+// Only a document with no provider declarations can use legacy fields. In
+// particular an auth record cannot turn a failed selection into a default.
+pub(crate) fn channel_endpoint<'a>(
+    config: &'a toml::Table,
+    env: Option<&std::collections::HashMap<String, String>>,
+) -> Result<Option<(&'a str, String)>, String> {
+    let legacy_url = env.and_then(|env| env.get("OPENAI_BASE_URL"));
+    let legacy_auth = env.is_some_and(|env| env.contains_key("OPENAI_API_KEY"));
+    let providers = config
+        .get("model_providers")
+        .map(|value| value.as_table().ok_or(SELECTION_REQUIRED))
+        .transpose()?;
+    let selected = match config.get("model_provider") {
+        Some(value) => value.as_str().ok_or(SELECTION_REQUIRED)?,
+        None => match providers {
+            Some(entries) if entries.len() == 1 => entries.keys().next().unwrap(),
+            Some(_) => return Err(SELECTION_REQUIRED.into()),
+            None if legacy_url.is_some() || legacy_auth => "ccgui",
+            None => return Ok(None),
+        },
+    };
+    if selected.trim().is_empty() || selected.chars().any(char::is_control) {
+        return Err(SELECTION_REQUIRED.into());
+    }
+    match providers.and_then(|entries| entries.get(selected)) {
+        Some(entry) => {
+            let url = entry
+                .get("base_url")
+                .and_then(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .ok_or(SELECTION_REQUIRED)?;
+            Ok(Some((selected, url.to_owned())))
+        }
+        // A bare native provider ID carries no channel endpoint or credentials.
+        // Fork validation can compare its identity. Save and launch still need
+        // a concrete destination and must not synthesize one for that ID.
+        None if selected != "openai"
+            && providers.is_none()
+            && env.is_some_and(|env| env.is_empty()) =>
+        {
+            Ok(None)
+        }
+        None => {
+            let flat = !config.contains_key("model_provider");
+            if flat || selected == "openai" {
+                // Explicit built-in selection ignores any stale endpoint mirror.
+                let base_url = if flat { legacy_url } else { None };
+                return Ok(Some((
+                    selected,
                     base_url
                         .cloned()
                         .unwrap_or_else(|| "https://api.openai.com/v1".into()),
-                ),
-            ),
-            ("wire_api".into(), Toml::String("responses".into())),
-        ]);
-        config.insert(
-            "model_providers".into(),
-            Toml::Table(toml::Table::from_iter([(
-                "ccgui".into(),
-                Toml::Table(table),
-            )])),
-        );
+                )));
+            }
+            Err(SELECTION_REQUIRED.into())
+        }
     }
-    Ok(config)
+}
+
+pub(crate) fn codex_config_base_url(config: &toml::Table) -> Result<Option<String>, String> {
+    Ok(channel_endpoint(config, None)?.map(|(_, url)| url))
 }
 
 fn configure_channel_auth(
@@ -259,6 +325,9 @@ pub(super) fn apply_channel(
     req: &SendRequest,
 ) -> Result<(), String> {
     let mut config = channel_config(provider, env)?;
+    if config.contains_key("model_provider") && !config.contains_key("model_providers") {
+        return Err(SELECTION_REQUIRED.into());
+    }
     configure_channel_auth(command, &mut config, env)?;
     // Keep the existing provider contract: unrelated native hooks, trust and
     // MCP settings are inherited, not replaced by a channel's document.

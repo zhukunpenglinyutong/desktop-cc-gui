@@ -16,6 +16,7 @@ import {
   staleRunKey,
   patchSession,
   rememberSettledRun,
+  releaseDetachedLaunch,
   runRouting,
   recordTerminal,
   setSessionFlag,
@@ -93,12 +94,15 @@ export function settleOrphanedRuns(
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void,
   orphaned: Array<[string, string]>,
 ) {
+  orphaned = orphaned.filter(([id, key]) => !runRouting.has(id) || runRouting.get(id) === key);
   if (orphaned.length === 0) return;
   // Capture this before finishing the lifecycles. A remote archive may
   // already have dropped the entire session, including its shortcut flag.
   let releaseComputerUse = orphaned.some(([id]) => runLifecycles.get(id)?.computerUse);
   const byKey = new Map<string, string[]>();
+  const owners = new Map<string, string>();
   for (const [runId, key] of orphaned) {
+    owners.set(runId, runLifecycles.get(runId)?.turnId ?? runId);
     runRouting.delete(runId);
     untrackRun(runId);
     recordTerminal(runId, "error", true);
@@ -109,20 +113,25 @@ export function settleOrphanedRuns(
   }
   // Drain a session only once, and never consume a replacement's buffer.
   const runningKeys = new Set(runRouting.values());
+  const finalFrames = new Map<string, string>();
   for (const [runId, key] of orphaned) {
     dropRunUsage(runId);
     const buffered = flushInternalFrameDelta(runId);
-    if (buffered && !runningKeys.has(key)) bufferStreamPart(key, "delta", buffered, null);
+    if (buffered) finalFrames.set(key, (finalFrames.get(key) ?? "") + buffered);
     finishRunLifecycle(runId, "failed");
   }
   set((s) => {
     let streamingByKey = s.streamingByKey;
     let retryingByKey = s.retryingByKey;
     let bySession = s.bySession;
+    let unseen = s.unseen;
     for (const [key, ids] of byKey) {
       const cur = bySession[key];
-      const idle = !runningKeys.has(key) && !hasUnackedSend(key);
+      const owns = (id: string | undefined) => !!id && ids.some(run => run === id || owners.get(run) === id);
+      const idle = !runningKeys.has(key) && !hasUnackedSend(key) && (!cur?.activeRunId || owns(cur.activeRunId));
       if (idle) {
+        const buffered = finalFrames.get(key);
+        if (buffered) bufferStreamPart(key, "delta", buffered, null);
         retryingKeys.delete(key);
         streamingByKey = setSessionFlag(streamingByKey, key, false);
         retryingByKey = setSessionFlag(retryingByKey, key, false);
@@ -137,12 +146,23 @@ export function settleOrphanedRuns(
         ...cur,
         messages: cancelPendingQuestions(messages, ids),
         settledRunIds: rememberSettledRun(cur, ...ids),
-        ...(idle && { streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null }),
+        ...(owns(cur.activeRunId) && { activeRunId: undefined }),
+        ...(owns(cur.pendingRunId) && { pendingRunId: undefined }),
+        ...(owns(cur.resumedRunId) && { resumedRunId: undefined }),
+        ...(idle && { streaming: false, turnStartedAt: null, turnUsage: null, retry: null, compaction: null, lastCompletedRunId: undefined }),
       };
+      if (idle && key.startsWith("launch:")) {
+        const owner = ids.find(id => key.startsWith(`launch:${owners.get(id)}:new:`));
+        if (owner) {
+          const patch = releaseDetachedLaunch({ ...s, bySession, streamingByKey, retryingByKey, unseen }, key, owners.get(owner)!);
+          bySession = patch.bySession ?? bySession;
+          unseen = patch.unseen ?? unseen;
+        }
+      }
       if (ids.some(id => ownsComputerUse(cur, id))) releaseComputerUse = true;
     }
     if (releaseComputerUse && computerUseRuns(s).length) releaseComputerUse = false;
-    return { bySession, streamingByKey, retryingByKey };
+    return { bySession, streamingByKey, retryingByKey, unseen };
   });
   if (releaseComputerUse) setComputerUseShortcut(false);
 }
@@ -280,7 +300,11 @@ export function onError(
         [key]: {
           ...cur,
           messages,
+          ...(!continuing && (cur.activeRunId === event.runId ||
+            (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId))
+            ? { pendingRunId: undefined } : {}),
           error: cur.deliveryUncertain ? cur.error : errorMessage,
+          lastCompletedRunId: undefined,
           codexProviderConflict: providerError?.channel && !continuing && !cur.interrupted
             ? { message: errorMessage, channel: providerError.channel, restored } : undefined,
           deliveryUncertain: cur.deliveryUncertain || uncertain,
@@ -288,6 +312,9 @@ export function onError(
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           turnUsage: null,
+          activeRunId: cur.activeRunId === event.runId ||
+            (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId) ||
+            (!continuing && cur.resumedRunId === event.runId) ? undefined : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -305,6 +332,10 @@ export function onError(
   deps.markUnseenIfBackground(key);
   dispatchNormalized(event);
   finishRunLifecycle(event.runId, "failed", typeof event.data === "string" ? event.data : undefined, event.sessionId);
+  if (key.startsWith("launch:")) {
+    deps.set(s => releaseDetachedLaunch(s, key, prev.pendingRunId ?? event.runId));
+    if (!deps.get().bySession[key]) return;
+  }
   if (!prev.interrupted) {
     if (looksLikeDisconnection(rawError)) {
       void notices.notifyInterrupted(key, errorMessage);
@@ -320,7 +351,7 @@ export function onError(
   // A provider mismatch blocks the entire thread. Keep queued input here
   // until the user restores the old channel or chooses what to send next.
   if (!providerError && !prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
-      rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
+      rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key, event.runId);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
 }
@@ -351,7 +382,7 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_QODER_MODEL_ID_UNSUPPORTED") {
     return i18n.t("chat.qoderModelIdUnsupported");
   }
-  return message;
+  return errorText(message);
 }
 
 /**
@@ -458,13 +489,20 @@ function settleReply(
         [key]: {
           ...cur,
           messages,
+          ...(!continuing && (cur.activeRunId === event.runId ||
+            (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId))
+            ? { pendingRunId: undefined } : {}),
           error: cur.deliveryUncertain ? cur.error : null,
+          lastCompletedRunId: continuing || cur.interrupted ? undefined : event.runId,
           resumedRunId: undefined,
           streaming: continuing,
           turnStartedAt: continuing ? cur.turnStartedAt : null,
           usage: settledUsage,
           turnUsage: null,
           interrupted: false,
+          activeRunId: cur.activeRunId === event.runId ||
+            (cur.activeRunId !== undefined && runLifecycles.get(event.runId)?.turnId === cur.activeRunId) ||
+            (!continuing && cur.resumedRunId === event.runId) ? undefined : cur.activeRunId,
           settledRunIds: rememberSettledRun(cur, event.runId),
         },
       },
@@ -498,6 +536,10 @@ export function onDone(
   dispatchNormalized(event, { status: cancelled ? "cancelled" : "completed" });
   finishRunLifecycle(event.runId, cancelled ? "cancelled" : "completed", undefined, event.sessionId);
   untrackRun(event.runId);
+  if (key.startsWith("launch:")) {
+    deps.set(s => releaseDetachedLaunch(s, key, prev.pendingRunId ?? event.runId));
+    if (!deps.get().bySession[key]) return;
+  }
   scheduleIncompleteHistoryReload(key, deps);
   // Native file changed; refresh list cache in background.
   void ipc.rescanSessions().catch(() => {});
@@ -513,7 +555,7 @@ export function onDone(
     // have raised its own notice already; notifyTurnComplete skips the second.
     const start = prev.streaming ? turnStartIndex(finalMessages, prev.observedTurn) : finalMessages.length;
     void notices.notifyTurnComplete(key, turnReplyText(finalMessages, start), turnAwaitsUser(finalMessages, start));
-    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key);
+    if (!continuing && !prev.deliveryUncertain) deps.drainQueue(key, event.runId);
     // Claude's result line and OMP ACP's prompt result report the turn's
     // summed usage (every request of the turn added up), and OMP's ACP
     // `usage_update` only carries total `used`/`size` without the per-bucket

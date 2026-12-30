@@ -4,8 +4,9 @@
 //! ~/.claude/settings.json (settings.local.json overrides it). The concrete
 //! model id each alias resolves to is read from the registry the CLI embeds
 //! in its own binary, so the picker names the real model instead of the
-//! bare family name. No relay probe: the /model menu is built into the CLI
-//! binary, so a channel's /v1/models would list ids the CLI never offers.
+//! bare family name. These are selectors for the official CLI configuration.
+//! The picker discovers a selected relay's own models separately through
+//! `fetch_provider_models`, keeping its IDs out of this alias catalog.
 
 use std::path::PathBuf;
 

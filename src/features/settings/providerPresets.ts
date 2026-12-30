@@ -1,3 +1,4 @@
+import { parse } from "smol-toml";
 /** Preset tables and config templates for ProviderDialog, ported from the
  *  reference desktop-cc-gui's features/vendors/types.ts. */
 
@@ -95,6 +96,11 @@ export function claudeTemplateJson(
   extraEnv: Record<string, string> = {},
 ): string {
   const config = buildDefaultClaudeSettings();
+  if (baseUrl !== OFFICIAL_BASE_URL) {
+    for (const { envKey } of CLAUDE_MODEL_SLOTS) delete config.env[envKey];
+    delete config.env.ANTHROPIC_SMALL_FAST_MODEL;
+    delete config.model;
+  }
   config.env.ANTHROPIC_BASE_URL = baseUrl;
   config.env.ANTHROPIC_AUTH_TOKEN = apiKey;
   for (const [key, val] of Object.entries(extraEnv)) {
@@ -139,15 +145,135 @@ export const OFFICIAL_CODEX_CONFIG_TOML = buildCodexConfigToml(
   "openai",
 );
 
-/** First `base_url = "…"` in a config.toml — display/preset-match mirror; the
- *  backend applies the TOML itself, this is only for the UI. */
-export function tomlBaseUrl(toml: string): string {
-  return toml.match(/^\s*base_url\s*=\s*"([^"]*)"/m)?.[1] ?? "";
+type CodexEndpoint =
+  | { kind: "selected"; baseUrl: string }
+  | { kind: "absent" | "selection-required" | "invalid-toml"; baseUrl: "" };
+
+function isTable(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
 }
 
-/** Top-level `model = "…"`. */
+/** Mirror channel_endpoint in the Codex adapter. An unresolved selection must
+ * never be interpreted as a legacy channel with a usable flat address. */
+export function codexEndpoint(toml: string): CodexEndpoint {
+  let config: Record<string, unknown>;
+  try {
+    config = parse(toml);
+  } catch {
+    return { kind: "invalid-toml", baseUrl: "" };
+  }
+  const required = { kind: "selection-required", baseUrl: "" } as const;
+  const providers = config.model_providers;
+  if (providers !== undefined && !isTable(providers)) return required;
+  let selected = config.model_provider;
+  if (selected === undefined) {
+    if (!providers) return { kind: "absent", baseUrl: "" };
+    const ids = Object.keys(providers);
+    if (ids.length !== 1) return required;
+    selected = ids[0];
+  }
+  if (typeof selected !== "string" || !selected.trim() || /\p{Cc}/u.test(selected)) return required;
+  if (!providers || !Object.hasOwn(providers, selected)) {
+    return selected === "openai" ? { kind: "selected", baseUrl: OFFICIAL_CODEX_BASE_URL } : required;
+  }
+  const entry = providers[selected];
+  if (!isTable(entry) || typeof entry.base_url !== "string") return required;
+  const baseUrl = entry.base_url.trim();
+  return baseUrl ? { kind: "selected", baseUrl } : required;
+}
+
+export function tomlBaseUrl(toml: string): string {
+  return codexEndpoint(toml).baseUrl;
+}
+
+/** Skip a TOML string, including multiline strings and quoted keys. The
+ * document is validated by the TOML parser before this scanner runs. */
+function tomlStringEnd(source: string, start: number): number {
+  const quote = source[start];
+  const multiline = source.slice(start, start + 3) === quote.repeat(3);
+  let at = start + (multiline ? 3 : 1);
+  while (at < source.length) {
+    if (quote === '"' && source[at] === String.fromCharCode(92)) { at += 2; continue; }
+    if (source[at] === quote) {
+      if (!multiline) return at + 1;
+      let end = at;
+      while (source[end] === quote) end++;
+      if (end - at >= 3) return end;
+      at = end;
+    } else at++;
+  }
+  throw new Error("Unterminated TOML string");
+}
+
+/** Locate the value span of the root model assignment. Parsing identifies
+ * the key; scanning preserves all unrelated bytes, comments and line endings. */
+function rootModelSpan(source: string): [number, number] | undefined {
+  let at = 0;
+  while (at < source.length) {
+    while (/\s/.test(source[at] ?? "") && at < source.length) at++;
+    if (source[at] === "#") {
+      const newline = source.indexOf("\n", at);
+      at = newline < 0 ? source.length : newline + 1;
+      continue;
+    }
+    if (at >= source.length || source[at] === "[") return undefined;
+    const keyStart = at;
+    while (at < source.length && source[at] !== "=") {
+      if (source[at] === '"' || source[at] === "'") at = tomlStringEnd(source, at);
+      else at++;
+    }
+    const key = source.slice(keyStart, at).trim();
+    at++;
+    while (source[at] === " " || source[at] === "	") at++;
+    const start = at;
+    let depth = 0;
+    while (at < source.length) {
+      const char = source[at];
+      if (char === '"' || char === "'") { at = tomlStringEnd(source, at); continue; }
+      if (char === "#") {
+        if (!depth) break;
+        const newline = source.indexOf("\n", at);
+        at = newline < 0 ? source.length : newline + 1;
+        continue;
+      }
+      if (!depth && (char === "\n" || char === "\r")) break;
+      if (char === "[" || char === "{") depth++;
+      if (char === "]" || char === "}") depth--;
+      at++;
+    }
+    const parsedKey = parse(`${key} = ""`);
+    if (parsedKey.model === "") {
+      let end = at;
+      while (end > start && /[ 	]/.test(source[end - 1])) end--;
+      return [start, end];
+    }
+    if (source[at] === "#") {
+      const newline = source.indexOf("\n", at);
+      at = newline < 0 ? source.length : newline + 1;
+    }
+  }
+  return undefined;
+}
+
 export function tomlModel(toml: string): string {
-  return toml.match(/^\s*model\s*=\s*"([^"]+)"/m)?.[1] ?? "";
+  try {
+    const model = parse(toml).model;
+    return typeof model === "string" ? model.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export function setTomlModel(toml: string, model: string): string {
+  parse(toml);
+  const span = rootModelSpan(toml);
+  const literal = tomlString(model);
+  const newline = toml.includes("\r\n") ? "\r\n" : "\n";
+  const updated = span
+    ? toml.slice(0, span[0]) + literal + toml.slice(span[1])
+    : `model = ${literal}${newline}${toml}`;
+  parse(updated);
+  return updated;
 }
 
 /** OPENAI_API_KEY out of an auth.json text; "" when unparseable/absent. */

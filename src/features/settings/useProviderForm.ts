@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
-import type { EngineId } from "./providers";
+import { isChatModelId, normalizeModelIds, providerModel, type EngineId } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import {
   CLAUDE_MODEL_SLOTS,
@@ -13,8 +13,9 @@ import {
   authJsonApiKey,
   buildCodexConfigToml,
   claudeTemplateJson,
+  codexEndpoint,
   findMatchedPreset,
-  tomlBaseUrl,
+  setTomlModel,
   tomlModel,
   type ClaudeModelSlot,
   type ProviderPreset,
@@ -39,6 +40,7 @@ const EMPTY_SLOTS: Record<ClaudeModelSlot, string> = { fable: "", sonnet: "", op
  *  same way. */
 function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFormValue {
   const base: ProviderFormValue = { ...EMPTY_FORM, ...initial };
+  if (base.models) base.models = normalizeModelIds(base.models);
   if (engine === "claude") {
     if (base.settingsJson.trim()) return base;
     if (initial) {
@@ -70,7 +72,11 @@ function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFor
               "chat",
             )
           : OFFICIAL_CODEX_CONFIG_TOML,
-      authJson: base.authJson.trim() ? base.authJson : DEFAULT_CODEX_AUTH_JSON,
+      authJson: base.authJson.trim()
+        ? base.authJson
+        : base.apiKey
+          ? JSON.stringify({ OPENAI_API_KEY: base.apiKey }, null, 2)
+          : DEFAULT_CODEX_AUTH_JSON,
     };
   }
   return base;
@@ -268,18 +274,16 @@ function useModelFetch(baseUrl: string, apiKey: string) {
   }, [baseUrl, apiKey, resetFetch]);
 
   const handleFetchModels = async () => {
+    if (!baseUrl) return;
     const id = ++request.current;
-    if (!baseUrl) {
-      setFetchError(t("settings.cliFetchModelsNeedUrl"));
-      return;
-    }
     setFetching(true);
     setFetchError("");
     try {
       const result = await ipc.fetchProviderModels(baseUrl, apiKey);
       if (id !== request.current) return;
-      setFetchedModels(result.models);
-      if (result.models.length === 0) setFetchError(t("settings.cliFetchModelsEmpty"));
+      const ids = normalizeModelIds(result.models);
+      setFetchedModels(ids);
+      if (ids.length === 0) setFetchError(t("settings.cliFetchModelsEmpty"));
     } catch (e) {
       if (id !== request.current) return;
       const message = e instanceof Error ? e.message : String(e);
@@ -299,18 +303,6 @@ function canParseJson(text: string) {
     return false;
   }
 }
-
-function submissionValue(isCodex: boolean, value: ProviderFormValue): ProviderFormValue {
-  if (!isCodex) return value;
-  // Mirror the visible Codex fields without reserializing either native file.
-  return {
-    ...value,
-    baseUrl: tomlBaseUrl(value.configToml),
-    apiKey: authJsonApiKey(value.authJson),
-    model: tomlModel(value.configToml),
-  };
-}
-
 
 /**
  * Form state + mutations for ProviderDialog: the flat ProviderFormValue, the
@@ -332,12 +324,25 @@ export function useProviderForm({
   const isCodex = engine === "codex";
   const [value, setValue] = useState<ProviderFormValue>(() => initialForm(engine, initial));
   const [authError, setAuthError] = useState("");
+  const [tomlError, setTomlError] = useState("");
   const presets = PRESETS[engine] ?? [];
-  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
-  const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl;
+  const patch = (p: Partial<ProviderFormValue>) => {
+    if (p.configToml !== undefined) setTomlError("");
+    setValue((v) => ({ ...v, ...p }));
+  };
+  const endpoint = useMemo(
+    () => isCodex ? codexEndpoint(value.configToml) : undefined,
+    [isCodex, value.configToml],
+  );
+  const endpointError = endpoint?.kind === "selection-required"
+    ? "chat.codexProviderSelectionRequired"
+    : endpoint?.kind === "invalid-toml" ? "settings.cliConfigTomlError" : undefined;
+  const baseUrl = endpoint?.baseUrl ?? value.baseUrl;
+  const apiKey = isCodex ? authJsonApiKey(value.authJson) : value.apiKey;
+  const authValid = !isCodex || !value.authJson.trim() || canParseJson(value.authJson);
   const { resetFetch, ...models } = useModelFetch(
-    isCodex ? baseUrl : baseUrl.trim(),
-    isCodex ? authJsonApiKey(value.authJson) : value.apiKey,
+    authValid ? baseUrl.trim() : "",
+    apiKey,
   );
   const claude = useClaudeFields(isClaude, initial, value, setValue);
   const { slots, setSlots, jsonError, jsonValid, updateClaudeEnv, onJsonChange, handleFormatJson } = claude;
@@ -359,16 +364,38 @@ export function useProviderForm({
       : false;
   const matchedPreset = findMatchedPreset(presets, baseUrl);
 
-  const authValid = !isCodex || !value.authJson.trim() || canParseJson(value.authJson);
+  const defaultModel = isClaude
+    ? jsonValid ? providerModel(engine, { settingsConfig: JSON.parse(value.settingsJson || "{}") }) : ""
+    : isCodex ? tomlModel(value.configToml) : value.model.trim();
+  const setDefaultModel = (model: string) => {
+    if (!isChatModelId(model)) return;
+    if (isClaude) updateClaudeEnv("ANTHROPIC_MODEL", model);
+    else if (isCodex) {
+      try {
+        patch({ configToml: setTomlModel(value.configToml, model) });
+      } catch {
+        setTomlError(t("settings.cliConfigTomlError"));
+        return;
+      }
+    }
+    else patch({ model });
+    setValue((v) => ({ ...v, models: normalizeModelIds([...(v.models ?? []), model]) }));
+  };
+
   const valid =
     value.name.trim() !== "" &&
-    (isCodex ? value.configToml.trim() !== "" : value.baseUrl.trim() !== "") &&
+    (isCodex ? value.configToml.trim() !== "" && !endpointError : value.baseUrl.trim() !== "") &&
     jsonValid &&
     authValid;
 
   const submit = () => {
     if (!valid) return;
-    onSubmit(submissionValue(isCodex, value));
+    const selected = value.models === undefined && !models.fetchedModels.length
+      ? undefined
+      : normalizeModelIds(value.models ?? []);
+    // Use the same endpoint as refresh without reserializing either native file.
+    const mirrors = isCodex ? { baseUrl, apiKey, model: defaultModel } : {};
+    onSubmit({ ...value, ...mirrors, models: selected });
   };
 
   return {
@@ -380,6 +407,11 @@ export function useProviderForm({
     authError,
     setAuthError,
     ...models,
+    tomlError: endpointError ? t(endpointError) : tomlError,
+    modelChoices: normalizeModelIds([...(initial?.models ?? []), ...models.fetchedModels]),
+    defaultModel,
+    canFetchModels: Boolean(baseUrl.trim()) && jsonValid && authValid,
+    setDefaultModel,
     ...selection,
     presets,
     official,

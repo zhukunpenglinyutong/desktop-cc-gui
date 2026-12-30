@@ -13,6 +13,7 @@ vi.mock("@/lib/ipc", () => ({
     grantRoot: vi.fn(async () => {}),
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
+    bindSessionProviderIfAbsent: vi.fn(async () => true),
     rememberSessionProvider: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     listEngines: vi.fn(async () => []),

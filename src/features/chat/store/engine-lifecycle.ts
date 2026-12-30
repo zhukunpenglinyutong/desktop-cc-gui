@@ -1,8 +1,8 @@
-import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { sessionForHistoryKey } from "./session-utils";
-import { runRouting } from "./stream";
+import { runRouting, settledRuns, stoppingRuns } from "./stream";
+import { parseDraftSessionKey, sessionKey } from "./persistence";
 import type { RegisteredInternalMessageCapture } from "@/features/plugins/runtime/hooks";
 import {
   dispatchAfterTurn,
@@ -25,7 +25,6 @@ interface RunLifecycle {
   workspace: WorkspaceMetadata;
   captures: RegisteredInternalMessageCapture[];
   /** Stored with the run so cancellation or tab reuse cannot leak a choice. */
-  initialSelection?: LaunchSelection;
   acceptedFrames?: string[];
   launchSettled?: boolean;
   /** A previous Claude turn settled while this send still owned the composer. */
@@ -44,20 +43,56 @@ const captureBuffers = new Map<string, CaptureBuffer>();
  * emit session/delta/done before the send resolves, so the lifecycle is
  * registered under the requested id. Only the send result may change that id. */
 export const pendingRuns = new Map<string, RunLifecycle>();
+// The optimistic row owns the composer before beforeTurn has produced a
+// lifecycle. Several replacements can be waiting on hooks for the same key.
+const preparations = new Map<string, string>();
+
+export function beginPreparation(key: string, runId: string): void {
+  preparations.set(runId, key);
+}
+
+export function finishPreparation(
+  key: string,
+  runId: string,
+  outcome: "accepted" | "rejected" | "cancelled",
+  replayUnclaimed: () => void,
+): void {
+  if (preparations.get(runId) !== key) return;
+  preparations.delete(runId);
+  if (outcome !== "accepted") bufferedEarlyEvents.delete(runId);
+  if (outcome === "cancelled") rememberRunId(runId, "cancelled");
+  // The caller has already restored the composer or routed the real ACK.
+  replayUnclaimed();
+}
+
 /** Run ids already bound to a lifecycle (bounded, oldest first). Keeps a
  * trailing event from a settled run off another run's pending lifecycle. */
-const knownRunIds = new Set<string>();
+const knownRunIds = new Map<string, "bound" | "cancelled">();
 const KNOWN_RUN_ID_LIMIT = 512;
 /** Events that outran an ambiguous set of same-engine pending sends. The
  * SendResult later identifies the owner and replays that run in order. */
 interface EarlyEvents {
+  engine: string;
+  sessionId: string | null;
+  seen: Set<string>;
   events: ChatEngineEvent[];
   bytes: number;
   incomplete: boolean;
+  terminalReserveUsed?: boolean;
 }
 export const bufferedEarlyEvents = new Map<string, EarlyEvents>();
 const BUFFERED_EARLY_RUN_LIMIT = 64;
 const EARLY_BYTES_PER_RUN = 2 * 1024 * 1024;
+const EARLY_EVENTS_PER_RUN = 4096;
+const EARLY_CONTROL_RESERVE = 64;
+
+export function eventSessionId(event: ChatEngineEvent): string | null {
+  return event.sessionId || (event.kind === "session" && typeof event.data === "string" ? event.data : null);
+}
+
+export function eventIdentity(event: ChatEngineEvent): string {
+  return `${event.seq}:${event.kind}`;
+}
 
 export function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDeps): void {
   if (!deps.get().bySession[key]?.recoverEarlyHistory) return;
@@ -71,7 +106,14 @@ export function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDe
 }
 
 export function bufferEarlyEvent(event: ChatEngineEvent): void {
-  const batch = bufferedEarlyEvents.get(event.runId) ?? { events: [], bytes: 0, incomplete: false };
+  const sessionId = eventSessionId(event);
+  const batch: EarlyEvents = bufferedEarlyEvents.get(event.runId) ?? {
+    engine: event.engine, sessionId, seen: new Set(), events: [], bytes: 0, incomplete: false,
+  };
+  if (batch.engine !== event.engine || (sessionId && batch.sessionId && batch.sessionId !== sessionId)) return;
+  batch.sessionId ??= sessionId;
+  const identity = eventIdentity(event);
+  if (batch.seen.has(identity)) return;
   bufferedEarlyEvents.delete(event.runId);
   bufferedEarlyEvents.set(event.runId, batch);
   if (bufferedEarlyEvents.size > BUFFERED_EARLY_RUN_LIMIT) {
@@ -79,31 +121,39 @@ export function bufferEarlyEvent(event: ChatEngineEvent): void {
     if (oldest !== undefined) bufferedEarlyEvents.delete(oldest);
   }
   const buffered = batch.events;
-  // Bound memory rather than counting deltas. Never delete the unconfirmed
-  // prefix or lose the terminal receipt when a legacy send ACK is delayed.
-  const size = 192 + 2 * (typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? null)).length;
-  if (batch.bytes + size > EARLY_BYTES_PER_RUN && event.kind !== "done" && event.kind !== "error") {
+  // Keep room for identity, cards and the terminal receipt even if the
+  // content budget was exhausted by many tiny events or a single large one.
+  let size = 192 + 2 * (typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? null)).length;
+  const terminal = event.kind === "done" || event.kind === "error";
+  const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session" ||
+    event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled";
+  const maxEvents = EARLY_EVENTS_PER_RUN + (interactive || terminal ? EARLY_CONTROL_RESERVE : 0);
+  const maxBytes = EARLY_BYTES_PER_RUN * (interactive || terminal ? 2 : 1);
+  if (buffered.length >= maxEvents || batch.bytes + size > maxBytes) {
     batch.incomplete = true;
-    // Leave a bounded reserve for routing and interactive cards.
-    const interactive = event.kind === "question" || event.kind === "plan_review" || event.kind === "session" ||
-      event.kind === "turn_resumed" || event.kind === "question_settled" || event.kind === "plan_review_settled";
-    if (!interactive || batch.bytes + size > 2 * EARLY_BYTES_PER_RUN) return;
+    if (!terminal || batch.terminalReserveUsed) return;
+    batch.terminalReserveUsed = true;
+    // Reserve one final receipt. Only a payload that itself exceeds the
+    // control budget needs to fall back to history for its details.
+    if (size > EARLY_BYTES_PER_RUN) {
+      event = { ...event, data: event.kind === "done" ? { usage: null } : "" };
+      size = 192 + 2 * JSON.stringify(event.data).length;
+    }
   }
   batch.bytes += size;
-  const last = buffered.at(-1);
-  if (last?.kind === event.kind &&
-      (event.kind === "delta" || event.kind === "thinking") &&
-      typeof last.data === "string" && typeof event.data === "string" && last.data.length < 64 * 1024) {
-    buffered[buffered.length - 1] = { ...event, data: last.data + event.data };
-  } else {
-    buffered.push(event);
-  }
+  buffered.push(event);
+  batch.seen.add(identity);
 }
 
-function rememberRunId(runId: string): void {
-  knownRunIds.add(runId);
+export function wasCancelled(runId: string): boolean {
+  return knownRunIds.get(runId) === "cancelled";
+}
+
+function rememberRunId(runId: string, status: "bound" | "cancelled" = "bound"): void {
+  knownRunIds.delete(runId);
+  knownRunIds.set(runId, status);
   if (knownRunIds.size > KNOWN_RUN_ID_LIMIT) {
-    const oldest = knownRunIds.values().next().value;
+    const oldest = knownRunIds.keys().next().value;
     if (oldest !== undefined) knownRunIds.delete(oldest);
   }
 }
@@ -189,7 +239,7 @@ export function bindRunLifecycle(
       persistAcceptedFrames(bound);
     }
     pendingRuns.delete(placeholderId);
-    rememberRunId(runId);
+    if (bound || !wasCancelled(runId)) rememberRunId(runId);
     return;
   }
   if (sessionId) {
@@ -212,12 +262,46 @@ export function bindRunLifecycle(
 
 // A same-session broadcast can be another client's launch. Only the ACK
 // can identify a legacy backend's replacement for our requested run id.
-export function awaitingOwner(event: ChatEngineEvent): boolean {
-  if (!pendingRuns.size || runRouting.has(event.runId) ||
-      runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
+export function bindUnboundRun(event: ChatEngineEvent): boolean {
+  if (runLifecycles.has(event.runId) || knownRunIds.has(event.runId)) return false;
+  let match: string | undefined;
+  for (const [placeholder, lifecycle] of pendingRuns) {
+    if (lifecycle.engine !== event.engine) continue;
+    // A new-session send has no native identity yet. Engine events are
+    // broadcast across clients, so even a unique pending send cannot claim
+    // an event until its own send result supplies the run id. Keep it
+    // buffered for replay after that result resolves.
+    if (lifecycle.sessionId === null) continue;
+    if (
+      // Engine events broadcast to every attached client. A pending send that
+      // already knows its native session must only adopt events carrying that
+      // exact id: an identity-less event can belong to a foreign run (a phone
+      // driving the same engine), and binding it would rekey this turn's
+      // capture buffer and hooks onto the wrong run. Unbound events are
+      // buffered and replayed once the send resolves, so nothing is lost.
+      lifecycle.sessionId !== event.sessionId
+    ) continue;
+    if (match !== undefined) return false;
+    match = placeholder;
+  }
+  if (match === undefined) return false;
+  bindRunLifecycle(match, event.runId);
+  return true;
+}
+
+export function awaitingOwner(event: Pick<ChatEngineEvent, "engine" | "sessionId" | "runId">): boolean {
+  if ((!pendingRuns.size && !preparations.size) || runRouting.has(event.runId) ||
+      runLifecycles.has(event.runId) || knownRunIds.has(event.runId) ||
+      stoppingRuns.has(event.runId) || settledRuns.has(event.runId)) return false;
+  for (const key of preparations.values()) {
+    const draft = parseDraftSessionKey(key);
+    if (draft ? draft.engine === event.engine : event.sessionId
+      ? key === sessionKey(event.engine, event.sessionId, "")
+      : key.startsWith(event.engine + "/")) return true;
+  }
   for (const pending of pendingRuns.values()) {
     if (pending.engine === event.engine &&
-        (!pending.sessionId || pending.sessionId === event.sessionId)) return true;
+        (!event.sessionId || !pending.sessionId || pending.sessionId === event.sessionId)) return true;
   }
   return false;
 }
@@ -228,6 +312,9 @@ export function finishRunLifecycle(
   error?: string,
   sessionId?: string | null,
 ): void {
+  // Local Stop can retire the last visible row before the backend emits
+  // anything. Keep the identity even for an observed run with no hooks.
+  if (status === "cancelled" && !settledRuns.has(runId)) rememberRunId(runId, "cancelled");
   const lifecycle = runLifecycles.get(runId);
   if (!lifecycle) return;
   if (sessionId) lifecycle.sessionId = sessionId;

@@ -4,12 +4,12 @@ import { parseAppCommand, matchAppCommand } from "./app-commands";
 import { useChatStore } from "@/features/chat/store";
 import { handleEngineEvents, type EngineEventDeps } from "@/features/chat/store/engine-events";
 import { sessionKey } from "@/features/chat/store/persistence";
-import { EMPTY_SESSION } from "@/features/chat/store/stream";
+import { EMPTY_SESSION, runRouting } from "@/features/chat/store/stream";
 import { useSlashCommandStore } from "./slash-commands";
 
 vi.mock("@/lib/ipc", () => ({
   ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
+    sendMessage: vi.fn(async ({ runId }: { runId: string }) => ({ runId, sessionId: null })),
     rememberSessionModel: vi.fn(async () => {}),
     rememberSessionEffort: vi.fn(async () => {}),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
@@ -213,8 +213,7 @@ describe("compaction progress", () => {
         }),
       );
     });
-    // The store routes events by its own requested run id, not the mocked
-    // response — replay the id sendMessage actually received.
+    // The default host echoes the requested run id.
     const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
     // The run settles: done event clears streaming, the store drains the flag.
     handleEngineEvents(
@@ -223,5 +222,27 @@ describe("compaction progress", () => {
     );
     await compacting;
     expect(useChatStore.getState().bySession[KEY].compaction).toBeNull();
+  });
+
+  it("settles /compact once under a legacy host's replacement run id", async () => {
+    const tab = { engine: "omp", sessionId: "s-1", workspacePath: WS };
+    useChatStore.setState({ activeEngine: "omp", active: tab, openTabs: [tab] });
+    const runId = "legacy-compact";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: null });
+    const compacting = useChatStore.getState().compactContext();
+    await vi.waitFor(() => expect(runRouting.get(runId)).toBe(KEY));
+    const requested = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    expect(requested).not.toBe(runId);
+    expect(runRouting.has(requested)).toBe(false);
+    expect(useChatStore.getState().bySession[KEY].compaction).toMatchObject({ automatic: false });
+    const handlers = { ...deps(), turnSettled: vi.fn(), drainQueue: vi.fn() };
+    const done = { ...tab, runId, seq: 9, kind: "done" as const, data: { usage: null } };
+    handleEngineEvents([done, done], handlers);
+    await compacting;
+    expect(handlers.turnSettled).toHaveBeenCalledExactlyOnceWith(KEY);
+    expect(handlers.drainQueue).toHaveBeenCalledExactlyOnceWith(KEY, runId);
+    expect(useChatStore.getState().bySession[KEY]).toMatchObject({ streaming: false, compaction: null });
+    expect(runRouting.has(runId)).toBe(false);
+    expect(runRouting.has(requested)).toBe(false);
   });
 });

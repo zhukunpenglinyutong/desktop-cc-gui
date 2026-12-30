@@ -175,3 +175,103 @@ fn channel_model_reaches_overlay_when_request_has_no_model() {
     assert_eq!(overlay["env"]["CODEBUDDY_MODEL"], "channel-model");
     cleanup_staged_files(&launch.built.cleanup_files);
 }
+
+use super::launch::{launch_model_selection, launch_provider_selection, resolve_launch_model};
+
+#[test]
+fn channel_default_and_remote_launch_never_inherit_desktop_model() {
+    let desktop = "desktop-model".to_string();
+    for remote in [false, true] {
+        assert_eq!(launch_model_selection(None, Some("channel-b"), remote, Some(&desktop)), None);
+        assert_eq!(launch_model_selection(Some(String::new()), Some("channel-b"), remote, Some(&desktop)), None);
+        assert_eq!(launch_model_selection(Some("chosen".into()), Some("channel-b"), remote, Some(&desktop)), Some("chosen".into()));
+    }
+    assert_eq!(launch_model_selection(None, None, true, Some(&desktop)), None);
+    assert_eq!(launch_model_selection(None, None, false, Some(&desktop)), Some(desktop));
+}
+
+#[test]
+fn remote_launch_channel_is_cli_local_unless_explicitly_bound() {
+    for id in [None, Some(""), Some("  ")] {
+        assert_eq!(launch_provider_selection(id, true), Some(crate::config::LOCAL_PROVIDER_ID));
+    }
+    assert_eq!(launch_provider_selection(Some("bound"), true), Some("bound"));
+    assert_eq!(launch_provider_selection(None, false), None);
+}
+
+#[test]
+fn remote_claude_without_channel_keeps_remote_aliases_in_launch_args() {
+    let native_aliases = HashMap::from([
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), "local-opus".into()),
+        ("ANTHROPIC_MODEL".into(), "local-default".into()),
+    ]);
+    for (selected, expected) in [(Some("opus"), "opus"), (Some("default"), "default")] {
+        let selected = launch_model_selection(
+            selected.map(str::to_string), None, true, Some(&"desktop-default".to_string()),
+        );
+        let req = SendRequest {
+            session_id: None, workspace: PathBuf::from("."), wsl: true, prompt: "hello".into(),
+            prompt_contributions: Vec::new(), native_compact: false, images: Vec::new(),
+            model: resolve_launch_model("claude", true, selected, None, &native_aliases),
+            effort: None, service_tier: None, permission: None, additional_dirs: Vec::new(),
+            provider_id: None, computer_use: None, memory_bot: None, allowed_tools: None, no_tools: false,
+            workspace_extensions: false,
+        };
+        let built = claude::ClaudeEngine::new().build_command(&req, "claude").unwrap();
+        let args: Vec<_> = built.command.as_std().get_args()
+            .map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.windows(2).find(|pair| pair[0] == "--model")
+            .map(|pair| pair[1].as_str()), Some(expected));
+    }
+}
+
+#[test]
+fn launch_selection_matrix_across_all_13_engines() {
+    let desktop = "desktop-default".to_string();
+    let empty_env = HashMap::new();
+    for engine in crate::config::ENGINES {
+        // Local official inherits the desktop default model.
+        assert_eq!(
+            launch_model_selection(None, None, false, Some(&desktop)),
+            Some(desktop.clone()),
+            "{engine} local official must inherit desktop default"
+        );
+        // Explicit channel never inherits desktop default (local or WSL).
+        for wsl in [false, true] {
+            assert_eq!(
+                launch_model_selection(None, Some("channel-x"), wsl, Some(&desktop)),
+                None,
+                "{engine} explicit channel must not inherit desktop default (wsl={wsl})"
+            );
+            assert_eq!(
+                launch_model_selection(Some("chosen".into()), Some("channel-x"), wsl, Some(&desktop)),
+                Some("chosen".into()),
+                "{engine} explicit model must pass through (wsl={wsl})"
+            );
+            assert_eq!(
+                launch_provider_selection(Some("channel-x"), wsl),
+                Some("channel-x"),
+                "{engine} explicit provider preserved (wsl={wsl})"
+            );
+        }
+        // WSL without explicit provider forces LOCAL_PROVIDER_ID and never inherits desktop default.
+        assert_eq!(
+            launch_provider_selection(None, true),
+            Some(crate::config::LOCAL_PROVIDER_ID),
+            "{engine} WSL unset provider must force LOCAL_PROVIDER_ID"
+        );
+        assert_eq!(
+            launch_model_selection(None, None, true, Some(&desktop)),
+            None,
+            "{engine} WSL unset provider must not inherit desktop default"
+        );
+        // resolve_launch_model passes non-claude selectors through unchanged.
+        if engine != "claude" {
+            assert_eq!(
+                resolve_launch_model(engine, false, Some("custom/model".into()), None, &empty_env),
+                Some("custom/model".into()),
+                "{engine} resolve_launch_model passthrough"
+            );
+        }
+    }
+}

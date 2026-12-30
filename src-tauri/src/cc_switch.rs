@@ -349,25 +349,22 @@ fn add_codex_fields(out: &mut ProviderFields, sc: &Value) {
     }
     let Some(config) = sc["config"]
         .as_str()
-        .and_then(|raw| toml::from_str::<Value>(raw).ok())
+        .and_then(|raw| toml::from_str::<toml::Table>(raw).ok())
     else {
         return;
     };
-    if let Some(model) = config["model"].as_str() {
+    if let Some(model) = config.get("model").and_then(toml::Value::as_str) {
         out.insert("model".into(), Value::String(model.to_string()));
     }
-    // Preserve the original provider iteration order and accept the first string.
-    let base_url = config["model_providers"]
-        .as_object()
-        .and_then(|providers| providers.values().find_map(|p| p["base_url"].as_str()));
-    if let Some(url) = base_url {
-        out.insert("baseUrl".into(), Value::String(url.to_string()));
+    // Import remains editable even when selection needs repair.
+    if let Ok(Some(url)) = crate::engine::codex::codex_config_base_url(&config) {
+        out.insert("baseUrl".into(), Value::String(url));
     }
 }
 
 /// Convert one cc-switch provider into our channel value. Preserve the original
 /// `settingsConfig` so custom fields survive channel overrides and migration.
-fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
+pub(crate) fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
     let mut out = provider_metadata(id, p);
     let config = &p["settingsConfig"];
     match engine {
@@ -523,13 +520,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_import_uses_first_string_url_and_preserves_unparseable_config() {
+    fn codex_inline_selected_provider_is_order_independent() {
+        for entries in [
+            r#"backup = { base_url = "https://backup.example" }, main = { base_url = "https://main.example" }"#,
+            r#"main = { base_url = "https://main.example" }, backup = { base_url = "https://backup.example" }"#,
+        ] {
+            let config = format!("model_provider = \"main\"\nmodel_providers = {{ {entries} }}");
+            let imported = super::convert_provider("codex", "test", &serde_json::json!({"settingsConfig": {"config": config}}));
+            assert_eq!(imported["baseUrl"], "https://main.example");
+        }
+    }
+
+    #[test]
+    fn codex_import_uses_selected_url_and_preserves_unparseable_config() {
         let mut provider = serde_json::json!({
             "icon": "star",
             "iconColor": 7,
             "settingsConfig": {
                 "auth": { "OPENAI_API_KEY": "  fixture  " },
                 "config": concat!(
+                    "model_provider = 'b'\n",
                     "[model_providers.a]\nbase_url = 0\n",
                     "[model_providers.b]\nbase_url = 'first'\n",
                     "[model_providers.c]\nbase_url = 'second'"

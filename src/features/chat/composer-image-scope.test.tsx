@@ -1,11 +1,36 @@
 import { conversationIpc } from "./chat-ipc-test-fixture";
-import "./conversation-shell-test-fixture";
+vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
+vi.mock("@/features/plugins/runtime/loader", () => ({
+  notePluginRenderOk: vi.fn(),
+  reportPluginCrash: vi.fn(),
+}));
+const menu = vi.hoisted(() => ({ models: {} as Record<string, string> }));
+vi.mock("@/components/application/ai-chat/cli-menu", () => ({ CliMenu: ({ models }: { models: Record<string, string> }) => { menu.models = models; return <span>{models.claude}</span>; } }));
+vi.mock("@/components/application/ai-chat/add-menu", () => ({ AddMenu: () => null }));
+vi.mock("@/components/application/ai-chat/permission-menu", () => ({
+  PermissionMenu: () => null,
+}));
+vi.mock("@/features/chat/components/use-branch-switcher", () => ({
+  useBranchSwitcher: () => ({}),
+}));
+const remote = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/features/chat/components/use-engine-models", () => ({
+  useEngineModels: () => ({
+    catalogs: remote.enabled ? { claude: { remote: true, authoritative: true, models: [{ id: "remote-choice" }] } } : {}, selectedChannels: {}, selectedModels: remote.enabled ? { claude: "remote-choice" } : {}, modelResets: {},
+    modelsByEngine: {},
+    channelsByEngine: {},
+    pendingEngines: {},
+    refresh: vi.fn(),
+  }),
+}));
+
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
 import { ChatConversation } from "./components/ChatConversation";
 import { useChatStore } from "./store";
+import { ipc } from "@/lib/ipc";
 import { NO_ATTACHMENT_MOVES } from "./store/attachments";
 import { sessionKey, type ActiveSession } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
@@ -29,6 +54,7 @@ vi.mock("@/features/chat/components/MessageTimeline", () => ({
 const footerState = vi.hoisted(() => ({
   images: [] as string[],
   draft: "",
+  onSubmit: null as null | ((value: string) => void),
   onPasteImages: null as null | ((files: File[]) => void),
 }));
 vi.mock("@/features/chat/components/ConversationFooter", () => ({
@@ -36,15 +62,20 @@ vi.mock("@/features/chat/components/ConversationFooter", () => ({
     images,
     draft,
     onPasteImages,
+    onSubmit,
+    cliMenu,
   }: {
+    cliMenu: import("react").ReactNode;
     images: string[];
     draft: string;
+    onSubmit: (value: string) => void;
     onPasteImages: (files: File[]) => void;
   }) => {
+    footerState.onSubmit = onSubmit;
     footerState.images = images;
     footerState.draft = draft;
     footerState.onPasteImages = onPasteImages;
-    return <div data-testid="footer" />;
+    return <div data-testid="footer">{cliMenu}</div>;
   },
 }));
 
@@ -69,7 +100,7 @@ describe("composer attachments are scoped to their session", () => {
       root.render(
         <ChatConversation
           active={active}
-          engines={[]}
+          engines={[{ id: "claude", enabled: true, available: true, supportsImages: true, permissions: [] }]}
           workspaces={[]}
           startNewChat={vi.fn()}
           composerInputRef={composerRef as never}
@@ -115,7 +146,20 @@ describe("composer attachments are scoped to their session", () => {
     root = createRoot(container);
   });
 
+  it("sends the remote model displayed in the menu instead of the local default", async () => {
+    remote.enabled = true;
+    useChatStore.setState({ active: A, models: { claude: "local-choice" }, providers: {}, refreshSessionUsage: vi.fn(async () => {}) });
+    render(A);
+    expect(container.textContent).toContain("remote-choice");
+    expect(useChatStore.getState().openTabs.find((tab) => tab.sessionId === A.sessionId)?.model).toBe("remote-choice");
+    await act(async () => footerState.onSubmit?.("remote question"));
+    expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ model: "remote-choice" }));
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().models.claude).toBe("local-choice");
+  });
+
   afterEach(() => {
+    remote.enabled = false;
     act(() => root.unmount());
     container.remove();
     useChatStore.setState({

@@ -140,6 +140,7 @@ describe("the response check's engine wiring", () => {
     );
     handleEngineEvents([ev("served", 2, { model: "claude-opus-5-5" })], deps());
 
+    const previous = runId;
     runId = `${runId}-next`;
     handleEngineEvents(
       [ev("launch", 1, { model: "claude-opus-5-5", effort: "low" })],
@@ -150,6 +151,13 @@ describe("the response check's engine wiring", () => {
       requested: { model: "claude-opus-5-5", effort: "low" },
       served: { model: null, effort: null },
     });
+    handleEngineEvents([
+      { ...ev("launch", 1, { model: "old" }), runId: previous },
+      { ...ev("done", 3, {}), runId: previous },
+      ev("served", 2, { model: "current" }),
+    ], deps());
+    expect(session().activeRunId).toBe(runId);
+    expect(session().responseCheck?.served.model).toBe("current");
   });
 
   it("model/effort reports steer the display, never the check", () => {

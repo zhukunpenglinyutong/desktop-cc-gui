@@ -23,10 +23,26 @@ mod channel;
 mod migration;
 mod render;
 
-pub(crate) use channel::channel_env;
-use channel::{channel_field, codex_api_key, non_empty_str};
+use channel::{channel_field, codex_api_key, non_empty_str, probe_field, raw_env_value};
 pub(crate) use migration::migrate_legacy;
 pub(crate) use render::render_grok;
+
+pub(crate) fn channel_env(
+    engine: &str,
+    provider: &Value,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut env = channel::channel_env(engine, provider)?;
+    if engine == "codex" {
+        let config = crate::engine::codex::channel_document(provider)?;
+        if config.contains_key("model_provider") || config.contains_key("model_providers") {
+            if let Some((_, url)) = crate::engine::codex::channel_endpoint(&config, Some(&env))? {
+                env.retain(|key, _| !key.eq_ignore_ascii_case("OPENAI_BASE_URL"));
+                env.insert("OPENAI_BASE_URL".into(), url);
+            }
+        }
+    }
+    Ok(env)
+}
 
 // ── File targets & backups ──────────────────────────────────────────────────
 
@@ -288,23 +304,42 @@ pub(crate) fn safe_provider_probe_config(
     provider: &Value,
 ) -> SafeProviderProbeConfig {
     let name = non_empty_str(provider.get("name")).unwrap_or_else(|| "Provider".to_string());
-    let configured_model = channel_field(engine, provider, "model").or_else(|| {
-        if engine != "codex" {
-            return None;
-        }
+    let configured_model = if engine == "codex" {
         provider
             .pointer("/settingsConfig/config")
             .and_then(Value::as_str)
             .and_then(|text| text.parse::<DocumentMut>().ok())
-            .and_then(|doc| doc.get("model").and_then(Item::as_str).map(str::to_string))
-    });
+            .and_then(|doc| {
+                doc.get("model")
+                    .and_then(Item::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| channel_field(engine, provider, "model"))
+    } else if engine == "claude" {
+        probe_field(engine, provider, "model")
+            .or_else(|| non_empty_str(provider.pointer("/settingsConfig/model")))
+    } else {
+        probe_field(engine, provider, "model")
+    };
     SafeProviderProbeConfig {
         name,
-        base_url: channel_field(engine, provider, "baseUrl"),
+        base_url: if engine == "codex" {
+            // Invalid or ambiguous documents have no safe probe destination.
+            channel_env(engine, provider)
+                .ok()
+                .and_then(|mut env| env.remove("OPENAI_BASE_URL"))
+        } else {
+            probe_field(engine, provider, "baseUrl")
+        },
         api_key: if engine == "codex" {
             codex_api_key(provider)
+        } else if engine == "claude" {
+            probe_field(engine, provider, "apiKey")
+                .or_else(|| raw_env_value(provider, "ANTHROPIC_API_KEY"))
         } else {
-            channel_field(engine, provider, "apiKey")
+            probe_field(engine, provider, "apiKey")
         },
         configured_model,
     }

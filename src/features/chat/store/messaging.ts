@@ -11,6 +11,8 @@ import {
   stoppingRuns,
   patchSession,
   rememberSettledRun,
+  releaseDetachedLaunch,
+  routedRunsFor,
   runRouting,
   setSessionFlag,
   settleLiveRows,
@@ -211,7 +213,16 @@ function createPlanReviewActions({ get, set }: MessagingDeps): Pick<
 
 type InterruptContext = Pick<SendContext, "get" | "set" | "pendingSends" | "replayDeps">;
 
-function settleInterruptedSession(set: StoreSet, key: string) {
+function pendingSendForKey({ get, pendingSends }: InterruptContext, key: string) {
+  const session = get().bySession[key];
+  const active = session?.activeRunId && pendingSends.get(session.activeRunId);
+  if (active) return active;
+  return [...pendingSends.values()].find(pending =>
+    pending.runId === session?.activeRunId || pending.runId === session?.pendingRunId ||
+    runRouting.get(pending.runId) === key);
+}
+
+function settleInterruptedSession(set: StoreSet, key: string, preparation?: string) {
   // Settle locally FIRST: the killed run's done event can arrive while
   // the kill IPCs below are still in flight, and onDone drains the queue
   // whenever interrupted is still false — that would fire the next
@@ -228,6 +239,10 @@ function settleInterruptedSession(set: StoreSet, key: string) {
           messages: cancelPendingQuestions(messages),
           streaming: false,
           interrupted: true,
+          ...(preparation && cur.activeRunId === preparation ? {
+            activeRunId: undefined, settledRunIds: rememberSettledRun(cur, preparation),
+          } : {}),
+          ...(preparation && cur.pendingRunId === preparation ? { pendingRunId: undefined } : {}),
           turnStartedAt: null,
           retry: null,
         },
@@ -241,10 +256,14 @@ function settleInterruptedSession(set: StoreSet, key: string) {
 function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId: string) {
   finishRunLifecycle(runId, "cancelled");
   const session = get().bySession[key];
-  if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
+  if (session) patchSession(set, key, {
+    settledRunIds: rememberSettledRun(session, runId),
+    ...(session.activeRunId === runId ? { activeRunId: undefined } : {}),
+  });
   runRouting.delete(runId);
   untrackRun(runId);
   dropRunUsage(runId);
+  if (key.startsWith("launch:")) set(s => releaseDetachedLaunch(s, key, runId));
 }
 
 async function interruptOwnedRun(context: InterruptContext, runId: string) {
@@ -277,7 +296,7 @@ async function interruptOwnedRun(context: InterruptContext, runId: string) {
     }
     const key = runRouting.get(runId);
     if (!key) return;
-    const pending = pendingSends.get(key);
+    const pending = pendingSendForKey(context, key);
     const computerUse = ownsComputerUse(get().bySession[key], runId);
     if (pending?.runId === runId) pending.cancelled = true;
     const shared = (pending && pending.runId !== runId)
@@ -303,10 +322,11 @@ async function interruptByKey(context: InterruptContext, key: string) {
   cancelRefreshCheck(key);
   // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
   // so its late launch does not start a run the user already stopped.
-  const pendingSend = pendingSends.get(key);
+  const pendingSend = pendingSendForKey(context, key);
+  const preparation = pendingSend?.preparing ? pendingSend.runId : undefined;
   if (pendingSend) {
     pendingSend.cancelled = true;
-    pendingSends.delete(key);
+    pendingSends.delete(pendingSend.runId);
   }
   // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
   const deadRunIds: string[] = [];
@@ -316,14 +336,16 @@ async function interruptByKey(context: InterruptContext, key: string) {
     stoppingRuns.add(runId);
   }
   const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-  settleInterruptedSession(set, key);
+  settleInterruptedSession(set, key, preparation);
+  if (pendingSend?.preparing) pendingSend.withdrawPreparation();
   // Registry is keyed by native session id once known; before that the
   // run id routes. Try both.
   const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-  if (sessionId && !key.startsWith("new:"))
-    await ipc.interruptSession(sessionId).catch(() => false);
+  const stoppedSession = sessionId && !key.startsWith("new:") && !key.startsWith("launch:")
+    ? await ipc.interruptSession(sessionId).catch(() => false)
+    : false;
   // Independent kills, one IPC call per routed run — fired together.
-  await Promise.all(
+  const stoppedRuns = await Promise.all(
     deadRunIds.map((runId) => ipc.interruptSession(runId).catch(() => false)),
   );
   // The runs are dead: drop their routing and usage entries so the maps
@@ -331,14 +353,22 @@ async function interruptByKey(context: InterruptContext, key: string) {
   for (const runId of deadRunIds) {
     // Plugins observing this turn must receive its cancelled terminal state;
     // without it a registered lifecycle never settles.
+    // While Stop awaited IPC, a retry may have detached the first launch
+    // and its session event/receipt may already have adopted a native key.
+    // Settle the run's current owner, never the reusable key captured above.
+    const stoppedKey = runRouting.get(runId) ?? Object.keys(get().bySession).find((candidate) => {
+      const session = get().bySession[candidate];
+      return session.pendingRunId === runId || session.activeRunId === runId || session.settledRunIds?.includes(runId);
+    });
     stoppingRuns.delete(runId);
-    settleInterruptedRun(context, key, runId);
+    settleInterruptedRun(context, stoppedKey ?? key, runId);
   }
   if (computerUse) releaseComputerUseIfIdle(get());
   // Refresh without holding Stop: the read can take three loads with
   // backoff, and Stop must complete immediately (every other caller
   // fires and forgets).
   void get().refreshSessionUsage(key);
+  return stoppedSession || stoppedRuns.every(Boolean);
 }
 
 export function createMessagingActions(
@@ -362,7 +392,7 @@ export function createMessagingActions(
   | "refreshSessionUsage"
 > & {
   /** After a turn ends, send the oldest queued message for that session. */
-  drainQueue: (key: string) => void;
+  drainQueue: (key: string, completedRunId?: string) => void;
   /** Flag a finished background session for the sidebar's unseen dot. */
   markUnseenIfBackground: (key: string) => void;
 } {
@@ -370,7 +400,7 @@ export function createMessagingActions(
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const pendingSends: SendContext["pendingSends"] = new Map();
   const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
   const drainQueue = createDrainQueue(deps, sendPrompt);
   const replayDeps: EngineEventDeps = {
@@ -379,9 +409,24 @@ export function createMessagingActions(
     refreshSessionUsage: (sessionKey) => get().refreshSessionUsage(sessionKey),
   };
   const runtime: SendContext = {
-    get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
+    get, set, subscribe: deps.subscribe, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
   };
-  const stop = (key: string) => interruptByKey(runtime, key);
+  // Stop clears streaming synchronously, before its IPC completes. Keep the
+  // same wait available through native adoption and pending-key reuse.
+  const stops = new Map<string, Promise<boolean>>();
+  function stop(key: string, onlyIfRunning = false) {
+    const session = get().bySession[key];
+    const owner = session?.activeRunId ?? routedRunsFor(key)[0] ?? session?.pendingRunId ??
+      (session?.interrupted ? session.settledRunIds?.at(-1) : undefined) ?? key;
+    const existing = stops.get(owner);
+    if (existing) return existing;
+    if (onlyIfRunning && !session?.streaming) return;
+    const stopping = interruptByKey(runtime, key).finally(() => {
+      if (stops.get(owner) === stopping) stops.delete(owner);
+    });
+    stops.set(owner, stopping);
+    return stopping;
+  }
 
   /** Flag a finished background session as unseen so the sidebar shows the
    * green dot until the user opens it; the watched active tab never flags. */
@@ -405,11 +450,11 @@ export function createMessagingActions(
 
     ...createReplyActions(deps),
     ...createPlanReviewActions(deps),
-    ...createQueueActions(deps, drainQueue, stop),
+    ...createQueueActions(deps, drainQueue, key => stop(key, true)),
 
     resendLastUser: async (key) => {
       const s = get();
-      if (s.streamingByKey[key]) return false; // a turn is already running
+      if (s.streamingByKey[key] || s.bySession[key]?.deliveryUncertain) return false;
       const lastUser = s.bySession[key]?.messages.findLast((m) => m.role === "user");
       if (!lastUser) return false;
       const tab =

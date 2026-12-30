@@ -1,5 +1,5 @@
 import { migrateAutoCompactSettings } from "../auto-compact-context";
-import { rememberSelection } from "./selection-persistence";
+import { ipc } from "@/lib/ipc";
 import { persistTabs, sessionKey } from "./persistence";
 import {
   moveSessionFlag,
@@ -18,7 +18,7 @@ import { migrateSelectedBot } from "@/features/bots/selected-bot";
 import { adoptNativeContributions, sessionLifecycleBase } from "./lifecycle";
 import { confirmPromptContributions, dispatchAfterSwitch, dispatchSessionCreated } from "@/features/plugins/runtime/hooks";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionSelection, sessionProvider } from "./selection";
 import type { RuntimeSwitchEvent } from "@ccgui/plugin-sdk";
 import type { ChatStore } from "./types";
 import type { SendResult } from "@/lib/ipc";
@@ -48,8 +48,12 @@ function bindAcknowledgement(
   // Older backends choose their own id. Retire the provisional route.
   if (result.runId !== hookRunId) {
     const ownerKey = runRouting.get(hookRunId);
-    if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
-      patchSession(set, ownerKey, { computerUseRunId: result.runId });
+    if (ownerKey && get().bySession[ownerKey]?.activeRunId === hookRunId) {
+      patchSession(set, ownerKey, {
+        activeRunId: result.runId,
+        ...(get().bySession[ownerKey].computerUseRunId === hookRunId
+          ? { computerUseRunId: result.runId } : {}),
+      });
     }
     runRouting.delete(hookRunId);
     untrackRun(hookRunId);
@@ -60,8 +64,8 @@ function bindAcknowledgement(
   options?.onStarted?.({ runId: result.runId, sessionId: result.sessionId ?? null });
 }
 
-function resolveReceipt(turn: PreparedTurn, result: SendResult) {
-  const { context: { get, pendingSends }, tab, key, engine, pendingSend } = turn;
+function resolveReceipt(turn: PreparedTurn, result: SendResult, launchKey: string) {
+  const { context: { get, pendingSends }, tab, key, engine, pendingSend, hookRunId } = turn;
   // A whole turn can finish while invoke is still pending. Its session
   // event has then moved the state and done has removed the routing entry.
   const terminal = settledRuns.get(result.runId);
@@ -72,11 +76,13 @@ function resolveReceipt(turn: PreparedTurn, result: SendResult) {
   // A closed first turn can settle and be evicted before invoke returns.
   // Its pending key is reusable. Retarget the old follow-up route, but
   // never move a replacement tab, its draft or its running turn.
-  const evictedPending = terminal?.evictedKey === key && !tab.sessionId;
+  const detachedKey = `launch:${hookRunId}:${key}`;
+  const evictedPending = !tab.sessionId &&
+    (terminal?.evictedKey === key || terminal?.evictedKey === detachedKey);
   if (evictedPending && result.sessionId) {
     terminal.evictedKey = sessionKey(engine, result.sessionId, tab.workspacePath);
   }
-  if (terminal && pendingSends.get(key) !== pendingSend) return null;
+  if (terminal && pendingSends.get(hookRunId) !== pendingSend) return null;
   if (evictedPending && get().openTabs.some(t =>
     sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   ) && !get().bySession[key]?.settledRunIds?.includes(result.runId)) return null;
@@ -85,8 +91,15 @@ function resolveReceipt(turn: PreparedTurn, result: SendResult) {
   // done that carried the id silently): without it the tab stays pending
   // forever and no one clears its streaming flag. If onSession already
   // migrated the state, bySession[key] is gone and this stays a no-op.
-  const stillPending = evictedPending || (get().bySession[key] !== undefined && (!knownKey || knownKey === key));
-  return { settled: !!settled, knownKey, evictedPending, stillPending };
+  const sourceKey = knownKey ?? launchKey;
+  const sourceSession = get().bySession[sourceKey];
+  if (!pendingSend.cancelled && sourceSession?.activeRunId &&
+      sourceSession.activeRunId !== hookRunId &&
+      sourceSession.activeRunId !== result.runId) return null;
+  const ownsPendingTab = sourceKey === key && get().openTabs.some((t) => t.launchId === hookRunId);
+  const ownsComposer = ownsPendingTab || sourceKey === detachedKey;
+  const stillPending = evictedPending || ownsPendingTab || sourceSession?.pendingRunId === hookRunId;
+  return { settled: !!settled, knownKey, evictedPending, stillPending, sourceKey, ownsPendingTab, ownsComposer };
 }
 
 function announceNative(turn: PreparedTurn, sessionId: string, activeWasPending: boolean) {
@@ -137,10 +150,12 @@ function adoptNativeSession(
   sessionId: string,
   settled: boolean,
   evictedPending: boolean,
+  key: string,
+  ownsPendingTab: boolean,
+  ownsComposer: boolean,
 ) {
-  const { context: { get, set, events }, tab, engine, key, model, effort, provider } = turn;
-  // Preassigned native id (grok): adopt immediately.
-  migrateSelectedBot(tab.workspacePath, sessionId);
+  const { context: { get, set, events }, tab, engine, selector, effort, provider, hookRunId, storedProvider, bindFirstProvider } = turn;
+  if (ownsPendingTab) migrateSelectedBot(tab.workspacePath, sessionId);
   const newKey = sessionKey(
     engine,
     sessionId,
@@ -149,28 +164,46 @@ function adoptNativeSession(
   // The session event can arrive after the pending key has been reused.
   // Transfer these settings when the tab first adopts the native id.
   migrateAutoCompactSettings(key, newKey);
-  adoptNativeContributions(set, engine, tab.workspacePath, sessionId);
-  rememberSelection(engine, sessionId, { model, effort, provider });
+  if (ownsPendingTab) adoptNativeContributions(set, engine, tab.workspacePath, sessionId);
+  if (provider) {
+    if (storedProvider(sessionId) == null) void bindFirstProvider(sessionId, provider);
+  } else if (selector !== undefined) {
+    void ipc
+      .rememberSessionModel?.(engine, sessionId, selector)
+      ?.catch(() => {});
+  }
+  if (effort) {
+    void ipc
+      .rememberSessionEffort?.(engine, sessionId, effort)
+      ?.catch(() => {});
+  }
   // The pending key might already belong to another tab after eviction.
   if (!evictedPending) migratePendingStream(key, newKey);
   if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey));
   // Whether this set is the one that hands the active tab its native
   // id: when the session event beat this response, onSession already
   // adopted it and announced the activation.
-  const activeWasPending = matchesPendingTab(get().active, engine, tab.workspacePath);
+  const activeWasPending = ownsPendingTab && matchesPendingTab(get().active, engine, tab.workspacePath);
   const native = { engine, sessionId, workspacePath: tab.workspacePath };
   set((s) => {
     const bySession = { ...s.bySession };
-    if (bySession[key]) {
-      bySession[newKey] = bySession[key];
-      if (newKey !== key) delete bySession[key];
+    if (key !== newKey && bySession[key]) {
+      bySession[newKey] = {
+        ...bySession[key],
+        pendingRunId: undefined,
+        activeRunId: bySession[key].activeRunId === hookRunId
+          ? runId
+          : bySession[key].activeRunId,
+      };
+      delete bySession[key];
+    } else if (bySession[newKey]?.activeRunId === hookRunId) {
+      bySession[newKey] = { ...bySession[newKey], activeRunId: runId };
     }
-    const openTabs = adoptPendingTabs(s.openTabs, native, "acknowledgement");
-    // A background queue drain must leave the user's active tab untouched.
-    const active = matchesPendingTab(s.active, engine, tab.workspacePath)
+    const openTabs = ownsPendingTab ? adoptPendingTabs(s.openTabs, native, "acknowledgement", hookRunId) : s.openTabs;
+    const active = ownsPendingTab && s.active?.launchId === hookRunId && matchesPendingTab(s.active, engine, tab.workspacePath)
       ? adoptPendingTab(s.active, native, "acknowledgement")
       : s.active;
-    const drafts = migrateSessionDraft(s.drafts, key, newKey);
+    const drafts = ownsComposer ? migrateSessionDraft(s.drafts, key, newKey) : s.drafts;
     // Un-sent attachments ride along too (see the draft note above):
     // a picture attached before the CLI assigned the session id is
     // still waiting in the composer of THIS conversation — or still
@@ -180,7 +213,7 @@ function adoptNativeSession(
     // pull a picture pasted since into the next new chat (same key)
     // over to this session.
     const attachments =
-      evictedPending || s.bySession[key] !== undefined ? moveComposerState(s, key, newKey) : {};
+      ownsComposer && (evictedPending || s.bySession[key] !== undefined) ? moveComposerState(s, key, newKey) : {};
     return {
       bySession,
       openTabs,
@@ -201,7 +234,13 @@ function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string)
   events.finishRunLifecycle(runId, "cancelled");
   if (!settledRuns.has(runId)) recordTerminal(runId, "error");
   if (liveKey !== undefined) {
-    patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], runId) });
+    const liveSession = get().bySession[liveKey];
+    patchSession(set, liveKey, {
+      settledRunIds: rememberSettledRun(liveSession, runId),
+      ...(liveSession && (liveSession.activeRunId === turn.hookRunId || liveSession.activeRunId === runId)
+        ? { activeRunId: undefined }
+        : {}),
+    });
   }
   runRouting.delete(runId);
   untrackRun(runId);
@@ -211,16 +250,6 @@ function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string)
   return "interrupt" as const;
 }
 
-function lostPendingTab(turn: PreparedTurn): boolean {
-  const { pendingSend, tab, context: { get, pendingSends }, key, optimisticRow } = turn;
-  if (!pendingSend.cancelled || tab.sessionId) return false;
-  // Stop frees the pending key immediately. A replacement may have started
-  // or even moved to a native session by the time the old launch returns.
-  const current = pendingSends.get(key);
-  return (!!current && current !== pendingSend)
-    || get().bySession[key]?.messages.findLast(row => row.role === "user") !== optimisticRow;
-}
-
 export function acceptLaunch(
   turn: PreparedTurn,
   launch: RegisteredLaunch,
@@ -228,40 +257,49 @@ export function acceptLaunch(
   pendingSwitch: ChatStore["pendingRuntimeSwitch"],
   switchEvent: RuntimeSwitchEvent | null,
 ): boolean | "interrupt" {
-  bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
-  const ownership = resolveReceipt(turn, result);
-  if (!ownership) return false;
-  if (lostPendingTab(turn)) return retireCancelledRun(turn, result.runId);
-
-  const { context, key, engine, tab, pendingSend } = turn;
+  const { context, key, engine, tab, pendingSend, provider, storedProvider, storedProviderBefore, bindFirstProvider, hookRunId } = turn;
   const { set, get, replayDeps, pendingSends, events } = context;
-  const { knownKey, settled, evictedPending, stillPending } = ownership;
-  // A session event can migrate this run first. Once its native session
-  // was announced, the pending key is free for a new tab, draft and send.
-  const alreadyAdopted = knownKey && knownKey !== key && get().createdSessionKeys[knownKey];
-  if (result.sessionId && !tab.sessionId && !alreadyAdopted
+  const launchKey = runRouting.get(hookRunId) ?? turn.pendingLaunchKey();
+  if (tab.sessionId && !pendingSend.cancelled) {
+    const storedProviderNow = storedProvider(tab.sessionId);
+    if (provider && storedProviderBefore == null && storedProviderNow == null &&
+        sessionProvider(get(), tab) === provider) {
+      void bindFirstProvider(tab.sessionId, provider);
+    }
+  }
+  bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
+  const ownership = resolveReceipt(turn, result, launchKey);
+  if (!ownership) return false;
+  const { knownKey, settled, evictedPending, stillPending, sourceKey, ownsComposer, ownsPendingTab } = ownership;
+  // A cancelled legacy launch can return a remapped id after the pending
+  // key has been reused. Retire only its detached route and receipt.
+  if (pendingSend.cancelled && !tab.sessionId && !ownsPendingTab &&
+      sourceKey === 'launch:' + hookRunId + ':' + key && result.runId !== hookRunId) {
+    return retireCancelledRun(turn, result.runId, sourceKey);
+  }
+  if (result.sessionId && !tab.sessionId && sourceKey !== sessionKey(engine, result.sessionId, tab.workspacePath)
       && (!settled || (knownKey && get().bySession[knownKey]?.interrupted) || stillPending)) {
-    adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending);
+    adoptNativeSession(turn, result.runId, result.sessionId, settled, evictedPending, sourceKey, ownsPendingTab, ownsComposer);
   } else if (!runRouting.has(result.runId) && !settled &&
-      (get().bySession[key] || (tab.sessionId && turn.options?.computerUse && !pendingSend.cancelled))) {
+      (get().bySession[sourceKey] || (tab.sessionId && turn.options?.computerUse && !pendingSend.cancelled))) {
     // The engine can announce its session id while the invoke is in
     // flight; onSession rekeys the run to the native key then, and
     // routing it back to the pre-send key would strand the live turn
     // there while the tab renders the native key. Only an existing native
     // session can lose its tab to an archive and still need the new id for
     // Esc. Never resurrect a missing pending key after migration.
-    void events.reapOrphanedRuns(set, routeRun(result.runId, key));
+    void events.reapOrphanedRuns(set, routeRun(result.runId, sourceKey));
   }
   events.replayBufferedEngineEvents(result.runId, replayDeps);
   // Stop can precede native spawn while invoke is still in flight; retry
   // the interrupt now that the backend has registered the child.
   // Session adoption may have moved the state, so read the live key.
-  const liveKey = runRouting.get(result.runId) ?? knownKey ?? (
+  const liveKey = runRouting.get(result.runId) ?? (
     result.sessionId && !tab.sessionId
       ? sessionKey(engine, result.sessionId, tab.workspacePath)
-      : key);
+      : knownKey ?? launchKey);
   if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
     return retireCancelledRun(turn, result.runId, liveKey);
   }
-  return pendingSends.get(key) === pendingSend;
+  return pendingSends.get(hookRunId) === pendingSend;
 }

@@ -1,5 +1,5 @@
-import { rememberSelection } from "./selection-persistence";
-import type { SessionMeta } from "@/lib/ipc";
+import { ipc, type SessionMeta } from "@/lib/ipc";
+import { errorText } from "@/lib/errors";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import { movePendingPlanReviews } from "./plan-review";
 import { pendingWorkspaceOfKey, persistTabs, sessionKey } from "./persistence";
@@ -11,7 +11,8 @@ import type { ChatStore } from "../store";
 import { dispatchSessionCreated } from "@/features/plugins/runtime/hooks";
 import { workspaceMetadata } from "./lifecycle";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
-import { sessionSelection } from "./selection";
+import { sessionProvider, sessionSelection } from "./selection";
+import { noteFirstBinding } from "./selection-persistence";
 import { scannedHistorySource } from "./session-utils";
 import { migrateSelectedBot } from "@/features/bots/selected-bot";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
@@ -108,6 +109,7 @@ function resolveAnnouncement(
     lifecycle?.workspace.path ||
     owner?.workspacePath ||
     routedWorkspace ||
+    state.bySession[key]?.historySource?.workspacePath ||
     state.sessions?.find(meta => meta.engine === event.engine && meta.sessionId === nativeId)?.workspacePath ||
     state.active?.workspacePath ||
     "";
@@ -115,18 +117,36 @@ function resolveAnnouncement(
   const pendingKey = sessionKey(event.engine, null, workspacePath);
   // A resumed engine can announce the same id on every turn. Only the
   // actual pending route owns the draft, composer, bot and compact settings.
-  const ownsPending = pendingKey !== newKey && runRouting.get(event.runId) === pendingKey;
-  const fromKey = ownsPending ? pendingKey : key;
-  const activeAdoptsPending = ownsPending && matchesPendingTab(state.active, event.engine, workspacePath);
+  const routedSession = state.bySession[key];
+  const runOwnedKey = lifecycle && routedSession?.pendingRunId !== lifecycle.turnId
+    ? Object.keys(state.bySession).find(
+        (candidate) => state.bySession[candidate]?.pendingRunId === lifecycle.turnId,
+      )
+    : undefined;
+  const fromKey = runOwnedKey ?? (
+    pendingKey !== newKey && runRouting.get(event.runId) === pendingKey
+      ? pendingKey
+      : key
+  );
+
+  const launchId = state.bySession[fromKey]?.pendingRunId;
+  const ownsPendingTab = fromKey === pendingKey &&
+    (!launchId || state.openTabs.some((t) => t.launchId === launchId &&
+      sessionKey(t.engine, t.sessionId, t.workspacePath) === pendingKey));
+  const ownsPending = ownsPendingTab;
+  const activeAdoptsPending = ownsPending && matchesPendingTab(state.active, event.engine, workspacePath) &&
+    (!launchId || state.active.launchId === launchId);
   const native: NativeSession = { engine: event.engine, sessionId: nativeId, workspacePath };
-  return { native, newKey, fromKey, ownsPending, activeAdoptsPending, workspace: lifecycle?.workspace };
+  return { native, newKey, fromKey, ownsPending, launchId, activeAdoptsPending, workspace: lifecycle?.workspace };
 }
 
 type Announcement = ReturnType<typeof resolveAnnouncement>;
 
 function migrateTranscript(
-  { native, fromKey, newKey, ownsPending }: Announcement,
+  { native, fromKey, newKey, ownsPending, launchId }: Announcement,
   deps: EngineEventDeps,
+  identityOnly: boolean,
+  runId: string,
 ) {
   const { engine, sessionId: nativeId, workspacePath } = native;
   // Unflushed stream chunks sit under the pre-migration key; move them too.
@@ -166,6 +186,8 @@ function migrateTranscript(
       [newKey]: {
         ...cur,
         ...prev,
+        pendingRunId: undefined,
+        activeRunId: identityOnly ? undefined : prev.activeRunId ?? runId,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -178,15 +200,16 @@ function migrateTranscript(
       },
     };
     if (fromKey !== newKey) delete bySession[fromKey];
-    const drafts = migrateSessionDraft(s.drafts, fromKey, newKey);
+    const ownsComposer = ownsPending || fromKey.startsWith("launch:");
+    const drafts = ownsComposer ? migrateSessionDraft(s.drafts, fromKey, newKey) : s.drafts;
     // Pending attachments follow their tab the same way the draft does: the
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = moveComposerState(s, fromKey, newKey);
+    const attachments = ownsComposer ? moveComposerState(s, fromKey, newKey) : {};
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
-    const activeNext = ownsPending && matchesPendingTab(s.active, engine, workspacePath)
+    const activeNext = ownsPending && matchesPendingTab(s.active, engine, workspacePath) && (!launchId || s.active.launchId === launchId)
       ? adoptPendingTab(s.active, native, "event")
       : s.active;
     return {
@@ -202,12 +225,12 @@ function migrateTranscript(
 }
 
 function adoptSessionTabs(
-  { native, activeAdoptsPending }: Announcement,
+  { native, activeAdoptsPending, launchId }: Announcement,
   deps: EngineEventDeps,
 ) {
   const { engine, sessionId: nativeId, workspacePath } = native;
   deps.set((s) => {
-    const openTabs = adoptPendingTabs(s.openTabs, native, "event");
+    const openTabs = adoptPendingTabs(s.openTabs, native, "event", launchId);
     persistTabs(openTabs, s.active);
     return { openTabs };
   });
@@ -266,6 +289,7 @@ export function onSession(
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
+  identityOnly = false,
 ) {
   const nativeId = event.data as string;
   // Init can arrive after this event: SessionStart hooks emit
@@ -276,13 +300,53 @@ export function onSession(
   // for its full TTL.
   if (event.engine === "claude") invalidateSlashCommandCatalog();
   const announcement = resolveAnnouncement(event, key, deps, nativeId);
-  const lifecycle = runLifecycles.get(event.runId);
-  if (announcement.ownsPending && lifecycle?.initialSelection) {
-    rememberSelection(event.engine, nativeId, lifecycle.initialSelection);
-    lifecycle.initialSelection = undefined;
+  const { fromKey, newKey, launchId } = announcement;
+  const state = deps.get();
+  const launch = launchId && fromKey !== newKey ? state.bySession[fromKey] : undefined;
+  const sentModel = launch?.requestedModel ?? null;
+  if (launch?.activeProvider) {
+    // A different client may already have bound this id. Its model and
+    // channel must win together, including when the launch used a default.
+    const provider = launch.activeProvider;
+    void (async () => {
+      let inserted: boolean;
+      try {
+        inserted = await ipc.bindSessionProviderIfAbsent(event.engine, nativeId, provider, sentModel);
+      } catch (error) {
+        // A failed write invalidates local confirmation. Only a false
+        // receipt establishes that there is a winner to refresh.
+        noteFirstBinding(newKey, provider, false);
+        throw error;
+      }
+      if (!inserted) {
+        noteFirstBinding(newKey, provider, false);
+        await deps.get().refreshSessions();
+        return;
+      }
+      const current = deps.get();
+      const tab = current.openTabs.find(t => t.engine === event.engine && t.sessionId === nativeId &&
+        t.workspacePath === announcement.native.workspacePath && t.launchId === launchId);
+      const listed = current.sessions.some(meta => meta.engine === event.engine && meta.sessionId === nativeId &&
+        meta.workspacePath === announcement.native.workspacePath && meta.provider != null);
+      if (tab && !listed && !current.archivedSessionKeys[newKey] && sessionProvider(current, tab) === provider) {
+        noteFirstBinding(newKey, provider, true);
+      }
+    })().catch(error => deps.set(() => ({ actionError: errorText(error) })));
+  } else if (sentModel) {
+    void ipc
+      .rememberSessionModel?.(event.engine, nativeId, sentModel)
+      ?.catch(() => {});
   }
-  void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
-  if (announcement.fromKey !== announcement.newKey) migrateTranscript(announcement, deps);
+  const sentEffort = launch?.activeEffort;
+  if (sentEffort) {
+    void ipc
+      .rememberSessionEffort?.(event.engine, nativeId, sentEffort)
+      ?.catch(() => {});
+  }
+  if (!identityOnly || runRouting.has(event.runId)) {
+    void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
+  }
+  if (fromKey !== newKey) migrateTranscript(announcement, deps, identityOnly, event.runId);
   if (announcement.ownsPending) adoptSessionTabs(announcement, deps);
   publishSession(announcement, deps);
 }

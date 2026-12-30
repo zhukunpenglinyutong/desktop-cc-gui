@@ -54,7 +54,9 @@ it.each(["old-first", "new-first"])("keeps the replacement draft and attachments
   try {
     if (order === "old-first") {
       await finishOld();
-      expect(useChatStore.getState().active).toEqual(pending);
+      expect(useChatStore.getState().active).toEqual({
+        ...pending, launchId: vi.mocked(ipc.sendMessage).mock.calls[1][0].runId,
+      });
       expect(useChatStore.getState().drafts[key]).toBe("保留草稿 🙂");
       expect(useChatStore.getState().composerAttachments[key].images).toEqual(["next.png"]);
       await finishNew();

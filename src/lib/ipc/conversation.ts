@@ -14,8 +14,7 @@ export interface SessionMeta {
   messageCount: number;
   pinned: boolean;
   customTitle: string | null;
-  /** Model this app last sent for the session ("provider/model"), absent when
-   * it never sent one — see ipc.rememberSessionModel. */
+  /** Saved model selector, or "" to use the bound channel's default. */
   model?: string | null;
   /** Reasoning effort this app last sent for the session, absent when it never
    *  recorded one — see ipc.rememberSessionEffort. */
@@ -30,6 +29,8 @@ export interface SessionMeta {
   /** In-app channel this session last ran. Spawn injects that channel's env;
    * native CLI files stay official. Absent until a send remembers one. */
   provider?: string | null;
+  /** Decimal write stamp for the saved model selector, when one exists. */
+  modelStamp?: string | null;
 }
 
 export type TodoStatus = "pending" | "active" | "complete" | "blocked" | "dropped";

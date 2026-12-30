@@ -24,6 +24,7 @@ import { mergePlanReviewHistory, planReviewsIn, updatePendingPlanReviews } from 
 import i18n from "@/lib/i18n";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { sessionSelection } from "./selection";
+import { forgetBinding } from "./selection-persistence";
 import { dispatchSessionRestored } from "@/features/plugins/runtime/hooks";
 import { sessionLifecycleBase } from "./lifecycle";
 import type { ChatStore } from "./types";
@@ -137,10 +138,10 @@ function restoreSelectors(s: ChatStore, key: string, engine: string, sessionId: 
   const curSession = s.bySession[key];
   let bySession = s.bySession;
   if (meta) {
-    const needModel = Boolean(meta.model && !curSession?.activeModel);
+    const needModel = meta.model != null && curSession?.activeModel == null;
     // Our own saved selector is also the launch record, independent of
     // whatever name the engine last reported running (#1554).
-    const needRequestedModel = Boolean(meta.model && !curSession?.requestedModel);
+    const needRequestedModel = meta.model != null && curSession?.requestedModel == null;
     const needEffort = Boolean(meta.effort && !curSession?.activeEffort);
     const needProvider = Boolean(meta.provider && !curSession?.activeProvider);
     if (needModel || needRequestedModel || needEffort || needProvider) {
@@ -303,6 +304,8 @@ export class SessionHistory {
     }
     const cached = state.bySession[key];
     if (cached && !matchesHistorySource(source, cached.historySource)) {
+      // A different transcript can reuse the same engine/session key.
+      forgetBinding(key);
       this.status.cancelStatusRefresh(key);
       set(s => ({
         bySession: { ...s.bySession, [key]: { ...EMPTY_SESSION, historySource: source } },

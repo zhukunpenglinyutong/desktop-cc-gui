@@ -21,24 +21,25 @@ pub(super) fn dsh_probe(catalog: EngineCatalog) -> ProbedCatalog {
     }
 }
 
-/// 单一分隔符可直接拆分。裸名要求完整目录，多斜杠 ID 只受可能匹配的供应商影响。
+/// 即使只有一个斜杠，org/two 也可能是某个供应商下的完整模型名。
+/// 发送前只使用宿主目录确认的唯一路由，渠道 ID 不参与供应商匹配。
 pub(in crate::engine) async fn dsh_selector(
     origin: &str,
     id: &str,
 ) -> Result<(String, String), String> {
-    let id = id.trim();
-    if let Some((provider, model)) = id.split_once('/') {
-        let (provider, model) = (provider.trim(), model.trim());
-        if !provider.is_empty() && !model.is_empty() && !model.contains('/') {
-            return Ok((provider.to_owned(), model.to_owned()));
-        }
-    }
     let raw = crate::dsh_host::model_catalog(origin).await?;
     resolve_dsh_selector(&raw, id)
         .ok_or_else(|| "无法唯一确定 DSH 模型，请从完整目录重新选择供应商和模型".to_string())
 }
 
 pub(super) fn resolve_dsh_selector(raw: &serde_json::Value, id: &str) -> Option<(String, String)> {
+    let id = id.trim();
+    // 旧设置允许在供应商分隔符两侧留空格。模型名内部的斜杠原样保留。
+    let legacy = id.split_once('/').and_then(|(provider, model)| {
+        (provider != provider.trim() || model != model.trim())
+            .then(|| format!("{}/{}", provider.trim(), model.trim()))
+    });
+    let is_selector = |value: &str| value == id || legacy.as_deref() == Some(value);
     let catalog = dsh_catalog_result(raw);
     if !catalog.authoritative {
         // 失败的供应商也可能包含斜杠，不能只比较第一段。
@@ -48,25 +49,28 @@ pub(super) fn resolve_dsh_selector(raw: &serde_json::Value, id: &str) -> Option<
         for failure in raw["failures"].as_array()? {
             // 新旧目录的 ModelCatalogFailure 都使用 id，只有选模回执使用 provider。
             let provider = failure["id"].as_str()?.trim();
-            if provider.is_empty()
-                || id
+            let overlaps = |value: &str| {
+                value
                     .strip_prefix(provider)
                     .is_some_and(|s| s.starts_with('/'))
-            {
+            };
+            if provider.is_empty() || overlaps(id) || legacy.as_deref().is_some_and(overlaps) {
                 return None;
             }
         }
     }
     let mut routes = catalog.models.iter().filter_map(|entry| {
         let model = entry.id.strip_prefix(&entry.provider)?.strip_prefix('/')?;
-        if entry.id == id || (!id.contains('/') && model == id) {
-            Some((entry.provider.clone(), model.to_owned()))
-        } else {
-            None
-        }
+        (is_selector(&entry.id) || model == id).then_some((entry, model))
     });
-    let route = routes.next()?;
-    routes.all(|other| other == route).then_some(route)
+    let (entry, model) = routes.next()?;
+    // 不完整目录只能确认显式供应商。失败的供应商也可能有同名模型。
+    if !catalog.authoritative && !is_selector(&entry.id) {
+        return None;
+    }
+    routes
+        .all(|(other, name)| other.provider == entry.provider && name == model)
+        .then(|| (entry.provider.clone(), model.to_owned()))
 }
 
 fn valid_dsh_groups(raw: &serde_json::Value) -> bool {

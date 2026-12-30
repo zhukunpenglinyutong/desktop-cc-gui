@@ -468,13 +468,17 @@ describe("resolveSessionMessagesForExport & saveSessionMarkdownFile", () => {
     Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrl, configurable: true, writable: true });
     const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
+    vi.useFakeTimers();
     try {
       const result = await saveSessionMarkdownFile("# Web\n", "web.md", "Export");
       expect(result).toEqual({ status: "downloaded", filename: "web.md" });
       expect(createUrl).toHaveBeenCalledTimes(1);
       expect(clickSpy).toHaveBeenCalledTimes(1);
       expect(saveSpy).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1000);
+      expect(revokeUrl).toHaveBeenCalledExactlyOnceWith("blob:test-md");
     } finally {
+      vi.useRealTimers();
       Object.defineProperty(URL, "createObjectURL", { value: origCreate, configurable: true, writable: true });
       Object.defineProperty(URL, "revokeObjectURL", { value: origRevoke, configurable: true, writable: true });
     }

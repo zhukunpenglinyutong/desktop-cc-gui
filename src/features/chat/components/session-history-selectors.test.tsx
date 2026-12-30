@@ -23,7 +23,7 @@ let renders = 0;
 function Probe() {
   renders++;
   const active = useScopedSession();
-  const { displayModels, displayEfforts, contextModel } = useTabModelDisplay({
+  const { displayModels, requestModels, displayEfforts, contextModel } = useTabModelDisplay({
     active,
     activeEngine: "codex",
     sessionKey: active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "",
@@ -34,7 +34,7 @@ function Probe() {
   const question = usePendingQuestion();
   const plan = usePendingPlanReview();
   const gate = usePlanReviewGateActive();
-  return <output data-context-model={contextModel}>{JSON.stringify({
+  return <output data-context-model={contextModel} data-request-model={requestModels.codex}>{JSON.stringify({
     model: displayModels.codex,
     effort: displayEfforts.codex,
     question: question?.seq ?? null,
@@ -81,6 +81,7 @@ beforeEach(() => {
   renders = 0;
   useChatStore.setState({
     active: ACTIVE, openTabs: [ACTIVE, OTHER], activeEngine: "codex",
+    models: MODELS, providers: PROVIDERS, sessions: [], workspaces: [],
     bySession: {
       [KEY]: { ...EMPTY_SESSION, streaming: true },
       [OTHER_KEY]: { ...EMPTY_SESSION, streaming: true },
@@ -106,6 +107,12 @@ function patch(key: string, fields: Partial<SessionState>) {
 function shown() { return JSON.parse(container.querySelector("output")!.textContent!); }
 
 describe("session history selector isolation", () => {
+  it("uses the supplied engine default when an active session has no model memory", () => {
+    act(() => root.render(<Probe />));
+
+    expect(shown()).toMatchObject({ model: "default-model" });
+  });
+
   it("does not rescan 2000 unchanged rows for 100 background stream updates", () => {
     const history = countedHistory(2000);
     patch(KEY, { messages: history.messages, activeModel: "known-model", activeEffort: "high" });
@@ -145,20 +152,23 @@ describe("session history selector isolation", () => {
     const plan: Message = { seq: 3, role: "plan_review", text: "plan", ts: null, planReview: planReview("awaiting_review") };
     const history = [{ seq: 1, role: "assistant", text: "reply", ts: null, model: "history-model", effort: "low" }, question, plan];
     patch(KEY, { messages: history });
-    expect(shown()).toEqual({ model: "default-model", effort: "low", question: 2, plan: 3, gate: true });
+    expect(shown()).toEqual({ model: "history-model", effort: "low", question: 2, plan: 3, gate: true });
+    expect(container.querySelector("output")?.dataset.requestModel).toBe("default-model");
 
     patch(KEY, { activeModel: "reported-model", activeEffort: "high" });
-    expect(shown()).toMatchObject({ model: "default-model", effort: "high" });
+    expect(shown()).toMatchObject({ model: "reported-model", effort: "high" });
     expect(container.querySelector("output")?.dataset.contextModel).toBe("reported-model");
+    expect(container.querySelector("output")?.dataset.requestModel).toBe("default-model");
     patch(KEY, { requestedModel: "chosen-model" });
     expect(shown()).toMatchObject({ model: "chosen-model", effort: "high" });
+    expect(container.querySelector("output")?.dataset.requestModel).toBe("chosen-model");
     patch(KEY, { activeModel: null, activeEffort: null });
     expect(shown()).toMatchObject({ model: "chosen-model", effort: "low" });
     patch(KEY, { requestedModel: null });
     expect(container.querySelector("output")?.dataset.contextModel).toBe("history-model");
 
     patch(KEY, { messages: [history[0], questionMessage(2, "answered"), { ...plan, planReview: planReview("approved") }] });
-    expect(shown()).toEqual({ model: "default-model", effort: "low", question: null, plan: null, gate: false });
+    expect(shown()).toEqual({ model: "history-model", effort: "low", question: null, plan: null, gate: false });
   });
 
   it("invalidates approval results when resume or streaming changes without replacing history", () => {

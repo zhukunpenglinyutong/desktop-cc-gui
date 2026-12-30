@@ -1,10 +1,12 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import Cloud from "lucide-react/dist/esm/icons/cloud";
 import Eye from "lucide-react/dist/esm/icons/eye";
 import EyeOff from "lucide-react/dist/esm/icons/eye-off";
 import Globe from "lucide-react/dist/esm/icons/globe";
+import { Button } from "@/components/base/buttons/button";
+import { Checkbox } from "@/components/base/checkbox/checkbox";
 import { Input } from "@/components/base/input/input";
 import { TextArea } from "@/components/base/input/textarea";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
@@ -19,8 +21,6 @@ import {
 import type { ProviderForm } from "./useProviderForm";
 
 type SectionProps = { engine: EngineId; form: ProviderForm };
-
-const FETCH_DATALIST_ID = "cli-provider-fetched-models";
 
 const slotLabelKey = (slot: ClaudeModelSlot) =>
   `settings.cli${slot.charAt(0).toUpperCase()}${slot.slice(1)}Model`;
@@ -126,44 +126,122 @@ function ProxyPresetSection({ engine, form }: SectionProps) {
   );
 }
 
-/** 拉取模型 button plus its result/error readout; the fetched ids feed the
- *  shared datalist behind the model inputs. */
-function FetchModelsControl({ form }: { form: ProviderForm }) {
-  const { fetching, fetchError: error, fetchedModels } = form;
-  const count = fetchedModels.length;
+/** Fetch results are choices. Only the checked ids are saved with the channel. */
+export function ProviderModelsSection({ form }: { form: ProviderForm }) {
   const { t } = useTranslation();
+  const labelId = useId();
+  const [query, setQuery] = useState("");
+  const selected = new Set(form.value.models);
+  const candidates = [...new Set([...form.modelChoices, ...selected])];
+  const needle = query.trim().toLowerCase();
+  const visible = candidates.filter((model) => model.toLowerCase().includes(needle));
+  const showList = candidates.length > 0 || form.value.models !== undefined;
+  const setSelected = (models: Iterable<string>) => form.patch({ models: [...models] });
+
   return (
-    <div className="flex items-center gap-2">
-      <button
-        type="button"
-        onClick={() => void form.handleFetchModels()}
-        disabled={fetching || !form.value.baseUrl.trim()}
-        className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover disabled:opacity-50"
-      >
-        {fetching ? t("settings.cliFetchModelsLoading") : t("settings.cliFetchModels")}
-      </button>
-      {error ? (
-        <span className="text-body-2-regular text-text-error-primary">{error}</span>
-      ) : count > 0 ? (
-        <span className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliFetchModelsCount", { count })}
+    <section aria-labelledby={labelId} className="flex min-w-0 flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <span id={labelId} className="text-body-medium text-text-primary">
+          {t("settings.cliChannelModels")}
         </span>
-      ) : null}
-    </div>
+        <Button
+          type="button"
+          variant="secondary"
+          size="xs"
+          className="shrink-0"
+          onClick={() => void form.handleFetchModels()}
+          disabled={form.fetching || !form.canFetchModels}
+          aria-busy={form.fetching}
+        >
+          {t(form.fetching ? "settings.cliFetchModelsLoading" : "settings.cliFetchModels")}
+        </Button>
+      </div>
+      {form.fetchError && (
+        <p role="alert" className="break-words text-body-2-regular text-text-error-primary">
+          {form.fetchError}
+        </p>
+      )}
+      {showList && (
+        <div className="flex min-w-0 flex-col gap-2 rounded-lg border border-border-button-default bg-background-secondary-default p-2">
+          <Input
+            aria-label={t("chat.modelSearchPlaceholder")}
+            placeholder={t("chat.modelSearchPlaceholder")}
+            size="small"
+            value={query}
+            onChange={setQuery}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.preventDefault();
+            }}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <span role="status" className="px-1 text-caption-1-medium text-text-secondary">
+              {t("settings.cliChannelModelsSelected", { count: selected.size })}
+            </span>
+            <div className="flex gap-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={visible.every((model) => selected.has(model))}
+                onClick={() => setSelected(new Set([...selected, ...visible]))}
+              >
+                {t(needle ? "settings.cliChannelModelsSelectMatches" : "settings.cliChannelModelsSelectAll")}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={selected.size === 0}
+                onClick={() => setSelected([])}
+              >
+                {t("settings.cliChannelModelsClear")}
+              </Button>
+            </div>
+          </div>
+          {visible.length > 0 ? (
+            <ul className="max-h-40 overflow-y-auto overscroll-contain">
+              {visible.map((model) => (
+                <li key={model} className="flex min-w-0 items-center gap-2 rounded-md px-1 py-0.5 hover:bg-background-secondary-hover">
+                  <Checkbox
+                    size="sm"
+                    className="min-w-0 flex-1 [&>span]:min-w-0"
+                    isSelected={selected.has(model)}
+                    onChange={(checked) => {
+                      if (checked) selected.add(model);
+                      else selected.delete(model);
+                      setSelected(selected);
+                    }}
+                  >
+                    <span className="block truncate text-body-2-regular" title={model}>{model}</span>
+                  </Checkbox>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="shrink-0"
+                    disabled={!form.jsonValid || model === form.defaultModel}
+                    aria-label={t("settings.cliChannelModelSetDefaultFor", { model })}
+                    onClick={() => form.setDefaultModel(model)}
+                  >
+                    {t(model === form.defaultModel ? "settings.cliChannelModelDefault" : "settings.cliChannelModelSetDefault")}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="px-1 text-body-2-regular text-text-tertiary">
+              {t(needle ? "settings.cliChannelModelsNoMatches" : "settings.cliChannelModelsNone")}
+            </p>
+          )}
+          <p className="px-1 text-caption-1-regular text-text-tertiary">
+            {t("settings.cliChannelModelsHint")}
+          </p>
+        </div>
+      )}
+    </section>
   );
 }
 
-function ModelOptions({ form }: { form: ProviderForm }) {
-  return (
-    <datalist id={FETCH_DATALIST_ID}>
-      {form.fetchedModels.map((model) => (
-        <option key={model} value={model} />
-      ))}
-    </datalist>
-  );
-}
-
-/** Choose the editor once. Inactive editors neither mount nor subscribe. */
 export function ProviderFormSections(props: SectionProps) {
   const { engine, form } = props;
   const Editor = engine === "claude" ? ClaudeFormSections
@@ -175,6 +253,7 @@ export function ProviderFormSections(props: SectionProps) {
       {form.presets.length > 0 && <ProxyPresetSection {...props} />}
       <ProviderBasicFields {...props} />
       <Editor form={form} />
+      <ProviderModelsSection form={form} />
     </>
   );
 }
@@ -282,16 +361,13 @@ function ClaudeModelMapping({ form }: { form: ProviderForm }) {
         <p className="text-body-medium text-text-primary">
           {t("settings.cliModelMapping")}
         </p>
-        <FetchModelsControl form={form} />
       </div>
-      <ModelOptions form={form} />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {CLAUDE_MODEL_SLOTS.map(({ slot, envKey }) => (
           <Input
             key={slot}
             label={t(slotLabelKey(slot))}
             size="small"
-            list={FETCH_DATALIST_ID}
             placeholder={t(`${slotLabelKey(slot)}Placeholder`)}
             value={slots[slot]}
             onChange={(model) => {
@@ -363,12 +439,9 @@ function FlatModelSection({ form }: { form: ProviderForm }) {
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-2">
-      <FetchModelsControl form={form} />
-      <ModelOptions form={form} />
       <Input
         label={t("settings.cliModel")}
         size="small"
-        list={FETCH_DATALIST_ID}
         value={form.value.model}
         onChange={(model) => form.patch({ model })}
       />
@@ -387,7 +460,8 @@ function CodexFormSections({ form }: { form: ProviderForm }) {
         rows={10}
         spellCheck={false}
         label={t("settings.cliConfigToml")}
-        hint={t("settings.cliConfigTomlHint")}
+        hint={form.tomlError || t("settings.cliConfigTomlHint")}
+        isInvalid={Boolean(form.tomlError)}
         value={value.configToml}
         onChange={(configToml) => patch({ configToml })}
         inputClassName="whitespace-pre"

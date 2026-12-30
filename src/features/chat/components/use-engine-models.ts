@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import type { ModelOption } from "@/components/application/ai-chat/cli-menu";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
@@ -6,19 +6,31 @@ import { ipc, type CliConfig, type EngineCatalog, type EngineInfo } from "@/lib/
 import {
   CLI_CONFIG_CHANGED_EVENT,
   DSH_HOST_CHANGED_EVENT,
+  isChatModelId,
+  isOfficialProvider,
   isPseudoProvider,
+  normalizeModelIds,
   providerEntries,
   providerFamilyModels,
   providerModel,
+  providerModelConnection,
+  PSEUDO_DISABLED,
   PSEUDO_LOCAL,
   type DshHostChange,
   type EngineId,
+  type ProviderEntry,
 } from "@/features/settings/providers";
 
 // Stable fallbacks: a fresh `{}` per render would re-run every effect and
 // memo keyed on `catalogs`/`pending` below.
 const EMPTY_CATALOGS: Record<string, EngineCatalog> = {};
 const EMPTY_PENDING: Record<string, true> = {};
+
+type CatalogContext = "local" | "remote";
+// An unresolved workspace cannot share local data until a probe identifies it.
+const bucketKey = (ws: string, context: CatalogContext | undefined) =>
+  context === "local" ? "local" : JSON.stringify([context ?? "unresolved", ws]);
+const catalogRequestKey = (bucket: string, engineId: string) => JSON.stringify([bucket, engineId]);
 
 /** Probe identity: an engine whose availability flips (CLI installed or
  *  removed) is worth one fresh probe even in the same workspace. */
@@ -29,13 +41,139 @@ export interface EngineModelsState {
   catalogs: Record<string, EngineCatalog>;
   modelsByEngine: Record<string, ModelOption[]>;
   channelsByEngine: Record<string, ChannelOption[]>;
-  refresh: () => Promise<void>;
+  selectedChannels: Record<string, string>;
+  selectedModels: Record<string, string>;
+  modelResets: Record<string, string>;
+  refresh: (engineId?: string) => Promise<void>;
   pendingEngines: Record<string, true>;
 }
 
-/** Provider configs and per-engine model catalogs feeding the CLI menu's
- * per-engine model flyouts, plus the pin effect that repairs unset or stale
- * stored model picks. */
+const EMPTY_SELECTIONS: Record<string, string> = {};
+
+type ModelConnection = ReturnType<typeof providerModelConnection>;
+type ChannelProbe = ModelConnection & { models: string[] };
+type ModelRefresh = { workspace: string; engine?: string; provider?: string };
+
+function channelId(value?: string | null): string {
+  const id = value?.trim() ?? "";
+  return isOfficialProvider(id) ? PSEUDO_LOCAL : id;
+}
+
+function modelOption(id: string): ModelOption {
+  const slash = id.indexOf("/");
+  return { id, label: id, provider: slash < 0 ? undefined : id.slice(0, slash) };
+}
+
+function catalogOptions(catalog: EngineCatalog | undefined): ModelOption[] {
+  return (catalog?.models ?? []).filter((model) => isChatModelId(model.id)).map((model) => ({
+    id: model.id,
+    label: model.name || model.id,
+    description: model.description ?? undefined,
+    provider: model.provider,
+  }));
+}
+
+/** Providers and model names can both contain slashes. A channel id is
+ * unrelated to the provider in the host's catalog. */
+function dshMatches(catalog: readonly ModelOption[], pick: string) {
+  if (!pick) return [];
+  return catalog.filter(({ id, provider }) =>
+    id === pick || (provider && id === `${provider}/${pick}`));
+}
+
+function resolveCompositeId(id: string, catalog: readonly ModelOption[]) {
+  const matches = dshMatches(catalog, id);
+  if (matches.length !== 1) return { id, matches, ambiguous: matches.length > 1 };
+  const selector = matches[0].id;
+  // An unambiguous name can expand to another provider's model name.
+  // Keep the original spelling if the host could not route the expanded one.
+  const ambiguous = selector !== id && dshMatches(catalog, selector).length !== 1;
+  return { id: ambiguous ? id : selector, matches, ambiguous };
+}
+
+function channelModelIds(
+  engine: EngineId,
+  entry: ProviderEntry,
+  discovered: string[],
+  catalog: ModelOption[] | undefined,
+): string[] {
+  const mappings = providerFamilyModels(engine, entry.raw);
+  const mappedDefault = Object.hasOwn(mappings, entry.model) ? mappings[entry.model] : entry.model;
+  const ids = normalizeModelIds([mappedDefault, ...(entry.models ?? discovered), ...Object.values(mappings)]);
+  if (!catalog) return ids;
+  // Let the user disambiguate a configured name without implicitly choosing
+  // whichever provider happens to be listed first.
+  return normalizeModelIds(ids.flatMap((id) => {
+    const resolved = resolveCompositeId(id, catalog);
+    return resolved.matches.length > 1 ? [id, ...resolved.matches.map((item) => item.id)] : [resolved.id];
+  }));
+}
+
+function matchesConnection(probe: ModelConnection | undefined, connection: ModelConnection) {
+  return probe?.baseUrl === connection.baseUrl && probe.apiKey === connection.apiKey;
+}
+
+interface ModelPolicy {
+  options: ModelOption[];
+  hasWhitelist: boolean;
+  dshCatalog?: ModelOption[];
+  canResetDefault: boolean;
+}
+
+function modelPolicy({
+  engine, channel, entry, probe, catalog, custom, officialReady,
+}: {
+  engine: EngineId;
+  channel: string | undefined;
+  entry: ProviderEntry | undefined;
+  probe: ChannelProbe | undefined;
+  catalog: EngineCatalog | undefined;
+  custom: string[];
+  officialReady: boolean;
+}): ModelPolicy {
+  const catalogModels = catalogOptions(catalog);
+  let options: ModelOption[] = [];
+  let hasWhitelist = false;
+  let canResetDefault = false;
+  const complete = Boolean(catalog?.authoritative && catalogModels.length);
+  const dshCatalog = engine === "dsh" && complete && channel ? catalogModels : undefined;
+  if (catalog?.remote) {
+    options = catalogModels;
+    hasWhitelist = complete;
+  } else if (entry) {
+    // A channel's own model set wins over the host catalog; the catalog only
+    // supplies the composite spelling of bare ids.
+    const connection = providerModelConnection(engine, entry);
+    const completedProbe = probe && matchesConnection(probe, connection) ? probe : undefined;
+    options = channelModelIds(engine, entry, completedProbe?.models ?? [], dshCatalog).map(modelOption);
+    hasWhitelist = entry.models !== undefined && (engine !== "dsh" || complete);
+    canResetDefault = hasWhitelist;
+  } else if (dshCatalog && channel === PSEUDO_LOCAL) {
+    // DSH's full catalog is authoritative: only listed models are selectable
+    // instead of appending stale historical choices.
+    options = catalogModels;
+    hasWhitelist = true;
+    canResetDefault = true;
+  } else if (channel === PSEUDO_LOCAL) {
+    const byId = new Map(catalogModels.map((model) => [model.id, model]));
+    for (const id of normalizeModelIds(custom)) {
+      if (!byId.has(id)) byId.set(id, modelOption(id));
+    }
+    options = Array.from(byId.values());
+    // Claude lists CLI aliases. A concrete model id can be valid even if the
+    // CLI does not offer it as a separate row in that catalog.
+    canResetDefault = engine !== "claude" && officialReady && Boolean(catalog?.authoritative && catalogModels.length);
+  }
+  return { options, hasWhitelist, dshCatalog, canResetDefault };
+}
+
+function modelSelection(model: string, policy: ModelPolicy) {
+  const { id, ambiguous } = policy.dshCatalog
+    ? resolveCompositeId(model, policy.dshCatalog)
+    : { id: model, ambiguous: false };
+  const listed = policy.options.some((option) => option.id === id);
+  return { id, known: listed || ambiguous, listed };
+}
 
 /** Raw record of a channel. `channelId` empty → engine `section.current`. */
 function channelRaw(
@@ -56,35 +194,6 @@ function configuredModel(
 ): string {
   const raw = channelRaw(engineId, cliConfig, channelId);
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
-}
-
-/** Catalog ids can be `provider/model` composites (DSH's model catalog
- *  flattens to them) while the channel's configured model is stored bare —
- *  the same model then listed twice: once raw, once catalogued. Resolve a
- *  bare id to its unique composite catalog entry so the two collapse into
- *  one row. */
-function dshMatches(catalog: EngineCatalog["models"], pick: string, source: "channel" | "saved") {
-  // 菜单保存的是完整选择器。渠道输入可能是 org/two 这样的原始模型名，
-  // 也可能是完整选择器，只有唯一匹配才允许自动选定。
-  const exact = catalog.filter((entry) => entry.id === pick);
-  if (source === "saved" && exact.length) return exact;
-  return [...exact, ...catalog.filter((entry) => entry.id === `${entry.provider}/${pick}`)];
-}
-
-function resolveCompositeId(
-  id: string,
-  catalog: EngineCatalog["models"],
-  engine: string,
-  source: "channel" | "saved",
-): string {
-  if (engine === "dsh" && id) {
-    const matches = dshMatches(catalog, id, source);
-    if (matches.length > 1) return "";
-    return matches[0]?.id ?? id;
-  }
-  if (!id || id.includes("/")) return id;
-  const matches = catalog.filter((entry) => entry.id.endsWith(`/${id}`));
-  return matches.length === 1 ? matches[0].id : id;
 }
 
 // 分屏各自挂载 hook，但只有一个本地宿主和一份 defaultModels。
@@ -119,7 +228,7 @@ function subscribeDsh(notify: () => void) {
   };
 }
 
-function requestDsh(key: string, ws: string, force: boolean, manualConfig?: Promise<void>) {
+function requestDsh(key: string, ws: string, force: boolean, manualConfig?: Promise<unknown>) {
   const existing = requests.get(key);
   if (existing && (existing.force || !force)) return existing;
   const token = ++sequence;
@@ -157,45 +266,19 @@ function requestDsh(key: string, ws: string, force: boolean, manualConfig?: Prom
   return request;
 }
 
-function useModelConfig() {
+export function useEngineModels(
+  engines: EngineInfo[],
+  models: Record<string, string>,
+  pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>,
+  activeEngine: string | undefined,
+  /** Session-resolved channel per engine; falls back to `section.current`. */
+  providers: Record<string, string> = EMPTY_SELECTIONS,
+  workspacePath?: string,
+  displayedModels: Record<string, string> = models,
+  defaultProviders: Record<string, string> = EMPTY_SELECTIONS,
+): EngineModelsState {
+  const { t } = useTranslation();
   const [cliConfig, setCliConfig] = useState<CliConfig | null>(null);
-  // Engine-level custom models (设置 → CLI → 自定义模型): user-added ids
-  // merged into the picker next to the CLI's catalog.
-  const [customModels, setCustomModels] = useState<Record<string, string[]>>({});
-
-  const revision = useRef(0);
-  const reloadConfig = useCallback(async () => {
-    const request = ++revision.current;
-    try {
-      const next = await ipc.getCliConfig();
-      if (request === revision.current) setCliConfig(next);
-    } catch {
-      // An unavailable settings service must not erase the last known configuration.
-    }
-  }, []);
-  // The settings CLI page mutates provider config and custom models outside
-  // this tree; refetch so the picker tracks both immediately.
-  useEffect(() => {
-    let customRevision = 0;
-    const reload = () => {
-      const request = ++customRevision;
-      void reloadConfig();
-      ipc.getAppSettings().then((settings) => {
-        if (request === customRevision) setCustomModels(settings.customModels ?? {});
-      }).catch(() => {});
-    };
-    reload();
-    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
-    return () => {
-      ++customRevision;
-      ++revision.current;
-      window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
-    };
-  }, [reloadConfig]);
-  return { cliConfig, customModels, reloadConfig };
-}
-
-function useWorkspaceCatalogs(wsKey: string) {
   // A catalog is a property of the *context*, not of every workspace: the
   // backend answers from the local CLIs unless the workspace is a remote one
   // (a WSL distro's CLIs answer differently), so all local workspaces share
@@ -215,10 +298,80 @@ function useWorkspaceCatalogs(wsKey: string) {
   const [contextByWs, setContextByWs] = useState<Record<string, "local" | "remote">>(
     {},
   );
+  const contextByWsRef = useRef<Record<string, CatalogContext>>({});
+  const contextOf = useCallback((ws: string) => ws === "" ? "local" : contextByWsRef.current[ws], []);
+  const wsKey = workspacePath ?? "";
+  // Engine-level custom models (设置 → CLI → 自定义模型): user-added ids
+  // merged into the picker next to the CLI's catalog.
+  const [customModels, setCustomModels] = useState<Record<string, string[]> | null>(null);
   // Engines whose catalog probe is still in flight: the picker shows whatever
   // it already knows (usually just the configured model) until it lands, so
   // the panel needs to say "still loading" instead of looking truncated.
-  const [pendingByWs, setPendingByWs] = useState<Record<string, Record<string, true>>>({});
+  const [pendingByBucket, setPendingByBucket] = useState<Record<string, Record<string, true>>>({});
+  const catalogRequests = useRef(new Map<string, number>());
+  const catalogSequence = useRef(0);
+  // Probes already dispatched, keyed by workspace — see the probe effect.
+  const probedByWs = useRef<Record<string, Set<string>>>({});
+  const [channelModels, setChannelModels] = useState<Record<string, ChannelProbe>>({});
+  // A manual refresh owns both the config read and any relay probe it starts.
+  // Invalidate the whole operation even if the endpoint has not been read yet.
+  const manualRefresh = useRef<ModelRefresh | null>(null);
+  const [pendingChannel, setPendingChannel] = useState<string | null>(null);
+  const configRead = useRef(0);
+  const settingsRead = useRef(0);
+
+  const readConfig = useCallback(async (refresh: ModelRefresh | null = null) => {
+    const request = ++configRead.current;
+    manualRefresh.current = refresh;
+    setPendingChannel(null);
+    const config = await ipc.getCliConfig().catch((error) => {
+      if (refresh && manualRefresh.current === refresh) throw error;
+      return null;
+    });
+    if (!config || request !== configRead.current) return null;
+    setCliConfig(config);
+    return config;
+  }, []);
+
+  useLayoutEffect(() => {
+    const current = manualRefresh.current;
+    if (!current) return;
+    const { engine } = current;
+    if (current.workspace !== wsKey || (engine && (
+      !engines.some((entry) => entry.id === engine && entry.enabled) ||
+      current.provider !== (providers[engine] || defaultProviders[engine])
+    ))) {
+      manualRefresh.current = null;
+      setPendingChannel(null);
+    }
+  }, [wsKey, engines, providers, defaultProviders]);
+
+  // The settings CLI page mutates provider config and custom models outside
+  // this tree; refetch so the picker tracks both immediately.
+  useEffect(() => {
+    const reload = () => {
+      void readConfig();
+      const request = ++settingsRead.current;
+      void ipc.getAppSettings()
+        .then((settings) => {
+          if (request === settingsRead.current) setCustomModels(settings.customModels ?? {});
+        })
+        .catch(() => {});
+    };
+    reload();
+    window.addEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
+    return () => {
+      configRead.current++;
+      settingsRead.current++;
+      manualRefresh.current = null;
+      catalogRequests.current.clear();
+      // StrictMode replays setup after cleanup; its new probes must own fresh
+      // tokens rather than inheriting the invalidated mount's probe records.
+      probedByWs.current = {};
+      window.removeEventListener(CLI_CONFIG_CHANGED_EVENT, reload);
+    };
+  }, [readConfig]);
+
   // Catalog for the active workspace. Until the workspace's context is known
   // the shared local catalog proves nothing about it (it may be a remote one),
   // so the picker starts empty there and fills as the workspace's probes land.
@@ -232,19 +385,17 @@ function useWorkspaceCatalogs(wsKey: string) {
       : context === "local"
         ? local
         : EMPTY_CATALOGS;
-  const pending = pendingByWs[wsKey] ?? EMPTY_PENDING;
+  const pending = pendingByBucket[bucketKey(wsKey, context)] ?? EMPTY_PENDING;
   // File one probe answer. A `remote` flag means the answer came from a distro
   // CLI: that workspace is a remote context and keeps its own bucket — which is
   // exactly what stops a distro list from leaking into the shared local one.
   // Everything else is local data for the one catalog every local workspace
   // shares, flag cleared (an engine-derived catalog is blank for a remote
   // workspace by contract, so its flag is local information).
-  // Local CLI catalogs are shared across local workspaces. A late lookup
-  // may still identify its workspace but must not overwrite a fresher list.
-  const latestLocal = useRef(new Map<string, number>());
   const applyCatalog = useCallback(
-    (engineId: string, ws: string, list: EngineCatalog, order: number) => {
+    (engineId: string, ws: string, list: EngineCatalog) => {
       if (list.remote === true && ws !== "") {
+        contextByWsRef.current[ws] = "remote";
         setContextByWs((prev) => (prev[ws] === "remote" ? prev : { ...prev, [ws]: "remote" }));
         setRemoteCatalogsByWs((prev) => ({
           ...prev,
@@ -253,11 +404,10 @@ function useWorkspaceCatalogs(wsKey: string) {
         return;
       }
       if (ws !== "") {
+        contextByWsRef.current[ws] = "local";
         setContextByWs((prev) => (prev[ws] === "local" ? prev : { ...prev, [ws]: "local" }));
       }
       if (engineId === "dsh") return;
-      if ((latestLocal.current.get(engineId) ?? 0) > order) return;
-      latestLocal.current.set(engineId, order);
       setLocalCatalogs((prev) => ({
         ...prev,
         [engineId]: list.remote ? { ...list, remote: false } : list,
@@ -265,23 +415,34 @@ function useWorkspaceCatalogs(wsKey: string) {
     },
     [],
   );
-  // Live pending flags, keyed by workspace: the picker shows what it already
+  // Live pending flags use the same context buckets as catalog requests: the picker shows what it already
   // knows (usually just the configured model) until a probe lands, so the panel
   // says "still loading" instead of looking truncated. Both directions go
   // through here so a probe's start and settle can never disagree (a set flag
   // replaced rather than merged would outlive its probe).
   const markPending = useCallback(
-    (ws: string, engineId: string, running: boolean) =>
-      setPendingByWs((prev) => {
-        const bucket = prev[ws] ?? {};
+    (key: string, engineId: string, running: boolean) =>
+      setPendingByBucket((prev) => {
+        const bucket = prev[key] ?? {};
         if (running === (engineId in bucket)) return prev;
         const next = { ...bucket };
         if (running) next[engineId] = true;
         else delete next[engineId];
-        return { ...prev, [ws]: next };
+        return { ...prev, [key]: next };
       }),
     [],
   );
+  // Model catalogs for every engine (pi/omp probe their CLI; others return
+  // empty and fall back to provider-config models below). The CLI menu's
+  // per-engine model flyouts all read from this map.
+  const dshRequests = useRef(new Map<string, number>());
+  useEffect(() => () => {
+    for (const ws of dshRequests.current.keys()) {
+      probedByWs.current[ws]?.delete("dsh:0");
+      probedByWs.current[ws]?.delete("dsh:1");
+    }
+    dshRequests.current.clear();
+  }, []);
   const forgetCatalog = useCallback((id: string) => {
     // A cached entry suppresses discovery on re-enable and can immediately
     // overwrite a newer selection. Forget it in every workspace bucket.
@@ -296,35 +457,6 @@ function useWorkspaceCatalogs(wsKey: string) {
       Object.entries(prev).map(([ws, bucket]) => [ws, withoutEngine(bucket)]),
     ));
   }, []);
-  return { wsKey, contextByWs, catalogs, context, pending, applyCatalog, markPending, forgetCatalog };
-}
-
-type WorkspaceCatalogs = ReturnType<typeof useWorkspaceCatalogs>;
-
-function useCatalogProbe(
-  { wsKey, contextByWs, applyCatalog, markPending, forgetCatalog }: WorkspaceCatalogs,
-  engines: EngineInfo[],
-) {
-  // Probes already dispatched, keyed by workspace — see the probe effect.
-  const probedByWs = useRef<Record<string, Set<string>>>({});
-  // Model catalogs for every engine (pi/omp probe their CLI; others return
-  // empty and fall back to provider-config models below). The CLI menu's
-  // per-engine model flyouts all read from this map.
-  const dshRequests = useRef(new Map<string, number>());
-  const sequence = useRef(0);
-  const inFlight = useRef(new Map<string, { engineId: string; ws: string; order: number }>());
-  const mounted = useRef(true);
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-      for (const ws of dshRequests.current.keys()) {
-        probedByWs.current[ws]?.delete("dsh:0");
-        probedByWs.current[ws]?.delete("dsh:1");
-      }
-      dshRequests.current.clear();
-    };
-  }, []);
   const enabled = useRef(new Set<string>());
   useEffect(() => {
     const next = new Set(engines.filter(e => e.enabled).map(e => e.id));
@@ -336,69 +468,78 @@ function useCatalogProbe(
         keys.delete(id + ":1");
       }
       if (id === "dsh") {
-        // DSH publishes to all splits before each hook checks its token.
-        // Disabling the engine must also retire this shared request.
         invalidateDsh();
-        for (const ws of dshRequests.current.keys()) markPending(ws, id, false);
         dshRequests.current.clear();
       }
-      for (const [key, request] of inFlight.current) {
-        if (request.engineId !== id) continue;
-        inFlight.current.delete(key);
-        markPending(request.ws, id, false);
+      for (const key of catalogRequests.current.keys()) {
+        const [bucket, engineId] = JSON.parse(key);
+        if (engineId !== id) continue;
+        catalogRequests.current.delete(key);
+        markPending(bucket, id, false);
       }
     }
     enabled.current = next;
   }, [engines, markPending, forgetCatalog]);
   const probeCatalog = useCallback(
-    (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<void>) => {
-      if (!mounted.current || !enabled.current.has(engineId)) return Promise.resolve();
+    (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<unknown>, reportError = false) => {
+      if (!enabled.current.has(engineId)) return Promise.resolve();
+      const initialContext = contextOf(ws);
+      const initialBucket = bucketKey(ws, initialContext);
+      const key = catalogRequestKey(initialBucket, engineId);
+      const request = ++catalogSequence.current;
+      catalogRequests.current.set(key, request);
+      markPending(initialBucket, engineId, true);
+      let resolvedBucket = initialBucket;
+
       const shared = engineId === "dsh"
-        ? requestDsh(contextByWs[ws] === "local" ? "" : ws, ws, force, manualConfig)
+        ? requestDsh(initialContext === "local" ? "" : ws, ws, force, manualConfig)
         : undefined;
       const token = shared?.token ?? 0;
       if (token) dshRequests.current.set(ws, token);
-      const order = ++sequence.current;
-      const key = JSON.stringify([ws, engineId]);
-      if (!token) inFlight.current.set(key, { engineId, ws, order });
-      const current = () => mounted.current && (
-        token ? dshRequests.current.get(ws) === token : inFlight.current.get(key)?.order === order
-      );
-      markPending(ws, engineId, true);
-      const lookup = () => ipc.listEngineModels(engineId, ws || undefined, force);
-      const probe = shared?.promise ?? (manualConfig
-        ? manualConfig.then(() => current() ? lookup() : undefined)
-        : lookup());
-      return probe
+      const current = () => !token || dshRequests.current.get(ws) === token;
+
+      const catalogRequest = shared?.promise ?? ipc.listEngineModels(engineId, ws || undefined, force);
+
+      return catalogRequest
         .then((list) => {
-          if (list && current()) applyCatalog(engineId, ws, list, order);
+          if (!current()) return;
+          if (catalogRequests.current.get(key) !== request) return;
+          const resolvedContext = list.remote === true && ws !== "" ? "remote" : "local";
+          if (ws !== "") {
+            contextByWsRef.current[ws] = resolvedContext;
+            setContextByWs((prev) => prev[ws] === resolvedContext ? prev : { ...prev, [ws]: resolvedContext });
+          }
+          resolvedBucket = bucketKey(ws, resolvedContext);
+          const resolvedKey = catalogRequestKey(resolvedBucket, engineId);
+          // First answers identify the workspace. They may join a local
+          // bucket that a newer request from another workspace already owns.
+          if ((catalogRequests.current.get(resolvedKey) ?? 0) > request) return;
+          catalogRequests.current.set(resolvedKey, request);
+          applyCatalog(engineId, ws, list);
         })
         .catch((error) => {
-          if (manualConfig && token && current()) throw error;
+          if (reportError && current() && catalogRequests.current.get(key) === request) throw error;
         })
         .finally(() => {
-          if (!current()) return;
-          if (token) dshRequests.current.delete(ws);
-          else inFlight.current.delete(key);
-          markPending(ws, engineId, false);
+          if (token && current()) dshRequests.current.delete(ws);
+          for (const bucket of new Set([initialBucket, resolvedBucket])) {
+            if (catalogRequests.current.get(catalogRequestKey(bucket, engineId)) === request) {
+              markPending(bucket, engineId, false);
+            }
+          }
+          // Keep the token after settling so older replies remain stale even
+          // after the latest request has completed (or failed).
         });
     },
-    [wsKey, contextByWs, applyCatalog, markPending],
+    [wsKey, contextOf, applyCatalog, markPending],
   );
-  return { dshRequests, probedByWs, probeCatalog };
-}
-
-function useCatalogDiscovery(
-  engines: EngineInfo[],
-  workspace: WorkspaceCatalogs,
-  { dshRequests, probedByWs, probeCatalog }: ReturnType<typeof useCatalogProbe>,
-) {
-  const { wsKey, context, markPending, catalogs } = workspace;
   useEffect(() => {
     const onHostChange = (event: Event) => {
       const { detail } = event as CustomEvent<DshHostChange>;
       const status = typeof detail === "boolean" ? null : detail;
-      for (const ws of dshRequests.current.keys()) markPending(ws, "dsh", false);
+      for (const ws of dshRequests.current.keys()) {
+        markPending(bucketKey(ws, contextOf(ws)), "dsh", false);
+      }
       dshRequests.current.clear();
       if (hostEvent !== event) {
         hostEvent = event;
@@ -419,7 +560,7 @@ function useCatalogDiscovery(
     };
     window.addEventListener(DSH_HOST_CHANGED_EVENT, onHostChange);
     return () => window.removeEventListener(DSH_HOST_CHANGED_EVENT, onHostChange);
-  }, [engines, context, wsKey, probeCatalog, markPending]);
+  }, [engines, context, wsKey, probeCatalog, markPending, contextOf]);
   useEffect(() => {
     // One probe per engine (per workspace, per availability state). A probe
     // that resolves without a catalog — a down DSH host, for instance —
@@ -444,148 +585,120 @@ function useCatalogDiscovery(
       )
       .forEach((engine) => {
         probed.add(probeKey(engine));
-        probeCatalog(engine.id);
+        void probeCatalog(engine.id, wsKey);
       });
   }, [engines, catalogs, wsKey, probeCatalog]);
-}
 
-type ModelInputs = {
-  engines: EngineInfo[];
-  models: Record<string, string>;
-  catalogs: EngineModelsState["catalogs"];
-  cliConfig: CliConfig | null;
-  customModels: Record<string, string[]>;
-  wsKey: string;
-};
+  const probeChannel = useCallback(async (config: CliConfig, request: ModelRefresh) => {
+    if (!request.engine || manualRefresh.current !== request) return;
+    const engineId = request.engine as EngineId;
+    if (context !== "local" || !enabled.current.has(engineId)) return;
+    const section = config[engineId];
+    const id = channelId(request.provider || section?.current);
+    if (id === PSEUDO_LOCAL || id === PSEUDO_DISABLED) return;
+    const entry = providerEntries(engineId, section).find((provider) => provider.id === id);
+    if (!entry || entry.models !== undefined) return;
+    const connection = providerModelConnection(engineId, entry);
+    if (!connection.baseUrl) return;
+    const key = `${engineId}:${id}`;
+    setPendingChannel(key);
+    try {
+      const result = await ipc.fetchProviderModels(connection.baseUrl, connection.apiKey);
+      if (manualRefresh.current !== request) return;
+      const models = normalizeModelIds(result.models);
+      setChannelModels((prev) => ({ ...prev, [key]: { ...connection, models } }));
+    } finally {
+      if (manualRefresh.current === request) setPendingChannel(null);
+    }
+  }, [context]);
 
-function useModelOptions(
-  { engines, cliConfig, catalogs, wsKey, models, customModels }: ModelInputs,
-  providers: Record<string, string>,
-) {
-  const { t } = useTranslation();
-  // Per-engine model lists for the CLI menu flyouts: the backend catalog
-  // plus the session (or engine-default) channel's configured model — spawn
-  // injects that channel's env, including claude; native files stay official.
-  const modelsByEngine = useMemo(() => {
-    const result: Record<string, ModelOption[]> = {};
+  const { policies, defaultPolicies, channelsByEngine, selectedChannels } = useMemo(() => {
+    const policies: Record<string, ModelPolicy> = {};
+    const defaultPolicies: Record<string, ModelPolicy> = {};
+    const channelsByEngine: Record<string, ChannelOption[]> = {};
+    const selectedChannels: Record<string, string> = {};
+    const official = { id: PSEUDO_LOCAL, label: t("settings.cliOfficial") };
     for (const engine of engines) {
-      const catalog = catalogs[engine.id]?.models ?? [];
-      const configured = resolveCompositeId(
-        configuredModel(engine.id, cliConfig, providers[engine.id]),
+      const engineId = engine.id as EngineId;
+      const section = context === "local" ? cliConfig?.[engineId] : undefined;
+      const entries = providerEntries(engineId, section);
+      const catalog = catalogs[engineId];
+      const defaultChannel = context === "local" && cliConfig
+        ? channelId(defaultProviders[engineId] || section?.current)
+        : undefined;
+      const selectedChannel = context === "remote"
+        ? providers[engineId] ? channelId(providers[engineId]) : PSEUDO_LOCAL
+        : defaultChannel && providers[engineId]
+          ? channelId(providers[engineId])
+          : defaultChannel;
+      const policyFor = (channel: string | undefined) => modelPolicy({
+        engine: engineId,
+        channel,
+        entry: entries.find((entry) => entry.id === channel),
+        probe: channelModels[`${engineId}:${channel}`],
         catalog,
-        engine.id,
-        "channel",
-      );
-      const families = providerFamilyModels(
-        engine.id,
-        channelRaw(engine.id, cliConfig, providers[engine.id]),
-      );
-      const providerModels = configured ? [configured] : [];
-      const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalog, engine.id, "saved");
-      // Remote workspace (WSL distro): local channel/custom models cannot
-      // run there — the distro CLI's own list is the entire menu.
-      // DSH 完整目录也只允许选择已列出的项，不把失效的历史选择追加回菜单。
-      if (catalogs[engine.id]?.remote || (engine.id === "dsh" && catalogs.dsh?.authoritative)) {
-        result[engine.id] = catalog.map((m) => ({
-          id: m.id,
-          label: m.name || m.id,
-          description: m.description ?? undefined,
-          provider: m.provider,
-        }));
-        continue;
-      }
-      // Channel model leads (it is what the CLI would run unprompted), the
-      // backend catalog follows, then engine-level custom models, and the
-      // current-override append last so the selection never vanishes.
-      const known = [
-        ...new Set([
-          ...providerModels,
-          ...catalog.map((m) => m.id),
-          ...(customModels[engine.id] ?? []),
-          ...(current ? [current] : []),
-        ]),
-      ];
-      const byId = new Map(catalog.map((m) => [m.id, m]));
-      result[engine.id] = known.map((m) => {
-        const entry = byId.get(m);
-        // The CLI's alias rows (Default/Opus/…) describe the CLI's OWN
-        // settings — the official channel's. Under another channel the alias
-        // runs that channel's mapped id (spawn injects its env), so the row
-        // has to name it; without this the list kept showing the official
-        // mapping after a channel switch.
-        const mapped = families[m];
-        return {
-          id: m,
-          label: mapped ?? (entry?.name || m),
-          description: mapped
-            ? // The CLI menu's own row shape ("Custom Opus model"): family is
-              // the alias id, capitalized the way the CLI displays it.
-              t("chat.customFamilyModel", {
-                family: m.charAt(0).toUpperCase() + m.slice(1),
-              })
-            : entry?.description ?? undefined,
-          // Channel/override ids keep the "provider/model" shape, so the
-          // prefix stands in when the catalog doesn't name the provider.
-          provider: entry?.provider ?? (m.includes("/") ? m.slice(0, m.indexOf("/")) : undefined),
-        };
+        custom: customModels?.[engineId] ?? [],
+        officialReady: cliConfig !== null && customModels !== null,
       });
+      const policy = policyFor(selectedChannel);
+      policies[engineId] = policy;
+      defaultPolicies[engineId] = selectedChannel === defaultChannel ? policy : policyFor(defaultChannel);
+      if (selectedChannel) selectedChannels[engineId] = selectedChannel;
+      // Keep official selectable when the tab still points at the last
+      // deleted channel. The selected id remains the old binding until a pick.
+      const hasCustomBinding = selectedChannel && !isOfficialProvider(selectedChannel) &&
+        selectedChannel !== PSEUDO_DISABLED;
+      channelsByEngine[engineId] = context === "local" && (entries.length || hasCustomBinding)
+        ? [official, ...entries.map((entry) => ({ id: entry.id, label: entry.name }))]
+        : context === "remote" && hasCustomBinding
+          ? [official, { id: selectedChannel, label: selectedChannel }]
+          : [];
     }
-    return result;
-  }, [engines, cliConfig, catalogs, wsKey, models, customModels, providers, t]);
-  return modelsByEngine;
-}
+    return { policies, defaultPolicies, channelsByEngine, selectedChannels };
+  }, [engines, cliConfig, context, catalogs, customModels, providers, defaultProviders, channelModels, t]);
 
-function useChannels(engines: EngineInfo[], cliConfig: CliConfig | null) {
-  const { t } = useTranslation();
-  // Official + custom channels for the flyout. Skip the list when the engine
-  // has no in-app channels — a lone 官方配置 row is noise.
-  const channelsByEngine = useMemo(() => {
-    const result: Record<string, ChannelOption[]> = {};
-    const official: ChannelOption = {
-      id: PSEUDO_LOCAL,
-      label: t("settings.cliOfficial"),
-    };
+  const { modelsByEngine, selectedModels, modelResets, defaultPins } = useMemo(() => {
+    const modelsByEngine: Record<string, ModelOption[]> = {};
+    const selectedModels: Record<string, string> = {};
+    const modelResets: Record<string, string> = {};
+    const defaultPins: Record<string, string> = {};
     for (const engine of engines) {
-      const customs = providerEntries(
-        engine.id as EngineId,
-        cliConfig?.[engine.id as EngineId],
-      ).map((entry) => ({ id: entry.id, label: entry.name }));
-      result[engine.id] = customs.length > 0 ? [official, ...customs] : [];
-    }
-    return result;
-  }, [engines, cliConfig, t]);
-  return channelsByEngine;
-}
-
-function useModelPins(
-  { engines, cliConfig, catalogs, wsKey, models, customModels }: ModelInputs,
-  pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>,
-) {
-  // Selectable ids WITHOUT the current-override append: what the channel,
-  // the backend catalog, and the custom model list can actually serve.
-  const knownIdsByEngine = useMemo(() => {
-    const result: Record<string, Set<string>> = {};
-    for (const engine of engines) {
-      // Pin/invalidation follows the engine default, not the session channel —
-      // opening a session on another channel must not rewrite defaultModels.
-      const configured = configuredModel(engine.id, cliConfig);
-      const ids = new Set((catalogs[engine.id]?.models ?? []).map((m) => m.id));
-      // Remote workspace: only the distro CLI's list is selectable — no
-      // local channel/custom ids. Custom ids stay selectable past the
-      // authoritative-catalog reset on local workspaces only.
-      if (!catalogs[engine.id]?.remote) {
-        if (configured) ids.add(configured);
-        for (const id of customModels[engine.id] ?? []) ids.add(id);
+      const engineId = engine.id;
+      const policy = policies[engineId];
+      const stored = displayedModels[engineId]?.trim() ?? "";
+      const { id, known, listed } = modelSelection(stored, policy);
+      const invalid = Boolean(stored) && policy.hasWhitelist && !known;
+      // An empty remote catalog means the workspace CLI is temporarily
+      // unavailable. It cannot invalidate a previously saved remote choice.
+      const keepStored = isChatModelId(id) && !invalid;
+      // A partial DSH result is useful for manual picks, but even its first
+      // row may belong to the wrong provider. Preserve an empty default too.
+      const fallback = engineId === "dsh" && !policy.dshCatalog ? "" : policy.options[0]?.id ?? "";
+      const selected = keepStored ? id : fallback;
+      selectedModels[engineId] = selected;
+      // An incomplete DSH catalog cannot invalidate the saved selection, so
+      // keep the resolved pick in the menu instead of letting it vanish.
+      modelsByEngine[engineId] = engineId === "dsh" && keepStored && !listed
+        ? [...policy.options, modelOption(id)]
+        : policy.options;
+      if (engine.enabled && (invalid || (!stored && selected && policy.hasWhitelist))) {
+        modelResets[engineId] = selected;
       }
-      result[engine.id] = ids;
+
+      // The active tab can be on a different channel from new conversations.
+      const defaults = defaultPolicies[engineId];
+      const saved = models[engineId]?.trim() ?? "";
+      const defaultModel = defaults.options[0]?.id;
+      const savedIsKnown = modelSelection(saved, defaults).known;
+      const invalidDefault = Boolean(saved) && !savedIsKnown && defaults.canResetDefault;
+      if (engine.enabled && context === "local" && cliConfig && defaultModel &&
+          (!saved || !isChatModelId(saved) || invalidDefault)) {
+        defaultPins[engineId] = defaultModel;
+      }
     }
-    return result;
-  }, [engines, cliConfig, catalogs, wsKey, customModels]);
-  // No "default" pseudo entry: an unset selection would hide which model
-  // actually runs. Pin it to the first entry — the CLI's effective default.
-  // An authoritative catalog also invalidates stale stored picks (leftovers
-  // from older, broader catalogs) that the CLI's model flag cannot resolve.
-  // All engines' pins are computed first and written in ONE store action:
+    return { modelsByEngine, selectedModels, modelResets, defaultPins };
+  }, [engines, policies, defaultPolicies, displayedModels, models, cliConfig, context]);
+
   useEffect(() => {
     const updates: Record<string, string> = {};
     for (const engine of engines) {
@@ -595,19 +708,26 @@ function useModelPins(
       // to a local workspace, trip the authoritative-catalog reset below
       // and persist that id over the user's saved default. 远端 catalog
       // 永不触发 pin;用户在远端的模型选择走引擎端 resume,不落地。
-      if (!engine.enabled || catalogs[engine.id]?.remote === true) continue;
-      const stored = models[engine.id]?.trim();
+      if (catalogs[engine.id]?.remote === true) continue;
+
       if (engine.id === "dsh") {
+        if (!cliConfig) continue;
+        const dshDefaultChannel = channelId(defaultProviders.dsh || cliConfig.dsh?.current);
+        const hasDshChannelWhitelist = context === "local" && providerEntries("dsh", cliConfig.dsh)
+          .some((entry) => entry.id === dshDefaultChannel && entry.models !== undefined);
+        if (hasDshChannelWhitelist) continue;
         const catalog = catalogs.dsh;
         if (!engine.enabled || !catalog?.authoritative || !catalog.models.length) continue;
         // 保留的上一份清单仅供展示，不能据此改写刷新中的用户选择。
         if (!localDsh || catalog !== localDsh.catalog || localDsh.token !== newestLocal) continue;
-        if (!stored && !cliConfig) continue;
-        const pick = stored || configuredModel(engine.id, cliConfig);
-        const matches = dshMatches(catalog.models, pick, stored ? "saved" : "channel");
-        if (matches.length > 1) continue;
-        const { id: next, provider } = matches[0] ?? catalog.models[0];
-        if (catalog.models.some((m) => m.id === next && m.provider !== provider)) continue;
+        const stored = models[engine.id]?.trim();
+        const pick = stored || configuredModel(engine.id, cliConfig, dshDefaultChannel);
+        const options = catalogOptions(catalog);
+        if (!options.length) continue;
+        const resolved = resolveCompositeId(pick, options);
+        if (resolved.ambiguous) continue;
+        const next = resolved.matches.length ? resolved.id : options[0].id;
+        if (!resolved.matches.length && dshMatches(options, next).length !== 1) continue;
         if (next === stored) {
           lastPin = undefined;
         } else if (lastPin?.next !== next || lastPin.stored !== stored) {
@@ -616,48 +736,23 @@ function useModelPins(
         }
         continue;
       }
-      const fallback =
-        configuredModel(engine.id, cliConfig) ||
-        catalogs[engine.id]?.models[0]?.id ||
-        customModels[engine.id]?.[0];
-      if (!fallback) continue;
-      if (!stored) {
-        updates[engine.id] = fallback;
-        continue;
-      }
-      const catalog = catalogs[engine.id];
-      if (
-        catalog?.authoritative &&
-        catalog.models.length > 0 &&
-        !knownIdsByEngine[engine.id]?.has(stored)
-      ) {
-        updates[engine.id] = fallback;
-      }
+
+      if (defaultPins[engine.id]) updates[engine.id] = defaultPins[engine.id];
     }
     if (Object.keys(updates).length > 0) void pinModels(updates);
-  }, [engines, models, cliConfig, catalogs, wsKey, customModels, knownIdsByEngine, pinModels]);
+  }, [engines, models, cliConfig, catalogs, defaultProviders, context, defaultPins, pinModels]);
 
-}
-
-export function useEngineModels(
-  engines: EngineInfo[],
-  models: Record<string, string>,
-  pinModels: (updates: Record<string, string>, persist?: boolean) => Promise<void>,
-  /** Session-resolved channel per engine; falls back to `section.current`. */
-  providers: Record<string, string> = {},
-  workspacePath?: string,
-): EngineModelsState {
-  const wsKey = workspacePath ?? "";
-  const { cliConfig, customModels, reloadConfig } = useModelConfig();
-  const workspace = useWorkspaceCatalogs(wsKey);
-  const { catalogs, context, contextByWs, pending } = workspace;
-  const probe = useCatalogProbe(workspace, engines);
-  const { probeCatalog } = probe;
-  useCatalogDiscovery(engines, workspace, probe);
-  const inputs = { engines, cliConfig, catalogs, wsKey, models, customModels };
-  const modelsByEngine = useModelOptions(inputs, providers);
-  const channelsByEngine = useChannels(engines, cliConfig);
-  useModelPins(inputs, pinModels);
+  const pendingEngines = useMemo(() => {
+    const result: Record<string, true> = {};
+    for (const { id, enabled } of engines) {
+      if (!enabled) continue;
+      const loading = !selectedChannels[id] || selectedChannels[id] === PSEUDO_LOCAL
+        ? pending[id]
+        : id === activeEngine && pending[id];
+      if (loading || pendingChannel === `${id}:${selectedChannels[id]}`) result[id] = true;
+    }
+    return result;
+  }, [engines, pending, pendingChannel, selectedChannels, activeEngine]);
 
   // Manual refresh from the flyout: re-read provider configs and re-probe the
   // catalogs. The probe effect skips engines already probed, so settings edits
@@ -665,9 +760,15 @@ export function useEngineModels(
   // context plus every remote context already cached: all local workspaces
   // share one catalog, so refreshing any of them covers the rest, while each
   // remote (distro) workspace keeps its own and would otherwise stay stale.
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (engineId = activeEngine) => {
+    const request = {
+      workspace: wsKey, engine: engineId,
+      provider: engineId ? providers[engineId] || defaultProviders[engineId] : undefined,
+    };
     // 与目录同时发起，避免等待渠道配置期间旧目录抢先保存默认模型。
-    const config = reloadConfig();
+    // Start config and DSH probes together so stale DSH responses are
+    // rejected immediately; other engines wait for the fresh config.
+    const config = readConfig(request);
     // Local context first — probed with the active workspace when that one is
     // local, so the spinner lands in the bucket the picker reads — then every
     // cached remote context, each of which owns its own catalog.
@@ -675,24 +776,46 @@ export function useEngineModels(
       context === "remote" ? "" : wsKey,
       ...Object.keys(contextByWs).filter((ws) => contextByWs[ws] === "remote"),
     ];
-    // DSH 在发起时就要拦住旧响应；其他引擎维持读完配置再并行探测的顺序。
-    const probes: Promise<void>[] = [config];
+    // Collect every probe before awaiting: the requests must all be in flight
+    // at once. (An await inside the building loops would serialize them.)
+    const probes: Promise<unknown>[] = [
+      config.then((fresh) => fresh && probeChannel(fresh, request)),
+    ];
     for (const ws of targets) {
       // 停用 engines stay out of the refresh too — same reason as the probe
       // effect: the request spawns the CLI, and disabled engines are hidden
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
-        probes.push(probeCatalog(engine.id, ws, true, config));
+        const reportError = ws === wsKey && (!engineId || engineId === engine.id);
+        probes.push(engine.id === "dsh"
+          ? probeCatalog(engine.id, ws, true, config, reportError)
+          : config.then(() => {
+              if (manualRefresh.current !== request) return;
+              return probeCatalog(engine.id, ws, true, undefined, reportError);
+            }));
       }
     }
-    await Promise.all(probes);
-  }, [engines, wsKey, context, probeCatalog, contextByWs, reloadConfig]);
+    try {
+      await Promise.all(probes);
+    } catch (error) {
+      // Only the initiating picker should show the existing refresh error.
+      if (manualRefresh.current === request) throw error;
+    } finally {
+      if (manualRefresh.current === request) {
+        manualRefresh.current = null;
+        setPendingChannel(null);
+      }
+    }
+  }, [engines, wsKey, context, contextByWs, probeCatalog, probeChannel, readConfig, activeEngine, providers, defaultProviders]);
 
   return {
     catalogs,
     modelsByEngine,
     channelsByEngine,
+    selectedChannels,
+    selectedModels,
+    modelResets,
     refresh,
-    pendingEngines: pending,
+    pendingEngines,
   };
 }

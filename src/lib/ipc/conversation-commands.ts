@@ -30,6 +30,7 @@ export const conversationCommands = {
      *  仍然作为普通提示词发给 CLI。 */
     nativeCompact?: boolean;
     imagePaths: string[] | null;
+    /** Empty opts into the selected channel’s own default. */
     model: string | null;
     effort: string | null;
     permission: string | null;
@@ -273,8 +274,8 @@ export const conversationCommands = {
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so
    * this is what survives a restart or another client. */
-  rememberSessionModel: (engine: string, sessionId: string, model: string) =>
-    invoke<void>("remember_session_model", { engine, sessionId, model }),
+  rememberSessionModel: (engine: string, sessionId: string, model: string, providerId?: string) =>
+    invoke<void>("remember_session_model", { engine, sessionId, model, providerId }),
   /** Remember the reasoning level a session ran, so reopening it — here, in
    *  another window, or on the phone — keeps that level. */
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>
@@ -285,7 +286,21 @@ export const conversationCommands = {
     }),
   /** Remember the in-app channel a session ran, so reopening it keeps that
    *  channel without rewriting the CLI's own config file. */
-  rememberSessionProvider: (engine: string, sessionId: string, providerId: string) =>
-    invoke<void>("remember_session_provider", { engine, sessionId, providerId }),
+  rememberSessionProvider: (engine: string, sessionId: string, providerId: string, resetModel?: boolean) =>
+    invoke<void>("remember_session_provider", { engine, sessionId, providerId, resetModel }),
+  /** Atomically record the first channel observed for a session. A losing
+   * first bind returns false and cannot overwrite the winner's model. */
+  bindSessionProviderIfAbsent: (
+    engine: string,
+    sessionId: string,
+    providerId: string,
+    model: string | null,
+  ) =>
+    invoke<boolean>("bind_session_provider_if_absent", {
+      engine,
+      sessionId,
+      providerId,
+      model,
+    }),
   rescanSessions: () => invoke<void>("rescan_sessions"),
 };

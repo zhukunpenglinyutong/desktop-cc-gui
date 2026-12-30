@@ -80,14 +80,48 @@ pub(super) enum LaunchPurpose<'a> {
     OmpPrewarm,
 }
 
+// Explicit channels own their model default. Only legacy local callers that
+// omit both selectors inherit the desktop default; remote CLI config is separate.
+pub(super) fn launch_model_selection(
+    model: Option<String>,
+    provider_id: Option<&str>,
+    wsl: bool,
+    desktop_default: Option<&String>,
+) -> Option<String> {
+    model
+        .or_else(|| (!wsl && provider_id.is_none()).then(|| desktop_default.cloned()).flatten())
+        .filter(|model| !model.trim().is_empty())
+}
+
+pub(super) fn launch_provider_selection(provider_id: Option<&str>, wsl: bool) -> Option<&str> {
+    if wsl && provider_id.map(str::trim).filter(|id| !id.is_empty()).is_none() {
+        Some(crate::config::LOCAL_PROVIDER_ID)
+    } else {
+        provider_id
+    }
+}
+
+pub(super) fn resolve_launch_model(
+    engine: &str,
+    wsl: bool,
+    model: Option<String>,
+    provider: Option<&Value>,
+    channel_env: &HashMap<String, String>,
+) -> Option<String> {
+    if engine == "claude" && !(wsl && provider.is_none()) {
+        claude_channel::resolve_model(model.as_deref(), provider, channel_env)
+    } else {
+        model
+    }
+}
+
 struct LaunchChannel {
     provider: Option<Value>,
     env: HashMap<String, String>,
 }
 
 impl LaunchChannel {
-    fn resolve(engine: &str, provider_id: Option<&str>) -> Result<Self, String> {
-        let provider = crate::config::resolve_provider(engine, provider_id)?;
+    fn from_provider(engine: &str, provider: Option<Value>) -> Result<Self, String> {
         let channel_env = provider
             .as_ref()
             .map(|p| crate::provider_files::channel_env(engine, p))
@@ -246,19 +280,24 @@ pub(super) fn prepare_launch(
         allowed_tools,
         no_tools,
     )?;
-    let provider_id = provider_id.filter(|s| !s.trim().is_empty());
-
-    let channel = LaunchChannel::resolve(engine, provider_id.as_deref())?;
-    let settings = crate::settings::read_settings().unwrap_or_default();
-    let model = model
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| settings.default_models.get(engine).cloned())
-        .filter(|m| !m.trim().is_empty());
-    let model = if engine == "claude" {
-        claude_channel::resolve_model(model.as_deref(), channel.provider.as_ref(), &channel.env)
+    let selected_provider = launch_provider_selection(provider_id.as_deref(), wsl);
+    let (channel_id, provider) = if wsl && selected_provider == Some(crate::config::LOCAL_PROVIDER_ID) {
+        (crate::config::LOCAL_PROVIDER_ID.to_string(), None)
     } else {
-        model
+        crate::config::resolve_launch_provider(engine, selected_provider)?
     };
+    let channel = LaunchChannel::from_provider(engine, provider)?;
+    let settings = crate::settings::read_settings().unwrap_or_default();
+    // An explicit empty selection requests the channel's default.
+    let model = launch_model_selection(model, provider_id.as_deref(), wsl, settings.default_models.get(engine));
+    // WSL Claude resolves aliases in the remote CLI; the desktop map is local-only.
+    let model = resolve_launch_model(engine, wsl, model, channel.provider.as_ref(), &channel.env);
+    if let Some(id) = model
+        .as_deref()
+        .filter(|id| !crate::provider_models::is_chat_model_id(id))
+    {
+        return Err(format!("model {id} is not a chat model"));
+    }
     let effort = effort
         .filter(|e| !e.trim().is_empty())
         .or_else(|| settings.default_efforts.get(engine).cloned())
@@ -280,7 +319,11 @@ pub(super) fn prepare_launch(
         },
         permission: permission.filter(|p| !p.trim().is_empty()),
         additional_dirs: granted_directories(additional_dirs),
-        provider_id,
+        provider_id: if channel.provider.is_some() || engine == "claude" {
+            Some(channel_id)
+        } else {
+            provider_id.filter(|id| !id.trim().is_empty())
+        },
         // Only honored by engines that can actually mount the driver.
         computer_use: computer_use.filter(|on| *on && engine_impl.supports_computer_use()),
         memory_bot: memory_bot_id(engine_impl.as_ref(), memory_bot),

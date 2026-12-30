@@ -1,3 +1,4 @@
+import { useChatStore } from "@/features/chat/store";
 import {
   useCallback,
   useEffect,
@@ -78,6 +79,8 @@ function providerPayload(engine: EngineId, dialog: DialogState, value: ProviderF
     // editing a cc-switch-imported channel preserves its origin marker.
     next = dialog?.entry ? stripConventionEnv(engine, rawObj) : {};
   }
+  if (value.models === undefined) delete next.models;
+  else next.models = value.models;
   const put = (key: string, val: string) => {
     const trimmed = val.trim();
     if (trimmed) next[key] = trimmed;
@@ -108,6 +111,7 @@ function providerPayload(engine: EngineId, dialog: DialogState, value: ProviderF
     if (value.authJson.trim()) sc.auth = JSON.parse(value.authJson);
     if (Object.keys(sc).length > 0) next.settingsConfig = sc;
   } else {
+    delete next.model;
     put("model", value.model);
   }
   return next;
@@ -199,7 +203,11 @@ function useProviderActions({ page, mutate, setError }: CliData, currentId: stri
   }, [page]);
 
   const activate = (id: string) => {
-    if (id !== currentId) void mutate(() => ipc.setCurrentProvider(engine, id));
+    if (id === currentId) return;
+    void mutate(async () => {
+      await ipc.setCurrentProvider(engine, id);
+      await useChatStore.getState().applyDefaultProvider(engine, id, currentId);
+    });
   };
 
   const saveProvider = (value: ProviderFormValue) => {
@@ -217,7 +225,14 @@ function useProviderActions({ page, mutate, setError }: CliData, currentId: stri
     if (!pendingDelete) return;
     const id = pendingDelete.id;
     setPendingDelete(null);
-    void mutate(() => ipc.deleteProvider(engine, id));
+    void mutate(async () => {
+      await ipc.deleteProvider(engine, id);
+      if (id === currentId) {
+        const updated = await ipc.getCliConfig();
+        const nextId = updated[engine]?.current || PSEUDO_LOCAL;
+        await useChatStore.getState().applyDefaultProvider(engine, nextId, currentId);
+      }
+    });
   };
 
   return { dialog, setDialog, pendingDelete, setPendingDelete, activate, saveProvider, confirmDelete };

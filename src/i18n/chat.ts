@@ -525,6 +525,11 @@ export function chatMessages(text: Localize) {
       "This chat is tied to “{{requiredProvider}}”. The selected channel uses “{{modelProvider}}”. Nothing was sent. Switch back to the original channel to continue in this chat.",
       "이 대화의 공급자는 ‘{{requiredProvider}}’이며 선택한 채널은 ‘{{modelProvider}}’을 사용합니다. 메시지를 보내지 않았습니다. 이 대화에서 계속하려면 기존 채널로 전환하세요.",
     ),
+    codexProviderSelectionRequired: text(
+      "请在 Codex 渠道配置中用 model_provider 选择有效的供应商。",
+      "Set model_provider to a valid provider in the Codex channel settings.",
+      "Codex 채널 설정에서 model_provider에 유효한 공급자를 지정하세요.",
+    ),
     codexProviderCheckFailed: text(
       "无法确认当前 Codex 渠道的供应商，本次未发送。请检查渠道配置后重试。",
       "Codex could not verify the provider for this channel. Nothing was sent. Check the channel settings and retry.",
@@ -1091,6 +1096,8 @@ export function chatMessages(text: Localize) {
     noMatchingModels: text("无匹配模型", "No matching models", "일치하는 모델 없음"),
     channelPicker: text("渠道", "Channel", "채널"),
     channelUnselected: text("未选择渠道", "No channel", "채널 없음"),
+    currentChannel: text("当前渠道：{{name}}", "Current channel: {{name}}", "현재 채널: {{name}}"),
+    channelMissing: text("渠道 {{id}} 已不可用，请在模型菜单中重新选择。", "Channel {{id}} is unavailable. Choose another channel in the model menu.", "채널 {{id}}을(를) 사용할 수 없습니다. 모델 메뉴에서 다른 채널을 선택하세요."),
     channelFilterPlaceholder: text("筛选渠道…", "Filter channels…", "채널 필터링…"),
     noMatchingChannels: text("无匹配渠道", "No matching channels", "일치하는 채널 없음"),
     modelGroupEnterprise: text("企业模型", "Enterprise Models", "엔터프라이즈 모델"),

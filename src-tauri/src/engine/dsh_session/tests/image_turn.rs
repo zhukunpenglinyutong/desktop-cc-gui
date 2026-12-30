@@ -19,6 +19,16 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         ("text_model_changed", 0, false),
         ("text_legacy", 0, true),
         ("slash", 0, true),
+        ("text_full_name", 0, true),
+        ("text_single_collision", 0, false),
+        ("text_ambiguous_name", 0, false),
+        ("text_partial_name", 0, false),
+        ("text_unique", 0, true),
+        ("text_cancel_selector", 0, false),
+        ("cancel_select", 0, false),
+        ("image_legacy", 0, false),
+        ("image_missing_provider", 0, false),
+        ("text_empty_catalog", 0, false),
         ("collision", 0, false),
         ("refused", 0, false),
         ("unknown", 0, false),
@@ -68,12 +78,25 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                 let value = match method {
                     "workspace/create" => json!({"workspace":{"workspaceId":"w"}}),
                     "session/page" => json!({"records":[]}),
-                    "session/selectModel" if case == "text_legacy" => json!({}),
-                    "session/selectModel" if case == "slash" => {
+                    "session/selectModel" if matches!(case, "text_legacy" | "image_legacy") => {
+                        json!({})
+                    }
+                    "session/selectModel" if case == "cancel_select" => {
+                        stop.store(true, Ordering::SeqCst);
+                        json!({})
+                    }
+                    "session/selectModel" if matches!(case, "slash" | "text_full_name") => {
                         json!({"selected":{"provider":"B","model":"org/two"}})
                     }
                     "session/selectModel" => json!({"selected":{"provider":"B","model":"two"}}),
-                    "models/catalog" if matches!(case, "slash" | "collision") => {
+                    "models/catalog" if case == "text_empty_catalog" => json!({"groups":[]}),
+                    "models/catalog" if case == "image_missing_provider" => json!({
+                        "groups":[{"id":"A","models":[{"id":"shared"}]}],
+                        "failures":[{"id":"B","name":"B","message":"timeout"}]
+                    }),
+                    "models/catalog"
+                        if matches!(case, "slash" | "collision" | "text_partial_name") =>
+                    {
                         let mut groups =
                             vec![json!({"id":"B","models":[{"id":"two"},{"id":"org/two"}]})];
                         if case == "collision" {
@@ -82,10 +105,19 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                         json!({"groups":groups,"failures":[{"id":"offline","name":"Offline","message":"timeout"}]})
                     }
                     "models/catalog" => {
-                        if case == "cancel_catalog" {
+                        if matches!(case, "cancel_catalog" | "text_cancel_selector") {
                             stop.store(true, Ordering::SeqCst);
                         }
-                        json!({"groups":[],"default":{"provider":"A","model":"one"}})
+                        let mut groups = vec![
+                            json!({"id":"A","models":[{"id":"one"}]}),
+                            json!({"id":"B","models":[{"id":"two"},{"id":"org/two"}]}),
+                        ];
+                        if case == "text_single_collision" {
+                            groups.push(json!({"id":"org","models":[{"id":"two"}]}));
+                        } else if case == "text_ambiguous_name" {
+                            groups.push(json!({"id":"C","models":[{"id":"org/two"}]}));
+                        }
+                        json!({"groups":groups,"default":{"provider":"A","model":"one"}})
                     }
                     "settings/describe" => {
                         json!({"writable":true,"hasDocument":true,"namespaces":[{
@@ -129,7 +161,15 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
                 vec!["data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".into()]
             },
             model: match case {
+                "image_missing_provider" | "text_empty_catalog" => Some("B/shared".into()),
+                "cancel_select" | "image_legacy" => Some("B/two".into()),
                 "slash" | "collision" => Some("B/org/two".into()),
+                "text_full_name"
+                | "text_single_collision"
+                | "text_ambiguous_name"
+                | "text_partial_name"
+                | "text_cancel_selector" => Some("org/two".into()),
+                "text_unique" => Some("two".into()),
                 "text_agree" | "text_provider_changed" | "text_model_changed" | "text_legacy" => {
                     Some("B/two".into())
                 }
@@ -155,7 +195,16 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         if case == "text_refused" {
             assert!(outcome.as_ref().unwrap_err().contains("确认模型"));
         }
-        if case == "collision" {
+        let unresolved = matches!(
+            case,
+            "collision"
+                | "text_single_collision"
+                | "text_ambiguous_name"
+                | "text_partial_name"
+                | "image_missing_provider"
+                | "text_empty_catalog"
+        );
+        if unresolved {
             assert!(outcome.as_ref().unwrap_err().contains("无法唯一确定"));
         }
         let mut selections = 0;
@@ -165,9 +214,9 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
             match method.as_str() {
                 "session/selectModel" => {
                     selections += 1;
-                    let (provider, model) = if case == "slash" {
+                    let (provider, model) = if matches!(case, "slash" | "text_full_name") {
                         ("B", "org/two")
-                    } else if req.model.as_deref() == Some("B/two") {
+                    } else if req.model.as_deref() == Some("B/two") || case == "text_unique" {
                         ("B", "two")
                     } else {
                         ("A", "one")
@@ -194,7 +243,7 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
         }
         assert_eq!(
             selections,
-            usize::from(req.model.is_some() && case != "collision"),
+            usize::from(req.model.is_some() && !unresolved && case != "text_cancel_selector"),
             "{case}"
         );
         assert_eq!(
@@ -202,6 +251,6 @@ async fn image_turn_only_mutates_the_confirmed_route_and_respects_stop() {
             (expected_writes, usize::from(expected_prompt)),
             "{case}: {outcome:?}"
         );
-        assert_eq!(outcome.is_ok(), case.starts_with("cancel"), "{case}");
+        assert_eq!(outcome.is_ok(), case.contains("cancel"), "{case}");
     }
 }

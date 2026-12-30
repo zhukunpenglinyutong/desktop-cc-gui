@@ -4,6 +4,7 @@ import { supportsOmpFastMode, type OmpServiceTier } from "@/lib/omp-service-tier
 import { Fragment, useEffect, useRef, useState } from "react";
 import type { Ref } from "react";
 import { useTranslation } from "react-i18next";
+import { isOfficialProvider } from "@/features/settings/providers";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import {
   Button as AriaButton,
@@ -152,6 +153,7 @@ function CliMenuTrigger({
   engine,
   engineName,
   model,
+  channelName,
   effort,
   ompServiceTier,
   codexServiceTier,
@@ -162,8 +164,9 @@ function CliMenuTrigger({
   engine: string;
   /** Display name of the active engine. */
   engineName: string;
-  /** Selected model of the active engine, when it has a model list. */
+  /** Catalog entry for the selected model, when available. */
   model: ModelOption | undefined;
+  channelName: string | undefined;
   effort: EffortLevel;
   ompServiceTier: OmpServiceTier;
   codexServiceTier: OmpServiceTier;
@@ -180,7 +183,9 @@ function CliMenuTrigger({
   // shrink the trigger mid-session and slide the popover.
   const lockedMinWidth = useLockedMinWidth(isOpen, triggerRef);
   const hasEffort = supportsEffort(engine);
-  const selectionLabel = `${engineName}${model ? ` / ${model.label}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}`;
+  const channelLabel = channelName ? t("chat.currentChannel", { name: channelName }) : "";
+  const modelLabel = model?.label || modelId;
+  const selectionLabel = `${engineName}${modelLabel ? ` / ${modelLabel}` : ""}${hasEffort ? ` · ${t(EFFORT_LABEL_KEYS[effort])}` : ""}${channelLabel ? ` · ${channelLabel}` : ""}`;
   return (
     <Tooltip isDisabled={isOpen}>
       <AriaButton
@@ -192,12 +197,12 @@ function CliMenuTrigger({
         <EngineIcon engine={engine} size={16} className="shrink-0 text-foreground-icon-secondary" />
         <span className="flex min-w-0 items-center gap-1 text-body-2-medium whitespace-nowrap text-text-secondary transition-colors duration-150 ease group-hover:text-text-primary">
           <span className="shrink-0 max-md:hidden">{engineName}</span>
-          {model && (
+          {modelLabel && (
             <>
               <span aria-hidden className="shrink-0 text-text-tertiary max-md:hidden">
                 /
               </span>
-              <span className="max-w-44 truncate max-md:max-w-28">{model.label}</span>
+              <span className="max-w-44 truncate max-md:max-w-28">{modelLabel}</span>
             </>
           )}
           {hasEffort && (
@@ -219,10 +224,15 @@ function CliMenuTrigger({
             <span aria-hidden={!showFast} className={cx("w-7 shrink-0 text-center text-text-primary", !showFast && "invisible")}>Fast</span>
           ) : null}
         </span>
+        {channelName && (
+          <span className="max-w-24 min-w-0 truncate rounded bg-background-secondary-default px-1.5 text-caption-1-medium text-text-secondary">
+            {channelName}
+          </span>
+        )}
       </AriaButton>
       <TooltipContent className="[overflow-wrap:anywhere]">
         <div>{selectionLabel}</div>
-        {modelId && modelId !== model?.label && <div>{modelId}</div>}
+        {modelId && modelId !== modelLabel && <div>{modelId}</div>}
       </TooltipContent>
     </Tooltip>
   );
@@ -259,7 +269,7 @@ interface EngineMenuBodyProps {
   onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet. */
   loadingEngines?: readonly string[];
 }
@@ -338,7 +348,7 @@ function EngineMenuBody({
             onOmpServiceTierChange={onOmpServiceTierChange}
             codexServiceTier={codexServiceTier}
             onCodexServiceTierChange={onCodexServiceTierChange}
-            onRefresh={onRefreshModels}
+            onRefresh={onRefreshModels && (() => onRefreshModels(flyoutOption.id))}
             loading={loadingEngines?.includes(flyoutOption.id)}
           />
         )}
@@ -384,7 +394,7 @@ function EngineModelDialog({
   onOmpServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   onClose: () => void;
 }) {
   if (!option) return null;
@@ -409,7 +419,7 @@ function EngineModelDialog({
         onOmpServiceTierChange={onOmpServiceTierChange}
         codexServiceTier={codexServiceTier}
         onCodexServiceTierChange={onCodexServiceTierChange}
-        onRefresh={onRefreshModels}
+        onRefresh={onRefreshModels && (() => onRefreshModels(option.id))}
         onClose={onClose}
       />
     </ModalShell>
@@ -444,13 +454,13 @@ interface CliMenuProps {
   codexServiceTier: OmpServiceTier;
   onCodexServiceTierChange: (tier: OmpServiceTier) => Promise<void>;
   /** Re-probe provider configs and model catalogs (flyout refresh button). */
-  onRefreshModels?: () => void | Promise<void>;
+  onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet (loading hint). */
   loadingEngines?: readonly string[];
 }
 
 function useEngineHover(
-  modelsByEngine: CliMenuProps["modelsByEngine"],
+  canBrowseEngine: (id: string) => boolean,
   openEngine: string | null,
   setOpenEngine: (engine: string) => void,
 ) {
@@ -471,10 +481,11 @@ function useEngineHover(
   };
   useEffect(() => clearHoverTimer, []);
 
+
   const hoverEngine = (option: MenuOption) => {
     clearHoverTimer();
     if (option.disabled) return;
-    if ((modelsByEngine[option.id] ?? []).length === 0) return;
+    if (!canBrowseEngine(option.id)) return;
     if (option.id === openEngine) return;
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = null;
@@ -495,7 +506,7 @@ function useEngineHover(
   const focusEngine = (option: MenuOption) => {
     clearHoverTimer();
     if (option.disabled) return;
-    if ((modelsByEngine[option.id] ?? []).length === 0) return;
+    if (!canBrowseEngine(option.id)) return;
     setOpenEngine(option.id);
   };
   return { hoverEngine, focusEngine, clearHoverTimer };
@@ -513,7 +524,9 @@ function useEnginePicker(props: CliMenuProps) {
   const [dialogEngine, setDialogEngine] = useState<string | null>(null);
   const [query, setQuery] = useState("");
 
-  const hover = useEngineHover(modelsByEngine, openEngine, setOpenEngine);
+  const canBrowseEngine = (id: string) =>
+    Boolean(modelsByEngine[id]?.length || props.channelsByEngine?.[id]?.length || props.loadingEngines?.includes(id));
+  const hover = useEngineHover(canBrowseEngine, openEngine, setOpenEngine);
   const { clearHoverTimer } = hover;
   // The filter belongs to the search, not to one engine: switching the flyout
   // must not wipe what the user typed.
@@ -569,7 +582,7 @@ function useEnginePicker(props: CliMenuProps) {
     // pickModel), so browsing another CLI can never switch the active engine.
     // An engine with no catalog has nothing to browse: keep the old
     // behaviour of switching outright.
-    if ((modelsByEngine[option.id] ?? []).length === 0) {
+    if (!canBrowseEngine(option.id)) {
       onChange(option.id);
       close();
       return;
@@ -596,11 +609,15 @@ export function CliMenu(props: CliMenuProps) {
   } = props;
   const current = options.find((o) => o.id === value);
 
-  // Trigger carries the whole selection at a glance:
-  // "Claude Code / 默认 · 高" (CLI name / model / effort). The model part
-  // only drops out when the engine has no model list at all.
   const selectedModelId = models[value] ?? "";
-  const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
+  // Distinct DSH provider/model pairs can spell the same selector. Keep
+  // the selector visible until it identifies a single catalog row.
+  const matches = (modelsByEngine[value] ?? []).filter((m) => m.id === selectedModelId);
+  const selectedModel = matches.length === 1 ? matches[0] : undefined;
+  const channelId = selectedChannels?.[value] ?? "";
+  const channelName = isOfficialProvider(channelId)
+    ? undefined
+    : channelsByEngine?.[value]?.find((channel) => channel.id === channelId)?.label;
   const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
   const triggerEffort: EffortLevel = efforts[value] ?? "medium";
 
@@ -612,6 +629,7 @@ export function CliMenu(props: CliMenuProps) {
         engine={value}
         engineName={engineName}
         model={selectedModel}
+        channelName={channelName}
         effort={triggerEffort}
         ompServiceTier={ompServiceTier}
         codexServiceTier={codexServiceTier}

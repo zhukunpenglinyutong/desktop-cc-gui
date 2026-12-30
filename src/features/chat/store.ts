@@ -4,8 +4,8 @@ import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
-import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
-import { patchSession, resolveLaunchModel } from "./store/stream";
+import { readWorkspaceModels, ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
+import { patchSession } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
@@ -14,7 +14,7 @@ import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
 import { NO_ATTACHMENT_MOVES, NO_COMPOSER_ATTACHMENTS } from "./store/attachments";
-import { watchSessionSelection } from "./store/selection";
+import { sessionProvider, sessionLaunchModel, watchSessionSelection } from "./store/selection";
 import type { ChatStore } from "./store/types";
 import type { StoreSet, StoreGet } from "./store/context";
 
@@ -89,10 +89,10 @@ function createMemoryReviewCallbacks(get: StoreGet) {
       key,
       botId: bot.id,
       engine,
-      providerId: session.activeProvider ?? s.providers[engine] ?? null,
+      providerId: sessionProvider(s, tab ?? { engine, sessionId, workspacePath }) ?? null,
       // A background review is a send like any other: launch from the request
       // side, never from the name the engine reported running (#1554).
-      model: resolveLaunchModel(tab ?? { engine }, session, s.models[engine]) ?? null,
+      model: sessionLaunchModel(s, tab ?? { engine, sessionId, workspacePath }) ?? null,
       everyNTurns: schedule.everyNTurns,
       transcript,
     };
@@ -130,7 +130,9 @@ function initialChatState(set: StoreSet) {
     ompServiceTier: null,
     codexServiceTier: null,
     models: {},
+    workspaceModels: readWorkspaceModels(),
     providers: {},
+    providerRevisions: {},
     threadLimit: 10,
     workspaceGroups: [],
     workspaceAliases: {},
@@ -169,6 +171,8 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
   const {
     activateTab,
     stampActiveTab,
+    stampTab,
+    resetTabModel,
     removeTab,
     forgetClosedTab,
     forgetClosedTabs,
@@ -205,6 +209,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     set,
     get,
     stampActiveTab,
+    stampTab,
   });
   const composerActions = createComposerActions({ set });
 
@@ -214,6 +219,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...workspaceActions,
     ...tabActions,
     ...preferenceActions,
+    resetTabModel,
     ...composerActions,
     ...messagingActions,
   };

@@ -89,6 +89,19 @@ describe("orphan sweep", () => {
     expect(settledRuns.get("run-silent")?.kind).toBe("error");
   });
 
+  it.each(["run-silent", "preparing-replacement"])("clears only the orphan's ownership (active %s)", async activeRunId => {
+    liveRuns.mockResolvedValue([]);
+    useChatStore.setState({
+      bySession: { [SILENT]: { ...EMPTY_SESSION, streaming: true, activeRunId } },
+    });
+    await reap(route("run-other", OTHER));
+    const session = useChatStore.getState().bySession[SILENT];
+    const replacement = activeRunId !== "run-silent";
+    expect(session.activeRunId).toBe(replacement ? activeRunId : undefined);
+    expect(session.streaming).toBe(replacement);
+    expect(Boolean(useChatStore.getState().streamingByKey[SILENT])).toBe(replacement);
+  });
+
   it("does not consume the replacement turn while waiting for the host", async () => {
     const answer = Promise.withResolvers<string[]>();
     liveRuns.mockReturnValueOnce(answer.promise);
@@ -99,6 +112,31 @@ describe("orphan sweep", () => {
     await reaping;
     expect(streaming(SILENT)).toBe(true);
     expect(drainPending(SILENT)?.parts).toEqual([{ kind: "delta", text: "new turn" }]);
+  });
+
+  it("releases the detached orphan's transcript and indexes without touching its replacement", async () => {
+    const pending = "new:codex:/tmp/ws";
+    const key = "launch:run-silent:" + pending;
+    runRouting.set("run-silent", key);
+    const replacement = { ...EMPTY_SESSION, streaming: true, activeRunId: "new-run" };
+    useChatStore.setState({
+      bySession: {
+        [key]: { ...EMPTY_SESSION, activeRunId: "run-silent", pendingRunId: "run-silent", streaming: true,
+          messages: [{ role: "user", seq: 1, ts: null, text: "old" }] },
+        [pending]: replacement,
+      },
+      streamingByKey: { [key]: true, [pending]: true },
+      retryingByKey: { [key]: true }, unseen: { [key]: true },
+    });
+    liveRuns.mockResolvedValue([]);
+    await reap(route("new-run", pending));
+    const state = useChatStore.getState();
+    expect(state.bySession[key]).toBeUndefined();
+    expect(state.bySession[pending]).toBe(replacement);
+    expect(state.streamingByKey).toEqual({ [pending]: true });
+    expect(state.retryingByKey).toEqual({});
+    expect(state.unseen).toEqual({});
+    expect(runRouting.get("new-run")).toBe(pending);
   });
 
   it("retires only the swept run's cards and ask loop alongside a live replacement", async () => {

@@ -222,3 +222,59 @@ fn dsh_local_catalog_cache_key_tracks_configured_origin() {
         "claude"
     );
 }
+
+#[test]
+fn dsh_selector_checks_the_whole_name_even_when_a_composite_would_collide() {
+    let catalog = serde_json::json!({"groups": [
+        {"id": "B", "models": [{"id": "two"}, {"id": "org / x"}]},
+        {"id": "C", "models": [{"id": "B/two"}]}
+    ]});
+    assert_eq!(
+        resolve_dsh_selector(&catalog, "two"),
+        Some(("B".into(), "two".into()))
+    );
+    assert_eq!(resolve_dsh_selector(&catalog, "B/two"), None);
+    assert_eq!(
+        resolve_dsh_selector(&catalog, "B/org / x"),
+        Some(("B".into(), "org / x".into()))
+    );
+}
+
+#[test]
+fn dsh_selector_requires_a_unique_full_name_or_selector_independent_of_channel() {
+    let catalog = serde_json::json!({"groups": [
+        {"id": "first", "models": [{"id": "shared"}, {"id": "unique"}]},
+        {"id": "second", "models": [{"id": "shared"}, {"id": "org/two"}, {"id": "org/x/y"}]}
+    ]});
+    for (id, provider, model) in [
+        ("unique", "first", "unique"),
+        ("second/shared", "second", "shared"),
+        ("org/two", "second", "org/two"),
+        ("second/org/two", "second", "org/two"),
+        ("org/x/y", "second", "org/x/y"),
+    ] {
+        assert_eq!(
+            resolve_dsh_selector(&catalog, id),
+            Some((provider.into(), model.into()))
+        );
+    }
+    for id in ["shared", "missing", "two", "x/y", "first/org/two"] {
+        assert_eq!(resolve_dsh_selector(&catalog, id), None);
+    }
+    for provider in ["org", "other"] {
+        let mut ambiguous = catalog.clone();
+        let model = if provider == "org" { "two" } else { "org/two" };
+        ambiguous["groups"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":provider, "models":[{"id":model}]}));
+        assert_eq!(resolve_dsh_selector(&ambiguous, "org/two"), None);
+    }
+    let mut partial = catalog;
+    partial["failures"] = serde_json::json!([{"id":"offline"}]);
+    assert_eq!(resolve_dsh_selector(&partial, "org/two"), None);
+    assert_eq!(
+        resolve_dsh_selector(&partial, "second/org/two"),
+        Some(("second".into(), "org/two".into()))
+    );
+}

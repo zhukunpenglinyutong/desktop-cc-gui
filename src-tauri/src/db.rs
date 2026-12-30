@@ -414,17 +414,59 @@ impl Db {
         model: &str,
         now: i64,
     ) -> Result<(), String> {
-        let conn = self.0.lock();
-        conn.execute(
+        Self::write_session_model(&self.0.lock(), engine, session_id, model, now, false)?;
+        Ok(())
+    }
+
+    /// A client may still see the previous channel while its session list is
+    /// refreshing. Check ownership under the same write lock as the upsert.
+    pub fn remember_model_for_provider(
+        &self,
+        engine: &str,
+        session_id: &str,
+        provider: Option<&str>,
+        model: &str,
+        now: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.0.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let matches: bool = tx
+            .query_row(
+                "SELECT ?3 IS (SELECT provider_id FROM session_providers
+                                WHERE engine=?1 AND session_id=?2)",
+                rusqlite::params![engine, session_id, provider],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let written =
+            matches && Self::write_session_model(&tx, engine, session_id, model, now, false)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(written)
+    }
+
+    // Compare timestamps only within one channel. A delayed switch must
+    // replace both the old selector and its stamp, or a newer write by the
+    // previous owner could block the first valid pick on the new channel.
+    fn write_session_model(
+        conn: &Connection,
+        engine: &str,
+        session_id: &str,
+        model: &str,
+        now: i64,
+        replace_owner: bool,
+    ) -> Result<bool, String> {
+        let written = conn.execute(
             "INSERT INTO session_models(engine, session_id, model, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(engine, session_id) DO UPDATE
                 SET model=excluded.model, updated_at=excluded.updated_at
-              WHERE excluded.updated_at >= session_models.updated_at",
-            rusqlite::params![engine, session_id, model, now],
+              WHERE ?5 OR excluded.updated_at >= session_models.updated_at",
+            rusqlite::params![engine, session_id, model, now, replace_owner],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(written != 0)
     }
 
     /// Remember the reasoning effort a session ran, beside its model. The
@@ -461,9 +503,25 @@ impl Db {
         session_id: &str,
         provider_id: &str,
         now: i64,
+        reset_model: bool,
     ) -> Result<(), String> {
-        let conn = self.0.lock();
-        conn.execute(
+        let mut conn = self.0.lock();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        // An older window can reselect A with reset_model=false after another
+        // client saved B. A fork, however, copies the model before its first
+        // provider assignment, so an absent owner is not a switch.
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT provider_id FROM session_providers WHERE engine=?1 AND session_id=?2",
+                rusqlite::params![engine, session_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let changed = previous.as_deref().is_some_and(|id| id != provider_id);
+        let written = tx.execute(
             "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(engine, session_id) DO UPDATE
@@ -472,7 +530,49 @@ impl Db {
             rusqlite::params![engine, session_id, provider_id, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        if written != 0 && (changed || reset_model) {
+            Self::write_session_model(&tx, engine, session_id, "", now, changed)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Bind the first provider observed for a session without allowing a
+    /// delayed launch acknowledgement to replace an established binding.
+    /// The initial model belongs to the same insert-only transaction, so a
+    /// losing first bind cannot overwrite the winner's model record either.
+    pub fn bind_session_provider_if_absent(
+        &self,
+        engine: &str,
+        session_id: &str,
+        provider_id: &str,
+        model: Option<&str>,
+        now: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.0.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO session_providers(engine, session_id, provider_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(engine, session_id) DO NOTHING",
+                rusqlite::params![engine, session_id, provider_id, now],
+            )
+            .map_err(|e| e.to_string())?
+            != 0;
+        if inserted {
+            if let Some(model) = model {
+                Self::write_session_model(&tx, engine, session_id, model, now, true)?;
+            } else {
+                // An unbound legacy session may have a model from an old default.
+                tx.execute(
+                    "DELETE FROM session_models WHERE engine=?1 AND session_id=?2",
+                    rusqlite::params![engine, session_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(inserted)
     }
 
     /// Approve (or re-approve) a device. Unknown ids are ignored: the row is

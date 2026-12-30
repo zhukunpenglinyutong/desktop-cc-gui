@@ -162,6 +162,31 @@ describe("reloadSession on a session that still shows as running", () => {
     expect(state.actionError).toBeNull();
   });
 
+  it("sends only the selected queue item after reload confirms no live runs", async () => {
+    useChatStore.setState({
+      active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } }, streamingByKey: {},
+    });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({ runId: runId!, sessionId: tab.sessionId }));
+    await useChatStore.getState().send("first", []);
+    const first = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    useChatStore.getState().queueMessage("leave queued", []);
+    useChatStore.getState().queueMessage("send now", ["selected.png"]);
+    const [kept, selected] = useChatStore.getState().bySession[key].queue;
+    vi.mocked(ipc.liveRuns).mockResolvedValueOnce([]);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValue({ messages: [row(1, "complete")], nextBefore: null, subagentHistory: [] });
+    await useChatStore.getState().reloadSession(target);
+    expect(ipc.liveRuns).toHaveBeenCalledExactlyOnceWith([first]);
+    expect(useChatStore.getState().bySession[key].activeRunId).toBeUndefined();
+    expect(await useChatStore.getState().sendQueuedNow(selected.id, key)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[1][0]).toMatchObject({
+      prompt: "send now", sessionId: tab.sessionId, imagePaths: ["selected.png"],
+    });
+    expect(useChatStore.getState().bySession[key].queue).toEqual([kept]);
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    await useChatStore.getState().interrupt();
+  });
+
   it("refuses while the host still runs the session's turn", async () => {
     routeRun("run-live", key);
     vi.mocked(ipc.liveRuns).mockResolvedValueOnce(["run-live"]);

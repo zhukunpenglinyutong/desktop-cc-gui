@@ -71,7 +71,7 @@ fn mutate_sessions(
 const SESSION_META_SELECT: &str = "
          SELECT s.engine, s.session_id, s.workspace_path, s.file_path, s.file_size, s.file_mtime_ms,
                 s.title, s.preview, s.created_at, s.updated_at, s.message_count, s.pinned, s.custom_title,
-                m.model, e.effort, p.provider_id
+                m.model, e.effort, p.provider_id, CAST(m.updated_at AS TEXT)
          FROM sessions s
          LEFT JOIN session_models m ON m.engine = s.engine AND m.session_id = s.session_id
          LEFT JOIN session_efforts e ON e.engine = s.engine AND e.session_id = s.session_id
@@ -95,6 +95,7 @@ fn session_meta_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
         model: r.get(13)?,
         effort: r.get(14)?,
         provider: r.get(15)?,
+        model_stamp: r.get(16)?,
         remote: None,
         remote_path: None,
     })
@@ -255,15 +256,16 @@ pub async fn remember_session_model(
     engine: String,
     session_id: String,
     model: String,
+    provider_id: Option<String>,
 ) -> Result<(), String> {
-    if model.trim().is_empty() {
-        return Ok(());
+    if let Some(id) = provider_id.as_deref() {
+        validate_provider_binding(&engine, &session_id, id)?;
     }
     let now = crate::db::next_write_stamp();
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        db.remember_session_model(&engine, &session_id, &model, now)
+        db.remember_model_for_provider(&engine, &session_id, provider_id.as_deref(), &model, now)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -295,18 +297,7 @@ pub async fn remember_session_effort(
     Ok(())
 }
 
-/// Remember the in-app channel a session ran. Spawn injects env from this id
-/// and never rewrites the CLI's own files — see [`SessionMeta::provider`].
-#[tauri::command]
-pub async fn remember_session_provider(
-    state: tauri::State<'_, crate::AppState>,
-    engine: String,
-    session_id: String,
-    provider_id: String,
-) -> Result<(), String> {
-    if provider_id.trim().is_empty() {
-        return Ok(());
-    }
+fn validate_provider_binding(engine: &str, session_id: &str, provider_id: &str) -> Result<(), String> {
     // Same standard as run ids (send_message_inner): bounded length and a
     // channel-id charset (plugin-prefixed ids use alnum/-/_; dots tolerated
     // for hand-written configs). A hand-edited db must not smuggle odd keys
@@ -324,16 +315,95 @@ pub async fn remember_session_provider(
     {
         return Err("invalid provider id".into());
     }
+    Ok(())
+}
+
+/// Bind the first in-app channel a session ran. The database operation is
+/// insert-only, so a delayed launch acknowledgement cannot replace an
+/// established binding or its initial model.
+#[tauri::command]
+pub async fn bind_session_provider_if_absent(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    provider_id: String,
+    model: Option<String>,
+) -> Result<bool, String> {
+    if provider_id.trim().is_empty() {
+        return Ok(false);
+    }
+    validate_provider_binding(&engine, &session_id, &provider_id)?;
+    let now = crate::db::next_write_stamp();
+    let db = Arc::clone(&state.db);
+    let sink = Arc::clone(&state.sink);
+    let inserted = tauri::async_runtime::spawn_blocking(move || {
+        db.bind_session_provider_if_absent(
+            &engine,
+            &session_id,
+            &provider_id,
+            model.as_deref(),
+            now,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    sink.emit_sessions_changed();
+    Ok(inserted)
+}
+
+/// Remember the in-app channel a session ran. Spawn injects env from this id
+/// and never rewrites the CLI's own files — see [`SessionMeta::provider`].
+/// An explicit channel switch also resets the saved model in the same write.
+#[tauri::command]
+pub async fn remember_session_provider(
+    state: tauri::State<'_, crate::AppState>,
+    engine: String,
+    session_id: String,
+    provider_id: String,
+    reset_model: Option<bool>,
+) -> Result<(), String> {
+    if provider_id.trim().is_empty() {
+        return Ok(());
+    }
+    validate_provider_binding(&engine, &session_id, &provider_id)?;
     let now = crate::db::next_write_stamp();
     let db = Arc::clone(&state.db);
     let sink = Arc::clone(&state.sink);
     tauri::async_runtime::spawn_blocking(move || {
-        db.remember_session_provider(&engine, &session_id, &provider_id, now)
+        persist_launched_provider(&db, &engine, &session_id, &provider_id, now, reset_model.unwrap_or_default())
     })
     .await
     .map_err(|e| e.to_string())??;
     sink.emit_sessions_changed();
     Ok(())
+}
+
+// This records a historical launch fact, not a request to select a live channel.
+// Never re-resolve it against config: the channel can disappear while launch runs.
+fn persist_launched_provider(
+    db: &crate::db::Db, engine: &str, session_id: &str, provider_id: &str,
+    now: i64, reset_model: bool,
+) -> Result<(), String> {
+    db.remember_session_provider(engine, session_id, provider_id, now, reset_model)
+}
+
+#[test]
+fn deleted_launch_provider_persists_without_any_live_config() {
+    let root = std::env::temp_dir().join(format!("ccgui-launch-provider-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("app.db");
+    {
+        let db = crate::db::Db::open_at(&path).unwrap();
+        persist_launched_provider(&db, "claude", "pending-native", "deleted-channel-a", 1, false).unwrap();
+    }
+    let db = crate::db::Db::open_at(&path).unwrap();
+    let saved: String = db.0.lock().query_row(
+        "SELECT provider_id FROM session_providers WHERE engine = 'claude' AND session_id = 'pending-native'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(saved, "deleted-channel-a");
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 pub(crate) fn session_file_path(

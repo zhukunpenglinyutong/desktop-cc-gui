@@ -128,7 +128,7 @@ fn codex_channel_branch_rebinds_only_routing_records_and_pins_the_gui_channel() 
         .map(|line| format!("{line}\n"))
         .collect::<String>();
     let (dir, db, path) = fork_source_fixture("codex", source, "/w", &body);
-    db.remember_session_provider("codex", source, "gui-relay", 1)
+    db.remember_session_provider("codex", source, "gui-relay", 1, false)
         .unwrap();
     let channel = CodexForkChannel {
         provider_id: "gui-relay".into(),
@@ -197,12 +197,12 @@ fn stale_codex_channel_and_bad_identity_never_leave_a_branch() {
         provider_id: "gui-relay".into(),
         model_provider: "relay".into(),
     };
-    db.remember_session_provider("codex", source, "gui-relay", 1)
+    db.remember_session_provider("codex", source, "gui-relay", 1, false)
         .unwrap();
     let plan = resolve_fork_plan(&db, "codex", source, None).unwrap();
     let target = &plan.target_session_id;
     let written = channel.copy_history(&db, &plan).unwrap();
-    db.remember_session_provider("codex", source, "different", 2)
+    db.remember_session_provider("codex", source, "different", 2, false)
         .unwrap();
     let error = register_fork_or_rollback(
         &db,
@@ -222,7 +222,7 @@ fn stale_codex_channel_and_bad_identity_never_leave_a_branch() {
         channel.copy_history(&db, &plan).unwrap_err(),
         codex_channel::CHANNEL_CHANGED
     );
-    db.remember_session_provider("codex", source, "gui-relay", 3)
+    db.remember_session_provider("codex", source, "gui-relay", 3, false)
         .unwrap();
     std::fs::write(
         path,

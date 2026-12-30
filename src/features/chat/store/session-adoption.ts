@@ -35,9 +35,10 @@ export function adoptPendingTabs(
   tabs: ActiveSession[],
   native: NativeSession,
   source: "acknowledgement" | "event",
+  launchId?: string,
 ): ActiveSession[] {
   // Stamping more than one matching tab would create duplicate React keys.
-  const index = tabs.findIndex((tab) => matchesPendingTab(tab, native.engine, native.workspacePath));
+  const index = tabs.findIndex((tab) => (!launchId || tab.launchId === launchId) && matchesPendingTab(tab, native.engine, native.workspacePath));
   return dedupeTabs(tabs.map((tab, i) => i === index ? adoptPendingTab(tab, native, source) : tab));
 }
 

@@ -50,6 +50,7 @@ struct RememberModelArgs {
     engine: String,
     session_id: String,
     model: String,
+    provider_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +67,15 @@ struct RememberProviderArgs {
     engine: String,
     session_id: String,
     provider_id: String,
+    reset_model: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BindProviderIfAbsentArgs {
+    engine: String,
+    session_id: String,
+    provider_id: String,
+    model: Option<String>,
 }
 
 routes! {
@@ -89,6 +99,7 @@ routes! {
             a.engine,
             a.session_id,
             a.model,
+            a.provider_id,
         )
         .await),
     remember_session_effort(a: RememberEffortArgs) =>
@@ -105,6 +116,12 @@ routes! {
             a.engine,
             a.session_id,
             a.provider_id,
+            a.reset_model,
+        )
+        .await),
+    bind_session_provider_if_absent(a: BindProviderIfAbsentArgs) =>
+        ser(crate::history::reader::bind_session_provider_if_absent(
+            app.state(), a.engine, a.session_id, a.provider_id, a.model,
         )
         .await),
     rescan_sessions => {
@@ -129,4 +146,16 @@ routes! {
             a.workspace_path,
         )
         .await),
+}
+
+#[cfg(test)]
+#[test]
+fn model_write_preserves_the_expected_provider_and_accepts_legacy_args() {
+    let mut args = serde_json::json!({"engine":"omp", "sessionId":"s", "model":""});
+    let legacy: RememberModelArgs = parse_args(args.clone()).unwrap();
+    assert_eq!(legacy.provider_id, None);
+    args["providerId"] = serde_json::json!("A");
+    let bound: RememberModelArgs = parse_args(args).unwrap();
+    assert_eq!(bound.provider_id.as_deref(), Some("A"));
+    assert_eq!(bound.model, "");
 }

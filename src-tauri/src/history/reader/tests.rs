@@ -119,6 +119,7 @@ fn archived_fixture() -> SessionMeta {
         model: Some("provider/model".into()),
         effort: Some("high".into()),
         provider: Some("provider".into()),
+        model_stamp: None,
         remote: None,
         remote_path: None,
     }

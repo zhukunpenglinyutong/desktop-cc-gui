@@ -16,10 +16,10 @@
 //! the built-in aliases `claude --model` resolves (the /model menu's
 //! entries) in menu order; the configured default from ~/.claude/settings.json is named
 //! in the "default" row's subtitle, and each alias names the concrete model
-//! id the CLI binary's embedded registry resolves it to. No
-//! relay probe: the /model menu is built into the CLI binary. The app's
-//! provider channels never feed
-//! it. Kimi keeps its own
+//! id the CLI binary's embedded registry resolves it to. Custom channels
+//! are separate picker sources. The chat UI reads their saved whitelist or
+//! fetches the selected legacy channel's endpoint through `fetch_provider_models`.
+//! Kimi keeps its own
 //! provider registry — `kimi provider list --json` is the authoritative
 //! selector catalog (and, offline, the `[models.*]` tables in
 //! $KIMI_CODE_HOME/config.toml — `kimi -m` takes aliases, not relay ids).
@@ -149,6 +149,13 @@ struct ProbedCatalog {
     from_probe: bool,
 }
 
+fn chat_catalog(mut catalog: EngineCatalog) -> EngineCatalog {
+    catalog
+        .models
+        .retain(|model| crate::provider_models::is_chat_model_id(&model.id));
+    catalog
+}
+
 #[tauri::command]
 pub async fn list_engine_models(
     state: tauri::State<'_, crate::AppState>,
@@ -167,7 +174,7 @@ pub async fn list_engine_models(
         .as_deref()
         .and_then(|ws| crate::engine::wsl_transport::transport_for_workspace(&state.db, ws))
     {
-        return Ok(remote_catalog(&engine, &transport).await);
+        return Ok(chat_catalog(remote_catalog(&engine, &transport).await));
     }
     // Settings read + binary resolution touch the filesystem: keep them off
     // the async worker.
@@ -186,6 +193,7 @@ pub async fn list_engine_models(
         probe_local_catalog(&engine, &bin_key, last_good)
     })
     .await
+    .map(chat_catalog)
 }
 
 // WSL 工作区:模型目录必须来自发行版内的 CLI(探针 bin),不是本机。

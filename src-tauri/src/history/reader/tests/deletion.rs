@@ -50,7 +50,7 @@ fn delete_session_keeps_records_when_disk_removal_fails() {
             .unwrap();
         db.remember_session_effort(engine, "failed", "high", 1)
             .unwrap();
-        db.remember_session_provider(engine, "failed", "provider", 1)
+        db.remember_session_provider(engine, "failed", "provider", 1, false)
             .unwrap();
         let session = SessionMeta {
             engine: engine.into(),

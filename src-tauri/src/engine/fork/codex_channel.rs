@@ -44,7 +44,7 @@ impl CodexForkChannel {
         // channel. Recheck its effective ID at send time in the same process
         // as thread/resume. Never assume "official" always means "openai".
         if !config::is_official_provider(id) {
-            let (_, provider) = config::find_provider(section, id)?.ok_or(CHANNEL_CHANGED)?;
+            let provider = section.providers.get(id).ok_or(CHANNEL_CHANGED)?;
             let env = crate::provider_files::channel_env("codex", provider)?;
             let config = crate::engine::codex::channel_config(provider, &env)?;
             if let Some(selected) = config.get("model_provider") {
