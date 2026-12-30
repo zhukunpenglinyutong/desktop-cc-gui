@@ -88,21 +88,43 @@ pub(super) fn opencode_list_json(dir: &Path, cap: usize) -> Result<Vec<PathBuf>,
     opencode_list_json_mode(dir, cap, OpenCodeReadMode::StrictExport)
 }
 
+enum TreeDirEntries {
+    Entries(Vec<PathBuf>),
+    Unreadable,
+}
+
 fn opencode_list_json_mode(
     dir: &Path,
     cap: usize,
     mode: OpenCodeReadMode,
 ) -> Result<Vec<PathBuf>, String> {
+    match opencode_list_tree_json(dir, cap, mode)? {
+        TreeDirEntries::Entries(paths) => Ok(paths),
+        TreeDirEntries::Unreadable => Ok(Vec::new()),
+    }
+}
+
+fn opencode_list_tree_json(
+    dir: &Path,
+    cap: usize,
+    mode: OpenCodeReadMode,
+) -> Result<TreeDirEntries, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TreeDirEntries::Entries(Vec::new()))
+        }
+        Err(_) if mode == OpenCodeReadMode::Tolerant => return Ok(TreeDirEntries::Unreadable),
         Err(e) => return Err(format!("Read OpenCode directory {}: {e}", dir.display())),
     };
     let mut paths = Vec::new();
     for entry in entries {
-        let path = entry
-            .map_err(|e| format!("Read OpenCode entry {}: {e}", dir.display()))?
-            .path();
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) if mode == OpenCodeReadMode::Tolerant => continue,
+            Err(e) => return Err(format!("Read OpenCode entry {}: {e}", dir.display())),
+        };
+        let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             paths.push(path);
         }
@@ -117,7 +139,7 @@ fn opencode_list_json_mode(
         }
         paths.truncate(cap);
     }
-    Ok(paths)
+    Ok(TreeDirEntries::Entries(paths))
 }
 
 /// Epoch-millis field as the string form `LineRow.ts` carries.
@@ -288,23 +310,33 @@ fn opencode_tree_messages(
     if session.get("id").is_some_and(|id| id != session_id) {
         return Err("OpenCode session does not match its filename".into());
     }
-    let list = |dir: PathBuf, limit| -> Result<Vec<PathBuf>, String> {
+    let list = |dir: PathBuf, limit| -> Result<TreeDirEntries, String> {
         if !crate::history::edit::checked_opencode_path(&root, &dir, false)? {
-            return Ok(Vec::new());
+            return Ok(TreeDirEntries::Entries(Vec::new()));
         }
-        let paths = opencode_list_json_mode(&dir, limit, mode)?;
-        for path in &paths {
-            let info = std::fs::symlink_metadata(path)
-                .map_err(|e| format!("Inspect OpenCode record: {e}"))?;
-            if !info.is_file() || crate::paths::is_link_or_reparse_point(&info) {
-                return Err("OpenCode record is not a regular file".into());
+        let entries = opencode_list_tree_json(&dir, limit, mode)?;
+        if let TreeDirEntries::Entries(ref paths) = entries {
+            for path in paths {
+                let info = std::fs::symlink_metadata(path)
+                    .map_err(|e| format!("Inspect OpenCode record: {e}"))?;
+                if !info.is_file() || crate::paths::is_link_or_reparse_point(&info) {
+                    return Err("OpenCode record is not a regular file".into());
+                }
             }
         }
-        Ok(paths)
+        Ok(entries)
     };
     let mut messages = Vec::new();
     let limit = MAX_OPENCODE_MESSAGES + usize::from(mode == OpenCodeReadMode::Tolerant);
-    let paths = list(root.join("message").join(session_id), limit)?;
+    let paths = match list(root.join("message").join(session_id), limit)? {
+        TreeDirEntries::Entries(paths) => paths,
+        TreeDirEntries::Unreadable => {
+            return Ok(OpenCodeMessages {
+                entries: Vec::new(),
+                truncated: false,
+            })
+        }
+    };
     let truncated = paths.len() > MAX_OPENCODE_MESSAGES;
     for path in paths.into_iter().take(MAX_OPENCODE_MESSAGES) {
         let value = read_json_file(&path, None)?;
@@ -332,7 +364,11 @@ fn opencode_tree_messages(
         }
         let mut parts = Vec::new();
         let mut invalid_part = None;
-        for path in list(root.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
+        let part_paths = match list(root.join("part").join(id), MAX_OPENCODE_PARTS_PER_MESSAGE)? {
+            TreeDirEntries::Entries(paths) => paths,
+            TreeDirEntries::Unreadable => continue,
+        };
+        for path in part_paths {
             let part = match read_json_bytes_opt(&path, part_byte_cap)? {
                 None => opencode_skipped_part(),
                 Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
