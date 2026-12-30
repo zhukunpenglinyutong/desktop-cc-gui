@@ -31,6 +31,9 @@ interface RunLifecycle {
   /** A previous Claude turn settled while this send still owned the composer. */
   priorTurnSettled?: boolean;
   deferredAfterTurn?: AfterTurnEvent;
+  independent?: boolean;
+  contributionScope?: string;
+  routeKey?: string;
 }
 
 interface CaptureBuffer {

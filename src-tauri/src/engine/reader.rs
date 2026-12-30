@@ -57,7 +57,31 @@ use handoff::{
     begin_claude_frame, finish_frame, frame_live, park_codebuddy, write_codebuddy_prompt,
     ParkedCodeBuddy,
 };
-pub(crate) use process::run_process_reader;
+pub(crate) async fn run_process_reader(
+    stdout: ChildStdout,
+    ctx: RunContext,
+    signature: Option<([u8; 32], String)>,
+    stderr_reset: Option<StderrReset>,
+    slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
+    #[cfg(windows)] new_agy_workspace: Option<String>,
+) {
+    let pi_run =
+        matches!(ctx.core.engine_id.as_str(), "pi" | "omp").then(|| ctx.core.run_id.clone());
+    let reader = process::run_process_reader(
+        stdout,
+        ctx,
+        signature,
+        stderr_reset,
+        slash_catalog,
+        #[cfg(windows)]
+        new_agy_workspace,
+    );
+    if let Some(run) = pi_run {
+        super::pi_family::SNAPSHOT_RUN.scope(run, reader).await;
+    } else {
+        reader.await;
+    }
+}
 use settle::finish_process;
 pub(super) use transport::redact_secrets;
 pub use transport::sweep_staging_dirs;
@@ -66,6 +90,28 @@ pub(crate) use transport::{
     spawn_stderr_capture, spawn_stdin_writer, LineRead,
 };
 use transport::{reset_process_diagnostics, StderrReset};
+
+// A parked child can be handed to a new run without dropping RunContext.
+// Its old TurnState is replaced at the handoff. Keep the original run id
+// here so cancellation and replacement close exactly that observation.
+struct ParkedSnapshot(Option<String>);
+
+impl ParkedSnapshot {
+    fn close(state: &mut TurnState, run: &str) {
+        if let Some(mut parked) = state.parked_snapshot.take() {
+            parked.0.take();
+        }
+        super::snapshot::finish(run, false);
+    }
+}
+
+impl Drop for ParkedSnapshot {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            super::snapshot::finish(&run, true);
+        }
+    }
+}
 
 /// Mutable per-run streaming state shared by the reader loop's dispatch.
 pub(crate) struct TurnState {
@@ -96,6 +142,7 @@ pub(crate) struct TurnState {
     /// `done` went out while a background task was still running and the CLI
     /// is kept alive: its self-started follow-up turn is still to come.
     awaiting_followup: bool,
+    parked_snapshot: Option<ParkedSnapshot>,
     pub(super) followup_deadline: Option<tokio::time::Instant>,
     pub(super) followup_rx:
         Option<tokio::sync::oneshot::Receiver<super::registry::FollowupRequest>>,
@@ -121,6 +168,7 @@ impl TurnState {
             gen_ms: 0,
             pending_background_tasks: 0,
             awaiting_followup: false,
+            parked_snapshot: None,
             followup_deadline: None,
             followup_rx: None,
         }
@@ -333,6 +381,7 @@ impl TurnCore {
         if state.native_session_id.as_deref() == Some(id) {
             return;
         }
+        super::snapshot::identify(&self.run_id, id);
         state.native_session_id = Some(id.to_string());
         self.registry.rekey(&self.run_id, id.to_string());
         #[cfg(any(windows, test))]
@@ -543,6 +592,7 @@ impl Drop for RunContext {
     fn drop(&mut self) {
         // Also runs when the reader is aborted during interrupt or shutdown.
         super::activity::end(&self.core.run_id);
+        super::snapshot::finish(&self.core.run_id, true);
         if self.core.engine_id == "claude" && self.core.sink.is_chat() {
             self.core
                 .registry
@@ -607,6 +657,7 @@ impl VirtualRunGuard {
 impl Drop for VirtualRunGuard {
     fn drop(&mut self) {
         super::activity::end(&self.run_id);
+        super::snapshot::finish(&self.run_id, true);
         self.registry
             .remove_run_if_pid(&self.run_id, self.virtual_pid);
     }

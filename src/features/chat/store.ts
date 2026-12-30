@@ -4,12 +4,14 @@ import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
-import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
+import { ENGINE_PREF_KEY, persistTabs, sessionKey, type ActiveSession } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
+import { onOwnershipChange } from "./store/ownership";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
+import { createRevertActions } from "./store/revert-actions";
 import { createWorkspaceActions } from "./store/workspaces";
 import { createPreferenceActions } from "./store/preferences";
 import { createComposerActions } from "./store/composer";
@@ -78,7 +80,7 @@ function createMemoryReviewCallbacks(get: StoreGet) {
     const sessionId = tab?.sessionId ?? meta?.sessionId;
     const workspacePath = tab?.workspacePath ?? meta?.workspacePath;
     if (!engine || !sessionId || !workspacePath) return null;
-    const selected = getSelectedBot(workspacePath, sessionId);
+    const selected = getSelectedBot(workspacePath, sessionId, engine);
     const bot = selected ? botById(selected.id) : null;
     const schedule = reviewSchedule(bot);
     if (!bot || !schedule) return null;
@@ -150,6 +152,9 @@ function initialChatState(set: StoreSet) {
     streamingByKey: {},
     retryingByKey: {},
     forkingByKey: {},
+    pendingRevert: null,
+    revertPreview: null,
+    parkedPendingChats: {},
     unseen: {},
     drafts: {},
     composerAttachments: NO_COMPOSER_ATTACHMENTS,
@@ -166,23 +171,26 @@ function initialChatState(set: StoreSet) {
 
 export const useChatStore = create<ChatStore>((set, get, api) => {
   const { turnSettled, sessionEnded } = createMemoryReviewCallbacks(get);
+  let invalidateQueueHeadPreparation = (_key: string) => {};
   const {
     activateTab,
     stampActiveTab,
     removeTab,
+    replaceTab,
     forgetClosedTab,
     forgetClosedTabs,
     onClosedTabChange,
     ...tabActions
-  } = createTabActions({ set, get, sessionEnded });
-  eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  } = createTabActions({ set, get, sessionEnded, invalidateQueuePreparation: (key) => invalidateQueueHeadPreparation(key) });
+  eventTeardowns.push(api.subscribe(onOwnershipChange), api.subscribe(onClosedTabChange));
+  const { drainQueue, markUnseenIfBackground, invalidateQueuePreparation, ...messagingActions } =
     createMessagingActions({
       set,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
+  invalidateQueueHeadPreparation = invalidateQueuePreparation;
   const sessionActions = createSessionActions({
     set,
     get,
@@ -211,6 +219,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
   return {
     ...initialChatState(set),
     ...sessionActions,
+    ...createRevertActions({ set, get, loadHistoryPage, replaceTab, subscribe: api.subscribe, eventTeardowns }),
     ...workspaceActions,
     ...tabActions,
     ...preferenceActions,
@@ -218,6 +227,16 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...messagingActions,
   };
 });
+
+/** Both UI entry points display the retry message set on the owning session.
+ * Programmatic callers still receive the rejection from interrupt(). */
+export async function interruptFromUi(target?: ActiveSession | null) {
+  try {
+    await useChatStore.getState().interrupt(target);
+  } catch (error) {
+    if (!(error instanceof Error && error.message === "run_stop_failed")) throw error;
+  }
+}
 
 // Plugins follow the active session's provider/model through every path that
 // moves it, not only the composer pickers (session://selection-changed).

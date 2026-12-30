@@ -50,14 +50,14 @@ fn read_json_file_result(path: &Path, byte_cap: Option<u64>) -> Result<Value, St
 }
 
 #[derive(Clone, Copy)]
-struct OpenCodeReadMode {
+pub(super) struct OpenCodeReadMode {
     images: ImageMode,
     part_byte_cap: Option<u64>,
     strict: bool,
 }
 
 impl OpenCodeReadMode {
-    const PARSE: Self = Self {
+    pub(super) const PARSE: Self = Self {
         images: ImageMode::Collect,
         part_byte_cap: None,
         strict: false,
@@ -144,7 +144,7 @@ fn opencode_usage(part: &Value) -> Option<Value> {
 /// Walk one OpenCode session into extracted rows. `mode` selects image
 /// handling, scan-mode byte capping, and whether corrupt/overflowing records
 /// fail strictly (export) or are skipped gracefully (chat reader & sidebar scan).
-fn opencode_rows(
+pub(super) fn opencode_rows(
     session_path: &Path,
     mode: OpenCodeReadMode,
     accepted_internal_frames: &HashSet<String>,

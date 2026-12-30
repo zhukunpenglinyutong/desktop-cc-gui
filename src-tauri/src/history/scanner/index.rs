@@ -9,6 +9,10 @@ use crate::history::discovery::identify_head;
 use crate::history::{same_or_child, scan_summary_file, ScanSummary};
 use std::collections::HashSet;
 use std::path::Path;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use crate::history::stat_signature;
+use super::{candidates::gather_candidates, SCAN_LOCK};
 
 /// Tier-1 gate (brief lock): a matching global signature means nothing
 /// changed unless indexed summaries were produced by an older derivation.
@@ -93,6 +97,100 @@ pub(super) fn tier1_gate(db: &crate::db::Db, signature: String) -> Result<Option
         compaction_version,
         codex_reindex,
     }))
+}
+
+fn discovered_under(candidate: &Path, root: &Path) -> bool {
+    if same_or_child(candidate, root) {
+        return true;
+    }
+    // The CLI and workspace picker can use different drive casing or the
+    // Win32 verbatim prefix for the same directory.
+    #[cfg(windows)]
+    if let (Ok(candidate), Ok(root)) = (candidate.canonicalize(), root.canonicalize()) {
+        return same_or_child(&candidate, &root);
+    }
+    false
+}
+
+/// Index a just-announced session on first use. CLI session ids can arrive
+/// before the periodic scan or even before the transcript is on disk.
+pub(crate) fn index_discovered_session(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: Option<&str>,
+    validate: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<Option<PathBuf>, String> {
+    if session_id.is_empty() || !crate::config::ENGINES.contains(&engine) {
+        return Ok(None);
+    }
+    let registered = db.workspace_paths()?;
+    let roots = match workspace.filter(|path| !path.is_empty()) {
+        Some(path) if Path::new(path).is_absolute()
+            && registered.iter().any(|root| discovered_under(Path::new(path), Path::new(root))) =>
+        {
+            vec![path.to_string()]
+        }
+        Some(_) => return Ok(None),
+        None => registered,
+    };
+    if roots.is_empty() {
+        return Ok(None);
+    }
+
+    let _scan = SCAN_LOCK.lock();
+    if let Some(existing) = crate::history::reader::session_meta_by_id(db, engine, session_id)? {
+        let path = PathBuf::from(existing.file_path);
+        if stat_signature(&path).is_some() {
+            validate(&path)?;
+            return Ok(Some(path));
+        }
+    }
+    let candidates = gather_candidates(&roots, db)?;
+    let mut pi_aliases = std::collections::BTreeMap::new();
+    if candidates.iter().any(|candidate| candidate.engine == "pi") {
+        pi_aliases = crate::workspace_extensions::pi_aliases(db)?;
+        pi_aliases.retain(|root, _| !roots.contains(root));
+    }
+    let candidate = candidates.into_iter()
+        .filter(|candidate| candidate.engine == engine)
+        .find_map(|mut candidate| {
+            let (id, cwd) = match (candidate.known_id.take(), candidate.known_workspace.take()) {
+                (Some(id), Some(cwd)) => (id, cwd),
+                _ => identify_head(engine, &candidate.path)?,
+            };
+            let cwd = if engine == "pi" {
+                pi_aliases.get(&cwd).cloned().unwrap_or(cwd)
+            } else {
+                cwd
+            };
+            if id != session_id || !roots.iter().any(|root| discovered_under(Path::new(&cwd), Path::new(root))) {
+                return None;
+            }
+            candidate.known_id = Some(id);
+            candidate.known_workspace = Some(cwd);
+            Some(candidate)
+        });
+    let Some(candidate) = candidate else { return Ok(None); };
+    validate(&candidate.path)?;
+    let Some(signature) = stat_signature(&candidate.path) else { return Ok(None); };
+    let (hashes, frame_signature) = db.accepted_internal_frames(engine, session_id)?;
+    let frames = crate::db::AcceptedFrameSet { hashes, signature: frame_signature };
+    let accepted = HashMap::from([(engine.to_string(), HashMap::from([(session_id.to_string(), frames)]))]);
+    let input = ScanInput {
+        candidates: vec![candidate],
+        stats: vec![Some(signature)],
+        workspaces: roots,
+        pi_aliases,
+        accepted,
+    };
+    let candidate = &input.candidates[0];
+    let row = prepare_candidate(candidate, signature, &HashMap::new(), &HashSet::new(), &input)?;
+    if let Some(row) = row {
+        upsert_rows(db, &[row], &HashSet::new(), None, false, false)?;
+        return Ok(Some(candidate.path.clone()));
+    }
+    Ok(None)
 }
 
 /// One indexed session file as the db currently records it.
@@ -361,9 +459,10 @@ pub(super) fn refresh(
     upsert_rows(
         db,
         &rows,
-        tier1,
-        retitle_complete && native_titles_complete,
+        &tier1.codex_reindex,
+        (retitle_complete && native_titles_complete).then_some(tier1.signature.as_str()),
         retitle_complete,
+        tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION),
     )?;
     Ok(ScanReport {
         scanned: total,
@@ -377,9 +476,10 @@ pub(super) fn refresh(
 fn upsert_rows(
     db: &crate::db::Db,
     rows: &[PreparedUpsert],
-    tier1: &Tier1,
-    advance_signature: bool,
+    codex_reindex: &HashSet<String>,
+    signature: Option<&str>,
     advance_title_version: bool,
+    refresh_compactions: bool,
 ) -> Result<(), String> {
     let mut conn = db.0.lock();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -431,7 +531,7 @@ fn upsert_rows(
             ],
         )
         .map_err(|e| e.to_string())?;
-        if row.engine == "codex" && tier1.codex_reindex.contains(&row.session_id) {
+        if row.engine == "codex" && codex_reindex.contains(&row.session_id) {
             // The source stat didn't change. Let the regular indexer replace
             // old message roles and remove superseded seqs after this commit.
             tx.execute(
@@ -441,11 +541,11 @@ fn upsert_rows(
             .map_err(|e| e.to_string())?;
         }
     }
-    if advance_signature {
+    if let Some(signature) = signature {
         tx.execute(
             "INSERT INTO meta(key, value) VALUES('stat_signature', ?1)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            rusqlite::params![tier1.signature],
+            rusqlite::params![signature],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -456,7 +556,7 @@ fn upsert_rows(
             [TITLE_VERSION],
         )
         .map_err(|e| e.to_string())?;
-        if tier1.compaction_version.as_deref() != Some(COMPACTION_VERSION) {
+        if refresh_compactions {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('compaction_version', ?1)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",

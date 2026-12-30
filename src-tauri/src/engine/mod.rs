@@ -46,12 +46,15 @@ pub mod pi_family;
 pub mod pi_family_auth;
 mod pi_family_env;
 pub mod plan_review;
+mod prompt;
 pub mod qoder;
 mod qoder_session;
 mod reader;
 mod registry;
 pub mod resolve;
 mod shell_env;
+/// 每轮文件快照：撤回 / 编辑功能的后盾，见模块文档。
+pub mod snapshot;
 mod usage;
 pub mod wsl_transport;
 
@@ -78,7 +81,9 @@ pub(crate) use reader::{
 };
 
 use crate::event_sink;
-use serde::{Deserialize, Serialize};
+use prompt::effective_prompt;
+pub use prompt::{PromptContribution, PromptPlacement};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -133,46 +138,33 @@ pub(crate) fn hide_console(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW);
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PromptPlacement {
-    SystemTail,
-    RequestTail,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PromptContribution {
-    pub id: String,
-    pub content: String,
-    pub placement: PromptPlacement,
-    pub visibility: String,
-    pub persistence: String,
-}
-
-fn effective_prompt(prompt: &str, contributions: Vec<PromptContribution>) -> String {
-    let mut effective = prompt.to_string();
-    for (placement, label) in [
-        (PromptPlacement::SystemTail, "system-tail"),
-        (PromptPlacement::RequestTail, "request-tail"),
-    ] {
-        for contribution in contributions.iter().filter(|contribution| {
-            matches!(
-                (&contribution.placement, &placement),
-                (PromptPlacement::SystemTail, PromptPlacement::SystemTail)
-                    | (PromptPlacement::RequestTail, PromptPlacement::RequestTail)
-            )
-        }) {
-            if contribution.visibility != "internal" || contribution.content.trim().is_empty() {
-                continue;
-            }
-            effective.push_str("\n\n[CCGUI internal ");
-            effective.push_str(label);
-            effective.push_str("]\n");
-            effective.push_str(&contribution.content);
+/// Only local AGY sends the prompt in argv. Kimi, Grok and MiniMax use
+/// session/prompt over ACP locally, including in read-only sessions.
+#[cfg(windows)]
+fn fit_rewind_context_in_argv(
+    engine: &str,
+    prompt: &str,
+    contributions: &mut [PromptContribution],
+) -> Result<(), String> {
+    use std::io::Write as _;
+    if engine != "agy" {
+        return Ok(());
+    }
+    let units = prompt.encode_utf16().count()
+        + contributions.iter().map(|part| part.content.encode_utf16().count()).sum::<usize>();
+    if units >= 6_000 {
+        if let Some(context) = contributions.iter_mut().find(|part| part.id == prompt::REWIND_CONTEXT_ID) {
+            let identity = format!("rewind\0{}", context.content);
+            let path = crate::history::reader::write_session_reference(&crate::paths::app_home(), &identity, |output| {
+                output.write_all(context.content.as_bytes()).map_err(|error| error.to_string())
+            })?;
+            context.content = format!(
+                "Resume the conversation before this message. Read the historical context at the local path below, then answer the new user message above.\n{}",
+                path.display(),
+            );
         }
     }
-    effective
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -379,8 +371,12 @@ pub trait Engine: Send + Sync {
 #[serde(rename_all = "camelCase")]
 pub struct SendResult {
     pub run_id: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub adjusted_images: usize,
     pub session_id: Option<String>,
 }
+
+fn is_zero(value: &usize) -> bool { *value == 0 }
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineInfo {

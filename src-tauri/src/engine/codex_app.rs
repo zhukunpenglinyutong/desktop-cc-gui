@@ -49,6 +49,7 @@ mod approvals;
 mod decision;
 mod handshake;
 mod items;
+pub(super) use items::{codex_item_failed, final_file_change_failed};
 mod notifications;
 mod plan;
 mod pump;
@@ -453,6 +454,9 @@ async fn pump_turn_to_end(
 ) -> Result<(), String> {
     // A compact turn's id may still be in flight on the notification stream.
     view.turn_id = started.turn_id.clone();
+    if let Some(id) = view.turn_id.as_deref() {
+        super::snapshot::identify_codex_turn(&core.run_id, id);
+    }
     let mut interrupt = started.clone();
     server
         .pump(

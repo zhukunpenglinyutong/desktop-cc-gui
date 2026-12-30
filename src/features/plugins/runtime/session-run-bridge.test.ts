@@ -60,6 +60,7 @@ describe("plugin session-run bridge", () => {
         effort: "xhigh",
         provider: "deepseek",
       });
+      expect(options).toMatchObject({ allowRewindContext: false, includeSelectedBot: false });
       // 引擎在 spawn 返回里不给 session id（很常见），稍后才 announce。
       options.onStarted({ runId: "run-9", sessionId: null });
     });

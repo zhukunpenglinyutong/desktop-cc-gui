@@ -4,6 +4,7 @@ mod identity;
 mod opencode;
 mod permissions;
 mod storage;
+pub(crate) use permissions::preserve_source_permissions;
 pub(in crate::history) use permissions::*;
 pub(crate) use storage::stage_existing;
 pub(in crate::history) use storage::*;

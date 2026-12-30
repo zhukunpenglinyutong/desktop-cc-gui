@@ -375,7 +375,7 @@ impl DaemonTurn<'_> {
                 }
             }
         } else {
-            let reply = answer_agent_request(&self.req.workspace, &id, &method, &params);
+            let reply = answer_agent_request(&self.req.workspace, &id, &method, &params, &core.run_id);
             let _ = client.write_frame(&reply).await;
         }
     }

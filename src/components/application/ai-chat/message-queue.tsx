@@ -1,6 +1,7 @@
 import { useTranslation } from "react-i18next";
 import ChevronDown from "lucide-react/dist/esm/icons/chevron-down";
 import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
+import Pencil from "lucide-react/dist/esm/icons/pencil";
 import ImageIcon from "lucide-react/dist/esm/icons/image";
 import ListOrdered from "lucide-react/dist/esm/icons/list-ordered";
 import SendHorizontal from "lucide-react/dist/esm/icons/send-horizontal";
@@ -41,6 +42,10 @@ export interface MessageQueueProps {
    *  provided and more than one message is queued. Directions are
    *  screen-relative ("up" = toward the top of the card = sent later). */
   onMove?: (id: string, direction: QueueMoveDirection) => void;
+  /** Load one row back into the composer for editing and drop it from the
+   *  queue — the user edits the text/images there and sends normally.
+   *  Row button only renders when provided. */
+  onEdit?: (id: string) => void;
   /** Clear every queued message; header button only renders when provided. */
   onClear?: () => void;
   className?: string;
@@ -68,13 +73,13 @@ function QueuedMessagePreview({ item }: { item: QueuedMessage }) {
   );
 }
 
-type QueuedRowProps = Pick<MessageQueueProps, "onRemove" | "onMove" | "onSendNow"> & {
+type QueuedRowProps = Pick<MessageQueueProps, "onRemove" | "onMove" | "onSendNow" | "onEdit"> & {
   item: QueuedMessage;
   reversedIndex: number;
   count: number;
 };
 
-function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: QueuedRowProps) {
+function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onEdit, onRemove }: QueuedRowProps) {
   const { t } = useTranslation();
   const position = count - reversedIndex;
   // Top row is the last queued message, bottom row the next to send.
@@ -123,6 +128,17 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: 
             <SendHorizontal className="size-3.5" aria-hidden />
           </button>
         )}
+                {onEdit && (
+                  <button
+                    type="button"
+                    aria-label={t("chat.queueEdit")}
+                    title={t("chat.queueEdit")}
+                    onClick={() => onEdit(item.id)}
+                    className="flex size-5 cursor-pointer items-center justify-center rounded-full text-foreground-icon-tertiary transition-colors hover:bg-background-secondary-hover hover:text-foreground-icon-primary"
+                  >
+                    <Pencil className="size-3.5" aria-hidden />
+                  </button>
+                )}
         <button
           type="button"
           aria-label={t("chat.queueRemove")}
@@ -137,7 +153,7 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: 
   );
 }
 
-export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, className }: MessageQueueProps) {
+export function MessageQueue({ queue, onRemove, onMove, onSendNow, onEdit, onClear, className }: MessageQueueProps) {
   const { t } = useTranslation();
   if (queue.length === 0) return null;
 
@@ -175,6 +191,7 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
             count={queue.length}
             onMove={onMove}
             onSendNow={onSendNow}
+            onEdit={onEdit}
             onRemove={onRemove}
           />
         ))}

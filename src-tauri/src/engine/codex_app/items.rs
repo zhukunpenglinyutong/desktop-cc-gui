@@ -39,6 +39,7 @@ pub(super) fn handle_item(
             completed_reasoning(core, state, item);
         }
         "fileChange" => {
+            crate::engine::snapshot::codex_changes(&core.run_id, item, completed);
             handle_file_change(core, state, view, item, completed);
         }
         // A sub-agent runs as a thread of its own (see [`super::notifications::is_foreign_thread`]),
@@ -426,6 +427,8 @@ fn handle_file_change(
                 .as_ref()
                 .and_then(|files| files.get(path.as_str()));
             if item["status"] == "completed"
+                && (item.get("changes").is_none() || final_changes.is_some())
+                && !change.is_some_and(|entry| final_file_change_failed(entry))
                 && receipt["isError"] != true
                 && (final_changes.is_none() || change.is_some())
             {
@@ -520,18 +523,27 @@ fn mark_result_error(mut result: Value) -> Value {
     result
 }
 
-/// 非命令类完成态 item（`fileChange` / `mcpToolCall` / `dynamicToolCall` /
-/// `imageGeneration`）的工具结果。失败状态（`failed` / `declined`）、
-/// `success: false` 或有效 `error` / `failure` 载荷统一在顶层标 `isError: true`
-/// （覆盖已有的 `false`），正常结果原样透传。
-pub(super) fn settled_item_result(item: &Value, picked: Value) -> Value {
-    let failed = matches!(
+/// 非命令类 item 的失败信号。工具结果与文件快照必须同样处理完成态中的显式失败。
+pub(in crate::engine) fn codex_item_failed(item: &serde_json::Value) -> bool {
+    matches!(
         item.get("status").and_then(Value::as_str),
-        Some("failed" | "declined")
+        Some("failed" | "declined" | "cancelled" | "canceled" | "error" | "rejected")
     ) || item.get("success").and_then(Value::as_bool) == Some(false)
-        || is_failure_payload(item.get("error"))
-        || is_failure_payload(item.get("failure"));
-    if failed {
+        || item["isError"] == true
+        || item["is_error"] == true
+        || has_signal_value(item.get("error"))
+        || has_signal_value(item.get("failure"))
+}
+
+/// Legacy changes omit status and inherit completion from the enclosing item.
+/// An explicit unfinished state cannot inherit a successful batch result.
+pub(in crate::engine) fn final_file_change_failed(change: &Value) -> bool {
+    codex_item_failed(change)
+        || change.get("status").is_some_and(|status| status != "completed")
+}
+
+pub(super) fn settled_item_result(item: &Value, picked: Value) -> Value {
+    if codex_item_failed(item) {
         mark_result_error(picked)
     } else {
         picked

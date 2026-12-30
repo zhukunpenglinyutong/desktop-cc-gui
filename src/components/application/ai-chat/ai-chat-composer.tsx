@@ -254,7 +254,7 @@ function useDraftHistory(field: ComposerField, value: string | undefined, isColl
   };
 }
 
-function useComposerInput({ value, onValueChange, inputRef, workspacePath }: ComposerProps) {
+function useComposerInput({ value, onValueChange, inputRef, workspacePath, engine }: ComposerProps) {
   const field = useComposerField(onValueChange);
   const { editableRef, isComposingRef, setIsComposing, emitChange, syncTags, lastEmittedRef } = field;
   const resize = useResizableComposer({ editableRef });
@@ -263,6 +263,7 @@ function useComposerInput({ value, onValueChange, inputRef, workspacePath }: Com
     editableRef,
     wrapperRef,
     workspacePath,
+    engine,
     value,
     lastEmittedRef,
     emitChange,

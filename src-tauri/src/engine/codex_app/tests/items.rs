@@ -195,6 +195,95 @@ async fn file_changes_settle_each_file_once_even_when_batches_overlap() {
     }
 }
 
+    #[tokio::test]
+    async fn file_changes_respect_failure_signals_on_completed_receipts() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        for (id, signals, failed) in [
+            ("a", json!({"success":false}), true),
+            ("b", json!({"error":"denied"}), true),
+            ("c", json!({"failure":{"message":"interrupted"}}), true),
+            ("numeric", json!({"error":1}), true),
+            ("flag", json!({"isError":true}), true),
+            ("zero", json!({"failure":0}), false),
+            ("d", json!({"error":null, "failure":[]}), false),
+            ("e", json!({"error":{}, "failure":"  "}), false),
+        ] {
+            let mut item = json!({
+                "type":"fileChange", "id":id, "status":"inProgress",
+                "changes":[{"path":id, "kind":"add", "diff":"ok"}],
+            });
+            handle_item(&core, &mut state, &mut view, &item, false, None);
+            item["status"] = json!("completed");
+            item.as_object_mut()
+                .unwrap()
+                .extend(signals.as_object().unwrap().clone());
+            handle_item(&core, &mut state, &mut view, &item, true, None);
+            let rows = tool_rows(&core, &emitter);
+            let result = &rows.last().unwrap().2;
+            assert_eq!(result["isError"] == true, failed, "{id}");
+            assert_eq!(result.get("details").is_none(), failed, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_batch_does_not_report_unfinished_files_as_edited() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        let mut item = json!({
+            "type":"fileChange", "id":"changes", "status":"inProgress",
+            "changes":[{"path":"file","kind":"add","diff":"same"}],
+        });
+        handle_item(&core, &mut state, &mut view, &item, false, None);
+        item["status"] = json!("completed");
+        item["changes"][0]["status"] = json!("inProgress");
+        handle_item(&core, &mut state, &mut view, &item, true, None);
+        let rows = tool_rows(&core, &emitter);
+        let result = &rows.last().unwrap().2;
+        assert_eq!(result["isError"], true);
+        assert!(result.get("details").is_none());
+    }
+
+    #[tokio::test]
+    async fn status_only_file_change_completion_applies_to_all_planned_paths() {
+        let (core, _registry, emitter) = test_core();
+        let mut state = TurnState::new(None);
+        let mut view = TurnView::default();
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({
+                "type": "fileChange", "id": "legacy", "status": "inProgress",
+                "changes": [
+                    {"path": "me.txt", "diff": "+me"},
+                    {"path": "other.txt", "diff": "+other"},
+                ],
+            }),
+            false,
+            None,
+        );
+        handle_item(
+            &core,
+            &mut state,
+            &mut view,
+            &json!({"type": "fileChange", "id": "legacy", "status": "completed"}),
+            true,
+            None,
+        );
+        let rows = tool_rows(&core, &emitter);
+        assert_eq!(rows.len(), 4);
+        let (starts, receipts) = rows.split_at(2);
+        for (start, receipt) in starts.iter().zip(receipts) {
+            let result = &receipt.2;
+            assert_eq!(result["status"], "completed");
+            assert!(result.get("isError").is_none());
+            assert_eq!(result["details"]["path"], start.1["path"]);
+        }
+    }
+
 #[tokio::test]
 async fn identical_commands_keep_distinct_ids_and_exit_codes() {
     let (core, _registry, emitter) = test_core();

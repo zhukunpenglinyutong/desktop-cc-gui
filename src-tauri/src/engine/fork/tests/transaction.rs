@@ -160,7 +160,7 @@ fn codex_zst_fork_limit_is_applied_to_expanded_bytes() {
     for size in [MAX_FORK_SOURCE_BYTES, MAX_FORK_SOURCE_BYTES + 1] {
         let bytes = zstd::encode_all(std::io::repeat(0).take(size), 0).unwrap();
         std::fs::write(&packed, bytes).unwrap();
-        let result = ensure_fork_source_within_limit(&db, "codex", "sid");
+        let result = ensure_fork_source_within_limit(&db, "codex", "sid", false);
         assert_eq!(result.is_ok(), size <= MAX_FORK_SOURCE_BYTES);
     }
     drop(db);
@@ -190,6 +190,8 @@ fn resolve_fork_plan_carries_the_source_workspace_and_honest_tip_flag() {
         user_text_sha256: text_sha256_hex(text),
         seq_hint: hint,
         tail_occurrence: None,
+        rewind_before: None,
+        source_revision: None,
     };
 
     // tip 分叉：整份文件都搬，工作区必须来自**源会话行**而不是调用方当前所在

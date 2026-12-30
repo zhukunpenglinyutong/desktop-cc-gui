@@ -151,6 +151,11 @@ fn handle_notification(
 
     observe_approvals(core, state, view, method, params);
     match method {
+        "turn/started" => {
+            if let Some(id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                crate::engine::snapshot::identify_codex_turn(&core.run_id, id);
+            }
+        }
         "item/agentMessage/delta" => {
             project_delta(
                 core,

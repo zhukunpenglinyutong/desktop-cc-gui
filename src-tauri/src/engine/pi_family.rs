@@ -485,6 +485,18 @@ impl PiFamilyEngine {
     }
 }
 
+// Engine::parse_line has no run argument. Scope the observer to the reader
+// task (including reassembled OMP frames), never to a thread or a call ID
+// shared by unrelated processes. Non-reader parser callers have no observer.
+tokio::task_local! {
+    pub(super) static SNAPSHOT_RUN: String;
+}
+
+pub(super) fn observed_start(run: &str, event: &EngineEvent) -> bool {
+    matches!(event, EngineEvent::Message { role, patch: false, .. } if role == "tool")
+        && SNAPSHOT_RUN.try_with(|owner| owner == run).unwrap_or(false)
+}
+
 /// Display label for a tool call: the human-readable intent when the CLI
 /// provides one, prefixed with the tool name so the frontend's type
 /// classification still sees the raw name token.

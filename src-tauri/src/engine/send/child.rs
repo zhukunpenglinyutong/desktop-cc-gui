@@ -19,6 +19,7 @@ pub(super) async fn send_child(
     }
     if run.engine == "codebuddy" && resume_codebuddy(&run, &prepared.launch, signature).await? {
         return Ok(SendResult {
+            adjusted_images: 0,
             run_id: run.run_id,
             session_id: prepared.launch.req.session_id,
         });
@@ -33,6 +34,7 @@ pub(super) async fn send_child(
         signature.map(|value| (value, workspace_path)),
     );
     Ok(SendResult {
+        adjusted_images: 0,
         run_id: run.run_id,
         session_id,
     })

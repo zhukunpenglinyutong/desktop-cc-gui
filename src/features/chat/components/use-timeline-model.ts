@@ -7,7 +7,7 @@ import { useScopedSession } from "../split/session-scope";
 import { sessionKey } from "../store/persistence";
 import { createAnchorRowsBuilder } from "./timeline-anchors";
 import { answeredRunSeqs, createTimelineRowsBuilder, collectToolKeys, rowKey } from "./timeline-rows";
-import { resolveForkAnchors } from "./timeline-fork-anchors";
+import { indexTurnAnchors } from "./turn-anchors";
 
 export function useTimelineOptions() {
   const thinkingAutoCollapse = useChatStore((s) => s.thinkingAutoCollapse);
@@ -46,7 +46,8 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   // 结构快照里的消息与行成对使用（分叉锚点按消息对象查找）。正文与思考的
   // 增量不影响用户锚点、行键和分组。渲染、搜索和跟随滚动则始终读取最新内容。
   const { messages: items, rows } = layout;
-  const forkAnchors = useMemo(() => resolveForkAnchors(items), [items]);
+  const turnAnchors = useMemo(() => indexTurnAnchors(items), [items]);
+
   // Anchor rail: one dash per user message (reference: messageAnchors).
   const buildAnchorRows = useMemo(createAnchorRowsBuilder, []);
   const anchors = useMemo(() => buildAnchorRows(rows), [buildAnchorRows, rows]);
@@ -111,7 +112,7 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
   return {
-    items, rows, currentRows, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
+    items, rows, currentRows, turnAnchors, anchors, seenTools, lastProcessKey, processAnswered,
     turnLive, turnStartSeq, compactCommandSeq, count,
   };
 }

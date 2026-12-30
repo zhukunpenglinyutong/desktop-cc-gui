@@ -12,6 +12,14 @@ pub use pages::*;
 pub use remote::*;
 pub use workspaces::*;
 
+pub(crate) mod session_reference;
+pub use session_reference::{resolve_session_reference, ReferenceMessage};
+pub(crate) use session_reference::prune_session_references;
+#[cfg(windows)]
+pub(crate) use session_reference::write_session_reference;
+#[cfg(test)]
+use session_reference::resolve_session_reference_blocking;
+
 use super::{parse_session_file, Message, ParsedSession, SessionMeta};
 use parking_lot::Mutex;
 use rusqlite::OptionalExtension;
@@ -341,7 +349,12 @@ pub(crate) fn session_file_path(
     engine: &str,
     session_id: &str,
 ) -> Result<PathBuf, String> {
-    find_session_file_path(db, engine, session_id)?
+    if let Some(path) = find_session_file_path(db, engine, session_id)?
+        .filter(|path| super::stat_signature(path).is_some())
+    {
+        return Ok(path);
+    }
+    super::scanner::index_discovered_session(db, engine, session_id, None, |_| Ok(()))?
         .ok_or_else(|| format!("session not found: {engine}/{session_id}"))
 }
 

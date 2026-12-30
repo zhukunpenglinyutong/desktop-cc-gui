@@ -72,6 +72,13 @@ pub(super) async fn send_message_inner_with_sink(
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
 ) -> Result<SendResult, String> {
+    // The empty native-rewind marker is removed by bound_contributions.
+    // Ordinary sends (including stdin follow-ups) have no rewind text cap.
+    let rewind_attachments = prompt::uses_rewind_attachment_budget(&prompt_contributions);
+    if rewind_attachments {
+        prompt::validate_visible_prompt(&prompt)?;
+    }
+    let prompt_contributions = prompt::bound_contributions(prompt_contributions);
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
         || run_id.len() > 128
@@ -115,7 +122,8 @@ pub(super) async fn send_message_inner_with_sink(
         killed,
         reader_abort,
     };
-    send_reserved(
+    let reserved = run.run_id.clone();
+    let result = send_reserved(
         run,
         parked,
         workspace_path,
@@ -124,6 +132,7 @@ pub(super) async fn send_message_inner_with_sink(
         prompt_contributions,
         native_compact,
         image_paths,
+        rewind_attachments,
         model,
         effort,
         permission,
@@ -133,7 +142,11 @@ pub(super) async fn send_message_inner_with_sink(
         allowed_tools,
         no_tools,
     )
-    .await
+    .await;
+    if result.is_err() {
+        snapshot::discard(&reserved);
+    }
+    result
 }
 /// Reserve a chat run id atomically before the first await: the placeholder
 /// owns the run's killed/reader_abort handles so Stop landing during launch
@@ -245,6 +258,7 @@ async fn send_reserved(
     prompt_contributions: Vec<PromptContribution>,
     native_compact: Option<bool>,
     image_paths: Option<Vec<String>>,
+    rewind_attachments: bool,
     model: Option<String>,
     effort: Option<String>,
     permission: Option<String>,
@@ -263,9 +277,27 @@ async fn send_reserved(
     let engine_for_launch = run.engine.clone();
     let workspace_for_launch = workspace_path.clone();
     let parked_claude = parked.is_some();
+    let snapshot_prompt = prompt.clone();
 
     let prepared = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
         let wsl_tp = wsl_transport::transport_for_workspace(&db, &workspace_for_launch);
+        let (image_paths, adjusted_images) = match image_paths {
+            Some(paths) if rewind_attachments && !paths.is_empty() && wsl_tp.is_none() => {
+                let (prepared, adjusted) = images::prepare_turn_images(
+                    &paths, Path::new(&workspace_for_launch), &images::pasted_images_dir(),
+                )?;
+                (Some(prepared), adjusted)
+            }
+            paths => (paths, 0),
+        };
+        #[cfg(windows)]
+        let prompt_contributions = {
+            let mut contributions = prompt_contributions;
+            if wsl_tp.is_none() && session_id.is_none() {
+                fit_rewind_context_in_argv(&engine_for_launch, &prompt, &mut contributions)?;
+            }
+            contributions
+        };
         // 授权目录通过启动参数传递。无工具轮次不挂载目录。
         let additional_dirs = if no_tools {
             Vec::new()
@@ -310,18 +342,21 @@ async fn send_reserved(
             None
         };
 
-        Ok(PreparedSend {
+        Ok((PreparedSend {
             wsl_tp,
             launch,
             artifacts,
             child_search_path: resolve::cli_search_path(),
             slash_catalog,
-        })
+        }, adjusted_images))
     })
     .await
     .map_err(|e| format!("prepare launch task failed: {e}"))??;
 
-    resume_or_dispatch(run, prepared, workspace_path, parked, computer_use).await
+    let (prepared, adjusted_images) = prepared;
+    let track_files = prepared.wsl_tp.is_none() && Arc::ptr_eq(&run.sink, &run.state.sink) && !no_tools;
+    resume_or_dispatch(run, prepared, workspace_path, parked, computer_use, track_files, &snapshot_prompt)
+        .await.map(|result| SendResult { adjusted_images, ..result })
 }
 
 async fn resume_or_dispatch(
@@ -330,6 +365,8 @@ async fn resume_or_dispatch(
     workspace_path: String,
     parked: Option<Arc<registry::AwaitingFollowup>>,
     computer_use: Option<bool>,
+    track_files: bool,
+    snapshot_prompt: &str,
 ) -> Result<SendResult, String> {
     run.check_active()?;
     let launch = &prepared.launch;
@@ -351,12 +388,24 @@ async fn resume_or_dispatch(
             None
         };
 
+        if compatible && track_files {
+            snapshot::start(&run.state.db, &run.run_id, &run.engine, &launch.req.workspace,
+                launch.req.session_id.as_deref(), snapshot_prompt, &run.run_id);
+        }
         if deliver_to_idle_followup(&run.state.processes, &waiting, &run.run_id, payload).await? {
             return Ok(SendResult {
+                adjusted_images: 0,
                 run_id: run.run_id,
                 session_id: prepared.launch.req.session_id,
             });
         }
+        if compatible && track_files {
+            snapshot::discard(&run.run_id);
+        }
+    }
+    if track_files {
+        snapshot::start(&run.state.db, &run.run_id, &run.engine, &launch.req.workspace,
+            launch.req.session_id.as_deref(), snapshot_prompt, &run.run_id);
     }
     dispatch(run, prepared, workspace_path, followup, computer_use).await
 }

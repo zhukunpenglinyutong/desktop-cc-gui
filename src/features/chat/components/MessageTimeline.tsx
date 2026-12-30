@@ -20,7 +20,8 @@ import { useTimelineSearch } from "./use-timeline-search";
 import { TimelineRowView } from "./TimelineRowView";
 import { TimelineTail } from "./TimelineTail";
 
-export { resolveForkAnchors, type ForkAnchorTarget } from "./timeline-fork-anchors";
+export { resolveForkAnchor, resolveForkAnchors, resolvePreviousTurnAnchor, resolvePreviousTurnAnchors } from "./turn-anchors";
+export type { ForkAnchorTarget } from "./turn-anchors";
 export { CompactionCurtain } from "./TimelineRowView";
 export { MessageRow } from "./TimelineMessage";
 
@@ -144,7 +145,7 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
   visible: boolean;
   workspacePath: string;
 }) {
-  const { rows, currentRows, forkAnchors, seenTools, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
+  const { rows, currentRows, turnAnchors, seenTools, lastProcessKey, processAnswered, turnLive, turnStartSeq, compactCommandSeq } = model;
   const { thinkingAutoCollapse, thinkingDefaultCollapsed, alwaysShowReplyDetails, wideLayout, sessionRemote, forkPending } = options;
   const { currentSearchRow, processSearchTarget } = search;
   return (
@@ -194,7 +195,8 @@ function VirtualRows({ virtualizer, model, options, search, session, visible, wo
                 alwaysShowReplyDetails={alwaysShowReplyDetails}
                 seenTools={seenTools}
                 searchTarget={item.index === currentSearchRow ? processSearchTarget : undefined}
-                forkAnchor={forkAnchorFor(rows[item.index], forkAnchors)}
+                      forkAnchor={forkAnchorFor(rows[item.index], turnAnchors.fork)}
+                      revertAnchor={forkAnchorFor(rows[item.index], turnAnchors.previous)}
                 sessionRemote={sessionRemote}
                 forkPending={forkPending}
               />

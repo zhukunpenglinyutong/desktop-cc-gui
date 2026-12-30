@@ -32,6 +32,10 @@ type TimelineRowProps = {
   /** 这一行自己的分叉锚点（`resolveForkAnchors` 预先算好）。**不要**改回传整份
    *  消息列表：它在每次流式 flush 时都是新数组，行级 `memo` 会全部失效。 */
   forkAnchor: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这一行所属那一轮**之前**一轮的锚点（`resolvePreviousTurnAnchors`
+   *  预先算好）。跟 `forkAnchor` 不同，这个**不**按 `turnFinal` 置空——编辑/
+   *  撤回按钮挂在每一条用户消息自己身上，不是"本轮最后一个分段"那套可见性。 */
+  revertAnchor: ForkAnchorTarget | null;
   /** 远程会话（不分叉）与该来源会话的分叉在飞标记，透传给消息行。 */
   sessionRemote: boolean;
   forkPending: boolean;
@@ -51,6 +55,7 @@ export const TimelineRowView = memo(function TimelineRowView({
   seenTools,
   searchTarget,
   forkAnchor,
+  revertAnchor,
   sessionRemote,
   forkPending,
 }: TimelineRowProps) {
@@ -100,6 +105,11 @@ export const TimelineRowView = memo(function TimelineRowView({
       alwaysShowMeta={alwaysShowReplyDetails}
       sessionRemote={sessionRemote}
       forkPending={forkPending}
+      // 编辑/撤回不走"本轮最后一段才显示"那套门槛——每条用户消息自己
+      // 身上都要有。`forkAnchor`（本函数收到的、未按 turnFinal 置空的
+      // 那份）正好是这一行自己的锚点，用户行就是它自己。
+      ownTurnAnchor={forkAnchor}
+      revertAnchor={revertAnchor}
       // 一轮里的每个助手分段都解析到**同一个**锚点（`resolveForkAnchors` 按用户
       // 消息分发），把入口摊到每一段只是把同一个操作重复 N 次——真机反馈：一句话
       // 被工具调用拆成几段，每个分段下方都挂一颗分叉图标，长对话看着像刷屏。

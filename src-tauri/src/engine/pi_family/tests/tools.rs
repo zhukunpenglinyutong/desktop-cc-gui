@@ -383,3 +383,50 @@ fn tool_execution_end_carries_the_authoritative_todo_snapshot() {
         other => panic!("expected tool result patch, got {other:?}"),
     }
 }
+
+#[test]
+fn parallel_write_intents_change_only_display_and_receipts_keep_exact_ids() {
+    let mut out = vec![];
+    for (id, name, intent) in [
+        ("plain", "write", None),
+        ("named", "write", Some("Update summary")),
+        ("failed", "write", Some("Read instead")),
+        ("misleading", "read", Some("write")),
+    ] {
+        let line = serde_json::json!({
+            "type":"tool_execution_start", "toolName":name, "toolCallId":id,
+            "args":{"path":id,"content":"updated"}, "intent":intent
+        });
+        parse_pi_family_line(&line.to_string(), &mut out);
+    }
+    for (id, name) in [
+        ("misleading", "read"),
+        ("failed", "write"),
+        ("named", "write"),
+        ("plain", "write"),
+    ] {
+        let line = serde_json::json!({
+            "type":"tool_execution_end", "toolName":name, "toolCallId":id,
+            "isError": id == "failed", "result":{"status":"completed"}
+        });
+        parse_pi_family_line(&line.to_string(), &mut out);
+    }
+    assert_eq!(out.len(), 8);
+    for (i, (id, label)) in [
+        ("plain", "write"),
+        ("named", "write · Update summary"),
+        ("failed", "write · Read instead"),
+        ("misleading", "read · write"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(matches!(&out[i], EngineEvent::Message {
+            text, tool_call_id: Some(call), args: Some(args), patch: false, ..
+        } if text == label && call == id && args["path"] == id));
+        assert!(matches!(&out[7-i], EngineEvent::Message {
+            text, tool_call_id: Some(call), result: Some(result), patch: true, ..
+        } if call == id && text == if id == "misleading" { "read" } else { "write" }
+            && (result["isError"] == true) == (id == "failed")));
+    }
+}

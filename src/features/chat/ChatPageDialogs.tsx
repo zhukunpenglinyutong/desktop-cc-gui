@@ -9,6 +9,8 @@ import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { useTerminalStore } from "@/features/terminal/store";
 import { worktreeMetaOf, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "./store";
+import { RevertTurnDialog } from "./components/RevertTurnDialog";
+import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
@@ -72,16 +74,19 @@ export function ChatPageDialogs({
   onSavingChange,
   dialog,
   onClose,
+  composerInputRef,
 }: {
   dialog: ChatPageDialog | null;
   onSavingChange?: (saving: boolean) => void;
   onClose: () => void;
+  composerInputRef: React.RefObject<ComposerInputHandle | null>;
 }) {
   const unavailable = useChatStore((s) => s.unavailableNewChat);
   const dismissUnavailable = useChatStore((s) => s.dismissUnavailableNewChat);
   return (
     <>
       {unavailable && <WorkspaceEngineDialog key={unavailable.workspacePath} unavailable={unavailable} onClose={dismissUnavailable} />}
+      <RevertTurnDialog composerInputRef={composerInputRef} />
       {dialog?.kind === "rename" && (
         <RenameSessionDialog session={dialog.session} onClose={onClose} />
       )}

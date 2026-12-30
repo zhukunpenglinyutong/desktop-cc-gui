@@ -90,6 +90,7 @@ function resolveAnnouncement(
   nativeId: string,
 ) {
   const lifecycle = runLifecycles.get(event.runId);
+  const independent = lifecycle?.independent === true;
   if (lifecycle) {
     lifecycle.sessionId = nativeId;
     persistAcceptedFrames(lifecycle);
@@ -115,23 +116,23 @@ function resolveAnnouncement(
   const pendingKey = sessionKey(event.engine, null, workspacePath);
   // A resumed engine can announce the same id on every turn. Only the
   // actual pending route owns the draft, composer, bot and compact settings.
-  const ownsPending = pendingKey !== newKey && runRouting.get(event.runId) === pendingKey;
+  const ownsPending = !independent && pendingKey !== newKey && runRouting.get(event.runId) === pendingKey;
   const fromKey = ownsPending ? pendingKey : key;
   const activeAdoptsPending = ownsPending && matchesPendingTab(state.active, event.engine, workspacePath);
   const native: NativeSession = { engine: event.engine, sessionId: nativeId, workspacePath };
-  return { native, newKey, fromKey, ownsPending, activeAdoptsPending, workspace: lifecycle?.workspace };
+  return { independent, contributionScope: lifecycle?.contributionScope, native, newKey, fromKey, ownsPending, activeAdoptsPending, workspace: lifecycle?.workspace };
 }
 
 type Announcement = ReturnType<typeof resolveAnnouncement>;
 
 function migrateTranscript(
-  { native, fromKey, newKey, ownsPending }: Announcement,
+  { independent, contributionScope, native, fromKey, newKey, ownsPending }: Announcement,
   deps: EngineEventDeps,
 ) {
   const { engine, sessionId: nativeId, workspacePath } = native;
   // Unflushed stream chunks sit under the pre-migration key; move them too.
   migratePendingStream(fromKey, newKey);
-  if (ownsPending) {
+  if (ownsPending || contributionScope) {
     // A delta-only engine reports no native id from the send, so a remembered
     // session contribution still sits under the pending scope. Rekey it onto the
     // native id exactly like the session state (the workspace resolved above is
@@ -142,6 +143,7 @@ function migrateTranscript(
         engine,
         workspacePath,
         nativeId,
+        contributionScope,
       );
       return next ? { sessionContributions: next } : {};
     });
@@ -167,6 +169,8 @@ function migrateTranscript(
         ...cur,
         ...prev,
         messages,
+        continuation: undefined,
+        rewindAttachments: undefined,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
         settledRunIds: [
@@ -178,12 +182,12 @@ function migrateTranscript(
       },
     };
     if (fromKey !== newKey) delete bySession[fromKey];
-    const drafts = migrateSessionDraft(s.drafts, fromKey, newKey);
+    const drafts = independent ? s.drafts : migrateSessionDraft(s.drafts, fromKey, newKey);
     // Pending attachments follow their tab the same way the draft does: the
     // composer reads the native key afterwards, so chips left under `new:`
     // would vanish from the very conversation that sent them. The recorded
     // move also redirects a picture that is still being saved.
-    const attachments = moveComposerState(s, fromKey, newKey);
+    const attachments = independent ? {} : moveComposerState(s, fromKey, newKey);
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
     const activeNext = ownsPending && matchesPendingTab(s.active, engine, workspacePath)
@@ -244,7 +248,7 @@ function publishSession(
     });
   }
   if (ownsPending) {
-    migrateSelectedBot(workspacePath, nativeId);
+    migrateSelectedBot(workspacePath, nativeId, engine);
     migrateAutoCompactSettings(fromKey, newKey);
   }
   // Sidebar row + tab title pick the new session up immediately instead of

@@ -18,6 +18,8 @@ import {
   rememberSettledRun,
   runRouting,
   recordTerminal,
+  routedRunsFor,
+  settledRuns,
   setSessionFlag,
   settleLiveRows,
   touchRun,
@@ -50,6 +52,7 @@ const turnUsageTotals = new Map<string, ParsedUsage>();
 /** Drop a run's usage bookkeeping (settled, interrupted, or swept). */
 export function dropRunUsage(runId: string) {
   turnUsageTotals.delete(runId);
+  failedObservedStops.delete(runId);
   dropStreamDisplayContext(runId);
 }
 
@@ -228,12 +231,94 @@ export function uncertainOpenCodeResult(event: ChatEngineEvent): boolean {
     (event.data === "CCGUI_OPENCODE_STOP_UNCONFIRMED" || event.data.startsWith("CCGUI_OPENCODE_RECEIPT_LOST: "));
 }
 
+// The launch object survives a legacy run-id change on acknowledgement.
+// A weak key lets teardown release the intent even when no terminal arrives.
+const failedStops = new WeakMap<object, string>();
+// An observing client has no launch object. Bind its intent to the specific
+// adoption, and release it with the run on settlement or orphan cleanup.
+const failedObservedStops = new Map<string, { turn: number; error: string }>();
+
+export function rememberFailedStop(runId: string, observedTurn?: number) {
+  const launch = runLifecycles.get(runId);
+  const error = i18n.t("chat.stopFailed");
+  if (launch) failedStops.set(launch, error);
+  else if (observedTurn !== undefined) failedObservedStops.set(runId, { turn: observedTurn, error });
+}
+
+export function settleInterruptedRun(
+  { get, set }: Pick<EngineEventDeps, "get" | "set">, key: string, runId: string,
+) {
+  finishRunLifecycle(runId, "cancelled");
+  if (!settledRuns.has(runId)) recordTerminal(runId, "error");
+  runRouting.delete(runId);
+  untrackRun(runId);
+  dropRunUsage(runId);
+  if (askLoops.get(key)?.runId === runId) askLoops.delete(key);
+  const session = get().bySession[key];
+  if (session) patchSession(set, key, {
+    settledRunIds: rememberSettledRun(session, runId),
+    messages: cancelPendingQuestions(session.messages, [runId]),
+  });
+}
+
+export function settleInterruptedSession(
+  set: EngineEventDeps["set"], key: string, stopError = i18n.t("chat.stopFailed"),
+) {
+  retryingKeys.delete(key);
+  const pending = drainPending(key);
+  set((s) => {
+    const cur = s.bySession[key];
+    if (!cur) return {};
+    const messages = settleLiveRows(applyPendingStream(cur, pending));
+    return {
+      bySession: {
+        ...s.bySession,
+        [key]: {
+          ...cur,
+          messages: cancelPendingQuestions(messages),
+          streaming: false,
+          interrupted: true,
+          error: cur.error === stopError ? null : cur.error,
+          compaction: null,
+          turnUsage: null,
+          resumedRunId: undefined,
+          turnStartedAt: null,
+          retry: null,
+        },
+      },
+      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
+      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
+    };
+  });
+}
+
+/** A matching terminal can confirm Stop after the IPC failed. The session
+ * buffer, warnings and queue may already belong to a later launch. */
+function settleAfterFailedStop(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
+  const launch = runLifecycles.get(event.runId);
+  const observed = failedObservedStops.get(event.runId);
+  const stopError = launch ? failedStops.get(launch) : observed?.error;
+  if (!stopError) return false;
+  const session = deps.get().bySession[key];
+  const latest = session?.messages.findLast(row => row.role === "user")?.liveTurnId;
+  const newer = launch ? latest && latest !== launch.turnId : session?.observedTurn !== observed?.turn;
+  dispatchNormalized(event, { status: "cancelled" });
+  settleInterruptedRun(deps, key, event.runId);
+  if (session && !newer && !routedRunsFor(key).length) {
+    settleInterruptedSession(deps.set, key, stopError);
+    if (uncertainOpenCodeResult(event)) onWarn(event, key, deps);
+    void deps.refreshSessionUsage?.(key).catch(() => {});
+  }
+  return true;
+}
+
 export function onError(
   notices: EventNotifications,
   event: ChatEngineEvent,
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (settleAfterFailedStop(event, key, deps)) return;
   const rawError = typeof event.data === "string" ? event.data : "";
   const providerError = event.engine === "codex" ? codexProviderError(rawError) : null;
   const errorMessage = providerError?.message ?? localizedEngineError(rawError);
@@ -480,6 +565,7 @@ export function onDone(
   key: string,
   deps: EngineEventDeps,
 ) {
+  if (settleAfterFailedStop(event, key, deps)) return;
   // `system/init` advertises the `/` picker's CLI commands, but a SessionStart
   // hook can announce the session before init arrives. Refresh once the turn
   // settles so a catalog fetched during the hook window is not cached for its

@@ -466,3 +466,145 @@ async fn mixed_event_replay_keeps_sequence_and_only_one_terminal() {
         assert_eq!(state.saw_done, !failed);
     }
 }
+
+// Simulated Claude messages. No CLI, real process, or user database involved.
+#[tokio::test]
+async fn parked_snapshot_resumes_or_closes_once_on_each_terminal_path() {
+    use crate::engine::snapshot;
+    let done = || EngineEvent::Done {
+        session_id: None,
+        usage: Some(serde_json::json!({"n":1})),
+    };
+    for end in ["resume", "timeout", "error", "cancel", "reuse"] {
+        let root = std::env::temp_dir().join(format!("reader-snapshot-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let db = Arc::new(crate::db::Db::open_at(&root.join("test.db")).unwrap());
+        let collector = Arc::new(Collector::default());
+        let mut core = TurnCore {
+            sink: event_sink::EventSink::new(collector.clone()),
+            registry: Arc::default(),
+            engine_id: "claude".into(),
+            run_id: uuid::Uuid::new_v4().to_string(),
+            db: None,
+            followup: Some(FollowupPrefs {
+                workspace: root.clone(),
+                bin: "test-placeholder".into(),
+                signature: None,
+                provider_id: None,
+            }),
+        };
+        let start = |core: &TurnCore| {
+            snapshot::start(
+                &db,
+                &core.run_id,
+                "claude",
+                &root,
+                Some("session"),
+                "prompt",
+                &core.run_id,
+            );
+            TurnState::new(Some("session".into()))
+        };
+        let write = |core: &TurnCore, state: &mut TurnState, path: &str| {
+            core.dispatch_event(
+                state,
+                crate::engine::tool_call_message_with_id(
+                    "Write",
+                    Some(&serde_json::json!({"path":path,"content":"new"})),
+                    Some(path),
+                ),
+            );
+            std::fs::write(root.join(path), "new").unwrap();
+            core.dispatch_event(
+                state,
+                crate::engine::tool_result_patch_with_id(
+                    "Write",
+                    Some(&serde_json::json!({"status":"completed"})),
+                    Some(path),
+                ),
+            );
+        };
+        let original = core.run_id.clone();
+        let mut state = start(&core);
+        write(&core, &mut state, "a");
+        core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 1 });
+        core.dispatch_event(&mut state, done());
+        core.sink.flush();
+        assert!(state.awaiting_followup && !state.saw_done && state.followup_rx.is_some());
+        {
+            let events = collector.0.lock().unwrap();
+            let event = events.iter().find(|e| e["kind"] == "done").unwrap();
+            assert_eq!(
+                event["data"],
+                serde_json::json!({"usage":{"n":1},"awaitingFollowup":true})
+            );
+        }
+        match end {
+            "resume" => {
+                core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+                assert!(state.followup_deadline.is_some());
+                write(&core, &mut state, "b");
+                assert!(!state.awaiting_followup && state.followup_deadline.is_none());
+                core.dispatch_event(&mut state, done());
+                core.dispatch_event(&mut state, done());
+                core.sink.flush();
+                let events = collector.0.lock().unwrap();
+                let sequence: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| e["kind"].as_str())
+                    .filter(|kind| matches!(*kind, "done" | "turn_resumed"))
+                    .collect();
+                assert_eq!(sequence, ["done", "turn_resumed", "done"]);
+            }
+            "error" | "timeout" => {
+                core.dispatch_event(&mut state, EngineEvent::BackgroundTasks { pending: 0 });
+                let error = if end == "timeout" {
+                    "CCGUI_FOLLOWUP_TIMEOUT"
+                } else {
+                    "terminal"
+                };
+                core.dispatch_event(&mut state, EngineEvent::Error(error.into()));
+                core.dispatch_event(&mut state, done());
+                assert!(state.saw_error && !state.saw_done);
+            }
+            "cancel" => {
+                // Same cleanup used when the reader task is aborted.
+                snapshot::finish(&core.run_id, true);
+            }
+            "reuse" => {
+                core.run_id = uuid::Uuid::new_v4().to_string();
+                state = start(&core);
+                write(&core, &mut state, "b");
+                core.dispatch_event(&mut state, done());
+            }
+            _ => unreachable!(),
+        }
+        drop(state);
+        snapshot::finish(&core.run_id, true);
+        let rows: Vec<Value> = db
+            .read()
+            .prepare("SELECT manifest_json FROM turn_snapshots ORDER BY anchor_tail")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
+            .collect();
+        assert_eq!(rows.len(), if end == "reuse" { 2 } else { 1 }, "{end}");
+        assert_eq!(rows[0]["live_turn_id"], original);
+        assert_eq!(
+            rows[0]["touched_paths"],
+            if end == "resume" {
+                serde_json::json!(["a", "b"])
+            } else {
+                serde_json::json!(["a"])
+            }
+        );
+        if end == "reuse" {
+            assert_eq!(rows[1]["live_turn_id"], core.run_id);
+            assert_eq!(rows[1]["touched_paths"], serde_json::json!(["b"]));
+        }
+        drop(core);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

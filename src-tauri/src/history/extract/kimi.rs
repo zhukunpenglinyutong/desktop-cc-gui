@@ -46,7 +46,11 @@ pub(super) fn extract_kimi_line(value: &Value) -> LineRows {
                         .get("arguments")
                         .or_else(|| part.get("input"))
                         .or_else(|| part.get("args"));
-                    vec![LineRow::tool(name, args, None, ts)]
+                    let id = part
+                        .get("id")
+                        .or_else(|| part.get("tool_call_id"))
+                        .and_then(Value::as_str);
+                    vec![LineRow::tool(name, args, id, ts)]
                 }
                 _ => Vec::new(),
             }

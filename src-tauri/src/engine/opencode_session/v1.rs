@@ -142,6 +142,8 @@ fn session_status(core: &TurnCore, state: &mut TurnState, view: &mut TurnView, p
 /// completed/error patches its result (the pi row convention).
 fn handle_tool_part(core: &TurnCore, state: &mut TurnState, part: &Value) {
     let name = part.get("tool").and_then(Value::as_str).unwrap_or("tool");
+    // Match the persisted tool part's callID. The part id only routes SSE deltas.
+    let id = part["callID"].as_str();
     let tool_state = part.get("state").cloned().unwrap_or(Value::Null);
     let status = tool_state
         .get("status")
@@ -157,12 +159,15 @@ fn handle_tool_part(core: &TurnCore, state: &mut TurnState, part: &Value) {
             } else {
                 tool_state.get("output").cloned().unwrap_or(Value::Null)
             };
-            core.dispatch_event(state, crate::engine::tool_result_patch(name, Some(&result)));
+            core.dispatch_event(
+                state,
+                crate::engine::tool_result_patch_with_id(name, Some(&result), id),
+            );
         }
         "running" | "pending" => {
             core.dispatch_event(
                 state,
-                crate::engine::tool_call_message(name, tool_state.get("input")),
+                crate::engine::tool_call_message_with_id(name, tool_state.get("input"), id),
             );
         }
         _ => {}

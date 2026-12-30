@@ -83,6 +83,64 @@ fn copied_frames_are_bounded_by_the_same_caps_as_live_recording() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn codex_rewind_forks_only_when_the_retained_rollout_is_small() {
+    use serde_json::json;
+
+    let source_id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let message = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+    }});
+    let event = |kind: &str| json!({"type":"event_msg","payload":{"type":kind}});
+    let body: String = [
+        json!({"type":"session_meta","payload":{"id":source_id,"cwd":"C:/repo"}}),
+        event("task_started"), message("small first turn"), event("task_complete"),
+        event("task_started"), message("large second turn"),
+        json!({"type":"response_item","payload":{"type":"function_call","name":"read_file",
+            "call_id":"call_1","arguments": "tool arguments".repeat(160_000)}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output",
+            "call_id":"call_1","output": "tool output".repeat(200_000)}}),
+        event("task_complete"),
+        event("task_started"), message("edited third turn"), event("task_complete"),
+    ].iter().map(|line| format!("{line}\n")).collect();
+    let (dir, db, source_path) = fork_source_fixture("codex", source_id, "C:/repo", &body);
+    db.0.lock().execute(
+        "UPDATE sessions SET custom_title = 'Naming root (fork #2)' WHERE session_id = ?1",
+        [source_id],
+    ).unwrap();
+    let anchor = |text: &str| ForkAnchor {
+        user_text_sha256: text_sha256_hex(text),
+        seq_hint: None,
+        tail_occurrence: Some(0),
+        rewind_before: None,
+        source_revision: None,
+    };
+
+    let plan = fork_session_blocking(&db, "codex", source_id, Some(&anchor("small first turn")), None, true)
+        .expect("large discarded turns must not block a small rewind");
+    let target = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id)
+        .unwrap().unwrap();
+    assert_eq!(target.custom_title.as_deref(), Some("Naming root (fork #3)"));
+    let transcript = std::fs::read_to_string(target.file_path).unwrap();
+    assert!(transcript.contains("small first turn"));
+    assert!(!transcript.contains("large second turn"));
+    assert!(transcript.len() < 1024);
+
+    let before = std::fs::read_dir(&dir).unwrap().count();
+    let preview_error = checked_fork_plan(&db, "codex", source_id, Some(&anchor("large second turn")), true)
+        .unwrap_err();
+    assert_eq!(preview_error, "rewind_native_context_too_large");
+    let error = fork_session_blocking(&db, "codex", source_id, Some(&anchor("large second turn")), None, true)
+        .unwrap_err();
+    assert_eq!(error, "rewind_native_context_too_large");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+    let sessions: i64 = db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
+    assert_eq!(sessions, 2);
+    assert_eq!(std::fs::read_to_string(source_path).unwrap(), body);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// 在 `<root>/<rel>` 写一份 Codex rollout（目录按需建好），返回它的路径。
 fn write_codex_rollout(root: &Path, rel: &str, lines: &[serde_json::Value]) -> PathBuf {
     let path = root.join(rel);
@@ -134,7 +192,7 @@ fn codex_channel_branch_rebinds_only_routing_records_and_pins_the_gui_channel() 
         provider_id: "gui-relay".into(),
         model_provider: "relay".into(),
     };
-    let plan = fork_session_blocking(&db, "codex", source, None, Some(&channel)).unwrap();
+    let plan = fork_session_blocking(&db, "codex", source, None, Some(&channel), false).unwrap();
     let row = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id)
         .unwrap()
         .unwrap();
@@ -176,6 +234,8 @@ fn codex_channel_rejects_stale_targets_and_partial_or_unrelated_forks() {
         user_text_sha256: "0".repeat(64),
         seq_hint: None,
         tail_occurrence: None,
+        rewind_before: None,
+        source_revision: None,
     };
     assert!(validate(&channel, "codex", Some(&anchor)).is_err());
     channel.model_provider = "old".into();
@@ -436,7 +496,7 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
             let (db, barrier) = (db.clone(), barrier.clone());
             std::thread::spawn(move || {
                 barrier.wait();
-                fork_session_blocking(&db, "claude", src_id, None, None)
+                fork_session_blocking(&db, "claude", src_id, None, None, false)
                     .unwrap()
                     .target_session_id
             })
@@ -462,4 +522,152 @@ fn concurrent_forks_of_one_source_get_distinct_numbers() {
         .collect();
     assert_eq!(titles, expected, "并发分叉不能撞号");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rewind_repeated_prompts_require_independent_identity_after_an_append() {
+    use std::io::Write;
+
+    let id = "11111111-1111-4111-8111-111111111111";
+    let first = "2026-12-19T00:01:00.000Z";
+    let second = "2026-12-19T00:02:00.000Z";
+    let body = [
+        claude_user_line(id, "keep this", false, "2026-12-19T00:00:00.000Z"),
+        claude_assistant_line(id, "kept answer", "2026-12-19T00:00:05.000Z"),
+        claude_user_line(id, "continue", false, first),
+        claude_assistant_line(id, "discard this", "2026-12-19T00:01:05.000Z"),
+        claude_user_line(id, "continue", false, second),
+    ]
+    .join("\n");
+    let (dir, db, path) = fork_source_fixture("claude", id, "C:/repo", &(body + "\n"));
+    let mut anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("keep this"),
+        seq_hint: Some(1),
+        tail_occurrence: Some(0),
+        source_revision: None,
+        rewind_before: Some(anchor::RewindTarget {
+            transcript_seq: None,
+            user_text_sha256: text_sha256_hex("continue"),
+            transcript_timestamp: None,
+            tail_occurrence: Some(1),
+        }),
+    };
+    // The selected first 'continue' used to be one from the tail. The same
+    // offset now points to the second prompt, across a different boundary.
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap(),
+        "{}",
+        claude_user_line(id, "continue", false, "2026-12-19T00:03:00.000Z")
+    )
+    .unwrap();
+    assert_eq!(
+        preview_rewind_revision(&db, "claude", id, &anchor).unwrap_err(),
+        "rewind_source_changed: selected message is ambiguous; refresh history"
+    );
+    anchor.rewind_before.as_mut().unwrap().transcript_timestamp = Some(second.into());
+    assert_eq!(
+        preview_rewind_revision(&db, "claude", id, &anchor).unwrap_err(),
+        "rewind_source_changed: selected message boundary changed; refresh history"
+    );
+    anchor.rewind_before.as_mut().unwrap().transcript_timestamp = Some(first.into());
+    anchor.source_revision = Some(preview_rewind_revision(&db, "claude", id, &anchor).unwrap());
+    let plan = fork_session_blocking(&db, "claude", id, Some(&anchor), None, true).unwrap();
+    let branch = crate::history::reader::session_meta_by_id(&db, "claude", &plan.target_session_id)
+        .unwrap()
+        .unwrap();
+    let transcript = std::fs::read_to_string(branch.file_path).unwrap();
+    assert!(transcript.contains("kept answer"));
+    assert!(!transcript.contains("continue"));
+    assert!(!transcript.contains("discard this"));
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewind_confirmation_rejects_a_duplicate_appended_after_preview() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+    let body = format!("{}\n{}\n{end}\n{}\n{end}\n",
+        json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}), msg("continue"), msg("edit me"));
+    let (dir, db, path) = fork_source_fixture("codex", id, "C:/repo", &body);
+    let mut anchor = ForkAnchor { user_text_sha256: text_sha256_hex("continue"), seq_hint: None,
+        tail_occurrence: Some(0), rewind_before: None, source_revision: None };
+    anchor.source_revision = Some(preview_rewind_revision(&db, "codex", id, &anchor).unwrap());
+    use std::io::Write;
+    writeln!(std::fs::OpenOptions::new().append(true).open(path).unwrap(), "{}\n{end}", msg("continue")).unwrap();
+    let error = fork_session_blocking(&db, "codex", id, Some(&anchor), None, true).unwrap_err();
+    assert_eq!(error, "rewind_source_changed: preview again");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewind_preview_rejects_a_stale_predecessor_before_any_branch_is_written() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+    let body = format!("{}\n{}\n{end}\n{}\n{end}\n{}\n{end}\n",
+        json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}),
+        msg("continue"), msg("edit me"), msg("continue"));
+    let (dir, db, _) = fork_source_fixture("codex", id, "C:/repo", &body);
+    let anchor = ForkAnchor {
+        user_text_sha256: text_sha256_hex("continue"), seq_hint: None, tail_occurrence: Some(0),
+        source_revision: None, rewind_before: Some(anchor::RewindTarget {
+            transcript_seq: None,
+            user_text_sha256: text_sha256_hex("edit me"), transcript_timestamp: None,
+            tail_occurrence: Some(0),
+        }),
+    };
+    assert!(preview_rewind_revision(&db, "codex", id, &anchor).unwrap_err().contains("rewind_source_changed"));
+    assert!(fork_session_blocking(&db, "codex", id, Some(&anchor), None, true).unwrap_err().contains("rewind_source_changed"));
+    let count: i64 = db.0.lock().query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 1);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rewind_same_native_turn_followup_requires_summary_instead_of_retaining_the_edit() {
+    use serde_json::json;
+    let id = "01a191b1-7741-71b1-b55b-74b820b5210f";
+    let msg = |text: &str| json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+    for separate_turns in [false, true] {
+        let mut rows = vec![
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"C:/repo"}}),
+            json!({"type":"event_msg","payload":{"type":"task_started"}}), msg("original question"),
+        ];
+        let end = json!({"type":"event_msg","payload":{"type":"task_complete"}});
+        if separate_turns { rows.push(end.clone()); }
+        rows.push(msg("followup to edit"));
+        rows.push(end);
+        let body: String = rows.iter().map(|row| format!("{row}\n")).collect();
+        let (dir, db, _) = fork_source_fixture("codex", id, "C:/repo", &body);
+        let mut anchor = ForkAnchor {
+            user_text_sha256: text_sha256_hex("original question"), seq_hint: None, tail_occurrence: Some(0),
+            source_revision: None, rewind_before: Some(anchor::RewindTarget {
+                transcript_seq: None,
+                user_text_sha256: text_sha256_hex("followup to edit"), transcript_timestamp: None,
+                tail_occurrence: Some(0),
+            }),
+        };
+        if separate_turns {
+            anchor.source_revision = Some(preview_rewind_revision(&db, "codex", id, &anchor).unwrap());
+            let plan = fork_session_blocking(&db, "codex", id, Some(&anchor), None, true).unwrap();
+            let source = crate::history::reader::session_meta_by_id(&db, "codex", &plan.target_session_id).unwrap().unwrap();
+            let transcript = std::fs::read_to_string(source.file_path).unwrap();
+            assert!(transcript.contains("original question"));
+            assert!(!transcript.contains("followup to edit"));
+        } else {
+            assert_eq!(preview_rewind_revision(&db, "codex", id, &anchor).unwrap_err(), "rewind_native_unavailable");
+            assert_eq!(fork_session_blocking(&db, "codex", id, Some(&anchor), None, true).unwrap_err(), "rewind_native_unavailable");
+        }
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

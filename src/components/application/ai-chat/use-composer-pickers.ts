@@ -61,6 +61,7 @@ export interface UseComposerPickersArgs {
   /** Popover anchor / outside-press root owned by the Composer wrapper. */
   wrapperRef: RefObject<HTMLDivElement | null>;
   workspacePath?: string;
+  engine?: string;
   value?: string;
   /** Last text the composer emitted upward (echo suppression). */
   lastEmittedRef: MutableRefObject<string>;
@@ -197,6 +198,7 @@ function usePickerTriggers(args: UseComposerPickersArgs) {
 function useBotChoice(
   editableRef: UseComposerPickersArgs["editableRef"],
   workspacePath: string | undefined,
+  engine: string | undefined,
   setBot: ComposerPickers["setBot"],
   commit: typeof replaceTrigger,
 ) {
@@ -208,7 +210,7 @@ function useBotChoice(
     bot: selectedBot,
     select: selectBot,
     clear: clearSelectedBot,
-  } = useSelectedBot(workspacePath ?? "", activeSessionId);
+  } = useSelectedBot(workspacePath ?? "", activeSessionId, engine ?? useChatStore.getState().activeEngine);
 
   /** Pin the picked bot to this thread and strip the `#query` trigger
    *  from the field (the bot rides the message as a role block on send,
@@ -232,7 +234,7 @@ function useBotChoice(
 }
 
 function usePickerActions(
-  { editableRef, workspacePath, emitChange, syncTags }: UseComposerPickersArgs,
+  { editableRef, workspacePath, engine, emitChange, syncTags }: UseComposerPickersArgs,
   { setMention, setSlash, setBot, setPrompt }: ReturnType<typeof usePickerTriggers>,
 ) {
   const navigate = useNavigate();
@@ -277,7 +279,7 @@ function usePickerActions(
   );
 
   const { handleBotSelect, selectedBot, clearSelectedBot } = useBotChoice(
-    editableRef, workspacePath, setBot, commit,
+    editableRef, workspacePath, engine, setBot, commit,
   );
 
   /** Replace the active `!query` trigger with the picked prompt's content,

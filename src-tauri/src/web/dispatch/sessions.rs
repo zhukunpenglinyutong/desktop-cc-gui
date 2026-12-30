@@ -3,10 +3,29 @@ use super::*;
 /// 会话分叉：`at` 省略即 tip 分叉（完整轮次末尾）。
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct SessionReferenceArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    title: Option<String>,
+    live_messages: Option<Vec<crate::history::reader::ReferenceMessage>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnRestoreArgs {
+    engine: String,
+    session_id: String,
+    workspace_path: String,
+    anchor: crate::engine::snapshot::SnapshotAnchor,
+    approved_paths: Option<Vec<String>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ForkSessionArgs {
     engine: String,
     session_id: String,
     at: Option<crate::engine::fork::ForkAnchor>,
+    for_revert: Option<bool>,
     codex_channel: Option<crate::engine::fork::CodexForkChannel>,
 }
 
@@ -81,8 +100,28 @@ routes! {
             crate::history::reader::rename_session(app.state(), a.engine, a.session_id, a.title)
                 .await,
         ),
+    restore_turn_files(a: TurnRestoreArgs) => {
+        ser(crate::engine::snapshot::restore_turn_files(
+            app.state(), a.engine, a.session_id, a.workspace_path, a.anchor,
+            a.approved_paths.ok_or("missing approved paths")?,
+        ).await)
+    },
+    preview_turn_files(a: TurnRestoreArgs) => {
+        ser(crate::engine::snapshot::preview_turn_files(
+            app.state(), a.engine, a.session_id, a.workspace_path, a.anchor,
+        ).await)
+    },
+    preview_rewind_fork(a: ForkSessionArgs) => {
+        let at = a.at.ok_or("missing rewind anchor")?;
+        ser(crate::engine::fork::preview_rewind_fork(app.state(), a.engine, a.session_id, at).await)
+    },
+    resolve_session_reference(a: SessionReferenceArgs) => {
+        ser(crate::history::reader::resolve_session_reference(
+            app.state(), a.engine, a.session_id, a.workspace_path, a.title, a.live_messages,
+        ).await)
+    },
     fork_session(a: ForkSessionArgs) =>
-        ser(crate::engine::fork::fork_session(app.state(), a.engine, a.session_id, a.at, a.codex_channel).await),
+        ser(crate::engine::fork::fork_session(app.state(), a.engine, a.session_id, a.at, a.codex_channel, a.for_revert).await),
     remember_session_model(a: RememberModelArgs) =>
         ser(crate::history::reader::remember_session_model(
             app.state(),

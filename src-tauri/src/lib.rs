@@ -130,6 +130,10 @@ pub fn run() {
             config::import_legacy_config_once();
             history::codex_image_budget::recover_interrupted_writes();
             let db = Arc::new(db::Db::open().expect("failed to open app db"));
+            engine::snapshot::prune_at_start(&db);
+            tauri::async_runtime::spawn_blocking(|| {
+                history::reader::prune_session_references(&paths::app_home());
+            });
             // Sweep per-send credential staging left behind by a crash.
             engine::sweep_staging_dirs();
             import_legacy_data(&db);

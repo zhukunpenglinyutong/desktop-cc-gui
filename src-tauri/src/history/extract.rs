@@ -42,6 +42,7 @@ use opencode::{parse_opencode_session, scan_opencode_summary};
 use pi::extract_pi_family_line;
 use qoder::extract_qoder_line;
 use summary::ScanAcc;
+use opencode::opencode_rows;
 
 pub struct ParsedSession {
     pub messages: Vec<Message>,
@@ -457,6 +458,74 @@ fn flush_text(out: &mut LineRows, text: &mut String, ts: &Option<String>, role: 
     if !text.trim().is_empty() {
         out.push(LineRow::new(role, std::mem::take(text), ts.clone()));
     }
+}
+
+pub(crate) struct TranscriptTurn {
+    pub timestamp: Option<String>,
+    pub prompt_hash: String,
+    pub observed: bool,
+    /// Ordered native turn and tool identities. A rewritten transcript may
+    /// preserve the prompt and timestamp while replacing its tool history.
+    pub evidence: Option<String>,
+}
+
+/// Use the visible user rows that the history reader serves. A live tool call
+/// ID (or Codex's native turn ID) can attest which of those rows produced it.
+pub(crate) fn transcript_turns(
+    engine: &str,
+    path: &Path,
+    accepted_frames: &HashSet<String>,
+    codex_turn_id: Option<&str>,
+    tool_call_ids: &HashSet<String>,
+) -> Result<Vec<TranscriptTurn>, String> {
+    use crate::engine::fork::text_sha256_hex;
+    let native_id = std::cell::RefCell::new(None::<String>);
+    let mut turns = Vec::<TranscriptTurn>::new();
+    let mut accept = |row: LineRow| {
+        if row.role == "user" && row.has_content() {
+            turns.push(TranscriptTurn {
+                timestamp: row.ts,
+                prompt_hash: text_sha256_hex(&row.text),
+                observed: codex_turn_id.is_some() && native_id.borrow().as_deref() == codex_turn_id,
+                evidence: native_id.borrow().as_ref().map(|id| text_sha256_hex(&format!("turn:{id}"))),
+            });
+        } else if row.role == "tool" {
+            let Some(turn) = turns.last_mut() else { return };
+            let Some(id) = row.tool_call_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) else { return };
+            // Never let an incidental call id override a different Codex turn.
+            turn.observed |= codex_turn_id.is_none() && tool_call_ids.contains(id);
+            let previous = turn.evidence.as_deref().unwrap_or_default();
+            turn.evidence = Some(text_sha256_hex(&format!("{previous}call:{id}")));
+        }
+    };
+    if engine == "opencode" {
+        opencode_rows(path, opencode::OpenCodeReadMode::PARSE, accepted_frames)?
+            .into_iter().for_each(accept);
+    } else {
+        let _guard = (engine == "codex")
+            .then(|| super::codex_image_budget::read_guard(path))
+            .transpose()?;
+        let reader = open_line_reader(engine, path)?;
+        let extract = extractor_for(engine, text_only_mode(engine));
+        let observe: LineExtractor<'_> = Box::new(|record| {
+            if engine == "codex" && record["type"] == "event_msg" {
+                let event = &record["payload"];
+                match event["type"].as_str() {
+                    Some("task_started" | "turn_started") => {
+                        native_id.replace(event["turn_id"].as_str().map(str::to_owned));
+                    }
+                    Some("task_complete" | "turn_complete" | "turn_aborted") => {
+                        native_id.replace(None);
+                    }
+                    _ => {}
+                }
+            }
+            extract(record)
+        });
+        walk_lines(reader, &observe, accepted_frames, |_, row| accept(row))
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+    }
+    Ok(turns)
 }
 
 #[cfg(test)]

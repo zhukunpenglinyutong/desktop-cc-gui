@@ -270,6 +270,12 @@ function reconcileSessions(
     if (!current) continue;
     const historySource = scannedHistorySource(current.historySource, meta, merged, s.workspaces);
     if (historySource && !matchesHistorySource(meta, historySource)) continue;
+    // The fork's catalog row reflects the persisted parent. Until the first
+    // send the local edit (including later picker changes) owns its launch.
+    if (current.rewindAttachments) {
+      bySession[key] = { ...current, historySource };
+      continue;
+    }
     // A successful local selection can be newer than this scan even when
     // the sessions_changed read it triggered has yet to return.
     const provider = (current.providerChoice?.committed ?? 0) > request

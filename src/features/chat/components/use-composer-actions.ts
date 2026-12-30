@@ -4,12 +4,15 @@ import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
-import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import { interruptFromUi, useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { composerSourceChanged } from "../store/session-utils";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
 import { useMcpPanel } from "@/features/mcp/panel";
 import { recordPrompt } from "../prompt-history";
+import { watchTab, type OwnershipLease } from "../store/ownership";
+import { sendSizeError } from "../store/rewind-context";
+import type { SendOptions } from "../store/types";
 import type { PrepareFollow } from "./send-follow";
 import { IMAGE_EXTENSIONS, useAttachmentKey } from "./use-composer-images";
 
@@ -32,7 +35,6 @@ function useComposerStoreActions() {
       clearPendingMention: s.clearPendingMention,
       send: s.send,
       queueMessage: s.queueMessage,
-      interrupt: s.interrupt,
       startNewChat: s.startNewChat,
       compactContext: s.compactContext,
       setSessionError: s.setSessionError,
@@ -52,6 +54,41 @@ function useSubmit(
   return useCallback(
     (value: string) => {
       if (!active || (!value.trim() && images.length === 0)) return;
+      const state = useChatStore.getState();
+      if (state.forkingByKey[sessionKey]) return;
+      const consume = () => {
+        recordPrompt(value);
+        setDraft(sessionKey, "");
+        clearImages();
+      };
+      const dispatch = (prompt: string, options?: SendOptions) => {
+        const sizeError = sendSizeError(prompt, images, !!state.bySession[sessionKey]?.rewindAttachments);
+        if (sizeError) {
+          setSessionError(sessionKey, t(sizeError));
+          return;
+        }
+        const resume = prepareFollow?.();
+        if (streaming) {
+          queueMessage(prompt, images, options, active);
+          consume();
+          resume?.();
+          return;
+        }
+        const text = state.drafts[sessionKey];
+        const paths = state.composerAttachments[sessionKey]?.images;
+        void send(prompt, images, {
+          ...options,
+          isCurrent: () => {
+            const current = useChatStore.getState();
+            return current.drafts[sessionKey] === text
+              && current.composerAttachments[sessionKey]?.images === paths
+              && !current.bySession[sessionKey]?.streaming && !current.streamingByKey[sessionKey];
+          },
+          onAccepted: consume,
+        }, active).then((accepted) => {
+          if (accepted) resume?.();
+        });
+      };
       // App commands resolve BEFORE the draft is cleared: a computer-use
       // send this session cannot honor leaves the user's text and
       // attachments in place to fix.
@@ -78,43 +115,27 @@ function useSubmit(
           return;
         }
       }
-      const commitDraft = () => {
-        recordPrompt(value);
-        setDraft(sessionKey, "");
-        clearImages();
-      };
       if (appCommand?.command === "new") {
-        startNewChat(active.workspacePath, undefined, commitDraft);
+        startNewChat(active.workspacePath, undefined, consume);
         return;
       }
       if (appCommand?.command !== "mcp" && composerSourceChanged(useChatStore.getState(), active)) {
         useChatStore.setState({ actionError: t("chat.sessionUnsentSourceChanged") });
         return;
       }
-      commitDraft();
       // App commands are handled locally; catalog commands take precedence.
       if (appCommand?.command === "compact" && active.sessionId && !streaming) {
+        consume();
         void compactContext(sessionKey);
         return;
       }
       if (appCommand?.command === "mcp") {
+        consume();
         useMcpPanel.getState().openPanel();
         return;
       }
-      const computerUse = appCommand?.command === "cua";
-      const prompt = computerUse ? appCommand.arg : value;
-      const options = computerUse ? { computerUse: true } : undefined;
-      const resume = prepareFollow?.();
-      if (streaming) {
-        // Queue acceptance is synchronous. Automatic drain is not a second
-        // user action and must respect a later pause.
-        queueMessage(prompt, images, options, active);
-        resume?.();
-        return;
-      }
-      void send(prompt, images, options, active).then(accepted => {
-        if (accepted) resume?.();
-      });
+      if (appCommand?.command === "cua") dispatch(appCommand.arg, { computerUse: true });
+      else dispatch(value);
     },
     [active, images, streaming, sessionKey, setDraft, clearImages, send, queueMessage, startNewChat, compactContext, engines, setSessionError, t, prepareFollow],
   );
@@ -150,6 +171,7 @@ function usePendingMention(
 }
 
 function useIncomingFiles({
+  active,
   sessionKey,
   composerInputRef,
   importImageFiles,
@@ -167,7 +189,7 @@ function useIncomingFiles({
   // other file becomes an @mention at the caret — same as the file tree's
   // "+" — so its content stays live instead of a frozen sandbox copy.
   const routeIncomingPaths = useCallback(
-    (paths: string[]) => {
+    (paths: string[], insertMentions = true) => {
       if (paths.length === 0) return;
       const imagePaths: string[] = [];
       const mentionPaths: string[] = [];
@@ -175,7 +197,7 @@ function useIncomingFiles({
         const ext = path.split(".").pop()?.toLowerCase() ?? "";
         (IMAGE_EXTENSIONS.includes(ext) ? imagePaths : mentionPaths).push(path);
       }
-      if (mentionPaths.length > 0) {
+      if (insertMentions && mentionPaths.length > 0) {
         const key = target();
         if (key === null) return;
         const text = `${mentionPaths.map(mentionToken).join(" ")} `;
@@ -197,12 +219,32 @@ function useIncomingFiles({
   );
 
   // "Add → Files and folders": native multi-picker.
+  const picker = useRef<OwnershipLease | null>(null);
+  useLayoutEffect(() => {
+    picker.current = null;
+  }, [sessionKey]);
   const handleAddAttachments = useCallback(() => {
+    if (picker.current?.isCurrent()) return;
+    const owner = watchTab(sessionKey);
+    picker.current = owner;
     void (async () => {
-      const picked = await pickFiles(t("chat.addFilesFolders"));
-      routeIncomingPaths(picked);
+      try {
+        const picked = await pickFiles(t("chat.addFilesFolders"));
+        // Existing conversations require the originating editor. An unsent
+        // draft can receive mentions in the background, including after it
+        // acquires a native session id. Images always follow the move log.
+        const destination = target();
+        const pending = active?.sessionId === null;
+        const insertMentions = destination !== null && (pending
+          ? owner.isCurrent() || destination !== sessionKey
+          : owner.isCurrent() && displayed.current === sessionKey);
+        routeIncomingPaths(picked, insertMentions);
+      } finally {
+        owner.release();
+        if (picker.current === owner) picker.current = null;
+      }
     })();
-  }, [t, routeIncomingPaths]);
+  }, [t, routeIncomingPaths, sessionKey, target, active?.sessionId]);
   return { routeIncomingPaths, handleAddAttachments };
 }
 
@@ -211,7 +253,7 @@ function useIncomingFiles({
 export function useComposerActions(options: ComposerActionOptions) {
   const { active, sessionKey, composerInputRef } = options;
   const actions = useComposerStoreActions();
-  const { setDraft, clearPendingMention, interrupt } = actions;
+  const { setDraft, clearPendingMention } = actions;
   const submit = useSubmit(options, actions);
   usePendingMention(options, clearPendingMention);
   const { routeIncomingPaths, handleAddAttachments } = useIncomingFiles(options);
@@ -221,7 +263,7 @@ export function useComposerActions(options: ComposerActionOptions) {
     [sessionKey, setDraft],
   );
 
-  const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
+  const handleStop = useCallback(() => void interruptFromUi(active), [active]);
   const handlePickSkills = useCallback(
     () => composerInputRef.current?.openSlashPicker(),
     [composerInputRef],

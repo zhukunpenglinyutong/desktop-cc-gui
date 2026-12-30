@@ -2,22 +2,21 @@ import { parseTextReferenceLocation } from "@/features/files/text-reference";
 import { joinPath, useFilesStore } from "@/features/files/store";
 import { Fragment, lazy, memo, Suspense, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import Copy from "lucide-react/dist/esm/icons/copy";
-import Check from "lucide-react/dist/esm/icons/check";
-import GitFork from "lucide-react/dist/esm/icons/git-fork";
 import type { Message } from "@/lib/ipc";
 import { useChatStore } from "../store";
 import { parseUsage } from "../usage";
 import { formatTokens } from "@/utils/format-tokens";
 import { cx } from "@/utils/cx";
-import { useCopied } from "@/hooks/use-copied";
+
 import { sha256Hex } from "@/lib/sha256";
 import { useScopedSession } from "../split/session-scope";
 import { MessageImages } from "./MessageImages";
 import { GrantCard } from "./GrantCard";
 import { QuestionRecord } from "./QuestionCard";
 import { PlanReviewCard } from "./PlanReviewCard";
-import { forkUnavailableReason, type ForkUnavailable } from "../fork";
+import { forkUnavailableReason } from "../fork";
+import { MessageActions, RevertNotice, UserActions } from "./TimelineMessageActions";
+import { anchorOfUserRow, type ForkAnchorTarget } from "./turn-anchors";
 import { formatDuration } from "./format-duration";
 import { modelDisplayName } from "@/features/chat/model-display-name";
 import { ResponseCheckBadge } from "./response-check-badge";
@@ -27,7 +26,6 @@ import { BotAvatarView } from "@/features/bots/bot-avatar";
 import { avatarFromLegacyIcon } from "@/features/bots/bot-avatar-model";
 import { useBotStore } from "@/features/bots/bot-store";
 import { useTimelineVisible } from "./timeline-visibility";
-import type { ForkAnchorTarget } from "./timeline-fork-anchors";
 
 const LazyMarkdown = lazy(() => import("./Markdown"));
 
@@ -136,160 +134,6 @@ function MessageMeta({ message, alwaysVisible = false }: { message: Message; alw
  *  在键盘 Tab 到时同样可见，不能只有悬停一条路。
  *  `aria-disabled` 的视觉与 `disabled` 同款：解释性禁用走前者（原生 disabled
  *  收不到 hover / focus，挂在它上面的原因读不到）。 */
-const ICON_BTN =
-  "message-action-btn flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-icon-secondary transition-colors hover:bg-background-tertiary-hover hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring focus-visible:outline-none aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:bg-transparent aria-disabled:hover:text-foreground-icon-secondary";
-
-/** 两种禁用分开表达（ui-ux-spec §3「两种禁用分开」）：等待态说"正在做"，
- *  光标是 `wait`；其余（流式期间"还轮不到你"）用 `not-allowed` + 更低的强调。
- *  分两个常量而不是叠加 class，是因为同族的 cursor 工具类会互相覆盖。 */
-const ICON_BTN_BUSY = "disabled:cursor-wait disabled:opacity-70";
-const ICON_BTN_FROZEN =
-  "disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary";
-
-/** 复制按钮（两侧共用）。
- *
- *  `disabled` 只用于**流式期间**：回复还在增长时点复制只能拿到半句话，而复制成功
- *  会立刻把按钮切成「已复制」——用户以为复制到了完整内容（ui-ux-spec §3「流式期间
- *  保留占位 + 禁用」）。这类原因自明，用原生 `disabled` 即可，不加 tooltip。 */
-function CopyButton({
-  text,
-  className = "",
-  disabled = false,
-}: {
-  text: string;
-  className?: string;
-  disabled?: boolean;
-}) {
-  const { t } = useTranslation();
-  const { copied, copy } = useCopied();
-  return (
-    <button
-      type="button"
-      // ui-ux-spec §4.2：复制没有别的成功信号，可访问名一起改成「已复制」。
-      aria-label={copied ? t("chat.copied") : t("chat.copy")}
-      title={copied ? t("chat.copied") : t("chat.copy")}
-      disabled={disabled}
-      onClick={() => copy(text)}
-      className={`${ICON_BTN} ${ICON_BTN_FROZEN} message-copy-btn ${className}`}
-    >
-      {copied ? (
-        <Check className="size-3.5 text-lime-500" aria-hidden />
-      ) : (
-        <Copy className="size-3.5" aria-hidden />
-      )}
-    </button>
-  );
-}
-
-/** 创建分支按钮（**只出现在助手回复下方**；用户气泡没有入口，见 `UserCopyActions`）。可见性由调用方给（「这条消息能否当分叉锚点」），
- *  不可用时**保留占位**：流式期间禁用而非隐藏，看得见但明确不可用比凭空消失
- *  更诚实，也避免回复结束时多出一行的布局跳动（ui-ux-spec §3）。
- *
- *  禁用分两种，不能混（ui-ux-spec §3「两种禁用分开」）：
- *  - **前提不满足**（远程会话 / 引擎不支持）：原因不写在按钮形状上，用户猜不
- *    出来，所以给 `title` 说明缺什么；原生 `disabled` 收不到 hover / focus，
- *    解释文案等于没写，故这类走 `aria-disabled` + 点击守卫。
- *  - **进行中**（这次分叉还在飞，防双击重复分叉）：`disabled:cursor-wait`——
- *    等待态不能用来表达"你还没准备好前提"。
- *  流式期间属于前者之外的第三种：原因自明，原生 `disabled` 即可。 */
-function ForkButton({
-  unavailable,
-  onFork,
-  className = "",
-}: {
-  unavailable: ForkUnavailable | null;
-  onFork: () => void;
-  className?: string;
-}) {
-  const { t } = useTranslation();
-  const blockedReason =
-    unavailable === "remote"
-      ? t("chat.forkUnavailableRemote")
-      : unavailable === "engine"
-        ? t("chat.forkUnavailableEngine")
-        : unavailable === "image-only"
-          ? t("chat.forkUnavailableImageOnly")
-          : null;
-  return (
-    <button
-      type="button"
-      // 图标刻意不用 GitBranch：状态栏的 git 分支切换器已经占用那个形状，
-      // 两者在同一个应用里不该长得一样（design §4.3.1）。
-      aria-label={t("chat.forkConversation")}
-      title={blockedReason ?? t("chat.forkConversation")}
-      aria-disabled={blockedReason ? true : undefined}
-      disabled={unavailable !== null && !blockedReason}
-      onClick={() => {
-        if (unavailable !== null) return;
-        onFork();
-      }}
-      className={cx(
-        ICON_BTN,
-        "message-fork-btn",
-        unavailable === "busy" ? ICON_BTN_BUSY : ICON_BTN_FROZEN,
-        className,
-      )}
-    >
-      <GitFork className="size-3.5" aria-hidden />
-    </button>
-  );
-}
-
-/** Assistant message actions: 复制常驻（高频、成功反馈靠图标），分叉只在
- *  悬停 / 聚焦时显形（低频、图标本身没有成功反馈，常驻只会给长对话加噪声）。 */
-function MessageActions({
-  text,
-  live,
-  showFork,
-  forkUnavailable,
-  onFork,
-}: {
-  text: string;
-  /** 本轮还在流式：复制与分叉**一起**禁用（规范要求两个按钮同源），避免复制到半句话。 */
-  live: boolean;
-  /** 这一行是回合末尾且能回溯到该轮用户消息；不能时只撤掉分支按钮，复制仍在。 */
-  showFork: boolean;
-  forkUnavailable: ForkUnavailable | null;
-  onFork: () => void;
-}) {
-  return (
-    <div className="flex items-center gap-0.5">
-      <CopyButton text={text} disabled={live} />
-      {showFork && (
-        <ForkButton
-          unavailable={forkUnavailable}
-          onFork={onFork}
-          // 分叉不常驻：悬停这条回复（或键盘 Tab 到它）才显形，与用户气泡的
-          // 复制入口同一形态。视觉噪声归零，占位尺寸不变，显隐不引起布局跳动。
-          className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100 motion-reduce:transition-none"
-        />
-      )}
-    </div>
-  );
-}
-
-/** 用户气泡的复制入口：**hover / 聚焦时出现**，不常驻。
- *
- *  用户气泡上刻意**没有**分叉入口：实际使用中创建分支几乎都是基于助手回复发起的
- *  （「这一轮答得不错，从这儿分个支」），用户气泡常驻一组图标只会让长对话更密。
- *  分叉入口只出现在助手消息下方，且只在该轮最后一个分段、悬停 / 聚焦时显形
- *  （可 Tab 聚焦），见 `MessageActions` 与 `TimelineRowView`。
- *
- *  复制保留：它是气泡上唯一有用的动作，沿用改动前的 hover 形态
- *  （`opacity-0 group-hover:opacity-100 focus-visible:opacity-100`）——
- *  `focus-visible` 一并点亮，键盘用户 Tab 到时才看得见。 */
-function UserCopyActions({ text }: { text: string }) {
-  if (!text.trim()) return null;
-  return (
-    <div className="mt-0.5 flex items-center gap-0.5">
-      <CopyButton
-        text={text}
-        className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 focus-visible:opacity-100"
-      />
-    </div>
-  );
-}
-
 /** The badge above a user bubble: which bot authored the prompt.
  *
  *  The committed message only carries the name, icon and bot id, so the avatar
@@ -329,7 +173,24 @@ function AgentBadge({
 /** User bubble. The agent block sendPrompt appended stays in history (the
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
-function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
+function UserMessageRow({
+  message,
+  workspacePath,
+  ownTurnAnchor,
+  previousTurnAnchor,
+  sessionRemote,
+  forkPending,
+  messageLive,
+}: {
+  message: Message;
+  workspacePath: string;
+  ownTurnAnchor: ForkAnchorTarget | null;
+  previousTurnAnchor: ForkAnchorTarget | null;
+  sessionRemote: boolean;
+  forkPending: boolean;
+  messageLive: boolean;
+}) {
+  const scoped = useScopedSession();
   const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
   const renderedText = useMemo(() => {
     const root = workspacePath;
@@ -374,8 +235,20 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           一致；而分叉锚点用 `message.text` 原文——后端要拿它算 sha256 与转录本比对，
           转录本里含 sendPrompt 追加的 agent 区块。两者**故意不同源，不要"统一"**：
           改成原文复制会让用户把 agent 区块一起复制走，改成 strip 文本做锚点则后端
-          定位不到该轮。用户气泡只有复制（hover 出现），没有分叉入口。 */}
-      <UserCopyActions text={stripped.text} />
+          定位不到该轮。编辑/撤回同样用 `message.text` 原文算锚点，跟分叉一个来源，
+          理由相同。 */}
+      <UserActions
+        text={stripped.text}
+        images={message.images ?? []}
+        ownTurnAnchor={ownTurnAnchor ?? (scoped?.sessionId ? anchorOfUserRow(message, 0) : null)}
+        previousTurnAnchor={previousTurnAnchor}
+        engine={scoped?.engine ?? ""}
+        sessionId={scoped?.sessionId ?? null}
+        workspacePath={scoped?.workspacePath ?? workspacePath}
+        sessionRemote={sessionRemote}
+        forkPending={forkPending}
+        messageLive={messageLive}
+      />
     </div>
   );
 }
@@ -387,6 +260,12 @@ type MessageRowProps = {
   /** 这条消息的分叉锚点（`resolveForkAnchors` 预先算好）。`null` 表示这条消息
    *  回溯不到「该轮的用户消息」——此时不显示分叉入口，而不是猜一个位置。 */
   forkAnchor?: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这条消息自己这一轮的锚点（用户行就是它自己）；不按
+   *  turnFinal 置空。只有 message.role === "user" 时才会用到。 */
+  ownTurnAnchor?: ForkAnchorTarget | null;
+  /** 编辑/撤回用：这条消息所属那一轮**之前**一轮的锚点（Fork 截断点）。
+   *  `null` 表示这是会话第一轮，没有更早一轮可以当分叉点。 */
+  revertAnchor?: ForkAnchorTarget | null;
   /** 本轮还在流式：分叉入口保留占位但禁用。 */
   turnLive?: boolean;
   /** 当前轮首行的 seq；`null` 时只认 `message.live`。 */
@@ -423,6 +302,8 @@ export const MessageRow = memo(function MessageRow({
   workspacePath,
   turnFinal,
   forkAnchor,
+  ownTurnAnchor = null,
+  revertAnchor = null,
   turnLive = false,
   turnStartSeq = null,
   alwaysShowMeta = false,
@@ -475,8 +356,19 @@ export const MessageRow = memo(function MessageRow({
     : null;
   const onFork = () =>
     forkTarget && forkTarget.text.trim() && requestFork(forkTarget.text, forkTarget.seq, forkTarget.tail);
+  if (message.role === "revert_notice") return <RevertNotice />;
   if (message.role === "user") {
-    return <UserMessageRow message={message} workspacePath={workspacePath} />;
+    return (
+      <UserMessageRow
+        message={message}
+        workspacePath={workspacePath}
+        ownTurnAnchor={ownTurnAnchor}
+        previousTurnAnchor={revertAnchor}
+        sessionRemote={sessionRemote}
+        forkPending={forkPending}
+        messageLive={messageLive || turnLive}
+      />
+    );
   }
   return (
     <div className="group flex flex-col text-left">

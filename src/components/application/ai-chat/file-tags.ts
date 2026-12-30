@@ -54,23 +54,18 @@ export const FILE_TAG_CLASS = "composer-file-tag";
  */
 export const COMPOSER_INSERTING_ATTR = "data-composer-inserting";
 
-/** Absolute-path mention: `@/plain/path` or `@"quoted/path with spaces"`. */
-const MENTION_RE = /@(?:"(\/[^"]+)"|(\/[^\s@]+))/g;
+/** Accept native drive paths and the legacy slash-prefixed chips. */
+const MENTION_RE = /@(?:"((?:\/|[A-Za-z]:[\\/])[^"\r\n]*)"|((?:\/|[A-Za-z]:[\\/])[^\s@"]*))/g;
 
-/**
- * Mention token for a path: quoted when it contains whitespace.
- *
- * The mention grammar (MENTION_RE) and `resolveFilePath` speak one canonical
- * form: a `/`-rooted, forward-slash absolute path — Windows `C:\Users\x`
- * becomes `/C:/Users/x` (the MSYS-style prefix `resolveFilePath` strips on
- * the way back to the filesystem). Without the leading `/` the token is not
- * a mention at all: it never renders as a chip and never round-trips through
- * extractText — which is exactly what happened to tree-inserted
- * `@S:\…\path` tokens on Windows.
- */
+export function normalizeWindowsFileMentions(text: string): string {
+  return text.replace(/(^|\s)(@"?)\/([A-Za-z]:[\\/])/g, "$1$2$3");
+}
+
 export function mentionToken(path: string): string {
-  const slashed = path.trim().replace(/\\/g, "/");
-  const mentionPath = slashed.startsWith("/") ? slashed : `/${slashed}`;
+  const slashed = path.trim().replace(/\\/g, "/")
+    .replace(/^\/\/\?\/UNC\//i, "//")
+    .replace(/^(?:\/\/\?\/|\/)(?=[A-Za-z]:\/)/, "");
+  const mentionPath = /^(?:\/|[A-Za-z]:\/)/.test(slashed) ? slashed : `/${slashed}`;
   return /\s/.test(mentionPath) ? `@"${mentionPath}"` : `@${mentionPath}`;
 }
 
@@ -223,13 +218,13 @@ export function setCaretOffset(el: HTMLElement, target: number) {
   }
 }
 
-function chipHtml(path: string): string {
+function chipHtml(path: string, mention: string): string {
   const name = baseName(path);
   // Same heuristic as desktop-cc-gui: an extension-less name is a folder.
   const isDir = !name.includes(".");
   const icon = getFileTreeIconSvg(name, isDir);
   const escapedPath = escapeHtmlText(path);
-  const escapedMention = escapeHtmlText(mentionToken(path));
+  const escapedMention = escapeHtmlText(mention);
   return (
     `<span class="${FILE_TAG_CLASS}" contenteditable="false" data-file-path="${escapedPath}" data-mention="${escapedMention}" title="${escapedPath}">` +
     `<span class="${FILE_TAG_CLASS}-icon">${icon}</span>` +
@@ -248,7 +243,7 @@ export function htmlFromText(text: string): string {
   while ((match = MENTION_RE.exec(text)) !== null) {
     const before = text.slice(lastIndex, match.index);
     parts.push(escapeHtmlText(before).replace(/\n/g, "<br>"));
-    parts.push(chipHtml(match[1] ?? match[2]));
+    parts.push(chipHtml(match[1] ?? match[2], match[0]));
     lastIndex = match.index + match[0].length;
   }
   parts.push(escapeHtmlText(text.slice(lastIndex)).replace(/\n/g, "<br>"));

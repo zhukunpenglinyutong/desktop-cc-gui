@@ -166,6 +166,10 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     history::reader::rename_session,
     // 会话分叉：解析分叉点、分配新 id，并**当场**写出继承过来的前缀转录本、登记 `sessions` 行（点击即落盘，不分两次做）
     engine::fork::fork_session,
+            engine::fork::preview_rewind_fork,
+            engine::snapshot::preview_turn_files,
+            engine::snapshot::restore_turn_files,
+            history::reader::session_reference::resolve_session_reference,
     history::reader::remember_session_model,
     history::reader::remember_session_effort,
     history::reader::remember_session_provider,

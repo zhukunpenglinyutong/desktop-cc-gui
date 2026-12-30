@@ -27,7 +27,7 @@ fn fs_sandbox_rejects_escape() {
 #[test]
 fn unknown_agent_request_returns_method_not_found() {
     let root = std::env::temp_dir();
-    let response = answer_agent_request(&root, &json!(3), "totally/unknown", &json!({}));
+        let response = answer_agent_request(&root, &json!(3), "totally/unknown", &json!({}), "");
     assert_eq!(response["error"]["code"], json!(JSONRPC_METHOD_NOT_FOUND));
 }
 
@@ -37,9 +37,9 @@ fn writes_nested_files_and_preserves_the_content_verbatim() {
     std::fs::create_dir(&root).unwrap();
     let content = "你好👋\nsecond line\n";
     let request = json!({"path":"nested/file.txt","content":content});
-    handle_fs_write(&root, &request).unwrap();
+    handle_fs_write(&root, &request, "").unwrap();
     assert_eq!(handle_fs_read(&root, &request).unwrap()["content"], content);
-    assert!(handle_fs_write(&root, &json!({"path":"nested/file.txt"})).is_err());
+    assert!(handle_fs_write(&root, &json!({"path":"nested/file.txt"}), "").is_err());
     assert_eq!(
         std::fs::read_to_string(root.join("nested/file.txt")).unwrap(),
         content

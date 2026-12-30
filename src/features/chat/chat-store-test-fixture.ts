@@ -11,6 +11,11 @@ vi.mock("@/lib/ipc", () => ({
     ...conversationIpc(),
     answerQuestion: vi.fn(async () => {}),
     grantRoot: vi.fn(async () => {}),
+    previewRewindFork: vi.fn(async () => {}),
+    previewTurnFiles: vi.fn(async () => ({
+      available: true, incomplete: false, otherRunning: false, files: [".env"], conflicts: [],
+    })),
+    restoreTurnFiles: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     resolveEnabledBuiltInAgent: vi.fn(),
     closeIdleCodeBuddy: vi.fn(async () => {}),
     rememberSessionProvider: vi.fn(async () => {}),
@@ -45,6 +50,7 @@ export function resetStore() {
   resetPluginBusForTests();
   vi.mocked(ipc.sendMessage).mockClear();
   vi.mocked(ipc.interruptSession).mockClear();
+  vi.mocked(ipc.interruptSession).mockResolvedValue(true);
   vi.mocked(ipc.archiveSession).mockClear();
   vi.mocked(ipc.deleteSession).mockClear();
   vi.mocked(ipc.listArchivedSessions).mockResolvedValue([]);
@@ -66,6 +72,10 @@ export function resetStore() {
     forkingByKey: {},
     unseen: {},
     drafts: {},
+    parkedPendingChats: {},
+    pendingRevert: null,
+    revertPreview: null,
+    composerAttachments: {},
     restoredSessionKeys: {},
     createdSessionKeys: {},
     sessionContributions: {},

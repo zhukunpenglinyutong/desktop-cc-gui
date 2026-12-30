@@ -9,13 +9,14 @@ import {
   type QueuedMessage,
   type QueueMoveDirection,
 } from "../store";
-import type { SessionState } from "../store/stream";
+import { patchSession, type SessionState } from "../store/stream";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
 import { useTimelineVisible } from "./timeline-visibility";
 import { ConversationFooter } from "./ConversationFooter";
 import { useComposerActions } from "./use-composer-actions";
+import { ErrorBanner } from "./ErrorBanner";
 import { SessionErrorBanner } from "./SessionErrorBanner";
 import type { ChannelOption } from "@/components/application/ai-chat/engine-model-panel";
 import { useBranchSwitcher } from "./use-branch-switcher";
@@ -493,6 +494,16 @@ export const ChatConversation = memo(function ChatConversation({
     key, session, actions, branch, attachments, composer, menus, codexChannels,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   } = useConversation(active, engines, composerInputRef);
+  const adjustedImages = useChatStore((s) => s.bySession[key]?.adjustedImages);
+  // 把排队里的一条消息编辑回输入框：图片/文本都原样搬回去，再把那一条
+  // 从队列摘掉——用户在输入框里改完照常发送即可，不需要新开一条路径。
+  const editQueued = useChatStore((s) => s.editQueued);
+  const handleEditQueued = useCallback(
+    (id: string) => {
+      if (editQueued(id, key)) composerInputRef.current?.focus();
+    },
+    [editQueued, key, composerInputRef],
+  );
   const { streaming, sessionError, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
   const { images, pasteImages } = attachments;
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } = menus;
@@ -525,6 +536,14 @@ export const ChatConversation = memo(function ChatConversation({
         />
       </SendFollowContext.Provider>
 
+      {Boolean(adjustedImages) && (
+        <ErrorBanner
+          tone="warning"
+          className="mx-4 mb-2"
+          message={t("chat.rewindImagesAdjusted", { count: adjustedImages })}
+          onDismiss={() => patchSession(useChatStore.setState, key, { adjustedImages: undefined })}
+        />
+      )}
       <ConversationFooter
         active={active}
         workspaces={workspaces}
@@ -532,6 +551,7 @@ export const ChatConversation = memo(function ChatConversation({
         onRemoveQueued={actions.handleRemoveQueued}
         onMoveQueued={actions.handleMoveQueued}
         onSendQueuedNow={actions.handleSendQueuedNow}
+        onEditQueued={handleEditQueued}
         onClearQueued={actions.handleClearQueue}
         imageError={attachments.imageError}
         branchError={branch.branchError}

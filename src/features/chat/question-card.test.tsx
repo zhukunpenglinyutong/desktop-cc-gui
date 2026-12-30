@@ -23,7 +23,7 @@ import { SessionScope } from "./split/session-scope";
 import { useChatStore } from "./store";
 import { handleEngineEvents } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
-import { EMPTY_SESSION, runRouting } from "./store/stream";
+import { EMPTY_SESSION, runRouting, settledRuns } from "./store/stream";
 import { ASK_OTHER_OPTION, askLoops } from "./store/ask-loop";
 
 const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -68,6 +68,9 @@ describe("QuestionCard free-form Other", () => {
   beforeEach(() => {
     localStorage.clear();
     vi.clearAllMocks();
+    // The fixture reuses run-1 even after a confirmed Stop has retired it.
+    runRouting.clear();
+    settledRuns.clear();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);

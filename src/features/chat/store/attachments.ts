@@ -112,7 +112,7 @@ export function mergeAttachments(to: ComposerAttachments, from: ComposerAttachme
  *  order the store applied it. */
 export type ComposerAttachmentMove =
   | { from: string; to: string; seq: number }
-  | { removed: ReadonlySet<string>; workspace?: string; seq: number };
+  | { removed: ReadonlySet<string>; workspace?: string; draftOnly?: boolean; seq: number };
 
 /**
  * Recent key changes, kept for uploads still in flight. A paste or import
@@ -191,6 +191,17 @@ export function moveComposerState(
   };
 }
 
+/** An engine switch replaces an empty destination. Retire its outstanding
+ * pickers before forwarding source uploads, including on a round trip. */
+export function retargetComposerState(
+  s: ComposerAttachmentState,
+  fromKey: string,
+  toKey: string,
+): ComposerAttachmentState {
+  if (fromKey === toKey) return s;
+  return moveComposerState(dropComposerState(s, [toKey]), fromKey, toKey);
+}
+
 /** Drop attachments for keys whose sessions are gone (delete / archive /
  *  removed workspace). Keys not present keep their reference. */
 export function withoutComposerAttachments(
@@ -213,6 +224,7 @@ export function dropComposerState(
   s: ComposerAttachmentState,
   keys: Iterable<string>,
   workspace?: string,
+  options?: { draftOnly: true },
 ): ComposerAttachmentState {
   const removed = new Set(keys);
   const base = s.composerAttachmentMoves;
@@ -220,7 +232,7 @@ export function dropComposerState(
   return {
     composerAttachments: withoutComposerAttachments(s.composerAttachments, removed),
     composerAttachmentMoves: removed.size || workspace !== undefined
-      ? { seq, log: [...base.log, { removed, workspace, seq }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
+      ? { seq, log: [...base.log, { removed, workspace, seq, ...options }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
       : base,
   };
 }

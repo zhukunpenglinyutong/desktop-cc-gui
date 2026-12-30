@@ -1,6 +1,10 @@
+import { dropComposerState, EMPTY_ATTACHMENTS } from "./attachments";
+import { watchTab } from "./ownership";
+import { watchSelectedBot } from "@/features/bots/selected-bot";
+import { patchSession } from "./stream";
 import { newId } from "@/lib/id";
 import { sessionKey, type ActiveSession } from "./persistence";
-import { EMPTY_SESSION, type QueuedMessage } from "./stream";
+import { EMPTY_SESSION } from "./stream";
 import { composerSourceChanged, historyRoute } from "./session-utils";
 import i18n from "@/lib/i18n";
 import type { ChatStore } from "./types";
@@ -29,6 +33,7 @@ export function resolveKey(key: string | undefined, active: ActiveSession | null
 function queueTab({ get, set }: MessagingDeps, key: string) {
   const s = get();
   const tab = s.openTabs.find(t => sessionKey(t.engine, t.sessionId, t.workspacePath) === key);
+  if (s.archivedSessionKeys[key]) return;
   if (tab && composerSourceChanged(s, tab)) {
     set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
     return;
@@ -36,24 +41,156 @@ function queueTab({ get, set }: MessagingDeps, key: string) {
   return tab;
 }
 
-export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
-  return function drainQueue(key: string, selected?: QueuedMessage, index = 0) {
-    const session = deps.get().bySession[key];
-    if (!session || session.streaming) return false;
-    const item = session.queue[index];
-    // A removal or reorder during Stop must never turn a click into a different send.
-    if (!item || (selected && item !== selected)) return false;
+export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt, interruptByKey: (key: string) => Promise<void>) {
+  const { get, set, subscribe } = deps;
+  // Observe only keys with outstanding preparations. A head can be replaced
+  // by a store update outside the queue actions, or leave and return during
+  // the same Stop/preset await. Tail mutations preserve the head reference.
+  type QueuePreparation = {
+    generation: number;
+    users: number;
+    unsubscribe: () => void;
+    drain?: symbol;
+    waiting?: PromiseWithResolvers<void>;
+  };
+  const preparations = new Map<string, QueuePreparation>();
+  function trackQueue(key: string) {
+    const existing = preparations.get(key);
+    if (existing) {
+      existing.users++;
+      return existing;
+    }
+    let head = get().bySession[key]?.queue[0];
+    const entry: QueuePreparation = {
+      generation: 0,
+      users: 1,
+      unsubscribe: subscribe(() => {
+        const next = get().bySession[key]?.queue[0];
+        if (next !== head) {
+          head = next;
+          entry.generation++;
+          entry.waiting?.resolve();
+        }
+      }),
+    };
+    preparations.set(key, entry);
+    return entry;
+  }
+
+  function invalidateQueuePreparation(key: string) {
+    const entry = preparations.get(key);
+    if (!entry) return;
+    preparations.delete(key);
+    entry.generation++;
+    entry.unsubscribe();
+    entry.waiting?.resolve();
+  }
+
+  /** Automatic drains only run when idle. Explicit requests keep their own
+   * ownership across Stop and any earlier drain still resolving its preset. */
+  async function drainQueue(key: string, expectedId?: string): Promise<boolean> {
+    const s = get();
+    const session = s.bySession[key];
+    const head = session?.queue[0];
+    if (!head || session.loading || s.forkingByKey[key]) return false;
+    if (expectedId === undefined) {
+      if (session.streaming || s.streamingByKey[key] || session.interrupted || session.deliveryUncertain ||
+          preparations.get(key)?.drain) return false;
+    } else if (head.id !== expectedId) return false;
     const tab = queueTab(deps, key);
     if (!tab) return false;
-    // beginTurn removes this item only once it accepts the optimistic row.
-    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item);
-  };
+    const entry = trackQueue(key);
+    if (expectedId !== undefined) {
+      // A repeat click on the same object supersedes its earlier request too.
+      entry.generation++;
+      entry.waiting?.resolve();
+    }
+    const { generation } = entry;
+    const owner = watchTab(key);
+    const bot = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+    const isCurrent = () => {
+      const state = get();
+      const current = state.bySession[key];
+      return entry.generation === generation && owner.isCurrent() && bot.isCurrent()
+        && current?.queue[0] === head && !current.loading && !current.streaming
+        && !state.streamingByKey[key] && !state.forkingByKey[key]
+        && queueTab(deps, key)?.workspacePath === tab.workspacePath;
+    };
+    const lock = Symbol();
+    const unlock = () => {
+      if (entry.drain === lock) {
+        entry.drain = undefined;
+        entry.waiting?.resolve();
+      }
+    };
+    try {
+      if (session.streaming || s.streamingByKey[key]) {
+        try {
+          await interruptByKey(key);
+        } catch (error) {
+          // The stop action has already surfaced the retryable failure.
+          if (error instanceof Error && error.message === "run_stop_failed") return false;
+          throw error;
+        }
+        if (!isCurrent()) return false;
+      }
+      if (entry.drain) {
+        // Keep at most the latest explicit click behind a slow preset.
+        entry.waiting?.resolve();
+        const waiting = Promise.withResolvers<void>();
+        entry.waiting = waiting;
+        await waiting.promise;
+        if (entry.waiting !== waiting) return false;
+        entry.waiting = undefined;
+      }
+      if (entry.drain || !isCurrent()) return false;
+      entry.drain = lock;
+      return await sendPrompt(tab, head.text, head.images, {
+        computerUse: head.computerUse,
+        isCurrent,
+        onAccepted: () => {
+          // An early terminal event may drain the next item before IPC returns.
+          unlock();
+          const queue = get().bySession[key]?.queue;
+          if (queue?.[0] === head) patchSession(set, key, { queue: queue.slice(1) });
+        },
+      }, head);
+    } finally {
+      unlock();
+      bot.release();
+      owner.release();
+      if (--entry.users === 0 && preparations.get(key) === entry) invalidateQueuePreparation(key);
+    }
+  }
+  return { drainQueue, invalidateQueuePreparation };
 }
 
 function createQueueEdits({ get, set }: MessagingDeps): Pick<
-  ChatStore, "removeQueued" | "moveQueued" | "clearQueue"
+  ChatStore, "editQueued" | "removeQueued" | "moveQueued" | "clearQueue"
 > {
   return {
+    editQueued: (id, key) => {
+      const state = get();
+      const session = state.bySession[key];
+      const item = session?.queue.find((row) => row.id === id);
+      if (!item) return false;
+      if (state.drafts[key] || state.composerAttachments[key]?.images.length) {
+        state.setSessionError(key, i18n.t("chat.queuedEditDraftBusy"));
+        return false;
+      }
+      // Replace the draft and retire its pending uploads in one transition.
+      const { composerAttachments, composerAttachmentMoves } = dropComposerState(state, [key], undefined, { draftOnly: true });
+      set({
+        bySession: { ...state.bySession, [key]: { ...session, queue: session.queue.filter((row) => row !== item) } },
+        drafts: { ...state.drafts, [key]: item.computerUse ? "/ccgui-cua " + item.text : item.text },
+        composerAttachmentMoves,
+        composerAttachments: item.images.length
+          ? { ...composerAttachments, [key]: { ...EMPTY_ATTACHMENTS, images: item.images } }
+          : composerAttachments,
+      });
+      return true;
+    },
+
     removeQueued: (id, key) => {
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return;
@@ -114,9 +251,8 @@ function createQueueEdits({ get, set }: MessagingDeps): Pick<
 
 export function createQueueActions(
   deps: MessagingDeps,
-  drainQueue: ReturnType<typeof createDrainQueue>,
-  interruptByKey: (key: string) => Promise<void>,
-): Pick<ChatStore, "queueMessage" | "removeQueued" | "moveQueued" | "clearQueue" | "sendQueuedNow"> {
+  drainQueue: ReturnType<typeof createDrainQueue>["drainQueue"],
+): Pick<ChatStore, "queueMessage" | "editQueued" | "removeQueued" | "moveQueued" | "clearQueue" | "sendQueuedNow"> {
   const { get, set } = deps;
   return {
     queueMessage: (text, images, options, target) => {
@@ -155,17 +291,27 @@ export function createQueueActions(
 
     ...createQueueEdits(deps),
 
-    /** Stop the running turn before sending the chosen item. Leave its
-     * original position intact if either the stop or send is refused. */
+    /** Promote synchronously. Stop and preset resolution must both
+     * succeed before the promoted object can leave the queue. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return false;
       const session = get().bySession[targetKey];
-      if (!session) return false;
-      const index = session.queue.findIndex(entry => entry.id === id);
-      if (index < 0 || !queueTab(deps, targetKey)) return false;
-      if (session.streaming) await interruptByKey(targetKey);
-      return drainQueue(targetKey, session.queue[index], index);
+      if (!session || session.loading || get().forkingByKey[targetKey]) return false;
+      const item = session.queue.find((entry) => entry.id === id);
+      const tab = queueTab(deps, targetKey);
+      if (!item || !tab) return false;
+      // Capture the generation after promoting the chosen item, before Stop.
+      const promoted = [item, ...session.queue.filter(entry => entry !== item)];
+      patchSession(set, targetKey, { queue: promoted });
+      const sent = await drainQueue(targetKey, id);
+      // A different transcript cannot authorize reordering this queue.
+      // Never roll back a later click or an intervening user edit.
+      const latest = get();
+      if (!sent && latest.bySession[targetKey]?.queue === promoted && composerSourceChanged(latest, tab)) {
+        patchSession(set, targetKey, { queue: session.queue });
+      }
+      return sent;
     },
   };
 }

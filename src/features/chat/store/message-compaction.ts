@@ -1,4 +1,4 @@
-import { sessionKey, type ActiveSession } from "./persistence";
+import { sessionKey } from "./persistence";
 import { patchSession } from "./stream";
 import { mergeUsage, parseUsage } from "../usage";
 import type { ChatStore } from "./types";
@@ -9,46 +9,20 @@ import { resolveKey } from "./message-queue-actions";
 function watchCompaction(
   { get, subscribe }: MessagingDeps,
   targetKey: string,
-  targetTab: ActiveSession,
 ) {
-  // Track the compaction turn completion so callers (and UI) can await it.
-  let cleanup: (() => void) | undefined;
-  const completionPromise = new Promise<void>((resolve) => {
-    let started = false;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const unsub = subscribe(() => {
-      const currentStreaming = get().streamingByKey;
-      const isStreaming = Boolean(
-        currentStreaming[targetKey] ||
-          (targetTab.sessionId &&
-            currentStreaming[
-              sessionKey(
-                targetTab.engine,
-                targetTab.sessionId,
-                targetTab.workspacePath,
-              )
-            ]),
-      );
-      if (isStreaming) {
-        started = true;
-      } else if (started) {
-        done();
-      }
-    });
-
-    const done = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      unsub();
-      resolve();
-    };
-
-    timeoutId = setTimeout(done, 120_000);
-    cleanup = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      unsub();
-    };
+  const completion = Promise.withResolvers<void>();
+  let started = false;
+  const unsubscribe = subscribe(() => {
+    if (get().streamingByKey[targetKey]) started = true;
+    else if (started) done();
   });
-  return { completionPromise, cancel: () => cleanup?.() };
+  const timeout = setTimeout(done, 120_000);
+  function done() {
+    clearTimeout(timeout);
+    unsubscribe();
+    completion.resolve();
+  }
+  return { completionPromise: completion.promise, cancel: done };
 }
 
 export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt): ChatStore["compactContext"] {
@@ -82,7 +56,7 @@ export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt
       }
     };
 
-    const { completionPromise, cancel } = watchCompaction(deps, targetKey, targetTab);
+    const { completionPromise, cancel } = watchCompaction(deps, targetKey);
     try {
       if (!await sendPrompt(targetTab, "/compact", [], { nativeCompact: true })) {
         cancel();
@@ -96,6 +70,11 @@ export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt
     }
 
     await completionPromise;
+    // Stop already settled the turn and requested a usage refresh.
+    if (get().bySession[targetKey]?.interrupted) {
+      clearOwnMarker();
+      return;
+    }
     // After compaction turn finishes, wait briefly for engine to persist session file,
     // then refresh session usage snapshot.
     await new Promise((r) => setTimeout(r, 400));

@@ -4,7 +4,7 @@ import { commandRegistry } from "@ccgui/plugin-sdk";
 import { keywords } from "@/features/commands/builtins";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { ipc } from "@/lib/ipc";
-import { useChatStore } from "./store";
+import { interruptFromUi } from "./store";
 
 /** Mount-time store init, the focus-driven session rescan, and git status
  * tracking the active workspace. */
@@ -59,7 +59,7 @@ export function useChatShortcutHandlers(
   useEffect(
     () =>
       registerShortcutHandler("interrupt", () => {
-        void useChatStore.getState().interrupt();
+        void interruptFromUi();
       }),
     [],
   );

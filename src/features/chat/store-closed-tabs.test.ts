@@ -1,4 +1,5 @@
 import { WS, resetStore } from "./chat-store-test-fixture";
+import { clearSelectedBot, freezeSelectedBotBlock, getSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type PlanReview, type SessionPage } from "@/lib/ipc";
 import { useChatStore } from "./store";
@@ -19,6 +20,130 @@ describe("closing a CodeBuddy tab", () => {
     expect(ipc.closeIdleCodeBuddy).toHaveBeenCalledExactlyOnceWith("closing");
     expect(ipc.interruptSession).not.toHaveBeenCalled();
     expect(useChatStore.getState().openTabs).toEqual([remaining]);
+  });
+});
+
+describe("assistant selection during send preparation", () => {
+  const tab = { engine: "omp", sessionId: "preset-thread", workspacePath: WS };
+  const key = sessionKey(tab.engine, tab.sessionId, WS);
+  const assistant = (id: string) => ({ id, name: id, source: "builtIn" as const, avatar: { type: "emoji" as const, value: "🤖" } });
+
+  beforeEach(() => {
+    resetStore();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReset();
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+  });
+
+  it.each(["resolve", "reject", "reselect A"])("does not accept a send after assistant A changes to B (%s)", async (outcome) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const accepted = vi.fn();
+    const sending = useChatStore.getState().send("prepared for A", [], { onAccepted: accepted });
+    selectSelectedBot(WS, tab.sessionId, assistant("B"));
+    if (outcome === "reselect A") selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    freezeSelectedBotBlock(WS, tab.sessionId, "current selection instructions");
+    const current = getSelectedBot(WS, tab.sessionId);
+    try {
+      if (outcome === "reject") pending.reject(new Error("preset disabled"));
+      else pending.resolve({ id: "A", name: "A", icon: null, prompt: "outdated A instructions", promptHash: "a" });
+      await sending;
+      expect(getSelectedBot(WS, tab.sessionId)).toBe(current);
+      expect(current).toMatchObject({ id: outcome === "reselect A" ? "A" : "B", block: "current selection instructions" });
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(accepted).not.toHaveBeenCalled();
+      expect(useChatStore.getState().bySession[key]).toMatchObject({ messages: [], streaming: false, error: null });
+    } finally { clearSelectedBot(WS, tab.sessionId); }
+  });
+
+  it.each(["reopen", "replace"])("cancels a direct store send on draft %s during preset resolution", async (change) => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const chat = useChatStore.getState();
+    chat.setDraft(key, "original");
+    const accepted = vi.fn();
+    const sending = chat.send("original", ["original.png"], { onAccepted: accepted });
+    try {
+      if (change === "reopen") {
+        chat.closeTab(tab.engine, tab.sessionId, WS);
+        chat.focusTab(tab.engine, tab.sessionId, WS);
+      } else {
+        chat.setDraft(key, "new");
+        chat.setDraft(key, "original");
+      }
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "old instructions", promptHash: "a" });
+      expect(await sending).toBe(false);
+      expect(accepted).not.toHaveBeenCalled();
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(getSelectedBot(WS, tab.sessionId)?.block).toBeUndefined();
+    } finally {
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
+  it("keeps the existing bare-send fallback when the unchanged preset is unavailable", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const sending = useChatStore.getState().send("bare prompt", []);
+    try {
+      pending.reject(new Error("preset disabled"));
+      await sending;
+      expect(getSelectedBot(WS, tab.sessionId)).toBeNull();
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: tab.sessionId, prompt: "bare prompt" }));
+      expect(useChatStore.getState().bySession[key].error).toBeTruthy();
+    } finally { clearSelectedBot(WS, tab.sessionId); }
+  });
+
+  it("honors send-now for the second queued item while the first preset is resolving", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const first = { id: "first", text: "first queued", images: [], queuedAt: 1 };
+    const second = { id: "second", text: "second queued", images: [], queuedAt: 2 };
+    useChatStore.setState({ bySession: { [key]: { ...EMPTY_SESSION, queue: [first, second] } } });
+
+    try {
+      const sendingFirst = useChatStore.getState().sendQueuedNow(first.id, key);
+      await vi.waitFor(() => expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledTimes(1));
+      const sendingSecond = useChatStore.getState().sendQueuedNow(second.id, key);
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+      expect(await sendingFirst).toBe(false);
+      expect(await sendingSecond).toBe(true);
+
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: expect.stringContaining("second queued") }));
+      expect(useChatStore.getState().bySession[key].queue.map(({ id }) => id)).toEqual([first.id]);
+    } finally {
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+      clearSelectedBot(WS, tab.sessionId);
+    }
+  });
+
+  it("finishes an unchanged selection on its original thread after switching tabs", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(pending.promise);
+    selectSelectedBot(WS, tab.sessionId, assistant("A"));
+    const sending = useChatStore.getState().send("send on original thread", []);
+    const other = { ...tab, sessionId: "other-preset-thread" };
+    selectSelectedBot(WS, other.sessionId, assistant("B"));
+    freezeSelectedBotBlock(WS, other.sessionId, "B instructions");
+    const selectedB = getSelectedBot(WS, other.sessionId);
+    useChatStore.setState({ active: other, openTabs: [tab, other] });
+    try {
+      pending.resolve({ id: "A", name: "A", icon: null, prompt: "A instructions", promptHash: "a" });
+      await sending;
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: tab.sessionId, prompt: expect.stringContaining("A instructions") }));
+      expect(getSelectedBot(WS, tab.sessionId)?.block).toContain("A instructions");
+      expect(getSelectedBot(WS, other.sessionId)).toBe(selectedB);
+      expect(selectedB).toMatchObject({ id: "B", block: "B instructions" });
+      expect(useChatStore.getState().active).toBe(other);
+      expect(useChatStore.getState().bySession[key].messages[0].text).toContain("A instructions");
+    } finally {
+      clearSelectedBot(WS, tab.sessionId);
+      clearSelectedBot(WS, other.sessionId);
+    }
   });
 });
 
@@ -273,4 +398,5 @@ describe("closed history budget after asynchronous updates", () => {
       settledRuns.delete(id);
     },
   );
+
 });

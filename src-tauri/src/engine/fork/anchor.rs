@@ -37,6 +37,155 @@ pub struct ForkAnchor {
     /// 更新的那一条，分支随之多带几轮。这是已知限制，不在这里猜测性地兜底。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail_occurrence: Option<u32>,
+    /// Content revision verified by rewind preview; confirmation must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    /// Editing must also verify the excluded message, not just its predecessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_before: Option<RewindTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewindTarget {
+    pub user_text_sha256: String,
+    pub transcript_timestamp: Option<String>,
+    #[serde(default)]
+    pub transcript_seq: Option<i64>,
+    #[serde(default)]
+    pub tail_occurrence: Option<u32>,
+}
+
+pub(super) fn verify_rewind_boundary(
+    engine: &str,
+    path: &Path,
+    anchor: &ForkAnchor,
+    keep: usize,
+    parsed: &[crate::history::Message],
+    accepted: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let Some(target) = &anchor.rewind_before else {
+        return Ok(());
+    };
+    let users: Vec<_> = parsed.iter().filter(|row| row.role == "user").collect();
+    // `tail_occurrence` counts every same-text user turn from the end of the
+    // full transcript. Filtering by timestamp first and indexing that subset
+    // would apply the offset to the wrong row whenever same-text turns exist
+    // outside the timestamp match (or drift in after the UI last refreshed).
+    let same_text: Vec<_> = users
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            text_sha256_hex(&row.text).eq_ignore_ascii_case(&target.user_text_sha256)
+        })
+        .map(|(index, row)| (index, *row))
+        .collect();
+    let resolve_tail = |tail: Option<u32>| -> Result<usize, String> {
+        let tail = tail.ok_or_else(|| {
+            "rewind_source_changed: selected message is ambiguous; refresh history".to_string()
+        })?;
+        (tail as usize)
+            .checked_add(1)
+            .and_then(|offset| same_text.len().checked_sub(offset))
+            .and_then(|offset| same_text.get(offset))
+            .map(|(index, _)| *index)
+            .ok_or_else(|| {
+                "rewind_source_changed: selected message boundary changed; refresh history"
+                    .to_string()
+            })
+    };
+    let target_index = if let Some(ts) = &target.transcript_timestamp {
+        let timestamp_hits: Vec<usize> = same_text
+            .iter()
+            .filter(|(_, row)| row.ts.as_ref() == Some(ts))
+            .map(|(index, _)| *index)
+            .collect();
+        match timestamp_hits.as_slice() {
+            [only] => *only,
+            [] => {
+                return Err(
+                    "rewind_source_changed: selected message is ambiguous; refresh history".into(),
+                );
+            }
+            _ => {
+                // Timestamps collide; tail still indexes the full same-text
+                // list, then must land inside the timestamp subset.
+                let index = resolve_tail(target.tail_occurrence)?;
+                // Appending another identical prompt with the same timestamp
+                // shifts both tail offsets together. Only native history
+                // rows carry a transcript sequence that can check that drift.
+                if !timestamp_hits.contains(&index) || target.transcript_seq != Some(users[index].seq) {
+                    return Err(
+                        "rewind_source_changed: selected message is ambiguous; refresh history"
+                            .into(),
+                    );
+                }
+                index
+            }
+        }
+    } else {
+        match same_text.as_slice() {
+            [only] => only.0,
+            // A live local-send row carries no transcript timestamp. Editing a
+            // duplicate then cannot distinguish "the tail the UI knew" from an
+            // externally appended duplicate: refresh instead of guessing.
+            _ => {
+                return Err(
+                    "rewind_source_changed: selected message is ambiguous; refresh history".into(),
+                );
+            }
+        }
+    };
+    // The anchor itself must also be resolvable; an out-of-range tail or an
+    // un-disambiguated duplicate means UI and native transcript have drifted.
+    let anchor_matches = parsed
+        .iter()
+        .filter(|row| {
+            row.role == "user"
+                && text_sha256_hex(&row.text).eq_ignore_ascii_case(&anchor.user_text_sha256)
+        })
+        .count();
+    if anchor_matches == 0 {
+        return Err(
+            "rewind_source_changed: selected message boundary changed; refresh history".into(),
+        );
+    }
+    if anchor_matches > 1 {
+        match anchor.tail_occurrence {
+            Some(tail) => {
+                let valid_tail = (tail as usize)
+                    .checked_add(1)
+                    .is_some_and(|offset| anchor_matches.checked_sub(offset).is_some());
+                if !valid_tail {
+                    return Err(
+                        "rewind_source_changed: selected message boundary changed; refresh history"
+                            .into(),
+                    );
+                }
+            }
+            None if anchor.seq_hint.is_none() => {
+                return Err(
+                    "rewind_source_changed: selected message is ambiguous; refresh history".into(),
+                );
+            }
+            None => {}
+        }
+    }
+    if anchor_turn(parsed, anchor).and_then(|index| index.checked_add(1)) != Some(target_index) {
+        return Err("rewind_source_changed: selected message boundary changed; refresh history".into());
+    }
+    let reader = crate::history::open_line_reader(engine, path)?;
+    let lines = crate::history::user_row_lines(engine, reader, accepted);
+    let target_line = lines
+        .get(target_index)
+        .copied()
+        .ok_or("rewind_native_unavailable")?;
+    if keep > target_line {
+        // Codex/dsh may put multiple visible user messages in one native turn.
+        // Its completed-turn cut would retain the message being edited.
+        return Err("rewind_native_unavailable".into());
+    }
+    Ok(())
 }
 
 
@@ -365,6 +514,8 @@ mod codex_cut_tests {
             user_text_sha256: text_sha256_hex(anchor_text),
             seq_hint: None,
             tail_occurrence: None,
+            rewind_before: None,
+            source_revision: None,
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed, &HashSet::new())
             .expect("应能定位到锚点轮");
@@ -413,6 +564,8 @@ mod codex_cut_tests {
             user_text_sha256: text_sha256_hex("Q1"),
             seq_hint: None,
             tail_occurrence: None,
+            source_revision: None,
+            rewind_before: None,
         };
         let keep = fork_keep_count_codex(&source, &anchor, &parsed.messages, &HashSet::new()).unwrap();
         assert_eq!(keep, 4);
@@ -449,6 +602,149 @@ mod codex_cut_tests {
         let lines = [META, START, &q1, ABORT, START, &q2, &a2, DONE];
         let branch = branch_messages(&lines, "Q1");
         assert_eq!(branch, ["user:Q1"]);
+    }
+
+    fn parse_codex_lines(
+        lines: &[&str],
+        label: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, Vec<crate::history::Message>) {
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-rewind-boundary-{label}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("rollout.jsonl");
+        std::fs::write(&source, lines.join("\n") + "\n").unwrap();
+        let parsed = crate::history::parse_session_file("codex", &source, &HashSet::new())
+            .unwrap()
+            .messages;
+        (dir, source, parsed)
+    }
+
+    #[test]
+    fn rewind_boundary_rejects_third_continue_when_ui_knew_two() {
+        let user_continue = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}}"#;
+        let assistant = msg("assistant", "output_text", "ok");
+        let lines = [
+            META,
+            START,
+            user_continue,
+            &assistant,
+            DONE,
+            START,
+            user_continue,
+            &assistant,
+            DONE,
+            START,
+            user_continue,
+            &assistant,
+            DONE,
+        ];
+        let (dir, source, parsed) = parse_codex_lines(&lines, "duplicate-continue");
+        // The UI only knew about two "continue" turns. The second was an
+        // optimistic local-send row, which carries no transcript timestamp;
+        // meanwhile a third "continue" was appended to the native transcript.
+        // The old resolver applied the stale tail offsets to the 3-row list and
+        // accepted the shifted boundary, keeping two turns instead of one.
+        let anchor = ForkAnchor {
+            user_text_sha256: text_sha256_hex("continue"),
+            seq_hint: Some(1),
+            tail_occurrence: Some(1),
+            source_revision: None,
+            rewind_before: Some(RewindTarget {
+                user_text_sha256: text_sha256_hex("continue"),
+                transcript_timestamp: None,
+                transcript_seq: None,
+                tail_occurrence: Some(0),
+            }),
+        };
+        let err = verify_rewind_boundary("codex", &source, &anchor, 0, &parsed, &HashSet::new())
+            .unwrap_err();
+        assert!(err.starts_with("rewind_source_changed"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_boundary_resolves_timestamp_collision_from_full_tail_occurrence() {
+        let t1 = "2026-12-19T00:01:00Z";
+        let t2 = "2026-12-19T00:05:00Z";
+        let continue_at = |ts: &str| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"continue"}}]}}}}"#
+            )
+        };
+        let first = continue_at(t1);
+        let second = continue_at(t1);
+        let third = continue_at(t2);
+        let assistant = msg("assistant", "output_text", "ok");
+        let lines = [
+            META, START, &first, &assistant, DONE, START, &second, &assistant, DONE, START,
+            &third, &assistant, DONE,
+        ];
+        let (dir, source, parsed) = parse_codex_lines(&lines, "timestamp-collision");
+        // Three "continue" turns, first two sharing a timestamp. The UI points
+        // at the second (tail=1 out of three); tail must be indexed against all
+        // same-text rows, then confirmed to lie inside the timestamp subset.
+        let anchor = ForkAnchor {
+            user_text_sha256: text_sha256_hex("continue"),
+            seq_hint: None,
+            tail_occurrence: Some(2),
+            source_revision: None,
+            rewind_before: Some(RewindTarget {
+                user_text_sha256: text_sha256_hex("continue"),
+                transcript_timestamp: Some(t1.into()),
+                transcript_seq: Some(parsed.iter().filter(|row| row.role == "user").nth(1).unwrap().seq),
+                tail_occurrence: Some(1),
+            }),
+        };
+        verify_rewind_boundary("codex", &source, &anchor, 0, &parsed, &HashSet::new())
+            .expect("second of three repeated prompts must resolve");
+        // Simulate a UI which knew only the first two identical prompts.
+        // The stale tail now hits the second rather than the first one.
+        let mut stale = anchor.clone();
+        stale.rewind_before.as_mut().unwrap().transcript_seq =
+            Some(parsed.iter().find(|row| row.role == "user").unwrap().seq);
+        assert!(verify_rewind_boundary("codex", &source, &stale, 0, &parsed, &HashSet::new())
+            .unwrap_err().starts_with("rewind_source_changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_boundary_rejects_tail_outside_timestamp_subset() {
+        let t1 = "2026-12-19T00:01:00Z";
+        let t2 = "2026-12-19T00:05:00Z";
+        let continue_at = |ts: &str| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"continue"}}]}}}}"#
+            )
+        };
+        let first = continue_at(t1);
+        let second = continue_at(t1);
+        let third = continue_at(t2);
+        let assistant = msg("assistant", "output_text", "ok");
+        let lines = [
+            META, START, &first, &assistant, DONE, START, &second, &assistant, DONE, START,
+            &third, &assistant, DONE,
+        ];
+        let (dir, source, parsed) = parse_codex_lines(&lines, "ambiguous-collision");
+        // tail=0 indexes the third row (whose timestamp is t2), so it cannot
+        // identify a row in the t1 timestamp subset; reject instead of guessing.
+        let anchor = ForkAnchor {
+            user_text_sha256: text_sha256_hex("continue"),
+            seq_hint: None,
+            tail_occurrence: Some(2),
+            source_revision: None,
+            rewind_before: Some(RewindTarget {
+                user_text_sha256: text_sha256_hex("continue"),
+                transcript_timestamp: Some(t1.into()),
+                transcript_seq: None,
+                tail_occurrence: Some(0),
+            }),
+        };
+        let err = verify_rewind_boundary("codex", &source, &anchor, 0, &parsed, &HashSet::new())
+            .unwrap_err();
+        assert!(err.starts_with("rewind_source_changed"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 锚点就是最后一轮、且该轮被中断：这是合法的切点（= 整份文件），

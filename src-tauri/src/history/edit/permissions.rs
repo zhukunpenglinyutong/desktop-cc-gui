@@ -212,7 +212,7 @@ pub(super) fn secure_private_backup(_staged: &File) -> Result<(), String> {
 
 /// Preserve access-control semantics, not only mode bits (which can be an ACL
 /// mask). Failure aborts before replacing the source instead of broadening access.
-pub(in crate::history) fn preserve_source_permissions(
+pub(crate) fn preserve_source_permissions(
     source: &File,
     staged: &File,
 ) -> Result<(), String> {

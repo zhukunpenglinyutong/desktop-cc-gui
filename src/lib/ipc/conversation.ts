@@ -92,6 +92,8 @@ export interface Message {
   toolCallId?: string;
   todos?: TodosPayload;
   ts: string | null;
+  /** The send's local identity until this user row is loaded from native history. */
+  liveTurnId?: string;
   usage?: unknown;
   model?: string | null;
   /** Reasoning effort level ("low" | "medium" | "high" | "xhigh" | "max" | "ultra") */
@@ -351,7 +353,36 @@ export interface RunActivitySnapshot {
   nowMs: number;
 }
 
+export interface SessionReference {
+  engine: string;
+  sessionId: string;
+  title: string;
+  filePath: string;
+  exported: boolean;
+}
+
+export interface TurnAnchor {
+  userTextSha256: string;
+  seqHint?: number;
+  tailOccurrence?: number;
+  sourceRevision?: string;
+  rewindBefore?: { userTextSha256: string; transcriptTimestamp?: string; transcriptSeq?: number; tailOccurrence?: number };
+  transcriptTimestamp?: string;
+  liveTurnId?: string;
+}
+
+export interface TurnFilesPreview {
+  available: boolean;
+  /** Unique persisted timestamp verified against the captured run and its tool history. */
+  transcriptTimestamp?: string;
+  files: string[];
+  conflicts: string[];
+  incomplete: boolean;
+  otherRunning: boolean;
+}
+
 export interface SendResult {
+  adjustedImages?: number;
   runId: string;
   sessionId: string | null;
 }

@@ -4,6 +4,7 @@ mod candidates;
 mod index;
 mod pruning;
 
+pub(crate) use index::index_discovered_session;
 pub(super) use pruning::alternate_rollout;
 use pruning::{prune_missing_file_sessions, prune_stale_sessions};
 use serde::Serialize;

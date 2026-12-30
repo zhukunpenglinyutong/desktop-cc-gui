@@ -108,6 +108,7 @@ fn parse_rpc_error_message(message: &str) -> String {
 // ==================== ACP process ====================
 
 pub(crate) struct AcpProcess {
+    file_write_run: Option<String>,
     /// Shared with the registry: a parked question is answered by writing
     /// this child's stdin from `answer_question`, not from the read loop.
     pub(crate) stdin: Arc<TokioMutex<Option<ChildStdin>>>,
@@ -149,6 +150,7 @@ impl AcpProcess {
         workspace_root: PathBuf,
     ) -> Self {
         Self {
+            file_write_run: None,
             stdin,
             reader: BufReader::new(stdout),
             line_buf: Vec::new(),
@@ -217,13 +219,14 @@ impl AcpProcess {
         on_update: &mut (dyn FnMut(&Value) + Send),
     ) -> Result<Value, String> {
         let workspace = self.workspace_root.clone();
+        let run_id = self.file_write_run.clone().unwrap_or_default();
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
                 on_update(params);
                 None
             }
             AcpLine::AgentRequest { id, method, params } => {
-                Some(answer_agent_request(&workspace, id, method, params))
+                Some(answer_agent_request(&workspace, id, method, params, &run_id))
             }
             _ => None,
         };
@@ -528,6 +531,7 @@ async fn turn_inner(
         .args(effort_launch_args(req.effort.as_deref()));
     let mut spawned = spawn_piped_acp(&mut command, bin, &req.workspace)?;
     spawned.acp.qoder_login = QoderLoginWatch::Watching;
+    spawned.acp.file_write_run = Some(core.run_id.clone());
     let result = handshake_and_prompt(&mut spawned.acp, core, state, view, req, killed).await;
     teardown(&mut spawned.child).await;
     match result {

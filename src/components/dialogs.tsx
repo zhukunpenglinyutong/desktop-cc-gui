@@ -153,10 +153,12 @@ export function PromptDialog({
 
 interface ConfirmDialogProps {
   message: string;
+  label?: string;
   danger?: boolean;
   /** Override for the confirm button's label when the action needs to be
    *  spelled out (e.g. 一并归档). */
   confirmLabel?: string;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
   /** Extra body content (e.g. the file list of the switch confirmation). */
@@ -169,8 +171,10 @@ interface ConfirmDialogProps {
 
 export function ConfirmDialog({
   message,
+  label,
   danger = false,
   confirmLabel,
+  confirmDisabled = false,
   onConfirm,
   onCancel,
   children,
@@ -178,7 +182,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   const { t } = useTranslation();
   return (
-    <ModalShell onClose={onCancel} label={confirmLabel}>
+    <ModalShell onClose={onCancel} label={label ?? confirmLabel ?? t("common.confirm")}>
       <p className="text-body-medium text-text-primary">{message}</p>
       {children}
       <div className="mt-4 flex justify-end gap-2">
@@ -190,7 +194,8 @@ export function ConfirmDialog({
         <Button
           variant={danger ? "danger" : "primary"}
           size="small"
-          autoFocus={initialFocus === "confirm"}
+          disabled={confirmDisabled}
+          autoFocus={initialFocus === "confirm" && !confirmDisabled}
           onClick={onConfirm}
         >
           {confirmLabel ?? t("common.confirm")}

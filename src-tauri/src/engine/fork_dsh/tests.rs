@@ -252,6 +252,8 @@ fn anchor(text: &str) -> ForkAnchor {
         user_text_sha256: super::super::fork::text_sha256_hex(text),
         seq_hint: None,
         tail_occurrence: None,
+            rewind_before: None,
+            source_revision: None,
     }
 }
 

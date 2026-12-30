@@ -45,6 +45,11 @@ impl TurnCore {
         // Side record for the run-activity panel (pulled on demand, never
         // streamed): when the CLI last spoke and what the run is doing.
         crate::engine::activity::observe(&self.run_id, &self.engine_id, &event);
+        // Pi observes starts in the parser before adding the display intent.
+        // Receipts, including ToolSettled, still travel through this path.
+        if !crate::engine::pi_family::observed_start(&self.run_id, &event) {
+            crate::engine::snapshot::observe(&self.run_id, &event);
+        }
         // The CLI's follow-up turn (after a background task) streams under a
         // run the UI already settled: tell it to reopen the run first.
         if state.awaiting_followup
@@ -227,6 +232,7 @@ impl TurnCore {
     fn status_event(&self, state: &mut TurnState, event: EngineEvent) {
         match event {
             EngineEvent::Error(error) => {
+                ParkedSnapshot::close(state, &self.run_id);
                 state.gen_end();
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
@@ -449,6 +455,9 @@ impl TurnCore {
             self.adopt_session_id(state, &id, false);
         }
         if state.pending_background_tasks > 0 && self.followup.is_some() {
+            state
+                .parked_snapshot
+                .get_or_insert_with(|| ParkedSnapshot(Some(self.run_id.clone())));
             // A background task is still running: the CLI opens a
             // follow-up turn by itself when it finishes. Settle the
             // visible turn now so the UI is usable, but keep stdin and
@@ -459,6 +468,7 @@ impl TurnCore {
                 self.park_input(state);
             }
         } else {
+            ParkedSnapshot::close(state, &self.run_id);
             state.saw_done = true;
             state.awaiting_followup = false;
             state.followup_rx = None;

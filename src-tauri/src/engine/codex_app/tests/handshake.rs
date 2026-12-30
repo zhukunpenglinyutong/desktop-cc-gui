@@ -133,7 +133,7 @@ fn resumed_threads_skip_full_history_hydration() {
 const HANDSHAKE_PEER: &str = r#"
 const assert = require('node:assert/strict');
 const steps = JSON.parse(process.argv[1]).flatMap(([mode, tier, saved]) => {
-  const resumed = mode !== 'new';
+  const resumed = mode !== 'new' && mode !== 'rewind';
   const methods = resumed ? ['initialize', 'config/read', 'thread/resume'] : ['initialize', 'thread/start'];
   if (mode === 'decision' || mode === 'stale') methods.push('thread/turns/list');
   if (mode !== 'stale') methods.push('turn/start');
@@ -168,7 +168,17 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text}]}]};
   } else {
     assert.equal(params.threadId, 'thread-123');
-    assert.equal(params.input[0].text, 'Continue the conversation');
+    if (mode === 'rewind') {
+      assert.ok(params.input[0].text.startsWith('Edited message'));
+      assert.ok(params.input[0].text.includes('Recent answer'));
+      assert.ok(Buffer.byteLength(JSON.stringify(params.input[0].text)) < 25 * 1024);
+      assert.equal(params.input.length, 2);
+      assert.equal(params.input[1].type, 'localImage');
+      assert.ok(params.input[1].path.endsWith('current.png'));
+    } else {
+      assert.equal(params.input[0].text, 'Continue the conversation');
+      assert.equal(params.input.length, 1);
+    }
     assert.equal(params.history, undefined);
     if (resumed) {
       // A plain resumed turn restates Default too: an earlier planning turn
@@ -194,6 +204,7 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
     // Mode, requested override, expected saved tier after this attempt.
     let cases = [
         ("new", None, None),
+        ("rewind", None, None),
         ("new", off, off),
         ("new", on, on),
         ("resume", off, off),
@@ -215,11 +226,17 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
     let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
     let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
     for (mode, tier, _) in cases {
+        let rewind = mode == "rewind";
         let req = SendRequest {
-            session_id: (mode != "new").then(|| "thread-123".into()),
+            session_id: (mode != "new" && !rewind).then(|| "thread-123".into()),
             service_tier: tier.map(str::to_owned),
             workspace: std::env::temp_dir(),
-            prompt: "Continue the conversation".into(),
+                prompt: if rewind {
+                    format!("Edited message\n\n[CCGUI internal request-tail]\nRecent answer {}", "x".repeat(23 * 1024))
+                } else {
+                    "Continue the conversation".into()
+                },
+                images: if rewind { vec!["current.png".into()] } else { Vec::new() },
             permission: Some("auto".into()),
             ..Default::default()
         };

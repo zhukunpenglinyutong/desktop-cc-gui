@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
+import { getSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { ipc, type Message, type PlanReview } from "@/lib/ipc";
 import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active-monitor";
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
 import type { ActiveSession } from "./persistence";
 import { EMPTY_SESSION, type SessionState } from "./stream";
-import { dropComposerState, NO_ATTACHMENT_MOVES } from "./attachments";
+import { dropComposerState, NO_ATTACHMENT_MOVES, resolveAttachmentKey } from "./attachments";
 import { createTabActions } from "./tabs";
 import type { ChatStore } from "./types";
 
@@ -38,7 +39,9 @@ function setup(tabs: ActiveSession[], bySession: Record<string, SessionState>) {
     pendingPlanReviewsByKey: {},
     streamingByKey: {},
     retryingByKey: {},
+    forkingByKey: {},
     drafts: {},
+    parkedPendingChats: {},
     composerAttachments: {},
     composerAttachmentMoves: NO_ATTACHMENT_MOVES,
     unseen: {},
@@ -252,5 +255,105 @@ describe("OMP ACP daemon prewarm and close lifecycle", () => {
 
     actions.closeTab("omp", "s1", "/ws");
     expect(closeOmp).toHaveBeenCalledWith("s1");
+  });
+});
+
+describe("closing an unsent native rewind draft", () => {
+  it("bounds seven replacements like ordinary closes and reopens a clean native branch", () => {
+    const branch = (n: number) => ({ ...makeTab("branch-" + n), engine: "codex" });
+    const key = (n: number) => "codex/branch-" + n;
+    const { store, actions } = setup([branch(0)], { [key(0)]: makeSession(10) });
+    for (let n = 1; n <= 7; n++) {
+      const source = branch(n - 1);
+      const target = branch(n);
+      const seq = store.getState().composerAttachmentMoves.seq;
+      if (n > 1) {
+        selectSelectedBot("/ws", source.sessionId, { id: "edit", name: "Edit", avatar: { type: "emoji", value: "E" } }, "codex");
+      }
+      const replaced = actions.replaceTab(source, target, (s) => ({
+        bySession: { ...s.bySession, [key(n)]: { ...makeSession(10), rewindAttachments: true } },
+        drafts: { ...s.drafts, [key(n)]: "edit " + n },
+        composerAttachments: { ...s.composerAttachments, [key(n)]: { images: ["old.png"], previews: {}, error: null } },
+      }));
+      expect(replaced).toBe(true);
+      const state = store.getState();
+      expect(state.active).toBe(target);
+      expect(state.openTabs).toEqual([target]);
+      expect(Object.keys(state.drafts)).toEqual([key(n)]);
+      expect(Object.keys(state.composerAttachments)).toEqual([key(n)]);
+      if (n > 1) {
+        expect(getSelectedBot("/ws", source.sessionId, "codex")).toBeNull();
+        expect(resolveAttachmentKey(state.composerAttachmentMoves, key(n - 1), seq)).toBeNull();
+      }
+    }
+    const state = store.getState();
+    const closed = Object.keys(state.bySession).filter((k) => k !== key(7));
+    expect(closed).toEqual([key(3), key(4), key(5), key(6)]);
+    expect(closed.every((k) => state.bySession[k].messages.length === 1)).toBe(true);
+    vi.mocked(state.selectSession).mockImplementation(async (engine, sessionId, workspacePath) => {
+      const tab = { engine, sessionId, workspacePath };
+      store.setState((s) => ({ active: tab, openTabs: [...s.openTabs, tab] }));
+    });
+    actions.focusTab("codex", "branch-6", "/ws");
+    expect(store.getState().active).toEqual(branch(6));
+    expect(store.getState().bySession[key(6)].rewindAttachments).toBeUndefined();
+    expect(store.getState().drafts[key(6)]).toBeUndefined();
+    expect(store.getState().composerAttachments[key(6)]).toBeUndefined();
+  });
+
+  it("clears composer text and images but retains the native branch history", () => {
+    const tab = { engine: "claude", sessionId: "native-rewind", workspacePath: "/ws" };
+    const key = "claude/native-rewind";
+    const history = [{ seq: 1, role: "user" as const, text: "persisted prefix", ts: null }];
+    const { store, actions } = setup([tab], { [key]: {
+      ...EMPTY_SESSION, messages: history, rewindAttachments: true, continuation: "private edit context",
+    } });
+    store.setState({
+      drafts: { [key]: "unsent edit" },
+      composerAttachments: { [key]: { images: ["image://draft"], previews: {}, error: null } },
+    });
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().drafts[key]).toBeUndefined();
+    expect(store.getState().composerAttachments[key]).toBeUndefined();
+    expect(store.getState().bySession[key].messages).toEqual(history);
+    expect(store.getState().bySession[key].continuation).toBeUndefined();
+    expect(store.getState().bySession[key].rewindAttachments).toBeUndefined();
+    actions.focusTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().bySession[key].messages).toEqual(history);
+    expect(store.getState().drafts[key]).toBeUndefined();
+    expect(store.getState().composerAttachments[key]).toBeUndefined();
+  });
+
+  it("preserves a streaming native branch's current composer when its tab closes", () => {
+    const tab = { engine: "claude", sessionId: "streaming-rewind", workspacePath: "/ws" };
+    const key = "claude/streaming-rewind";
+    const { store, actions } = setup([tab], { [key]: { ...EMPTY_SESSION, rewindAttachments: true, streaming: true } });
+    const attachments = { images: ["image://next"], previews: {}, error: null };
+    store.setState({ drafts: { [key]: "next prompt" }, composerAttachments: { [key]: attachments }, streamingByKey: { [key]: true } });
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+    expect(store.getState().drafts[key]).toBe("next prompt");
+    expect(store.getState().composerAttachments[key]).toBe(attachments);
+  });
+});
+
+describe("closing a pending chat with an attachment upload in flight", () => {
+  it("retires the reusable draft key so a late paste cannot attach to its replacement", () => {
+    const tab = { engine: "claude", sessionId: null, workspacePath: "/ws" };
+    const key = "new:claude:/ws";
+    const { store, actions } = setup([tab], {});
+    const attachments = { images: ["image://saved"], previews: {}, error: null };
+    store.setState({ drafts: { [key]: "edit draft" }, composerAttachments: { [key]: attachments } });
+    const uploadStartedAt = store.getState().composerAttachmentMoves.seq;
+    actions.closeTab(tab.engine, tab.sessionId, tab.workspacePath);
+
+    expect(store.getState().composerAttachmentMoves.log.at(-1)).toEqual({
+      removed: new Set([key]),
+      workspace: undefined,
+      seq: 1,
+    });
+    actions.startNewChat(tab.workspacePath, tab.engine);
+    expect(store.getState().drafts[key]).toBe("edit draft");
+    expect(store.getState().composerAttachments[key]).toBe(attachments);
+    expect(resolveAttachmentKey(store.getState().composerAttachmentMoves, key, uploadStartedAt)).toBeNull();
   });
 });

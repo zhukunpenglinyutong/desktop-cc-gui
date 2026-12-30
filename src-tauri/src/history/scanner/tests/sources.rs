@@ -284,6 +284,43 @@ fn scan_grok_titles_from_user_query_and_uses_mtime() -> Result<(), String> {
     Ok(())
 }
 
+    #[test]
+    fn opens_and_indexes_a_new_codex_rollout_before_the_periodic_scan() -> Result<(), String> {
+        let home = scratch_dir(&format!("fresh-codex-{}", uuid::Uuid::new_v4()));
+        let guard = HomeGuard::set(&home);
+        let workspace = home.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let db = crate::db::Db::open_at(&home.join("app.db")).map_err(|e| e.to_string())?;
+        register_workspace(&db, "workspace", &workspace);
+
+        // Discover in the same active home as the CLI, without reading a
+        // user's configured home in this test.
+        let saved = std::env::var_os("CODEX_HOME");
+        std::env::set_var("CODEX_HOME", home.join(".codex"));
+        let rollout = home.join(".codex").join("sessions").join(format!("rollout-2026-12-07T00-00-00-{id}.jsonl"));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({"type":"session_meta","payload":{"id":id,"cwd":workspace}});
+        let message = serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":"first real turn"}],
+        }});
+        std::fs::write(&rollout, format!("{meta}\n{message}\n")).unwrap();
+
+        assert!(crate::history::reader::session_meta_by_id(&db, "codex", &id)?.is_none());
+        let page = crate::history::reader::load_session_page_blocking(&db, "codex", &id, None, None, false);
+        match saved {
+            Some(path) => std::env::set_var("CODEX_HOME", path),
+            None => std::env::remove_var("CODEX_HOME"),
+        }
+        assert_eq!(page?.messages[0].text, "first real turn");
+        assert_eq!(crate::history::reader::session_file_path(&db, "codex", &id)?, rollout);
+        assert!(crate::history::reader::session_meta_by_id(&db, "claude", &id)?.is_none());
+        drop(db);
+        drop(guard);
+        std::fs::remove_dir_all(&home).ok();
+        Ok(())
+    }
+
 /// Codex embeds its full base_instructions system prompt in the
 /// session_meta line, pushing line 1 past the old 16 KiB head-peek cap;
 /// the truncated line failed to parse and the rollout was never

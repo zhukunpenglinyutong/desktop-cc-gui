@@ -106,6 +106,7 @@ pub(super) fn send_host_stream(
     });
     let _ = run.reader_abort.set(task.abort_handle());
     Ok(SendResult {
+        adjusted_images: 0,
         run_id: run.run_id,
         session_id,
     })

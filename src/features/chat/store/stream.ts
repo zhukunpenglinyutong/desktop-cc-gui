@@ -37,6 +37,10 @@ export interface SessionState {
     /** Only a new turn launched here may acquire its first remote route. */
     pendingWorkspaceId?: string;
   };
+  /** Bounded context for the first send on a synthetic rewind. */
+  continuation?: string;
+  rewindAttachments?: boolean;
+  adjustedImages?: number;
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];

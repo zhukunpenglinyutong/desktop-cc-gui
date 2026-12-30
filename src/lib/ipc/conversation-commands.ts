@@ -3,7 +3,7 @@ import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
 import type {
   Message, SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
-  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
+  EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, SessionReference, TurnAnchor, TurnFilesPreview, CodexForkChannel,
 } from "./conversation";
 import type {
   ClipboardFileSnapshot, MessageSearchPage,
@@ -183,6 +183,13 @@ export const conversationCommands = {
     beforeSeq?: number | null,
     forceReload?: boolean,
   ) => invoke<SessionPage>("load_session_page", { engine, sessionId, limit, beforeSeq, forceReload }),
+  resolveSessionReference: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    title?: string,
+    liveMessages?: Pick<Message, "role" | "text">[],
+  ) => invoke<SessionReference>("resolve_session_reference", { engine, sessionId, workspacePath, title, liveMessages }),
   /** History pages carry `ccgui-image:<sha>.<ext>` references instead of
    *  base64. `full` returns the original for the lightbox; otherwise a
    *  bounded thumbnail is generated once and cached by the backend. */
@@ -261,14 +268,30 @@ export const conversationCommands = {
   forkSession: (
     engine: string,
     sessionId: string,
-    anchor?: { userTextSha256: string; seqHint?: number; tailOccurrence?: number } | null,
-    codexChannel?: CodexForkChannel,
+    anchor?: TurnAnchor | null,
+    channelOrRevert?: CodexForkChannel | boolean,
   ) =>
     invoke<ForkPlan>("fork_session", {
       engine,
       sessionId,
       at: anchor ?? null,
-      ...(codexChannel && { codexChannel }),
+      ...(typeof channelOrRevert === "boolean"
+        ? { forRevert: channelOrRevert }
+        : channelOrRevert && { codexChannel: channelOrRevert }),
+    }),
+  previewRewindFork: (engine: string, sessionId: string, at: TurnAnchor) =>
+    invoke<string>("preview_rewind_fork", { engine, sessionId, at }),
+  previewTurnFiles: (engine: string, sessionId: string, workspacePath: string, anchor: TurnAnchor) =>
+    invoke<TurnFilesPreview>("preview_turn_files", { engine, sessionId, workspacePath, anchor }),
+  restoreTurnFiles: (
+    engine: string,
+    sessionId: string,
+    workspacePath: string,
+    anchor: TurnAnchor,
+    approvedPaths: string[],
+  ) =>
+    invoke<{ reverted: string[]; conflicts: string[] }>("restore_turn_files", {
+      engine, sessionId, workspacePath, anchor, approvedPaths,
     }),
   /** Remember the model id this session ran ("provider/model", as the picker
    * spells it) — the engine's own transcript keeps only the bare name, so

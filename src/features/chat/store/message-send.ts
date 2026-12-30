@@ -1,3 +1,6 @@
+import { normalizeWindowsFileMentions } from "@/components/application/ai-chat/file-tags";
+import { watchDraft, watchTab } from "./ownership";
+import { sendSizeError, REWIND_ATTACHMENTS_ID, REWIND_CONTEXT_ID } from "./rewind-context";
 import { rememberSelection } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
@@ -25,7 +28,7 @@ import { computerUseRefusalKey } from "../computer-use";
 import type { SendOptions } from "./types";
 import { effectivePermission } from "./permissions";
 import { buildBotBlock, hasAgentBlock } from "../components/agent-block";
-import { clearSelectedBot, freezeSelectedBotBlock, getSelectedBot } from "@/features/bots/selected-bot";
+import { watchSelectedBot, clearSelectedBot, freezeSelectedBotBlock, getSelectedBot } from "@/features/bots/selected-bot";
 import { buildBotPromptBlock } from "@/features/bots/bot-block";
 import { engineSupportsMemory } from "@/features/bots/memory";
 import { botById } from "@/features/bots/bot-store";
@@ -54,11 +57,19 @@ export type SendPrompt = (
   queued?: QueuedMessage,
 ) => Promise<boolean>;
 
+export interface PendingSend {
+  cancelled: boolean;
+  runId: string;
+  stopping?: Promise<unknown>;
+}
+
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   events: typeof import("./engine-events");
   replayDeps: EngineEventDeps;
   computerUseRows: WeakSet<object>;
-  pendingSends: Map<string, { cancelled: boolean; runId: string }>;
+  pendingSends: Map<string, PendingSend>;
+  retryInterrupt: (runId: string) => Promise<void>;
+  preparingDrafts: Map<string, () => boolean>;
   drainQueue: (key: string) => void;
 }
 
@@ -93,12 +104,31 @@ function beginTurn(
   composerText: string,
   prompt: string,
   images: string[],
+  presetBlock: string | undefined,
+  selectedBot: ReturnType<typeof getSelectedBot>,
+  agentResolveError: string | null,
   options?: SendOptions,
   queued?: QueuedMessage,
 ) {
   const { set, get, pendingSends, computerUseRows } = context;
   const engine = tab.engine;
-  const key = sessionKey(engine, tab.sessionId, tab.workspacePath);
+  // A plugin's fresh run must never share the composer's pending state,
+  // even while the backend has not assigned its native id.
+  const independent = tab.sessionId === null && options?.allowRewindContext === false;
+  const isolatedId = independent ? newId() : null;
+  const key = isolatedId ? `run:${isolatedId}` : sessionKey(engine, tab.sessionId, tab.workspacePath);
+  const session = get().bySession[key];
+  if (get().forkingByKey[key]) return null;
+  const useRewind = options?.allowRewindContext !== false;
+  const continuation = useRewind && tab.sessionId === null ? session?.continuation : undefined;
+  const rewindAttachments = useRewind && Boolean(session?.rewindAttachments);
+  const sizeError = sendSizeError(prompt, images, rewindAttachments, !!presetBlock);
+  if (sizeError) {
+    const error = i18n.t(sizeError);
+    patchSession(set, key, { error });
+    if (options?.onStarted) throw new Error(error);
+    return null;
+  }
   if (options?.onStarted && tab.sessionId && (get().streamingByKey[key] || get().bySession[key]?.loading)) {
     throw new Error("session_busy: the session is already running or loading");
   }
@@ -118,7 +148,7 @@ function beginTurn(
     : undefined;
   const cached = get().bySession[key];
   // Bot resolution may have awaited IPC after the user clicked "send now".
-  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  if (queued && (cached?.queue[0] !== queued || cached.streaming || cached.loading || get().streamingByKey[key])) return null;
   const existingSource = cached?.historySource;
   if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
@@ -140,13 +170,20 @@ function beginTurn(
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
     return null;
   }
+  // Commit the prepared selection only after ownership and size checks.
+  // Clearing an unavailable selection invalidates its lease by design.
+  if (agentResolveError) clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+  else if (presetBlock && !selectedBot?.block) {
+    freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, presetBlock, tab.engine);
+  }
+  options?.onAccepted?.();
   const { model, effort, provider } = resolveSelection(context, tab, key);
   // Optimistic user message.
   const workspace = workspaceMetadata(get().workspaces, tab.workspacePath);
   const hookRunId = newId();
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
-  const pendingSend = { cancelled: false, runId: hookRunId };
+  const pendingSend: PendingSend = { cancelled: false, runId: hookRunId };
   pendingSends.set(key, pendingSend);
   // Until the host acknowledges the send, it does not know this run, and a
   // refresh must not read an empty liveRuns answer as "the turn is gone".
@@ -178,12 +215,12 @@ function beginTurn(
         role: "user",
         text: prompt,
         ts: new Date().toISOString(),
+          liveTurnId: hookRunId,
         images: images.length ? [...images] : undefined,
       },
     ],
     {
       streaming: true,
-      ...(queued && { queue: cached.queue.filter(item => item !== queued) }),
       historySource,
       observedTurn: undefined,
       error: null,
@@ -203,12 +240,14 @@ function beginTurn(
       turnUsage: null,
       // The check belongs to this run: the launch event reopens it.
       responseCheck: null,
+        adjustedImages: undefined,
     },
   );
   const optimisticRow = get().bySession[key]?.messages.at(-1);
   if (optimisticRow && options?.computerUse) computerUseRows.add(optimisticRow);
   return {
     context, tab, composerText, prompt, images, options,
+    independent, isolatedId, rewindAttachments, continuation, queued,
     engine, key, workspace, hookRunId, priorRoutes, pendingSend,
     releaseUnacked, optimisticRow, model, effort, provider,
   };
@@ -218,19 +257,21 @@ export type PreparedTurn = NonNullable<ReturnType<typeof beginTurn>>;
 
 // Only the original row belongs to this request. An automatic reply or a
 // newly drained queue item may already follow it when the rejection lands.
-function withdrawUnsent(turn: PreparedTurn, target: string) {
+function withdrawUnsent(turn: PreparedTurn, target: string, rejectedInput = false) {
   const { context: { get, set }, pendingSend, optimisticRow, options, composerText, images } = turn;
-  if (pendingSend.cancelled || !optimisticRow) return;
+  if (!optimisticRow || (pendingSend.cancelled && !rejectedInput)) return;
+  const restoreQueue = rejectedInput ? turn.queued : undefined;
   const state = get();
   const session = state.bySession[target];
   if (!session?.messages.includes(optimisticRow)) return;
   patchSession(set, target, {
     messages: session.messages.filter(row => row !== optimisticRow),
+    ...(restoreQueue && { queue: [restoreQueue, ...session.queue] }),
     ...(session.messages.findLast(row => row.role === "user") === optimisticRow && {
       activeComputerUse: false, computerUseRunId: undefined,
     }),
   });
-  if (options?.onStarted) return; // Host prompts never belong to the composer.
+  if (restoreQueue || options?.onStarted) return; // Neither source belongs to the composer.
   state.setDraft(target, [composerText, state.drafts[target]].filter(Boolean).join("\n"));
   if (images.length) {
     state.setComposerAttachments(target, mergeAttachments(
@@ -242,6 +283,7 @@ function withdrawUnsent(turn: PreparedTurn, target: string) {
 function abandonedDuringPreparation(turn: PreparedTurn) {
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+  if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
   releaseUnacked();
   withdrawUnsent(turn, key);
   if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
@@ -280,6 +322,7 @@ function registerLaunch(
   agentResolveError: string | null,
 ) {
   const { context: { get, set, events }, key, tab, hookRunId, engine, workspace, options } = turn;
+  const { independent } = turn;
   const { registerPendingRunLifecycle, reapOrphanedRuns } = events;
   // Retire old owners and withdraw their native-history instructions once.
   const prepared = prepareSessionContributions(
@@ -307,6 +350,9 @@ function registerLaunch(
     initialSelection: tab.sessionId ? undefined : {
       model: turn.model, effort: turn.effort, provider: turn.provider,
     },
+      independent,
+      contributionScope: independent ? scope : undefined,
+      routeKey: key,
     priorTurnSettled: false,
   };
   const settleLaunch = registerPendingRunLifecycle(hookRunId, lifecycle);
@@ -335,6 +381,7 @@ function startTurn(
   memoryBot: string | null,
 ) {
   const { context: { get }, tab, hookRunId, engine, workspace, prompt, images, options, model, effort, provider } = turn;
+  const { rewindAttachments, continuation } = turn;
   // Read-only launch observation, after the lifecycle registration so a
   // fast engine's events cannot precede it, and before the send so the
   // hook sees the turn start rather than its result. Same turnId as
@@ -353,7 +400,15 @@ function startTurn(
     workspacePath: tab.workspacePath,
     sessionId: tab.sessionId,
     prompt,
-    promptContributions,
+        promptContributions: rewindAttachments
+          ? [...promptContributions, {
+            id: continuation ? REWIND_CONTEXT_ID : REWIND_ATTACHMENTS_ID,
+            content: continuation ?? "",
+            placement: "request-tail",
+            visibility: "internal",
+            persistence: "turn",
+          }]
+          : promptContributions,
     nativeCompact: options?.nativeCompact === true,
     imagePaths: images.length ? images : null,
     model,
@@ -387,22 +442,31 @@ function rejectTurn(
   const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
   const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
   const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
+  const detail = errorText(error);
+  const rejectedInput = detail === "send_images_too_large" || detail === "send_prompt_too_large"
+    || detail === "session image is unavailable";
   const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
-    : conflict ? i18n.t("chat.followupChanged") : recoveryFailed ? errorText(error) : String(error);
+    : conflict ? i18n.t("chat.followupChanged")
+    : detail === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
+    : detail === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge")
+    : detail === "session image is unavailable" ? i18n.t("chat.sendImageUnavailable")
+    : recoveryFailed ? detail : String(error);
   const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
   // A session event can rekey this run and free the pending key before
   // invoke rejects. Only the owner of that native turn may settle it.
   const nativeOwner = failedKey !== key && !resumed && !pendingSends.has(failedKey)
     && get().bySession[failedKey]?.streaming;
-  const ownsSend = !pendingSend.cancelled && (
-    failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner
-  );
-  if (!uncertain && (!ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
-    withdrawUnsent(turn, failedKey);
+  // A failed Stop records intent, but the launch still owns its receipt.
+  // Confirmed stops already returned via settledRuns above.
+  const ownsSend = failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner;
+  if (!uncertain && (rejectedInput || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+    // Only definite validation failures can return the exact queued
+    // object for a manual retry without risking duplicate delivery.
+    withdrawUnsent(turn, failedKey, rejectedInput);
   }
   untrackRun(hookRunId);
   dropRunUsage(hookRunId);
-  if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
+  if (options?.computerUse) releaseComputerUseIfIdle(get());
   if (ownsSend) {
     if (!resumed) {
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
@@ -411,7 +475,8 @@ function rejectTurn(
       });
       // A failed launch has no terminal event to drain its queue.
       void get().refreshSessionUsage(failedKey);
-      if (!uncertain && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+      if (!pendingSend.cancelled && !uncertain && !rejectedInput && !recoveryFailed &&
+          (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
         drainQueue(failedKey);
       }
     } else if (uncertain || !options?.onStarted) {
@@ -422,18 +487,10 @@ function rejectTurn(
   return false;
 }
 
-function builtInBlock(resolved: Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>) {
-  return buildBotBlock({
-    name: resolved.name,
-    icon: resolved.icon ?? undefined,
-    body: assembleBotPrompt({
-      bot: builtInBotShell(resolved.name, resolved.prompt),
-    }).text,
-  });
-}
-
-function botSelection({ get }: SendContext, tab: ActiveSession) {
-  const selectedBot = getSelectedBot(tab.workspacePath, tab.sessionId);
+function botSelection({ get }: SendContext, tab: ActiveSession, options?: SendOptions) {
+  const selectedBot = options?.includeSelectedBot === false
+    ? null
+    : getSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
   // 记忆工具每次发送都要重新挂载（每次发送都是一个新进程）；冻结的只是
   // 提示词。能挂的条件：选中了自定义 Bot、它开着记忆、这个引擎支持 MCP。
   const pinnedBot = selectedBot ? botById(selectedBot.id) : null;
@@ -441,7 +498,7 @@ function botSelection({ get }: SendContext, tab: ActiveSession) {
     pinnedBot !== null &&
     pinnedBot.memory.enabled !== false &&
     engineSupportsMemory(get().engines, tab.engine);
-  return { selectedBot, memoryBot: memoryToolAvailable ? pinnedBot.id : null, memoryToolAvailable };
+  return { pinnedBot, selectedBot, memoryBot: memoryToolAvailable ? pinnedBot.id : null, memoryToolAvailable };
 }
 
 /**
@@ -459,6 +516,7 @@ export async function sendPrompt(
 ): Promise<boolean> {
   if (!prompt.trim() && images.length === 0) return false;
   const composerText = prompt;
+  prompt = normalizeWindowsFileMentions(prompt);
   // A pinned bot's assembled prompt rides along as a tail block the
   // transcript keeps (the bubble strips it back out for display). Slash
   // prompts ("/compact") never get it, and a re-sent committed message
@@ -467,52 +525,71 @@ export async function sendPrompt(
   // The block is frozen on first send: the rest of this session reuses that
   // exact text, so editing the bot mid-conversation cannot change a prompt
   // the model has already been primed with (and the prefix cache holds).
-  const { get, pendingSends, events, replayDeps } = context;
-  const { selectedBot, memoryBot, memoryToolAvailable } = botSelection(context, tab);
+  const { get, pendingSends, events, replayDeps, preparingDrafts } = context;
+  const { selectedBot, pinnedBot, memoryBot, memoryToolAvailable } = botSelection(context, tab, options);
   // Built-in resolve failures are re-flagged after the optimistic-turn
   // patch below (which resets `error` for the new turn).
   let agentResolveError: string | null = null;
+  let presetBlock: string | undefined;
   if (selectedBot && !prompt.startsWith("/") && !hasAgentBlock(prompt)) {
-    if (selectedBot.block) {
-      prompt += `\n\n${selectedBot.block}`;
-    } else if (selectedBot.source === "builtIn") {
-      // Built-in picks store no prompt: resolve the current catalog prompt
-      // at send time. A since-disabled catalog entry fails the resolve —
-      // drop the stale pin, surface the session error banner, and still
-      // send the bare text.
-      try {
-        const resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
-        const block = builtInBlock(resolved);
-        freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
-        prompt += `\n\n${block}`;
-      } catch {
-        clearSelectedBot(tab.workspacePath, tab.sessionId);
-        agentResolveError = i18n.t("chat.agentUnavailable");
-      }
-    } else {
-      const bot = botById(selectedBot.id);
-      if (bot) {
-        const block = await buildBotPromptBlock(bot, { memoryToolAvailable });
-        freezeSelectedBotBlock(tab.workspacePath, tab.sessionId, block);
-        prompt += `\n\n${block}`;
+    // Queue and plugin tasks own their inputs. A direct send belongs to
+    // the tab and draft that started resolving this preset.
+    const direct = !queued && !options?.onStarted;
+    const slot = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+    // Block duplicate clicks only while the *same* draft is resolving.
+    // A reopened tab can submit before the previous IPC has returned.
+    if (direct && preparingDrafts.get(slot)?.()) return false;
+    const owner = direct ? watchTab(slot) : undefined;
+    const draft = direct ? watchDraft(slot) : undefined;
+    const selection = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+    const current = () => selection.isCurrent() && (!owner || owner.isCurrent()) && (!draft || draft.isCurrent());
+    if (direct) preparingDrafts.set(slot, current);
+    try {
+      if (selectedBot.block) {
+        presetBlock = selectedBot.block;
+      } else if (selectedBot.source === "builtIn") {
+        // A disabled catalog entry keeps the existing bare-send fallback.
+        let resolved;
+        try {
+          resolved = await ipc.resolveEnabledBuiltInAgent(selectedBot.id);
+        } catch {
+          agentResolveError = i18n.t("chat.agentUnavailable");
+        }
+        if (resolved) {
+          presetBlock = buildBotBlock({
+            name: resolved.name,
+            icon: resolved.icon ?? undefined,
+            body: assembleBotPrompt({
+              bot: builtInBotShell(resolved.name, resolved.prompt),
+            }).text,
+          });
+        }
+      } else if (pinnedBot) {
+        presetBlock = await buildBotPromptBlock(pinnedBot, { memoryToolAvailable });
       } else {
-        // The bot was deleted between picking and sending. Say so instead
-        // of silently sending a bare prompt the user did not ask for.
-        clearSelectedBot(tab.workspacePath, tab.sessionId);
         agentResolveError = i18n.t("chat.botUnavailable");
       }
+      if (!current()) return false;
+    } finally {
+      if (preparingDrafts.get(slot) === current) preparingDrafts.delete(slot);
+      selection.release();
+      draft?.release();
+      owner?.release();
     }
+    if (presetBlock) prompt += `\n\n${presetBlock}`;
   }
-  const turn = beginTurn(context, tab, composerText, prompt, images, options, queued);
+  if (options?.isCurrent && !options.isCurrent()) return false;
+  const turn = beginTurn(context, tab, composerText, prompt, images, presetBlock, selectedBot, agentResolveError, options, queued);
   if (!turn) return false;
   const { key, engine, hookRunId, workspace, pendingSend, releaseUnacked } = turn;
-  const pendingSwitch = get().pendingRuntimeSwitch;
+  const { independent, isolatedId } = turn;
+  const pendingSwitch = independent ? null : get().pendingRuntimeSwitch;
   const switchEvent = switchForTurn(turn, pendingSwitch);
   if (switchEvent) {
     await runBeforeSwitch(switchEvent);
     if (abandonedDuringPreparation(turn)) return false;
   }
-  const scope = sessionContributionScope(engine, tab.sessionId, tab.workspacePath);
+  const scope = sessionContributionScope(engine, isolatedId ?? tab.sessionId, tab.workspacePath);
   const beforeTurn = await collectBeforeTurnContributions({
     runId: hookRunId,
     turnId: hookRunId,
@@ -525,9 +602,11 @@ export async function sendPrompt(
   const launch = registerLaunch(turn, scope, beforeTurn, agentResolveError);
   try {
     const result = await startTurn(turn, launch, memoryBot);
+    // Do not rekey the provisional route underneath an in-flight Stop.
+    if (pendingSend.stopping) await pendingSend.stopping;
     const accepted = acceptLaunch(turn, launch, result, pendingSwitch, switchEvent);
     if (accepted === "interrupt") {
-      await ipc.interruptSession(result.runId).catch(() => false);
+      await context.retryInterrupt(result.runId);
       return false;
     }
     return accepted;

@@ -14,6 +14,12 @@ import { sessionKey, useChatStore } from "../store";
 import { EMPTY_SESSION } from "../store/stream";
 import { MessageRow } from "./MessageTimeline";
 import { useComposerActions } from "./use-composer-actions";
+import { pickFiles } from "@/lib/platform";
+
+vi.mock("@/lib/platform", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/platform")>(),
+  pickFiles: vi.fn(),
+}));
 
 const transport = vi.hoisted(() => ({
   deliver: null as ((events: EngineEventPayload[]) => void) | null,
@@ -76,6 +82,7 @@ function Fixture() {
     prepareFollow: () => resumeFollow,
   });
   return <>
+    <button data-pick-files onClick={actions.handleAddAttachments} />
     {openFiles.map((path) => <EditorPane key={path} path={path} />)}
     <Composer inputRef={inputRef} value={draft} onValueChange={actions.handleDraftChange}
       onSubmit={actions.submit} streaming={streaming} />
@@ -88,6 +95,22 @@ function Fixture() {
 describe("#1521 text reference acceptance", () => {
   let container: HTMLDivElement;
   let root: Root;
+
+  it.each(["switch", "reopen"])("does not insert late file mentions after a tab %s", async (change) => {
+    const picker = Promise.withResolvers<string[]>();
+    vi.mocked(pickFiles).mockReturnValueOnce(picker.promise);
+    await act(async () => container.querySelector<HTMLButtonElement>("[data-pick-files]")!.click());
+    expect(pickFiles).toHaveBeenCalledOnce();
+    await act(async () => {
+      if (change === "switch") useChatStore.setState({ active: B });
+      else {
+        useChatStore.getState().closeTab(A.engine, A.sessionId, A.workspacePath);
+        useChatStore.getState().focusTab(A.engine, A.sessionId, A.workspacePath);
+      }
+    });
+    await act(async () => picker.resolve([FILE]));
+    expect(useChatStore.getState().drafts).toEqual({ [KEY_A]: "first draft", [KEY_B]: "second draft" });
+  });
 
   beforeAll(async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
