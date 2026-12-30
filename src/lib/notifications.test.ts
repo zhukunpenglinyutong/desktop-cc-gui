@@ -24,6 +24,7 @@ const h = vi.hoisted(() => ({
   win: {
     label: "main",
     unminimize: vi.fn(async () => {}),
+    show: vi.fn(async () => {}),
     setFocus: vi.fn(async () => {}),
     isFocused: vi.fn(async () => false),
     isMinimized: vi.fn(async () => false),
@@ -298,7 +299,7 @@ describe("notifications", () => {
       expect(h.dismissCenterSurfaces.mock.invocationCallOrder[0]).toBeLessThan(
         focusTab.mock.invocationCallOrder[0],
       );
-      // focusAppWindow awaits unminimize before it focuses.
+      // focusAppWindow restores the main window before it focuses.
       await vi.waitFor(() => expect(h.win.setFocus).toHaveBeenCalled());
     });
 
@@ -526,6 +527,12 @@ describe("notifications", () => {
   });
 
   describe("focusAppWindow", () => {
+    it("shows a hidden main window before focusing it", async () => {
+      await focusAppWindow();
+      expect(h.win.unminimize).toHaveBeenCalledBefore(h.win.show);
+      expect(h.win.show).toHaveBeenCalledBefore(h.win.setFocus);
+    });
+
     it("unminimizes and sets focus on the window", async () => {
       await focusAppWindow();
       const win = getCurrentWindow();

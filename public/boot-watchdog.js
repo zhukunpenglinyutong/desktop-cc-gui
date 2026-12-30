@@ -29,6 +29,11 @@
     ko: ["CC GUI 시작 중…", "CC GUI를 시작하지 못했습니다", "앱을 다시 불러와 재시도하세요.", "다시 불러오기"],
   };
   var messages = bootMessages[language];
+  var quitMessages = {
+    zh: ["退出 CC GUI", "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。"],
+    en: ["Quit CC GUI", "Quit CC GUI? All running sessions and terminals will be terminated."],
+    ko: ["CC GUI 종료", "CC GUI를 종료할까요? 실행 중인 모든 세션과 터미널이 종료됩니다."],
+  }[language];
   document.documentElement.lang = language === "zh" ? "zh-CN" : language;
   var splashLabel = document.querySelector("#boot-splash span");
   if (splashLabel) splashLabel.textContent = messages[0];
@@ -75,6 +80,29 @@
       location.reload();
     });
     panel.appendChild(button);
+
+    // The X now keeps the process alive even before React mounts. If the
+    // bundle failed, neither the tray nor the command palette can ask to quit.
+    var host = window.__TAURI_INTERNALS__;
+    if (host && host.metadata.currentWindow.label === "main") {
+      var quit = document.createElement("button");
+      quit.type = "button";
+      quit.textContent = quitMessages[0];
+      quit.addEventListener("click", async function () {
+        quit.disabled = true;
+        try {
+          var answer = await host.invoke("plugin:dialog|message", {
+            message: quitMessages[1], kind: "warning", buttons: "OkCancel",
+          });
+          if (answer === "Ok") await host.invoke("plugin:window|destroy", { label: "main" });
+        } catch (error) {
+          hint.textContent = String(error);
+        } finally {
+          quit.disabled = false;
+        }
+      });
+      panel.appendChild(quit);
+    }
 
     root.textContent = "";
     root.appendChild(panel);

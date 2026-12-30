@@ -141,6 +141,8 @@ export function messages(text: Localize) {
       error: text("错误", "Error", "오류"),
       refresh: text("刷新", "Refresh", "새로고침"),
       copied: text("已复制", "Copied", "복사됨"),
+      showMainWindow: text("显示主窗口", "Show main window", "기본 창 표시"),
+      quitApp: text("退出 CC GUI", "Quit CC GUI", "CC GUI 종료"),
       confirmCloseApp: text(
         "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。",
         "Quit CC GUI? All running sessions and terminals will be terminated.",

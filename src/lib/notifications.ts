@@ -208,6 +208,8 @@ export async function focusAppWindow(): Promise<void> {
   try {
     const win = getCurrentWindow();
     await win.unminimize();
+    // The close button hides the window. Unminimizing alone can't reveal it.
+    await win.show();
     await win.setFocus();
   } catch {
     try {

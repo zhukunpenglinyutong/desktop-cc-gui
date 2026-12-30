@@ -95,6 +95,14 @@ serde_yaml = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "multipart", "json", "blocking"] }
 ryu-js = "1"
 
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Use the StatusNotifier host directly. Unlike the GTK backend, this reports
+# missing tray support at creation and forwards primary clicks to the app.
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+
 [target.'cfg(windows)'.dependencies]
 # Live User/Machine PATH for CLI discovery: a GUI process inherits the PATH
 # snapshot of its launcher, so engine::resolve re-reads the registry at
@@ -138,7 +146,7 @@ objc2-app-kit = { version = "0.3", features = ["NSEvent", "NSPasteboard", "NSWor
 objc2-foundation = { version = "0.3", features = ["NSEnumerator", "NSURL", "NSString"] }
 
 [dev-dependencies]
-tauri = { version = "2", features = ["test"] }
+tauri = { version = "2", features = ["test", "tray-icon"] }
 # `start_paused`/`time::advance` in the relay retry tests: their backoff is
 # real time, and a test that has to wait it out is a test nobody runs.
 tokio = { version = "1", features = ["test-util"] }

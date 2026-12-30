@@ -5,6 +5,8 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     app_info::host_app_version,
     // 窗口
     settings::restart_app,
+    #[cfg(any(windows, target_os = "linux", test))]
+    tray::configure_main_tray,
     // config
     config::get_cli_config,
     config::upsert_provider,

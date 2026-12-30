@@ -22,12 +22,38 @@ for (const [locale, lang, splash, failure, reload] of [
       dom.window.__ccguiShowBootFailure("diagnostic reason");
       assert.equal(dom.window.document.querySelector("h1")?.textContent, failure);
       assert.equal(dom.window.document.querySelector("button")?.textContent, reload);
+      assert.equal(dom.window.document.querySelectorAll("button").length, 1, "no quit action on web");
       assert.equal(dom.window.document.querySelector(".boot-failure-reason")?.textContent, "diagnostic reason");
     } finally {
       dom.window.close();
     }
   });
 }
+
+test("the desktop failure panel can quit without the tray or React after confirmation", async () => {
+  const dom = new JSDOM(html, { url: "https://ccgui.test", runScripts: "outside-only" });
+  try {
+    const calls: string[] = [];
+    let answer = "Cancel";
+    dom.window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" } },
+      invoke: async (cmd: string) => { calls.push(cmd); return answer; },
+    };
+    dom.window.eval(watchdog);
+    dom.window.__ccguiShowBootFailure("test");
+    const quit = dom.window.document.querySelectorAll("button")[1];
+    assert.equal(quit.textContent, "退出 CC GUI");
+    quit.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ["plugin:dialog|message"]);
+    answer = "Ok";
+    quit.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, ["plugin:dialog|message", "plugin:dialog|message", "plugin:window|destroy"]);
+  } finally {
+    dom.window.close();
+  }
+});
 
 test("blocked startup storage still renders a safe default", () => {
   const dom = new JSDOM(html, { runScripts: "outside-only" });

@@ -340,9 +340,7 @@ export function CredentialConsentDialogHost() {
   );
 }
 
-/** Renders the app-close confirmation driven by lib/close-confirm.ts.
- *  Mounted once at the app root (App.tsx); shown when the window close
- *  button is pressed, so one misclick can't kill every running session. */
+/** Confirm an explicit request to quit and end running sessions. */
 export function CloseConfirmDialogHost() {
   const { t } = useTranslation();
   const pending = useSyncExternalStore(subscribeCloseConfirm, closeConfirmPending);
