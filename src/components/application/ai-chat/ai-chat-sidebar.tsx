@@ -186,8 +186,8 @@ function useSidebarTree(options: AiChatSidebarProps) {
     () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
     [topLevelRepos],
   );
-  // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
-  const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
+  // 排序和引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
+  const { filter: engineFilter, updateFilter } = useSessionEngineFilter();
   const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
@@ -198,7 +198,7 @@ function useSidebarTree(options: AiChatSidebarProps) {
   );
   const groups = useGroupActions(options);
   return {
-    repos, topLevelRepos, allRepos, engineFilter, setHidden, setGrouped,
+    repos, topLevelRepos, allRepos, engineFilter, updateFilter,
     isRepoExpanded, toggleRepoExpanded, workspaceMenu, closeWorkspaceMenu,
     openWorkspaceMenu, openArchivedMenu, blankMenu, openBlankMenu, closeBlankMenu,
     threadMenu, openThreadMenu, closeThreadMenu, ...groups,
@@ -214,7 +214,7 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
     onRemoveWorkspace, onNewWorktree, onCreateGroup,
   } = options;
   const {
-    repos, topLevelRepos, allRepos, engineFilter, setHidden, setGrouped,
+    repos, topLevelRepos, allRepos, engineFilter, updateFilter,
     isRepoExpanded, toggleRepoExpanded, openWorkspaceMenu, openArchivedMenu,
     openBlankMenu, openThreadMenu, creatingGroup, setCreatingGroup,
     handleCreateGroupCommit, collapsedGroups, toggleGroup, handleDropWorkspaceToSection,
@@ -232,8 +232,7 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
           <SessionEngineFilterMenu
             repos={topLevelRepos}
             filter={engineFilter}
-            onHiddenChange={setHidden}
-            onGroupedChange={setGrouped}
+            onChange={updateFilter}
           />
         }
       />

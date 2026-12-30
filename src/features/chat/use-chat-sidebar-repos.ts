@@ -44,6 +44,8 @@ function indexThreads(
       id: sessionKey(engine, null, workspacePath), label: t("chat.newChat"), engine, time: "", isDraft: true,
     });
   }
+  // Also the search palette's order. Alternative orders are local to the
+  // sidebar lists, so they cannot change which matches make the search cap.
   const ordered = sessions.slice().sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
     return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
@@ -56,7 +58,7 @@ function indexThreads(
     const threads = bucket(rows, workspacePath);
     bucket(positions, id).push({ path: workspacePath, index: threads.length });
     threads.push({
-      id, engine, pinned, label: sessionTitle(session, untitled), time: updatedAt,
+      id, engine, pinned, label: sessionTitle(session, untitled), time: updatedAt, createdAt: session.createdAt,
       streaming: false, retrying: false, unseen: false,
     });
   }

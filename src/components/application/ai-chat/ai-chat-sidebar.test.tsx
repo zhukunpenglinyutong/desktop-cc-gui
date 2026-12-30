@@ -367,7 +367,7 @@ it("filters sessions by engine across workspaces from the header menu", async ()
   await act(async () => trigger!.click());
 
   const claudeRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
-    (el) => el.textContent?.includes("Claude Code"),
+    (el) => el.ariaLabel === "Claude Code" && el.textContent === "Claude",
   );
   const only = [...claudeRow!.parentElement!.querySelectorAll("button")].find(
     (el) => el.textContent === "chat.engineFilterOnly",
@@ -382,6 +382,22 @@ it("filters sessions by engine across workspaces from the header menu", async ()
   expect(countFor("b")).toBe("0/1");
   expect(node.textContent).toContain("chat.engineFilterNoMatch");
   expect(JSON.parse(localStorage.getItem(FILTER_KEY) ?? "{}").hidden).toEqual(["codex"]);
+  expect(claudeRow!.getAttribute("aria-disabled")).toBe("true");
+  await act(async () => claudeRow!.click());
+  expect(threadLabel("c1")).not.toBeNull();
+  const all = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find(button => button.textContent === "chat.engineFilterAll")!;
+  await act(async () => {
+    all.focus();
+    all.click();
+  });
+  // The transient "All" button is gone. Escape must still reach the menu
+  // before React Aria's next animation frame.
+  expect(all.isConnected).toBe(false);
+  expect(document.activeElement?.closest('[role="dialog"]')).not.toBeNull();
+  expect(threadLabel("x1")).not.toBeNull();
+  expect(threadLabel("x2")).not.toBeNull();
+  expect(JSON.parse(localStorage.getItem(FILTER_KEY) ?? "{}").hidden).toEqual([]);
 });
 
 it("offers no 'Only' on a hidden engine whose sessions are all gone", async () => {
@@ -393,7 +409,7 @@ it("offers no 'Only' on a hidden engine whose sessions are all gone", async () =
     node.querySelector<HTMLElement>('[aria-label^="chat.engineFilter"]')!.click(),
   );
   const kimiRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
-    (el) => el.textContent?.includes("Kimi CLI"),
+    (el) => el.ariaLabel === "Kimi CLI" && el.textContent === "Kimi",
   );
   expect(kimiRow).toBeDefined();
   const onlyIn = (row: HTMLElement) =>
@@ -402,7 +418,7 @@ it("offers no 'Only' on a hidden engine whose sessions are all gone", async () =
     );
   expect(onlyIn(kimiRow!)).toBe(false);
   const claudeRow = [...document.querySelectorAll<HTMLElement>("button[aria-pressed]")].find(
-    (el) => el.textContent?.includes("Claude Code"),
+    (el) => el.ariaLabel === "Claude Code" && el.textContent === "Claude",
   );
   expect(onlyIn(claudeRow!)).toBe(true);
 });
@@ -458,34 +474,100 @@ it("pages each engine group on its own so older engines still get a group", asyn
   expect(node.textContent).toContain("chat.showMoreSessions");
 });
 
-it("hides the engine filter when only one engine has sessions", async () => {
+async function openOptions() {
+  const trigger = node.querySelector<HTMLElement>('[aria-label="chat.engineFilter"]');
+  expect(trigger).not.toBeNull();
+  await act(async () => trigger!.click());
+  return document.querySelector<HTMLElement>('[role="dialog"]')!;
+}
+
+async function chooseOption(key: string) {
+  const option = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+    .find(button => button.textContent === key);
+  expect(option, key).toBeDefined();
+  await act(async () => option!.click());
+}
+
+it("keeps both sorting controls available for one engine without redundant filter rows", async () => {
   await render([
     { id: "a", label: "a", threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }] },
   ]);
-  expect(node.querySelector('[aria-label="chat.engineFilter"]')).toBeNull();
+  const dialog = await openOptions();
+  expect(dialog.querySelectorAll('[role="group"]')).toHaveLength(2);
+  expect(dialog.textContent).not.toContain("Claude");
+  expect(dialog.textContent).not.toContain("chat.sessionLayoutMixed");
+  await chooseOption("chat.sessionSortCreated");
+  await chooseOption("chat.sessionSortAsc");
+  expect(JSON.parse(localStorage.getItem(FILTER_KEY)!)).toMatchObject({ sortBy: "createdAt", direction: "asc" });
 });
 
-it("does not reopen the filter popover by itself once the button comes back", async () => {
-  // Grouped layout keeps the button visible with a single engine; switching
-  // back to the time layout hides it while the popover is open.
+it("allows exiting grouped mode with one engine and does not reopen a dismissed menu", async () => {
   localStorage.setItem(FILTER_KEY, JSON.stringify({ hidden: [], grouped: true }));
   const single: AiChatRepo[] = [
     { id: "a", label: "a", threads: [{ id: "claude/c1", label: "c1", engine: "claude", time: "" }] },
   ];
   await render(single);
-  await act(async () =>
-    node.querySelector<HTMLElement>('[aria-label="chat.engineFilter"]')!.click(),
-  );
-  const mixed = [...document.querySelectorAll<HTMLElement>("button")].find(
-    (el) => el.textContent === "chat.sessionLayoutMixed",
-  );
-  await act(async () => mixed!.click());
-  expect(node.querySelector('[aria-label="chat.engineFilter"]')).toBeNull();
-
-  // A second engine brings the button back: the popover must stay closed.
+  const dialog = await openOptions();
+  await chooseOption("chat.sessionLayoutMixed");
+  expect(dialog.textContent).not.toContain("chat.sessionLayoutMixed");
+  expect(dialog.textContent).toContain("chat.sessionSortCreated");
+  await act(async () => dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
   await render(mixedRepos());
   expect(node.querySelector('[aria-label="chat.engineFilter"]')).not.toBeNull();
   expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("applies independent sort choices across workspaces before paging and restores them on remount", async () => {
+  const repos = ["a", "b"].map(id => ({
+    ...repo(id, true), threadLimit: 2,
+    threads: [
+      { id: id + "1", label: id + "1", engine: "claude", time: 60, createdAt: 10 },
+      { id: id + "2", label: id + "2", engine: "codex", time: 50, createdAt: 20 },
+      { id: id + "3", label: id + "3", engine: "claude", time: 40, createdAt: 30 },
+    ],
+  }));
+  const labels = () => [...node.querySelectorAll("button span[title]")].map(el => el.textContent)
+    .filter(text => /^[ab]\d$/.test(text ?? ""));
+  await render(repos);
+  expect(labels()).toEqual(["a1", "a2", "b1", "b2"]);
+  const dialog = await openOptions();
+  expect([...dialog.querySelectorAll('[role="group"]')].map(el => el.ariaLabel))
+    .toEqual(["chat.sessionSort", "chat.sessionDirection", "chat.engineFilterTitle", "chat.sessionLayout"]);
+  await chooseOption("chat.sessionSortCreated");
+  expect(labels()).toEqual(["a3", "a2", "b3", "b2"]);
+  await chooseOption("chat.sessionSortAsc");
+  expect(labels()).toEqual(["a1", "a2", "b1", "b2"]);
+  await chooseOption("chat.sessionSortUpdated");
+  expect(labels()).toEqual(["a3", "a2", "b3", "b2"]);
+  await chooseOption("chat.sessionLayoutGrouped");
+  expect(labels()).toEqual(["a3", "a1", "a2", "b3", "b1", "b2"]);
+  await act(async () => root.unmount());
+  remount();
+  await render(repos);
+  expect(labels()).toEqual(["a3", "a1", "a2", "b3", "b1", "b2"]);
+  const restored = await openOptions();
+  expect([...restored.querySelectorAll('[aria-pressed="true"]')].map(el => el.textContent))
+    .toEqual(["chat.sessionSortUpdated", "chat.sessionSortAsc", "Claude", "Codex", "chat.sessionLayoutGrouped"]);
+});
+
+it("switches today's creation clock to its date at midnight without a rescan", async () => {
+  vi.spyOn(remoteControl, "useRemoteControl").mockReturnValue(false);
+  const now = new Date(2026, 10, 9, 23, 59, 59).getTime();
+  vi.useFakeTimers({ now });
+  vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  localStorage.setItem(FILTER_KEY, JSON.stringify({ sortBy: "createdAt" }));
+  try {
+    await render([{ ...repo("ws", true), threads: [
+      { id: "codex/a", label: "Meeting", time: now, createdAt: now - 3600_000 },
+    ] }]);
+    expect(threadRow("Meeting").textContent).toBe("Meeting22:59");
+    expect(threadLabel("Meeting")?.title).toContain("chat.sessionSortUpdated");
+    expect(threadLabel("Meeting")?.title).toContain("chat.sessionSortCreated");
+    await act(async () => { vi.advanceTimersByTime(1000); });
+    expect(threadRow("Meeting").textContent).toBe("Meeting11/09");
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("keeps a workspace lit when only its worktrees have matching sessions", async () => {

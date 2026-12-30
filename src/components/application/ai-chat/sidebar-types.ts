@@ -5,9 +5,10 @@ export interface AiChatThread {
   label: string;
   /** CLI engine id — brand mark rendered left of the label. */
   engine?: string;
-  /** Relative-time chip (e.g. "34m"). */
-  /** Format timestamps only for visible rows. Static callers can supply a label. */
+  /** Last update. Format only visible rows. Static callers can supply a label. */
   time: number | string | null;
+  /** Some historical and remote sessions have no recorded creation time. */
+  createdAt?: number | null;
   isSelected?: boolean;
   pinned?: boolean;
   /** A turn is streaming in this session — breathing blue dot unless retrying. */
