@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useState } from "react";
+import { Fragment, useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { getAppVersion, isWeb } from "@/lib/platform";
 import Activity from "lucide-react/dist/esm/icons/activity";
@@ -7,6 +7,7 @@ import Plus from "lucide-react/dist/esm/icons/plus";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { ActionFeedbackIcon, useRunningFeedback } from "@/components/base/action-feedback";
 import { ipc, type AppMetrics } from "@/lib/ipc";
+import { getPerformancePreference, subscribePerformancePreference } from "@/lib/performance-preference";
 import { listenScanProgress, type ScanProgress } from "@/lib/events";
 import { useTauriEvent } from "@/hooks/use-tauri-event";
 import { cx } from "@/utils/cx";
@@ -66,8 +67,13 @@ function useVersion() {
 }
 
 function useAppMetrics() {
+  const enabled = useSyncExternalStore(subscribePerformancePreference, getPerformancePreference);
   const [metrics, setMetrics] = useState<AppMetrics | null>(null);
   useEffect(() => {
+    if (!enabled) {
+      setMetrics(null);
+      return;
+    }
     let cancelled = false;
     let polling = false;
     const poll = () => {
@@ -89,8 +95,8 @@ function useAppMetrics() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, []);
-  return metrics;
+  }, [enabled]);
+  return enabled ? metrics : null;
 }
 
 function useSessionSync() {

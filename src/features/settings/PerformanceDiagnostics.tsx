@@ -132,22 +132,21 @@ function useDiagnosticPreference() {
 
 function useDiagnosticSnapshot(enabled: boolean | null) {
   const [snapshot, setSnapshot] = useState<{
-    enabled: boolean | null;
     report: PerformanceReport;
     text: string;
   } | null>(null);
   useEffect(() => {
     setSnapshot(null);
-    if (enabled === false) return;
+    if (!enabled) return;
     let cancelled = false;
     void collectPerformanceReport(() => ipc.performanceDiagnostics(), getAppVersion).then((report) => {
-      if (!cancelled) setSnapshot({ enabled, report, text: summarizePerformanceReport(report) });
+      if (!cancelled) setSnapshot({ report, text: summarizePerformanceReport(report) });
     });
     return () => {
       cancelled = true;
     };
   }, [enabled]);
-  return snapshot?.enabled === enabled ? snapshot : null;
+  return enabled ? snapshot : null;
 }
 
 // Each snapshot owns its asynchronous feedback. A disabled or refreshed
@@ -258,7 +257,7 @@ export function PerformanceDiagnosticsDialog({ onClose }: { onClose: () => void 
           aria-label={t("diagnostics.report")}
           readOnly
           value={text}
-          placeholder={t(enabled === false ? "diagnostics.disabled" : "diagnostics.collecting")}
+          placeholder={enabled === null ? "" : t(enabled ? "diagnostics.collecting" : "diagnostics.disabled")}
           spellCheck={false}
           className="h-52 min-h-32 w-full shrink-0 resize-y rounded-lg border border-separator-border bg-background-secondary-default p-3 font-mono text-[11px] text-text-secondary outline-none focus:border-border-focus-ring"
         />
