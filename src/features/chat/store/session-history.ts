@@ -70,6 +70,37 @@ function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
     (saved.role === "user" && sameToolValue(saved.images, incoming.images));
 }
 
+/** A page can lag behind a streamed reply or persist its chunks separately.
+ * Only normalize the trailing text when the preceding call identifies the
+ * same segment. A matching prefix alone could belong to a previous turn. */
+function reconcileToolReply(history: Message[], incoming: Message[]): Message[] {
+  let first = history.length;
+  while (first && history[first - 1].role === "assistant") first--;
+  const call = history[first - 1];
+  if (first === history.length || call?.role !== "tool" || !call.toolCallId) return history;
+  const index = incoming.findIndex(row => row.role === "tool" && row.toolCallId === call.toolCallId);
+  if (index < 0) return history;
+  const turn = incoming[index].observedTurn;
+  const reply = incoming[index + 1];
+  if (turn == null || reply?.role !== "assistant" || reply.observedTurn !== turn) return history;
+  // Never rewrite a page unless the entire live prefix through this call
+  // lines up. A tool id can be reused after a new request.
+  const start = first - 1 - index;
+  if (start < 0 || (call.observedTurn != null && call.observedTurn !== turn)) return history;
+  for (let i = 0; i < index; i++) {
+    if (!matchesTranscriptRow(history[start + i], incoming[i])) return history;
+  }
+  const saved = history[first];
+  if (first === history.length - 1 && saved.text === reply.text) return history;
+  let offset = 0;
+  for (let i = first; i < history.length; i++) {
+    const row = history[i];
+    if (!row.text || !reply.text.startsWith(row.text, offset)) return history;
+    offset += row.text.length;
+  }
+  return [...history.slice(0, first), { ...saved, text: reply.text }];
+}
+
 /** The transcript may already include the beginning of a turn observed while
  * its first page was in flight. Compare only a contiguous suffix/prefix, never
  * unrelated equal rows elsewhere in history. Local seq and host clocks differ. */
@@ -82,6 +113,7 @@ function mergeFirstPage(history: Message[], live: Message[], priorCount: number)
   const tail = joined?.remaining ?? arrivals;
   const incoming = tail.filter(m => !m.planReview && !m.question && !m.grant);
   if (!incoming.length) return appendAfterHistory(history, tail);
+  history = reconcileToolReply(history, incoming);
   // A compaction marker exists only on disk. Compare the surrounding messages
   // in order, retaining their original positions so we can restore every marker.
   const alreadySaved = (row: Message) => isCompactSummaryRow(row) || joined?.matched.has(row);

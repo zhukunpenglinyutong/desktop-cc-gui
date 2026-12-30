@@ -435,20 +435,27 @@ export function rememberReplyOverlap(marker: Message, overlap: ReplyOverlap) {
   tentativeReplies.set(marker, overlap);
 }
 
-function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
+function pendingOverlap(messages: Message[], turn: number) {
   // A historical plan may have loaded after the transcript. Live plan
   // requests settle the segment, which the live check below still enforces.
   let end = messages.length;
   while (end && messages[end - 1].planReview) end--;
-  if (!end) return messages;
+  if (!end) return;
   const pair = tentativeReplies.get(messages[end - 1]);
-  if (!pair) return messages;
+  if (!pair) return;
   const start = end - pair.distance;
   if (start < 0 || pair.live.some((row, i) => {
     const current = messages[start + i];
     return !current.live || current.observedTurn !== turn || row.observedTurn !== turn ||
       current.text !== row.text || current.role !== row.role;
-  })) return messages;
+  })) return;
+  return { start, pair };
+}
+
+function resumeAfterCompaction(messages: Message[], turn: number): Message[] {
+  const overlap = pendingOverlap(messages, turn);
+  if (!overlap) return messages;
+  const { start, pair } = overlap;
   const out = messages.slice();
   for (const [i, row] of pair.live.entries()) {
     const current = messages[start + i];
@@ -644,6 +651,10 @@ export function appendToolMessages<T extends BySessionSlice>(
     const hasStarts = tools.some((tool) => !tool.patch);
     let settleEnd = messages.length;
     if (!hasStarts) {
+      // An observer's live text can sit before a history-only compaction
+      // marker until the next delta proves it belongs to a new reply.
+      const overlap = prev.observedTurn == null ? undefined : pendingOverlap(messages, prev.observedTurn);
+      if (overlap) settleEnd = overlap.start;
       while (settleEnd > settled) {
         const row = messages[settleEnd - 1];
         if (!row.live || (row.role !== "assistant" && row.role !== "thinking")) break;

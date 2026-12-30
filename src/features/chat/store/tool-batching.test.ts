@@ -491,6 +491,24 @@ describe("ordered tool batches", () => {
     expect(runRouting.get("new-run")).toBe(KEY);
   });
 
+  it.each([false, true])("respects Codex item boundaries across progress (new item=%s)", (separate) => {
+    const { store, deps } = setup();
+    handleEngineEvents([
+      tool("Agent", { toolCallId: "t" }),
+      event("delta", "I'm waiting."),
+      tool("Agent", { toolCallId: "t", patch: true, result: "done" }),
+      ...(separate ? [event("message", { role: "assistant", text: "" })] : []),
+      event("delta", "# Results"),
+      event("done", { usage: null }),
+    ], deps);
+    const rows = store.getState().bySession[KEY].messages;
+    expect(rows[0]).toMatchObject({ role: "tool", result: "done" });
+    expect(rows.slice(1).map(row => row.text)).toEqual(
+      separate ? ["I'm waiting.", "# Results"] : ["I'm waiting.# Results"],
+    );
+    expect(rows.every(row => !row.live)).toBe(true);
+  });
+
   it("keeps a fenced tree and the following heading together across late tool results", () => {
     const { store, deps } = setup();
     const start = "## Design tree\n\n```text\n├── Retrieval\n│   ├── Embedding runtime\n";
