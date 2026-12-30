@@ -246,6 +246,7 @@ export type SkillErrorCode =
   | "invalid_input"
   | "not_found"
   | "conflict"
+  | "stale_install"
   | "readonly"
   | "permission"
   | "network"

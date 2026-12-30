@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::extract::ws::Message;
 use flate2::{write::GzEncoder, Compression};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const MIN_GZIP_BYTES: usize = 16 * 1024;
 const MAX_GZIP_BYTES: usize = 16 * 1024 * 1024;
@@ -36,9 +36,27 @@ impl Encoding {
         Message::Text(hello.to_string().into())
     }
 
+    pub(super) async fn reply(
+        self,
+        command: &str,
+        id: Value,
+        result: Result<Value, String>,
+    ) -> Message {
+        let ok = result.is_ok();
+        let text = response_text(id, result);
+        if ok {
+            self.response(command, text).await
+        } else {
+            Message::Text(text.into())
+        }
+    }
+
     pub(super) async fn response(self, command: &str, text: String) -> Message {
         if !matches!(self, Self::Gzip)
-            || !matches!(command, "load_session_page" | "load_remote_session_page")
+            || !matches!(
+                command,
+                "load_session_page" | "load_remote_session_page" | "load_all_session_messages"
+            )
             || !(MIN_GZIP_BYTES..=MAX_GZIP_BYTES).contains(&text.len())
         {
             return Message::Text(text.into());
@@ -57,6 +75,18 @@ impl Encoding {
     }
 }
 
+// json! serializes interpolated values into a new tree. Move the already
+// decoded fields instead, and release the page before awaiting compression.
+fn response_text(id: Value, result: Result<Value, String>) -> String {
+    let mut frame = json!({"type":"response", "id":null, "ok":result.is_ok()});
+    frame["id"] = id;
+    match result {
+        Ok(payload) => frame["payload"] = payload,
+        Err(error) => frame["error"] = Value::String(error),
+    }
+    frame.to_string()
+}
+
 fn compress(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(bytes).ok()?;
@@ -70,6 +100,27 @@ mod tests {
     use flate2::read::GzDecoder;
 
     use super::*;
+
+    #[tokio::test]
+    async fn reply_preserves_json_order_escaping_and_uncompressed_errors() {
+        let payload = json!({"messages":[{"text":"中文\n🚀"}], "nextBefore":null});
+        let error = "invalid args: \"路径\"".repeat(2000);
+        for id in [
+            Value::Null,
+            json!(123),
+            json!("\\\n\""),
+            json!({"key":[true]}),
+        ] {
+            let ok = json!({"type":"response","id":id,"ok":true,"payload":payload});
+            let fail = json!({"type":"response","id":id,"ok":false,"error":error});
+            for (result, expected) in [(Ok(payload.clone()), ok), (Err(error.clone()), fail)] {
+                let reply = Encoding::Gzip
+                    .reply("load_session_page", id.clone(), result)
+                    .await;
+                assert_eq!(reply, Message::Text(expected.to_string().into()));
+            }
+        }
+    }
 
     #[test]
     fn remote_wire_hello_keeps_legacy_and_confirms_negotiated_encoding() {
@@ -109,6 +160,10 @@ mod tests {
             .read_to_string(&mut decoded)
             .unwrap();
         assert_eq!(decoded, original);
+        assert!(matches!(
+            Encoding::Gzip.response("load_all_session_messages", original.clone()).await,
+            Message::Binary(compressed) if compressed.len() < original.len()
+        ));
         for (encoding, command, text) in [
             (Encoding::Legacy, "load_session_page", original.clone()),
             (Encoding::Gzip, "list_sessions", original),

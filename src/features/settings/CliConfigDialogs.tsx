@@ -38,6 +38,8 @@ export function CliProviderDialog({ cli }: { cli: CliConfigState }) {
             }
           : undefined
       }
+      busy={cli.busy}
+      error={cli.error}
       onSubmit={saveProvider}
       onCancel={() => setDialog(null)}
     />

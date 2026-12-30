@@ -51,6 +51,37 @@ function atPolyfill(this: ArrayLike<unknown>, index: number): unknown {
   return position === null ? undefined : this[position];
 }
 
+function findLastPolyfill<T>(
+  this: T[],
+  predicate: (value: T, index: number, items: T[]) => unknown,
+  thisArg?: unknown,
+) {
+  if (typeof predicate !== "function") throw new TypeError("Expected a predicate");
+  for (let i = this.length - 1; i >= 0; i--) {
+    const value = this[i];
+    if (predicate.call(thisArg, value, i, this)) return value;
+  }
+}
+
+function findLastIndexPolyfill<T>(
+  this: T[],
+  predicate: (value: T, index: number, items: T[]) => unknown,
+  thisArg?: unknown,
+): number {
+  if (typeof predicate !== "function") throw new TypeError("Expected a predicate");
+  for (let i = this.length - 1; i >= 0; i--) {
+    if (predicate.call(thisArg, this[i], i, this)) return i;
+  }
+  return -1;
+}
+
+function throwIfAbortedPolyfill(this: AbortSignal): void {
+  if (!this.aborted) return;
+  // Older WebViews support cancellation but may not expose the reason.
+  if (this.reason !== undefined) throw this.reason;
+  throw new DOMException("Aborted", "AbortError");
+}
+
 function stringAtPolyfill(this: string, index: number): string | undefined {
   const value = String(this);
   const position = normalizeIndex(index, value.length);
@@ -135,6 +166,11 @@ export function installEngineCompatPolyfills(): void {
   defineMethod(Object, "hasOwn", hasOwnPolyfill);
   defineMethod(Promise, "withResolvers", withResolversPolyfill);
   defineMethod(Array.prototype, "at", atPolyfill);
+  defineMethod(Array.prototype, "findLast", findLastPolyfill);
+  defineMethod(Array.prototype, "findLastIndex", findLastIndexPolyfill);
+  if (typeof AbortSignal !== "undefined") {
+    defineMethod(AbortSignal.prototype, "throwIfAborted", throwIfAbortedPolyfill);
+  }
   defineMethod(String.prototype, "at", stringAtPolyfill);
   defineMethod(URL, "canParse", canParsePolyfill);
   defineMethod(globalThis as unknown as object, "structuredClone", structuredClonePolyfill);

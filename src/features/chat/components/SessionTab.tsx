@@ -1,8 +1,8 @@
 import X from "lucide-react/dist/esm/icons/x";
-import { useTranslation } from "react-i18next";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { LucideIcon } from "lucide-react";
 import { cx } from "@/utils/cx";
+import { ThreadStatusDot } from "@/components/application/ai-chat/repo-status";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import type { ActiveSession } from "../store/persistence";
 
@@ -55,54 +55,20 @@ function TabLeadingIcon({
   );
 }
 
-/** Same status dots as the sidebar: breathing blue while the turn streams,
- * solid green for unseen finished activity, accent for a pending notice the
- * user has not read yet (the release-notes tab's new version). */
-function TabStatusDot({
-  streaming,
-  retrying,
-  unseen,
-  unread,
-}: {
-  streaming: boolean;
-  retrying?: boolean;
-  unseen?: boolean;
-  unread?: string;
-}) {
-  const { t } = useTranslation();
-  if (streaming) {
-    return (
-      <span
-        className={cx(
-          "sidebar-thread-status sidebar-thread-status-processing",
-          retrying && "sidebar-thread-status-retrying",
-        )}
-        role="status"
-        aria-label={t("chat.sessionRunning")}
-        title={t("chat.sessionRunning")}
-      />
-    );
-  }
-  if (unseen) {
-    return (
-      <span
-        className="sidebar-thread-status sidebar-thread-status-unseen"
-        aria-label={t("chat.sessionUnseen")}
-        title={t("chat.sessionUnseen")}
-      />
-    );
-  }
-  if (unread) {
-    return (
-      <span
-        className="size-1.5 shrink-0 rounded-full bg-accent-500"
-        role="status"
-        aria-label={unread}
-        title={unread}
-      />
-    );
-  }
-  return null;
+interface SessionTabProps {
+  tab: SessionTabItem;
+  isActive: boolean;
+  /** This tab is the one being drag-reordered. */
+  dragged: boolean;
+  /** Drop indicator side, null when this tab is not the drop target. */
+  dropBefore: boolean | null;
+  closeLabel: string;
+  /** Right-click menu anchor; omitted when the strip has no tab menu. */
+  onShowMenu?: (tab: SessionTabItem, position: { x: number; y: number }) => void;
+  onSelect: (key: string) => void;
+  onClose: (key: string) => void;
+  onPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  suppressClickRef: React.MutableRefObject<boolean>;
 }
 
 /** One tab in the strip: icon, status dots, label, drop indicator, close
@@ -119,21 +85,7 @@ export function SessionTab({
   onClose,
   onPointerDown,
   suppressClickRef,
-}: {
-  tab: SessionTabItem;
-  isActive: boolean;
-  /** This tab is the one being drag-reordered. */
-  dragged: boolean;
-  /** Drop indicator side, null when this tab is not the drop target. */
-  dropBefore: boolean | null;
-  closeLabel: string;
-  /** Right-click menu anchor; omitted when the strip has no tab menu. */
-  onShowMenu?: (tab: SessionTabItem, position: { x: number; y: number }) => void;
-  onSelect: (key: string) => void;
-  onClose: (key: string) => void;
-  onPointerDown?: (e: ReactPointerEvent<HTMLDivElement>) => void;
-  suppressClickRef: React.MutableRefObject<boolean>;
-}) {
+}: SessionTabProps) {
   return (
     <div
       data-tab-key={tab.key}
@@ -177,7 +129,7 @@ export function SessionTab({
         className="flex min-w-0 flex-1 cursor-default items-center gap-1.5"
       >
         <TabLeadingIcon icon={tab.icon} engine={tab.engine} />
-        <TabStatusDot streaming={tab.streaming} retrying={tab.retrying} unseen={tab.unseen} unread={tab.unread} />
+        <ThreadStatusDot streaming={tab.streaming} retrying={tab.retrying} unseen={tab.unseen} unread={tab.unread} />
         {tab.dirty && (
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-foreground-icon-primary" />
         )}

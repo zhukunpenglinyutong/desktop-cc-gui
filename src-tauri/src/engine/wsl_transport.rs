@@ -466,6 +466,14 @@ pub async fn run_script_output_bounded(
     upload_script(transport, &body, &remote_path).await?;
     let mut command = base_ssh_command(transport);
     command.arg(wsl_command_string(transport, &["bash", &remote_path]));
+    bounded_output(command, max_stdout_bytes, REMOTE_CALL_TIMEOUT).await
+}
+
+async fn bounded_output(
+    mut command: Command,
+    max_stdout_bytes: usize,
+    deadline: Duration,
+) -> Result<String, String> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -484,86 +492,59 @@ pub async fn run_script_output_bounded(
         .take()
         .ok_or_else(|| "远程命令缺少 stderr 管道".to_string())?;
 
-    let read = async move {
-        use tokio::io::AsyncReadExt as _;
-        const STDERR_KEEP: usize = 64 * 1024;
-        // stdout 由读取任务独占:超限后立即关闭管道,远端继续写会得到 SIGPIPE,
-        // 不会因管道写满而把 stderr 的 EOF 拖到超时。
-        let read_stdout = async move {
-            let mut out_chunk = [0u8; 64 * 1024];
-            let mut out: Vec<u8> = Vec::new();
-            let mut exceeded = false;
-            let mut read_failed: Option<std::io::Error> = None;
-            let mut stdout = stdout;
-            loop {
-                match stdout.read(&mut out_chunk).await {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if out.len() + n > max_stdout_bytes {
-                            exceeded = true;
-                            break;
-                        }
-                        out.extend_from_slice(&out_chunk[..n]);
-                    }
-                    Err(e) => {
-                        read_failed = Some(e);
-                        break;
-                    }
-                }
-            }
-            drop(stdout);
-            (out, exceeded, read_failed)
-        };
-        // 并发读 stderr:只保留开头一段供报错使用,持续读到 EOF,避免远端因管道写满阻塞。
-        let read_stderr = async move {
-            let mut err_chunk = [0u8; 8 * 1024];
-            let mut err: Vec<u8> = Vec::new();
-            let mut stderr = stderr;
-            loop {
-                match stderr.read(&mut err_chunk).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if err.len() < STDERR_KEEP {
-                            let room = STDERR_KEEP - err.len();
-                            err.extend_from_slice(&err_chunk[..n.min(room)]);
-                        }
-                    }
-                }
-            }
-            err
-        };
-        let ((out, exceeded, read_failed), err) = tokio::join!(read_stdout, read_stderr);
-        (out, err, exceeded, read_failed)
+    use tokio::io::AsyncReadExt as _;
+    // A read error or overflow must cancel the other pipe and the exit wait.
+    // EOF on both pipes does not imply the process has exited.
+    let read_stdout = async move {
+        let mut out = Vec::new();
+        stdout
+            .take(max_stdout_bytes.saturating_add(1) as u64)
+            .read_to_end(&mut out)
+            .await
+            .map_err(|e| format!("读取远程输出失败: {e}"))?;
+        if out.len() > max_stdout_bytes {
+            return Err(format!("远程输出超过上限({max_stdout_bytes}B),已中止读取"));
+        }
+        Ok(out)
     };
-
-    let (out, err, exceeded, read_failed) =
-        match tokio::time::timeout(REMOTE_CALL_TIMEOUT, read).await {
-            Ok(result) => result,
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(format!(
-                    "远程命令超时({}s,检查远程主机 wsl.exe 是否无响应)",
-                    REMOTE_CALL_TIMEOUT.as_secs()
-                ));
-            }
+    let read_stderr = async move {
+        let mut stderr = stderr;
+        let mut err = Vec::new();
+        // Keep only the diagnostic prefix, then drain to avoid backpressure.
+        (&mut stderr)
+            .take(64 * 1024)
+            .read_to_end(&mut err)
+            .await
+            .map_err(|e| format!("读取远程错误输出失败: {e}"))?;
+        tokio::io::copy(&mut stderr, &mut tokio::io::sink())
+            .await
+            .map_err(|e| format!("读取远程错误输出失败: {e}"))?;
+        Ok(err)
+    };
+    let result = tokio::time::timeout(deadline, async {
+        let wait = async {
+            child
+                .wait()
+                .await
+                .map_err(|e| format!("远程命令执行失败: {e}"))
         };
-    if exceeded {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        return Err(format!(
-            "远程输出超过上限({max_stdout_bytes}B),已中止读取"
-        ));
-    }
-    if let Some(e) = read_failed {
-        let _ = child.start_kill();
-        let _ = child.wait().await;
-        return Err(format!("读取远程输出失败: {e}"));
-    }
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| format!("远程命令执行失败: {e}"))?;
+        tokio::try_join!(read_stdout, read_stderr, wait)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "远程命令超时({}s,检查远程主机 wsl.exe 是否无响应)",
+            deadline.as_secs()
+        ))
+    });
+    let (out, err, status) = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(error);
+        }
+    };
     if !status.success() {
         return Err(format!(
             "远程命令退出码 {:?}: {}",
@@ -599,6 +580,29 @@ pub fn transport_for_workspace(db: &crate::db::Db, workspace_path: &str) -> Opti
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_transport_covers_exit_and_does_not_wait_for_stderr_after_overflow() {
+        async fn run(script: &str) -> Result<String, String> {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            bounded_output(command, 4, Duration::from_millis(400)).await
+        }
+        assert!(run("exec 1>&- 2>&-; exec sleep 2")
+            .await
+            .unwrap_err()
+            .contains("超时"));
+        assert!(run("printf abcde; exec sleep 2")
+            .await
+            .unwrap_err()
+            .contains("超过上限"));
+        assert_eq!(run("printf abcd").await.unwrap(), "abcd\n");
+        assert!(run("echo failed >&2; exit 9")
+            .await
+            .unwrap_err()
+            .contains("failed"));
+    }
 
     #[test]
     fn private_script_upload_rejects_non_generated_paths() {

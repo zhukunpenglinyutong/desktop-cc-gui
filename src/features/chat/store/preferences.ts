@@ -1,3 +1,4 @@
+import { nextCatalogRevision } from "./selection-persistence";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
@@ -11,7 +12,7 @@ import {
 import { EMPTY_SESSION, patchSession, detachPendingLaunch } from "./stream";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { canonicalProvider, isRemoteWorkspace, sessionProvider, usesEngineDefaultProvider } from "./selection";
-import { persistSettings } from "./settings-persist";
+import { persistSettings, updateSettings } from "@/features/settings/settings-write";
 import type { ChatStore } from "./types";
 import type { StoreGet, StoreSet } from "./context";
 import { nativeModelPick, type TabHelpers } from "./tabs";
@@ -116,15 +117,14 @@ export function createPreferenceActions(
       set({ permission });
     },
     setOmpServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, ompOpenaiServiceTier: tier });
+      await updateSettings(() => ({ ompOpenaiServiceTier: tier }));
       set({ ompServiceTier: tier });
     },
     setCodexServiceTier: async (tier) => {
-      const settings = await ipc.getAppSettings();
-      await ipc.updateAppSettings({ ...settings, codexServiceTier: tier });
+      await updateSettings(() => ({ codexServiceTier: tier }));
       set({ codexServiceTier: tier });
     },
+
     setEffort: async (engine, effort) => {
       const active = get().active;
       if (active?.engine === engine && active.sessionId) {
@@ -189,15 +189,18 @@ export function createPreferenceActions(
         activeModel: "", requestedModel: "", reportedModel: null, localModelPick: undefined,
       };
       const switchNative = async (tab: ActiveSession, sessionId: string) => {
+        const requested = nextCatalogRevision();
         await ipc.rememberSessionProvider(engine, sessionId, id, changed);
         const key = sessionKey(engine, sessionId, tab.workspacePath);
         const { bySession, sessions } = get();
+        if ((bySession[key]?.providerChoice?.requested ?? 0) > requested) return;
         stampTab(tab, { provider: undefined, ...(changed ? { model: undefined } : {}) }, {
           bySession: {
             ...bySession,
             [key]: {
               ...(bySession[key] ?? EMPTY_SESSION),
               activeProvider: id,
+              providerChoice: { requested, committed: nextCatalogRevision() },
               ...(changed ? resetModel : {}),
             },
           },

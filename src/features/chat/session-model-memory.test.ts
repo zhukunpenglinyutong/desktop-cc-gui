@@ -1,86 +1,23 @@
+import { modelFixture, SID, WS } from "./model-memory-test-fixture";
+import { deps } from "./chat-turn-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { handleEngineEvents, type EngineEventDeps } from "./store/engine-events";
+import { handleEngineEvents } from "./store/engine-events";
 import { sessionKey } from "./store/persistence";
 import { sessionLaunchModel, sessionProvider } from "./store/selection";
 import { EMPTY_SESSION, resolveSessionModel, resolveSessionEffort, runRouting, settledRuns } from "./store/stream";
 
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
-    listPlanReviews: vi.fn(async () => []),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    listSessions: vi.fn(async () => []),
-    listArchivedSessions: vi.fn(async () => []),
-    listEngines: vi.fn(async () => []),
-    getCliConfig: vi.fn(async () => null),
-    rememberSessionProvider: vi.fn(async () => {}),
-    rescanSessions: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
-
-const WS = "S:\\AIWorker\\demo";
-const SID = "01a08ac1-a5b3-4a3f-9a4a-1ac1a08ac1a5";
+const { meta, reset } = modelFixture("omp", "千刀哥-cc/claude-opus-5");
 const KEY = sessionKey("omp", SID, WS);
 /** What the picker itself sent: the provider is part of the id. */
 const SENT = "agentrouter qunyou/deepseek-v4-flash";
 
-function meta(model?: string, effort?: string): SessionMeta {
-  return {
-    engine: "omp",
-    sessionId: SID,
-    workspacePath: WS,
-    filePath: "s.jsonl",
-    fileSize: 1,
-    fileMtimeMs: 1,
-    title: "继续任务",
-    preview: "",
-    createdAt: 1,
-    updatedAt: 2,
-    messageCount: 2,
-    pinned: false,
-    customTitle: null,
-    model: model ?? null,
-    effort: effort ?? null,
-  };
-}
-
-function deps(): EngineEventDeps {
-  return {
-    set: useChatStore.setState,
-    get: useChatStore.getState,
-    drainQueue: () => {},
-    markUnseenIfBackground: () => {},
-    upsertSessionMeta: () => {},
-  };
-}
-
 describe("a session's provider and model memory", () => {
   beforeEach(() => {
-    localStorage.clear();
-    vi.clearAllMocks();
+    reset();
     runRouting.clear();
     settledRuns.clear();
-    useChatStore.setState({
-      openTabs: [],
-      active: null,
-      unseen: {},
-      sessions: [],
-      providers: {},
-      engines: [],
-      workspaces: [],
-      models: { omp: "千刀哥-cc/claude-opus-5" },
-      bySession: {},
-      streamingByKey: {},
-    });
   });
 
   const baseline = { ...meta("old-model"), provider: "A", modelStamp: "9007199254740992" };

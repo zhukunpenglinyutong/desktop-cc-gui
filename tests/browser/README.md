@@ -407,7 +407,10 @@ disclosures frame by frame: collapsing the「WORKTREES · n」group, re-expandin
 it and expanding one worktree child row must each pass through intermediate
 region heights (a CSS height transition) instead of jumping
 between two values, and the rows must still be in the DOM while the region
-clips shut. The fixture drives the real AiChatSidebar and reports PASS with
+clips shut. The fixture also checks that worktree names retain their branch
+prefixes and that discovered and registered worktrees share the same text
+indent. It checks status icons and PR numbers from 200px to 480px.
+It drives the real AiChatSidebar and reports PASS with
 the sampled start/end heights and intermediate frame count; a broken version
 reads `0 intermediate frames`. Static props, no app, no backend.
 

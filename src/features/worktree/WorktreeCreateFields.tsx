@@ -15,32 +15,11 @@ import {
   DropdownPopover,
   DropdownTrigger,
 } from "@/components/base/dropdown/dropdown";
-import type { BranchInfo, PrPreview } from "@/lib/ipc";
+import type { BranchInfo, PrPreview, WorktreeInfo } from "@/lib/ipc";
 import { cx } from "@/utils/cx";
+import { dirNameOf } from "./pr-input";
 
-/** Searchable branch picker mirroring the changes panel's branch dropdown
- *  (trigger + sticky search + scrollable rows). `blocked` names render as
- *  disabled plain rows with the reason — not as fake buttons. */
-export function BranchCombobox({
-  branches,
-  value,
-  onSelect,
-  placeholder,
-  blocked,
-  blockedReason,
-  ariaLabel,
-  remoteLabel,
-}: {
-  branches: BranchInfo[];
-  value: string | null;
-  onSelect: (name: string) => void;
-  placeholder: string;
-  blocked?: Set<string>;
-  blockedReason?: string;
-  ariaLabel: string;
-  /** Trailing tag on remote-tracking rows (t("git.remoteBranch")). */
-  remoteLabel: string;
-}) {
+function useBranchChoices(branches: BranchInfo[]) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -54,6 +33,81 @@ export function BranchCombobox({
     const q = query.trim().toLowerCase();
     return branches.filter((b) => !q || b.name.toLowerCase().includes(q));
   }, [branches, query]);
+  return { open, setOpen, query, setQuery, searchRef, filtered };
+}
+
+function checkoutReason(checkout: WorktreeInfo) {
+  if (checkout.isMain) return "worktree.mainCheckout";
+  if (checkout.prunable) return "worktree.missingDirectory";
+  return "worktree.existingBranchOccupied";
+}
+
+function BranchOption({ branch, checkout, onSelect, remoteLabel }: {
+  branch: BranchInfo;
+  checkout?: WorktreeInfo;
+  onSelect: (name: string) => void;
+  remoteLabel: string;
+}) {
+  const { t } = useTranslation();
+  if (checkout) {
+    const reason = t(checkoutReason(checkout));
+    return (
+      <div
+        aria-disabled="true"
+        className="flex w-full min-w-0 cursor-not-allowed flex-col rounded-lg p-2 text-body-medium text-text-disabled"
+        title={`${branch.name}\n${reason} · ${checkout.path}`}
+      >
+        <span className="truncate">{branch.name}</span>
+        <span className="truncate text-caption-1-regular text-text-tertiary">
+          {reason} · {dirNameOf(checkout.path)}
+        </span>
+      </div>
+    );
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(branch.name)}
+      className="flex w-full items-center gap-2 rounded-lg p-2 text-left text-body-medium text-text-primary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+    >
+      <span className="truncate">{branch.name}</span>
+      {branch.isRemote && (
+        <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
+          {remoteLabel}
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** Searchable branch picker mirroring the changes panel's branch dropdown
+ *  (trigger + sticky search + scrollable rows). `blocked` names render as
+ *  disabled plain rows with the reason — not as fake buttons. */
+export function BranchCombobox({
+  branches,
+  value,
+  onSelect,
+  placeholder,
+  blocked,
+  ariaLabel,
+  remoteLabel,
+}: {
+  branches: BranchInfo[];
+  value: string | null;
+  onSelect: (name: string) => void;
+  placeholder: string;
+  blocked?: Map<string, WorktreeInfo>;
+  ariaLabel: string;
+  /** Trailing tag on remote-tracking rows (t("git.remoteBranch")). */
+  remoteLabel: string;
+}) {
+  const { open, setOpen, query, setQuery, searchRef, filtered } = useBranchChoices(branches);
+  const select = (name: string) => {
+    onSelect(name);
+    setOpen(false);
+    setQuery("");
+  };
+
   return (
     <Dropdown isOpen={open} onOpenChange={setOpen}>
       <DropdownTrigger
@@ -69,7 +123,11 @@ export function BranchCombobox({
         </span>
         <ChevronDown aria-hidden className="ml-auto size-4 shrink-0 text-foreground-icon-tertiary" />
       </DropdownTrigger>
-      <DropdownPopover aria-label={ariaLabel} placement="bottom start" className="max-h-80!">
+      <DropdownPopover
+        aria-label={ariaLabel}
+        placement="bottom start"
+        className={cx("max-h-80!", blocked && "w-[min(var(--trigger-width,26rem),calc(100vw-2rem))]!")}
+      >
         <div className="sticky -top-2.5 z-10 -mx-2.5 -mt-2.5 bg-background-primary-default px-2.5 pt-2.5 pb-1">
           <div className="flex h-8 items-center gap-1.5 rounded-lg border border-border-button-default px-2">
             <Search aria-hidden className="size-4 shrink-0 text-foreground-icon-secondary" />
@@ -82,42 +140,15 @@ export function BranchCombobox({
             />
           </div>
         </div>
-        {filtered.map((b) => {
-          const isBlocked = blocked?.has(b.name) ?? false;
-          if (isBlocked) {
-            return (
-              <div
-                key={`${b.isRemote ? "r" : "l"}:${b.name}`}
-                className="flex w-full cursor-not-allowed items-center gap-2 rounded-lg p-2 text-body-medium text-text-disabled"
-                title={blockedReason}
-              >
-                <span className="truncate">{b.name}</span>
-                <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
-                  {blockedReason}
-                </span>
-              </div>
-            );
-          }
-          return (
-            <button
-              key={`${b.isRemote ? "r" : "l"}:${b.name}`}
-              type="button"
-              onClick={() => {
-                onSelect(b.name);
-                setOpen(false);
-                setQuery("");
-              }}
-              className="flex w-full items-center gap-2 rounded-lg p-2 text-left text-body-medium text-text-primary outline-none hover:bg-background-secondary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-            >
-              <span className="truncate">{b.name}</span>
-              {b.isRemote && (
-                <span className="ml-auto shrink-0 text-caption-1-regular text-text-tertiary">
-                  {remoteLabel}
-                </span>
-              )}
-            </button>
-          );
-        })}
+        {filtered.map((b) => (
+          <BranchOption
+            key={`${b.isRemote ? "r" : "l"}:${b.name}`}
+            branch={b}
+            checkout={blocked?.get(b.name)}
+            onSelect={select}
+            remoteLabel={remoteLabel}
+          />
+        ))}
       </DropdownPopover>
     </Dropdown>
   );
@@ -310,7 +341,7 @@ export function ExistingBranchFields({
 }: {
   existing: string | null;
   branches: BranchInfo[];
-  occupied: Set<string>;
+  occupied: Map<string, WorktreeInfo>;
   onExistingSelect: (name: string) => void;
 }) {
   const { t } = useTranslation();
@@ -325,7 +356,6 @@ export function ExistingBranchFields({
         onSelect={onExistingSelect}
         placeholder={t("worktree.existingBranchPlaceholder")}
         blocked={occupied}
-        blockedReason={t("worktree.existingBranchOccupied")}
         ariaLabel={t("worktree.existingBranchLabel")}
         remoteLabel={t("git.remoteBranch")}
       />

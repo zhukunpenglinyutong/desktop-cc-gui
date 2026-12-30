@@ -240,4 +240,73 @@ describe("ExecutionPicker", () => {
     // 运行快照只读：没有可点击的弹层触发器。
     expect(container.querySelector("button")).toBeNull();
   });
+
+  it("dismisses only when a pointer press lands outside the picker", async () => {
+    await mount();
+    await clickText("Claude Code");
+    const select = container.querySelector("dialog select")!;
+    act(() => {
+      select.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    });
+    expect(container.querySelector("dialog select")).toBe(select);
+    await changeSelect("模型", "model-b");
+    expect(useMissionStore.getState().flows[0].execution?.model).toBe("model-b");
+    act(() => {
+      document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    });
+    expect(container.querySelector("dialog")).toBeNull();
+  });
+
+  it("isolates the catalog while switching workspaces and ignores late responses", async () => {
+    chatState.workspaces = [
+      { path: "/w1", name: "项目A" },
+      { path: "/w2", name: "项目B" },
+    ];
+    await mount();
+    await clickText("Claude Code");
+    expect(container.textContent).toContain("模型A");
+    let resolveSecond!: (value: Awaited<ReturnType<typeof listEngineModels>>) => void;
+    listEngineModels.mockImplementationOnce(() => new Promise((resolve) => {
+      resolveSecond = resolve;
+    }));
+    await changeSelect("工作区", "/w2");
+    expect(listEngineModels).toHaveBeenLastCalledWith("claude", "/w2");
+    expect(container.textContent).not.toContain("模型A");
+    await changeSelect("工作区", "/w1");
+    await act(async () => {
+      resolveSecond({
+        models: [{ id: "stale", name: "过时目录", provider: "anthropic" }],
+        authoritative: true,
+      });
+    });
+    expect(container.textContent).toContain("模型A");
+    expect(container.textContent).not.toContain("过时目录");
+  });
+
+  it("reports an unavailable pinned engine without loading a fallback catalog", async () => {
+    useMissionStore.getState().setFlowExecution("flow-1", {
+      engine: "missing",
+      model: null,
+      workspacePath: "/w1",
+      providerId: null,
+      effort: null,
+    });
+    await mount();
+    expect(container.textContent).toContain("执行配置的引擎不可用：missing");
+    expect(container.querySelector("button")).toBeNull();
+    expect(listEngineModels).not.toHaveBeenCalled();
+  });
+
+  it("reports a failed model lookup and retries when reopened", async () => {
+    listEngineModels.mockRejectedValueOnce(new Error("offline"));
+    await mount();
+    await clickText("Claude Code");
+    expect(container.textContent).toContain("模型列表读取失败");
+    expect(container.textContent).not.toContain("模型A");
+    await clickText("Claude Code");
+    await clickText("Claude Code");
+    expect(container.textContent).toContain("模型A");
+    expect(container.textContent).not.toContain("模型列表读取失败");
+    expect(listEngineModels).toHaveBeenCalledTimes(2);
+  });
 });

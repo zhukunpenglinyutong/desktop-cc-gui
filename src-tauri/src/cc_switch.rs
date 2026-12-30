@@ -308,11 +308,9 @@ fn env_str(env: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Convert one cc-switch provider into our channel value. Keeps the original
-/// `settingsConfig` verbatim: provider_files merges its raw `env` /
-/// `config` first when materializing the CLI's native config, so extra keys
-/// (e.g. ANTHROPIC_SMALL_FAST_MODEL) survive the import.
-fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
+type ProviderFields = serde_json::Map<String, Value>;
+
+fn provider_metadata(id: &str, p: &Value) -> ProviderFields {
     let mut out = serde_json::Map::new();
     let name = p["name"].as_str().unwrap_or(id);
     out.insert("name".into(), Value::String(name.to_string()));
@@ -325,53 +323,24 @@ fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
     if let Some(color) = p.get("iconColor").and_then(Value::as_str) {
         out.insert("iconColor".into(), Value::String(color.to_string()));
     }
+    out
+}
 
-    let sc = &p["settingsConfig"];
-    match engine {
-        // Claude/Grok: convention fields live in settingsConfig.env.
-        "claude" | "grok" => {
-            let env = &sc["env"];
-            let (base, key, model) = if engine == "claude" {
-                (
-                    "ANTHROPIC_BASE_URL",
-                    "ANTHROPIC_AUTH_TOKEN",
-                    "ANTHROPIC_MODEL",
-                )
-            } else {
-                ("GROK_BASE_URL", "GROK_API_KEY", "GROK_MODEL")
-            };
-            if let Some(v) = env_str(env, base) {
-                out.insert("baseUrl".into(), Value::String(v));
-            }
-            if let Some(v) = env_str(env, key) {
-                out.insert("apiKey".into(), Value::String(v));
-            }
-            if let Some(v) = env_str(env, model) {
-                out.insert("model".into(), Value::String(v));
-            }
+fn add_env_fields(out: &mut ProviderFields, engine: &str, env: &Value) {
+    let (base, key, model) = if engine == "claude" {
+        (
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_MODEL",
+        )
+    } else {
+        ("GROK_BASE_URL", "GROK_API_KEY", "GROK_MODEL")
+    };
+    for (field, key) in [("baseUrl", base), ("apiKey", key), ("model", model)] {
+        if let Some(v) = env_str(env, key) {
+            out.insert(field.into(), Value::String(v));
         }
-        // Codex: { auth: { OPENAI_API_KEY }, config: <config.toml text> }.
-        "codex" => {
-            if let Some(v) = env_str(&sc["auth"], "OPENAI_API_KEY") {
-                out.insert("apiKey".into(), Value::String(v));
-            }
-            if let Some(toml_text) = sc["config"].as_str() {
-                if let Ok(tbl) = toml::from_str::<Value>(toml_text) {
-                    if let Some(m) = tbl["model"].as_str() {
-                        out.insert("model".into(), Value::String(m.to_string()));
-                    }
-                    if let Some(url) = codex_config_base_url(&tbl) {
-                        out.insert("baseUrl".into(), Value::String(url.to_owned()));
-                    }
-                }
-            }
-        }
-        _ => {}
     }
-
-    out.insert("source".into(), Value::String("cc-switch".into()));
-    out.insert("ccsId".into(), Value::String(id.to_string()));
-    Value::Object(out)
 }
 
 fn codex_config_base_url(config: &Value) -> Option<&str> {
@@ -382,6 +351,40 @@ fn codex_config_base_url(config: &Value) -> Option<&str> {
         _ => return None,
     };
     provider.get("base_url")?.as_str().map(str::trim).filter(|url| !url.is_empty())
+}
+
+fn add_codex_fields(out: &mut ProviderFields, sc: &Value) {
+    if let Some(v) = env_str(&sc["auth"], "OPENAI_API_KEY") {
+        out.insert("apiKey".into(), Value::String(v));
+    }
+    let Some(config) = sc["config"]
+        .as_str()
+        .and_then(|raw| toml::from_str::<Value>(raw).ok())
+    else {
+        return;
+    };
+    if let Some(model) = config["model"].as_str() {
+        out.insert("model".into(), Value::String(model.to_string()));
+    }
+    if let Some(url) = codex_config_base_url(&config) {
+        out.insert("baseUrl".into(), Value::String(url.to_string()));
+    }
+}
+
+/// Convert one cc-switch provider into our channel value. Preserve the original
+/// `settingsConfig` so custom fields survive channel overrides and migration.
+fn convert_provider(engine: &str, id: &str, p: &Value) -> Value {
+    let mut out = provider_metadata(id, p);
+    let config = &p["settingsConfig"];
+    match engine {
+        "claude" | "grok" => add_env_fields(&mut out, engine, &config["env"]),
+        "codex" => add_codex_fields(&mut out, config),
+        _ => {}
+    }
+
+    out.insert("source".into(), Value::String("cc-switch".into()));
+    out.insert("ccsId".into(), Value::String(id.to_string()));
+    Value::Object(out)
 }
 
 /// Merge one engine's cc-switch providers into our config. `prune` removes
@@ -523,6 +526,8 @@ pub fn import_cc_switch_from_path(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn codex_inline_selected_provider_is_order_independent() {
         for entries in [
@@ -535,7 +540,49 @@ mod tests {
         }
     }
 
-    use super::*;
+    #[test]
+    fn codex_import_uses_selected_url_and_preserves_unparseable_config() {
+        let mut provider = serde_json::json!({
+            "icon": "star",
+            "iconColor": 7,
+            "settingsConfig": {
+                "auth": { "OPENAI_API_KEY": "  fixture  " },
+                "config": concat!(
+                    "model_provider = 'b'\n",
+                    "[model_providers.a]\nbase_url = 0\n",
+                    "[model_providers.b]\nbase_url = 'first'\n",
+                    "[model_providers.c]\nbase_url = 'second'"
+                )
+            }
+        });
+        let converted = convert_provider("codex", "test", &provider);
+        assert_eq!(converted["baseUrl"], "first");
+        assert!(converted.get("model").is_none());
+        provider["settingsConfig"]["config"] = Value::String("[broken".into());
+        assert_eq!(
+            convert_provider("codex", "test", &provider),
+            serde_json::json!({
+                "name": "test", "source": "cc-switch", "ccsId": "test", "icon": "star",
+                "settingsConfig": provider["settingsConfig"], "apiKey": "fixture"
+            })
+        );
+    }
+
+    #[test]
+    fn grok_import_ignores_blank_and_unrelated_env_fields() {
+        let provider = serde_json::json!({
+            "name": "Grok", "settingsConfig": {"env": {
+                "GROK_BASE_URL": "  ", "GROK_MODEL": " test ", "ANTHROPIC_AUTH_TOKEN": "unused"
+            }}
+        });
+        assert_eq!(
+            convert_provider("grok", "id", &provider),
+            serde_json::json!({
+                "name": "Grok", "source": "cc-switch", "ccsId": "id", "model": "test",
+                "settingsConfig": provider["settingsConfig"]
+            })
+        );
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let dir =

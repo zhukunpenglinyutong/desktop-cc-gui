@@ -116,15 +116,16 @@ describe("closedTabCache eviction", () => {
       question: { status: "pending", runId: "q", requestId: "1", questions: [] },
     };
     const queue = [{ id: "next", text: "next", images: ["image"], queuedAt: 0 }];
+    const historySource = { workspacePath: "/ws", remote: true, remotePath: "/remote/s1.jsonl" };
     const session = {
       ...makeSession(1), subagentHistory: makeSession(8_000_000).messages,
-      interrupted: true, queue, requestedModel: "model",
+      interrupted: true, queue, requestedModel: "model", historySource,
     };
     session.messages.push(question);
     const { store, actions } = setup([makeTab("s1")], { "omp/s1": session });
     actions.closeTab("omp", "s1", "/ws");
     expect(store.getState().bySession["omp/s1"]).toMatchObject({
-      historyEvicted: true, messages: [question], subagentHistory: [],
+      historyEvicted: true, historySource, messages: [question], subagentHistory: [],
       queue, interrupted: true, requestedModel: "model",
     });
   });

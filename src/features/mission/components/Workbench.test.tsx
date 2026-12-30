@@ -113,4 +113,40 @@ describe("MissionWorkbench frame", () => {
     clickText("关闭");
     expect(document.body.textContent).not.toContain("AI 负责编排，人掌握目标和决定");
   });
+
+  it("keeps the selected flow and its messages and suggestions across a remount", () => {
+    mount();
+    const demo = useMissionStore.getState().flows[0];
+    expect(container.textContent).toContain("失败自动重试 2 次");
+    expect(container.querySelector('[role=log]')?.textContent).toContain(demo.messages[0].text);
+    clickText("新建流程");
+    const id = useMissionStore.getState().selectedFlowId;
+    act(() => root.render(null));
+    mount();
+    expect(useMissionStore.getState().selectedFlowId).toBe(id);
+    expect(useMissionStore.getState().flows).toHaveLength(2);
+    expect(container.textContent).toContain("审查全部 PR，最多并发 5 个");
+    expect(container.textContent).not.toContain(demo.messages[0].text);
+    act(() => useMissionStore.getState().selectFlow(demo.id));
+    expect(container.querySelector('[role=log]')?.textContent).toContain(demo.messages[0].text);
+    expect(container.textContent).not.toContain("审查全部 PR，最多并发 5 个");
+  });
+
+  it("combines draft status and case-insensitive flow search without changing selection", () => {
+    mount();
+    const demo = useMissionStore.getState().flows[0];
+    clickText("新建流程");
+    const selected = useMissionStore.getState().selectedFlowId;
+    clickText("流程列表");
+    const rows = () => [...container.querySelectorAll("[data-flow]")].map((el) => el.getAttribute("data-flow"));
+    expect(rows()).toEqual([selected, demo.id]);
+    act(() => {
+      useMissionStore.getState().setFlowSearch("  pr ");
+      useMissionStore.getState().setFlowFilter("draft");
+    });
+    expect(rows()).toEqual([demo.id]);
+    act(() => useMissionStore.getState().setFlowFilter("running"));
+    expect(rows()).toEqual([]);
+    expect(useMissionStore.getState().selectedFlowId).toBe(selected);
+  });
 });

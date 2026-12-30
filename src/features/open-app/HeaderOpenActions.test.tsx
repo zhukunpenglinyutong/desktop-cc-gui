@@ -98,6 +98,19 @@ describe("HeaderOpenActions add-program", () => {
     });
   }
 
+  it("caches a missing icon across mounts without launching a program", async () => {
+    const app = { id: "custom-a", path: "/apps/demo", label: "Demo" };
+    writeCustomApps([app]);
+    mocks.getProgramIcon.mockClear().mockRejectedValueOnce(new Error("missing icon"));
+    mocks.openCustomProgram.mockClear();
+    await act(async () => root.render(<HeaderOpenActions workspacePath="/workspace" />));
+    expect(readCustomApps()).toEqual([{ ...app, icon: null }]);
+    await act(async () => root.render(null));
+    await act(async () => root.render(<HeaderOpenActions workspacePath="/workspace" />));
+    expect(mocks.getProgramIcon).toHaveBeenCalledExactlyOnceWith(app.path);
+    expect(mocks.openCustomProgram).not.toHaveBeenCalled();
+  });
+
   it("opens IDEA from the pinned button and reports launcher failures", async () => {
     await act(async () => {
       writePinnedIds(["idea"]);

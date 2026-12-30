@@ -242,32 +242,7 @@ function CliMenuTrigger({
  *  hovered engine's model flyout floating to the right. Row hover opens
  *  the flyout after the parent's hover-intent delay; keyboard focus opens
  *  it immediately. */
-function EngineMenuBody({
-  options,
-  value,
-  openEngine,
-  modelsByEngine,
-  models,
-  efforts,
-  query,
-  onQueryChange,
-  isMobile,
-  onSelectEngine,
-  onHoverEngine,
-  onHoverEngineEnd,
-  onFocusEngine,
-  onPickModel,
-  onEffortChange,
-  channelsByEngine,
-  selectedChannels,
-  onPickChannel,
-  ompServiceTier,
-  onOmpServiceTierChange,
-  codexServiceTier,
-  onCodexServiceTierChange,
-  onRefreshModels,
-  loadingEngines,
-}: {
+interface EngineMenuBodyProps {
   options: MenuOption[];
   value: string;
   /** Engine whose model flyout is open, null when closed. */
@@ -297,7 +272,34 @@ function EngineMenuBody({
   onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet. */
   loadingEngines?: readonly string[];
-}) {
+}
+
+function EngineMenuBody({
+  options,
+  value,
+  openEngine,
+  modelsByEngine,
+  models,
+  efforts,
+  query,
+  onQueryChange,
+  isMobile,
+  onSelectEngine,
+  onHoverEngine,
+  onHoverEngineEnd,
+  onFocusEngine,
+  onPickModel,
+  onEffortChange,
+  channelsByEngine,
+  selectedChannels,
+  onPickChannel,
+  ompServiceTier,
+  onOmpServiceTierChange,
+  codexServiceTier,
+  onCodexServiceTierChange,
+  onRefreshModels,
+  loadingEngines,
+}: EngineMenuBodyProps) {
   const flyoutOption = options.find((o) => o.id === openEngine);
   return (
     <div className="flex w-full flex-col">
@@ -432,25 +434,7 @@ function EngineModelDialog({
  * Picking a model in another engine's flyout switches to that engine (when
  * installed) and keeps the panel open for Fast / effort.
  */
-export function CliMenu({
-  options,
-  value,
-  onChange,
-  modelsByEngine,
-  models,
-  onModelChange,
-  efforts,
-  onEffortChange,
-  channelsByEngine,
-  selectedChannels,
-  onChannelChange,
-  ompServiceTier,
-  onOmpServiceTierChange,
-  codexServiceTier,
-  onCodexServiceTierChange,
-  onRefreshModels,
-  loadingEngines,
-}: {
+interface CliMenuProps {
   options: MenuOption[];
   value: string;
   onChange: (id: string) => void;
@@ -473,47 +457,13 @@ export function CliMenu({
   onRefreshModels?: (engineId: string) => void | Promise<void>;
   /** Engine ids whose catalog probe has not returned yet (loading hint). */
   loadingEngines?: readonly string[];
-}) {
-  const { t } = useTranslation();
-  const { isOpen, triggerRef, popoverRef, close, setOpen } = usePopoverState();
-  const current = options.find((o) => o.id === value);
+}
 
-  const selectedModelId = models[value] ?? "";
-  const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
-  const channelId = selectedChannels?.[value] ?? "";
-  const channelName = isOfficialProvider(channelId)
-    ? undefined
-    : channelsByEngine?.[value]?.find((channel) => channel.id === channelId)?.label;
-  const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
-  const triggerEffort: EffortLevel = efforts[value] ?? "medium";
-
-  // Which engine's model flyout is open. Pre-opens on the active engine so
-  // the current selection is visible the moment the menu opens.
-  const [openEngine, setOpenEngine] = useState<string | null>(null);
-  // Mobile has no hover, so the flyout never renders there; tapping an
-  // engine row opens the same panel as a second-level modal instead.
-  const isMobile = useMediaQuery(MOBILE_MEDIA);
-  const [dialogEngine, setDialogEngine] = useState<string | null>(null);
-  const [query, setQuery] = useState("");
-
-  // The filter belongs to the search, not to one engine: switching the flyout
-  // must not wipe what the user typed.
-  useEffect(() => {
-    setQuery("");
-  }, [dialogEngine]);
-
-  const handleOpenChange = (o: boolean) => {
-    if (!setOpen(o)) return;
-    clearHoverTimer();
-    setOpenEngine(o ? value : null);
-  };
-  // Every close path clears the search: outside press and close() skip
-  // handleOpenChange above.
-  useEffect(() => {
-    if (!isOpen) setQuery("");
-  }, [isOpen]);
-
-  const dialogOption = options.find((o) => o.id === dialogEngine);
+function useEngineHover(
+  canBrowseEngine: (id: string) => boolean,
+  openEngine: string | null,
+  setOpenEngine: (engine: string) => void,
+) {
   // Hover pre-opens the row's flyout after a short intent delay: long
   // enough that a pointer crossing rows on its way into the panel's own
   // controls never swaps the panel (the diagonal-path bug that once
@@ -531,8 +481,6 @@ export function CliMenu({
   };
   useEffect(() => clearHoverTimer, []);
 
-  const canBrowseEngine = (id: string) =>
-    Boolean(modelsByEngine[id]?.length || channelsByEngine?.[id]?.length || loadingEngines?.includes(id));
 
   const hoverEngine = (option: MenuOption) => {
     clearHoverTimer();
@@ -561,22 +509,61 @@ export function CliMenu({
     if (!canBrowseEngine(option.id)) return;
     setOpenEngine(option.id);
   };
+  return { hoverEngine, focusEngine, clearHoverTimer };
+}
+
+function useEnginePicker(props: CliMenuProps) {
+  const { options, value, onChange, modelsByEngine, onModelChange, onChannelChange } = props;
+  const { isOpen, triggerRef, popoverRef, close, setOpen } = usePopoverState();
+  // Which engine's model flyout is open. Pre-opens on the active engine so
+  // the current selection is visible the moment the menu opens.
+  const [openEngine, setOpenEngine] = useState<string | null>(null);
+  // Mobile has no hover, so the flyout never renders there; tapping an
+  // engine row opens the same panel as a second-level modal instead.
+  const isMobile = useMediaQuery(MOBILE_MEDIA);
+  const [dialogEngine, setDialogEngine] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+
+  const canBrowseEngine = (id: string) =>
+    Boolean(modelsByEngine[id]?.length || props.channelsByEngine?.[id]?.length || props.loadingEngines?.includes(id));
+  const hover = useEngineHover(canBrowseEngine, openEngine, setOpenEngine);
+  const { clearHoverTimer } = hover;
+  // The filter belongs to the search, not to one engine: switching the flyout
+  // must not wipe what the user typed.
+  useEffect(() => {
+    setQuery("");
+  }, [dialogEngine]);
+
+  const handleOpenChange = (o: boolean) => {
+    if (!setOpen(o)) return;
+    clearHoverTimer();
+    setOpenEngine(o ? value : null);
+  };
+  // Every close path clears the search: outside press and close() skip
+  // handleOpenChange above.
+  useEffect(() => {
+    if (!isOpen) setQuery("");
+  }, [isOpen]);
+
+  const dialogOption = options.find((o) => o.id === dialogEngine);
 
   // Keep the menu open after a model pick so Fast / effort can be adjusted in
   // the same panel (Codex desktop behavior). A model on another installed
   // engine still switches the active CLI; the flyout stays on that engine.
-  const pickModel = (engine: string, id: string) => {
-    onModelChange(engine, id);
+  const selectFor = (engine: string) => {
     const target = options.find((o) => o.id === engine);
     if (engine !== value && target && !target.disabled) onChange(engine);
     if (!isMobile) setOpenEngine(engine);
   };
 
+  const pickModel = (engine: string, id: string) => {
+    onModelChange(engine, id);
+    selectFor(engine);
+  };
+
   const pickChannel = (engine: string, id: string) => {
     onChannelChange?.(engine, id);
-    const target = options.find((o) => o.id === engine);
-    if (engine !== value && target && !target.disabled) onChange(engine);
-    if (!isMobile) setOpenEngine(engine);
+    selectFor(engine);
   };
 
   const selectEngine = (option: MenuOption) => {
@@ -602,8 +589,34 @@ export function CliMenu({
     }
     setOpenEngine(option.id);
   };
+  return {
+    ...hover, isOpen, triggerRef, popoverRef, handleOpenChange, openEngine, dialogOption,
+    isMobile, pickModel, pickChannel, selectEngine, query, setQuery, setDialogEngine,
+  };
+}
 
+export function CliMenu(props: CliMenuProps) {
+  const { t } = useTranslation();
+  const {
+    hoverEngine, focusEngine, clearHoverTimer, isOpen, triggerRef, popoverRef,
+    handleOpenChange, openEngine, dialogOption, isMobile, pickModel, pickChannel,
+    selectEngine, query, setQuery, setDialogEngine,
+  } = useEnginePicker(props);
+  const {
+    options, value, modelsByEngine, models, efforts, onEffortChange, channelsByEngine,
+    selectedChannels, ompServiceTier, onOmpServiceTierChange, codexServiceTier,
+    onCodexServiceTierChange, onRefreshModels, loadingEngines,
+  } = props;
+  const current = options.find((o) => o.id === value);
 
+  const selectedModelId = models[value] ?? "";
+  const selectedModel = (modelsByEngine[value] ?? []).find((m) => m.id === selectedModelId);
+  const channelId = selectedChannels?.[value] ?? "";
+  const channelName = isOfficialProvider(channelId)
+    ? undefined
+    : channelsByEngine?.[value]?.find((channel) => channel.id === channelId)?.label;
+  const engineName = CLI_DISPLAY_NAMES[value] ?? current?.label ?? value;
+  const triggerEffort: EffortLevel = efforts[value] ?? "medium";
 
   return (
     <>

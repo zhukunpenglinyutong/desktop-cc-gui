@@ -447,8 +447,46 @@ export function useEngineModels(
     }
     dshRequests.current.clear();
   }, []);
+  const forgetCatalog = useCallback((id: string) => {
+    // A cached entry suppresses discovery on re-enable and can immediately
+    // overwrite a newer selection. Forget it in every workspace bucket.
+    const withoutEngine = (bucket: Record<string, EngineCatalog>) => {
+      if (!(id in bucket)) return bucket;
+      const next = { ...bucket };
+      delete next[id];
+      return next;
+    };
+    setLocalCatalogs(withoutEngine);
+    setRemoteCatalogsByWs(prev => Object.fromEntries(
+      Object.entries(prev).map(([ws, bucket]) => [ws, withoutEngine(bucket)]),
+    ));
+  }, []);
+  const enabled = useRef(new Set<string>());
+  useEffect(() => {
+    const next = new Set(engines.filter(e => e.enabled).map(e => e.id));
+    for (const id of enabled.current) {
+      if (next.has(id)) continue;
+      forgetCatalog(id);
+      for (const keys of Object.values(probedByWs.current)) {
+        keys.delete(id + ":0");
+        keys.delete(id + ":1");
+      }
+      if (id === "dsh") {
+        invalidateDsh();
+        dshRequests.current.clear();
+      }
+      for (const key of catalogRequests.current.keys()) {
+        const [bucket, engineId] = JSON.parse(key);
+        if (engineId !== id) continue;
+        catalogRequests.current.delete(key);
+        markPending(bucket, id, false);
+      }
+    }
+    enabled.current = next;
+  }, [engines, markPending, forgetCatalog]);
   const probeCatalog = useCallback(
     (engineId: string, ws = wsKey, force = false, manualConfig?: Promise<unknown>) => {
+      if (!enabled.current.has(engineId)) return Promise.resolve();
       const initialContext = contextOf(ws);
       const initialBucket = bucketKey(ws, initialContext);
       const key = catalogRequestKey(initialBucket, engineId);

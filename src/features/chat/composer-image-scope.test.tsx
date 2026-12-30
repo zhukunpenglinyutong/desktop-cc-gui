@@ -1,51 +1,4 @@
-import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import "@/lib/i18n";
-import { ChatConversation } from "./components/ChatConversation";
-import { useChatStore } from "./store";
-import { ipc } from "@/lib/ipc";
-import { NO_ATTACHMENT_MOVES } from "./store/attachments";
-import { sessionKey, type ActiveSession } from "./store/persistence";
-import { EMPTY_SESSION } from "./store/stream";
-
-vi.mock("@/lib/ipc", () => ({
-  ipc: {
-    sendMessage: vi.fn(async () => ({ runId: "run-1", sessionId: null })),
-    savePastedImage: vi.fn(async () => "/sandbox/paste-a.png"),
-    importAttachments: vi.fn(async (paths: string[]) => paths),
-    readFile: vi.fn(async () => ({ kind: "other" })),
-    rememberSessionModel: vi.fn(async () => {}),
-    rememberSessionEffort: vi.fn(async () => {}),
-    rememberSessionProvider: vi.fn(async () => {}),
-    loadSessionPage: vi.fn(async () => ({
-      messages: [],
-      nextBefore: null,
-      subagentHistory: [],
-    })),
-    loadRemoteSessionPage: vi.fn(async () => ({
-      messages: [],
-      nextBefore: null,
-      subagentHistory: [],
-    })),
-    getAppSettings: vi.fn(async () => ({})),
-    updateAppSettings: vi.fn(async () => {}),
-    listPlanReviews: vi.fn(async () => []),
-    listSessions: vi.fn(async () => []),
-    listArchivedSessions: vi.fn(async () => []),
-    rescanSessions: vi.fn(async () => {}),
-    interruptSession: vi.fn(async () => true),
-    archiveSession: vi.fn(async () => {}),
-    restoreSession: vi.fn(async () => {}),
-    deleteSession: vi.fn(async () => {}),
-    deleteRemoteSession: vi.fn(async () => {}),
-  },
-}));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(async () => () => {}),
-  listenSessionsChanged: vi.fn(async () => () => {}),
-  listenComputerUseEscape: vi.fn(async () => () => {}),
-}));
+import { conversationIpc } from "./chat-ipc-test-fixture";
 vi.mock("react-router-dom", () => ({ useNavigate: () => vi.fn() }));
 vi.mock("@/features/plugins/runtime/loader", () => ({
   notePluginRenderOk: vi.fn(),
@@ -69,6 +22,27 @@ vi.mock("@/features/chat/components/use-engine-models", () => ({
     pendingEngines: {},
     refresh: vi.fn(),
   }),
+}));
+
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "@/lib/i18n";
+import { ChatConversation } from "./components/ChatConversation";
+import { useChatStore } from "./store";
+import { ipc } from "@/lib/ipc";
+import { NO_ATTACHMENT_MOVES } from "./store/attachments";
+import { sessionKey, type ActiveSession } from "./store/persistence";
+import { EMPTY_SESSION } from "./store/stream";
+
+vi.mock("@/lib/ipc", () => ({
+  ipc: {
+    ...conversationIpc(),
+    savePastedImage: vi.fn(async () => "/sandbox/paste-a.png"),
+    importAttachments: vi.fn(async (paths: string[]) => paths),
+    readFile: vi.fn(async () => ({ kind: "other" })),
+    rememberSessionProvider: vi.fn(async () => {}),
+  },
 }));
 vi.mock("@/features/chat/components/MessageTimeline", () => ({
   MessageTimeline: () => <div data-testid="timeline" />,

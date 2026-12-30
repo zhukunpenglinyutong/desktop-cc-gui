@@ -20,6 +20,8 @@ import {
 } from "./providerPresets";
 import type { ProviderForm } from "./useProviderForm";
 
+type SectionProps = { engine: EngineId; form: ProviderForm };
+
 const slotLabelKey = (slot: ClaudeModelSlot) =>
   `settings.cli${slot.charAt(0).toUpperCase()}${slot.slice(1)}Model`;
 
@@ -38,15 +40,8 @@ function PresetIcon({ preset }: { preset: ProviderPreset }) {
 
 /** Official direct-connection card (claude/codex); selecting it pins the
  *  channel to the vendor's own endpoint. */
-function OfficialPresetSection({
-  engine,
-  official,
-  onSelect,
-}: {
-  engine: EngineId;
-  official: boolean;
-  onSelect: () => void;
-}) {
+function OfficialPresetSection({ engine, form }: SectionProps) {
+  const { official, selectOfficial } = form;
   const { t } = useTranslation();
   const isClaude = engine === "claude";
   return (
@@ -57,7 +52,7 @@ function OfficialPresetSection({
       <button
         type="button"
         aria-pressed={official}
-        onClick={onSelect}
+        onClick={selectOfficial}
         className={cx(
           "flex w-full cursor-pointer items-center gap-3 rounded-2lg border p-3 text-left transition-colors",
           official
@@ -85,21 +80,8 @@ function OfficialPresetSection({
 
 /** Third-party relay preset grid, plus the 自定义配置 escape hatch that
  *  unlocks the URL without prefilling anything. */
-function ProxyPresetSection({
-  engine,
-  presets,
-  official,
-  matchedPreset,
-  onSelectCustom,
-  onSelectPreset,
-}: {
-  engine: EngineId;
-  presets: ProviderPreset[];
-  official: boolean;
-  matchedPreset: ProviderPreset | undefined;
-  onSelectCustom: () => void;
-  onSelectPreset: (preset: ProviderPreset) => void;
-}) {
+function ProxyPresetSection({ engine, form }: SectionProps) {
+  const { official, presets, matchedPreset, selectCustom, selectPreset } = form;
   const { t } = useTranslation();
   return (
     <div className="flex flex-col gap-2">
@@ -107,41 +89,33 @@ function ProxyPresetSection({
         {t("settings.cliProxySection")}
       </p>
       <div className="grid grid-cols-3 gap-2">
-        {/* 自定义配置: pure escape hatch — unlocks the URL without
-            prefilling anything. */}
-        <button
-          type="button"
-          aria-pressed={!official && !matchedPreset}
-          onClick={onSelectCustom}
-          className={cx(
-            "flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-2 text-body-2-regular transition-colors",
-            !official && !matchedPreset
-              ? "border-border-focus-ring bg-background-secondary-default text-text-primary"
-              : "border-border-button-default text-text-secondary hover:bg-background-secondary-hover",
-          )}
-        >
-          <Globe className="size-3.5 shrink-0" aria-hidden />
-          <span className="truncate">{t("settings.cliPresetCustom")}</span>
-        </button>
-        {presets.map((preset) => (
-          <button
-            key={preset.name}
-            type="button"
-            aria-pressed={matchedPreset?.name === preset.name}
-            onClick={() => onSelectPreset(preset)}
-            className={cx(
-              "flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-2 text-body-2-regular transition-colors",
-              matchedPreset?.name === preset.name
-                ? "border-border-focus-ring bg-background-secondary-default text-text-primary"
-                : "border-border-button-default text-text-secondary hover:bg-background-secondary-hover",
-            )}
-          >
-            <span className="shrink-0 text-foreground-icon-secondary">
-              <PresetIcon preset={preset} />
-            </span>
-            <span className="truncate">{preset.name}</span>
-          </button>
-        ))}
+        {/* Custom unlocks the URL without prefilling a preset. */}
+        {[null, ...presets].map((preset) => {
+          const selected = preset ? matchedPreset?.name === preset.name : !official && !matchedPreset;
+          return (
+            <button
+              key={preset?.name ?? "custom"}
+              type="button"
+              aria-pressed={selected}
+              onClick={preset ? () => selectPreset(preset) : selectCustom}
+              className={cx(
+                "flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-2 text-body-2-regular transition-colors",
+                selected
+                  ? "border-border-focus-ring bg-background-secondary-default text-text-primary"
+                  : "border-border-button-default text-text-secondary hover:bg-background-secondary-hover",
+              )}
+            >
+              {preset ? (
+                <span className="shrink-0 text-foreground-icon-secondary">
+                  <PresetIcon preset={preset} />
+                </span>
+              ) : (
+                <Globe className="size-3.5 shrink-0" aria-hidden />
+              )}
+              <span className="truncate">{preset?.name ?? t("settings.cliPresetCustom")}</span>
+            </button>
+          );
+        })}
       </div>
       {engine === "claude" && (
         <p className="text-body-2-regular text-text-tertiary">
@@ -268,35 +242,18 @@ export function ProviderModelsSection({ form }: { form: ProviderForm }) {
   );
 }
 
-/** Official card (claude/codex only) plus the relay preset grid. */
-export function ProviderPresetSections({
-  engine,
-  form,
-}: {
-  engine: EngineId;
-  form: ProviderForm;
-}) {
-  const isClaude = engine === "claude";
-  const isCodex = engine === "codex";
+export function ProviderFormSections(props: SectionProps) {
+  const { engine, form } = props;
+  const Editor = engine === "claude" ? ClaudeFormSections
+    : engine === "codex" ? CodexFormSections
+    : FlatModelSection;
   return (
     <>
-      {(isClaude || isCodex) && (
-        <OfficialPresetSection
-          engine={engine}
-          official={form.official}
-          onSelect={form.selectOfficial}
-        />
-      )}
-      {form.presets.length > 0 && (
-        <ProxyPresetSection
-          engine={engine}
-          presets={form.presets}
-          official={form.official}
-          matchedPreset={form.matchedPreset}
-          onSelectCustom={form.selectCustom}
-          onSelectPreset={form.selectPreset}
-        />
-      )}
+      {(engine === "claude" || engine === "codex") && <OfficialPresetSection {...props} />}
+      {form.presets.length > 0 && <ProxyPresetSection {...props} />}
+      <ProviderBasicFields {...props} />
+      <Editor form={form} />
+      <ProviderModelsSection form={form} />
     </>
   );
 }
@@ -304,13 +261,7 @@ export function ProviderPresetSections({
 /** name/remark plus the flat URL/key pair (hidden for codex, which edits
  *  config.toml/auth.json instead). The claude fields mirror every keystroke
  *  into the JSON editor's env. */
-export function ProviderBasicFields({
-  engine,
-  form,
-}: {
-  engine: EngineId;
-  form: ProviderForm;
-}) {
+function ProviderBasicFields({ engine, form }: SectionProps) {
   const { t } = useTranslation();
   const isClaude = engine === "claude";
   const isCodex = engine === "codex";
@@ -383,17 +334,9 @@ export function ProviderBasicFields({
 
 /** Claude-only blocks: relay warning, 模型映射 slot inputs, and the
  *  collapsible JSON 配置 editor. */
-export function ClaudeFormSections({
-  engine,
-  form,
-}: {
-  engine: EngineId;
-  form: ProviderForm;
-}) {
+function ClaudeFormSections({ form }: { form: ProviderForm }) {
   const { t } = useTranslation();
-  const [jsonOpen, setJsonOpen] = useState(true);
-  if (engine !== "claude") return null;
-  const { value, slots, setSlots } = form;
+  const { value } = form;
   return (
     <>
       {!isOfficialAnthropicEndpoint(value.baseUrl) && (
@@ -403,107 +346,112 @@ export function ClaudeFormSections({
         </div>
       )}
 
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <p className="text-body-medium text-text-primary">
-            {t("settings.cliModelMapping")}
-          </p>
-        </div>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          {CLAUDE_MODEL_SLOTS.map(({ slot, envKey }) => (
-            <Input
-              key={slot}
-              label={t(slotLabelKey(slot))}
-              size="small"
-              placeholder={t(`${slotLabelKey(slot)}Placeholder`)}
-              value={slots[slot]}
-              onChange={(model) => {
-                setSlots((s) => ({ ...s, [slot]: model }));
-                form.updateClaudeEnv(envKey, model);
-              }}
-            />
-          ))}
-        </div>
-        <p className="text-body-2-regular text-text-tertiary">
-          {t("settings.cliModelMappingHint")}
-        </p>
-      </div>
-
-      <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            aria-expanded={jsonOpen}
-            onClick={() => setJsonOpen((o) => !o)}
-            className="flex items-center gap-1 text-body-medium text-text-primary"
-          >
-            <ChevronDown
-              className={cx("size-3.5 transition-transform", !jsonOpen && "-rotate-90")}
-              aria-hidden
-            />
-            {t("settings.cliJsonConfig")}
-          </button>
-          <button
-            type="button"
-            onClick={form.handleFormatJson}
-            className="rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
-          >
-            {t("settings.cliFormatJson")}
-          </button>
-        </div>
-        {jsonOpen && (
-          <>
-            <p className="text-body-2-regular text-text-tertiary">
-              {t("settings.cliJsonConfigDesc")}
-            </p>
-            <TextArea
-              mono
-              rows={14}
-              spellCheck={false}
-              aria-label={t("settings.cliJsonConfig")}
-              value={value.settingsJson}
-              onChange={form.onJsonChange}
-              isInvalid={!form.jsonValid}
-              hint={form.jsonError || undefined}
-              inputClassName="whitespace-pre"
-            />
-          </>
-        )}
-      </div>
+      <ClaudeModelMapping form={form} />
+      <ClaudeJsonEditor form={form} />
     </>
   );
 }
 
-/** Default model field for engines with a flat channel configuration. */
-export function FlatModelSection({
-  engine,
-  form,
-}: {
-  engine: EngineId;
-  form: ProviderForm;
-}) {
+function ClaudeModelMapping({ form }: { form: ProviderForm }) {
   const { t } = useTranslation();
-  if (engine === "claude" || engine === "codex") return null;
+  const { slots, setSlots } = form;
   return (
-    <Input
-      label={t("settings.cliModel")}
-      size="small"
-      value={form.value.model}
-      onChange={(model) => form.patch({ model })}
-    />
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-body-medium text-text-primary">
+          {t("settings.cliModelMapping")}
+        </p>
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        {CLAUDE_MODEL_SLOTS.map(({ slot, envKey }) => (
+          <Input
+            key={slot}
+            label={t(slotLabelKey(slot))}
+            size="small"
+            placeholder={t(`${slotLabelKey(slot)}Placeholder`)}
+            value={slots[slot]}
+            onChange={(model) => {
+              setSlots((s) => ({ ...s, [slot]: model }));
+              form.updateClaudeEnv(envKey, model);
+            }}
+          />
+        ))}
+      </div>
+      <p className="text-body-2-regular text-text-tertiary">
+        {t("settings.cliModelMappingHint")}
+      </p>
+    </div>
+  );
+}
+
+function ClaudeJsonEditor({ form }: { form: ProviderForm }) {
+  const { t } = useTranslation();
+  const { value } = form;
+  const [jsonOpen, setJsonOpen] = useState(true);
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          aria-expanded={jsonOpen}
+          onClick={() => setJsonOpen((o) => !o)}
+          className="flex items-center gap-1 text-body-medium text-text-primary"
+        >
+          <ChevronDown
+            className={cx("size-3.5 transition-transform", !jsonOpen && "-rotate-90")}
+            aria-hidden
+          />
+          {t("settings.cliJsonConfig")}
+        </button>
+        <button
+          type="button"
+          onClick={form.handleFormatJson}
+          className="rounded-lg border border-border-button-default px-2 py-0.5 text-body-2-medium text-text-secondary transition-colors hover:bg-background-secondary-hover"
+        >
+          {t("settings.cliFormatJson")}
+        </button>
+      </div>
+      {jsonOpen && (
+        <>
+          <p className="text-body-2-regular text-text-tertiary">
+            {t("settings.cliJsonConfigDesc")}
+          </p>
+          <TextArea
+            mono
+            rows={14}
+            spellCheck={false}
+            aria-label={t("settings.cliJsonConfig")}
+            value={value.settingsJson}
+            onChange={form.onJsonChange}
+            isInvalid={!form.jsonValid}
+            hint={form.jsonError || undefined}
+            inputClassName="whitespace-pre"
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Flat engines (kimi/grok/pi/omp/dsh): 拉取模型 plus the model input fed by
+ *  the shared datalist. */
+function FlatModelSection({ form }: { form: ProviderForm }) {
+  const { t } = useTranslation();
+  return (
+    <div className="flex flex-col gap-2">
+      <Input
+        label={t("settings.cliModel")}
+        size="small"
+        value={form.value.model}
+        onChange={(model) => form.patch({ model })}
+      />
+    </div>
   );
 }
 
 /** Codex-only editors: config.toml plus auth.json with its format button. */
-export function CodexFormSections({
-  engine,
-  form,
-}: {
-  engine: EngineId;
-  form: ProviderForm;
-}) {
+function CodexFormSections({ form }: { form: ProviderForm }) {
   const { t } = useTranslation();
-  if (engine !== "codex") return null;
   const { value, patch } = form;
   return (
     <>

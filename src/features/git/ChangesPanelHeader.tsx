@@ -44,27 +44,7 @@ interface ChangesPanelHeaderProps {
   onToggleViewMode?: () => void;
 }
 
-/** Title row with refresh/pull/push, the branch picker, and the new-branch form. */
-export function ChangesPanelHeader({
-  workspacePath,
-  followedRepoPath,
-  notRepo,
-  branch,
-  ahead,
-  behind,
-  branches,
-  pending,
-  error,
-  run,
-  onDismissError,
-  viewMode,
-  onToggleViewMode,
-}: ChangesPanelHeaderProps) {
-  const { t } = useTranslation();
-  const [branchOpen, setBranchOpen] = useState(false);
-  const [creatingBranch, setCreatingBranch] = useState(false);
-  const [newBranchName, setNewBranchName] = useState("");
-  const [branchQuery, setBranchQuery] = useState("");
+function useRemoteActions(workspacePath: string, run: ChangesPanelHeaderProps["run"]) {
   // Spin → check → idle click feedback for refresh; check flash only for
   // pull/push (a spinning cloud reads as a glitch, not progress).
   const refreshAction = useActionFeedback({ spin: true });
@@ -88,6 +68,43 @@ export function ChangesPanelHeader({
     );
   };
 
+  return {
+    refreshFeedback: refreshAction.feedback,
+    pullFeedback: pullAction.feedback,
+    pushFeedback: pushAction.feedback,
+    onRefresh: handleRefresh,
+    onPull: () => run("pull", () =>
+      pullAction.start(() => useGitStore.getState().pull(workspacePath)),
+    ),
+    onPush: () => run("push", () =>
+      pushAction.start(() => useGitStore.getState().push(workspacePath)),
+    ),
+  };
+}
+
+/** Title row with refresh/pull/push, the branch picker, and the new-branch form. */
+export function ChangesPanelHeader({
+  workspacePath,
+  followedRepoPath,
+  notRepo,
+  branch,
+  ahead,
+  behind,
+  branches,
+  pending,
+  error,
+  run,
+  onDismissError,
+  viewMode,
+  onToggleViewMode,
+}: ChangesPanelHeaderProps) {
+  const { t } = useTranslation();
+  const [branchOpen, setBranchOpen] = useState(false);
+  const [creatingBranch, setCreatingBranch] = useState(false);
+  const [newBranchName, setNewBranchName] = useState("");
+  const [branchQuery, setBranchQuery] = useState("");
+  const remoteActions = useRemoteActions(workspacePath, run);
+
   return (
     <div className="flex flex-col gap-2 border-b border-separator-border px-3 py-2.5">
       <div className="flex items-center gap-1.5">
@@ -110,20 +127,7 @@ export function ChangesPanelHeader({
           pending={pending}
           viewMode={viewMode}
           onToggleViewMode={onToggleViewMode}
-          refreshFeedback={refreshAction.feedback}
-          pullFeedback={pullAction.feedback}
-          pushFeedback={pushAction.feedback}
-          onRefresh={handleRefresh}
-          onPull={() =>
-            run("pull", () =>
-              pullAction.start(() => useGitStore.getState().pull(workspacePath)),
-            )
-          }
-          onPush={() =>
-            run("push", () =>
-              pushAction.start(() => useGitStore.getState().push(workspacePath)),
-            )
-          }
+          {...remoteActions}
         />
       </div>
       {!notRepo && (
@@ -235,18 +239,7 @@ function HeaderActions({
   );
 }
 
-/** Branch trigger + searchable popover + the "new branch" entry. */
-function BranchPicker({
-  workspacePath,
-  branch,
-  branches,
-  run,
-  open,
-  onOpenChange,
-  query,
-  onQueryChange,
-  onCreateBranch,
-}: {
+interface BranchPickerProps {
   workspacePath: string;
   branch: string | undefined;
   branches: BranchInfo[] | undefined;
@@ -256,8 +249,11 @@ function BranchPicker({
   query: string;
   onQueryChange: (query: string) => void;
   onCreateBranch: () => void;
-}) {
-  const { t } = useTranslation();
+}
+
+function useBranchSearch({
+  open, onQueryChange, query, branches,
+}: BranchPickerProps) {
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Stale filter text must not survive into the next open.
@@ -277,6 +273,76 @@ function BranchPicker({
       (b) => q.length === 0 || b.name.toLowerCase().includes(q),
     );
   }, [branches, query]);
+
+  return { searchRef, filteredBranches };
+}
+
+function BranchResults({
+  workspacePath, branch, branches: filteredBranches, run, onOpenChange,
+}: Pick<BranchPickerProps, "workspacePath" | "branch" | "run" | "onOpenChange"> & {
+  branches: BranchInfo[];
+}) {
+  const { t } = useTranslation();
+  return (
+    <>
+      {filteredBranches.map((b) => (
+        <DropdownItem
+          key={b.name}
+          selected={b.name === branch}
+          className="px-2 py-1.5"
+          onSelect={() => {
+            onOpenChange(false);
+            // "Current" must come from the same source as the trigger
+            // label (status.branch): the cached list's isCurrent lags
+            // behind external checkouts and would no-op the click.
+            if (b.name !== branch) {
+              run("checkout", () =>
+                useGitStore.getState().checkout(workspacePath, b.name),
+              );
+            }
+          }}
+        >
+          <span className="truncate text-body-medium text-text-primary">
+            {b.name}
+          </span>
+          {b.isRemote && (
+            <span className="ml-auto shrink-0 rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-1-regular text-text-tertiary">
+              {t("git.remoteBranch")}
+            </span>
+          )}
+        </DropdownItem>
+      ))}
+      {filteredBranches.length === 0 && (
+        <span className="px-2 py-1.5 text-body-medium text-text-tertiary">
+          {t("git.noMatchingBranches")}
+        </span>
+      )}
+    </>
+  );
+}
+
+function CreateBranchEntry({ onCreateBranch }: Pick<BranchPickerProps, "onCreateBranch">) {
+  const { t } = useTranslation();
+  return (
+    <div className="sticky -bottom-2.5 z-10 -mx-2.5 -mb-2.5 bg-background-primary-default px-2.5 pb-2.5">
+      <DropdownDivider />
+      <DropdownItem className="px-2 py-1.5" onSelect={onCreateBranch}>
+        <Plus aria-hidden className="size-4 text-foreground-icon-secondary" />
+        <span className="text-body-medium text-text-primary">
+          {t("git.newBranch")}
+        </span>
+      </DropdownItem>
+    </div>
+  );
+}
+
+/** Branch trigger + searchable popover + the "new branch" entry. */
+function BranchPicker(props: BranchPickerProps) {
+  const {
+    workspacePath, branch, run, open, onOpenChange, query, onQueryChange, onCreateBranch,
+  } = props;
+  const { t } = useTranslation();
+  const { searchRef, filteredBranches } = useBranchSearch(props);
 
   return (
     <div className="flex items-center gap-1">
@@ -330,47 +396,14 @@ function BranchPicker({
               />
             </div>
           </div>
-          {filteredBranches.map((b) => (
-            <DropdownItem
-              key={b.name}
-              selected={b.name === branch}
-              className="px-2 py-1.5"
-              onSelect={() => {
-                onOpenChange(false);
-                // "Current" must come from the same source as the trigger
-                // label (status.branch): the cached list's isCurrent lags
-                // behind external checkouts and would no-op the click.
-                if (b.name !== branch) {
-                  run("checkout", () =>
-                    useGitStore.getState().checkout(workspacePath, b.name),
-                  );
-                }
-              }}
-            >
-              <span className="truncate text-body-medium text-text-primary">
-                {b.name}
-              </span>
-              {b.isRemote && (
-                <span className="ml-auto shrink-0 rounded-md bg-background-secondary-default px-1.5 py-0.5 text-caption-1-regular text-text-tertiary">
-                  {t("git.remoteBranch")}
-                </span>
-              )}
-            </DropdownItem>
-          ))}
-          {filteredBranches.length === 0 && (
-            <span className="px-2 py-1.5 text-body-medium text-text-tertiary">
-              {t("git.noMatchingBranches")}
-            </span>
-          )}
-          <div className="sticky -bottom-2.5 z-10 -mx-2.5 -mb-2.5 bg-background-primary-default px-2.5 pb-2.5">
-            <DropdownDivider />
-            <DropdownItem className="px-2 py-1.5" onSelect={onCreateBranch}>
-              <Plus aria-hidden className="size-4 text-foreground-icon-secondary" />
-              <span className="text-body-medium text-text-primary">
-                {t("git.newBranch")}
-              </span>
-            </DropdownItem>
-          </div>
+          <BranchResults
+            workspacePath={workspacePath}
+            branch={branch}
+            branches={filteredBranches}
+            run={run}
+            onOpenChange={onOpenChange}
+          />
+          <CreateBranchEntry onCreateBranch={onCreateBranch} />
         </DropdownPopover>
       </Dropdown>
     </div>

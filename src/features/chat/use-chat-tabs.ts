@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from "react";
+import { useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import FileText from "lucide-react/dist/esm/icons/file-text";
@@ -19,15 +19,12 @@ import { RELEASE_NOTES_TAB_KEY, useReleaseNotesTabStore } from "@/features/updat
 import { fileName, useFilesStore } from "@/features/files/store";
 import { useGitStore, type DiffTarget } from "@/features/git/store";
 import type { SessionMeta } from "@/lib/ipc";
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { sessionTitle } from "@/lib/session-title";
 import { sessionKey, useChatStore, type ActiveSession } from "./store";
 import type { ChatPageDialog } from "./ChatPageDialogs";
+import { DIFF_TAB_KEY, FILE_TAB_PREFIX, useChatTabHandlers } from "./use-chat-tab-handlers";
 
-// File tabs share the session tab strip; their keys are prefixed so select /
-// close handlers can route them to the files store instead of the chat store.
-const FILE_TAB_PREFIX = "file:";
-// The changes diff opens as a center tab too; a single instance at a time.
-const DIFF_TAB_KEY = "diff:";
 // Stable empty list for a hidden beta entry: keeps the tab memos from
 // recomputing on every render while the flag is off.
 const NO_BROWSER_TABS: BrowserTab[] = [];
@@ -54,9 +51,7 @@ export interface UseChatTabsResult {
   handleTabCloseLeft: (targetKey: string) => void;
   handleTabCloseRight: (targetKey: string) => void;
   handleTabReorder: (draggedKey: string, targetKey: string, before: boolean) => void;
-  sessionById: Map<string, SessionMeta>;
-  threadStreaming: boolean[];
-  threadRetrying: boolean[];
+  sessionById: ReadonlyMap<string, SessionMeta>;
   openFiles: string[];
   activeFilePath: string | null;
   browserTabs: BrowserTab[];
@@ -73,15 +68,7 @@ export interface UseChatTabsResult {
   closeDiff: () => void;
 }
 
-/** Center tab strip data: session/file/diff tab items, the active key, and
- * the select/close/reorder handlers routing each tab kind to its store.
- * Sidebar/tab-strip slices are low-frequency — they change only on
- * navigation or a list refresh. */
-export function useChatTabs({
-  setDialog,
-}: {
-  setDialog: (dialog: ChatPageDialog) => void;
-}): UseChatTabsResult {
+function useTabSources() {
   const { t } = useTranslation();
   const { active, openTabs, sessions, unseen } = useChatStore(
     useShallow((s) => ({
@@ -160,72 +147,52 @@ export function useChatTabs({
   const visibleActiveBrowserId = browserEntryEnabled ? activeBrowserId : null;
   const visibleMissionOpen = missionEntryEnabled && missionOpen;
   const visibleMissionActive = missionEntryEnabled && missionActive;
+  return {
+    t, active, openTabs, sessions, unseen, focusTab, closeTab, moveTab,
+    openFiles, fileStates, activeFilePath, dirtyPaths, activateFile, clearActiveFile, closeFile, moveOpenFile,
+    diffView, closeDiff, centerTabDefs,
+    pluginTabs, activePluginTabIdRaw, activatePluginTab, deactivatePluginTab, closePluginTab, movePluginTab,
+    browserTabs, activateBrowserTab, deactivateBrowserTab, closeBrowserTab, moveBrowserTab,
+    hubOpen, hubActive, notesOpen, notesActive, notesUnread,
+    visibleBrowserTabs, visibleActiveBrowserId, visibleMissionOpen, visibleMissionActive,
+  };
+}
+
+type TabSources = ReturnType<typeof useTabSources>;
+
+function useSessionItems({ t, sessions, openTabs, unseen }: TabSources) {
   // Flat streaming map: its reference changes only when a session actually
   // starts/stops streaming, so these selectors do not rescan bySession on
   // every per-frame stream flush.
   const streamingByKey = useChatStore((s) => s.streamingByKey);
   const retryingByKey = useChatStore((s) => s.retryingByKey);
-  // Per-tab streaming flags for the tab strip; recomputed only when a flag
-  // actually flips (or the tab list changes).
-  const tabStreaming = useMemo(
-    () =>
-      openTabs.map(
-        (tab) => streamingByKey[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)] === true,
-      ),
-    [openTabs, streamingByKey],
-  );
-  // Same for the retry flag: reference-stable, so the strip only re-renders
-  // when a tab actually enters/leaves provider backoff.
-  const tabRetrying = useMemo(
-    () =>
-      openTabs.map(
-        (tab) => retryingByKey[sessionKey(tab.engine, tab.sessionId, tab.workspacePath)] === true,
-      ),
-    [openTabs, retryingByKey],
-  );
-  // Sidebar status dots: per-thread streaming/retry flags plus the unseen map.
-  const threadStreaming = useMemo(
-    () =>
-      sessions.map(
-        (sess) =>
-          streamingByKey[sessionKey(sess.engine, sess.sessionId, sess.workspacePath)] === true,
-      ),
-    [sessions, streamingByKey],
-  );
-  const threadRetrying = useMemo(
-    () =>
-      sessions.map(
-        (sess) =>
-          retryingByKey[sessionKey(sess.engine, sess.sessionId, sess.workspacePath)] === true,
-      ),
-    [sessions, retryingByKey],
-  );
-
-  const sessionById = useMemo(() => {
-    const map = new Map<string, SessionMeta>();
-    for (const s of sessions) map.set(`${s.engine}/${s.sessionId}`, s);
-    return map;
-  }, [sessions]);
+  const sessionById = sessionsByKey(sessions);
   const sessionTabItems = useMemo(
     () =>
-      openTabs.map((tab, index) => {
-        const meta = tab.sessionId
-          ? sessionById.get(`${tab.engine}/${tab.sessionId}`)
-          : undefined;
+      openTabs.map((tab) => {
+        const key = sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+        const meta = tab.sessionId ? sessionById.get(catalogThreadId(sessionById, key, tab.workspacePath)) : undefined;
         return {
-          key: sessionKey(tab.engine, tab.sessionId, tab.workspacePath),
+          key,
           // 会话身份随页签带下去：向下拖出页签条即分屏（split/drag.tsx）。
           session: tab,
           engine: tab.engine,
-          label: meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat"),
-          streaming: tabStreaming[index] ?? false,
-          retrying: tabRetrying[index] ?? false,
+          label: meta ? sessionTitle(meta, "") || t("chat.untitledSession") : t("chat.newChat"),
+          streaming: streamingByKey[key] === true,
+          retrying: retryingByKey[key] === true,
           unseen: unseen[`${tab.engine}/${tab.sessionId}`] ?? false,
           tab,
         };
       }),
-    [openTabs, sessionById, tabStreaming, tabRetrying, t, unseen],
+    [openTabs, sessionById, streamingByKey, retryingByKey, t, unseen],
   );
+  return { sessionById, sessionTabItems };
+}
+
+function useDocumentItems({
+  t, openFiles, fileStates, dirtyPaths, pluginTabs, centerTabDefs,
+  activePluginTabIdRaw, visibleBrowserTabs,
+}: TabSources) {
   // File tabs trail the session tabs in the same strip.
   const fileTabItems = useMemo(
     () =>
@@ -276,6 +243,10 @@ export function useChatTabs({
       })),
     [visibleBrowserTabs, t],
   );
+  return { fileTabItems, pluginTabItems, activePluginTabId, browserTabItems };
+}
+
+function useSingletonItems({ t, hubOpen, visibleMissionOpen, notesOpen, notesUnread }: TabSources) {
   // 插件中心页签插在 SDK 插件页签之后、任务工作台之前。
   const hubTabItems = useMemo(
     () =>
@@ -326,131 +297,7 @@ export function useChatTabs({
         : [],
     [notesOpen, notesUnread, t],
   );
-  const tabItems = useMemo(
-    () => [
-      ...sessionTabItems,
-      ...fileTabItems,
-      ...browserTabItems,
-      ...pluginTabItems,
-      ...hubTabItems,
-      ...missionTabItems,
-      ...notesTabItems,
-      ...(diffView
-        ? [
-            {
-              key: DIFF_TAB_KEY,
-              label: fileName(diffView.target.file),
-              title: diffView.target.file,
-              icon: GitBranch,
-              streaming: false,
-            },
-          ]
-        : []),
-    ],
-    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, notesTabItems, diffView],
-  );
-  const activeTabKey = activeCenterTabKey({
-    diffView,
-    activeBrowserId: visibleActiveBrowserId,
-    activePluginTabId,
-    hubActive,
-    missionActive: visibleMissionActive,
-    notesActive,
-    activeFilePath,
-    active,
-  });
-  const {
-    handleTabSelect,
-    handleTabClose,
-    handleTabCloseAll,
-    handleTabCloseInactive,
-    handleTabCloseLeft,
-    handleTabCloseRight,
-    handleTabReorder,
-  } = useChatTabHandlers({
-    tabItems,
-    setDialog,
-    sessionTabItems,
-    activeTabKey,
-    openFiles,
-    dirtyPaths,
-    activateFile,
-    clearActiveFile,
-    closeFile,
-    moveOpenFile,
-    focusTab,
-    closeTab,
-    moveTab,
-    closeDiff,
-    browserTabs,
-    activeBrowserId,
-    activateBrowserTab,
-    deactivateBrowserTab,
-    closeBrowserTab,
-    moveBrowserTab,
-    pluginTabs,
-    activePluginTabId,
-    activatePluginTab,
-    deactivatePluginTab,
-    closePluginTab,
-    movePluginTab,
-  });
-
-  return {
-    tabItems,
-    activeTabKey,
-    handleTabSelect,
-    handleTabClose,
-    handleTabCloseAll,
-    handleTabCloseInactive,
-    handleTabCloseLeft,
-    handleTabCloseRight,
-    handleTabReorder,
-    sessionById,
-    threadStreaming,
-    threadRetrying,
-    openFiles,
-    activeFilePath,
-    // Hidden beta surfaces report empty/inactive so ChatCenterPane unmounts
-    // them; the handlers below keep the raw store values for close actions.
-    browserTabs: visibleBrowserTabs,
-    activeBrowserId: visibleActiveBrowserId,
-    pluginTabs,
-    activePluginTabId,
-    pluginHubOpen: hubOpen,
-    pluginHubActive: hubActive,
-    missionOpen: visibleMissionOpen,
-    missionActive: visibleMissionActive,
-    notesOpen,
-    notesActive,
-    diffView,
-    closeDiff,
-  };
-}
-
-/** One session tab's strip item; the handlers route on `key` and act on
- *  `tab`. */
-interface SessionTabItem {
-  key: string;
-  engine: string;
-  label: string;
-  streaming: boolean;
-  unseen: boolean;
-  tab: ActiveSession;
-}
-
-/** Tab-kind routing shared by select/close/reorder: keys carry a prefix so
- *  each kind lands in its own store. */
-type TabKind = "session" | "file" | "browser" | "plugin" | "hub" | "mission" | "notes";
-
-function tabKindOf(key: string): TabKind {
-  if (key.startsWith(BROWSER_TAB_PREFIX)) return "browser";
-  if (key.startsWith(PLUGIN_TAB_PREFIX)) return "plugin";
-  if (key === PLUGIN_HUB_TAB_KEY) return "hub";
-  if (key === MISSION_WORKBENCH_TAB_KEY) return "mission";
-  if (key === RELEASE_NOTES_TAB_KEY) return "notes";
-  if (key.startsWith(FILE_TAB_PREFIX)) return "file";
-  return "session";
+  return { hubTabItems, missionTabItems, notesTabItems };
 }
 
 /** The active center tab key: diff wins, then the mutually exclusive
@@ -486,307 +333,80 @@ function activeCenterTabKey({
   return active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : null;
 }
 
-/** Index a dragged tab lands at: after-target drops shift one past the
- *  target, and dragging downward pulls the vacated slot back one. */
-function dropTargetIndex(from: number, target: number, before: boolean): number {
-  const to = target + (before ? 0 : 1);
-  return from >= 0 && from < to ? to - 1 : to;
-}
-
-interface ChatTabHandlerDeps {
-  setDialog: (dialog: ChatPageDialog) => void;
-  tabItems: Array<{ key: string }>;
-  sessionTabItems: SessionTabItem[];
-  activeTabKey: string | null;
-  // Session tabs (chat store).
-  focusTab: (engine: string, sessionId: string | null, workspacePath: string) => void;
-  closeTab: (engine: string, sessionId: string | null, workspacePath: string) => void;
-  moveTab: (engine: string, sessionId: string | null, workspacePath: string, toIndex: number) => void;
-  // File tabs (files store).
-  openFiles: string[];
-  dirtyPaths: Record<string, true>;
-  activateFile: (path: string) => void;
-  clearActiveFile: () => void;
-  closeFile: (path: string) => void;
-  moveOpenFile: (path: string, toIndex: number) => void;
-  // Diff tab (git store).
-  closeDiff: () => void;
-  // Browser tabs (browser store).
-  browserTabs: BrowserTab[];
-  activeBrowserId?: string | null;
-  activateBrowserTab: (id: string) => void;
-  deactivateBrowserTab: () => void;
-  closeBrowserTab: (id: string) => void;
-  moveBrowserTab: (id: string, toIndex: number) => void;
-  // Plugin center tabs (plugin tabs store).
-  pluginTabs: string[];
-  activePluginTabId?: string | null;
-  activatePluginTab: (id: string) => void;
-  deactivatePluginTab: () => void;
-  closePluginTab: (id: string) => void;
-  movePluginTab: (id: string, toIndex: number) => void;
-}
-
-/** Select/close/reorder/close-all/close-inactive for the center tab strip.
- *  Each tab kind routes to its own store behind its key prefix; the kinds
- *  are mutually exclusive in the center area (selecting one deactivates the
- *  others). */
-function useChatTabHandlers({
-  tabItems,
+/** Center tab strip data: session/file/diff tab items, the active key, and
+ * the select/close/reorder handlers routing each tab kind to its store.
+ * Sidebar/tab-strip slices are low-frequency — they change only on
+ * navigation or a list refresh. */
+export function useChatTabs({
   setDialog,
-  sessionTabItems,
-  activeTabKey,
-  focusTab,
-  closeTab,
-  moveTab,
-  openFiles,
-  dirtyPaths,
-  activateFile,
-  clearActiveFile,
-  closeFile,
-  moveOpenFile,
-  closeDiff,
-  browserTabs,
-  activeBrowserId: _activeBrowserId,
-  activateBrowserTab,
-  deactivateBrowserTab,
-  closeBrowserTab,
-  moveBrowserTab,
-  pluginTabs,
-  activePluginTabId: _activePluginTabId,
-  activatePluginTab,
-  deactivatePluginTab,
-  closePluginTab,
-  movePluginTab,
-}: ChatTabHandlerDeps) {
-  const handleTabSelect = useCallback(
-    (tabKey: string) => {
-      // The diff tab is already the active center view while diffView is set.
-      if (tabKey === DIFF_TAB_KEY) return;
-      // Selecting any other tab dismisses the diff so the tab shows.
-      closeDiff();
-      const kind = tabKindOf(tabKey);
-      if (kind === "hub") {
-        clearActiveFile();
-        deactivateBrowserTab();
-        deactivatePluginTab();
-        useMissionStore.getState().deactivate();
-        useReleaseNotesTabStore.getState().deactivate();
-        usePluginHubStore.getState().activate();
-        return;
-      }
-      if (kind === "mission") {
-        clearActiveFile();
-        deactivateBrowserTab();
-        deactivatePluginTab();
-        usePluginHubStore.getState().deactivate();
-        useReleaseNotesTabStore.getState().deactivate();
-        useMissionStore.getState().activate();
-        return;
-      }
-      if (kind === "notes") {
-        clearActiveFile();
-        deactivateBrowserTab();
-        deactivatePluginTab();
-        usePluginHubStore.getState().deactivate();
-        useMissionStore.getState().deactivate();
-        useReleaseNotesTabStore.getState().activate();
-        return;
-      }
-      useMissionStore.getState().deactivate();
-      usePluginHubStore.getState().deactivate();
-      useReleaseNotesTabStore.getState().deactivate();
-      if (kind === "browser") {
-        clearActiveFile();
-        deactivatePluginTab();
-        activateBrowserTab(tabKey.slice(BROWSER_TAB_PREFIX.length));
-        return;
-      }
-      deactivateBrowserTab();
-      if (kind === "plugin") {
-        clearActiveFile();
-        activatePluginTab(tabKey.slice(PLUGIN_TAB_PREFIX.length));
-        return;
-      }
-      deactivatePluginTab();
-      if (kind === "file") {
-        activateFile(tabKey.slice(FILE_TAB_PREFIX.length));
-        return;
-      }
-      clearActiveFile();
-      const item = sessionTabItems.find((i) => i.key === tabKey);
-      if (item) focusTab(item.tab.engine, item.tab.sessionId, item.tab.workspacePath);
-    },
-    [sessionTabItems, focusTab, activateFile, clearActiveFile, closeDiff, activateBrowserTab, deactivateBrowserTab, activatePluginTab, deactivatePluginTab],
-  );
-  const handleTabClose = useCallback(
-    (tabKey: string) => {
-      if (tabKey === DIFF_TAB_KEY) {
-        closeDiff();
-        return;
-      }
-      const kind = tabKindOf(tabKey);
-      if (kind === "hub") {
-        usePluginHubStore.getState().close();
-        return;
-      }
-      if (kind === "mission") {
-        useMissionStore.getState().close();
-        return;
-      }
-      if (kind === "notes") {
-        useReleaseNotesTabStore.getState().close();
-        return;
-      }
-      if (kind === "browser") {
-        closeBrowserTab(tabKey.slice(BROWSER_TAB_PREFIX.length));
-        return;
-      }
-      if (kind === "plugin") {
-        closePluginTab(tabKey.slice(PLUGIN_TAB_PREFIX.length));
-        return;
-      }
-      if (kind === "file") {
-        const path = tabKey.slice(FILE_TAB_PREFIX.length);
-        if (dirtyPaths[path]) setDialog({ kind: "closeFile", path });
-        else closeFile(path);
-        return;
-      }
-      const item = sessionTabItems.find((i) => i.key === tabKey);
-      if (item) closeTab(item.tab.engine, item.tab.sessionId, item.tab.workspacePath);
-    },
-    [sessionTabItems, closeTab, closeFile, dirtyPaths, closeDiff, setDialog, closeBrowserTab, closePluginTab],
-  );
-  // Drag-reorder stays within each tab-kind group (sessions, files,
-  // browsers each reorder in their own store); cross-group drops are
-  // ignored.
-  const handleTabReorder = useCallback(
-    (draggedKey: string, targetKey: string, before: boolean) => {
-      if (draggedKey === DIFF_TAB_KEY || targetKey === DIFF_TAB_KEY) return;
-      const kind = tabKindOf(draggedKey);
-      if (kind !== tabKindOf(targetKey)) return;
-      // 任务工作台、插件中心与版本更新说明是单实例页签，不参与拖拽排序。
-      if (kind === "mission" || kind === "hub" || kind === "notes") return;
-      if (kind === "browser") {
-        const draggedId = draggedKey.slice(BROWSER_TAB_PREFIX.length);
-        const targetId = targetKey.slice(BROWSER_TAB_PREFIX.length);
-        const from = browserTabs.findIndex((t) => t.id === draggedId);
-        const target = browserTabs.findIndex((t) => t.id === targetId);
-        moveBrowserTab(draggedId, dropTargetIndex(from, target, before));
-        return;
-      }
-      if (kind === "plugin") {
-        const draggedId = draggedKey.slice(PLUGIN_TAB_PREFIX.length);
-        const targetId = targetKey.slice(PLUGIN_TAB_PREFIX.length);
-        const from = pluginTabs.indexOf(draggedId);
-        const target = pluginTabs.indexOf(targetId);
-        movePluginTab(draggedId, dropTargetIndex(from, target, before));
-        return;
-      }
-      if (kind === "file") {
-        const draggedPath = draggedKey.slice(FILE_TAB_PREFIX.length);
-        const targetPath = targetKey.slice(FILE_TAB_PREFIX.length);
-        const from = openFiles.indexOf(draggedPath);
-        const target = openFiles.indexOf(targetPath);
-        moveOpenFile(draggedPath, dropTargetIndex(from, target, before));
-        return;
-      }
-      const from = sessionTabItems.findIndex((i) => i.key === draggedKey);
-      const target = sessionTabItems.findIndex((i) => i.key === targetKey);
-      const dragged = sessionTabItems[from]?.tab;
-      if (!dragged || target < 0) return;
-      moveTab(dragged.engine, dragged.sessionId, dragged.workspacePath, dropTargetIndex(from, target, before));
-    },
-    [openFiles, moveOpenFile, sessionTabItems, moveTab, browserTabs, moveBrowserTab, pluginTabs, movePluginTab],
-  );
-
-  // Close a specific list of tab keys with the unified invariant:
-  // - Close matching singleton tabs (diff, mission, hub, notes)
-  // - Close matching session tabs (unless streaming)
-  // - Close matching browser and plugin tabs
-  // - Close matching clean files; prompt on the first dirty file
-  const closeKeys = useCallback(
-    (keysToClose: string[]) => {
-      const keysSet = new Set(keysToClose);
-      if (keysSet.has(DIFF_TAB_KEY)) closeDiff();
-      if (keysSet.has(MISSION_WORKBENCH_TAB_KEY)) useMissionStore.getState().close();
-      if (keysSet.has(PLUGIN_HUB_TAB_KEY)) usePluginHubStore.getState().close();
-      if (keysSet.has(RELEASE_NOTES_TAB_KEY)) useReleaseNotesTabStore.getState().close();
-      for (const item of sessionTabItems) {
-        if (keysSet.has(item.key) && !item.streaming) {
-          closeTab(item.tab.engine, item.tab.sessionId, item.tab.workspacePath);
-        }
-      }
-      for (const tab of browserTabs) {
-        if (keysSet.has(BROWSER_TAB_PREFIX + tab.id)) {
-          closeBrowserTab(tab.id);
-        }
-      }
-      for (const id of pluginTabs) {
-        if (keysSet.has(PLUGIN_TAB_PREFIX + id)) {
-          closePluginTab(id);
-        }
-      }
-      const matchingFiles = openFiles.filter((path) => keysSet.has(FILE_TAB_PREFIX + path));
-      const dirty = matchingFiles.filter((path) => dirtyPaths[path]);
-      for (const path of matchingFiles) {
-        if (!dirtyPaths[path]) closeFile(path);
-      }
-      if (dirty[0]) setDialog({ kind: "closeFile", path: dirty[0] });
-    },
-    [
-      closeDiff,
-      sessionTabItems,
-      closeTab,
-      browserTabs,
-      closeBrowserTab,
-      pluginTabs,
-      closePluginTab,
-      openFiles,
-      dirtyPaths,
-      closeFile,
-      setDialog,
+}: {
+  setDialog: (dialog: ChatPageDialog) => void;
+}): UseChatTabsResult {
+  const sources = useTabSources();
+  const {
+    active, diffView, closeDiff, activeFilePath, openFiles, visibleActiveBrowserId, visibleBrowserTabs,
+    pluginTabs, hubOpen, hubActive, visibleMissionOpen, visibleMissionActive, notesOpen, notesActive,
+  } = sources;
+  const { sessionById, sessionTabItems } = useSessionItems(sources);
+  const { fileTabItems, pluginTabItems, activePluginTabId, browserTabItems } = useDocumentItems(sources);
+  const { hubTabItems, missionTabItems, notesTabItems } = useSingletonItems(sources);
+  const tabItems = useMemo(
+    () => [
+      ...sessionTabItems,
+      ...fileTabItems,
+      ...browserTabItems,
+      ...pluginTabItems,
+      ...hubTabItems,
+      ...missionTabItems,
+      ...notesTabItems,
+      ...(diffView
+        ? [
+            {
+              key: DIFF_TAB_KEY,
+              label: fileName(diffView.target.file),
+              title: diffView.target.file,
+              icon: GitBranch,
+              streaming: false,
+            },
+          ]
+        : []),
     ],
+    [sessionTabItems, fileTabItems, browserTabItems, pluginTabItems, hubTabItems, missionTabItems, notesTabItems, diffView],
   );
+  const activeTabKey = activeCenterTabKey({
+    diffView,
+    activeBrowserId: visibleActiveBrowserId,
+    activePluginTabId,
+    hubActive,
+    missionActive: visibleMissionActive,
+    notesActive,
+    activeFilePath,
+    active,
+  });
+  const handlers = useChatTabHandlers({
+    ...sources, tabItems, sessionTabItems, activeTabKey, setDialog,
+  });
 
-  const handleTabCloseAll = useCallback(() => {
-    closeKeys(tabItems.map((t) => t.key));
-  }, [closeKeys, tabItems]);
-
-  const handleTabCloseInactive = useCallback(
-    (targetKey?: string) => {
-      const preserve = targetKey ?? activeTabKey;
-      if (!preserve || !tabItems.some((t) => t.key === preserve)) return;
-      closeKeys(tabItems.map((t) => t.key).filter((k) => k !== preserve));
-    },
-    [activeTabKey, closeKeys, tabItems],
-  );
-
-  const handleTabCloseLeft = useCallback(
-    (targetKey: string) => {
-      const index = tabItems.findIndex((t) => t.key === targetKey);
-      if (index <= 0) return;
-      closeKeys(tabItems.slice(0, index).map((t) => t.key));
-    },
-    [closeKeys, tabItems],
-  );
-
-  const handleTabCloseRight = useCallback(
-    (targetKey: string) => {
-      const index = tabItems.findIndex((t) => t.key === targetKey);
-      if (index < 0 || index >= tabItems.length - 1) return;
-      closeKeys(tabItems.slice(index + 1).map((t) => t.key));
-    },
-    [closeKeys, tabItems],
-  );
   return {
-    handleTabSelect,
-    handleTabClose,
-    handleTabCloseAll,
-    handleTabCloseInactive,
-    handleTabCloseLeft,
-    handleTabCloseRight,
-    handleTabReorder,
-
+    tabItems,
+    activeTabKey,
+    ...handlers,
+    sessionById,
+    openFiles,
+    activeFilePath,
+    // Hidden beta surfaces report empty/inactive so ChatCenterPane unmounts
+    // them; the handlers below keep the raw store values for close actions.
+    browserTabs: visibleBrowserTabs,
+    activeBrowserId: visibleActiveBrowserId,
+    pluginTabs,
+    activePluginTabId,
+    pluginHubOpen: hubOpen,
+    pluginHubActive: hubActive,
+    missionOpen: visibleMissionOpen,
+    missionActive: visibleMissionActive,
+    notesOpen,
+    notesActive,
+    diffView,
+    closeDiff,
   };
 }

@@ -10,6 +10,12 @@ use serde_json::Value;
 /// `codex exec` answers every question itself.
 pub struct CodexEngine;
 
+/// Codex 0.180 exec resume ignores priority when the saved tier is standard.
+/// Keep exec for the other WSL cases, including its process-only Fast opt-out.
+pub(super) fn wsl_app_server(req: &SendRequest) -> bool {
+    req.wsl && req.session_id.is_some() && req.service_tier.as_deref() == Some("priority")
+}
+
 /// TOML basic-string literal for a `-c key=<value>` override. codex parses
 /// the value as TOML, so a Windows path's backslashes would otherwise read
 /// as escape sequences.
@@ -39,10 +45,7 @@ fn toml_string(value: &str) -> String {
 ///
 /// `-c` is a top-level option, so every caller has to add these BEFORE the
 /// subcommand.
-fn apply_computer_use(
-    cmd: &mut tokio::process::Command,
-    req: &SendRequest,
-) -> Result<(), String> {
+fn apply_computer_use(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<(), String> {
     if req.computer_use != Some(true) {
         return Ok(());
     }
@@ -103,14 +106,10 @@ fn apply_memory(cmd: &mut tokio::process::Command, req: &SendRequest) -> Result<
     Ok(())
 }
 
-/// Process-scoped equivalents of the provider keys formerly written into
-/// config.toml/auth.json. Explicit model/effort picks still win.
-pub(super) fn apply_channel(
-    command: &mut tokio::process::Command,
+pub(super) fn channel_config(
     provider: &Value,
     env: &std::collections::HashMap<String, String>,
-    req: &SendRequest,
-) -> Result<(), String> {
+) -> Result<toml::Table, String> {
     use toml::Value as Toml;
     let text = provider
         .pointer("/settingsConfig/config")
@@ -154,6 +153,16 @@ pub(super) fn apply_channel(
             )])),
         );
     }
+    Ok(config)
+}
+
+fn configure_channel_auth(
+    command: &mut tokio::process::Command,
+    config: &mut toml::Table,
+    env: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    use toml::Value as Toml;
+    let api_key = env.get("OPENAI_API_KEY");
     if let Some(key) = api_key {
         let selected = config
             .get("model_provider")
@@ -178,55 +187,79 @@ pub(super) fn apply_channel(
         table.remove("experimental_bearer_token");
         command.env("CCGUI_CODEX_API_KEY", key);
     }
-    // Provider documents may authenticate via literal headers or a bearer
-    // token. Move those to env too, so process listings do not reveal them.
     if let Some(providers) = config
         .get_mut("model_providers")
         .and_then(Toml::as_table_mut)
     {
-        for (provider_index, (_, table)) in providers.iter_mut().enumerate() {
-            let table = table
-                .as_table_mut()
-                .ok_or("Codex channel provider must be a table")?;
-            if let Some(token) = table.remove("experimental_bearer_token") {
-                let token = token
-                    .as_str()
-                    .ok_or("Codex channel bearer token must be a string")?;
-                let key = format!("CCGUI_CODEX_BEARER_{provider_index}");
-                command.env(&key, token);
-                table.insert("env_key".into(), Toml::String(key));
-                table.insert("requires_openai_auth".into(), Toml::Boolean(false));
-            }
-            if let Some(headers) = table.remove("http_headers") {
-                let headers = headers
-                    .as_table()
-                    .ok_or("Codex channel headers must be a table")?;
-                let env_headers = table
-                    .entry("env_http_headers")
-                    .or_insert_with(|| Toml::Table(Default::default()))
-                    .as_table_mut()
-                    .ok_or("Codex channel env headers must be a table")?;
-                for (header_index, (header, value)) in headers.iter().enumerate() {
-                    let value = value
-                        .as_str()
-                        .ok_or("Codex channel header must be a string")?;
-                    let key = env_headers
-                        .entry(header.clone())
-                        .or_insert_with(|| {
-                            Toml::String(format!(
-                                "CCGUI_CODEX_HEADER_{provider_index}_{header_index}"
-                            ))
-                        })
-                        .as_str()
-                        .ok_or("Codex channel header env key must be a string")?;
-                    // Preserve the CLI's env-header-over-literal-header precedence.
-                    if !env.contains_key(key) && std::env::var_os(key).is_none() {
-                        command.env(key, value);
-                    }
-                }
+        for (index, (_, table)) in providers.iter_mut().enumerate() {
+            provider_env(command, env, table, index)?;
+        }
+    }
+    Ok(())
+}
+
+// Provider documents may authenticate via literal headers or a bearer
+// token. Move those to env too, so process listings do not reveal them.
+fn provider_env(
+    command: &mut tokio::process::Command,
+    env: &std::collections::HashMap<String, String>,
+    table: &mut toml::Value,
+    provider_index: usize,
+) -> Result<(), String> {
+    use toml::Value as Toml;
+    let table = table
+        .as_table_mut()
+        .ok_or("Codex channel provider must be a table")?;
+    if let Some(token) = table.remove("experimental_bearer_token") {
+        let token = token
+            .as_str()
+            .ok_or("Codex channel bearer token must be a string")?;
+        let key = format!("CCGUI_CODEX_BEARER_{provider_index}");
+        command.env(&key, token);
+        table.insert("env_key".into(), Toml::String(key));
+        table.insert("requires_openai_auth".into(), Toml::Boolean(false));
+    }
+    if let Some(headers) = table.remove("http_headers") {
+        let headers = headers
+            .as_table()
+            .ok_or("Codex channel headers must be a table")?;
+        let env_headers = table
+            .entry("env_http_headers")
+            .or_insert_with(|| Toml::Table(Default::default()))
+            .as_table_mut()
+            .ok_or("Codex channel env headers must be a table")?;
+        for (header_index, (header, value)) in headers.iter().enumerate() {
+            let value = value
+                .as_str()
+                .ok_or("Codex channel header must be a string")?;
+            let key = env_headers
+                .entry(header.clone())
+                .or_insert_with(|| {
+                    Toml::String(format!(
+                        "CCGUI_CODEX_HEADER_{provider_index}_{header_index}"
+                    ))
+                })
+                .as_str()
+                .ok_or("Codex channel header env key must be a string")?;
+            // Preserve the CLI's env-header-over-literal-header precedence.
+            if !env.contains_key(key) && std::env::var_os(key).is_none() {
+                command.env(key, value);
             }
         }
     }
+    Ok(())
+}
+
+/// Process-scoped equivalents of the provider keys formerly written into
+/// config.toml/auth.json. Explicit model/effort picks still win.
+pub(super) fn apply_channel(
+    command: &mut tokio::process::Command,
+    provider: &Value,
+    env: &std::collections::HashMap<String, String>,
+    req: &SendRequest,
+) -> Result<(), String> {
+    let mut config = channel_config(provider, env)?;
+    configure_channel_auth(command, &mut config, env)?;
     // Keep the existing provider contract: unrelated native hooks, trust and
     // MCP settings are inherited, not replaced by a channel's document.
     // `disable_response_storage` is retired by current Codex versions: they
@@ -274,8 +307,8 @@ impl Engine for CodexEngine {
         true
     }
 
-    /// A remote workspace keeps the CLI child path: the app-server driver
-    /// spawns the CLI locally and has no ssh path into the distro.
+    /// WSL commands always go through the child path's SSH wrapper first.
+    /// Priority resumes hand the wrapped stdio pipes to the app-server driver.
     fn transport_for(&self, wsl: bool) -> Transport {
         if wsl {
             Transport::Child
@@ -288,22 +321,29 @@ impl Engine for CodexEngine {
     /// from [`apply_channel`] like any child; only the app-server's own
     /// switches live here (the question tool on, skill MCP auto-install off).
     fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
-        let mut cmd = command_for_binary(bin);
-        apply_computer_use(&mut cmd, req)?;
-        apply_memory(&mut cmd, req)?;
+        let mut cmd = if req.wsl {
+            // Use the distro binary. Never resolve a local Windows CLI shim
+            // or mount tools backed by host executables on the remote server.
+            tokio::process::Command::new(bin)
+        } else {
+            let mut cmd = command_for_binary(bin);
+            apply_computer_use(&mut cmd, req)?;
+            apply_memory(&mut cmd, req)?;
+            cmd
+        };
         app_server_subcommand(&mut cmd);
-        // Without this the model never asks: it emits a plain agent message
-        // (plus a sleep item) instead of a client request.
-        cmd.arg("--enable");
+        // Local chat can ask the user. Preserve non-interactive exec behavior in WSL.
+        cmd.arg(if req.wsl { "--disable" } else { "--enable" });
         cmd.arg("default_mode_request_user_input");
-        // Fast mode is Codex's service_tier=priority; the driver's thread/start
-        // carries model and sandbox, but not the tier.
         if let Some(tier) = req.service_tier.as_deref() {
             if !matches!(tier, "default" | "priority") {
                 return Err("Invalid Codex service tier".to_string());
             }
-            cmd.arg("-c");
-            cmd.arg(format!("service_tier=\"{tier}\""));
+            // A legacy thread without saved settings can persist even a process
+            // default on resume. Defer the override until validation succeeds.
+            if req.session_id.is_none() {
+                cmd.arg("-c").arg(format!("service_tier=\"{tier}\""));
+            }
         }
         if let Some(effort) = req.effort.as_deref() {
             cmd.arg("-c");
@@ -392,6 +432,9 @@ impl Engine for CodexEngine {
         if req.memory_bot.is_some() {
             return Err("记忆工具不支持远程工作区(WSL):注入的是本机程序".into());
         }
+        if wsl_app_server(req) {
+            return self.host_command(req, bin);
+        }
         let mut cmd = command_for_binary(bin);
         cmd.arg("exec");
         let mut preassigned = None;
@@ -442,6 +485,11 @@ impl Engine for CodexEngine {
             }
             cmd.arg("-c");
             cmd.arg(format!("service_tier=\"{tier}\""));
+            // WSL 走 exec resume，Codex 0.180 不接受 --service-tier，
+            // 且会沿用会话保存的 priority。显式关闭时仅对本次进程禁用 Fast。
+            if req.session_id.is_some() && tier == "default" {
+                cmd.arg("-c").arg("features.fast_mode=false");
+            }
         }
         for raw in &req.images {
             if let Some(path) = images::absolutize_image_path(raw, &req.workspace) {
@@ -664,429 +712,4 @@ fn exec_help_supported(help: &str, resuming: bool) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::{Engine, EngineEvent};
-
-    fn argv(req: &SendRequest) -> Vec<String> {
-        CodexEngine
-            .build_command(req, "fake-bin")
-            .unwrap()
-            .command
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect()
-    }
-
-    fn base_req() -> SendRequest {
-        SendRequest {
-            session_id: None,
-            workspace: std::path::PathBuf::from("/tmp"),
-            prompt: "hi".into(),
-            prompt_contributions: Vec::new(),
-            native_compact: false,
-            images: Vec::new(),
-            model: Some("gpt-6-astra".into()),
-            effort: None,
-            service_tier: None,
-            permission: Some("auto".into()),
-            additional_dirs: Vec::new(),
-            provider_id: None,
-            computer_use: None,
-            memory_bot: None,
-            allowed_tools: None,
-            no_tools: false,
-            workspace_extensions: false,
-        }
-    }
-
-    fn channel_command(provider: &Value, req: &SendRequest) -> tokio::process::Command {
-        let mut built = CodexEngine.build_command(req, "fake-bin").unwrap();
-        let env = crate::provider_files::channel_env("codex", provider).unwrap();
-        built.command.envs(&env);
-        apply_channel(&mut built.command, provider, &env, req).unwrap();
-        built.command
-    }
-
-    fn overrides(command: &tokio::process::Command) -> toml::Table {
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|s| s.to_string_lossy())
-            .collect();
-        let mut result = toml::Table::new();
-        for pair in args.windows(2) {
-            if pair[0] == "-c" {
-                result.extend(toml::from_str::<toml::Table>(&pair[1]).unwrap());
-            }
-        }
-        result
-    }
-
-    #[test]
-    fn computer_use_mounts_the_local_driver_through_config_overrides() {
-        let mut req = base_req();
-        req.computer_use = Some(true);
-        let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
-        let args: Vec<String> = built
-            .command
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        // Each `-c` value is parsed as TOML here, which is also the contract
-        // codex itself enforces: an unparsable override is not a literal.
-        // They are read one by one because every one of them roots at
-        // `mcp_servers` — merging them into a single table would overwrite.
-        let tables: Vec<toml::Table> = args
-            .windows(2)
-            .filter(|pair| pair[0] == "-c")
-            .map(|pair| {
-                toml::from_str::<toml::Table>(&pair[1])
-                    .unwrap_or_else(|e| panic!("{}: {e}", pair[1]))
-            })
-            .collect();
-        let mounted = |key: &str| -> Option<&toml::Value> {
-            tables.iter().find_map(|table| {
-                table
-                    .get("mcp_servers")?
-                    .get(crate::computer_use::MCP_SERVER_NAME)?
-                    .get(key)
-            })
-        };
-        let command = mounted("command")
-            .and_then(toml::Value::as_str)
-            .unwrap_or_else(|| panic!("driver not mounted: {args:?}"));
-        // The driver is the separate helper binary, never this executable.
-        assert_eq!(
-            std::path::Path::new(command)
-                .file_stem()
-                .and_then(|s| s.to_str()),
-            Some(crate::computer_use::HELPER_BIN)
-        );
-        assert_eq!(
-            mounted("args").and_then(toml::Value::as_array),
-            Some(&Vec::new())
-        );
-        // `-c` is a top-level option: the app-server subcommand has to come
-        // after every override.
-        let subcommand = args
-            .iter()
-            .position(|a| a == "app-server")
-            .unwrap_or_else(|| panic!("{args:?}"));
-        let last_override = args
-            .iter()
-            .rposition(|a| a.starts_with("mcp_servers."))
-            .unwrap_or_else(|| panic!("{args:?}"));
-        assert!(last_override < subcommand, "{args:?}");
-        // Off by default: no driver on an ordinary turn.
-        let off = CodexEngine.host_command(&base_req(), "fake-bin").unwrap();
-        assert!(overrides(&off.command).get("mcp_servers").is_none());
-    }
-
-    /// Codex 的人工计划审批能力声明:类型化 next_turn,且 plan 重新出现在
-    /// 支持列表里(resolve_permission 不再静默回退 auto)。
-    #[test]
-    fn plan_approval_is_typed_next_turn_and_advertised() {
-        assert!(CodexEngine.supported_permissions().contains(&"plan"));
-        match CodexEngine.plan_approval() {
-            crate::engine::plan_review::PlanApproval::Typed {
-                review_kind,
-                evidence,
-                limitations,
-            } => {
-                assert_eq!(
-                    review_kind,
-                    crate::engine::plan_review::PlanReviewKind::NextTurn
-                );
-                assert!(evidence.contains("collaborationMode"), "{evidence}");
-                assert!(!limitations.is_empty());
-            }
-            other => panic!("codex must declare typed next_turn plan approval, got {other:?}"),
-        }
-    }
-
-    /// exec/WSL fallback 没有 collaborationMode 协议:显式 plan 请求必须
-    /// fail-closed,不能随 resolve_permission 静默降级为 workspace-write。
-    #[test]
-    fn exec_path_refuses_plan_permission() {
-        let mut req = base_req();
-        req.permission = Some("plan".into());
-        let error = match CodexEngine.build_command(&req, "fake-bin") {
-            Err(error) => error,
-            Ok(_) => panic!("the exec/WSL path must refuse an explicit plan request"),
-        };
-        assert!(error.contains("app-server"), "{error}");
-    }
-
-    #[test]
-    fn computer_use_is_refused_on_the_remote_exec_path() {
-        // This path only serves a WSL workspace, and the injected driver is
-        // the local app's own binary: the distro cannot run it. Refusing up
-        // front beats mounting a server that dies on first use.
-        let mut req = base_req();
-        req.computer_use = Some(true);
-        let error = match CodexEngine.build_command(&req, "fake-bin") {
-            Err(error) => error,
-            Ok(_) => panic!("a remote computer-use launch must be refused"),
-        };
-        assert!(error.contains("操作电脑"), "{error}");
-    }
-
-    #[test]
-    fn toml_string_escapes_paths_that_would_read_as_escapes() {
-        // codex parses the value as TOML: a bare quoted Windows path would
-        // turn \t into a tab and \U into an escape.
-        assert_eq!(toml_string(r"C:\tmp\x"), r#""C:\\tmp\\x""#);
-        assert_eq!(toml_string("a\"b"), r#""a\"b""#);
-    }
-
-    #[test]
-    fn channel_toml_is_applied_for_new_and_resumed_sessions_without_auth_in_argv() {
-        let provider = serde_json::json!({"settingsConfig": {
-            "auth": {"OPENAI_API_KEY":"test-channel-secret"},
-            "config": "disable_response_storage = true\nmodel_provider = \"relay\"\nmodel = \"channel-model\"\nmodel_reasoning_effort = \"low\"\n[model_providers.relay]\nname = \"Relay\"\nbase_url = \"https://relay.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n[model_providers.relay.http_headers]\nX-Route = \"channel\"\n"
-        }});
-        for session_id in [None, Some("existing-session".into())] {
-            let mut req = base_req();
-            req.session_id = session_id;
-            req.effort = Some("high".into());
-            let command = channel_command(&provider, &req);
-            let config = overrides(&command);
-            assert_eq!(config["model_provider"].as_str(), Some("relay"));
-            assert_eq!(config["model_reasoning_effort"].as_str(), Some("high"));
-            assert!(!config.contains_key("model"), "explicit -m wins");
-            assert!(!config.contains_key("disable_response_storage"));
-            let relay = &config["model_providers"]["relay"];
-            assert_eq!(relay["base_url"].as_str(), Some("https://relay.example/v1"));
-            assert!(relay.get("http_headers").is_none());
-            let header_key = relay["env_http_headers"]["X-Route"].as_str().unwrap();
-            assert!(command
-                .as_std()
-                .get_envs()
-                .any(|(key, value)| key == header_key
-                    && value == Some(std::ffi::OsStr::new("channel"))));
-            assert_eq!(relay["requires_openai_auth"].as_bool(), Some(false));
-            assert_eq!(relay["env_key"].as_str(), Some("CCGUI_CODEX_API_KEY"));
-            assert!(command
-                .as_std()
-                .get_envs()
-                .any(|(k, v)| k == "CCGUI_CODEX_API_KEY"
-                    && v == Some(std::ffi::OsStr::new("test-channel-secret"))));
-            assert!(!command
-                .as_std()
-                .get_args()
-                .any(|s| s.to_string_lossy().contains("test-channel-secret")));
-        }
-    }
-
-    #[test]
-    fn flat_channels_select_independent_providers_and_models() {
-        let mut req = base_req();
-        req.model = None;
-        let a = channel_command(
-            &serde_json::json!({"baseUrl":"https://a.example", "apiKey":"key-a", "model":"model-a"}),
-            &req,
-        );
-        let b = channel_command(
-            &serde_json::json!({"baseUrl":"https://b.example", "apiKey":"key-b", "model":"model-b"}),
-            &req,
-        );
-        for (command, base, model) in [
-            (&a, "https://a.example", "model-a"),
-            (&b, "https://b.example", "model-b"),
-        ] {
-            let config = overrides(command);
-            assert_eq!(config["model_provider"].as_str(), Some("ccgui"));
-            assert_eq!(
-                config["model_providers"]["ccgui"]["base_url"].as_str(),
-                Some(base)
-            );
-            assert_eq!(config["model"].as_str(), Some(model));
-        }
-    }
-
-    #[test]
-    fn channel_context_limits_are_process_overrides() {
-        let provider = serde_json::json!({"settingsConfig": {"config":
-            "model_context_window = 1000000\nmodel_auto_compact_token_limit = 900000"}});
-        let command = channel_command(&provider, &base_req());
-        let config = overrides(&command);
-        assert_eq!(config["model_context_window"].as_integer(), Some(1_000_000));
-        assert_eq!(
-            config["model_auto_compact_token_limit"].as_integer(),
-            Some(900_000)
-        );
-    }
-
-    #[test]
-    fn malformed_channel_toml_fails_without_exposing_source() {
-        let mut command = tokio::process::Command::new("codex");
-        let provider =
-            serde_json::json!({"settingsConfig":{"config":"key = super-secret-invalid-toml"}});
-        let error =
-            apply_channel(&mut command, &provider, &Default::default(), &base_req()).unwrap_err();
-        assert_eq!(error, "Invalid Codex channel config.toml");
-    }
-
-    #[test]
-    fn effort_and_fast_tier_pass_through() {
-        let mut req = base_req();
-        req.effort = Some("ultra".into());
-        req.service_tier = Some("priority".into());
-        let args = argv(&req);
-        assert!(args.iter().any(|a| a == "model_reasoning_effort=\"ultra\""));
-        assert!(args.iter().any(|a| a == "service_tier=\"priority\""));
-    }
-
-    #[test]
-    fn max_effort_is_not_clamped_to_xhigh() {
-        let mut req = base_req();
-        req.effort = Some("max".into());
-        let args = argv(&req);
-        assert!(args.iter().any(|a| a == "model_reasoning_effort=\"max\""));
-        assert!(!args.iter().any(|a| a.contains("xhigh")));
-    }
-
-    #[test]
-    fn host_command_carries_effort_override() {
-        let mut req = base_req();
-        req.effort = Some("high".into());
-        let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
-        let args: Vec<String> = built
-            .command
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().to_string())
-            .collect();
-        assert!(args.iter().any(|a| a == "model_reasoning_effort=\"high\""));
-    }
-
-    /// Native identity makes Codex treat the app-server client as first-party,
-    /// which unlocks skill MCP-dependency auto-install. Under approval "never"
-    /// plus full access it writes the skill's MCP servers into the global
-    /// config.toml without asking (verified on codex 0.167, repo-provided
-    /// skills included), so every app-server launch must keep it off.
-    #[test]
-    fn host_command_disables_skill_mcp_dependency_install() {
-        for permission in [Some("bypass"), Some("auto"), Some("plan"), None] {
-            let mut req = base_req();
-            req.permission = permission.map(str::to_string);
-            let built = CodexEngine.host_command(&req, "fake-bin").unwrap();
-            assert_eq!(
-                overrides(&built.command)
-                    .get("features")
-                    .and_then(|features| features.get("skill_mcp_dependency_install")),
-                Some(&toml::Value::Boolean(false)),
-                "{permission:?}"
-            );
-            let args: Vec<String> = built
-                .command
-                .as_std()
-                .get_args()
-                .map(|a| a.to_string_lossy().to_string())
-                .collect();
-            let flag = args
-                .iter()
-                .position(|a| a == "features.skill_mcp_dependency_install=false")
-                .unwrap_or_else(|| panic!("{args:?}"));
-            let subcommand = args
-                .iter()
-                .position(|a| a == "app-server")
-                .unwrap_or_else(|| panic!("{args:?}"));
-            assert!(flag < subcommand, "{args:?}");
-        }
-    }
-
-    fn parse(line: &str) -> Vec<EngineEvent> {
-        let mut out = Vec::new();
-        CodexEngine.parse_line(line, &mut out);
-        out
-    }
-
-    /// Captured live from `codex exec --json` against a mock endpoint that
-    /// drops the SSE stream: codex announces every retry as an `error` event
-    /// and only `turn.failed` ends the turn. Handling these as terminal
-    /// settled the UI — and killed the CLI — on the first reconnect, so the
-    /// turn died at 1/5 instead of continuing to completion.
-    #[test]
-    fn reconnect_notice_is_live_retry_progress() {
-        let line = r#"{"type":"error","message":"Reconnecting... 1/5 (stream disconnected before completion: stream closed before response.completed)"}"#;
-        match &parse(line)[..] {
-            [EngineEvent::Retry {
-                attempt,
-                max,
-                message,
-            }] => {
-                assert_eq!((*attempt, *max), (1, 5));
-                assert!(message.contains("stream disconnected"));
-            }
-            other => panic!("expected live retry progress, got {other:?}"),
-        }
-    }
-
-    /// The bare error line codex emits right before `turn.failed` repeats the
-    /// final message; the terminal signal is the `turn.failed` event itself.
-    #[test]
-    fn turn_failed_is_the_terminal_error() {
-        // A non-reconnect error line is a notice, not retry progress.
-        match &parse(
-            r#"{"type":"error","message":"unexpected status 401 Unauthorized: Incorrect API key provided: x."}"#,
-        )[..]
-        {
-            [EngineEvent::Warn(_)] => {}
-            other => panic!("expected warn for the retry notice, got {other:?}"),
-        }
-        // turn.failed carries the terminal error text to the banner.
-        match &parse(
-            r#"{"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Incorrect API key provided: x."}}"#,
-        )[..]
-        {
-            [EngineEvent::Error(message)] => assert!(message.contains("401 Unauthorized")),
-            other => panic!("expected terminal error, got {other:?}"),
-        }
-    }
-
-    /// A successful turn after retries must still complete normally.
-    #[test]
-    fn turn_completed_after_retries_still_dones() {
-        let mut out = Vec::new();
-        CodexEngine.parse_line(
-            r#"{"type":"error","message":"Reconnecting... 2/5 (stream disconnected before completion: x)"}"#,
-            &mut out,
-        );
-        CodexEngine.parse_line(r#"{"type":"turn.completed","usage":null}"#, &mut out);
-        assert!(matches!(out[0], EngineEvent::Retry { .. }));
-        assert!(matches!(out[1], EngineEvent::Done { .. }));
-    }
-
-    /// Help shape verified live against codex-cli 0.153.0: `--json` under
-    /// Options, `resume` under Commands.
-    #[test]
-    fn exec_help_gate_requires_json_flag_and_resume() {
-        let current =
-            "Usage: codex exec [OPTIONS] [PROMPT]\n\nCommands:\n  resume  Resume a previous session\n\nOptions:\n      --json";
-        assert!(exec_help_supported(current, false));
-        assert!(exec_help_supported(current, true));
-
-        // Pre-exec-transport CLIs render no --json flag on exec.
-        let legacy = "Usage: codex exec [OPTIONS] [PROMPT]\n\nOptions:\n  --full-auto";
-        assert!(!exec_help_supported(legacy, false));
-
-        // --json without the resume subcommand: new sessions fine,
-        // continuing one must be refused with the upgrade message.
-        let no_resume = "Usage: codex exec [OPTIONS] [PROMPT]\n\nOptions:\n      --json";
-        assert!(exec_help_supported(no_resume, false));
-        assert!(!exec_help_supported(no_resume, true));
-    }
-
-    /// A binary that cannot even be spawned must not be blocked by the
-    /// preflight: the real spawn's own error is clearer than a probe flake.
-    #[tokio::test]
-    async fn preflight_never_blocks_on_probe_flake() {
-        assert!(check_exec_support("/nonexistent/codex-bin-xyz", true)
-            .await
-            .is_ok());
-    }
-}
+mod tests;
