@@ -18,7 +18,7 @@ import type {
   ComposerAttachments,
   ComposerAttachmentsByKey,
 } from "./attachments";
-import type { SelectedBot } from "@/features/bots/selected-bot";
+import type { parkSelectedBot } from "@/features/bots/selected-bot";
 import type { SessionContributions } from "./session-contributions";
 import type { QueueMoveDirection, SessionState } from "./stream";
 
@@ -146,7 +146,7 @@ export interface ChatStore {
   unseen: Record<string, boolean>;
   drafts: Record<string, string>;
   /** An ordinary pending draft temporarily displaced by an edit or revert. */
-  parkedPendingChats: Record<string, { tab: ActiveSession; draft?: string; attachments?: ComposerAttachments; selectedBot?: SelectedBot | null }>;
+  parkedPendingChats: Record<string, { tab: ActiveSession; draft?: string; attachments?: ComposerAttachments; selectedBot?: ReturnType<typeof parkSelectedBot> }>;
   /** Pending image attachments per session key. Keyed like `drafts` because a
    * single ChatConversation instance serves every session the tab strip and
    * the split panes show: attachments belong to the conversation, not to the

@@ -68,7 +68,12 @@ export function onOwnershipChange(state: ChatStore, prev: ChatStore) {
     for (const move of moves.log) {
       if (move.seq <= prev.composerAttachmentMoves.seq) continue;
       if ("removed" in move) {
-        for (const key of move.removed) retire(key);
+        // Editing a queued row replaces the draft and its outstanding
+        // uploads, but the tab still owns any unchanged queue head.
+        for (const key of move.removed) {
+          if (move.draftOnly) invalidateDraft(key);
+          else retire(key);
+        }
         if (move.workspace !== undefined) {
           for (const key of [...tabs.keys(), ...drafts.keys()]) {
             if (parseDraftSessionKey(key)?.workspacePath === move.workspace) retire(key);

@@ -220,6 +220,27 @@ export function getSelectedBot(
   return useSelectedBotStore.getState().byThread[selectedBotKey(root, sessionId, engine)] ?? null;
 }
 
+type BotValue = ReturnType<typeof getSelectedBot>;
+export type ParkedBot = { read: () => BotValue };
+
+// A parked pick outlives its composer slot. Keep only stamps here, never
+// prompts or draft references. Deletion retires the entire bot identity.
+const parkedBotStamps = new Map<string, { context: symbol }>();
+
+export function parkSelectedBot(value: BotValue): ParkedBot {
+  if (!value) return { read: () => null };
+  const identity = parkedBotStamps.get(value.id) ?? { context: Symbol() };
+  parkedBotStamps.set(value.id, identity);
+  const context = identity.context;
+  return {
+    read() {
+      if (parkedBotStamps.get(value.id) !== identity) return null;
+      if (identity.context === context) return value;
+      return { ...value, block: undefined, assembledAt: undefined };
+    },
+  };
+}
+
 export function watchSelectedBot(root: string, sessionId: string | null, engine?: string): OwnershipLease {
   return selections.watch(selectedBotKey(root, sessionId, engine));
 }
@@ -296,6 +317,7 @@ export function clearWorkspaceDraftBots(root: string): void {
 
 /** Forget a deleted bot everywhere it was pinned. */
 export function forgetBotSelection(botId: string): void {
+  parkedBotStamps.delete(botId);
   useSelectedBotStore.getState().forgetBot(botId);
 }
 
@@ -303,6 +325,8 @@ export function forgetBotSelection(botId: string): void {
  *  next send in each of them re-assembles it (the editor's 刷新上下文).
  *  Returns how many threads were affected — 0 is worth reporting. */
 export function refreshBotBlocks(botId: string): number {
+  const identity = parkedBotStamps.get(botId);
+  if (identity) identity.context = Symbol();
   const store = useSelectedBotStore.getState();
   let touched = 0;
   for (const [key, bot] of Object.entries(store.byThread)) {

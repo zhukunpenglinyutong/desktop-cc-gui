@@ -57,11 +57,18 @@ export type SendPrompt = (
   queued?: QueuedMessage,
 ) => Promise<boolean>;
 
+export interface PendingSend {
+  cancelled: boolean;
+  runId: string;
+  stopping?: Promise<unknown>;
+}
+
 export interface SendContext extends Pick<MessagingDeps, "get" | "set"> {
   events: typeof import("./engine-events");
   replayDeps: EngineEventDeps;
   computerUseRows: WeakSet<object>;
-  pendingSends: Map<string, { cancelled: boolean; runId: string }>;
+  pendingSends: Map<string, PendingSend>;
+  retryInterrupt: (runId: string) => Promise<void>;
   preparingDrafts: Map<string, () => boolean>;
   drainQueue: (key: string) => void;
 }
@@ -141,7 +148,7 @@ function beginTurn(
     : undefined;
   const cached = get().bySession[key];
   // Bot resolution may have awaited IPC after the user clicked "send now".
-  if (queued && (!cached?.queue.includes(queued) || cached.streaming)) return null;
+  if (queued && (cached?.queue[0] !== queued || cached.streaming || cached.loading || get().streamingByKey[key])) return null;
   const existingSource = cached?.historySource;
   if (listedSource?.remotePathConflict || (listedSource?.remote && existingSource?.pendingWorkspaceId)) {
     set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });
@@ -176,7 +183,7 @@ function beginTurn(
   const hookRunId = newId();
   const priorRoutes = new Set(routedRunsFor(key));
   // 队列可能在上次 IPC 回执之前启动。替换当前指针不等于用户按下停止。
-  const pendingSend = { cancelled: false, runId: hookRunId };
+  const pendingSend: PendingSend = { cancelled: false, runId: hookRunId };
   pendingSends.set(key, pendingSend);
   // Until the host acknowledges the send, it does not know this run, and a
   // refresh must not read an empty liveRuns answer as "the turn is gone".
@@ -250,9 +257,10 @@ export type PreparedTurn = NonNullable<ReturnType<typeof beginTurn>>;
 
 // Only the original row belongs to this request. An automatic reply or a
 // newly drained queue item may already follow it when the rejection lands.
-function withdrawUnsent(turn: PreparedTurn, target: string, restoreQueue?: QueuedMessage) {
+function withdrawUnsent(turn: PreparedTurn, target: string, rejectedInput = false) {
   const { context: { get, set }, pendingSend, optimisticRow, options, composerText, images } = turn;
-  if (pendingSend.cancelled || !optimisticRow) return;
+  if (!optimisticRow || (pendingSend.cancelled && !rejectedInput)) return;
+  const restoreQueue = rejectedInput ? turn.queued : undefined;
   const state = get();
   const session = state.bySession[target];
   if (!session?.messages.includes(optimisticRow)) return;
@@ -275,6 +283,7 @@ function withdrawUnsent(turn: PreparedTurn, target: string, restoreQueue?: Queue
 function abandonedDuringPreparation(turn: PreparedTurn) {
   const { context: { pendingSends }, pendingSend, key, releaseUnacked, options } = turn;
   if (!pendingSend.cancelled && pendingSends.get(key) === pendingSend) return false;
+  if (pendingSends.get(key) === pendingSend) pendingSends.delete(key);
   releaseUnacked();
   withdrawUnsent(turn, key);
   if (options?.onStarted) throw new Error("CCGUI_FOLLOWUP_CHANGED");
@@ -433,29 +442,31 @@ function rejectTurn(
   const conflict = String(error).includes("CCGUI_FOLLOWUP_CHANGED");
   const uncertain = String(error).includes("CCGUI_FOLLOWUP_DELIVERY_UNKNOWN");
   const recoveryFailed = (error instanceof Error ? error.message : error) === "CCGUI_CODEX_HISTORY_RECOVERY_FAILED";
-      const detail = errorText(error);
-      const rejectedSize = detail === "send_images_too_large" || detail === "send_prompt_too_large";
+  const detail = errorText(error);
+  const rejectedInput = detail === "send_images_too_large" || detail === "send_prompt_too_large"
+    || detail === "session image is unavailable";
   const sendError = uncertain ? i18n.t("chat.followupDeliveryUnknown")
-        : conflict ? i18n.t("chat.followupChanged")
-        : detail === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
-        : detail === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge")
-        : recoveryFailed ? detail : String(error);
+    : conflict ? i18n.t("chat.followupChanged")
+    : detail === "send_images_too_large" ? i18n.t("chat.sendImagesTooLarge")
+    : detail === "send_prompt_too_large" ? i18n.t("chat.promptTooLarge")
+    : detail === "session image is unavailable" ? i18n.t("chat.sendImageUnavailable")
+    : recoveryFailed ? detail : String(error);
   const resumed = routedRunsFor(failedKey).some(id => !priorRoutes.has(id));
   // A session event can rekey this run and free the pending key before
   // invoke rejects. Only the owner of that native turn may settle it.
   const nativeOwner = failedKey !== key && !resumed && !pendingSends.has(failedKey)
     && get().bySession[failedKey]?.streaming;
-  const ownsSend = !pendingSend.cancelled && (
-    failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner
-  );
-  if (!uncertain && (rejectedSize || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
-    // Image byte limits can only be checked by the host. Return the
-    // rejected item to its source without sending it again on this error.
-    withdrawUnsent(turn, failedKey, rejectedSize ? turn.queued : undefined);
+  // A failed Stop records intent, but the launch still owns its receipt.
+  // Confirmed stops already returned via settledRuns above.
+  const ownsSend = failedKey === key ? pendingSends.get(key) === pendingSend : nativeOwner;
+  if (!uncertain && (rejectedInput || !ownsSend || conflict || recoveryFailed || resumed || lifecycle.priorTurnSettled || options?.onStarted)) {
+    // Only definite validation failures can return the exact queued
+    // object for a manual retry without risking duplicate delivery.
+    withdrawUnsent(turn, failedKey, rejectedInput);
   }
   untrackRun(hookRunId);
   dropRunUsage(hookRunId);
-  if (options?.computerUse && !pendingSend.cancelled) releaseComputerUseIfIdle(get());
+  if (options?.computerUse) releaseComputerUseIfIdle(get());
   if (ownsSend) {
     if (!resumed) {
       set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, failedKey, false) }));
@@ -464,7 +475,8 @@ function rejectTurn(
       });
       // A failed launch has no terminal event to drain its queue.
       void get().refreshSessionUsage(failedKey);
-          if (!uncertain && !rejectedSize && !recoveryFailed && (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
+      if (!pendingSend.cancelled && !uncertain && !rejectedInput && !recoveryFailed &&
+          (!conflict || lifecycle.priorTurnSettled) && !get().bySession[failedKey]?.interrupted) {
         drainQueue(failedKey);
       }
     } else if (uncertain || !options?.onStarted) {
@@ -590,9 +602,11 @@ export async function sendPrompt(
   const launch = registerLaunch(turn, scope, beforeTurn, agentResolveError);
   try {
     const result = await startTurn(turn, launch, memoryBot);
+    // Do not rekey the provisional route underneath an in-flight Stop.
+    if (pendingSend.stopping) await pendingSend.stopping;
     const accepted = acceptLaunch(turn, launch, result, pendingSwitch, switchEvent);
     if (accepted === "interrupt") {
-      await ipc.interruptSession(result.runId).catch(() => false);
+      await context.retryInterrupt(result.runId);
       return false;
     }
     return accepted;

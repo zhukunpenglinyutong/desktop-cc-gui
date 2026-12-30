@@ -1,9 +1,10 @@
 import { WS, resetStore, engineDeps } from "./chat-store-test-fixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ipc, type SessionMeta } from "@/lib/ipc";
+import { ipc, type SendResult, type SessionMeta } from "@/lib/ipc";
 import i18n from "@/lib/i18n";
-import { useChatStore } from "./store";
-import { EMPTY_SESSION, runRouting, routeRun } from "./store/stream";
+import { interruptFromUi, sessionKey, useChatStore } from "./store";
+import { EMPTY_SESSION, hasUnackedSend, runRouting, routeRun, settledRuns } from "./store/stream";
+import { EMPTY_ATTACHMENTS } from "./store/attachments";
 import { listenEngineEvents } from "@/lib/events";
 import { handleEngineEvents } from "./store/engine-events";
 import { registerRuntimeSwitchHooks, registerTurnHooks } from "@/features/plugins/runtime/hooks";
@@ -63,6 +64,148 @@ describe("stop during an in-flight send", () => {
     expect(useChatStore.getState().bySession[key].interrupted).toBe(true);
     expect(useChatStore.getState().streamingByKey[key]).toBeUndefined();
     expect(runRouting.has("stop-retry-run")).toBe(false);
+  });
+
+  it.each(["keyboard", "button"])("handles a failed %s Stop with a visible, retryable error", async entry => {
+    const tab = { engine: "omp", sessionId: "ui-stop", workspacePath: WS };
+    const key = "omp/ui-stop";
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const get = useChatStore.getState;
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "ui-run", sessionId: tab.sessionId });
+    await get().send("working", []);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    const stop = () => interruptFromUi(entry === "button" ? tab : undefined);
+    await expect(stop()).resolves.toBeUndefined();
+    expect(get().bySession[key]).toMatchObject({ streaming: true, error: i18n.t("chat.stopFailed") });
+    expect(runRouting.get("ui-run")).toBe(key);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+    await stop();
+    expect(get().bySession[key]).toMatchObject({ streaming: false, error: null });
+    expect(runRouting.has("ui-run")).toBe(false);
+  });
+
+  it.each(["done", "error"] as const)("keeps an observer's queue parked on %s after a failed Stop", async kind => {
+    const tab = { engine: "omp", sessionId: "observed-stop", workspacePath: WS };
+    const key = "omp/observed-stop";
+    const runId = "observed-" + kind;
+    useChatStore.setState({ active: tab, openTabs: [tab], bySession: { [key]: { ...EMPTY_SESSION } } });
+    const get = useChatStore.getState;
+    const deps = { ...engineDeps(), drainQueue: vi.fn() };
+    handleEngineEvents([{ ...tab, runId, seq: 1, kind: "delta", data: "working" }], deps);
+    expect(runRouting.get(runId)).toBe(key);
+    expect(get().bySession[key].observedTurn).toBeDefined();
+    get().queueMessage("wait for me", []);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+    await expect(get().interrupt()).rejects.toThrow("run_stop_failed");
+    expect(get().bySession[key].error).toBe(i18n.t("chat.stopFailed"));
+    handleEngineEvents([{ ...tab, runId, seq: 2, kind, data: kind === "done" ? {} : "stopped" }], deps);
+    expect(deps.drainQueue).not.toHaveBeenCalled();
+    expect(get().bySession[key]).toMatchObject({ streaming: false, interrupted: true, error: null });
+    expect(get().bySession[key].queue).toHaveLength(1);
+    expect(get().streamingByKey[key]).toBeUndefined();
+    expect(runRouting.has(runId)).toBe(false);
+  });
+
+  it("does not retry a confirmed stop when the receipt echoes the same run", async () => {
+    const tab = { engine: "omp", sessionId: "confirmed", workspacePath: WS };
+    const key = "omp/confirmed";
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const get = useChatStore.getState;
+    const receipt = Promise.withResolvers<SendResult>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+    const sending = get().send("stop once", []);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+    await get().interrupt();
+    receipt.resolve({ runId, sessionId: tab.sessionId });
+    expect(await sending).toBe(false);
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[tab.sessionId], [runId]]);
+    expect(settledRuns.has(runId)).toBe(true);
+    expect(runRouting.has(runId)).toBe(false);
+    expect(get().bySession[key]).toMatchObject({ streaming: false, interrupted: true, error: null });
+  });
+
+  it.each(["accepted", "false", "rejected", "done before receipt", "done during retry", "done after failure"])(
+    "keeps the acknowledged run stoppable after two failed initial stops (%s)", async outcome => {
+      const tab = { engine: "omp", sessionId: "late", workspacePath: WS };
+      const key = "omp/late";
+      useChatStore.setState({ active: tab, openTabs: [tab] });
+      const get = useChatStore.getState;
+      const receipt = Promise.withResolvers<SendResult>();
+      const retry = Promise.withResolvers<boolean>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+      vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockRejectedValueOnce(Error("offline"));
+      const sending = get().send("hello", []);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      const requested = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+      const runId = outcome === "done before receipt" ? requested : "acknowledged";
+      const drainQueue = vi.fn();
+      const done = () => handleEngineEvents([{
+        ...tab, runId, seq: 1, kind: "done", data: {},
+      }], { ...engineDeps(), drainQueue });
+      await expect(get().interrupt()).rejects.toThrow("run_stop_failed");
+      expect(get().bySession[key].error).toBe(i18n.t("chat.stopFailed"));
+      expect(runRouting.get(requested)).toBe(key);
+      expect(get().streamingByKey[key]).toBe(true);
+      if (outcome === "done before receipt") done();
+      else vi.mocked(ipc.interruptSession).mockReturnValueOnce(retry.promise);
+      receipt.resolve({ runId, sessionId: tab.sessionId });
+      if (outcome !== "done before receipt") {
+        await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledTimes(3));
+        expect(ipc.interruptSession).toHaveBeenLastCalledWith(runId);
+        expect(runRouting.get(runId)).toBe(key);
+        expect(settledRuns.has(runId)).toBe(false);
+        expect(hasUnackedSend(key)).toBe(true);
+        if (outcome === "done during retry") done();
+        if (outcome === "rejected") retry.reject(Error("offline"));
+        else retry.resolve(outcome === "accepted");
+      }
+      expect(await sending).toBe(false);
+      expect(hasUnackedSend(key)).toBe(false);
+      if (outcome === "done after failure") {
+        get().setSessionError(key, "newer warning");
+        done();
+      }
+      if (outcome === "done before receipt") expect(ipc.interruptSession).toHaveBeenCalledTimes(2);
+      if (outcome === "false" || outcome === "rejected") {
+        expect(get().bySession[key]).toMatchObject({ streaming: true, error: i18n.t("chat.stopFailed") });
+        expect(get().streamingByKey[key]).toBe(true);
+        expect(runRouting.get(runId)).toBe(key);
+        expect(settledRuns.has(runId)).toBe(false);
+        await get().interrupt();
+      }
+      const settled = get().bySession[key];
+      expect(settled).toMatchObject({
+        streaming: false, interrupted: true, turnStartedAt: null, retry: null,
+        error: outcome === "done after failure" ? "newer warning" : null,
+      });
+      expect(drainQueue).not.toHaveBeenCalled();
+      expect(get().streamingByKey[key]).toBeUndefined();
+      expect(runRouting.size).toBe(0);
+      done();
+      done();
+      expect(get().bySession[key]).toBe(settled);
+    },
+  );
+
+  it("accepts a matching done after run Stop returns false while native Stop is still pending", async () => {
+    const tab = { engine: "omp", sessionId: "slow-native", workspacePath: WS };
+    const key = "omp/slow-native";
+    useChatStore.setState({ active: tab, openTabs: [tab] });
+    const get = useChatStore.getState;
+    const runId = "slow-native-run";
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId, sessionId: tab.sessionId });
+    await get().send("first", []);
+    const native = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockReturnValueOnce(native.promise).mockResolvedValueOnce(false);
+    const stopping = get().interrupt();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    handleEngineEvents([{ ...tab, runId, seq: 1, kind: "done", data: {} }], engineDeps());
+    native.resolve(false);
+    await stopping;
+    expect(get().bySession[key]).toMatchObject({ streaming: false, interrupted: true, error: null });
+    expect(get().streamingByKey[key]).toBeUndefined();
+    expect(runRouting.has(runId)).toBe(false);
   });
 
   it("surfaces a rejected run stop even when the session stop was accepted", async () => {
@@ -172,6 +315,103 @@ describe("stop during an in-flight send", () => {
     }
   });
 });
+describe("image validation before delivery", () => {
+  const tab = { engine: "omp", sessionId: null, workspacePath: WS };
+  const key = sessionKey(tab.engine, null, WS);
+  const get = useChatStore.getState;
+  const unavailable = "ccgui-image:unavailable";
+  beforeEach(() => {
+    resetStore();
+    useChatStore.setState({
+      active: tab, openTabs: [tab],
+      bySession: { [key]: { ...EMPTY_SESSION, rewindAttachments: true, continuation: "prior summary" } },
+    });
+  });
+
+  it.each(["session image is unavailable", "send_images_too_large", "CCGUI_FOLLOWUP_DELIVERY_UNKNOWN"])(
+    "pauses dependent messages without losing newer input (%s)", async failure => {
+      const receipt = Promise.withResolvers<SendResult>();
+      vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+      const sending = get().send("edit", [unavailable]);
+      await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+      get().queueMessage("照上面做", []);
+      get().setDraft(key, "new input");
+      get().setComposerAttachments(key, { ...EMPTY_ATTACHMENTS, images: ["new.png"] });
+      receipt.reject(Error(failure));
+      expect(await sending).toBe(false);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(ipc.sendMessage).toHaveBeenCalledOnce();
+      const session = get().bySession[key];
+      expect(session).toMatchObject({ streaming: false, rewindAttachments: true, continuation: "prior summary" });
+      expect(session.queue.map(row => row.text)).toEqual(["照上面做"]);
+      if (failure === "CCGUI_FOLLOWUP_DELIVERY_UNKNOWN") {
+        expect(session.deliveryUncertain).toBe(true);
+        expect(session.messages.map(row => row.text)).toEqual(["edit"]);
+        expect(get().drafts[key]).toBe("new input");
+        expect(get().composerAttachments[key].images).toEqual(["new.png"]);
+        return;
+      }
+      expect(session.messages).toEqual([]);
+      expect(session.error).toBe(i18n.t(failure === "send_images_too_large" ? "chat.sendImagesTooLarge" : "chat.sendImageUnavailable"));
+      expect(get().drafts[key]).toBe("edit\nnew input");
+      expect(get().composerAttachments[key].images).toEqual([unavailable, "new.png"]);
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry", sessionId: "sent" });
+      expect(await get().send("corrected", ["new.png"])).toBe(true);
+      expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(ipc.sendMessage).mock.calls[1][0].promptContributions)
+        .toContainEqual(expect.objectContaining({ content: "prior summary" }));
+      expect(get().bySession["omp/sent"].continuation).toBeUndefined();
+    },
+  );
+
+  it("restores a definite rejection even after an unconfirmed Stop", async () => {
+    const receipt = Promise.withResolvers<SendResult>();
+    vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+    const sending = get().send("edit", [unavailable]);
+    await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+    get().queueMessage("dependent", []);
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false);
+    await expect(get().interrupt()).rejects.toThrow("run_stop_failed");
+    receipt.reject(Error("session image is unavailable"));
+    expect(await sending).toBe(false);
+    expect(get().bySession[key]).toMatchObject({
+      streaming: false, error: i18n.t("chat.sendImageUnavailable"), messages: [],
+      continuation: "prior summary", queue: [{ text: "dependent" }],
+    });
+    expect(get().streamingByKey[key]).toBeUndefined();
+    expect(get().drafts[key]).toBe("edit");
+    expect(get().composerAttachments[key].images).toEqual([unavailable]);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(hasUnackedSend(key)).toBe(false);
+    expect(runRouting.size).toBe(0);
+  });
+
+  it("returns the original unavailable queue head to its own queue until an explicit retry", async () => {
+    get().queueMessage("first", [unavailable]);
+    get().queueMessage("later", []);
+    get().setDraft(key, "other input");
+    const [head, tail] = get().bySession[key].queue;
+    vi.mocked(ipc.sendMessage).mockRejectedValueOnce("session image is unavailable");
+    expect(await get().sendQueuedNow(head.id, key)).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(get().bySession[key].queue[0]).toBe(head);
+    expect(get().bySession[key].queue[1]).toBe(tail);
+    expect(get().drafts[key]).toBe("other input");
+    expect(get().bySession[key].messages).toEqual([]);
+    expect(get().bySession[key].continuation).toBe("prior summary");
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "retry", sessionId: "sent" });
+    expect(await get().sendQueuedNow(head.id, key)).toBe(true);
+    expect(get().bySession["omp/sent"].queue).toEqual([tail]);
+  });
+
+  it("still sends an ordinary 512 KiB message intact", async () => {
+    useChatStore.setState({ bySession: { [key]: EMPTY_SESSION } });
+    const text = "x".repeat(512 * 1024);
+    expect(await get().send(text, [])).toBe(true);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0].prompt === text).toBe(true);
+  });
+});
+
 describe("Claude parked send ownership", () => {
   const tab = { engine: "claude", sessionId: "ownership", workspacePath: WS };
   const key = "claude/ownership";

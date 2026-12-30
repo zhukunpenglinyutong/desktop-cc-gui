@@ -7,8 +7,6 @@ import {
   migratePendingStream,
   patchSession,
   routeRun,
-  rememberSettledRun,
-  recordTerminal,
   runRouting,
   settledRuns,
   untrackRun,
@@ -198,21 +196,6 @@ function adoptNativeSession(
   announceNative(turn, sessionId, activeWasPending);
 }
 
-function retireCancelledRun(turn: PreparedTurn, runId: string, liveKey?: string) {
-  const { context: { events, set, get } } = turn;
-  events.finishRunLifecycle(runId, "cancelled");
-  if (!settledRuns.has(runId)) recordTerminal(runId, "error");
-  if (liveKey !== undefined) {
-    patchSession(set, liveKey, { settledRunIds: rememberSettledRun(get().bySession[liveKey], runId) });
-  }
-  runRouting.delete(runId);
-  untrackRun(runId);
-  events.dropRunUsage(runId);
-  // A replacement may already own the same native session. Only the
-  // immutable run id belongs to this late acknowledgement.
-  return "interrupt" as const;
-}
-
 function lostPendingTab(turn: PreparedTurn): boolean {
   const { pendingSend, tab, context: { get, pendingSends }, key, optimisticRow } = turn;
   if (!pendingSend.cancelled || tab.sessionId) return false;
@@ -233,11 +216,21 @@ export function acceptLaunch(
   bindAcknowledgement(turn, launch, result, pendingSwitch, switchEvent);
   const ownership = resolveReceipt(turn, result);
   if (!ownership) return false;
-  if (lostPendingTab(turn)) return retireCancelledRun(turn, result.runId);
-
   const { context, key, engine, tab, pendingSend } = turn;
   const { set, get, replayDeps, pendingSends, events } = context;
   const { knownKey, settled, evictedPending, stillPending } = ownership;
+  if (lostPendingTab(turn)) {
+    if (settled) return false;
+    // Never adopt a replacement draft for a cancelled launch. Retain an
+    // address for the original run until its own stop or terminal arrives.
+    const detached = result.sessionId
+      ? sessionKey(engine, result.sessionId, tab.workspacePath)
+      : `run:${result.runId}`;
+    if (!knownKey || knownKey === key) void events.reapOrphanedRuns(set, routeRun(result.runId, detached));
+    events.replayBufferedEngineEvents(result.runId, replayDeps);
+    if (settledRuns.has(result.runId)) return false;
+    return "interrupt";
+  }
   // A session event can migrate this run first. Once its native session
   // was announced, the pending key is free for a new tab, draft and send.
   const alreadyAdopted = knownKey && knownKey !== key && get().createdSessionKeys[knownKey];
@@ -264,15 +257,19 @@ export function acceptLaunch(
       : key);
   const { rewindAttachments, continuation } = turn;
   const sentKey = liveKey;
+  if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
+    // A replayed done/error already settled this run. Otherwise the
+    // receipt is only a request to retry Stop with the host's actual id.
+    if (settled || settledRuns.has(result.runId)) return false;
+    if (!runRouting.has(result.runId)) void events.reapOrphanedRuns(set, routeRun(result.runId, liveKey));
+    return "interrupt";
+  }
   if (get().bySession[sentKey] && (rewindAttachments || result.adjustedImages)) {
     patchSession(set, sentKey, {
       rewindAttachments: continuation && sentKey === key && tab.sessionId === null ? true : undefined,
       adjustedImages: result.adjustedImages,
       ...(result.sessionId ? { continuation: undefined } : {}),
     });
-  }
-  if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-    return retireCancelledRun(turn, result.runId, liveKey);
   }
   return pendingSends.get(key) === pendingSend;
 }

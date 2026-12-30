@@ -1,6 +1,7 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { resolveForkAnchors, resolvePreviousTurnAnchor, resolvePreviousTurnAnchors } from "./MessageTimeline";
+import { indexTurnAnchors, resolveForkAnchor } from "./turn-anchors";
 
 import type { Message } from "@/lib/ipc";
 
@@ -20,6 +21,25 @@ const convo: Message[] = [
 ];
 
 describe("resolveForkAnchors", () => {
+  it("counts and links only real transcript turns after the last summary notice", () => {
+    const display = [msg(1, "user", "continue"), msg(2, "revert_notice", ""), msg(3, "user", "continue")];
+    const notice = msg(4, "revert_notice", "");
+    const orphan = msg(5, "assistant", "display only");
+    const first = msg(6, "user", "continue");
+    const answer = msg(7, "assistant", "new answer");
+    const second = msg(8, "user", "continue");
+    const rows = [...display, notice, orphan, first, answer, second];
+    const { fork, previous } = indexTurnAnchors(rows);
+    expect([...fork.keys()]).toEqual([first, answer, second]);
+    expect([...previous.keys()]).toEqual([second]);
+    expect(previous.get(second)).toBe(fork.get(first));
+    expect(fork.get(first)).toEqual({ text: "continue", seq: 6, tail: 1 });
+    expect(fork.get(second)).toEqual({ text: "continue", seq: 8, tail: 0 });
+    expect(resolveForkAnchor(rows, display[2])).toBeNull();
+    expect(resolveForkAnchor(rows, orphan)).toBeNull();
+    expect(indexTurnAnchors([...display, notice])).toMatchObject({ current: null, preceding: null });
+  });
+
   const anchorFor = (rows: Message[], row: Message) => resolveForkAnchors(rows).get(row) ?? null;
 
   it("resolves an assistant row to its own turn's user message", () => {

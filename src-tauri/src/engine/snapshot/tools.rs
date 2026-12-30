@@ -1,4 +1,4 @@
-use super::{hash, FileState, Stamp, Turn, FILE_LIMIT, PATH_LIMIT};
+use super::{hash, FileState, Turn, FILE_LIMIT, PATH_LIMIT};
 use crate::engine::{
     codex_app::{codex_item_failed, final_file_change_failed},
     EngineEvent,
@@ -49,10 +49,9 @@ impl Mutation<'_> {
                 let bytes = content.as_bytes();
                 let original = match before {
                     Some(file) if file.bytes == bytes => file,
-                    Some(_) => return None,
-                    // A completed delete may be reported after unlink. Codex
-                    // records the bytes but doesn't record the file mode.
-                    None => before_image(bytes.to_vec(), if cfg!(unix) { 0o600 } else { 0 }),
+                    // A late diff has bytes but no proof of the old owner,
+                    // mode or ACL. Retain the touch, never synthesize access.
+                    _ => return None,
                 };
                 return Some((Some(original), None));
             }
@@ -64,10 +63,16 @@ impl Mutation<'_> {
                 }
                 // Some App Server versions emit the item after applying it.
                 let original = apply_patch(current, diff, true)?;
-                return Some((
-                    Some(before_image(original.into_bytes(), observed.stamp.mode)),
-                    Some(observed.stamp.hash),
-                ));
+                let mut before = observed;
+                let after_hash = before.stamp.hash.clone();
+                before.bytes = original.into_bytes();
+                before.stamp.hash = hash(&before.bytes);
+                before.stamp.identity = None;
+                // The reverse diff proves bytes, not who could access the
+                // original file. Never use the new inode as that proof.
+                before.stamp.security = None;
+                before.stamp.modified = std::time::UNIX_EPOCH;
+                return Some((Some(before), Some(after_hash)));
             }
             _ => return None,
         };
@@ -120,7 +125,10 @@ fn replace_text(before: &str, args: &Value) -> Option<String> {
 
 fn succeeded(result: &Value) -> bool {
     !codex_item_failed(result)
-        && !matches!(result["status"].as_str(), Some("failure" | "inProgress" | "pending"))
+        && !matches!(
+            result["status"].as_str(),
+            Some("failure" | "inProgress" | "pending")
+        )
         && ["exitCode", "exit_code"].iter().all(|key| {
             let code = &result[*key];
             code.is_null() || code.as_i64() == Some(0)
@@ -129,7 +137,7 @@ fn succeeded(result: &Value) -> bool {
 
 fn call_key(name: &str, tool_call_id: Option<&str>) -> String {
     match tool_call_id {
-        Some(id) => format!("id:{id}"),
+        Some(id) => format!("id:{}:{id}", name.to_ascii_lowercase()),
         None => format!("tool:{}", name.to_ascii_lowercase()),
     }
 }
@@ -165,6 +173,20 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
         return;
     }
     let key = call_key(&name, id);
+    if matches!(
+        name.as_str(),
+        "shell"
+            | "bash"
+            | "run_shell_command"
+            | "exec_command"
+            | "command_execution"
+            | "apply_patch"
+            | "patch"
+            | "notebookedit"
+    ) {
+        turn.mark_path_evidence_incomplete();
+        return;
+    }
     if let Some(result) = result {
         turn.complete(&key, succeeded(result));
         return;
@@ -188,11 +210,6 @@ pub(super) fn observe(turn: &mut Turn, event: &EngineEvent) {
             Some(Mutation::Replace(args))
         }
         "delete_file" | "remove_file" | "unlink" => Some(Mutation::Remove),
-        "shell" | "bash" | "run_shell_command" | "exec_command" | "command_execution"
-        | "apply_patch" | "patch" | "notebookedit" => {
-            turn.incomplete = true;
-            return;
-        }
         _ => return,
     };
     if let (Some(path), Some(mutation)) = (path, mutation) {
@@ -264,7 +281,9 @@ fn codex_path(turn: &mut Turn, change: &Value) -> Option<String> {
     let kind = &change["kind"];
     let mut moved = false;
     for destination in [kind, change].into_iter().flat_map(|record| {
-        ["movePath", "move_path"].into_iter().filter_map(move |key| record.get(key))
+        ["movePath", "move_path"]
+            .into_iter()
+            .filter_map(move |key| record.get(key))
     }) {
         match destination {
             Value::Null => continue,
@@ -304,8 +323,8 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
     }
     let mut accounted = std::collections::HashSet::new();
 
-    // Do not truncate the event. Only the before-images and their plans
-    // are bounded by PATH_LIMIT, not the set of paths this turn touched.
+    // Keep observing beyond the backup budget. Overflow of the separate
+    // evidence budget invalidates path coverage for the entire turn.
     for change in changes.into_iter().flatten() {
         let Some(path) = codex_path(turn, change) else {
             continue;
@@ -340,8 +359,8 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
         } else if plan.len() >= PATH_LIMIT {
             turn.skip(path);
         } else {
-            // Older servers may send only the completion. Mutation::expected
-            // can recover a delete or reverse a patch with an exact match.
+            // Older servers may send only the completion. A matching
+            // reverse diff cannot by itself establish the original ACL.
             turn.prepare(key, &path, mutation);
             plan.insert(path, edit);
         }
@@ -363,18 +382,6 @@ pub(super) fn codex_changes(turn: &mut Turn, item: &Value, completed: bool) {
         }
         turn.codex_plans.settled.insert(id.to_owned(), plan);
         turn.complete(&key, success);
-    }
-}
-
-fn before_image(bytes: Vec<u8>, mode: u32) -> FileState {
-    FileState {
-        stamp: Stamp {
-            hash: hash(&bytes),
-            modified: std::time::UNIX_EPOCH,
-            identity: None,
-            mode,
-        },
-        bytes,
     }
 }
 
@@ -400,7 +407,8 @@ fn apply_patch(input: &str, diff: &str, reverse: bool) -> Option<String> {
         let captures = HUNK.captures(line)?;
         lines.next();
         let range = |index: usize| {
-            let length = captures.get(index + 1)
+            let length = captures
+                .get(index + 1)
                 .map_or(Some(1), |value| value.as_str().parse::<usize>().ok())?;
             let start = captures.get(index)?.as_str().parse::<usize>().ok()?;
             Some((start.checked_sub(usize::from(length > 0))?, length))
@@ -552,8 +560,11 @@ mod tests {
             ("duplicate", json!({"status":"failed"})),
             ("numeric", json!({"status":"completed", "error":5})),
             ("flag", json!({"status":"completed", "isError":true})),
-            ("nested", json!({"status":"completed","changes":[
-                {"path":"nested","diff":"same","kind":"add","success":false}]})),
+            (
+                "nested",
+                json!({"status":"completed","changes":[
+                {"path":"nested","diff":"same","kind":"add","success":false}]}),
+            ),
         ] {
             let mut turn = ws.turn();
             let start = json!({"id":id,"changes":[{"path":id,"kind":"add","diff":"same"}]});
@@ -677,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_completion_only_delete_and_update_preserve_the_original_bytes() {
+    fn late_update_and_deletion_both_require_original_security_evidence() {
         let ws = Workspace::new();
         let root = &ws.0;
         let mut turn = ws.turn();
@@ -690,11 +701,12 @@ mod tests {
             ]
         });
         codex_changes(&mut turn, &done, true);
+        assert_eq!(turn.files["edited"].before.as_ref().unwrap().0, b"old\n");
         ws.save(&mut turn, "session", FIRST);
         let plan = preview(&turn.db, root, "codex", "session", root, &anchor(FIRST)).unwrap();
-        assert_eq!(plan.files, ["edited", "gone"]);
-        assert!(plan.conflicts.is_empty());
-        assert!(!plan.incomplete);
+        assert!(plan.files.is_empty());
+        assert_eq!(plan.conflicts, ["edited", "gone"]);
+        assert!(plan.incomplete);
         let report = restore(
             &turn.db,
             root,
@@ -702,12 +714,13 @@ mod tests {
             "session",
             root,
             &anchor(FIRST),
-            &plan.files,
+            &plan.conflicts,
         )
         .unwrap();
-        assert_eq!(report.reverted, ["edited", "gone"]);
-        assert_eq!(fs::read(root.join("gone")).unwrap(), "原文\r\n".as_bytes());
-        assert_eq!(fs::read(root.join("edited")).unwrap(), b"old\n");
+        assert!(report.reverted.is_empty());
+        assert_eq!(report.conflicts, ["edited", "gone"]);
+        assert!(!root.join("gone").exists());
+        assert_eq!(fs::read(root.join("edited")).unwrap(), b"new\n");
     }
 
     #[test]

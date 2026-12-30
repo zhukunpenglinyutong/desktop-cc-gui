@@ -33,6 +33,7 @@ export function resolveKey(key: string | undefined, active: ActiveSession | null
 function queueTab({ get, set }: MessagingDeps, key: string) {
   const s = get();
   const tab = s.openTabs.find(t => sessionKey(t.engine, t.sessionId, t.workspacePath) === key);
+  if (s.archivedSessionKeys[key]) return;
   if (tab && composerSourceChanged(s, tab)) {
     set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
     return;
@@ -93,11 +94,17 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt, in
     const head = session?.queue[0];
     if (!head || session.loading || s.forkingByKey[key]) return false;
     if (expectedId === undefined) {
-      if (session.streaming || s.streamingByKey[key] || preparations.get(key)?.drain) return false;
+      if (session.streaming || s.streamingByKey[key] || session.interrupted || session.deliveryUncertain ||
+          preparations.get(key)?.drain) return false;
     } else if (head.id !== expectedId) return false;
     const tab = queueTab(deps, key);
     if (!tab) return false;
     const entry = trackQueue(key);
+    if (expectedId !== undefined) {
+      // A repeat click on the same object supersedes its earlier request too.
+      entry.generation++;
+      entry.waiting?.resolve();
+    }
     const { generation } = entry;
     const owner = watchTab(key);
     const bot = watchSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
@@ -105,9 +112,9 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt, in
       const state = get();
       const current = state.bySession[key];
       return entry.generation === generation && owner.isCurrent() && bot.isCurrent()
-        && current?.queue[0]?.id === head.id && !current.loading && !current.streaming
+        && current?.queue[0] === head && !current.loading && !current.streaming
         && !state.streamingByKey[key] && !state.forkingByKey[key]
-        && state.openTabs.some(candidate => keyOfTarget(candidate, null) === key);
+        && queueTab(deps, key)?.workspacePath === tab.workspacePath;
     };
     const lock = Symbol();
     const unlock = () => {
@@ -117,7 +124,16 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt, in
       }
     };
     try {
-      if (session.streaming) await interruptByKey(key);
+      if (session.streaming || s.streamingByKey[key]) {
+        try {
+          await interruptByKey(key);
+        } catch (error) {
+          // The stop action has already surfaced the retryable failure.
+          if (error instanceof Error && error.message === "run_stop_failed") return false;
+          throw error;
+        }
+        if (!isCurrent()) return false;
+      }
       if (entry.drain) {
         // Keep at most the latest explicit click behind a slow preset.
         entry.waiting?.resolve();
@@ -135,7 +151,8 @@ export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt, in
         onAccepted: () => {
           // An early terminal event may drain the next item before IPC returns.
           unlock();
-          patchSession(set, key, { queue: get().bySession[key].queue.slice(1) });
+          const queue = get().bySession[key]?.queue;
+          if (queue?.[0] === head) patchSession(set, key, { queue: queue.slice(1) });
         },
       }, head);
     } finally {
@@ -162,7 +179,7 @@ function createQueueEdits({ get, set }: MessagingDeps): Pick<
         return false;
       }
       // Replace the draft and retire its pending uploads in one transition.
-      const { composerAttachments, composerAttachmentMoves } = dropComposerState(state, [key]);
+      const { composerAttachments, composerAttachmentMoves } = dropComposerState(state, [key], undefined, { draftOnly: true });
       set({
         bySession: { ...state.bySession, [key]: { ...session, queue: session.queue.filter((row) => row !== item) } },
         drafts: { ...state.drafts, [key]: item.computerUse ? "/ccgui-cua " + item.text : item.text },
@@ -274,30 +291,27 @@ export function createQueueActions(
 
     ...createQueueEdits(deps),
 
-    /** Stop the running turn before sending the chosen item. Leave its
-     * original position intact if either the stop or send is refused. */
+    /** Promote synchronously. Stop and preset resolution must both
+     * succeed before the promoted object can leave the queue. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return false;
       const session = get().bySession[targetKey];
-      if (!session) return false;
-      const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session || !queueTab(deps, targetKey)) return false;
+      if (!session || session.loading || get().forkingByKey[targetKey]) return false;
+      const item = session.queue.find((entry) => entry.id === id);
+      const tab = queueTab(deps, targetKey);
+      if (!item || !tab) return false;
       // Capture the generation after promoting the chosen item, before Stop.
-      set((s) => {
-        const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
-        return {
-          bySession: {
-            ...s.bySession,
-            [targetKey]: {
-              ...prev,
-              queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
-              interrupted: false,
-            },
-          },
-        };
-      });
-      return drainQueue(targetKey, id);
+      const promoted = [item, ...session.queue.filter(entry => entry !== item)];
+      patchSession(set, targetKey, { queue: promoted });
+      const sent = await drainQueue(targetKey, id);
+      // A different transcript cannot authorize reordering this queue.
+      // Never roll back a later click or an intervening user edit.
+      const latest = get();
+      if (!sent && latest.bySession[targetKey]?.queue === promoted && composerSourceChanged(latest, tab)) {
+        patchSession(set, targetKey, { queue: session.queue });
+      }
+      return sent;
     },
   };
 }

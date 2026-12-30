@@ -4,7 +4,7 @@ import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
 import { getSelectedBot } from "@/features/bots/selected-bot";
 import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
-import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
+import { ENGINE_PREF_KEY, persistTabs, sessionKey, type ActiveSession } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
 import { readPermissionPref } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
@@ -176,6 +176,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     activateTab,
     stampActiveTab,
     removeTab,
+    replaceTab,
     forgetClosedTab,
     forgetClosedTabs,
     onClosedTabChange,
@@ -218,7 +219,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
   return {
     ...initialChatState(set),
     ...sessionActions,
-    ...createRevertActions({ set, get, loadHistoryPage }),
+    ...createRevertActions({ set, get, loadHistoryPage, replaceTab, subscribe: api.subscribe, eventTeardowns }),
     ...workspaceActions,
     ...tabActions,
     ...preferenceActions,
@@ -226,6 +227,16 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...messagingActions,
   };
 });
+
+/** Both UI entry points display the retry message set on the owning session.
+ * Programmatic callers still receive the rejection from interrupt(). */
+export async function interruptFromUi(target?: ActiveSession | null) {
+  try {
+    await useChatStore.getState().interrupt(target);
+  } catch (error) {
+    if (!(error instanceof Error && error.message === "run_stop_failed")) throw error;
+  }
+}
 
 // Plugins follow the active session's provider/model through every path that
 // moves it, not only the composer pickers (session://selection-changed).

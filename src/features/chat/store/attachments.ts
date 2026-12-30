@@ -112,7 +112,7 @@ export function mergeAttachments(to: ComposerAttachments, from: ComposerAttachme
  *  order the store applied it. */
 export type ComposerAttachmentMove =
   | { from: string; to: string; seq: number }
-  | { removed: ReadonlySet<string>; workspace?: string; seq: number };
+  | { removed: ReadonlySet<string>; workspace?: string; draftOnly?: boolean; seq: number };
 
 /**
  * Recent key changes, kept for uploads still in flight. A paste or import
@@ -224,6 +224,7 @@ export function dropComposerState(
   s: ComposerAttachmentState,
   keys: Iterable<string>,
   workspace?: string,
+  options?: { draftOnly: true },
 ): ComposerAttachmentState {
   const removed = new Set(keys);
   const base = s.composerAttachmentMoves;
@@ -231,7 +232,7 @@ export function dropComposerState(
   return {
     composerAttachments: withoutComposerAttachments(s.composerAttachments, removed),
     composerAttachmentMoves: removed.size || workspace !== undefined
-      ? { seq, log: [...base.log, { removed, workspace, seq }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
+      ? { seq, log: [...base.log, { removed, workspace, seq, ...options }].slice(-ATTACHMENT_MOVE_LOG_LIMIT) }
       : base,
   };
 }

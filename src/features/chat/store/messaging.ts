@@ -3,18 +3,12 @@ import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { sessionKey } from "./persistence";
 import {
-  EMPTY_SESSION,
-  applyPendingStream,
-  cancelPendingQuestions,
-  drainPending,
   cancelRefreshCheck,
-  stoppingRuns,
+  routedRunsFor,
+  settledRuns,
   patchSession,
-  rememberSettledRun,
   runRouting,
   setSessionFlag,
-  settleLiveRows,
-  untrackRun,
 } from "./stream";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
@@ -22,16 +16,15 @@ import { patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
 import type { EngineEventDeps } from "./engine-events";
-import { sendPrompt as launchPrompt, type SendContext, type SendPrompt } from "./message-send";
+import { sendPrompt as launchPrompt, type PendingSend, type SendContext, type SendPrompt } from "./message-send";
 import { createDrainQueue, createQueueActions, keyOfTarget } from "./message-queue-actions";
 import { createCompactContext, createRefreshSessionUsage } from "./message-compaction";
 import * as engineEvents from "./engine-events";
+import { rememberFailedStop, settleInterruptedRun, settleInterruptedSession } from "./engine-terminal";
 import {
-  finishRunLifecycle,
   handleEngineEvents,
   interruptingRunTerminals,
   type ChatEngineEvent,
-  dropRunUsage,
   patchGrantBySeq,
   patchQuestionByRequestId,
   upsertSessionMetaInto,
@@ -211,148 +204,128 @@ function createPlanReviewActions({ get, set }: MessagingDeps): Pick<
 
 type InterruptContext = Pick<SendContext, "get" | "set" | "pendingSends" | "replayDeps">;
 
-function settleInterruptedSession(set: StoreSet, key: string) {
-  // Settle locally FIRST: the killed run's done event can arrive while
-  // the kill IPCs below are still in flight, and onDone drains the queue
-  // whenever interrupted is still false — that would fire the next
-  // queued message right after the user pressed stop.
-  const pending = drainPending(key);
-  set((s) => {
-    const cur = s.bySession[key] ?? EMPTY_SESSION;
-    const messages = settleLiveRows(applyPendingStream(cur, pending));
-    return {
-      bySession: {
-        ...s.bySession,
-        [key]: {
-          ...cur,
-          messages: cancelPendingQuestions(messages),
-          streaming: false,
-          interrupted: true,
-          turnStartedAt: null,
-          retry: null,
-        },
-      },
-      streamingByKey: setSessionFlag(s.streamingByKey, key, false),
-      retryingByKey: setSessionFlag(s.retryingByKey, key, false),
-    };
-  });
-}
+/** A terminal is also confirmation. Buffer it while the stop IPC is in
+ * flight so it cannot clear a successor's state or start a queue drain. */
+function createInterrupts(context: InterruptContext) {
+  const { get, set, pendingSends, replayDeps } = context;
+  type StopResult = { confirmed: boolean; error?: unknown; liveKey?: string };
+  const runStops = new Map<string, Promise<StopResult>>();
+  const sessionStops = new Map<string, {
+    runs: string[];
+    pending?: PendingSend;
+    result: Promise<StopResult>;
+  }>();
 
-function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId: string) {
-  finishRunLifecycle(runId, "cancelled");
-  const session = get().bySession[key];
-  if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
-  runRouting.delete(runId);
-  untrackRun(runId);
-  dropRunUsage(runId);
-}
+  async function requestStop(id: string): Promise<StopResult> {
+    try {
+      return { confirmed: await ipc.interruptSession(id) };
+    } catch (error) {
+      return { confirmed: false, error };
+    }
+  }
 
-async function interruptOwnedRun(context: InterruptContext, runId: string) {
-  const { set, get, pendingSends, replayDeps } = context;
-  const originalKey = runRouting.get(runId);
-  if (!originalKey) return;
-  if (stoppingRuns.has(runId) || interruptingRunTerminals.has(runId)) throw new Error("run_stop_pending");
-  cancelRefreshCheck(originalKey);
-  const terminals: ChatEngineEvent[] = [];
-  interruptingRunTerminals.set(runId, terminals);
-  try {
-    // Esc can arrive before spawn, even after an early session adoption.
-    // Remember it by launch ID. sendPrompt retries with the acknowledged
-    // ID if this first interrupt reaches the host before registration.
-    const launching = ownsComputerUse(get().bySession[originalKey], runId)
-      ? [...pendingSends.values()].find(send => send.runId === runId)
-      : undefined;
-    if (launching) {
-      launching.cancelled = true;
-      void ipc.interruptSession(runId).catch(() => false);
-    } else {
-      let stopped: boolean;
-      try {
-        stopped = await ipc.interruptSession(runId);
-      } catch (error) {
-        if (!terminals.length) throw error;
-        stopped = false;
+  function stopRun(runId: string, native: Promise<StopResult>, observedTurn?: number): Promise<StopResult> {
+    const existing = runStops.get(runId);
+    if (existing) return existing;
+    const terminals: ChatEngineEvent[] = [];
+    interruptingRunTerminals.set(runId, terminals);
+    // Keep collecting matching terminals until both requests have returned.
+    const result = Promise.all([requestStop(runId), native]).then(([outcome]) => {
+      const key = runRouting.get(runId);
+      if (!outcome.confirmed && !terminals.length && !settledRuns.has(runId)) {
+        rememberFailedStop(runId, observedTurn);
+        return { ...outcome, liveKey: key };
       }
-      if (!stopped && !terminals.length) throw new Error("run_stop_failed");
-    }
-    const key = runRouting.get(runId);
-    if (!key) return;
-    const pending = pendingSends.get(key);
-    const computerUse = ownsComputerUse(get().bySession[key], runId);
-    if (pending?.runId === runId) pending.cancelled = true;
-    const shared = (pending && pending.runId !== runId)
-      || [...runRouting].some(([other, route]) => other !== runId && route === key);
-    if (!shared) settleInterruptedSession(set, key);
-    else {
-      const messages = get().bySession[key]?.messages;
-      if (messages) patchSession(set, key, { messages: cancelPendingQuestions(messages, [runId]) });
-    }
-    settleInterruptedRun(context, key, runId);
-    if (computerUse) releaseComputerUseIfIdle(get());
-    if (!shared) void get().refreshSessionUsage(key);
-  } finally {
-    interruptingRunTerminals.delete(runId);
-    if (terminals.length) handleEngineEvents(terminals, replayDeps);
+      if (!key) return { confirmed: true };
+      settleInterruptedRun(context, key, runId);
+      return { confirmed: true, liveKey: key };
+    }).finally(() => {
+      runStops.delete(runId);
+      interruptingRunTerminals.delete(runId);
+      if (terminals.length) handleEngineEvents(terminals, replayDeps);
+    });
+    runStops.set(runId, result);
+    return result;
   }
-}
 
-/** 按会话 key 中断：公共 `interrupt(target)` 与队列「立即发送」共用。
- *  key 而不是会话对象，是因为后台会话的排队项只有 key。 */
-async function interruptByKey(context: InterruptContext, key: string) {
-  const { set, get, pendingSends } = context;
-  cancelRefreshCheck(key);
-  // An in-flight send is awaiting plugin beforeTurn hooks: mark it cancelled
-  // so its late launch does not start a run the user already stopped.
-  const pendingSend = pendingSends.get(key);
-  if (pendingSend) {
-    pendingSend.cancelled = true;
-    pendingSends.delete(key);
+  function stop(key: string, exactId?: string, retry = false): Promise<StopResult> {
+    const runs = exactId ? [exactId] : routedRunsFor(key);
+    // A session announcement can move the route before the launch receipt.
+    const pending = [...pendingSends.values()].find(send => runs.includes(send.runId))
+      ?? (!exactId ? pendingSends.get(key) : undefined);
+    const previous = sessionStops.get(key);
+    if (!exactId && previous && previous.pending === pending && runs.length === previous.runs.length &&
+        runs.every(id => previous.runs.includes(id))) return previous.result;
+
+    cancelRefreshCheck(key);
+    if (pending) pending.cancelled = true;
+    const session = get().bySession[key];
+    // Keyboard Stop can cancel a queue preparation before it launches.
+    // The caller already invalidated it. There is no native turn to stop.
+    if (!runs.length && !pending && !session?.streaming && !get().streamingByKey[key]) {
+      return Promise.resolve({ confirmed: true });
+    }
+    const computerUse = runs.some(id => ownsComputerUse(session, id));
+    const hasSuccessor = (target: string) => {
+      const current = pendingSends.get(target);
+      return (current && current !== pending) || routedRunsFor(target).some(id => !runs.includes(id));
+    };
+    if (session && !hasSuccessor(key)) patchSession(set, key, { interrupted: true });
+    // Both identifiers are tried for a session Stop. A native-id success
+    // alone cannot prove that a particular routed run has ended.
+    const nativeId = !exactId && !key.startsWith("new:") && key.includes("/")
+      ? key.slice(key.indexOf("/") + 1) : "";
+    const native = nativeId ? requestStop(nativeId) : Promise.resolve({ confirmed: false });
+    const stops = runs.map(id => stopRun(id, native, session?.observedTurn));
+    const result = Promise.all([native, ...stops]).then(([nativeStopped, ...stopped]) => {
+      const failed = stopped.find(outcome => !outcome.confirmed);
+      const confirmed = runs.length ? !failed : nativeStopped.confirmed || !!pending;
+      // A first turn can adopt its native id while the IPCs are pending.
+      const target = stopped.find(outcome => outcome.liveKey)?.liveKey ?? key;
+      const current = get().bySession[target];
+      if (current && !hasSuccessor(target)) {
+        if (confirmed && !routedRunsFor(target).length) {
+          settleInterruptedSession(set, target);
+          void get().refreshSessionUsage(target);
+        } else if (!confirmed) {
+          // A legacy receipt can identify a different live run after a
+          // successful provisional stop. Make the real run stoppable again.
+          const restore = retry && !!exactId && runRouting.get(exactId) === target;
+          if (restore && !get().streamingByKey[target]) {
+            set(s => ({ streamingByKey: setSessionFlag(s.streamingByKey, target, true) }));
+          }
+          patchSession(set, target, {
+            interrupted: false,
+            ...(restore && { streaming: true }),
+            ...(current.error === session?.error && !current.deliveryUncertain &&
+              (!retry || !current.error) && { error: i18n.t("chat.stopFailed") }),
+          });
+        }
+      }
+      if (computerUse) releaseComputerUseIfIdle(get());
+      return failed ?? { confirmed };
+    }).finally(() => {
+      if (sessionStops.get(key)?.result === result) sessionStops.delete(key);
+    });
+    if (pending && !retry) pending.stopping = result;
+    if (!exactId) sessionStops.set(key, { runs, pending, result });
+    return result;
   }
-  // 停止范围在等待 IPC 前固定，后发轮次不在这次请求内。
-  const deadRunIds: string[] = [];
-  for (const [runId, routed] of runRouting) {
-    if (routed !== key || stoppingRuns.has(runId)) continue;
-    deadRunIds.push(runId);
-    stoppingRuns.add(runId);
-  }
-  const computerUse = deadRunIds.some(id => ownsComputerUse(get().bySession[key], id));
-    // Park the queue while Stop is pending, but keep run ownership until the
-    // backend accepts the stop so a rejected request remains retryable.
-    patchSession(set, key, { interrupted: true });
-  // Registry is keyed by native session id once known; before that the
-  // run id routes. Try both.
-  const sessionId = key.includes("/") ? key.slice(key.indexOf("/") + 1) : "";
-  const hasSessionId = Boolean(sessionId && !key.startsWith("new:"));
-  const sessionStop = hasSessionId
-    ? ipc.interruptSession(sessionId).then((accepted) => accepted, () => false)
-    : Promise.resolve(false);
-  const runStops = await Promise.all(
-    deadRunIds.map((runId) => ipc.interruptSession(runId).then((accepted) => accepted, () => false)),
-  );
-  const acceptedSession = await sessionStop;
-  const acceptedRuns = deadRunIds.filter((_runId, index) => runStops[index]);
-  const terminalRuns = deadRunIds.filter((runId) => !runRouting.has(runId));
-  const completedRuns = new Set([...acceptedRuns, ...terminalRuns]);
-  const allRunsComplete = deadRunIds.length > 0 && completedRuns.size === deadRunIds.length;
-  const accepted = deadRunIds.length === 0
-    ? acceptedSession || Boolean(pendingSend)
-    : allRunsComplete || (acceptedSession && deadRunIds.every((runId) => !runRouting.has(runId)));
-  const newerRun = [...runRouting].some(([runId, route]) => route === key && !deadRunIds.includes(runId));
-  for (const runId of acceptedRuns) settleInterruptedRun(context, key, runId);
-  for (const runId of terminalRuns) settleInterruptedRun(context, key, runId);
-  const stillRunning = deadRunIds.some((runId) => runRouting.has(runId)) || Boolean(pendingSends.get(key));
-  if (accepted && !stillRunning && !newerRun) {
-    settleInterruptedSession(set, key);
-  } else if (stillRunning) {
-    patchSession(set, key, { interrupted: false });
-  }
-  for (const runId of deadRunIds) stoppingRuns.delete(runId);
-  if (computerUse) releaseComputerUseIfIdle(get());
-  if (!accepted) throw new Error("run_stop_failed");
-  // Refresh without holding Stop: the read can take three loads with
-  // backoff, and Stop must complete immediately (every other caller
-  // fires and forgets).
-  void get().refreshSessionUsage(key);
+
+  return {
+    async byKey(key: string) {
+      if (!(await stop(key)).confirmed) throw new Error("run_stop_failed");
+    },
+    async byRun(runId: string, retry = false) {
+      const key = runRouting.get(runId);
+      if (!key) return;
+      // Esc before computer-use registration is retried on acknowledgement.
+      const launching = !retry && ownsComputerUse(get().bySession[key], runId) &&
+        [...pendingSends.values()].some(send => send.runId === runId);
+      const outcome = await stop(key, runId, retry);
+      if (!outcome.confirmed && !retry && !launching) throw outcome.error ?? new Error("run_stop_failed");
+    },
+  };
 }
 
 export function createMessagingActions(
@@ -387,9 +360,9 @@ export function createMessagingActions(
   // 授权只属于本地这条用户消息，历史记录和别的客户端不能赋予重发权限。
   const computerUseRows = new WeakSet<object>();
   // A replacement can reset the shared interrupted flag. Track cancellation per send.
-  const pendingSends = new Map<string, { cancelled: boolean; runId: string }>();
+  const pendingSends = new Map<string, PendingSend>();
   const sendPrompt: SendPrompt = (...args) => launchPrompt(runtime, ...args);
-  const { drainQueue, invalidateQueuePreparation } = createDrainQueue(deps, sendPrompt, (key) => interruptByKey(runtime, key));
+  const { drainQueue, invalidateQueuePreparation } = createDrainQueue(deps, sendPrompt, key => interrupts.byKey(key));
   const replayDeps: EngineEventDeps = {
     set, get, drainQueue, markUnseenIfBackground,
     upsertSessionMeta: (meta) => upsertSessionMetaInto(set, meta),
@@ -397,9 +370,10 @@ export function createMessagingActions(
   };
   const runtime: SendContext = {
     preparingDrafts: new Map(),
+    retryInterrupt: runId => interrupts.byRun(runId, true),
     get, set, pendingSends, replayDeps, computerUseRows, events: engineEvents, drainQueue,
   };
-  const stop = (key: string) => interruptByKey(runtime, key);
+  const interrupts = createInterrupts(runtime);
 
   /** Flag a finished background session as unseen so the sidebar shows the
    * green dot until the user opens it; the watched active tab never flags. */
@@ -442,10 +416,12 @@ export function createMessagingActions(
     },
 
     interrupt: async (target, runId) => {
-      if (runId !== undefined) return interruptOwnedRun(runtime, runId);
-      const key = keyOfTarget(target === undefined ? get().active : target, null);
+      const key = runId !== undefined ? runRouting.get(runId)
+        : keyOfTarget(target === undefined ? get().active : target, null);
       if (!key) return;
-      await stop(key);
+      invalidateQueuePreparation(key);
+      if (runId !== undefined) return interrupts.byRun(runId);
+      await interrupts.byKey(key);
     },
 
     compactContext: createCompactContext(deps, sendPrompt),

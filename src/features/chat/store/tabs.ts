@@ -51,6 +51,12 @@ export interface TabDeps {
 /** Private tab helpers other action groups use (lifecycle closes tabs on
  * archive/delete, workspaces drop the reopen cache of a removed root). */
 export interface TabHelpers {
+  /** Install a rewind in its source slot. A null update vetoes the whole close. */
+  replaceTab: (
+    source: ActiveSession,
+    replacement: ActiveSession,
+    update: (state: ChatStore) => Partial<ChatStore> | null,
+  ) => boolean;
   /** Revisit closed tabs after asynchronous history reads and turn settlement. */
   onClosedTabChange: (state: ChatStore, prev: ChatStore) => void;
   /** Activate a tab: existing sessions lazy-load via selectSession, pending chats just set. */
@@ -177,6 +183,14 @@ function running(state: ChatStore, key: string) {
 
 function tabKey(tab: ActiveSession) {
   return sessionKey(tab.engine, tab.sessionId, tab.workspacePath);
+}
+
+// Parking an existing draft shortens the strip just like closing a tab.
+// Tell split reconciliation which slot actually changed, only for this
+// committed array. Nothing extra is persisted or retained after eviction.
+const replacements = new WeakMap<ActiveSession[], { sourceKey: string; target: ActiveSession }>();
+export function tabReplacementFor(tabs: ActiveSession[]) {
+  return replacements.get(tabs);
 }
 
 function createHistorySizer() {
@@ -343,35 +357,35 @@ function createClosedTabCache(deps: TabDeps) {
   return { rememberClosedTab, onClosedTabChange, forgetClosedTab, forgetClosedTabs };
 }
 
-  function clearUnsentRewind(state: ChatStore, key: string): Partial<ChatStore> {
-    if (state.streamingByKey[key] || state.bySession[key]?.streaming
-      || !(state.bySession[key]?.rewindAttachments || state.bySession[key]?.continuation)) return {};
-    const bySession = { ...state.bySession };
-    const drafts = { ...state.drafts };
-    delete bySession[key];
-    delete drafts[key];
-    return {
-      bySession,
-      drafts,
-      ...dropComposerState(state, [key]),
-    };
-  }
-
-  function clearNativeRewindDraft(state: ChatStore, key: string): Partial<ChatStore> {
-    const current = state.bySession[key];
-    if (state.streamingByKey[key] || current?.streaming
-      || !(current?.rewindAttachments || current?.continuation)) return {};
-    const bySession = { ...state.bySession };
+function clearUnsentRewind(state: ChatStore, key: string, native = false): Partial<ChatStore> {
+  const current = state.bySession[key];
+  if (running(state, key) || !(current?.rewindAttachments || current?.continuation)) return {};
+  const bySession = { ...state.bySession };
+  if (native) {
     const { rewindAttachments: _rewindAttachments, continuation: _continuation, ...history } = current;
     bySession[key] = history;
-    const drafts = { ...state.drafts };
-    delete drafts[key];
-    return {
-      bySession,
-      drafts,
-      ...dropComposerState(state, [key]),
-    };
+  } else {
+    delete bySession[key];
   }
+  const drafts = { ...state.drafts };
+  delete drafts[key];
+  return { bySession, drafts, ...dropComposerState(state, [key]) };
+}
+
+function closeTabState(state: ChatStore, tab: ActiveSession): Partial<ChatStore> {
+  const key = tabKey(tab);
+  const rewind = clearUnsentRewind(state, key, tab.sessionId !== null);
+  // A pending slot is immediately reusable. Retire uploads even for ordinary
+  // drafts, whose already saved images survive closing the tab.
+  const retireUploads = tab.sessionId === null && !rewind.bySession;
+  const preview = state.pendingRevert;
+  return {
+    ...rewind,
+    ...(retireUploads && { composerAttachmentMoves: dropComposerState(state, [key]).composerAttachmentMoves }),
+    ...(preview && sameTab(tab, preview.engine, preview.sessionId, preview.workspacePath) &&
+      { pendingRevert: null, revertPreview: null }),
+  };
+}
 
 function openPendingTab(
   current: ChatStore,
@@ -495,7 +509,7 @@ function createNewChatAction(
     // piling up empty "new" tabs.
     const previous = get().active;
     set((s) => openPendingTab(s, workspacePath, engine, usesWorkspaceEngine, pendingKey, (saved) => { restoredDraft = saved; }));
-      if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot ?? null, engine);
+    if (restoredDraft) restoreSelectedBot(workspacePath, null, restoredDraft.selectedBot?.read() ?? null, engine);
     // New-chat entry points (sidebar, ⌘N, workspace plus) skip activateTab,
     // so announce the switch here — otherwise plugins keep the previous
     // session's provider/model (and its sessionId) as the active one.
@@ -616,6 +630,58 @@ export function createTabActions(
   const { activateTab, prewarmOmpSession, stampActiveTab } = createTabActivation(deps);
   const { rememberClosedTab, ...cache } = createClosedTabCache(deps);
 
+  function notifyClose({ engine, sessionId, workspacePath }: ActiveSession) {
+    deps.invalidateQueuePreparation?.(sessionKey(engine, sessionId, workspacePath));
+    dispatchSessionClosed(sessionLifecycleBase(get, { engine, sessionId, workspacePath }));
+    if (engine === "codebuddy" && sessionId) {
+      void ipc.closeIdleCodeBuddy(sessionId).catch(() => {});
+    }
+    if (engine === "omp" && sessionId) {
+      void ipc.closeOmpSession?.(sessionId)?.catch(() => {});
+    }
+    clearScopedContributions(set, engine, sessionId, workspacePath);
+  }
+
+  function finishClose(tab: ActiveSession, cleanup: Partial<ChatStore>) {
+    if (cleanup.bySession) clearSelectedBot(tab.workspacePath, tab.sessionId, tab.engine);
+    if (tab.sessionId !== null || !cleanup.bySession) rememberClosedTab(tabKey(tab));
+  }
+
+  const replaceTab: TabHelpers["replaceTab"] = (source, replacement, update) => {
+    if (getConversationModeState().isTabCloseBlocked(tabKey(source), source.workspacePath)) return false;
+    const matches = (tab: ActiveSession) => sameTab(tab, source.engine, source.sessionId, source.workspacePath);
+    let closed: Partial<ChatStore> | undefined;
+    let replaced = false;
+    set((s) => {
+      const present = s.openTabs.some(matches);
+      const cleanup = present ? closeTabState(s, source) : {};
+      const next = update({ ...s, ...cleanup });
+      if (!next) return s;
+      // A summary can park an ordinary pending tab. Keep the source's
+      // position, even when that pending tab preceded it in the strip.
+      const tabs = s.openTabs.filter((tab) => tabKey(tab) !== tabKey(replacement));
+      const openTabs = present
+        ? tabs.map((tab) => matches(tab) ? replacement : tab)
+        : [...tabs, replacement];
+      if (present) replacements.set(openTabs, { sourceKey: tabKey(source), target: replacement });
+      const active = !present || !s.active || matches(s.active) || tabKey(s.active) === tabKey(replacement)
+        ? replacement : s.active;
+      persistTabs(openTabs, active);
+      if (present) closed = cleanup;
+      replaced = true;
+      return {
+        ...cleanup, ...next, openTabs, active,
+        activeEngine: active === replacement ? replacement.engine : s.activeEngine,
+      };
+    });
+    if (closed) {
+      notifyClose(source);
+      if (source.sessionId) deps.sessionEnded?.(source.engine, source.sessionId, source.workspacePath);
+      finishClose(source, closed);
+    }
+    return replaced;
+  };
+
   /** Remove a tab; when it was active, fall back to its nearest neighbor. */
   function removeTab(
     engine: string,
@@ -629,25 +695,10 @@ export function createTabActions(
     );
     if (idx < 0) return;
     const openTabs = s.openTabs.filter((_, i) => i !== idx);
-    const key = sessionKey(engine, sessionId, workspacePath);
-    const rewind = sessionId === null
-      ? clearUnsentRewind(s, key)
-      : clearNativeRewindDraft(s, key);
-    const closePreview = s.pendingRevert?.engine === engine && s.pendingRevert.sessionId === sessionId;
-    // A pending tab's key is immediately reusable by the next new chat in
-    // this workspace/engine. Retire in-flight attachment work with the tab so
-    // a late paste cannot attach to that replacement draft.
-    const attachmentState = sessionId === null
-      ? {
-          ...dropComposerState(s, [key]),
-          // Preserve saved ordinary draft images while retiring late uploads.
-          // Unsent rewind images still follow clearUnsentRewind.
-          composerAttachments: rewind.composerAttachments ?? s.composerAttachments,
-        }
-      : {};
-    set({ openTabs, ...rewind, ...attachmentState, ...(closePreview ? { pendingRevert: null, revertPreview: null } : {}) });
-    if (sessionId === null && rewind.bySession) clearSelectedBot(workspacePath, null, engine);
-    if (sessionId !== null || !rewind.bySession) rememberClosedTab(key);
+    const tab = s.openTabs[idx];
+    const cleanup = closeTabState(s, tab);
+    set({ openTabs, ...cleanup });
+    finishClose(tab, cleanup);
     if (s.active && sameTab(s.active, engine, sessionId, workspacePath)) {
       // activateTab 会为这个被关掉的会话触发一次 sessionEnded。
       activateTab(openTabs[Math.min(idx, openTabs.length - 1)] ?? null);
@@ -668,22 +719,13 @@ export function createTabActions(
     activateTab,
     stampActiveTab,
     removeTab,
+    replaceTab,
     ...cache,
     startNewChat: createNewChatAction(deps, prewarmOmpSession),
     setActiveEngine: createSetEngineAction(deps, prewarmOmpSession, activateTab),
     closeTab: (engine, sessionId, workspacePath) => {
       if (getConversationModeState().isTabCloseBlocked(sessionKey(engine, sessionId, workspacePath), workspacePath)) return;
-      deps.invalidateQueuePreparation?.(sessionKey(engine, sessionId, workspacePath));
-      dispatchSessionClosed(
-        sessionLifecycleBase(get, { engine, sessionId, workspacePath }),
-      );
-      if (engine === "codebuddy" && sessionId) {
-        void ipc.closeIdleCodeBuddy(sessionId).catch(() => {});
-      }
-      if (engine === "omp" && sessionId) {
-        void ipc.closeOmpSession?.(sessionId)?.catch(() => {});
-      }
-      clearScopedContributions(set, engine, sessionId, workspacePath);
+      notifyClose({ engine, sessionId, workspacePath });
       removeTab(engine, sessionId, workspacePath);
     },
     focusTab: (engine, sessionId, workspacePath) => {

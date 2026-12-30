@@ -495,7 +495,7 @@ describe("universal edit and revert", () => {
     expect(getSelectedBot(WS, null, "omp")?.id).toBe("source");
     expect(getSelectedBot(WS, null, "omp")?.block).toBe("source frozen instructions");
     const key = sessionKey("omp", null, WS);
-    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.id).toBe("draft");
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.read()?.id).toBe("draft");
     useChatStore.getState().closeTab("omp", null, WS);
     useChatStore.getState().startNewChat(WS, "omp");
     expect(getSelectedBot(WS, null, "omp")?.id).toBe("draft");
@@ -603,7 +603,7 @@ describe("universal edit and revert", () => {
     await useChatStore.getState().send("edited prompt", []);
     expect(ipc.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ prompt: "edited prompt" }));
     const key = sessionKey("omp", null, WS);
-    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.block).toBe("PRIVATE ORDINARY ROLE");
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.read()?.block).toBe("PRIVATE ORDINARY ROLE");
     useChatStore.setState((s) => ({ streamingByKey: {}, bySession: { ...s.bySession, [key]: { ...s.bySession[key], streaming: false } } }));
     useChatStore.getState().closeTab("omp", null, WS);
     useChatStore.getState().startNewChat(WS, "omp");
@@ -619,6 +619,79 @@ describe("universal edit and revert", () => {
       ...nativeAnchor, rewindBefore: { userTextSha256: own.userTextSha256, transcriptTimestamp: own.transcriptTimestamp, transcriptSeq: own.seqHint, tailOccurrence: own.tailOccurrence },
     });
   });
+
+  it.each(["early", "late", "conflicting history", "manual source model", "manual branch changes"])(
+    "binds the actual Codex edit launch before sending (%s)", async (scenario) => {
+      const state = useChatStore.getState;
+      const request = { ...openSource("codex"), forkAnchor: nativeAnchor };
+      const sourceKey = sessionKey("codex", request.sessionId, WS);
+      const targetSessionId = "codex-branch";
+      const targetKey = sessionKey("codex", targetSessionId, WS);
+      const manual = scenario === "manual source model";
+      const tab = { ...state().active!, ...(manual && { model: "explicit-model" }) };
+      useChatStore.setState({
+        active: tab, openTabs: [tab],
+        models: { codex: "default-model" }, providers: { codex: "default-channel" }, efforts: { codex: "low" },
+        bySession: { [sourceKey]: {
+          ...state().bySession[sourceKey], requestedModel: "source-model", activeModel: "reported-model",
+          activeProvider: "source-channel", activeEffort: "high",
+        } },
+      });
+      const listing = Promise.withResolvers<SessionMeta[]>();
+      const fork = Promise.withResolvers<ForkPlan>();
+      vi.mocked(ipc.listSessions).mockReturnValueOnce(listing.promise);
+      vi.mocked(ipc.previewRewindFork).mockResolvedValueOnce("revision");
+      vi.mocked(ipc.forkSession).mockReturnValueOnce(fork.promise);
+      vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce({
+        messages: [{ ...prompts[0], model: "old-transcript-model", effort: "low" }],
+        nextBefore: null, subagentHistory: [],
+      });
+      const rows = [{
+        engine: "codex", sessionId: targetSessionId, workspacePath: WS, filePath: "branch.jsonl",
+        model: "historical-model", effort: "medium", provider: "historical-channel",
+      } as SessionMeta];
+      await state().requestRevert(request);
+      const confirmed = state().confirmPendingRevert();
+      expect(ipc.forkSession).toHaveBeenCalledWith("codex", request.sessionId, expect.objectContaining({ sourceRevision: "revision" }), true);
+      const refresh = state().refreshSessions();
+      if (scenario === "early") {
+        listing.resolve(rows);
+        await refresh;
+      }
+      // Changing the source after confirmation must not alter the branch's launch.
+      await state().setModel("codex", "late-source-model");
+      fork.resolve({
+        sourceEngine: "codex", sourceSessionId: request.sessionId, targetSessionId,
+        sourceTitle: "source", atTip: false, keepRecords: 2,
+      });
+      expect(await confirmed).toBe(targetKey);
+      const expectedModel = manual ? "explicit-model" : "source-model";
+      expect(state().bySession[targetKey]).toMatchObject({
+        activeProvider: "source-channel", activeEffort: "high", requestedModel: expectedModel,
+      });
+      expect(state().active?.model).toBe(expectedModel);
+      const changed = scenario === "manual branch changes";
+      if (changed) {
+        await state().setModel("codex", "chosen-model");
+        await state().setEffort("codex", "low");
+        await state().setProvider("codex", "chosen-channel");
+      }
+      if (scenario !== "late") {
+        listing.resolve(rows);
+        await refresh;
+      }
+      vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "native-edit", sessionId: targetSessionId });
+      await state().send("edited prompt", []);
+      listing.resolve(rows);
+      await refresh;
+      expect(ipc.sendMessage).toHaveBeenCalledOnce();
+      expect(vi.mocked(ipc.sendMessage).mock.calls[0][0]).toMatchObject({
+        engine: "codex", sessionId: targetSessionId, prompt: "edited prompt",
+        model: changed ? "chosen-model" : expectedModel, effort: changed ? "low" : "high",
+        providerId: changed ? "chosen-channel" : "source-channel",
+      });
+    },
+  );
 
   it("uses the selected message's timestamp for summary isolation when repeated text was appended", async () => {
     const repeated = [
@@ -814,7 +887,8 @@ describe("pendingRevert 流程（requestRevert / dismissPendingRevert / confirmP
   const FORK_ANCHOR = { userTextSha256: "prev-turn-hash", seqHint: 3 };
 
   it("requestRevert 只打开确认框，不碰任何会话/文件状态", () => {
-    useChatStore.setState({ pendingRevert: null });
+    const tab = { engine: "claude", sessionId: SRC, workspacePath: WS };
+    useChatStore.setState({ pendingRevert: null, openTabs: [tab], active: tab });
     vi.mocked(ipc.forkSession).mockClear();
     const before = useChatStore.getState().openTabs;
 

@@ -89,6 +89,7 @@ describe("queued messages after a turn settles", () => {
       streamingByKey: {},
       forkingByKey: {},
       drafts: {},
+      composerAttachments: {},
       models: { claude: "claude-sonnet-4" },
       bySession: {
         [KEY]: {
@@ -197,6 +198,40 @@ describe("queued messages after a turn settles", () => {
       expect(ipc.sendMessage).not.toHaveBeenCalled();
       if (["remove", "clear", "edit"].includes(change)) expect(queueOf()).toEqual([]);
       if (change === "edit") expect(useChatStore.getState().drafts[KEY]).toBe("old queued prompt");
+    } finally { clearSelectedBot(WS, TAB.sessionId); }
+  });
+
+  it.each(["edit tail", "reinsert head", "replace head"])("checks queue head identity during preset preparation (%s)", async change => {
+    const preset = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(preset.promise);
+    selectSelectedBot(WS, TAB.sessionId, { id: "async-bot", name: "Large", avatar: { type: "emoji", value: "🎨" }, source: "builtIn" });
+    const a = { id: "A", text: "first", images: ["a.png"], queuedAt: 1 };
+    const c = { id: "C", text: "tail", images: ["c.png"], queuedAt: 2 };
+    useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, queue: [a, c] } } });
+    const chat = useChatStore.getState();
+    try {
+      const sending = chat.sendQueuedNow(a.id, KEY);
+      expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce();
+      if (change === "edit tail") {
+        expect(chat.editQueued(c.id, KEY)).toBe(true);
+      } else {
+        if (change === "reinsert head") chat.removeQueued(a.id, KEY);
+        const head = change === "reinsert head" ? a : { ...a };
+        useChatStore.setState({ bySession: { [KEY]: { ...EMPTY_SESSION, queue: [head, c] } } });
+      }
+      preset.resolve({ id: "async-bot", name: "Large", prompt: "preset", promptHash: "hash", icon: null });
+      expect(await sending).toBe(change === "edit tail");
+      if (change === "edit tail") {
+        expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          prompt: expect.stringContaining("first"), imagePaths: a.images,
+        }));
+        expect(queueOf()).toEqual([]);
+        expect(useChatStore.getState().drafts[KEY]).toBe(c.text);
+        expect(useChatStore.getState().composerAttachments[KEY].images).toEqual(c.images);
+      } else {
+        expect(ipc.sendMessage).not.toHaveBeenCalled();
+        expect(queueOf()).toEqual([a, c]);
+      }
     } finally { clearSelectedBot(WS, TAB.sessionId); }
   });
 

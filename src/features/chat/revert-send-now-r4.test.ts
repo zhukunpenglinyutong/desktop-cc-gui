@@ -105,6 +105,84 @@ describe("deferred sendQueuedNow ownership", () => {
     expect(selectionLeaseCountForTests()).toBe(0);
   });
 
+  it("cancels a queued preset on keyboard Stop without interrupting an idle native session", async () => {
+    const preset = pendingPreset();
+    const { sending } = await startPendingHead();
+    vi.mocked(ipc.interruptSession).mockResolvedValue(false);
+    const chat = useChatStore.getState();
+    const stopping = chat.interrupt();
+    preset.resolve(resolvedPreset());
+    await expect(stopping).resolves.toBeUndefined();
+    expect(await sending).toBe(false);
+    expect(ipc.interruptSession).not.toHaveBeenCalled();
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect(useChatStore.getState().bySession[KEY].queue[0].id).toBe("A");
+    expect(useChatStore.getState().bySession[KEY].error).toBeNull();
+  });
+
+  it("invalidates an earlier preset when the user stops a manual compact", async () => {
+    const preset = pendingPreset();
+    const { sending } = await startPendingHead();
+    const chat = useChatStore.getState();
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "compact", sessionId: TAB.sessionId });
+    const compact = chat.compactContext(KEY);
+    await vi.waitFor(() => expect(runRouting.get("compact")).toBe(KEY));
+    await chat.interrupt(TAB);
+    expect(useChatStore.getState().bySession[KEY].interrupted).toBe(true);
+    preset.resolve(resolvedPreset());
+    await compact;
+    expect(await sending).toBe(false);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: "/compact" }));
+    expect(useChatStore.getState().bySession[KEY].queue[0]).toBe(chat.bySession[KEY].queue[0]);
+    expect(await chat.sendQueuedNow("A", KEY)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(ipc.sendMessage).mock.calls[1][0].prompt).toContain("message A");
+  });
+
+  it.each(["B", "A"])("shares the original Stop and sends only the final click on %s", async (last) => {
+    const chat = useChatStore.getState();
+    useChatStore.setState({
+      streamingByKey: { [KEY]: true },
+      bySession: { [KEY]: { ...chat.bySession[KEY], streaming: true } },
+    });
+    runRouting.set("original", KEY);
+    const native = Promise.withResolvers<boolean>();
+    const run = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockImplementation(id => id === TAB.sessionId ? native.promise : run.promise);
+    const clicks = [chat.sendQueuedNow("A", KEY), chat.sendQueuedNow("B", KEY)];
+    if (last === "A") clicks.push(chat.sendQueuedNow("A", KEY));
+    native.resolve(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    run.resolve(true);
+    expect(await Promise.all(clicks)).toEqual(last === "A" ? [false, false, true] : [false, true]);
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], ["original"]]);
+    expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: expect.stringContaining("message " + last),
+    }));
+    expect(useChatStore.getState().bySession[KEY].queue.map(item => item.id))
+      .toEqual([last === "A" ? "B" : "A", "C"]);
+  });
+
+  it("lets manual Stop cancel a click already waiting for that same run", async () => {
+    const chat = useChatStore.getState();
+    useChatStore.setState({
+      streamingByKey: { [KEY]: true },
+      bySession: { [KEY]: { ...chat.bySession[KEY], streaming: true } },
+    });
+    runRouting.set("manual", KEY);
+    const stop = Promise.withResolvers<boolean>();
+    vi.mocked(ipc.interruptSession).mockResolvedValueOnce(true).mockReturnValueOnce(stop.promise);
+    const click = chat.sendQueuedNow("B", KEY);
+    const manual = chat.interrupt(TAB);
+    stop.resolve(true);
+    await manual;
+    expect(await click).toBe(false);
+    expect(vi.mocked(ipc.interruptSession).mock.calls).toEqual([[TAB.sessionId], ["manual"]]);
+    expect(useChatStore.getState().bySession[KEY].queue.map(item => item.id)).toEqual(["B", "A", "C"]);
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+  });
+
   it.each(["preparing", "deferred", "stopping"])("rejects A → B → A while %s", async (stage) => {
     const chat = useChatStore.getState();
     const stop = Promise.withResolvers<boolean>();

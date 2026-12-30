@@ -12,6 +12,7 @@ import { EMPTY_SESSION, routeRun } from "./stream";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     ...draftIpc(),
+    resolveEnabledBuiltInAgent: vi.fn(),
     listPlanReviews: vi.fn(async () => []),
     archiveSession: vi.fn(async () => {}),
     listEngines: vi.fn(async () => []),
@@ -22,7 +23,7 @@ vi.mock("@/lib/ipc", () => ({
   },
 }));
 const { watchTab, watchDraft } = await import("./ownership");
-const { getSelectedBot, selectSelectedBot, watchSelectedBot } = await import("@/features/bots/selected-bot");
+const { clearSelectedBot, getSelectedBot, parkSelectedBot, selectSelectedBot, watchSelectedBot } = await import("@/features/bots/selected-bot");
 
 const WS = "/tmp/ws";
 const PENDING = sessionKey("claude", null, WS);
@@ -73,6 +74,40 @@ describe("composer attachments follow their session key", () => {
       since,
     );
   }
+
+  it("retires pending uploads when editing C without revoking the tab preparing A", async () => {
+    const tab = { engine: "claude", sessionId: null, workspacePath: WS };
+    const queue = [
+      { id: "A", text: "first", images: ["first.png"], queuedAt: 1 },
+      { id: "C", text: "edit me", images: ["edit.png"], queuedAt: 2 },
+    ];
+    useChatStore.setState({ openTabs: [tab], active: tab, bySession: { [PENDING]: { ...EMPTY_SESSION, queue } } });
+    const chat = useChatStore.getState();
+    const since = chat.composerAttachmentMoves.seq;
+    const owner = watchTab(PENDING);
+    const draft = watchDraft(PENDING);
+    const preset = Promise.withResolvers<Awaited<ReturnType<typeof ipc.resolveEnabledBuiltInAgent>>>();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReturnValueOnce(preset.promise);
+    vi.mocked(ipc.sendMessage).mockClear();
+    selectSelectedBot(WS, null, { id: "bot", name: "A", avatar: { type: "emoji", value: "A" }, source: "builtIn" }, tab.engine);
+    try {
+      const sending = chat.sendQueuedNow("A", PENDING);
+      expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledOnce();
+      expect(chat.editQueued("C", PENDING)).toBe(true);
+      preset.resolve({ id: "bot", name: "A", prompt: "preset", promptHash: "hash", icon: null });
+      expect(await sending).toBe(true);
+      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ imagePaths: ["first.png"] }));
+      expect(landing(PENDING, since)).toBeNull();
+      expect(owner.isCurrent()).toBe(true);
+      expect(draft.isCurrent()).toBe(false);
+      expect(useChatStore.getState().drafts[PENDING]).toBe("edit me");
+      expect(useChatStore.getState().composerAttachments[PENDING].images).toEqual(["edit.png"]);
+    } finally {
+      draft.release();
+      owner.release();
+      clearSelectedBot(WS, null, tab.engine);
+    }
+  });
 
   it("carries a pending chat's pictures onto the adopted native key", () => {
     const tab = { engine: "claude", sessionId: null, workspacePath: WS };
@@ -256,7 +291,7 @@ describe("composer attachments follow their session key", () => {
     const other = sessionKey("claude", null, WS + "-other");
     const bot = { id: "bot", name: "Bot", avatar: { type: "emoji" as const, value: "📝" } };
     const parked = {
-      [PENDING]: { tab, draft: "private", attachments: attachments(["private.png"]), selectedBot: bot },
+      [PENDING]: { tab, draft: "private", attachments: attachments(["private.png"]), selectedBot: parkSelectedBot(bot) },
       [other]: { tab: { ...tab, workspacePath: WS + "-other" }, draft: "keep" },
     };
     const scope = { remembered: {}, resets: {}, overflowed: false };

@@ -148,12 +148,16 @@ fn project_event(
                 .get("toolName")
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
-            let intent = value.get("intent").and_then(Value::as_str);
-            out.push(crate::engine::tool_call_message_with_id(
-                tool_label(name, intent),
+            let mut event = crate::engine::tool_call_message_with_id(
+                name,
                 value.get("args"),
                 value.get("toolCallId").and_then(Value::as_str),
-            ));
+            );
+            let _ = SNAPSHOT_RUN.try_with(|run| crate::engine::snapshot::observe(run, &event));
+            if let EngineEvent::Message { text, .. } = &mut event {
+                *text = tool_label(name, value.get("intent").and_then(Value::as_str));
+            }
+            out.push(event);
         }
 
         "tool_execution_end" => tool_result(value, out),

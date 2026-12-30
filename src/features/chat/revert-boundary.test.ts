@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc, type ForkPlan, type Message, type SessionPage } from "@/lib/ipc";
 import { sha256Hex } from "@/lib/sha256";
+import i18n from "@/lib/i18n";
 import { useChatStore } from "./store";
 import { ownershipCountsForTests } from "./store/ownership";
 import { sessionKey } from "./store/persistence";
@@ -14,6 +15,7 @@ vi.mock("@/lib/ipc", () => ({
     previewTurnFiles: vi.fn(),
     restoreTurnFiles: vi.fn(),
     loadSessionPage: vi.fn(),
+    listPlanReviews: vi.fn(async () => []),
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
     rescanSessions: vi.fn(async () => {}),
@@ -118,6 +120,36 @@ describe("rewind identity", () => {
     expect(ipc.previewRewindFork).toHaveBeenCalledTimes(1);
   });
 
+  it("requires refresh when two identical live questions lose their ids on disk", async () => {
+    const answer: Message = { seq: 3, role: "assistant", text: "reply", ts: "2026-12-19T01:01:00Z" };
+    const repeated = { ...target, seq: 4, ts: "2026-12-19T01:02:00Z" };
+    open([previous, live, answer, { ...repeated, liveTurnId: "later" }]);
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce(changed);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(page([answer, repeated], 3))
+      .mockResolvedValueOnce(page([previous, target]));
+    await store().requestRevert({
+      ...edit, turnAnchor: { ...edit.turnAnchor, liveTurnId: live.liveTurnId, tailOccurrence: 1 },
+    });
+    expect(store().revertPreview).toEqual({ error: ambiguous });
+    expect(ipc.loadSessionPage).toHaveBeenCalledWith("codex", source.sessionId, 500, null, true);
+    expect(ipc.previewRewindFork).toHaveBeenCalledOnce();
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
+  });
+
+  it("does not recover a live predecessor from the read-only summary on an earlier page", async () => {
+    open([previous, live]);
+    vi.mocked(ipc.previewRewindFork).mockRejectedValueOnce(changed);
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(page([live], 3))
+      .mockResolvedValueOnce(page([previous, { seq: 2, role: "revert_notice", ts: null, text: "" }], 1));
+    await store().requestRevert({ ...edit, turnAnchor: { ...edit.turnAnchor, liveTurnId: live.liveTurnId } });
+    expect(store().revertPreview).toEqual({ error: ambiguous });
+    expect(ipc.loadSessionPage).toHaveBeenCalledTimes(2);
+    expect(ipc.previewRewindFork).toHaveBeenCalledOnce();
+  });
+
   it("does not treat a timestamp as unique just because its duplicate is on another page", async () => {
     const appended = { ...target, seq: 5 };
     open([appended], appended.seq);
@@ -166,6 +198,36 @@ describe("rewind identity", () => {
 describe("rewind history pagination", () => {
   const selected = { ...target, seq: 2002 };
   const request = { ...edit, turnAnchor: { ...edit.turnAnchor, seqHint: selected.seq }, forkAnchor: null };
+
+  it.each([false, true])("treats the first real question after a summary as fresh (paged=%s)", async (paged) => {
+    const display: Message[] = [{ ...previous, text: selected.text }, { seq: 2, role: "revert_notice", text: "", ts: null }];
+    const rows = paged ? [selected] : [...display, selected];
+    open(rows, paged ? selected.seq : null);
+    if (paged) vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(page(display, 1));
+    await store().requestRevert(request);
+    expect(store().revertPreview).toMatchObject({ context: { kind: "fresh" } });
+    expect(store().bySession[sourceKey].messages).toEqual(rows);
+    expect(ipc.loadSessionPage).toHaveBeenCalledTimes(paged ? 1 : 0);
+    expect(ipc.previewRewindFork).not.toHaveBeenCalled();
+    expect(await store().confirmPendingRevert()).toBe(sessionKey("codex", null, source.workspacePath));
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+  });
+
+  it("branches at the true first native question across pages even when the summary repeats it", async () => {
+    open([selected], selected.seq);
+    const first = { ...target, seq: 4 };
+    vi.mocked(ipc.loadSessionPage).mockResolvedValueOnce(page([
+      target, { seq: 3, role: "revert_notice", text: "", ts: null }, first,
+    ], 2));
+    await store().requestRevert(request);
+    expect(ipc.previewRewindFork).toHaveBeenCalledWith("codex", source.sessionId, {
+      userTextSha256: sha256Hex(first.text), seqHint: 4, tailOccurrence: 1,
+      rewindBefore: { userTextSha256: sha256Hex(selected.text), tailOccurrence: 0 },
+    });
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).toHaveBeenCalledWith("codex", source.sessionId,
+      expect.objectContaining({ seqHint: 4, sourceRevision: "revision" }), true);
+  });
 
   it("finds a predecessor on page five through 2,000 tools and displays only 500 history rows", async () => {
     open([selected], selected.seq);
@@ -217,7 +279,7 @@ describe("rewind history pagination", () => {
 
 describe("rewind tab lifetime", () => {
   afterEach(() => {
-    expect(ownershipCountsForTests().tabs).toBe(0);
+    expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
     expect(store().forkingByKey).toEqual({});
   });
 
@@ -236,6 +298,83 @@ describe("rewind tab lifetime", () => {
     expect(ipc.forkSession).toHaveBeenCalledOnce();
     return { fork, confirmed };
   }
+
+  it("retires a preview on supersession, dismissal and a changed source revision", async () => {
+    const delayed = Promise.withResolvers<string>();
+    vi.mocked(ipc.previewRewindFork).mockReturnValueOnce(delayed.promise);
+    const first = store().requestRevert(edit);
+    await store().requestRevert({ ...edit, sessionId: other.sessionId });
+    expect(ownershipCountsForTests().tabs).toBe(1);
+    delayed.resolve("superseded");
+    await first;
+    expect(store().revertPreview).toMatchObject({ context: { anchor: { sourceRevision: "revision" } } });
+    store().dismissPendingRevert();
+    expect(ownershipCountsForTests().tabs).toBe(0);
+    await store().requestRevert(edit);
+    useChatStore.setState((s) => ({
+      bySession: { ...s.bySession, [sourceKey]: {
+        ...s.bySession[sourceKey], messages: [previous, { ...target, text: "changed since preview" }],
+      } },
+    }));
+    expect(store().pendingRevert).toBeNull();
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
+  it("refuses confirmation after a close and reopen during preview preparation", async () => {
+    const delayed = Promise.withResolvers<string>();
+    vi.mocked(ipc.previewRewindFork).mockReturnValueOnce(delayed.promise);
+    const first = store().requestRevert(edit);
+    reopenSource();
+    delayed.resolve("stale");
+    await first;
+    expect(store().pendingRevert).toBeNull();
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
+  it("keeps a rendered timeline's dialog disabled if the source tab is already gone", async () => {
+    useChatStore.setState({ active: source, openTabs: [other] });
+    await store().requestRevert(edit);
+    expect(store().pendingRevert).toEqual(edit);
+    expect(store().revertPreview).toEqual({ error: i18n.t("chat.revertHistoryFailed") });
+    useChatStore.setState({ openTabs: [source, other] });
+    await store().confirmPendingRevert();
+    expect(ipc.previewTurnFiles).not.toHaveBeenCalled();
+    expect(ipc.previewRewindFork).not.toHaveBeenCalled();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    store().dismissPendingRevert();
+  });
+
+  it("rejects a substituted preview and never sends its revision or approved files", async () => {
+    await store().requestRevert(edit);
+    useChatStore.setState({ revertPreview: {
+      context: { kind: "native", anchor: { ...edit.forkAnchor!, sourceRevision: "another-source" } },
+      files: { available: true, files: ["unapproved.txt"], conflicts: [], incomplete: false, otherRunning: false },
+    } });
+    expect(store().pendingRevert).toBeNull();
+    await store().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+
+  it("does not request composer focus after closing the branch during history loading", async () => {
+    const loading = Promise.withResolvers<SessionPage>();
+    vi.mocked(ipc.loadSessionPage).mockReturnValueOnce(loading.promise);
+    await store().requestRevert(edit);
+    useChatStore.setState({ actionError: "warning after preview" });
+    const confirmed = store().confirmPendingRevert();
+    await vi.waitFor(() => expect(ipc.loadSessionPage).toHaveBeenCalledOnce());
+    store().closeTab(source.engine, plan.targetSessionId, source.workspacePath);
+    store().focusTab(source.engine, plan.targetSessionId, source.workspacePath);
+    loading.resolve(page([previous]));
+    expect(await confirmed).toBeUndefined();
+    expect(store().actionError).toContain("warning after preview");
+    expect(store().drafts[branchKey]).toBeUndefined();
+  });
 
   it("does not replace a reopened source, restore files, inject attachments or steal focus", async () => {
     const { fork, confirmed } = await startFork();
@@ -289,6 +428,22 @@ describe("rewind tab lifetime", () => {
     expect(store().composerAttachments[branchKey]).toBeUndefined();
   });
 
+  it("reports actual disk changes when source ownership was lost after restore began", async () => {
+    const restore = Promise.withResolvers<Awaited<ReturnType<typeof ipc.restoreTurnFiles>>>();
+    vi.mocked(ipc.restoreTurnFiles).mockReturnValueOnce(restore.promise);
+    const { fork, confirmed } = await startFork();
+    fork.resolve(plan);
+    await vi.waitFor(() => expect(ipc.restoreTurnFiles).toHaveBeenCalledOnce());
+    reopenSource();
+    useChatStore.setState({ actionError: "new warning" });
+    restore.resolve({ reverted: ["one", "two"], conflicts: ["three"] });
+    expect(await confirmed).toBeUndefined();
+    expect(store().actionError).toContain("new warning");
+    expect(store().actionError).toContain(i18n.t("chat.revertAlreadyRestored", { count: 2 }));
+    expect(store().actionError).toContain(i18n.t("chat.revertFileConflicts", { count: 1 }));
+    expect(store().active).toEqual(other);
+  });
+
   it("keeps the fork valid across an ordinary focus switch and tab metadata update", async () => {
     const { fork, confirmed } = await startFork();
     store().focusTab(other.engine, other.sessionId, other.workspacePath);
@@ -297,6 +452,8 @@ describe("rewind tab lifetime", () => {
     expect(await confirmed).toBe(branchKey);
     expect(ipc.restoreTurnFiles).toHaveBeenCalledOnce();
     expect(store().openTabs.map((tab) => tab.sessionId)).toEqual([plan.targetSessionId, other.sessionId]);
+    expect(store().active).toEqual(other);
+    expect(JSON.parse(localStorage.getItem("ccgui-next.activeSession:v1")!)).toEqual(other);
     expect(store().drafts[branchKey]).toBe(edit.text);
     expect(store().composerAttachments[branchKey]?.images).toEqual(edit.images);
   });

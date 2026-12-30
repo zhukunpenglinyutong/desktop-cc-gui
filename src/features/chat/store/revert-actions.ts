@@ -5,14 +5,18 @@ import { sha256Hex } from "@/lib/sha256";
 import { emitSessionActivated } from "@/features/plugins/runtime/events";
 import { engineSupportsFork, revertUnavailableReason } from "../fork";
 import { inspectTurnFiles } from "../turn-snapshots";
-import { getSelectedBot, restoreSelectedBot } from "@/features/bots/selected-bot";
+import { getSelectedBot, parkSelectedBot, restoreSelectedBot, watchSelectedBot } from "@/features/bots/selected-bot";
+import { getConversationModeState } from "@/features/plugins/conversation/state";
 import { dropComposerState } from "./attachments";
-import type { LoadHistoryPage, StoreGet, StoreSet } from "./context";
-import { watchTab } from "./ownership";
-import { persistTabs, sameTab, sessionKey, type ActiveSession } from "./persistence";
+import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
+import { watchDraft, watchTab, type OwnershipLease } from "./ownership";
+import { sameTab, sessionKey, type ActiveSession } from "./persistence";
 import { buildRewindContext } from "./rewind-context";
 import { sessionSelection } from "./selection";
+import { sameSessionTarget } from "./session-deletion";
+import { composerSourceChanged, historyRoute } from "./session-utils";
 import { EMPTY_SESSION, resolveLaunchModel, resolveSessionEffort, resolveSessionProvider, type SessionState } from "./stream";
+import type { TabHelpers } from "./tabs";
 import type { ChatStore, PendingRevert } from "./types";
 
 const MAX_PREVIEW_ROWS = 500;
@@ -44,6 +48,13 @@ async function* historyPages(source: SessionState | null, load: PageLoader) {
       (nextBefore !== null && (!Number.isSafeInteger(nextBefore) || nextBefore <= 0 ||
         (before !== null && nextBefore >= before)))) {
       throw new Error("history pagination did not advance");
+    }
+    // Both live-id recovery and prefix lookup must stop at the same boundary
+    // as the timeline. Earlier pages belong to the read-only summary.
+    const notice = messages.findLastIndex((row) => row.role === "revert_notice");
+    if (notice >= 0) {
+      yield messages.slice(notice + 1);
+      return;
     }
     yield messages;
     if (nextBefore === null) return;
@@ -181,7 +192,57 @@ function pendingInUse(state: ChatStore, key: string) {
     pending?.queue.length || pending?.rewindAttachments || pending?.continuation);
 }
 
-export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreSet; get: StoreGet; loadHistoryPage: LoadHistoryPage }): Pick<
+function watchSource(get: StoreGet, args: PendingRevert, allowClosed: boolean): OwnershipLease {
+  const { engine, sessionId, workspacePath } = args;
+  const key = sessionKey(engine, sessionId, workspacePath);
+  const tab = watchTab(key);
+  const initial = get();
+  const wasOpen = initial.openTabs.some((item) => sameTab(item, engine, sessionId, workspacePath));
+  const messages = initial.bySession[key]?.messages;
+  const meta = historyRoute(initial, engine, sessionId, workspacePath);
+  return {
+    release: tab.release,
+    isCurrent() {
+      const s = get();
+      if (!tab.isCurrent() || s.archivedSessionKeys[key] || s.streamingByKey[key] || s.bySession[key]?.streaming ||
+          s.bySession[key]?.messages !== messages || composerSourceChanged(s, args) ||
+          getConversationModeState().isTabCloseBlocked(key, workspacePath)) return false;
+      const row = historyRoute(s, engine, sessionId, workspacePath);
+      if (row?.remote || (meta && (!row || !sameSessionTarget(row, meta) ||
+          row.fileMtimeMs !== meta.fileMtimeMs || row.fileSize !== meta.fileSize))) return false;
+      const open = s.openTabs.some((item) => sameTab(item, engine, sessionId, workspacePath));
+      return wasOpen ? open : allowClosed && !open;
+    },
+  };
+}
+
+function launchSelection(s: ChatStore, tab: ActiveSession, key: string) {
+  const session = s.bySession[key];
+  return {
+    model: resolveLaunchModel(tab, session, s.models[tab.engine]) || null,
+    effort: resolveSessionEffort(tab, session, s.efforts[tab.engine]) ?? null,
+    provider: resolveSessionProvider(tab, session, s.providers[tab.engine]) ?? null,
+  };
+}
+
+function nativeTargetOccupied(s: ChatStore, target: ActiveSession, key: string) {
+  const { engine, sessionId, workspacePath } = target;
+  return Boolean(s.archivedSessionKeys[key] || s.forkingByKey[key] || s.streamingByKey[key] || s.retryingByKey[key] ||
+    s.bySession[key] || s.drafts[key] !== undefined || s.composerAttachments[key] ||
+    s.openTabs.some((tab) => tab.engine === engine && tab.sessionId === sessionId) ||
+    composerSourceChanged(s, target) || getSelectedBot(workspacePath, sessionId, engine));
+}
+
+interface RevertDeps {
+  set: StoreSet;
+  get: StoreGet;
+  subscribe: StoreSubscribe;
+  eventTeardowns: Array<() => void>;
+  loadHistoryPage: LoadHistoryPage;
+  replaceTab: TabHelpers["replaceTab"];
+}
+
+export function createRevertActions({ set, get, subscribe, eventTeardowns, loadHistoryPage, replaceTab }: RevertDeps): Pick<
   ChatStore, "revertTurn" | "requestRevert" | "dismissPendingRevert" | "confirmPendingRevert"
 > {
   async function prepareContext(args: PendingRevert, requireSummary: boolean, isCurrent: () => boolean): Promise<ContextPlan> {
@@ -193,8 +254,11 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     async function load(before: number | null, forceReload = false) {
       checkCurrent();
       try {
-        return await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before, undefined, forceReload);
+        const page = await loadHistoryPage(engine, sessionId, workspacePath, MAX_PREVIEW_ROWS, before, undefined, forceReload);
+        checkCurrent();
+        return page;
       } catch (cause) {
+        checkCurrent();
         throw new Error(i18n.t("chat.revertHistoryFailed"), { cause });
       }
     }
@@ -202,8 +266,10 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
       checkCurrent();
       try {
         const sourceRevision = await ipc.previewRewindFork(engine, sessionId, verified);
+        checkCurrent();
         return { kind: "native", anchor: { ...verified, sourceRevision } };
       } catch (error) {
+        checkCurrent();
         if (!canUseSummary(error)) throw error;
       }
     }
@@ -230,6 +296,7 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     }
     const source = get().bySession[sessionKey(engine, sessionId, workspacePath)] ?? EMPTY_SESSION;
     const history = await readPrefix(source, turnAnchor, load);
+    checkCurrent();
     if (!history) return { kind: "fresh" };
     const { prefix, previous, newerUsers } = history;
     if (native && !forkAnchor && previous.text.trim()) {
@@ -250,172 +317,235 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     return { context, files };
   }
 
+  // The dialog owns the exact lease and preflight result until confirmation
+  // transfers both to apply. External close/archive can also dismiss it.
+  let dialog: { pending: PendingRevert; owner: OwnershipLease; ready?: ReadyPreview; priorError: string | null } | undefined;
+  const leases = new Set<OwnershipLease>();
+  function hold(lease: OwnershipLease) {
+    leases.add(lease);
+    return lease;
+  }
+  function release(lease: OwnershipLease) {
+    lease.release();
+    leases.delete(lease);
+  }
+  function releaseDialog() {
+    if (dialog) release(dialog.owner);
+    dialog = undefined;
+  }
+  function dismissPendingRevert() {
+    releaseDialog();
+    set({ pendingRevert: null, revertPreview: null });
+  }
+  eventTeardowns.push(subscribe(() => {
+    if (!dialog) return;
+    const { pendingRevert, revertPreview } = get();
+    if (pendingRevert !== dialog.pending) releaseDialog();
+    else if (!dialog.owner.isCurrent() || (dialog.ready && revertPreview !== dialog.ready)) dismissPendingRevert();
+  }), () => {
+    dialog = undefined;
+    for (const lease of leases) release(lease);
+  });
+
   async function requestRevert(args: PendingRevert, requireSummary = false) {
-    const pending = { ...args };
+    releaseDialog();
+    const pending = {
+      ...args, images: [...args.images], turnAnchor: { ...args.turnAnchor },
+      forkAnchor: args.forkAnchor && { ...args.forkAnchor },
+    };
+    const owner = hold(watchSource(get, pending, false));
+    // A rendered timeline can outlive its tab. Acknowledge the click with
+    // a disabled dialog, without preflighting or authorizing a missing owner.
+    if (!owner.isCurrent()) {
+      release(owner);
+      set({ pendingRevert: pending, revertPreview: { error: i18n.t("chat.revertHistoryFailed") } });
+      return;
+    }
+    dialog = { pending, owner, priorError: get().actionError };
     set({ pendingRevert: pending, revertPreview: null });
+    const current = () => dialog?.pending === pending && owner.isCurrent();
+    if (!current()) return;
     try {
-      const preview = await prepare(pending, () => get().pendingRevert === pending, requireSummary);
-      if (get().pendingRevert === pending) set({ revertPreview: preview });
+      const preview = await prepare(pending, current, requireSummary);
+      if (dialog?.pending === pending && owner.isCurrent()) {
+        dialog.ready = preview;
+        set({ revertPreview: preview });
+      }
     } catch (error) {
-      if (get().pendingRevert === pending) set({ revertPreview: { error: errorText(error) } });
+      if (!current()) return;
+      releaseDialog();
+      set({ revertPreview: { error: errorText(error) } });
     }
   }
 
-  async function apply(
-    args: PendingRevert,
-    input?: ReadyPreview,
-    showUpdatedPrompt = false,
-  ) {
-    if (unavailable(get, args)) return null;
+  function report(...messages: (string | undefined)[]) {
+    const text = messages.filter(Boolean).join(" ");
+    if (text) set((s) => ({ actionError: [s.actionError, text].filter(Boolean).join(" ") }));
+  }
+
+  async function apply(args: PendingRevert, owner: OwnershipLease, input?: ReadyPreview, priorError = get().actionError) {
     const { engine, sessionId, workspacePath, turnAnchor } = args;
     const key = sessionKey(engine, sessionId, workspacePath);
     const pendingKey = sessionKey(engine, null, workspacePath);
-    const sourceTabWasOpen = get().openTabs.some((tab) => sameTab(tab, engine, sessionId, workspacePath));
-    const tab = watchTab(key);
-    const isCurrent = () => tab.isCurrent() && (!sourceTabWasOpen ||
-      get().openTabs.some((item) => sameTab(item, engine, sessionId, workspacePath)));
+    const isCurrent = owner.isCurrent;
+    if (!isCurrent() || unavailable(get, args)) {
+      release(owner);
+      return null;
+    }
+    const state = get();
+    const source = state.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
+      ?? { engine, sessionId, workspacePath };
+    const launch = launchSelection(state, source, key);
+    const targetLeases: OwnershipLease[] = [];
+    function watchTarget(lease: OwnershipLease) {
+      targetLeases.push(hold(lease));
+      return lease;
+    }
     let lockedPending = false;
     try {
-      set((s) => ({ actionError: null, forkingByKey: { ...s.forkingByKey, [key]: true } }));
+      set((s) => ({
+        actionError: s.actionError === priorError ? null : s.actionError,
+        forkingByKey: { ...s.forkingByKey, [key]: true },
+      }));
+      if (!isCurrent()) return null;
       const { context, files } = input ?? await prepare(args, isCurrent);
       if (!isCurrent()) return null;
-      const isPending = context.kind !== "native";
-      const state = get();
-      if (isPending) {
-        if (state.forkingByKey[pendingKey] || pendingInUse(state, pendingKey)) {
-          set({ actionError: i18n.t("chat.revertPendingBusy") });
-          return null;
-        }
-        set({ forkingByKey: { ...state.forkingByKey, [pendingKey]: true } });
-        lockedPending = true;
-      }
       let plan: ForkPlan | undefined;
       if (context.kind === "native") {
         try {
           plan = await ipc.forkSession(engine, sessionId, context.anchor, true);
         } catch (error) {
           if (!isCurrent()) return null;
-          if (showUpdatedPrompt && canUseSummary(error)) {
-            await requestRevert(args, true);
-          } else {
-            set({ actionError: i18n.t("chat.forkFailed", { reason: errorText(error) }) });
-          }
+          if (input && canUseSummary(error)) await requestRevert(args, true);
+          else report(i18n.t("chat.forkFailed", { reason: errorText(error) }));
           return null;
         }
-      }
-      // A closed and reopened tab has the same session key but a new owner.
-      // Check before starting a restore, and again when its IPC completes.
-      if (!isCurrent()) return null;
-      let result = { reverted: [] as string[], conflicts: [] as string[] };
-      if (files.files.length) {
-        try {
-          result = await ipc.restoreTurnFiles(engine, sessionId, workspacePath, turnAnchor, files.files);
-          if (!isCurrent()) return null;
-          if (result.conflicts.length) {
-            set({ actionError: i18n.t("chat.revertFileConflicts", { count: result.conflicts.length }) });
-          }
-        } catch (error) {
-          if (!isCurrent()) return null;
-          set({ actionError: i18n.t("chat.revertFileRestoreFailed", { reason: errorText(error) }) });
+      } else {
+        if (get().forkingByKey[pendingKey] || pendingInUse(get(), pendingKey)) {
+          report(i18n.t("chat.revertPendingBusy"));
+          return null;
         }
+        lockedPending = true;
+        set((s) => ({ forkingByKey: { ...s.forkingByKey, [pendingKey]: true } }));
       }
-      if (plan?.degraded?.length && !get().actionError) {
-        set({ actionError: i18n.t("chat.forkDegraded", {
-          items: plan.degraded.map((item) => i18n.t("chat.forkDegradedItem." + item)).join("、"),
-        }) });
-      }
+      if (!isCurrent()) return null;
       const replacement: ActiveSession = {
         engine: plan?.sourceEngine ?? engine,
         sessionId: plan?.targetSessionId ?? null,
         workspacePath: plan?.workspacePath ?? workspacePath,
+        ...(launch.model && { model: launch.model }),
       };
       const targetKey = sessionKey(replacement.engine, replacement.sessionId, replacement.workspacePath);
-      if (!isCurrent()) return null;
-      if (isPending && pendingInUse(get(), pendingKey)) {
-        const restored = result.reverted.length
-          ? i18n.t("chat.revertAlreadyRestored", { count: result.reverted.length }) : null;
-        set({ actionError: [get().actionError, restored, i18n.t("chat.revertPendingBusy")].filter(Boolean).join(" ") });
+      // The fork is already persisted. A sessions_changed scan can expose it
+      // to another composer before the file restore returns.
+      const watchBot = () => watchTarget(watchSelectedBot(replacement.workspacePath, replacement.sessionId, replacement.engine));
+      const nativeBot = plan && watchBot();
+      if (plan) {
+        watchTarget(watchTab(targetKey));
+        watchTarget(watchDraft(targetKey));
+      }
+      const targetChanged = (s: ChatStore) => plan
+        ? targetLeases.some((lease) => !lease.isCurrent()) || nativeTargetOccupied(s, replacement, targetKey)
+        : pendingInUse(s, pendingKey);
+      const changedMessage = () => i18n.t(plan ? "chat.revertTargetChanged" : "chat.revertPendingBusy");
+      if (targetChanged(get())) {
+        report(changedMessage());
         return null;
       }
-      // Capture the assistants alongside the drafts, after all IPC awaits.
-      const pendingBot = getSelectedBot(workspacePath, null, engine);
-      const sourceBot = getSelectedBot(workspacePath, sessionId, engine);
-      set((s) => {
-        const sourceTab: ActiveSession = s.openTabs.find((tab) => sameTab(tab, engine, sessionId, workspacePath))
-          ?? { engine, sessionId, workspacePath };
-        const source = s.bySession[key];
-        const tabs = s.openTabs.filter((tab) => !sameTab(tab, replacement.engine, replacement.sessionId, replacement.workspacePath));
-        const index = tabs.findIndex((tab) => sameTab(tab, engine, sessionId, workspacePath));
-        const openTabs = index < 0
-          ? [...tabs, replacement]
-          : tabs.map((tab, i) => i === index ? replacement : tab);
-        const bySession = { ...s.bySession };
-        const drafts = { ...s.drafts };
-        let composerAttachments = { ...s.composerAttachments };
+      let result: Awaited<ReturnType<typeof ipc.restoreTurnFiles>> = { reverted: [], conflicts: [] };
+      let failure: string | undefined;
+      if (files.files.length) {
+        try {
+          result = await ipc.restoreTurnFiles(engine, sessionId, workspacePath, turnAnchor, files.files);
+        } catch (error) {
+          failure = errorText(error);
+        }
+      }
+      const conflicts = result.conflicts.length
+        ? i18n.t("chat.revertFileConflicts", { count: result.conflicts.length }) : undefined;
+      const restored = result.reverted.length
+        ? i18n.t("chat.revertAlreadyRestored", { count: result.reverted.length }) : undefined;
+      if (!isCurrent()) {
+        if (restored) report(restored, conflicts);
+        return null;
+      }
+      const sourceBot = parkSelectedBot(getSelectedBot(workspacePath, sessionId, engine));
+      const botLease = nativeBot ?? watchBot();
+      const committed = replaceTab(source, replacement, (s) => {
+        // Validate inside the same transaction that retires uploads, clears
+        // the previous edit and installs this draft. No speculative cleanup.
+        if (!isCurrent() || targetChanged(s)) return null;
         const parkedPendingChats = { ...s.parkedPendingChats };
-        const displaced = s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath));
-        if (isPending && (drafts[pendingKey] || composerAttachments[pendingKey] || pendingBot)) {
-          parkedPendingChats[pendingKey] = {
-            tab: displaced ?? { engine, sessionId: null, workspacePath },
-            draft: drafts[pendingKey],
-            attachments: composerAttachments[pendingKey],
-            selectedBot: pendingBot,
-          };
+        if (!plan) {
+          const pendingBot = getSelectedBot(workspacePath, null, engine);
+          if (s.drafts[pendingKey] || s.composerAttachments[pendingKey] || pendingBot) {
+            parkedPendingChats[pendingKey] = {
+              tab: s.openTabs.find((tab) => sameTab(tab, engine, null, workspacePath))
+                ?? { engine, sessionId: null, workspacePath },
+              draft: s.drafts[pendingKey],
+              attachments: s.composerAttachments[pendingKey],
+              selectedBot: parkSelectedBot(pendingBot),
+            };
+          }
         }
+        const drafts = { ...s.drafts };
         delete drafts[targetKey];
-        // This edit/revert reuses (or replaces) the target composer slot.
-        // Retire pastes still being saved for the displaced draft so a late
-        // IPC result cannot land in the new edit page; already landed
-        // attachments stay in the parked draft above.
-        const retired = dropComposerState(
-          { composerAttachments, composerAttachmentMoves: s.composerAttachmentMoves },
-          [targetKey],
-        );
-        composerAttachments = retired.composerAttachments;
-        if (context.kind === "native") {
-          bySession[targetKey] = { ...(bySession[targetKey] ?? EMPTY_SESSION), rewindAttachments: true };
-        } else {
-          const activeProvider = resolveSessionProvider(sourceTab, source, s.providers[engine]);
-          const requestedModel = resolveLaunchModel(sourceTab, source, s.models[engine]) || null;
-          const before = context.kind === "summary" ? context.messages : [];
-          bySession[targetKey] = {
-            ...EMPTY_SESSION,
-            activeProvider,
-            activeModel: requestedModel,
-            requestedModel,
-            activeEffort: resolveSessionEffort(sourceTab, source),
-            continuation: context.kind === "summary" ? context.continuation : undefined,
-            rewindAttachments: true,
-            messages: before.length ? [
-              ...before, { seq: before.at(-1)!.seq + 1, role: "revert_notice", text: "", ts: null },
-            ] : [],
-          };
-        }
+        const retired = dropComposerState(s, [targetKey]);
+        const composerAttachments = { ...retired.composerAttachments };
         if (args.mode === "edit") {
           drafts[targetKey] = args.text;
           if (args.images.length) composerAttachments[targetKey] = { images: args.images, previews: {}, error: null };
         }
-        persistTabs(openTabs, replacement);
+        const before = context.kind === "summary" ? context.messages : [];
+        const next: SessionState = {
+          ...EMPTY_SESSION,
+          activeProvider: launch.provider,
+          activeModel: launch.model,
+          requestedModel: launch.model,
+          activeEffort: launch.effort,
+          rewindAttachments: true,
+          continuation: context.kind === "summary" ? context.continuation : undefined,
+          messages: before.length ? [
+            ...before, { seq: before.at(-1)!.seq + 1, role: "revert_notice", text: "", ts: null },
+          ] : [],
+        };
         const handoff = s.pendingRuntimeSwitch;
         return {
-          openTabs, active: replacement, activeEngine: replacement.engine, bySession, drafts,
-          composerAttachments, composerAttachmentMoves: retired.composerAttachmentMoves, parkedPendingChats,
-          pendingRuntimeSwitch: isPending && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
+          bySession: { ...s.bySession, [targetKey]: next }, drafts, parkedPendingChats,
+          composerAttachments, composerAttachmentMoves: retired.composerAttachmentMoves,
+          pendingRuntimeSwitch: !plan && handoff?.targetEngine === engine && handoff.workspacePath === workspacePath ? null : handoff,
         };
       });
-      restoreSelectedBot(workspacePath, replacement.sessionId, sourceBot, replacement.engine);
-      if (replacement.sessionId) {
-        try {
-          await get().selectSession(replacement.engine, replacement.sessionId, replacement.workspacePath);
-        } catch {
-          set({ actionError: i18n.t("chat.revertHistoryFailed") });
+      if (!committed) {
+        report(restored, conflicts, failure, changedMessage());
+        return null;
+      }
+      if (botLease.isCurrent() && get().openTabs.includes(replacement)) {
+        restoreSelectedBot(replacement.workspacePath, replacement.sessionId, sourceBot.read(), replacement.engine);
+      }
+      report(conflicts, failure && i18n.t("chat.revertFileRestoreFailed", { reason: failure }),
+        plan?.degraded?.length ? i18n.t("chat.forkDegraded", {
+          items: plan.degraded.map((item) => i18n.t("chat.forkDegradedItem." + item)).join("、"),
+        }) : undefined);
+      if (get().active === replacement) {
+        if (replacement.sessionId) {
+          // The original leases ended at the committed replacement. A late
+          // history response must not focus a subsequently reopened tab.
+          const installed = watchTarget(watchTab(targetKey));
+          try {
+            await get().selectSession(replacement.engine, replacement.sessionId, replacement.workspacePath);
+          } catch {
+            if (installed.isCurrent()) report(i18n.t("chat.revertHistoryFailed"));
+          }
+          if (!installed.isCurrent()) return { result, key: undefined };
+        } else {
+          emitSessionActivated(engine, null, sessionSelection(get(), engine, null, workspacePath));
         }
-      } else {
-        emitSessionActivated(engine, null, sessionSelection(get(), engine, null, workspacePath));
       }
       return { result, key: targetKey };
     } finally {
-      tab.release();
+      release(owner);
+      for (const lease of targetLeases) release(lease);
       set((s) => {
         const forkingByKey = { ...s.forkingByKey };
         delete forkingByKey[key];
@@ -429,20 +559,22 @@ export function createRevertActions({ set, get, loadHistoryPage }: { set: StoreS
     revertTurn: async (engine, sessionId, workspacePath, turnAnchor, forkAnchor) => {
       const args: PendingRevert = { engine, sessionId, workspacePath, turnAnchor, forkAnchor, mode: "revert", text: "", images: [] };
       try {
-        return (await apply(args))?.result ?? null;
+        return (await apply(args, hold(watchSource(get, args, true))))?.result ?? null;
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") return null;
-        set({ actionError: i18n.t("chat.forkFailed", { reason: errorText(error) }) });
+        report(i18n.t("chat.forkFailed", { reason: errorText(error) }));
         return null;
       }
     },
     requestRevert,
-    dismissPendingRevert: () => set({ pendingRevert: null, revertPreview: null }),
+    dismissPendingRevert,
     confirmPendingRevert: async () => {
       const { pendingRevert, revertPreview } = get();
-      if (!pendingRevert || !revertPreview || "error" in revertPreview) return;
+      if (!dialog || !dialog.ready || dialog.pending !== pendingRevert || dialog.ready !== revertPreview) return;
+      const { owner, ready, priorError } = dialog;
+      dialog = undefined;
       set({ pendingRevert: null, revertPreview: null });
-      const result = await apply(pendingRevert, revertPreview, true);
+      const result = await apply(pendingRevert, owner, ready, priorError);
       return pendingRevert.mode === "edit" ? result?.key : undefined;
     },
   };

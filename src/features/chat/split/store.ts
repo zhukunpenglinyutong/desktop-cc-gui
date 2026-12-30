@@ -4,6 +4,7 @@ import { readStoredJson, writeStored } from "@/lib/storage";
 import { useChatStore } from "../store";
 import { composerSourceChanged, historyRoute, sessionsByKey, sourceConflict } from "../store/session-utils";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
+import { tabReplacementFor } from "../store/tabs";
 import {
   findPane,
   listPanes,
@@ -280,20 +281,21 @@ export interface ReconcileResult {
   lastActiveKey: string | null;
 }
 
-/** 原位替换的草稿（包括后台格）沿用格子。关闭会缩短列表，不能把
- * 紧随其后的旧页签当成草稿转正，切引擎合并到已有草稿时也一样。 */
-function draftReplacement(
-  draft: ActiveSession,
+/** 草稿转正和编辑分支都在原位替换页签，包括后台格。
+ * 关闭、重排或切引擎合并到已有草稿不能把邻居当成新分支。 */
+function tabReplacement(
+  previous: ActiveSession,
   input: ReconcileInput,
   openTabs: ActiveSession[],
 ): ActiveSession | undefined {
   const before = input.lastOpenTabs;
   if (!before || before.length !== openTabs.length) return;
-  const index = before.findIndex(tab => keyOf(tab) === keyOf(draft));
+  const index = before.findIndex(tab => keyOf(tab) === keyOf(previous));
   const candidate = openTabs[index];
-  if (!candidate || candidate.workspacePath !== draft.workspacePath) return;
-  if (candidate.sessionId !== null && candidate.engine !== draft.engine) return;
+  if (!candidate || candidate.workspacePath !== previous.workspacePath) return;
+  if ((previous.sessionId !== null || candidate.sessionId !== null) && candidate.engine !== previous.engine) return;
   if (before.some(tab => keyOf(tab) === keyOf(candidate))) return;
+  if (previous.sessionId !== null && before.some((tab, i) => i !== index && keyOf(tab) !== keyOf(openTabs[i]))) return;
   if (!paneHolding(input.root, candidate)) return candidate;
 }
 
@@ -319,11 +321,21 @@ export function reconcileLayout(
   if (chat.active) tabs.set(activeKey, chat.active);
 
   let root: LayoutNode | null = input.root;
+  const replacement = tabReplacementFor(chat.openTabs);
+  if (replacement) {
+    const owner = listPanes(root).find((pane) => keyOf(pane.session) === replacement.sourceKey);
+    if (owner) {
+      // A parked pending tab may already have had a pane. Its old slot
+      // becomes empty so the new composer is rendered exactly once.
+      const parked = paneHolding(root, replacement.target);
+      if (parked) root = updatePaneSession(root, parked, null);
+      root = updatePaneSession(root, owner.id, replacement.target);
+    }
+  }
   for (const pane of listPanes(root)) {
     const session = pane.session;
     if (!session) continue;
-    const tab = tabs.get(keyOf(session)) ??
-      (session.sessionId === null ? draftReplacement(session, input, chat.openTabs) : undefined);
+    const tab = tabs.get(keyOf(session)) ?? tabReplacement(session, input, chat.openTabs);
     if (tab) {
       // 原生会话按引擎和 id 匹配，扫描纠正工作区路径时原格子跟随。
       if (tab !== session) root = updatePaneSession(root, pane.id, tab);

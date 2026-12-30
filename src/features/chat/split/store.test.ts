@@ -1,6 +1,9 @@
 import * as fc from "fast-check";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "../store";
+import { ipc } from "@/lib/ipc";
+import { sha256Hex } from "@/lib/sha256";
+import { EMPTY_SESSION } from "../store/stream";
 import { sessionKey, type ActiveSession } from "../store/persistence";
 import {
   installSplitSync,
@@ -84,6 +87,69 @@ describe("reconcileLayout", () => {
     );
     expect(ids(next.root)).toEqual(["a", "b"]);
     expect(next.focusedPaneId).toBe(listPanes(next.root!)[0].id);
+  });
+
+  it.each([0, 1])("replaces only native pane %i while its sibling stays selected", (index) => {
+    installSplitSync();
+    const tabs = [session("first"), session("second")];
+    const sibling = tabs[1 - index];
+    useChatStore.setState({ active: sibling, openTabs: tabs });
+    const panes = tabs.map((tab) => makePane(tab));
+    const branch = makeBranch("row", panes[0], panes[1], 0.38);
+    const focusedPaneId = panes[1 - index].id;
+    useSplitStore.setState({ root: branch, focusedPaneId });
+    const replacement = session("edited");
+    useChatStore.setState({ openTabs: tabs.map((tab, i) => i === index ? replacement : tab) });
+    const next = useSplitStore.getState();
+    expect(next.focusedPaneId).toBe(focusedPaneId);
+    expect(next.root).toMatchObject({ id: branch.id, ratio: 0.38 });
+    const after = listPanes(next.root);
+    expect(after[1 - index]).toBe(panes[1 - index]);
+    expect(after[index].id).toBe(panes[index].id);
+    expect(after[index].session).toBe(replacement);
+    expect(JSON.parse(localStorage.getItem(SPLIT_LAYOUT_KEY)!)).toEqual({ root: next.root, focusedPaneId });
+    expect(useChatStore.getState().active).toBe(sibling);
+  });
+
+  it("keeps the source pane when parking an existing pending tab shortens the strip", async () => {
+    installSplitSync();
+    const source = { engine: "omp", sessionId: "source", workspacePath: "/repo" };
+    const pending = { ...source, sessionId: null };
+    const pendingKey = sessionKey("omp", null, "/repo");
+    const sibling = session("sibling");
+    const owner = makePane(source);
+    const other = makePane(sibling);
+    useChatStore.setState({
+      openTabs: [pending, sibling, source], active: source, activeEngine: "omp",
+      drafts: { [pendingKey]: "ordinary" },
+      bySession: { "omp/source": { ...EMPTY_SESSION, messages: [
+        { seq: 1, role: "user", text: "first", ts: null },
+        { seq: 2, role: "user", text: "second", ts: null },
+      ] } },
+    });
+    useSplitStore.setState({ root: makeBranch("row", owner, other), focusedPaneId: owner.id });
+    const files = vi.spyOn(ipc, "previewTurnFiles").mockResolvedValue({
+      available: true, files: [], incomplete: false, conflicts: [], otherRunning: false,
+    });
+    try {
+      await useChatStore.getState().requestRevert({
+        ...source, mode: "edit", text: "second", images: [], forkAnchor: null,
+        turnAnchor: { userTextSha256: sha256Hex("second"), seqHint: 2, tailOccurrence: 0 },
+      });
+      expect(await useChatStore.getState().confirmPendingRevert()).toBe(pendingKey);
+      const state = useChatStore.getState();
+      expect(state.parkedPendingChats[pendingKey].draft).toBe("ordinary");
+      expect(state.openTabs).toEqual([sibling, state.active]);
+      expect(state.active).toMatchObject(pending);
+      const split = useSplitStore.getState();
+      expect(split.focusedPaneId).toBe(owner.id);
+      const panes = listPanes(split.root);
+      expect(panes[0]).toEqual({ ...owner, session: state.active });
+      expect(panes[1]).toBe(other);
+      expect(JSON.parse(localStorage.getItem(SPLIT_LAYOUT_KEY)!)).toEqual({ root: split.root, focusedPaneId: owner.id });
+    } finally {
+      files.mockRestore();
+    }
   });
 
   it("does not assign a closed draft's pane to a neighbor without the previous tabs", () => {

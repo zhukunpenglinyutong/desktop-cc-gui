@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Message } from "@/lib/ipc";
+import type { Message, SessionMeta } from "@/lib/ipc";
+import i18n from "@/lib/i18n";
 import { sha256Hex } from "@/lib/sha256";
 import {
   clearSelectedBot,
+  forgetBotSelection,
   freezeSelectedBotBlock,
   getSelectedBot,
+  refreshBotBlocks,
   selectSelectedBot,
 } from "@/features/bots/selected-bot";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
 import { NO_ATTACHMENT_MOVES, resolveAttachmentKey } from "./store/attachments";
+import { ownershipCountsForTests } from "./store/ownership";
 import { sameTab, sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
 import { REWIND_CONTEXT_ID } from "./store/rewind-context";
@@ -34,6 +38,9 @@ vi.mock("@/lib/ipc", () => ({
     })),
     restoreTurnFiles: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     loadSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
+    listPlanReviews: vi.fn(async () => []),
+    listSessions: vi.fn(async () => []),
+    listArchivedSessions: vi.fn(async () => []),
     loadRemoteSessionPage: vi.fn(async () => ({ messages: [], nextBefore: null, subagentHistory: [] })),
     getAppSettings: vi.fn(async () => ({})),
     updateAppSettings: vi.fn(async () => {}),
@@ -99,6 +106,7 @@ function resetStore() {
   for (const engine of ["omp", "codex", "claude"]) {
     clearSelectedBot(WS, null, engine);
     clearSelectedBot(WS, SRC, engine);
+    clearSelectedBot(WS, "forked-session", engine);
   }
 }
 
@@ -142,6 +150,143 @@ const twoTurnMessages = [
 ] as Message[];
 
 beforeEach(resetStore);
+
+describe("native edit ownership", () => {
+  const state = useChatStore.getState;
+  const target = "forked-session";
+  const key = sessionKey("codex", target, WS);
+  const files = ["one.txt", "two.txt", "three.txt"];
+  const attachments = { images: ["new.png"], previews: {}, error: null };
+  const bot = { id: "target-bot", name: "Target", avatar: { type: "emoji" as const, value: "T" } };
+
+  async function preview() {
+    const tab = openSource("codex", twoTurnMessages);
+    vi.mocked(ipc.previewRewindFork).mockResolvedValueOnce("original-revision");
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValueOnce({
+      available: true, files, conflicts: [], incomplete: false, otherRunning: false,
+    });
+    await state().requestRevert(editRequest("codex", twoTurnMessages, "old text", ["old.png"]));
+    expect(state().revertPreview).toMatchObject({ context: { kind: "native" } });
+    return tab;
+  }
+
+  async function startRestore() {
+    const restore = Promise.withResolvers<Awaited<ReturnType<typeof ipc.restoreTurnFiles>>>();
+    vi.mocked(ipc.restoreTurnFiles).mockReturnValueOnce(restore.promise);
+    await preview();
+    const confirmed = state().confirmPendingRevert();
+    await vi.waitFor(() => expect(ipc.restoreTurnFiles).toHaveBeenCalledOnce());
+    return { restore, confirmed };
+  }
+
+  function expectReleased() {
+    expect(state().forkingByKey).toEqual({});
+    expect(ownershipCountsForTests()).toEqual({ tabs: 0, drafts: 0 });
+  }
+
+  it.each(["success", "partial", "rejected"])("preserves the branch's new input, assistant and focus on %s", async (outcome) => {
+    const { restore, confirmed } = await startRestore();
+    await state().selectSession("codex", target, WS);
+    state().setDraft(key, "new text");
+    state().setComposerAttachments(key, attachments);
+    selectSelectedBot(WS, target, bot, "codex");
+    await state().selectSession("codex", "elsewhere", WS);
+    const before = state();
+    const seq = before.composerAttachmentMoves.seq;
+    useChatStore.setState({ actionError: "newer warning" });
+    if (outcome === "rejected") restore.reject(new Error("restore unavailable"));
+    else if (outcome === "partial") restore.resolve({ reverted: files.slice(0, 2), conflicts: [files[2]] });
+    else restore.resolve({ reverted: files, conflicts: [] });
+    expect(await confirmed).toBeUndefined();
+    expect(state().active).toBe(before.active);
+    expect(state().openTabs).toEqual(before.openTabs);
+    expect(state().drafts[key]).toBe("new text");
+    expect(state().composerAttachments[key]).toEqual(attachments);
+    expect(resolveAttachmentKey(state().composerAttachmentMoves, key, seq)).toBe(key);
+    expect(getSelectedBot(WS, target, "codex")?.id).toBe(bot.id);
+    expect(state().actionError).toContain("newer warning");
+    expect(state().actionError).toContain(i18n.t("chat.revertTargetChanged"));
+    if (outcome === "rejected") {
+      expect(state().actionError).toContain("restore unavailable");
+      expect(state().actionError).not.toContain(i18n.t("chat.revertAlreadyRestored", { count: 3 }));
+    } else {
+      expect(state().actionError).toContain(i18n.t("chat.revertAlreadyRestored", { count: outcome === "partial" ? 2 : 3 }));
+      if (outcome === "partial") expect(state().actionError).toContain(i18n.t("chat.revertFileConflicts", { count: 1 }));
+    }
+    expectReleased();
+  });
+
+  it.each(["undo", "image", "assistant", "reopen", "upload", "busy"])("detects an independent %s while restoring", async (change) => {
+    const { restore, confirmed } = await startRestore();
+    if (change === "undo") {
+      state().setDraft(key, "typed");
+      state().setDraft(key, "");
+    } else if (change === "image") state().setComposerAttachments(key, attachments);
+    else if (change === "assistant") selectSelectedBot(WS, target, bot, "codex");
+    else if (change === "busy") useChatStore.setState({ streamingByKey: { [key]: true } });
+    else {
+      await state().selectSession("codex", target, WS);
+      if (change === "reopen") {
+        state().closeTab("codex", target, WS);
+        await state().selectSession("codex", target, WS);
+      }
+    }
+    const before = state();
+    const seq = before.composerAttachmentMoves.seq;
+    restore.resolve({ reverted: files, conflicts: [] });
+    expect(await confirmed).toBeUndefined();
+    expect(state().active).toBe(before.active);
+    expect(state().drafts).toEqual(before.drafts);
+    expect(state().composerAttachments).toEqual(before.composerAttachments);
+    if (change === "upload") {
+      const landing = resolveAttachmentKey(state().composerAttachmentMoves, key, seq);
+      expect(landing).toBe(key);
+      state().setComposerAttachments(landing!, attachments);
+      expect(state().composerAttachments[key].images).toEqual(["new.png"]);
+    }
+    expect(state().actionError).toContain(i18n.t("chat.revertTargetChanged"));
+    expectReleased();
+  });
+
+  it.each(["open", "draft", "queue"])("does not start restoration if the fork already has its own %s", async (existing) => {
+    await preview();
+    if (existing === "open") await state().selectSession("codex", target, WS);
+    if (existing === "draft") state().setDraft(key, "existing draft");
+    if (existing === "queue") state().queueMessage("queued", [], undefined, { engine: "codex", sessionId: target, workspacePath: WS });
+    const before = state();
+    expect(await state().confirmPendingRevert()).toBeUndefined();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+    expect(state().openTabs).toEqual(before.openTabs);
+    expect(state().drafts).toEqual(before.drafts);
+    expect(state().bySession[key]).toEqual(before.bySession[key]);
+    expectReleased();
+  });
+
+  it("fills an untouched destination exactly once", async () => {
+    const { restore, confirmed } = await startRestore();
+    restore.resolve({ reverted: files, conflicts: [] });
+    expect(await confirmed).toBe(key);
+    expect(state().drafts[key]).toBe("old text");
+    expect(state().composerAttachments[key].images).toEqual(["old.png"]);
+    expect(state().active?.sessionId).toBe(target);
+    expect(state().actionError).toBeNull();
+    expectReleased();
+  });
+
+  it("retires the preview when a catalog scan archives its source, even if it reopens", async () => {
+    const tab = await preview();
+    vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([tab as SessionMeta]);
+    await state().refreshSessions();
+    expect(state().pendingRevert).toBeNull();
+    expect(state().revertPreview).toBeNull();
+    expectReleased();
+    await state().refreshSessions();
+    openSource("codex", twoTurnMessages);
+    await state().confirmPendingRevert();
+    expect(ipc.forkSession).not.toHaveBeenCalled();
+    expect(ipc.restoreTurnFiles).not.toHaveBeenCalled();
+  });
+});
 
 describe("r4 draft and anchor regressions", () => {
   it.each(["bot", "continuation", "rewind marker", "attachment"] as const)(
@@ -378,8 +523,35 @@ describe("r4 draft and anchor regressions", () => {
     selectSelectedBot(WS, null, { id: "latest", name: "Latest", avatar: { type: "emoji", value: "A" } }, "omp");
     wait.resolve({ reverted: ["note"], conflicts: [] });
     await applying;
-    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.id).toBe("latest");
+    expect(useChatStore.getState().parkedPendingChats[key]?.selectedBot?.read()?.id).toBe("latest");
     expect(getSelectedBot(WS, null, "omp")).toBeNull();
+  });
+
+  it.each(["delete", "refresh"])("keeps parked text and images but invalidates frozen instructions on %s", async (change) => {
+    const state = useChatStore.getState;
+    const key = sessionKey("omp", null, WS);
+    state().startNewChat(WS, "omp");
+    state().setDraft(key, "ordinary text");
+    state().setComposerAttachments(key, { images: ["ordinary.png"], previews: {}, error: null });
+    selectSelectedBot(WS, null, { id: "ordinary", name: "Ordinary", avatar: { type: "emoji", value: "O" } }, "omp");
+    freezeSelectedBotBlock(WS, null, "frozen test instructions", "omp");
+    openSource("omp", twoTurnMessages);
+    await state().requestRevert(editRequest("omp", twoTurnMessages));
+    await state().confirmPendingRevert();
+    expect(state().parkedPendingChats[key].selectedBot?.read()?.block).toBe("frozen test instructions");
+    if (change === "delete") forgetBotSelection("ordinary");
+    else refreshBotBlocks("ordinary");
+    state().closeTab("omp", null, WS);
+    state().startNewChat(WS, "omp");
+    expect(state().drafts[key]).toBe("ordinary text");
+    expect(state().composerAttachments[key].images).toEqual(["ordinary.png"]);
+    const restored = getSelectedBot(WS, null, "omp");
+    if (change === "delete") expect(restored).toBeNull();
+    expect(restored?.block).toBeUndefined();
+    await state().send(state().drafts[key], state().composerAttachments[key].images);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    expect(vi.mocked(ipc.sendMessage).mock.calls[0][0]).toMatchObject({ prompt: "ordinary text", imagePaths: ["ordinary.png"] });
+    expect(JSON.stringify(vi.mocked(ipc.sendMessage).mock.calls)).not.toContain("frozen test instructions");
   });
 
   it("keeps a queue that arrived while the summary was waiting on file restoration", async () => {

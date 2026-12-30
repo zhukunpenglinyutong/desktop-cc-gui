@@ -23,6 +23,8 @@ use unicode_normalization::UnicodeNormalization;
 const FILE_LIMIT: usize = 1024 * 1024;
 const TURN_LIMIT: usize = 4 * 1024 * 1024;
 const PATH_LIMIT: usize = 64;
+// Bound even rejected observations. Overflow loses coverage, never a conflict.
+const EVIDENCE_LIMIT: usize = 4 * PATH_LIMIT;
 
 type ActiveTurn = Arc<Mutex<Turn>>;
 static RUNS: LazyLock<Mutex<HashMap<String, ActiveTurn>>> = LazyLock::new(Mutex::default);
@@ -46,6 +48,14 @@ struct Stamp {
     // manifests without identity cannot prove that a name still belongs to us.
     #[serde(default)]
     identity: Option<(u64, u64)>,
+    #[serde(default)]
+    security: Option<Security>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Security {
+    owner: String,
+    policy: String,
 }
 
 struct FileState {
@@ -55,6 +65,7 @@ struct FileState {
 
 #[derive(Debug)]
 struct SavedFile {
+    before_security: Option<Security>,
     before: Option<(Vec<u8>, u32)>,
     after: Option<Stamp>,
 }
@@ -77,10 +88,12 @@ struct Turn {
     tool_call_ids: HashSet<String>,
     started_at_ms: i64,
     completed_before_start: Option<i64>,
+    evidence_id: Option<String>,
     prompt_hash: String,
     pending: HashMap<String, Vec<Candidate>>,
     files: BTreeMap<String, SavedFile>,
     touched_paths: HashSet<String>,
+    targets: BTreeMap<String, PhysicalTarget>,
     path_evidence_complete: bool,
     skipped: HashSet<String>,
     incomplete: bool,
@@ -108,10 +121,12 @@ impl Turn {
             tool_call_ids: HashSet::new(),
             started_at_ms: persistence::now(),
             completed_before_start: persistence::completed_revision(db),
+            evidence_id: None,
             prompt_hash: text_sha256_hex(prompt),
             pending: HashMap::new(),
             files: BTreeMap::new(),
             touched_paths: HashSet::new(),
+            targets: BTreeMap::new(),
             path_evidence_complete: true,
             skipped: HashSet::new(),
             incomplete: false,
@@ -134,30 +149,81 @@ impl Turn {
         }
     }
 
+    // A crash or failed clock write must not turn an observed mutation
+    // into an apparently uninterrupted sequence of completed snapshots.
+    fn begin_evidence(&mut self) {
+        if self.evidence_id.is_none() {
+            let id = uuid::Uuid::new_v4().to_string();
+            if let Err(error) = persistence::begin(&self.db, &id) {
+                self.path_evidence_complete = false;
+                self.incomplete = true;
+                eprintln!("[snapshot] could not record pending changes: {error}");
+            } else {
+                self.evidence_id = Some(id);
+            }
+        }
+    }
+
     // Evidence is independent of the budget for reversible before-images.
     // Even a rejected write can invalidate another turn's absent after-image.
     fn note_touch(&mut self, raw: &str) -> Option<String> {
+        self.begin_evidence();
         let path = self
             .root()
             .and_then(|root| relative_path(&self.workspace, root, raw));
-        if let Some(path) = &path {
-            self.touched_paths.insert(path.clone());
-        } else {
+        let Some(path) = path else {
             self.mark_path_evidence_incomplete();
+            return None;
+        };
+        if self.touched_paths.len() >= EVIDENCE_LIMIT && !self.touched_paths.contains(&path) {
+            self.mark_path_evidence_incomplete();
+            return None;
         }
-        path
+        self.touched_paths.insert(path.clone());
+        let Some(target) = self
+            .root()
+            .and_then(|root| PhysicalTarget::observe(root, &path))
+        else {
+            self.mark_path_evidence_incomplete();
+            self.skip(path);
+            return None;
+        };
+        if let Some(previous) = self.targets.get(&path) {
+            if previous.parent != target.parent {
+                self.mark_path_evidence_incomplete();
+                self.skip(path);
+                return None;
+            }
+        } else {
+            self.targets.insert(path.clone(), target);
+        }
+        Some(path)
     }
 
     fn mark_path_evidence_incomplete(&mut self) {
+        self.begin_evidence();
         self.path_evidence_complete = false;
         self.incomplete = true;
     }
 
     fn skip(&mut self, path: String) {
         self.touched_paths.insert(path.clone());
-        self.files.retain(|existing, _| !same_path(existing, &path));
+        let rejected = self.targets.get(&path);
+        self.files.retain(|existing, _| {
+            existing != &path
+                && !rejected
+                    .zip(self.targets.get(existing))
+                    .is_some_and(|(a, b)| a.overlaps(b))
+        });
         self.skipped.insert(path);
         self.incomplete = true;
+    }
+
+    fn alias(&self, left: &str, right: &str) -> bool {
+        self.targets
+            .get(left)
+            .zip(self.targets.get(right))
+            .is_none_or(|(a, b)| a.overlaps(b))
     }
 
     fn observing_bytes(&self) -> usize {
@@ -239,7 +305,7 @@ impl Turn {
                         .and_then(|root| same_file(root, skipped, &path))
                     {
                         Some(same) => same,
-                        None => path_alias(skipped, &path),
+                        None => self.alias(skipped, &path),
                     }
             });
             if skipped_alias {
@@ -282,7 +348,7 @@ impl Turn {
                 {
                     Some(true) => same_entries.push(existing),
                     Some(false) => {}
-                    None if path_alias(&existing, &path) => {
+                    None if self.alias(&existing, &path) => {
                         unresolved_aliases.push(existing);
                     }
                     None => {}
@@ -312,6 +378,7 @@ impl Turn {
                 self.files.insert(
                     path,
                     SavedFile {
+                        before_security: before.as_ref().and_then(|f| f.stamp.security.clone()),
                         before: before.map(|file| (file.bytes, file.stamp.mode)),
                         after,
                     },
@@ -355,17 +422,6 @@ fn same_file<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
     }
 }
 
-fn path_alias<P: AsRef<std::path::Path>, Q: AsRef<std::path::Path>>(
-    left: P,
-    right: Q,
-) -> bool {
-    let left: &std::path::Path = left.as_ref();
-    let right: &std::path::Path = right.as_ref();
-    let left = left.to_string_lossy();
-    let right = right.to_string_lossy();
-    same_path(&left, &right)
-}
-
 pub(super) fn start(
     db: &Arc<Db>,
     run_id: &str,
@@ -375,8 +431,10 @@ pub(super) fn start(
     prompt: &str,
     live_turn_id: &str,
 ) {
+    let _restore = RESTORE.lock();
     let turn = Turn::new(db, engine, workspace, session_id, prompt, live_turn_id);
-    RUNS.lock().insert(run_id.into(), Arc::new(Mutex::new(turn)));
+    RUNS.lock()
+        .insert(run_id.into(), Arc::new(Mutex::new(turn)));
 }
 
 pub(super) fn identify(run_id: &str, session_id: &str) {
@@ -427,6 +485,7 @@ pub(crate) fn prune_at_start(db: &Arc<Db>) {
 }
 
 pub(super) fn discard(run_id: &str) {
+    let _restore = RESTORE.lock();
     RUNS.lock().remove(run_id);
 }
 
@@ -442,7 +501,14 @@ fn persist(turn: &mut Turn) {
     for path in pending {
         turn.skip(path);
     }
-    if let Err(error) = persistence::save(turn, &session_id, &crate::paths::app_home()) {
+    #[cfg(not(test))]
+    let home = crate::paths::app_home();
+    #[cfg(test)]
+    let home = PathBuf::from(turn.db.read().path().expect("test snapshot database"))
+        .parent()
+        .unwrap()
+        .to_owned();
+    if let Err(error) = persistence::save(turn, &session_id, &home) {
         eprintln!("[snapshot] could not save turn changes: {error}");
     }
 }
@@ -454,8 +520,11 @@ pub(super) fn observe(run_id: &str, event: &super::EngineEvent) {
         return;
     }
     let _restore = RESTORE.lock();
-    if let Some(turn) = active_turn(run_id) {
-        tools::observe(&mut turn.lock(), event);
+    if let Some(active) = active_turn(run_id) {
+        let mut turn = active.lock();
+        if !turn.settled {
+            tools::observe(&mut turn, event);
+        }
     }
 }
 
@@ -597,21 +666,292 @@ fn single_link_id(file: &File) -> io::Result<(u64, u64)> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::Storage::FileSystem::{
-            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: file owns the handle throughout the call and info is writable.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-            .map_err(io::Error::other)?;
-        if info.nNumberOfLinks == 1 {
-            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-            return Ok((u64::from(info.dwVolumeSerialNumber), index));
+        let (identity, links) = windows_identity(file)?;
+        if links == 1 {
+            return Ok(identity);
         }
     }
     Err(io::Error::other("snapshot requires a single-link file"))
+}
+
+fn unsafe_policy() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "unsupported snapshot security metadata",
+    )
+}
+
+#[cfg(unix)]
+fn current_owner() -> io::Result<String> {
+    // SAFETY: these calls return the effective credentials of this process.
+    Ok(unsafe { format!("{}:{}", libc::geteuid(), libc::getegid()) })
+}
+
+#[cfg(unix)]
+fn security(file: &File) -> io::Result<Security> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    let meta = file.metadata()?;
+    let owner = format!("{}:{}", meta.uid(), meta.gid());
+    if owner != current_owner()? || permission_mode(&meta) & !0o777 != 0 {
+        return Err(unsafe_policy());
+    }
+    // Mode bits alone cannot bound access with named grants/denials. In
+    // particular a group mode may be an ACL mask. Reject unknown ACLs on
+    // both the observed inode and the empty staging inode, before any write.
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: read the size only, from a live descriptor and static name.
+        let size = unsafe {
+            libc::fgetxattr(
+                file.as_raw_fd(),
+                c"system.posix_acl_access".as_ptr(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if size >= 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA) {
+            return Err(unsafe_policy());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn acl_get_fd(fd: libc::c_int) -> *mut libc::c_void;
+            fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        }
+        // SAFETY: Darwin returns an owned ACL, or ENOENT for no extended ACL.
+        let acl = unsafe { acl_get_fd(file.as_raw_fd()) };
+        if !acl.is_null() {
+            unsafe {
+                acl_free(acl);
+            }
+            return Err(unsafe_policy());
+        }
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+            return Err(unsafe_policy());
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return Err(unsafe_policy());
+    Ok(Security {
+        owner,
+        policy: "unix-mode".into(),
+    })
+}
+
+#[cfg(windows)]
+mod native_security {
+    use super::*;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::{
+        core::BOOL,
+        Win32::{
+            Foundation::HANDLE,
+            Security::*,
+            Storage::FileSystem::FILE_ALL_ACCESS,
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        },
+    };
+
+    fn with_user<T>(use_sid: impl FnOnce(PSID, HANDLE) -> io::Result<T>) -> io::Result<T> {
+        // SAFETY: the process token and aligned TOKEN_USER buffer outlive
+        // the closure. No token or SID is persisted. Only a digest is stored.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut token,
+            )
+            .map_err(io::Error::other)?;
+            let token = OwnedHandle::from_raw_handle(token.0);
+            let mut data = [0usize; 32];
+            let mut size = 0;
+            let handle = HANDLE(token.as_raw_handle());
+            GetTokenInformation(
+                handle,
+                TokenUser,
+                Some(data.as_mut_ptr().cast()),
+                std::mem::size_of_val(&data) as u32,
+                &mut size,
+            )
+            .map_err(io::Error::other)?;
+            use_sid((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid, handle)
+        }
+    }
+
+    fn owner_key(user: PSID) -> String {
+        // SAFETY: with_user supplies a valid SID inside its live token buffer.
+        unsafe {
+            hash(std::slice::from_raw_parts(
+                user.0.cast::<u8>(),
+                GetLengthSid(user) as usize,
+            ))
+        }
+    }
+
+    pub(super) fn current_owner() -> io::Result<String> {
+        with_user(|user, _| Ok(owner_key(user)))
+    }
+
+    pub(super) fn security(file: &File) -> io::Result<Security> {
+        inspect(file, false)
+    }
+
+    fn inspect(file: &File, private: bool) -> io::Result<Security> {
+        // Only replace a file owned by the editing user who already has
+        // effective full access. The stage grants that user alone full access;
+        // an owner match by itself would not account for an explicit deny.
+        with_user(|user, token| unsafe {
+            let handle = HANDLE(file.as_raw_handle());
+            let flags = (OWNER_SECURITY_INFORMATION
+                | GROUP_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION)
+                .0;
+            let mut size = 0;
+            let _ = GetKernelObjectSecurity(handle, flags, None, 0, &mut size);
+            if size == 0 || size > 128 * 1024 {
+                return Err(unsafe_policy());
+            }
+            let mut data = vec![0u32; (size as usize).div_ceil(4)];
+            let descriptor = PSECURITY_DESCRIPTOR(data.as_mut_ptr().cast());
+            GetKernelObjectSecurity(handle, flags, Some(descriptor), size, &mut size)
+                .map_err(io::Error::other)?;
+            let mut owner = PSID::default();
+            GetSecurityDescriptorOwner(descriptor, &mut owner, &mut BOOL::default())
+                .map_err(io::Error::other)?;
+            EqualSid(owner, user).map_err(|_| unsafe_policy())?;
+            if private {
+                // A filesystem can accept a descriptor at creation without
+                // enforcing it. Check the actual DACL before writing bytes.
+                let mut control = Default::default();
+                GetSecurityDescriptorControl(descriptor, &mut control, &mut 0)
+                    .map_err(io::Error::other)?;
+                let mut present = BOOL::default();
+                let mut acl = std::ptr::null_mut();
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut BOOL::default())
+                    .map_err(io::Error::other)?;
+                if control & SE_DACL_PROTECTED.0 == 0
+                    || !present.as_bool()
+                    || acl.is_null()
+                    || (*acl).AceCount != 1
+                {
+                    return Err(unsafe_policy());
+                }
+                let mut entry = std::ptr::null_mut();
+                GetAce(acl, 0, &mut entry).map_err(io::Error::other)?;
+                // ACCESS_ALLOWED_ACE_TYPE is zero. No inheritance flags or
+                // other principals are permitted on a staging file.
+                let header = &*entry.cast::<ACE_HEADER>();
+                if header.AceType != 0 || header.AceFlags != 0 {
+                    return Err(unsafe_policy());
+                }
+                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+                EqualSid(PSID(std::ptr::addr_of_mut!((*ace).SidStart).cast()), user)
+                    .map_err(|_| unsafe_policy())?;
+            }
+            let mut client = HANDLE::default();
+            DuplicateToken(token, SecurityImpersonation, &mut client).map_err(io::Error::other)?;
+            let client = OwnedHandle::from_raw_handle(client.0);
+            let mut privileges = [0u64; 64];
+            let mut length = std::mem::size_of_val(&privileges) as u32;
+            let mut granted = 0;
+            let mut allowed = BOOL::default();
+            AccessCheck(
+                descriptor,
+                HANDLE(client.as_raw_handle()),
+                FILE_ALL_ACCESS.0,
+                &GENERIC_MAPPING::default(),
+                Some(privileges.as_mut_ptr().cast()),
+                &mut length,
+                &mut granted,
+                &mut allowed,
+            )
+            .map_err(io::Error::other)?;
+            if !allowed.as_bool() || granted != FILE_ALL_ACCESS.0 {
+                return Err(unsafe_policy());
+            }
+            let policy = hash(std::slice::from_raw_parts(
+                data.as_ptr().cast::<u8>(),
+                size as usize,
+            ));
+            Ok(Security {
+                owner: owner_key(user),
+                policy,
+            })
+        })
+    }
+
+    pub(super) fn private_file(path: &Path) -> io::Result<File> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            core::PCWSTR,
+            Win32::Storage::FileSystem::{
+                CreateFileW, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+            },
+        };
+        // Install a protected, single-user DACL at creation. An inherited
+        // grant would allow another reader to open the file before lockdown.
+        with_user(|user, _| unsafe {
+            let mut storage = [0u32; 32];
+            let acl = storage.as_mut_ptr().cast::<ACL>();
+            InitializeAcl(acl, std::mem::size_of_val(&storage) as u32, ACL_REVISION)
+                .and_then(|()| AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS.0, user))
+                .map_err(io::Error::other)?;
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let sd = PSECURITY_DESCRIPTOR(std::ptr::addr_of_mut!(descriptor).cast());
+            InitializeSecurityDescriptor(sd, 1).map_err(io::Error::other)?;
+            SetSecurityDescriptorOwner(sd, Some(user), false).map_err(io::Error::other)?;
+            SetSecurityDescriptorDacl(sd, true, Some(acl), false).map_err(io::Error::other)?;
+            SetSecurityDescriptorControl(sd, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                .map_err(io::Error::other)?;
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            let wide = path
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>();
+            let file = CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_ALL_ACCESS.0,
+                FILE_SHARE_DELETE,
+                Some(&attributes),
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            .map_err(io::Error::other)?;
+            let file = File::from_raw_handle(file.0);
+            if let Err(error) = inspect(&file, true) {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(error);
+            }
+            Ok(file)
+        })
+    }
+}
+#[cfg(windows)]
+use native_security::{current_owner, private_file, security};
+
+#[cfg(unix)]
+fn private_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(error) = security(&file) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(file)
 }
 
 fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
@@ -625,6 +965,7 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let identity = single_link_id(&file)?;
+    let policy = security(&file)?;
     let mut bytes = Vec::new();
     (&file)
         .take((FILE_LIMIT + 1) as u64)
@@ -637,6 +978,7 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
         || permission_mode(&after) != permission_mode(&meta)
         || reparse_point(&after)
         || single_link_id(&File::open(&path)?)? != identity
+        || security(&file)? != policy
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -646,6 +988,7 @@ fn read_file(root: &Path, relative: &str) -> io::Result<Option<FileState>> {
             modified: meta.modified()?,
             mode: permission_mode(&meta),
             identity: Some(identity),
+            security: Some(policy),
         },
         bytes,
     }))
@@ -661,25 +1004,127 @@ fn stamp_matches(root: &Path, path: &str, expected: Option<&Stamp>) -> bool {
     read_file(root, path).is_ok_and(|file| file.as_ref().map(|file| &file.stamp) == expected)
 }
 
-fn same_path(left: &str, right: &str) -> bool {
-    if cfg!(windows) || cfg!(target_os = "macos") {
-        left.nfd().flat_map(char::to_lowercase).eq(right.nfd().flat_map(char::to_lowercase))
-    } else {
-        left == right
+#[cfg(windows)]
+fn windows_identity(file: &File) -> io::Result<((u64, u64), u32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle and output buffer live throughout the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(io::Error::other)?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((
+        (u64::from(info.dwVolumeSerialNumber), index),
+        info.nNumberOfLinks,
+    ))
+}
+
+// This key is for exclusion only. Never pass its resolved spelling to target()
+// or restore_file: a directory symlink can identify a competing write but
+// cannot grant permission to follow it during restore.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PhysicalTarget {
+    parent: (u64, u64),
+    leaf: String,
+    sensitive: bool,
+}
+
+impl PhysicalTarget {
+    fn observe(root: &Path, relative: &str) -> Option<Self> {
+        let path = root.join(relative);
+        let parent = path.parent()?;
+        let leaf = path.file_name()?.to_str()?.to_owned();
+        #[cfg(windows)]
+        let id = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+            let dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+                .open(parent)
+                .ok()?;
+            windows_identity(&dir).ok()?.0
+        };
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(parent).ok()?;
+            if !meta.is_dir() {
+                return None;
+            }
+            (meta.dev() as u64, meta.ino())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let id = None?;
+        // Probe an existing entry without creating anything. An absent leaf,
+        // failed lookup or ambiguous case policy must never prove inequality.
+        let sensitive = case_sensitive(parent, &leaf);
+        Some(Self {
+            parent: id,
+            leaf,
+            sensitive,
+        })
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.parent == other.parent
+            && (self.leaf == other.leaf
+                || (!(self.sensitive && other.sensitive)
+                    && folded(&self.leaf) == folded(&other.leaf)))
+    }
+
+    fn still_at(&self, root: &Path, path: &str) -> bool {
+        Self::observe(root, path)
+            .is_some_and(|now| now.parent == self.parent && now.leaf == self.leaf)
     }
 }
 
-fn other_writes(root: &Path, path: &str) -> bool {
+fn folded(name: &str) -> String {
+    // Full mappings expand e.g. ß and ligatures. Uppercasing after lowering
+    // also unifies final sigma with medial sigma. Normalize on both sides.
+    name.nfd()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .nfd()
+        .collect()
+}
+
+fn case_sensitive(parent: &Path, leaf: &str) -> bool {
+    if fs::symlink_metadata(parent.join(leaf)).is_err() {
+        return false;
+    }
+    // Unicode case mappings differ between filesystems. Only use an
+    // unambiguous ASCII case pair to establish sensitivity.
+    for (i, c) in leaf.char_indices() {
+        if !c.is_ascii_alphabetic() {
+            continue;
+        }
+        let opposite = if c.is_uppercase() {
+            c.to_ascii_lowercase()
+        } else {
+            c.to_ascii_uppercase()
+        };
+        let mut variant = leaf.to_string();
+        variant.replace_range(i..i + 1, &opposite.to_string());
+        return fs::symlink_metadata(parent.join(variant))
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound);
+    }
+    false
+}
+
+fn other_writes(db: &Db, target: &PhysicalTarget) -> bool {
     active_turns().into_iter().any(|active| {
         let turn = active.lock();
-        // A settled turn may still be waiting for its session id. Keep
-        // protecting its writes until it is replaced by a durable record.
-        (!turn.path_evidence_complete
-            || turn
-                .touched_paths
-                .iter()
-                .any(|candidate| same_path(candidate, path)))
-            && turn.is_in_workspace(root)
+        // A settled turn can still be waiting for its native identity.
+        turn.targets.values().any(|other| target.overlaps(other))
+            || (!turn.path_evidence_complete && {
+                let path = db.read().path().map(str::to_owned);
+                path.is_none() || path.as_deref() == turn.db.read().path()
+            })
     })
 }
 
@@ -836,12 +1281,19 @@ fn preview(
         ..UndoPreview::default()
     };
     for (path, file) in saved.files {
-        if stamp_matches(root, &path, file.after.as_ref()) && !other_writes(root, &path) {
+        let physical = &saved.targets[&path];
+        if file.security_supported()
+            && physical.still_at(root, &path)
+            && !other_writes(db, physical)
+            && stamp_matches(root, &path, file.after.as_ref())
+        {
             result.files.push(path);
         } else {
             result.conflicts.push(path);
         }
     }
+    result.conflicts.sort();
+    result.conflicts.dedup();
     Ok(result)
 }
 
@@ -852,6 +1304,7 @@ fn restore_file(
     after: Option<&Stamp>,
 ) -> io::Result<()> {
     let path = target(root, relative)?;
+    let location = PhysicalTarget::observe(root, relative).ok_or_else(unsafe_policy)?;
     let Some((bytes, mode)) = before else {
         return if after.is_some() && stamp_matches(root, relative, after) {
             fs::remove_file(path)
@@ -861,29 +1314,24 @@ fn restore_file(
     };
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let temporary = parent.join(format!(".ccgui-undo-{}", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temporary)?;
+    let mut file = private_file(&temporary)?;
     let result = (|| {
-        file.write_all(&bytes)?;
-        if after.is_some() {
-            // Replacing the inode must carry forward its owner and native ACL.
-            // This helper also avoids chmod after ACL installation on macOS.
-            let source = File::open(&path)?;
-            single_link_id(&source)?;
-            crate::history::edit::preserve_source_permissions(&source, &file)
-                .map_err(|_| io::Error::other("could not preserve file security metadata"))?;
+        let staged = single_link_id(&file)?;
+        let staging_security = security(&file)?;
+        #[cfg(unix)]
+        if mode & !0o777 != 0 || after.is_some_and(|stamp| stamp.mode & !0o777 != 0) {
+            return Err(unsafe_policy());
         }
+        file.write_all(&bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if after.is_none() {
-                file.set_permissions(fs::Permissions::from_mode(mode & 0o7777))?;
+            // Both ACL-free files belong to the same effective uid/gid.
+            // Intersection cannot relax either the old or the current mode.
+            let allowed = mode & after.map_or(0o777, |stamp| stamp.mode);
+            file.set_permissions(fs::Permissions::from_mode(allowed))?;
+            if permission_mode(&file.metadata()?) != allowed {
+                return Err(unsafe_policy());
             }
         }
         #[cfg(not(unix))]
@@ -892,8 +1340,12 @@ fn restore_file(
             permissions.set_readonly(mode != 0);
             file.set_permissions(permissions)?;
         }
-        single_link_id(&file)?;
-        if !stamp_matches(root, relative, after) {
+        file.sync_all()?;
+        if security(&file)? != staging_security
+            || single_link_id(&file)? != staged
+            || !location.still_at(root, relative)
+            || !stamp_matches(root, relative, after)
+        {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         if after.is_some() {
@@ -951,16 +1403,26 @@ fn restore(
         });
     };
     let mut report = UndoReport::default();
-    let mut files = saved.files;
+    let mut saved = saved;
+    let mut files = std::mem::take(&mut saved.files);
     for path in approved.iter().take(PATH_LIMIT) {
         let outcome = files
             .remove(path)
             .ok_or_else(|| "snapshot path missing".to_string())
             .and_then(|file| {
-                if other_writes(root, path) || !stamp_matches(root, path, file.after.as_ref()) {
+                let physical = &saved.targets[path];
+                if !file.security_supported()
+                    || !physical.still_at(root, path)
+                    || other_writes(db, physical)
+                    || !stamp_matches(root, path, file.after.as_ref())
+                {
                     return Err("file changed".into());
                 }
                 let before = persistence::read_blob(home, &saved.blob_id, file.before)?;
+                persistence::reserve(db, &saved, path)?;
+                if !physical.still_at(root, path) {
+                    return Err("parent changed".into());
+                }
                 restore_file(root, path, before, file.after.as_ref())
                     .map_err(|error| error.to_string())
             });

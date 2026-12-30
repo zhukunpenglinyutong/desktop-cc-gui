@@ -119,12 +119,72 @@ describe("selected-bot store", () => {
     store.selectSelectedBot("/ws", null, { id: "draft", name: "Draft", avatar: { type: "emoji", value: "📝" } });
     store.freezeSelectedBotBlock("/ws", null, "frozen draft instructions");
     const saved = store.getSelectedBot("/ws", null);
+    const parked = store.parkSelectedBot(saved);
     store.restoreSelectedBot("/ws", null, null);
     expect(store.getSelectedBot("/ws", null)).toBeNull();
-    store.restoreSelectedBot("/ws", null, saved);
+    expect(parked.read()).toBe(saved);
+    store.restoreSelectedBot("/ws", null, parked.read());
     expect(store.getSelectedBot("/ws", null)).toEqual(saved);
     const restored = await freshStore();
     expect(restored.getSelectedBot("/ws", null)).toEqual(saved);
+  });
+
+  describe("parked assistant validity", () => {
+    const pick = { id: "draft", name: "Draft", avatar: { type: "emoji", value: "📝" } } as const;
+
+    function park(store: Store, block = "original instructions") {
+      store.selectSelectedBot("/ws", null, pick, "omp");
+      store.freezeSelectedBotBlock("/ws", null, block, "omp");
+      const parked = store.parkSelectedBot(store.getSelectedBot("/ws", null, "omp"));
+      store.clearSelectedBot("/ws", null, "omp");
+      return parked;
+    }
+
+    it("forgets a deleted assistant even when no live slot still contains it", async () => {
+      const store = await freshStore();
+      const parked = park(store);
+      store.forgetBotSelection(pick.id);
+      expect(parked.read()).toBeNull();
+    });
+
+    it("never revives a deleted pick when a new assistant reuses its id", async () => {
+      const store = await freshStore();
+      const original = park(store);
+      store.forgetBotSelection(pick.id);
+      const recreated = park(store, "replacement instructions");
+      expect(original.read()).toBeNull();
+      expect(recreated.read()?.block).toBe("replacement instructions");
+    });
+
+    it("refreshes all parked copies without invalidating a later freeze", async () => {
+      const store = await freshStore();
+      const first = park(store);
+      const second = park(store, "second instructions");
+      expect(store.refreshBotBlocks(pick.id)).toBe(0);
+      const fresh = park(store, "new instructions");
+      for (const parked of [first, second]) {
+        expect(parked.read()?.id).toBe(pick.id);
+        expect(parked.read()?.block).toBeUndefined();
+        expect(parked.read()?.assembledAt).toBeUndefined();
+      }
+      expect(fresh.read()?.block).toBe("new instructions");
+      store.forgetBotSelection(pick.id);
+      expect(first.read()).toBeNull();
+      expect(fresh.read()).toBeNull();
+    });
+
+    it("keeps empty and unrelated picks independent of changes in the shared slot", async () => {
+      const store = await freshStore();
+      const empty = store.parkSelectedBot(null);
+      const parked = park(store);
+      const other = { ...pick, id: "edit" };
+      store.selectSelectedBot("/ws", null, other, "omp");
+      store.freezeSelectedBotBlock("/ws", null, "edit instructions", "omp");
+      expect(store.refreshBotBlocks(other.id)).toBe(1);
+      store.forgetBotSelection(other.id);
+      expect(empty.read()).toBeNull();
+      expect(parked.read()?.block).toBe("original instructions");
+    });
   });
 
   it("versions selection changes independently of prompt freezes and other threads", async () => {

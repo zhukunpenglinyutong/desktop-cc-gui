@@ -1,22 +1,21 @@
+import { engineDeps, resetStore } from "./chat-store-test-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ipc } from "@/lib/ipc";
+import { sha256Hex } from "@/lib/sha256";
 import {
-  clearSelectedBot, forgetBotSelection, freezeSelectedBotBlock, migrateSelectedBot,
+  clearSelectedBot, forgetBotSelection, freezeSelectedBotBlock, getSelectedBot, migrateSelectedBot, refreshBotBlocks,
   refreshSelectedBotBlock, restoreSelectedBot, selectSelectedBot, selectionLeaseCountForTests,
   watchSelectedBot,
 } from "@/features/bots/selected-bot";
 import { useChatStore } from "./store";
 import { dropComposerState, NO_ATTACHMENT_MOVES } from "./store/attachments";
+import { handleEngineEvents } from "./store/engine-events";
 import {
   invalidateDraft, invalidateTab, ownershipCountsForTests, watchDraft, watchTab,
   type OwnershipLease,
 } from "./store/ownership";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION } from "./store/stream";
-
-vi.mock("@/lib/ipc", () => ({ ipc: {} }));
-vi.mock("@/lib/events", () => ({
-  listenEngineEvents: vi.fn(), listenSessionsChanged: vi.fn(), listenComputerUseEscape: vi.fn(),
-}));
 
 const root = "/ws/ownership";
 const source = { engine: "claude", sessionId: null, workspacePath: root };
@@ -32,6 +31,7 @@ function track(lease: OwnershipLease) {
 }
 
 beforeEach(() => {
+  resetStore();
   useChatStore.setState({
     openTabs: [source, target], active: source, activeEngine: source.engine,
     bySession: {}, drafts: { [key]: "initial" }, composerAttachments: {},
@@ -47,6 +47,89 @@ afterEach(() => {
   clearSelectedBot(root, null, source.engine);
   clearSelectedBot(root, null, target.engine);
   clearSelectedBot(root, "native");
+});
+
+describe("ordinary draft parked during an OMP summary edit", () => {
+  const engine = "omp";
+  const tab = { engine, sessionId: "edit-source", workspacePath: root };
+  const pending = sessionKey(engine, null, root);
+  const original = "普通草稿 🧭";
+  const block = "frozen ordinary instructions";
+
+  afterEach(() => {
+    clearSelectedBot(root, null, engine);
+    clearSelectedBot(root, "ordinary-native", engine);
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockReset();
+  });
+
+  it.each(["deleted", "refreshed", "unchanged"])("sends the restored draft when its assistant is %s", async (change) => {
+    const text = "edit the second question";
+    useChatStore.setState({
+      activeEngine: engine, active: tab, openTabs: [tab, { ...tab, sessionId: null }],
+      sessions: [], drafts: { [pending]: original },
+      bySession: {
+        [sessionKey(engine, tab.sessionId, root)]: { ...EMPTY_SESSION, messages: [
+          { role: "user", seq: 1, text: "first question", ts: null },
+          { role: "assistant", seq: 2, text: "first answer", ts: null },
+          { role: "user", seq: 3, text, ts: null },
+        ] },
+      },
+    });
+    const attachments = { images: ["ordinary.png"], previews: {}, error: null };
+    store().setComposerAttachments(pending, attachments);
+    selectSelectedBot(root, null, { ...pick, source: "builtIn" }, engine);
+    freezeSelectedBotBlock(root, null, block, engine);
+    vi.mocked(ipc.previewTurnFiles).mockResolvedValue({
+      available: true, files: [], conflicts: [], incomplete: false, otherRunning: false,
+    });
+    await store().requestRevert({
+      ...tab, mode: "edit", text, images: ["edit.png"], forkAnchor: null,
+      turnAnchor: { seqHint: 3, userTextSha256: sha256Hex(text), tailOccurrence: 0 },
+    });
+    expect(await store().confirmPendingRevert()).toBe(pending);
+    expect(store().bySession[pending].continuation).toContain("first answer");
+    expect(store().parkedPendingChats[pending]?.draft).toBe(original);
+    expect(getSelectedBot(root, null, engine)).toBeNull();
+
+    if (change === "deleted") forgetBotSelection(pick.id);
+    if (change === "refreshed") refreshBotBlocks(pick.id);
+    store().closeTab(engine, null, root);
+    store().startNewChat(root, engine);
+    const restored = store();
+    expect(restored.drafts[pending]).toBe(original);
+    expect(restored.composerAttachments[pending]).toEqual(attachments);
+    expect(restored.parkedPendingChats[pending]).toBeUndefined();
+    vi.mocked(ipc.resolveEnabledBuiltInAgent).mockResolvedValue({
+      id: pick.id, name: pick.name, icon: null, prompt: "current instructions", promptHash: "test-placeholder",
+    });
+    vi.mocked(ipc.sendMessage).mockImplementationOnce(async ({ runId }) => ({
+      runId: runId!, sessionId: "ordinary-native",
+    }));
+    expect(await restored.send(restored.drafts[pending], restored.composerAttachments[pending].images)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledOnce();
+    const sent = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+    handleEngineEvents([{
+      engine, runId: sent.runId!, sessionId: "ordinary-native", seq: 1, kind: "done", data: { usage: null },
+    }], engineDeps());
+    expect(sent.imagePaths).toEqual(attachments.images);
+    expect(sent.promptContributions).toEqual([]);
+    expect(sent.prompt).toContain(original);
+    if (change === "unchanged") expect(sent.prompt).toContain(block);
+    else expect(sent.prompt).not.toContain(block);
+    if (change === "refreshed") {
+      expect(ipc.resolveEnabledBuiltInAgent).toHaveBeenCalledWith(pick.id);
+      expect(sent.prompt).toContain("current instructions");
+    } else {
+      expect(ipc.resolveEnabledBuiltInAgent).not.toHaveBeenCalled();
+    }
+    const selected = getSelectedBot(root, "ordinary-native", engine);
+    if (change === "deleted") {
+      expect(sent.prompt).toBe(original);
+      expect(selected).toBeNull();
+    } else {
+      expect(selected?.id).toBe(pick.id);
+    }
+  });
 });
 
 describe("ownership lifetimes", () => {

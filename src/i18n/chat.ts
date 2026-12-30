@@ -293,6 +293,11 @@ export function chatMessages(text: Localize) {
     resizeInput: text("拖拽调整输入框高度", "Drag to resize the input height", "드래그하여 입력창 높이 조절"),
     send: text("发送", "Send", "보내기"),
     stop: text("停止", "Stop", "중지"),
+    stopFailed: text(
+      "未能确认任务已停止。请重试停止。",
+      "Couldn’t confirm that the task stopped. Try stopping it again.",
+      "작업이 중지되었는지 확인할 수 없습니다. 다시 중지해 주세요.",
+    ),
     queueEdit: text("编辑", "Edit", "편집"),
     queueRemove: text("移出队列", "Remove from queue", "대기열에서 제거"),
     queueSendNow: text("发送", "Send", "보내기"),
@@ -306,6 +311,16 @@ export function chatMessages(text: Localize) {
     sendImagesTooLarge: text("续接附件超出限制。请减少图片数量（最多 8 张），或裁剪、缩小图片后再发送。", "The attachments exceed the continuation limit. Use up to 8 images and crop or resize large images before retrying.", "이어서 보내기의 첨부 제한을 초과했습니다. 이미지를 최대 8개로 줄이거나 큰 이미지를 자르거나 축소하세요."),
     rewindImagesAdjusted: text("本次续接压缩了 {{count}} 张图片，以适应请求大小限制。原图仍可查看。", "{{count}} image(s) were compressed for this continuation to fit the request limit. The originals are still available.", "요청 크기 제한에 맞추기 위해 이미지 {{count}}개를 압축했습니다. 원본은 계속 볼 수 있습니다."),
     queuedEditDraftBusy: text("请先发送或清空当前草稿和附件，再编辑队列里的消息。", "Send or clear the current draft and attachments before editing a queued message.", "대기열 메시지를 편집하려면 먼저 현재 초안과 첨부 파일을 보내거나 비우세요."),
+    sendImageUnavailable: text(
+      "会话中的图片已不可用。请移除图片或重新添加后再发送。",
+      "An image from this conversation is unavailable. Remove it or attach it again before sending.",
+      "이 대화의 이미지를 사용할 수 없습니다. 이미지를 삭제하거나 다시 첨부한 후 보내 주세요.",
+    ),
+    revertTargetChanged: text(
+      "目标页签已变化，已保留新输入的内容。",
+      "The destination tab changed. Your new input was kept.",
+      "대상 탭이 변경되어 새로 입력한 내용을 유지했습니다.",
+    ),
     revertAlreadyRestored: text("已还原 {{count}} 个文件，会话保持原状。", "Restored {{count}} file(s). The conversation was left unchanged.", "파일 {{count}}개를 복원했습니다. 대화는 그대로 유지했습니다."),
     revertHistoryFailed: text("无法读取撤回点之前的会话记录。", "Could not load the conversation before the selected turn.", "선택한 턴 이전의 대화를 읽을 수 없습니다."),
     revertRunning: text("请等待当前轮次结束", "Wait for the current turn to finish", "현재 턴이 끝날 때까지 기다리세요"),

@@ -4,7 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import { mentionToken } from "@/components/application/ai-chat/file-tags";
 import { pickFiles } from "@/lib/platform";
-import { useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
+import { interruptFromUi, useChatStore, sessionKey as toSessionKey, type ActiveSession } from "../store";
 import { composerSourceChanged } from "../store/session-utils";
 import { parseAppCommand } from "@/components/application/ai-chat/app-commands";
 import { COMPUTER_USE_SETTINGS_HASH, computerUseRefusalKey } from "../computer-use";
@@ -35,7 +35,6 @@ function useComposerStoreActions() {
       clearPendingMention: s.clearPendingMention,
       send: s.send,
       queueMessage: s.queueMessage,
-      interrupt: s.interrupt,
       startNewChat: s.startNewChat,
       compactContext: s.compactContext,
       setSessionError: s.setSessionError,
@@ -172,6 +171,7 @@ function usePendingMention(
 }
 
 function useIncomingFiles({
+  active,
   sessionKey,
   composerInputRef,
   importImageFiles,
@@ -230,16 +230,21 @@ function useIncomingFiles({
     void (async () => {
       try {
         const picked = await pickFiles(t("chat.addFilesFolders"));
-        // An adopted session has a new key. The move log rejects closed,
-        // archived or replaced drafts even when the editor is reused.
+        // Existing conversations require the originating editor. An unsent
+        // draft can receive mentions in the background, including after it
+        // acquires a native session id. Images always follow the move log.
         const destination = target();
-        routeIncomingPaths(picked, destination !== null && (owner.isCurrent() || destination !== sessionKey));
+        const pending = active?.sessionId === null;
+        const insertMentions = destination !== null && (pending
+          ? owner.isCurrent() || destination !== sessionKey
+          : owner.isCurrent() && displayed.current === sessionKey);
+        routeIncomingPaths(picked, insertMentions);
       } finally {
         owner.release();
         if (picker.current === owner) picker.current = null;
       }
     })();
-  }, [t, routeIncomingPaths, sessionKey, target]);
+  }, [t, routeIncomingPaths, sessionKey, target, active?.sessionId]);
   return { routeIncomingPaths, handleAddAttachments };
 }
 
@@ -248,7 +253,7 @@ function useIncomingFiles({
 export function useComposerActions(options: ComposerActionOptions) {
   const { active, sessionKey, composerInputRef } = options;
   const actions = useComposerStoreActions();
-  const { setDraft, clearPendingMention, interrupt } = actions;
+  const { setDraft, clearPendingMention } = actions;
   const submit = useSubmit(options, actions);
   usePendingMention(options, clearPendingMention);
   const { routeIncomingPaths, handleAddAttachments } = useIncomingFiles(options);
@@ -258,7 +263,7 @@ export function useComposerActions(options: ComposerActionOptions) {
     [sessionKey, setDraft],
   );
 
-  const handleStop = useCallback(() => void interrupt(active), [interrupt, active]);
+  const handleStop = useCallback(() => void interruptFromUi(active), [active]);
   const handlePickSkills = useCallback(
     () => composerInputRef.current?.openSlashPicker(),
     [composerInputRef],

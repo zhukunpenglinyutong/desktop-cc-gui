@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
+import { getSelectedBot, selectSelectedBot } from "@/features/bots/selected-bot";
 import { ipc, type Message, type PlanReview } from "@/lib/ipc";
 import { deriveActiveMonitorItems, selectActiveMonitorStatuses } from "../active-monitor";
 import { handleEngineEvents, type EngineEventDeps } from "./engine-events";
@@ -258,6 +259,48 @@ describe("OMP ACP daemon prewarm and close lifecycle", () => {
 });
 
 describe("closing an unsent native rewind draft", () => {
+  it("bounds seven replacements like ordinary closes and reopens a clean native branch", () => {
+    const branch = (n: number) => ({ ...makeTab("branch-" + n), engine: "codex" });
+    const key = (n: number) => "codex/branch-" + n;
+    const { store, actions } = setup([branch(0)], { [key(0)]: makeSession(10) });
+    for (let n = 1; n <= 7; n++) {
+      const source = branch(n - 1);
+      const target = branch(n);
+      const seq = store.getState().composerAttachmentMoves.seq;
+      if (n > 1) {
+        selectSelectedBot("/ws", source.sessionId, { id: "edit", name: "Edit", avatar: { type: "emoji", value: "E" } }, "codex");
+      }
+      const replaced = actions.replaceTab(source, target, (s) => ({
+        bySession: { ...s.bySession, [key(n)]: { ...makeSession(10), rewindAttachments: true } },
+        drafts: { ...s.drafts, [key(n)]: "edit " + n },
+        composerAttachments: { ...s.composerAttachments, [key(n)]: { images: ["old.png"], previews: {}, error: null } },
+      }));
+      expect(replaced).toBe(true);
+      const state = store.getState();
+      expect(state.active).toBe(target);
+      expect(state.openTabs).toEqual([target]);
+      expect(Object.keys(state.drafts)).toEqual([key(n)]);
+      expect(Object.keys(state.composerAttachments)).toEqual([key(n)]);
+      if (n > 1) {
+        expect(getSelectedBot("/ws", source.sessionId, "codex")).toBeNull();
+        expect(resolveAttachmentKey(state.composerAttachmentMoves, key(n - 1), seq)).toBeNull();
+      }
+    }
+    const state = store.getState();
+    const closed = Object.keys(state.bySession).filter((k) => k !== key(7));
+    expect(closed).toEqual([key(3), key(4), key(5), key(6)]);
+    expect(closed.every((k) => state.bySession[k].messages.length === 1)).toBe(true);
+    vi.mocked(state.selectSession).mockImplementation(async (engine, sessionId, workspacePath) => {
+      const tab = { engine, sessionId, workspacePath };
+      store.setState((s) => ({ active: tab, openTabs: [...s.openTabs, tab] }));
+    });
+    actions.focusTab("codex", "branch-6", "/ws");
+    expect(store.getState().active).toEqual(branch(6));
+    expect(store.getState().bySession[key(6)].rewindAttachments).toBeUndefined();
+    expect(store.getState().drafts[key(6)]).toBeUndefined();
+    expect(store.getState().composerAttachments[key(6)]).toBeUndefined();
+  });
+
   it("clears composer text and images but retains the native branch history", () => {
     const tab = { engine: "claude", sessionId: "native-rewind", workspacePath: "/ws" };
     const key = "claude/native-rewind";

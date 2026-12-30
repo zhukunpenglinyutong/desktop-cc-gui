@@ -4,7 +4,8 @@ import { ipc, type SendResult } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "../store";
 import { handleEngineEvents } from "./engine-events";
 import { EMPTY_ATTACHMENTS, NO_ATTACHMENT_MOVES } from "./attachments";
-import { runRouting } from "./stream";
+import { hasUnackedSend, runRouting, settledRuns } from "./stream";
+import i18n from "@/lib/i18n";
 
 const pending = { engine: "grok", workspacePath: WS, sessionId: null };
 const key = sessionKey("grok", null, WS);
@@ -81,6 +82,46 @@ it.each(["old-first", "new-first"])("keeps the replacement draft and attachments
   }
 });
 
+it.each([
+  { accepted: true, terminal: "done" },
+  { accepted: false, terminal: "done" },
+  { accepted: false, terminal: "error" },
+] as const)("keeps the newer native run and warning after retry=$accepted and $terminal", async ({ accepted, terminal }) => {
+  const tab = { ...pending, sessionId: "overlap" };
+  const nativeKey = "grok/overlap";
+  useChatStore.setState({ active: tab, openTabs: [tab] });
+  const get = useChatStore.getState;
+  const receipt = Promise.withResolvers<SendResult>();
+  const retry = Promise.withResolvers<boolean>();
+  vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+  const sending = get().send("old", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+  vi.mocked(ipc.interruptSession).mockResolvedValueOnce(false).mockResolvedValueOnce(false);
+  await expect(get().interrupt()).rejects.toThrow("run_stop_failed");
+  expect(get().bySession[nativeKey].error).toBe(i18n.t("chat.stopFailed"));
+  vi.mocked(ipc.interruptSession).mockReturnValueOnce(retry.promise);
+  receipt.resolve({ runId, sessionId: tab.sessionId });
+  await vi.waitFor(() => expect(ipc.interruptSession).toHaveBeenCalledTimes(3));
+  expect(runRouting.get(runId)).toBe(nativeKey);
+  expect(settledRuns.has(runId)).toBe(false);
+  vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: "new", sessionId: tab.sessionId });
+  expect(await get().send("successor", [])).toBe(true);
+  get().setSessionError(nativeKey, "new warning");
+  retry.resolve(accepted);
+  expect(await sending).toBe(false);
+  expect(hasUnackedSend(nativeKey)).toBe(false);
+  expect(runRouting.has(runId)).toBe(!accepted);
+  const done = { ...tab, runId, seq: 1, kind: "done" as const, data: {} };
+  handleEngineEvents([{ ...done, kind: terminal, data: terminal === "done" ? {} : "old failure" }, done], engineDeps());
+  expect(get().bySession[nativeKey]).toMatchObject({ streaming: true, error: "new warning" });
+  expect(get().streamingByKey[nativeKey]).toBe(true);
+  expect(runRouting.get("new")).toBe(nativeKey);
+  expect(runRouting.has(runId)).toBe(false);
+  handleEngineEvents([{ ...done, runId: "new" }], engineDeps());
+  expect(get().streamingByKey[nativeKey]).toBeUndefined();
+});
+
 it("leaves a reused pending key alone after the session event already moved its owner", async () => {
   const ack = Promise.withResolvers<SendResult>();
   vi.mocked(ipc.sendMessage).mockReturnValueOnce(ack.promise);
@@ -150,6 +191,30 @@ it("settles the announced tab on launch failure without disturbing a later send"
       runId: newRun, engine: "grok", sessionId: "second", seq: 1, kind: "done", data: { usage: null },
     }], engineDeps());
   }
+});
+
+it("follows the stopped run if a session announcement moves it during the IPC wait", async () => {
+  const receipt = Promise.withResolvers<SendResult>();
+  const stop = Promise.withResolvers<boolean>();
+  vi.mocked(ipc.sendMessage).mockReturnValueOnce(receipt.promise);
+  const get = useChatStore.getState;
+  const sending = get().send("first", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+  const runId = vi.mocked(ipc.sendMessage).mock.calls[0][0].runId!;
+  const sessionId = "announced-during-stop";
+  const native = "grok/" + sessionId;
+  vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+  const stopping = get().interrupt();
+  handleEngineEvents([{ runId, engine: "grok", sessionId, seq: 1, kind: "session", data: sessionId }], engineDeps());
+  expect(runRouting.get(runId)).toBe(native);
+  stop.resolve(true);
+  await stopping;
+  receipt.resolve({ runId, sessionId });
+  expect(await sending).toBe(false);
+  expect(get().bySession[native]).toMatchObject({ interrupted: true, streaming: false, turnStartedAt: null });
+  expect(get().streamingByKey[native]).toBeUndefined();
+  expect(get().bySession[key]).toBeUndefined();
+  expect(runRouting.has(runId)).toBe(false);
 });
 
 it("does not re-adopt a reused draft after Stop on an announced session while the launch is unacknowledged", async () => {

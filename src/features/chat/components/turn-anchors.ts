@@ -19,17 +19,14 @@ export function resolveForkAnchor(
   message: Message,
 ): { text: string; seq: number } | null {
   const end = neighbors.indexOf(message);
+  if (end <= neighbors.findLastIndex((row) => row.role === "revert_notice")) return null;
   // 用户行**包含它自己**：点用户提问这一轮，分叉点就该是"这一轮结束"，也就是
   // 分支要**包含**用户点的那一轮（点「请教一个数学题」→ 分支里有这一轮 +
   // 之前全部）。若从 `from - 1` 起扫，点用户气泡会退到上一轮结束，把用户刚点
   // 的那一轮排除掉——与点同一轮的助手回复给出不同结果，是错的。
-  // `indexOf` 未命中（含"这条消息不在 neighbors 里"）时从 length 起扫：第一轮取到的
-  // 就是 `neighbors[length] === undefined`，立刻被下面的 `!row` 收口成 null。所以未命中
-  // **不会**退化成"从末尾分叉"，空列表与不在集合里都安全返回 null。
-  const from = end >= 0 ? end : neighbors.length;
-  for (let i = from; i >= 0; i -= 1) {
+  for (let i = end; i >= 0; i -= 1) {
     const row = neighbors[i];
-    if (!row) break;
+    if (row.role === "revert_notice") break;
     // 卡片行（授权 / 问答 / 计划）不是对话轮次，跳过。
     if (row.role !== "user") continue;
     // 纯图片轮**照样算定位成功**，只是文本为空：锚点是拿文本摘要去转录本里比对的，
@@ -96,10 +93,16 @@ export function resolveForkAnchors(
 }
 
 export function indexTurnAnchors(neighbors: readonly Message[]) {
+  // 摘要续接保留旧问题供阅读。只有最后一条提示之后的行属于新转录本。
+  let start = 0;
   const userAnchors = new Map<Message, ForkAnchorTarget>();
   const seen = new Map<string, number>();
   for (let i = neighbors.length - 1; i >= 0; i--) {
     const row = neighbors[i];
+    if (row.role === "revert_notice") {
+      start = i + 1;
+      break;
+    }
     if (row.role !== "user") continue;
     const tail = seen.get(row.text) ?? 0;
     userAnchors.set(row, anchorOfUserRow(row, tail));
@@ -110,7 +113,8 @@ export function indexTurnAnchors(neighbors: readonly Message[]) {
   let current: ForkAnchorTarget | null = null;
   let preceding: ForkAnchorTarget | null = null;
   let previousOutput: Message | undefined;
-  for (const row of neighbors) {
+  for (let i = start; i < neighbors.length; i++) {
+    const row = neighbors[i];
     if (row.role === "user") {
       preceding = current;
       current = userAnchors.get(row)!;
