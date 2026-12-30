@@ -5,7 +5,7 @@ import type {
   WorkspaceGroup,
 } from "@/lib/ipc";
 import { EMPTY_SESSION, type SessionState } from "./stream";
-import { sessionKey } from "./persistence";
+import { sessionKey, type ActiveSession } from "./persistence";
 import type { ChatStore } from "./types";
 
 // Live routing still uses engine/id. Never let catalog order decide which
@@ -18,8 +18,12 @@ export function catalogThreadId(index: ReadonlyMap<string, SessionMeta>, key: st
   return index.has(key) ? key : scopedThreadId(key, workspace);
 }
 
-const indexes = new WeakMap<SessionMeta[], ReadonlyMap<string, SessionMeta>>();
-export function sessionsByKey(sessions: SessionMeta[]): ReadonlyMap<string, SessionMeta> {
+const indexes = new WeakMap<SessionMeta[], {
+  index: ReadonlyMap<string, SessionMeta>;
+  collisions: ReadonlySet<string>;
+}>();
+
+function catalog(sessions: SessionMeta[]) {
   const cached = indexes.get(sessions);
   if (cached) return cached;
   const index = new Map<string, SessionMeta>();
@@ -34,8 +38,60 @@ export function sessionsByKey(sessions: SessionMeta[]): ReadonlyMap<string, Sess
     }
     index.set(collisions.has(key) ? scopedThreadId(key, row.workspacePath) : key, row);
   }
-  indexes.set(sessions, index);
-  return index;
+  const result = { index, collisions };
+  indexes.set(sessions, result);
+  return result;
+}
+
+export function sessionsByKey(sessions: SessionMeta[]): ReadonlyMap<string, SessionMeta> {
+  return catalog(sessions).index;
+}
+
+export function catalogCollisionKeys(sessions: SessionMeta[]): ReadonlySet<string> {
+  return catalog(sessions).collisions;
+}
+
+/** The event transport only supplies engine and ID. A run without a local
+ * route must never guess between workspaces sharing that pair. */
+export function ambiguousEventSource(s: ChatStore, key: string): boolean {
+  const visible = catalog(s.sessions ?? []);
+  const hidden = s.hiddenRemoteSessions?.length ? catalog(s.hiddenRemoteSessions) : undefined;
+  const listed = visible.index.get(key);
+  const preserved = hidden?.index.get(key);
+  if (visible.collisions.has(key) || hidden?.collisions.has(key) || (listed && preserved)) return true;
+  const row = listed ?? preserved;
+  const source = s.bySession[key]?.historySource;
+  return !!row && !!source && !matchesHistorySource(row, source);
+}
+
+/** Recovery and background work only have a live key. Match its recorded
+ * source, including the path, even if another workspace sorts first. */
+export function sessionForHistoryKey(s: ChatStore, key: string): SessionMeta | undefined {
+  const source = s.bySession[key]?.historySource;
+  if (!source && ambiguousEventSource(s, key)) return;
+  for (const rows of [s.sessions, s.hiddenRemoteSessions]) {
+    if (!rows?.length) continue;
+    const index = sessionsByKey(rows);
+    const row = index.get(source ? catalogThreadId(index, key, source.workspacePath) : key);
+    if (row && (!source || matchesHistorySource(row, source))) return row;
+  }
+}
+
+export function hasUnsentInput(s: ChatStore, key: string): boolean {
+  return !!(s.drafts[key] || s.composerAttachments[key]?.images.length || s.bySession[key]?.queue.length);
+}
+
+/** Selection, reload and split drop share a single live key. The previous
+ * owner must release it before another workspace can safely take it over. */
+export function sourceConflict(s: ChatStore, key: string, source: SessionMeta) {
+  const cached = s.bySession[key];
+  const changed = cached && !matchesHistorySource(source, cached.historySource);
+  if (changed && hasUnsentInput(s, key)) return "chat.sessionUnsentSourceChanged";
+  if ((changed && (cached.streaming || s.streamingByKey[key])) ||
+      s.openTabs.some(tab => tab.engine === source.engine && tab.sessionId === source.sessionId &&
+        tab.workspacePath !== source.workspacePath)) {
+    return "chat.exportMarkdown.sourceError";
+  }
 }
 
 /** Sidebar workspace groups (工作区二级分类), ordered by sortOrder then name. */
@@ -79,6 +135,18 @@ export function historyRoute(
   const matches = (row: SessionMeta) => row.engine === engine && row.sessionId === sessionId &&
     (!workspacePath || row.workspacePath === workspacePath);
   return state.sessions.find(matches) ?? state.hiddenRemoteSessions.find(matches);
+}
+
+/** A prompt may be typed or queued before a scan replaces the backing file.
+ * Check the current route before clearing any text or attachments. */
+export function composerSourceChanged(s: ChatStore, tab: ActiveSession): boolean {
+  const { engine, sessionId, workspacePath } = tab;
+  if (!sessionId) return false;
+  const source = s.bySession[sessionKey(engine, sessionId, workspacePath)]?.historySource;
+  const listed = historyRoute(s, engine, sessionId, workspacePath);
+  if (listed) return !matchesHistorySource(listed, source);
+  return !!source?.remote || (!!source && source.workspacePath !== workspacePath) ||
+    s.sessions.some(row => row.engine === engine && row.sessionId === sessionId);
 }
 
 /** Verify whether a cached session's recorded source matches a catalog entry. */

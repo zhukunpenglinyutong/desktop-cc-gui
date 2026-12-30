@@ -145,11 +145,14 @@ describe("ExportSessionDialog", () => {
 
   it("discards the previous target's pending copy and feedback", async () => {
     const deferred = Promise.withResolvers<Message[]>();
-    vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
+    const load = vi.spyOn(ipc, "loadAllSessionMessages").mockReturnValueOnce(deferred.promise);
     const copy = vi.spyOn(clipboard, "copyText").mockResolvedValue(true);
     renderDialog(makeSession());
     act(() => { findButton(/复制 Markdown|Copy Markdown/).click(); });
+    const signal = load.mock.calls[0][6];
+    expect(signal?.aborted).toBe(false);
     renderDialog({ ...makeSession(), sessionId: "next" });
+    expect(signal?.aborted).toBe(true);
     await act(async () => {
       deferred.resolve(SAMPLE_MESSAGES);
       await deferred.promise;

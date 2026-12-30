@@ -467,17 +467,13 @@ describe("Claude parked send ownership", () => {
 
   it("reloads history after done when oversized early events arrived before ACK", async () => {
     const e = { ...tab, runId: "large-still-streaming" };
-    const meta = {
-      engine: tab.engine,
-      sessionId: tab.sessionId,
-      workspacePath: "/w",
-      title: "t",
-      updatedAt: new Date().toISOString(),
-      messageCount: 1,
+    const meta: SessionMeta = {
+      ...tab, title: "t", filePath: "/ws/ownership", fileSize: 10, fileMtimeMs: 1,
+      preview: "", createdAt: 1, updatedAt: 1, messageCount: 1, pinned: false, customTitle: null,
     };
     const originalReload = get().reloadSession;
     const reloadSession = vi.fn().mockResolvedValue(undefined);
-    useChatStore.setState({ sessions: [meta] as never, reloadSession });
+    useChatStore.setState({ sessions: [meta], reloadSession });
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
       handleEngineEvents([
         { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },

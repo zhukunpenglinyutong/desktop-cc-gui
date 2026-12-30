@@ -558,7 +558,7 @@ fn load_all_session_messages_returns_full_transcript_across_pages() {
     let path = scratch.0.join("full-export.jsonl");
     let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
 
-    let mut lines = Vec::new();
+    let mut lines = vec![json!({"type":"session","id":"full-export","cwd":"/ws"})];
     for i in 0..8 {
         lines.push(json!({
             "type": "message",
@@ -625,7 +625,8 @@ fn load_all_session_messages_returns_full_transcript_across_pages() {
             json!({"type":"user/message","data":{"content":[{"type":"image_url"}]}}),
         ),
     ] {
-        let bytes = format!("{image}\n").into_bytes();
+        let header = json!({"type":"session","id":"image","cwd":"/ws"});
+        let bytes = format!("{header}\n{image}\n").into_bytes();
         std::fs::write(
             &path,
             if engine == "dsh" {
@@ -635,46 +636,44 @@ fn load_all_session_messages_returns_full_transcript_across_pages() {
             },
         )
         .unwrap();
-        let rows =
-            crate::history::extract::export_line_messages(engine, &path, &HashSet::new()).unwrap();
+        let rows = load_all_remote_session_messages_blocking(&db, engine, "image", &path).unwrap();
         assert_eq!(rows[0].images.len(), 1);
     }
     std::fs::write(
         &path,
-        r#"{"type":"message","message":{"role":"user","content":"    code"}}"#,
+        r#"{"type":"session","id":"indent","cwd":"/ws"}
+{"type":"message","message":{"role":"user","content":"    code"}}"#,
     )
     .unwrap();
-    let rows =
-        crate::history::extract::export_line_messages("omp", &path, &HashSet::new()).unwrap();
+    let rows = load_all_remote_session_messages_blocking(&db, "omp", "indent", &path).unwrap();
     assert_eq!(rows[0].text, "    code");
 }
 
 #[test]
 fn load_all_session_messages_hides_recorded_internal_frames() {
     let home = scratch_dir("full-export-frames");
-    let workspace = home.join("ws");
-    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = Path::new("/ws");
     let path = home.join("session.jsonl");
     let recorded = "<CCGUI_INTERNAL_12345678>{\"pluginId\":\"bridge\"}</CCGUI_INTERNAL_12345678>";
     let unrecorded = "<CCGUI_INTERNAL_87654321>{\"pluginId\":\"other\"}</CCGUI_INTERNAL_87654321>";
     write_session(
         &path,
-        &workspace,
+        workspace,
         &format!("before {recorded} after {unrecorded}"),
     );
 
     let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
-    register_history_source(&db, "omp", "sid-full", &path);
+    register_history_source(&db, "omp", "sid-1", &path);
     db.record_accepted_internal_frame_hash(
         "omp",
-        "sid-full",
+        "sid-1",
         &crate::history::internal_frame_hash(recorded),
         &workspace.to_string_lossy(),
     )
     .unwrap();
 
     let all =
-        load_all_session_messages_blocking(&db, "omp", "sid-full", "/ws", &path.to_string_lossy())
+        load_all_session_messages_blocking(&db, "omp", "sid-1", "/ws", &path.to_string_lossy())
             .unwrap();
     let assistant = all
         .iter()

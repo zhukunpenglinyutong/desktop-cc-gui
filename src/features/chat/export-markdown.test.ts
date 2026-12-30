@@ -1,3 +1,8 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import { AGENT_STATUS_ROLE, ipc, type Message, type SessionMeta } from "@/lib/ipc";
@@ -1077,4 +1082,84 @@ it("never shares live memory owned by another workspace or remote path", async (
     spy.mockRestore();
     useChatStore.setState({ sessions: [], bySession: {} });
   }
+});
+
+describe("export fidelity across messages and transports", () => {
+  afterEach(() => {
+    platformState.isWeb = false;
+    vi.restoreAllMocks();
+    useChatStore.setState({ sessions: [], bySession: {} });
+  });
+
+  it("keeps a live reply when the web host trims a short tool result", async () => {
+    const session = makeSession();
+    const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+    const prompt = msg({ seq: 1, role: "user", text: "Q" });
+    const tool = msg({ seq: 2, role: "tool", text: "bash", result: "abc\n", toolCallId: "id-1" });
+    const live = msg({ seq: 3, role: "assistant", text: "REALTIME_ANSWER" });
+    const state = makeSessionState({ historySource: session, messages: [prompt, tool, live], streaming: true });
+    useChatStore.setState({ sessions: [session], bySession: { [key]: state } });
+    const spy = vi.spyOn(ipc, "loadAllSessionMessages");
+    const options = { includeThinking: false, includeTools: true };
+    platformState.isWeb = false;
+    spy.mockResolvedValueOnce([prompt, tool]);
+    const desktop = await resolveSessionMessagesForExport(session, options);
+    expect(desktop.map(m => m.text)).toEqual(["Q", "bash", "REALTIME_ANSWER"]);
+    const trimmed = [prompt, { ...tool, result: "abc" }];
+    spy.mockResolvedValueOnce(trimmed);
+    expect(await resolveSessionMessagesForExport(session, options)).toEqual(trimmed);
+
+    // Same value as Rust truncate_export_tool_field returns for "abc\n".
+    platformState.isWeb = true;
+    spy.mockResolvedValueOnce(trimmed);
+    const web = await resolveSessionMessagesForExport(session, options);
+    expect(web.map(m => m.text)).toEqual(desktop.map(m => m.text));
+    for (const result of ["a bc", "ABC", "abc ", { text: "abc" }]) {
+      const mismatched = [prompt, { ...tool, result }];
+      spy.mockResolvedValueOnce(mismatched);
+      expect(await resolveSessionMessagesForExport(session, options)).toEqual(mismatched);
+    }
+  });
+
+  function render(markdown: string) {
+    return renderToStaticMarkup(createElement(Markdown, {
+      children: markdown, remarkPlugins: [remarkGfm, remarkMath],
+    }));
+  }
+
+  it.each(["alpha", "alpha beta"])("keeps repeated GFM footnotes separate (%s)", note => {
+    const first = "first[^1]\n\n[^1]: " + note;
+    const second = "second[^1]\n\n[^1]: " + note + "-2";
+    expect(render(first)).toContain("data-footnote-ref");
+    expect(render(second)).toContain("data-footnote-ref");
+    const { markdown } = formatSessionMarkdown(makeSession(), [
+      msg({ seq: 1, role: "user", text: first }),
+      msg({ seq: 2, role: "assistant", text: second }),
+    ], DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS);
+    const html = render(markdown);
+    expect(html.match(/data-footnote-ref=/g) || []).toHaveLength(2);
+    expect(html).toContain(note + "-2");
+    expect(html.match(/<li id="user-content-fn-/g) || []).toHaveLength(2);
+  });
+
+  it("isolates a truncated display math block from later messages", () => {
+    const { markdown } = formatSessionMarkdown(makeSession(), [
+      msg({ seq: 1, role: "assistant", text: "$$\na = 2" }),
+      msg({ seq: 2, role: "user", text: "Q2" }),
+      msg({ seq: 3, role: "assistant", text: "A2" }),
+    ], DEFAULT_EXPORT_MARKDOWN_OPTIONS, LABELS);
+    expect(render(markdown).match(/<h2>/g) || []).toHaveLength(3);
+  });
+
+  it("preserves escaped footnote labels, literal examples and complete formulas", () => {
+    expect(render(closeOpenFence("[label][a\\[b]\n\n[a\\[b]: /dest", 0))).toContain('href="/dest"');
+    const original = "text[^a\\]:b]\n\n[^a\\]:b]: see [x][a]\n\n[a]: https://example.test";
+    const html = render(closeOpenFence(original, 0));
+    expect(html).toContain("data-footnote-ref");
+    expect(html).toContain('href="https://example.test"');
+    expect(closeOpenFence("  $$$\nx")).toBe("  $$$\nx\n$$$");
+    for (const body of ["$$\nx\n$$", "$$x$$", "~~~\n$$\n[^1]: a\n~~~", "> $$\n> x"]) {
+      expect(closeOpenFence(body, 1)).toBe(body);
+    }
+  });
 });

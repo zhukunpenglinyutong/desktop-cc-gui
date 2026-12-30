@@ -78,9 +78,9 @@ export function isExportTargetStreaming(
   session: SessionMeta,
   state: ExportStoreSlice,
 ): boolean {
-  if (hasSessionIdCollision(session, state)) return false;
   const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
   const snapshot = state.bySession?.[key];
+  if (!snapshot?.historySource && hasSessionIdCollision(session, state)) return false;
   if (snapshot) {
     if (!matchesHistorySource(session, snapshot.historySource)) return false;
     return Boolean(snapshot.streaming || state.streamingByKey?.[key]);

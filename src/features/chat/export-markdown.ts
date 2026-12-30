@@ -1,5 +1,8 @@
 import { visit } from "unist-util-visit";
-import { fromMarkdown } from "mdast-util-from-markdown";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
+import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { t } from "i18next";
 import {
   isExportTargetStreaming,
@@ -131,15 +134,18 @@ export function exportTitle(session: Pick<SessionMeta, "title" | "customTitle">,
   return conversationTurnSummary(stripAgentBlockTitle(session.title)) || fallback;
 }
 
-// Parse the actual turn boundary: a leaking block consumes the probe heading.
-// Using the renderer's parser also keeps quoted/list fences and code literal.
+// Match the reader's syntax so math and footnotes are recognized outside
+// literal code. The parser is reused across all turns in the transcript.
+const exportParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).freeze();
+
+// A block that would leak into the next turn consumes the probe heading.
 export function closeOpenFence(text: string, scope?: number): string {
-  if (!/[\x60~<\[]/.test(text)) return text;
-  const tree = fromMarkdown(text + "\n\n---\n\n## end");
+  if (!/[\x60~<\[]|\$\$/.test(text)) return text;
+  const tree = exportParser.parse(text + "\n\n---\n\n## end");
   const last = tree.children.at(-1);
   let closing = "";
-  if (last?.type === "code") {
-    closing = /^(\x60{3,}|~{3,})/.exec(text.slice(last.position?.start.offset))?.[1] ?? "";
+  if (last?.type === "code" || last?.type === "math") {
+    closing = /^(\x60{3,}|~{3,}|\${2,})/.exec(text.slice(last.position?.start.offset))?.[1] ?? "";
   } else if (last?.type === "html") {
     const tag = /^<(pre|script|style|textarea)\b/i.exec(last.value)?.[1];
     if (tag) closing = "</" + tag + ">";
@@ -148,23 +154,31 @@ export function closeOpenFence(text: string, scope?: number): string {
     else closing = last.value.startsWith("<![CDATA[") ? "]]>" : ">";
   }
 
-  // Link definitions have document scope. Rename only parsed references and
+  // Links and footnotes have document scope. Rename only parsed references and
   // definitions, preserving visible labels, inline code and literal examples.
   if (scope !== undefined && text.includes("]:")) {
     const edits: { start: number; end: number; value: string }[] = [];
     const ids = new Map<string, string>();
     visit(tree, (node) => {
-      if (node.type !== "definition" && node.type !== "linkReference" && node.type !== "imageReference") return;
+      if (node.type !== "definition" && node.type !== "linkReference" && node.type !== "imageReference" &&
+          node.type !== "footnoteDefinition" && node.type !== "footnoteReference") return;
       const start = node.position?.start.offset;
       const end = node.position?.end.offset;
       if (node.identifier && start !== undefined && end !== undefined && end <= text.length) {
         const id = ids.get(node.identifier) ?? "turn-" + scope + "-" + ids.size;
         ids.set(node.identifier, id);
-        if (node.type === "definition") {
-          edits.push({ start: start + 1, end: text.indexOf("]:", start), value: id });
+        if (node.type === "footnoteReference") {
+          edits.push({ start: start + 2, end: end - 1, value: id });
+        } else if (node.type === "definition" || node.type === "footnoteDefinition") {
+          // An escaped closing bracket can be part of the label itself.
+          const label = /^\[(?:\\[\s\S]|[^\]\\])+\]:/.exec(text.slice(start, end));
+          const prefix = node.type === "footnoteDefinition" ? 2 : 1;
+          if (label) edits.push({ start: start + prefix, end: start + label[0].length - 2, value: id });
         } else {
-          const at = node.referenceType === "shortcut" ? end : text.lastIndexOf("[", end - 1);
-          edits.push({ start: at, end, value: "[" + id + "]" });
+          // The final label may contain an escaped opening bracket.
+          const suffix = node.referenceType === "shortcut" ? ""
+            : /\[(?:\\[\s\S]|[^\[\]\\])*\]$/.exec(text.slice(start, end))?.[0];
+          if (suffix !== undefined) edits.push({ start: end - suffix.length, end, value: "[" + id + "]" });
         }
       }
     });
@@ -471,7 +485,13 @@ function sameOrTruncatedToolPayload(
   liveValue: unknown,
   omittedByHost?: number,
 ): boolean {
-  if (!omittedByHost) return sameToolValue(savedValue, liveValue);
+  if (!omittedByHost) {
+    // The web host trims even short string fields to bound wire padding.
+    // Only the live side needs that normalization. Keep desktop, structured
+    // values and whitespace inside a tool's output exact.
+    return sameToolValue(savedValue, liveValue) ||
+      (isWeb && typeof liveValue === "string" && savedValue === liveValue.trim());
+  }
   if (typeof savedValue !== "string") return false;
   const liveFormatted = stringifyToolPayload(liveValue);
   if (!liveFormatted) return false;
@@ -609,7 +629,9 @@ function withLiveTail(
 export async function resolveSessionMessagesForExport(
   session: SessionMeta,
   options?: ExportMarkdownOptions,
+  signal?: AbortSignal,
 ): Promise<Message[]> {
+  signal?.throwIfAborted();
   const store = useChatStore.getState();
   const resolved = resolveExportTarget(session, store);
   if (resolved.status === "invalid") throw new Error(t("chat.exportMarkdown.sourceError"));
@@ -637,7 +659,9 @@ export async function resolveSessionMessagesForExport(
     target.remote ? target.remotePath : undefined,
     options,
     target.remote ? undefined : target.filePath,
+    ...(signal ? [signal] : []),
   );
+  signal?.throwIfAborted();
   // Re-read store after awaiting IPC so tail merging uses the freshest live
   // messages and respects any mid-flight eviction, collision, or source loss.
   const latestStore = useChatStore.getState();

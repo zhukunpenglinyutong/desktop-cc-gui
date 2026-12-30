@@ -39,6 +39,7 @@ use device_gate::{gate, now_ms, relayed, token_required, unlock_handler, Gate};
 pub use interfaces::available_lan_ips;
 use interfaces::lan_ip;
 mod dispatch;
+mod export_flow;
 mod history_revision;
 
 use self::dispatch::dispatch;
@@ -602,6 +603,7 @@ async fn send_export_chunks(
     req_id: &Value,
     cmd: &str,
     snapshot: &str,
+    mut window: export_flow::Window,
 ) -> Option<usize> {
     // Prefer a single compressed frame when it fits safely under the relay
     // frame cap. Avoid sending many binary export chunks back-to-back: binary
@@ -620,6 +622,7 @@ async fn send_export_chunks(
     }
     let mut count = 0usize;
     for (index, part) in export_chunks(snapshot).enumerate() {
+        window.allow(index).await?;
         let chunk =
             json!({"type":"exportChunk","id":req_id,"index":index,"payload":part}).to_string();
         if out.send(Message::Text(chunk.into())).await.is_err() {
@@ -705,6 +708,31 @@ async fn drive_socket(
     }
 }
 
+async fn stream_export(
+    app: tauri::AppHandle,
+    req: InvokeReq,
+    out: mpsc::Sender<Message>,
+    wire: wire::Encoding,
+    window: export_flow::Window,
+) {
+    let frame = match dispatch::dispatch_export_json(&app, req.args).await {
+        Ok(snapshot) => {
+            let Some(count) =
+                send_export_chunks(&out, wire, &req.id, &req.cmd, &snapshot, window).await
+            else {
+                return;
+            };
+            Message::Text(
+                json!({"type":"response","id":req.id,"ok":true,"chunked":true,"chunks":count})
+                    .to_string()
+                    .into(),
+            )
+        }
+        Err(error) => wire.reply(&req.cmd, req.id, Err(error)).await,
+    };
+    let _ = out.send(frame).await;
+}
+
 async fn read_socket(
     ctx: WebCtx,
     mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
@@ -716,6 +744,7 @@ async fn read_socket(
     // (send_message) must not stall the read loop or other requests.
     // Re-checked slowly: revoking a device must drop the sockets it already
     // holds, not just its next request.
+    let mut transfers = export_flow::Transfers::default();
     let mut approval = tokio::time::interval(std::time::Duration::from_secs(5));
     loop {
         tokio::select! {
@@ -724,40 +753,28 @@ async fn read_socket(
                     Some(Ok(Message::Text(text))) => {
                         let Ok(req) = serde_json::from_str::<InvokeReq>(&text) else { continue };
                         if *ctx.stop.borrow() { break; }
-                        if req.kind != "invoke" { continue; }
+                        if req.kind != "invoke" {
+                            transfers.control(&req);
+                            continue;
+                        }
                         let app = ctx.app.clone();
                         let out = out_tx.clone();
-                        tokio::spawn(async move {
-                            let chunked = req.cmd == "load_all_session_messages"
-                                && req.args["chunked"] == true;
-                            let frame = if chunked {
-                                match dispatch::dispatch_export_json(&app, req.args).await {
-                                    Ok(snapshot) => {
-                                        let Some(count) = send_export_chunks(
-                                            &out,
-                                            wire,
-                                            &req.id,
-                                            &req.cmd,
-                                            &snapshot,
-                                        )
-                                        .await
-                                        else {
-                                            return;
-                                        };
-                                        Message::Text(
-                                            json!({"type":"response","id":req.id,"ok":true,"chunked":true,"chunks":count})
-                                                .to_string()
-                                                .into(),
-                                        )
-                                    }
-                                    Err(error) => wire.reply(&req.cmd, req.id, Err(error)).await,
+                        if req.cmd == "load_all_session_messages" && req.args["chunked"] == true {
+                            let window = transfers.begin(&req);
+                            tokio::spawn(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = window.clone().cancelled() => {},
+                                    _ = stream_export(app, req, out, wire, window) => {},
                                 }
-                            } else {
+                            });
+                        } else {
+                            tokio::spawn(async move {
                                 let result = dispatch(&app, &req.cmd, req.args).await;
-                                wire.reply(&req.cmd, req.id, result).await
-                            };
-                            let _ = out.send(frame).await;
-                        });
+                                let frame = wire.reply(&req.cmd, req.id, result).await;
+                                let _ = out.send(frame).await;
+                            });
+                        }
                     }
                     // Ping/pong handled by tungstenite; ignore the rest.
                     Some(Ok(_)) => {}

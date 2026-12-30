@@ -228,7 +228,7 @@ function useThreadActions(
         closeTab(draft.engine, null, draft.workspacePath);
       }
     },
-    [thread, pinSession, archiveSession, refresh, setDialog, closeTab, t],
+    [thread, sessionById, pinSession, archiveSession, refresh, setDialog, closeTab, t],
   );
   // 右键菜单「复制 ID」:写入原生会话 uuid(CLI --resume 可用的那个),与
   // 文件树「复制路径」一致——静默写剪贴板,失败不打扰。
@@ -238,7 +238,7 @@ function useThreadActions(
       if (!session) return;
       void copyText(session.sessionId);
     },
-    [sessionById],
+    [thread],
   );
   return { handleThreadSelect, handleThreadAction, handleCopyThreadId };
 }

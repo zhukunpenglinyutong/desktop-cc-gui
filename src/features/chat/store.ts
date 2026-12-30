@@ -1,4 +1,4 @@
-import { historyRoute } from "./store/session-utils";
+import { historyRoute, sessionForHistoryKey } from "./store/session-utils";
 import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
@@ -73,11 +73,7 @@ function createMemoryReviewCallbacks(get: StoreGet) {
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
-    const meta = tab
-      ? undefined
-      : s.sessions.find(
-          (m) => sessionKey(m.engine, m.sessionId, m.workspacePath) === key,
-        );
+    const meta = tab ? undefined : sessionForHistoryKey(s, key);
     const engine = tab?.engine ?? meta?.engine;
     const sessionId = tab?.sessionId ?? meta?.sessionId;
     const workspacePath = tab?.workspacePath ?? meta?.workspacePath;

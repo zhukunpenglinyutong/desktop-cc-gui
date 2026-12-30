@@ -846,6 +846,7 @@ async fn send_export_chunks_uses_single_gzip_frame_or_relay_safe_text_chunks() {
         &json!(7),
         "load_all_session_messages",
         &compressible,
+        export_flow::Window::default(),
     )
     .await
     .unwrap();
@@ -876,6 +877,7 @@ async fn send_export_chunks_uses_single_gzip_frame_or_relay_safe_text_chunks() {
         &json!(8),
         "load_all_session_messages",
         &quote_heavy,
+        export_flow::Window::default(),
     )
     .await
     .unwrap();
@@ -897,4 +899,53 @@ async fn send_export_chunks_uses_single_gzip_frame_or_relay_safe_text_chunks() {
         rebuilt.push_str(parsed["payload"].as_str().unwrap());
     }
     assert_eq!(rebuilt, quote_heavy);
+}
+
+#[tokio::test]
+async fn slow_export_leaves_room_for_page_reads_and_stops_on_cancel() {
+    let request = |kind: &str, id: u64, args: Value| InvokeReq {
+        kind: kind.into(),
+        cmd: "load_all_session_messages".into(),
+        id: json!(id),
+        args,
+    };
+    let mut transfers = export_flow::Transfers::default();
+    let window = transfers.begin(&request("invoke", 7, json!({"windowed":true})));
+    let other = transfers.begin(&request("invoke", 8, json!({"windowed":true})));
+    let (out, mut rx) = mpsc::channel(256);
+    let snapshot = "x".repeat(EXPORT_CHUNK_BYTES * 108);
+    let id = json!(7);
+    let send = send_export_chunks(
+        &out,
+        wire::Encoding::Legacy,
+        &id,
+        "load_all_session_messages",
+        &snapshot,
+        window.clone(),
+    );
+    tokio::pin!(send);
+    // Even with space for the full export, only four chunks may get ahead
+    // of the receiver. No timer or simulated network speed is needed here.
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 4);
+    out.send(Message::Text("page".into())).await.unwrap();
+    transfers.control(&request("exportAck", 8, json!({"received":1})));
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 5);
+    transfers.control(&request("exportAck", 7, json!({"received":2})));
+    transfers.control(&request("exportAck", 7, json!({"received":1})));
+    assert!(futures_util::poll!(&mut send).is_pending());
+    assert_eq!(rx.len(), 7);
+    for _ in 0..4 {
+        rx.try_recv().unwrap();
+    }
+    assert_eq!(rx.try_recv().unwrap(), Message::Text("page".into()));
+    transfers.control(&request("exportCancel", 7, Value::Null));
+    assert!(send.await.is_none());
+    window.cancelled().await;
+    let cancelled = other.cancelled();
+    tokio::pin!(cancelled);
+    assert!(futures_util::poll!(&mut cancelled).is_pending());
+    drop(transfers);
+    cancelled.await;
 }

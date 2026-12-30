@@ -51,7 +51,9 @@ fn walk_proto(buf: &[u8], depth: u8, out: &mut Vec<ProtoText>) {
                         });
                     }
                 }
-                if chunk.len() > 8 {
+                // A one-letter prompt is a three-byte submessage (tag, length,
+                // text). Never skip the first nested level for short turns.
+                if depth == 0 || chunk.len() > 8 {
                     walk_proto(chunk, depth + 1, out);
                 }
                 i = end;

@@ -524,3 +524,77 @@ it("drains prior gzip responses on malformed exportChunk and preserves completed
     }
   }
 });
+
+it("rejects an unchunked success after the same request has delivered a chunk", async () => {
+  let socket!: Socket;
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    onopen!: () => void;
+    onmessage!: (event: { data: string }) => void;
+    constructor() { socket = this; }
+    send() {}
+    frame(frame: object) { this.onmessage({ data: JSON.stringify(frame) }); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  try {
+    const { invoke } = await loadTransport();
+    const exp = invoke("load_all_session_messages", { chunked: true });
+    socket.onopen();
+    await Promise.resolve();
+    socket.frame({ type: "exportChunk", id: 1, index: 0, payload: '[{"text":"Q1"}' });
+    socket.frame({ type: "response", id: 1, ok: true, payload: [{ text: "A2" }] });
+    await expect(exp).rejects.toThrow();
+
+    // Hosts can still respond in a single frame if no chunks preceded it.
+    const single = invoke("load_all_session_messages", { chunked: true });
+    await Promise.resolve();
+    socket.frame({ type: "response", id: 2, ok: true, payload: [{ text: "Q2" }] });
+    await expect(single).resolves.toEqual([{ text: "Q2" }]);
+
+    const failed = invoke("load_all_session_messages", { chunked: true });
+    await Promise.resolve();
+    socket.frame({ type: "exportChunk", id: 3, index: 0, payload: "[" });
+    socket.frame({ type: "response", id: 3, ok: false, error: "export_incomplete" });
+    await expect(failed).rejects.toThrow("export_incomplete");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("acknowledges accepted export chunks, cancels only that read and drops late frames", async () => {
+  let socket!: Socket;
+  class Socket {
+    static OPEN = 1;
+    readyState = 1;
+    onopen!: () => void;
+    onmessage!: (e: { data: string }) => void;
+    sent: unknown[] = [];
+    constructor() { socket = this; }
+    send(raw: string) { this.sent.push(JSON.parse(raw)); }
+    receive(frame: object) { this.onmessage({ data: JSON.stringify(frame) }); }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  try {
+    const { invoke } = await loadTransport();
+    const controller = new AbortController();
+    const cmd = "load_all_session_messages";
+    const pending = invoke(cmd, { chunked: true, windowed: true }, controller.signal);
+    socket.onopen();
+    const page = invoke("load_session_page");
+    await Promise.resolve();
+    socket.receive({ type: "exportChunk", id: 1, index: 0, payload: "[" });
+    expect(socket.sent[2]).toEqual({ type: "exportAck", id: 1, cmd, args: { received: 1 } });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(socket.sent[3]).toMatchObject({ type: "exportCancel", id: 1 });
+    socket.receive({ type: "exportChunk", id: 1, index: 1, payload: "]" });
+    socket.receive({ type: "response", id: 1, ok: true, chunked: true, chunks: 2 });
+    socket.receive({ type: "response", id: 2, ok: true, payload: { messages: [] } });
+    await expect(page).resolves.toEqual({ messages: [] });
+    await expect(invoke(cmd, {}, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(socket.sent).toHaveLength(4);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

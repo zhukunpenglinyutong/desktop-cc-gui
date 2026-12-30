@@ -225,6 +225,7 @@ export const conversationCommands = {
     remotePath?: string,
     options?: { includeTools: boolean; includeThinking: boolean },
     expectedFilePath?: string,
+    signal?: AbortSignal,
   ) =>
     invoke<Message[]>("load_all_session_messages", {
       engine,
@@ -232,8 +233,8 @@ export const conversationCommands = {
       workspacePath: workspacePath ?? null,
       remotePath: remotePath ?? null,
       expectedFilePath,
-      ...(isWeb && { ...options, chunked: true }),
-    }),
+      ...(isWeb && { ...options, chunked: true, windowed: true }),
+    }, signal),
   deleteSession: (engine: string, sessionId: string) =>
     invoke<void>("delete_session", { engine, sessionId }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row

@@ -1,17 +1,20 @@
 import {
   canExportActiveSession,
   hasExportContent,
+  isExportTargetStreaming,
   resolveExportTargetByIdentity,
   validExportTarget,
 } from "./export-target";
 import { EMPTY_SESSION } from "./store/stream";
 import { resolveSessionMessagesForExport } from "./export-markdown";
-import { mergeExternalSessions, sessionsByKey } from "./store/session-utils";
+import { catalogThreadId, mergeExternalSessions, sessionsByKey } from "./store/session-utils";
+import { sessionFromThreadId, useSplitStore } from "./split/store";
 import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { commandRegistry, conversationModeRegistry } from "@ccgui/plugin-sdk";
-import "@/lib/i18n";
+import { commandRegistry, conversationModeRegistry, sessionMenuRegistry } from "@ccgui/plugin-sdk";
+import i18n from "@/lib/i18n";
+import { AiChatSidebar } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { ThreadContextMenu } from "@/components/application/ai-chat/thread-context-menu";
 import { useConversationMode } from "@/features/plugins/conversation/use-conversation-mode";
@@ -19,7 +22,7 @@ import { TabStripContextMenu } from "./components/TabStripContextMenu";
 import { ChatPanelHeader } from "./ChatPanelHeader";
 import { useLayoutCommands } from "./use-chat-page-effects";
 import { useChatSidebar } from "./use-chat-sidebar";
-import { useChatStore } from "./store";
+import { sessionKey, useChatStore, type ActiveSession, type ChatStore } from "./store";
 
 vi.mock("@/lib/transport", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/transport")>()),
@@ -388,6 +391,168 @@ describe("Markdown export entry points", () => {
     } finally {
       act(() => useChatStore.setState(original));
     }
+  });
+
+  describe("source changes after the user chooses a conversation", () => {
+    const local = SAMPLE_SESSION;
+    const remote: SessionMeta = {
+      ...local, workspacePath: "/remote", filePath: "", remote: true,
+      remotePath: "/home/dev/.claude/projects/a/sess-entry-1.jsonl",
+    };
+    const moved = { ...remote, remotePath: "/home/dev/.claude/projects/b/sess-entry-1.jsonl" };
+    const { getState: get, setState: set } = useChatStore;
+    let original: ChatStore;
+
+    beforeEach(() => {
+      original = get();
+      set({ active: null, openTabs: [], bySession: {}, drafts: {}, composerAttachments: {},
+        actionError: null, streamingByKey: {}, hiddenRemoteSessions: [] });
+    });
+
+    afterEach(() => {
+      act(() => set(original));
+    });
+
+    function openCached(source: SessionMeta) {
+      const { engine, sessionId, workspacePath } = source;
+      const active: ActiveSession = { engine, sessionId, workspacePath };
+      const key = sessionKey(engine, sessionId, workspacePath);
+      const messages = [{ role: "user", seq: 1, ts: null, text: "Original question" }];
+      set({ active, openTabs: [active], sessions: [source],
+        bySession: { [key]: { ...EMPTY_SESSION, historySource: source, messages } } });
+      return { active, key };
+    }
+
+    function exportItem() {
+      return [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+        .find((item) => item.textContent?.includes(i18n.t("chat.exportSessionMarkdown")));
+    }
+
+    it("refuses a tab export when the visible messages still belong to the old path", () => {
+      const { active, key } = openCached(remote);
+      set({ sessions: [moved] });
+      expect(resolveExportTargetByIdentity(remote, get()).status).toBe("invalid");
+      const tab = { key, label: remote.title, streaming: false, session: active };
+      const onExportSession = vi.fn();
+      act(() => root.render(
+        <TabStripContextMenu menu={{ x: 1, y: 1, tab }} tabs={[tab]}
+          onExportSession={onExportSession} onDismiss={() => {}} />,
+      ));
+      act(() => exportItem()?.click());
+      expect(onExportSession).not.toHaveBeenCalled();
+    });
+
+    it("keeps the opened tab menu bound to its source across rerenders without a cache", () => {
+      set({ sessions: [remote] });
+      const { engine, sessionId, workspacePath } = remote;
+      const tab = { key: "claude/sess-entry-1", label: remote.title, streaming: false, session: { engine, sessionId, workspacePath } };
+      const menu = { x: 1, y: 1, tab };
+      const onExportSession = vi.fn();
+      const render = () => act(() => root.render(
+        <TabStripContextMenu menu={menu} tabs={[tab]} onExportSession={onExportSession} onDismiss={() => {}} />,
+      ));
+      render();
+      set({ sessions: [moved] });
+      render();
+      expect(exportItem()).toBeDefined();
+      act(() => exportItem()!.click());
+      expect(onExportSession).not.toHaveBeenCalled();
+      expect(get().actionError).toBeTruthy();
+    });
+
+    it("keeps split targets and streaming notices scoped and withholds ambiguous plugin actions", () => {
+      const { key } = openCached(remote);
+      set({ sessions: [local, remote], streamingByKey: { [key]: true } });
+      const index = sessionsByKey(get().sessions);
+      const id = catalogThreadId(index, key, remote.workspacePath);
+      expect(sessionFromThreadId(id)).toMatchObject({ engine: remote.engine, workspacePath: remote.workspacePath });
+      expect(sessionFromThreadId(catalogThreadId(index, key, local.workspacePath))).toBeNull();
+      expect(isExportTargetStreaming(remote, get())).toBe(true);
+      expect(isExportTargetStreaming(local, get())).toBe(false);
+      const dispose = sessionMenuRegistry.register({ id: "spec.plugin", label: () => "Plugin action", run: vi.fn() });
+      try {
+        act(() => root.render(
+          <ThreadContextMenu menu={{ x: 1, y: 1, threadId: id, source: remote }}
+            onClose={() => {}} onThreadAction={vi.fn()} />,
+        ));
+        expect(exportItem()).toBeDefined();
+        expect(document.body.textContent).not.toContain("Plugin action");
+      } finally {
+        act(() => dispose());
+      }
+    });
+
+    it("never redirects an open sidebar export menu to a replacement workspace", async () => {
+      const setDialog = vi.fn();
+      set({ sessions: [local], workspaces: [local, remote].map(({ workspacePath: path }) => ({
+        id: path, name: path, path, lastOpenedAt: null, sortOrder: null, groupId: null,
+      })) });
+      function Harness() {
+        const rows = useChatStore((s) => s.sessions);
+        const sidebar = useChatSidebar({ sessionById: sessionsByKey(rows), setDialog,
+          collapseSidebarOnMobile: () => {}, composerInputRef: { current: null } });
+        return <AiChatSidebar repos={sidebar.repos.map((repo) => ({ ...repo, defaultOpen: true }))}
+          onThreadAction={sidebar.handleThreadAction} onThreadSelect={sidebar.handleThreadSelect} />;
+      }
+      await act(async () => root.render(<Harness />));
+      const row = [...container.querySelectorAll("button")].find((el) => el.textContent?.includes(local.title));
+      if (!row) throw new Error("missing local sidebar row");
+      act(() => { row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+      expect(exportItem()).toBeDefined();
+      act(() => set({ sessions: [remote] }));
+      // Closing the stale menu and rejecting its action are both safe.
+      act(() => exportItem()?.click());
+      expect(setDialog).not.toHaveBeenCalled();
+    });
+
+    it("keeps unsent text and images with the original workspace across a tab close", async () => {
+      const { key } = openCached(local);
+      set({ sessions: mergeExternalSessions([local], [remote], [local.workspacePath, remote.workspacePath]) });
+      vi.spyOn(ipc, "listPlanReviews").mockResolvedValue([]);
+      vi.spyOn(ipc, "loadSessionPage").mockResolvedValue({
+        messages: get().bySession[key].messages, nextBefore: null, subagentHistory: [],
+      });
+      vi.spyOn(ipc, "loadRemoteSessionPage").mockResolvedValue({
+        messages: [{ role: "user", seq: 1, ts: null, text: "Remote question" }],
+        nextBefore: null, subagentHistory: [],
+      });
+      get().setDraft(key, "Private local draft");
+      get().setComposerAttachments(key, { images: ["/local/image.png"], previews: {}, error: null });
+      get().closeTab(local.engine, local.sessionId, local.workspacePath);
+      const id = catalogThreadId(sessionsByKey(get().sessions), key, remote.workspacePath);
+      expect(sessionFromThreadId(id)).toBeNull();
+      const layout = useSplitStore.getState();
+      layout.dropSession("solo", "right", {
+        engine: remote.engine, sessionId: remote.sessionId, workspacePath: remote.workspacePath,
+      });
+      expect(useSplitStore.getState().root).toBe(layout.root);
+      await get().selectSession(remote.engine, remote.sessionId, remote.workspacePath);
+      const target = sessionKey(remote.engine, remote.sessionId, remote.workspacePath);
+      if (get().active?.workspacePath === remote.workspacePath) {
+        expect.soft(get().drafts[target] ?? "").toBe("");
+        expect.soft(get().composerAttachments[target]?.images ?? []).toEqual([]);
+        get().closeTab(remote.engine, remote.sessionId, remote.workspacePath);
+      } else {
+        expect(get().actionError).toBeTruthy();
+      }
+      await get().selectSession(local.engine, local.sessionId, local.workspacePath);
+      expect(get().active?.workspacePath).toBe(local.workspacePath);
+      expect(get().bySession[key].error).toBeNull();
+      expect(get().drafts[key]).toBe("Private local draft");
+      expect(get().composerAttachments[key]?.images).toEqual(["/local/image.png"]);
+    });
+
+    it("preserves both queued prompts when a changed source prevents sending the first", async () => {
+      const { key } = openCached(remote);
+      const send = vi.spyOn(ipc, "sendMessage");
+      get().queueMessage("First", ["/local/first.png"]);
+      get().queueMessage("Second", []);
+      const queued = get().bySession[key].queue;
+      set({ sessions: [moved] });
+      expect(await get().sendQueuedNow(queued[0].id, key)).toBe(false);
+      expect(send).not.toHaveBeenCalled();
+      expect(get().bySession[key].queue).toEqual(queued);
+    });
   });
 
   it("handles real local + remote catalog merges across all four entry points", () => {

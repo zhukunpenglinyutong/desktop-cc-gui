@@ -285,18 +285,15 @@ pub(super) fn load_all_remote_session_messages_blocking(
     session_id: &str,
     cache_path: &Path,
 ) -> Result<Vec<Message>, String> {
-    let (accepted_frames, accepted_signature) = db.accepted_internal_frames(engine, session_id)?;
-    if matches!(engine, "omp" | "pi" | "dsh") {
-        return crate::history::extract::export_line_messages(engine, cache_path, &accepted_frames);
-    }
-    let cached = cached_session(
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    // A remote cwd need not equal its local transport workspace.
+    crate::history::extract::export_line_messages(
         engine,
         cache_path,
         &accepted_frames,
-        &accepted_signature,
-        true,
-    )?;
-    Ok(cached.parsed.messages.clone())
+        session_id,
+        |_| Ok(true),
+    )
 }
 
 /// Read the complete parsed message list of a local or remote session for

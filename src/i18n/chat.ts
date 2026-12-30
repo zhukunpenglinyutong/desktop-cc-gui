@@ -391,6 +391,11 @@ export function chatMessages(text: Localize) {
     revealSessionFile: text("打开文件路径", "Open file location", "파일 위치 열기"),
     editSession: text("编辑会话", "Edit session", "세션 편집"),
     exportSessionMarkdown: text("导出为 Markdown", "Export as Markdown", "Markdown으로 내보내기"),
+    sessionUnsentSourceChanged: text(
+      "会话来源已变更，未发送的内容已保留。请回到原会话检查草稿、附件或排队消息。",
+      "The session source changed. Your unsent content was kept. Check drafts, attachments or queued messages in the original session.",
+      "세션 출처가 변경되어 보내지 않은 내용을 보관했습니다. 원래 세션에서 초안, 첨부 파일 또는 대기 중인 메시지를 확인하세요.",
+    ),
     exportMarkdown: {
       incomplete: text("记录损坏或不完整，已停止导出。请刷新后重试。", "Export stopped because the history is incomplete or damaged. Refresh and retry.", "기록이 불완전하거나 손상되어 내보내기를 중단했습니다. 새로 고친 후 다시 시도하세요."),
       privacy: text("分享前请核对正文、工作区名称和会话 ID。选项会保留，即使取消也一样。", "Review the text, workspace name and session ID before sharing. Options persist even if cancelled.", "공유 전 본문, 작업 공간 이름과 세션 ID를 확인하세요. 취소해도 설정은 유지됩니다."),

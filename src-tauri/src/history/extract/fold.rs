@@ -18,9 +18,21 @@ pub(super) fn try_collect_session(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
 ) -> std::io::Result<ParsedSession> {
+    collect_rows(|emit| {
+        walk_lines(reader, extract, accepted_internal_frames, |_, row| {
+            emit(row)
+        })
+    })
+}
+
+/// Both the tolerant timeline reader and strict export must resolve Codex tool
+/// receipts against exactly the same calls before folding messages.
+pub(super) fn collect_rows<E>(
+    walk: impl FnOnce(&mut dyn FnMut(LineRow)) -> Result<(), E>,
+) -> Result<ParsedSession, E> {
     let mut rows = Vec::new();
     let mut calls = HashMap::new();
-    walk_lines(reader, extract, accepted_internal_frames, |_, mut row| {
+    walk(&mut |mut row| {
         // Native Codex receipts never use the legacy nearest-unresolved fallback.
         // Resolve after reading so an early receipt and duplicate IDs are safe.
         if let (Some(kind), Some(id)) = (row.codex_tool, &row.tool_call_id) {

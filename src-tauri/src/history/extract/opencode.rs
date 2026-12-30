@@ -249,12 +249,13 @@ fn opencode_tree_messages(
                 return Err("export_source_mismatch".into());
             }
         }
-        let created = value
-            .get("time")
-            .and_then(|t| t.get("created"))
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX);
-        messages.push((created, path, value));
+        let created = value["time"]["created"].as_i64();
+        // Moving a missing question to the end would attach its answer to
+        // the preceding turn. Keep the timeline tolerant, but fail export.
+        if mode.strict && created.is_none() {
+            return Err("export_incomplete".into());
+        }
+        messages.push((created.unwrap_or(i64::MAX), path, value));
     }
     messages.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = Vec::with_capacity(messages.len());

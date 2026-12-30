@@ -85,6 +85,25 @@ describe("useChatSidebar repo mapping", () => {
     ]);
   });
 
+  it("isolates visibility and activity for matching IDs across workspaces", async () => {
+    const empty = { ...SESSION, title: "", messageCount: 0 };
+    const remote = { ...SESSION, remote: true, workspacePath: "/remote", remotePath: "/r.jsonl", title: "Remote" };
+    const key = "codex/s-1";
+    await act(async () => useChatStore.setState({
+      workspaces: [WS, { ...WS, id: "r", path: "/remote" }],
+      sessions: [empty, remote],
+      bySession: { [key]: { ...EMPTY_SESSION, historySource: remote } },
+      streamingByKey: { [key]: true },
+    }));
+    expect(captured[0].threads).toHaveLength(0);
+    expect(captured[1].threads).toMatchObject([{ label: "Remote", streaming: true }]);
+    await act(async () => useChatStore.setState({
+      bySession: { [key]: { ...EMPTY_SESSION, historySource: empty } },
+    }));
+    expect(captured[0].threads).toMatchObject([{ streaming: true }]);
+    expect(captured[1].threads).toMatchObject([{ label: "Remote", streaming: false }]);
+  });
+
   it("首轮发送、结束和重扫交错时，内存里已有消息的会话不消失", async () => {
     const empty = { ...SESSION, messageCount: 0, title: "" };
     const key = "codex/s-1";

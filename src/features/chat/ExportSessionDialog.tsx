@@ -48,6 +48,7 @@ export function ExportSessionDialog({
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const readRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -58,6 +59,8 @@ export function ExportSessionDialog({
     return () => {
       mountedRef.current = false;
       requestIdRef.current += 1;
+      readRef.current?.abort();
+      readRef.current = null;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
@@ -106,7 +109,10 @@ export function ExportSessionDialog({
   );
 
   const buildMarkdown = useCallback(async (): Promise<string | null> => {
-    const messages = await resolveSessionMessagesForExport(session, options);
+    const controller = new AbortController();
+    readRef.current = controller;
+    const messages = await resolveSessionMessagesForExport(session, options, controller.signal);
+    if (controller.signal.aborted) return null;
     const formatted = formatSessionMarkdown(session, messages, options, labels);
     if (formatted.exportedCount === 0) {
       throw new Error(t("chat.exportMarkdown.empty"));
@@ -171,6 +177,7 @@ export function ExportSessionDialog({
         else setError(message || t("chat.exportMarkdown.failed"));
       } finally {
         if (mountedRef.current && requestId === requestIdRef.current) {
+          readRef.current = null;
           setBusyAction(null);
         }
       }

@@ -49,6 +49,7 @@ type Listener = (payload: unknown) => unknown;
 
 interface PendingReq {
   exportChunks?: string[];
+  acknowledge?: (received: number) => void;
   touch?: () => void;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
@@ -165,6 +166,7 @@ class WebBridge {
       if (msg.type === "exportChunk") {
         if (entry.exportChunks && entry.exportChunks.length === msg.index && typeof msg.payload === "string") {
           entry.exportChunks.push(msg.payload);
+          entry.acknowledge?.(entry.exportChunks.length);
           entry.touch?.();
         } else {
           this.pending.delete(id);
@@ -189,7 +191,7 @@ class WebBridge {
             entry.reject(new Error("Invalid export snapshot"));
           }
         }
-      } else if (msg.ok === true && "payload" in msg) {
+      } else if (msg.ok === true && "payload" in msg && !entry.exportChunks?.length) {
         entry.resolve(msg.payload);
       } else if (msg.ok === false && typeof msg.error === "string") {
         entry.reject(new Error(msg.error));
@@ -235,13 +237,27 @@ class WebBridge {
     setTimeout(() => void this.ensure(), delay);
   }
 
-  async invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  async invoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     await this.ensure();
+    signal?.throwIfAborted();
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw disconnected();
     }
     const id = this.nextId++;
+    const socket = this.ws;
+    const windowed = cmd === "load_all_session_messages" && args?.chunked === true && args.windowed === true;
+    // Receipts and cancellation belong to this connection only. Older hosts
+    // ignore non-invoke frames and can still finish a legacy chunked export.
+    const control = (type: "exportAck" | "exportCancel", received?: number) => {
+      if (windowed && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type, id, cmd, args: { received } }));
+      }
+    };
     const { promise, resolve, reject } = Promise.withResolvers<T>();
+    const abort = () => {
+      if (this.pending.delete(id)) reject(new DOMException("Aborted", "AbortError"));
+    };
     // A long-running command can legitimately wait for user input. Only
     // history reads (including chunked full-session export) have a response
     // deadline, and nothing is auto-replayed.
@@ -261,15 +277,21 @@ class WebBridge {
       : undefined;
     this.pending.set(id, {
       exportChunks: cmd === "load_all_session_messages" ? [] : undefined,
+      acknowledge: windowed ? (received) => control("exportAck", received) : undefined,
       touch: cmd === "load_all_session_messages" ? armTimeout : undefined,
       resolve: resolve as (v: unknown) => void,
       reject,
     });
+    signal?.addEventListener("abort", abort, { once: true });
     armTimeout?.();
     try {
-      this.ws.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
+      socket.send(JSON.stringify({ type: "invoke", id, cmd, args: args ?? {} }));
       return await promise;
+    } catch (error) {
+      control("exportCancel");
+      throw error;
     } finally {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       this.pending.delete(id);
     }
@@ -304,10 +326,10 @@ let bridge: WebBridge | null = null;
 const historyCache = new RemoteHistoryCache();
 
 /** Drop-in for @tauri-apps/api/core invoke. */
-export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+export function invoke<T>(cmd: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   if (!isWeb) return tauriInvoke<T>(cmd, args);
   const connection = bridge ??= new WebBridge();
-  return historyCache.request<T>(cmd, args, (command, parameters) => connection.invoke(command, parameters));
+  return historyCache.request<T>(cmd, args, (command, parameters) => connection.invoke(command, parameters, signal));
 }
 
 /** Drop-in for @tauri-apps/api/event listen (same payload-wrapped shape). */
