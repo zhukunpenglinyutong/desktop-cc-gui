@@ -1,7 +1,7 @@
 import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
-import { sessionKey } from "./persistence";
+import { sessionForHistoryKey } from "./session-utils";
 import { runRouting } from "./stream";
 import type { RegisteredInternalMessageCapture } from "@/features/plugins/runtime/hooks";
 import {
@@ -65,7 +65,7 @@ export function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDe
     const state = deps.get();
     const session = state.bySession[key];
     if (!session?.recoverEarlyHistory || session.streaming || state.streamingByKey[key]) return;
-    const meta = state.sessions.find(s => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
+    const meta = sessionForHistoryKey(state, key);
     if (meta) void state.reloadSession(meta);
   });
 }

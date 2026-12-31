@@ -5,6 +5,7 @@ import {
   countEditLines,
   createEditLineStatsBuilder,
   parseEditArgs,
+  parseFileEditArgs,
   previewEditLines,
   type DiffLine,
   type EditArgs,
@@ -21,6 +22,35 @@ describe("countEditLines", () => {
       patch: "@@ -1,4 +1,5 @@\n ctx\n-gone\n-also gone\n+fresh\n+more\n+tail\n ctx2",
     });
     expect(stat).toEqual({ additions: 3, deletions: 2 });
+  });
+
+  it("excludes paired file headers from counts and preserves them in bounded previews", () => {
+    const patch = "--- a/foo\n+++ b/foo\n@@ -1 +1 @@\n-old\n+new";
+    expect(countEditLines({ patch })).toEqual({ additions: 1, deletions: 1 });
+    const rows: DiffLine[] = [
+      { type: "header", text: "--- a/foo" },
+      { type: "header", text: "+++ b/foo" },
+      { type: "header", text: "@@ -1 +1 @@" },
+      { type: "del", text: "old", oldLineNo: 1 },
+      { type: "add", text: "new", newLineNo: 1 },
+    ];
+    for (const limit of [0, 1, 2, 3, Infinity]) checkWindow({ patch }, rows, limit);
+  });
+
+  it("counts header-like lines inside a hunk and detects the next file only after it ends", () => {
+    const patch = [
+      "--- a/foo", "+++ b/foo", "@@ -7,3 +9,3 @@", " before", "--- removed", "+++ added", " after",
+      "@@ -20 +30 @@", "--- more", "+++ changes",
+    ].join("\r\n");
+    expect(parseFileEditArgs({ patch }, "/work", "foo")?.patch).toBe(patch);
+    expect(countEditLines({ patch })).toEqual({ additions: 2, deletions: 2 });
+    expect(previewEditLines({ patch }, Infinity).lines.slice(4, 6)).toEqual([
+      { type: "del", text: "-- removed\r", oldLineNo: 8 },
+      { type: "add", text: "++ added\r", newLineNo: 10 },
+    ]);
+    const combined = patch + "\n--- a/bar\n+++ b/bar\n@@ -0,0 +1 @@\n+other";
+    expect(parseFileEditArgs({ patch: combined }, "/work", "foo")).toBeNull();
+    expect(countEditLines({ patch: combined })).toEqual({ additions: 3, deletions: 2 });
   });
 
   it("counts the changed span of an old/new string pair, ignoring common context", () => {

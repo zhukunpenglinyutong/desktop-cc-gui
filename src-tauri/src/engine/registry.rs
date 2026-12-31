@@ -183,7 +183,9 @@ impl ProcessRegistry {
         payload["remoteRequestId"] = Value::from(input.request_id.as_str());
         payload["remoteTurnStartedAt"] = Value::from(input.started_at);
         payload["workspacePath"] = Value::from(input.workspace_path.as_str());
-        if payload["sessionId"].is_null() {
+        // A reader can explicitly withhold an unconfirmed session (e.g. a busy
+        // OpenCode session). Only supply a default when the field is absent.
+        if payload.get("sessionId").is_none() {
             if let Some(session_id) = input.session_id.as_deref() {
                 payload["sessionId"] = Value::from(session_id);
             }

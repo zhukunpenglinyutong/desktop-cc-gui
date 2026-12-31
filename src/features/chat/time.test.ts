@@ -1,6 +1,6 @@
 import * as fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { nextTimeChange, relativeTime } from "./time";
+import { calendarTime, nextTimeChange, relativeTime } from "./time";
 
 const now = new Date(2026, 11, 27, 16, 57, 39).getTime();
 
@@ -30,6 +30,21 @@ it("reserves 刚刚 for the first elapsed minute", () => {
     ),
     (age) => (relativeTime(now - age) === "刚刚") === (age >= 0 && age < 60_000),
   ));
+});
+
+it("changes a creation date only at the start and end of its local day", () => {
+  const created = new Date(2027, 0, 9, 8, 5).getTime();
+  const start = new Date(2027, 0, 9).getTime();
+  const end = new Date(2027, 0, 10).getTime();
+  expect(calendarTime(null)).toBe("");
+  expect(calendarTime(created)).toBe("01/09");
+  expect(nextTimeChange(created, now, "calendar")).toBe(start);
+  vi.setSystemTime(start);
+  expect(calendarTime(created)).toBe("08:05");
+  expect(nextTimeChange(created, start, "calendar")).toBe(end);
+  vi.setSystemTime(end);
+  expect(calendarTime(created)).toBe("01/09");
+  expect(nextTimeChange(created, end, "calendar")).toBe(Infinity);
 });
 
 it("schedules the next actual label change until the 30-day cutoff", () => {

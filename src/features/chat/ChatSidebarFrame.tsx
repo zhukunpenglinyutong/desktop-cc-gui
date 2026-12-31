@@ -2,8 +2,10 @@ import { memo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
+import type { WorkspaceGroupHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
-import { sessionKey, type ActiveSession } from "./store";
+import { catalogThreadId, sessionsByKey } from "./store/session-utils";
+import { sessionKey, useChatStore, type ActiveSession } from "./store";
 import { ChatActiveMonitor } from "./ChatActiveMonitor";
 
 interface ChatSidebarFrameProps {
@@ -32,6 +34,8 @@ interface ChatSidebarFrameProps {
   onDeleteWorktree: (workspaceId: string) => void;
   onNewSessionInWorkspace: (workspaceId: string) => void;
   onNewSession: () => void;
+  revealWorkspace?: { id: string } | null;
+  onGroupAction?: WorkspaceGroupHandler;
   /** 新建浏览器 nav entry (desktop only; omitted in web-access mode). */
   onNewBrowser?: () => void;
   /** 插件入口（原生插件中心中心页签）。 */
@@ -91,7 +95,10 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
 }: ChatSidebarFrameProps) {
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
-  const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
+  const index = useChatStore((s) => sessionsByKey(s.sessions));
+  const activeThreadId = active
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : undefined;
   return (
     <>
       <AiChatSidebar
@@ -108,7 +115,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
           // padding, so the drawer needs its own top safe-area inset.
           "max-md:absolute max-md:top-[env(safe-area-inset-top)] max-md:bottom-0 max-md:left-0 max-md:z-40 max-md:shadow-2xl",
         )}
-        activeThreadId={activeThreadId}
+        activeThreadId={active?.sessionId && activeThreadId ? catalogThreadId(index, activeThreadId, active.workspacePath) : activeThreadId}
         workspaceMonitor={<ChatActiveMonitor activeThreadId={activeThreadId} onThreadSelect={sidebar.onThreadSelect} />}
         onOpenSettings={handleOpenSettings}
         onClose={onClose}

@@ -136,6 +136,18 @@ async fn v2_lost_receipt_interrupts_only_the_owning_run() {
 
 #[tokio::test(start_paused = true)]
 async fn rejected_resend_cannot_broadcast_a_terminal_for_another_clients_session() {
+    check_rejected_resend(None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn remote_review_opencode_busy_does_not_publish_an_unsubmitted_prompt() {
+    use crate::engine::ChatInput;
+    for source in [ChatInput::Desktop, ChatInput::Remote] {
+        check_rejected_resend(Some(source)).await;
+    }
+}
+
+async fn check_rejected_resend(source: Option<crate::engine::ChatInput>) {
     let (core, mut req, emitter) = fixture("rejected");
     let registry = core.registry.clone();
     let launch = registry.get("rejected").unwrap();
@@ -143,6 +155,18 @@ async fn rejected_resend_cannot_broadcast_a_terminal_for_another_clients_session
     owner.pid += 1;
     registry.insert_alias("ses_busy".into(), owner);
     req.session_id = Some("ses_busy".into());
+    if let Some(source) = source {
+        let turn = source
+            .observed_turn(
+                &core.run_id,
+                &req.workspace.to_string_lossy(),
+                req.session_id.as_deref(),
+                &req.prompt,
+                None,
+            )
+            .unwrap();
+        registry.track_remote_turn(&core.run_id, turn);
+    }
     run_server_turn_with_probe_port(
         core,
         req,
@@ -163,6 +187,8 @@ async fn rejected_resend_cannot_broadcast_a_terminal_for_another_clients_session
     let error = batch.get(0).unwrap_or(&batch);
     assert_eq!(error["runId"], "rejected");
     assert!(error["sessionId"].is_null());
+    assert!(error.get("remotePrompt").is_none());
+    assert!(registry.take_remote_turn("rejected").is_none());
 }
 
 #[tokio::test(start_paused = true)]

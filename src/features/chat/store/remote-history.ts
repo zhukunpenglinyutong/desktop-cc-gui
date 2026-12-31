@@ -1,34 +1,21 @@
 import { sameToolValue, type ToolMessageInput } from "./tool-patches";
 import type { Message } from "@/lib/ipc";
-
-// Native rows carry the engine's timestamps. Optimistic rows on an observer
-// can be minutes ahead of the host and cannot establish a prompt's identity.
-export const transcriptRows = new WeakSet<Message>();
-
-export function markTranscriptRows(rows: Message[]): void {
-  for (const row of rows) transcriptRows.add(row);
-}
-
-export function pendingControl(row: Message): boolean {
-  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
-}
-
-export function resequenceAfter(row: Message, previousSeq: number): Message {
-  if (row.seq > previousSeq) return row;
-  const seq = previousSeq + 1;
-  if (pendingControl(row)) return { ...row, seq, actionSeq: row.actionSeq ?? row.seq };
-  return { ...row, seq };
-}
+import { startsUserTurn } from "../internal-rows";
+import { insertAt, pendingControl, resequenceAfter, transcriptRows } from "./message-order";
 
 interface Prompt {
+  localPrompt?: Message["localPrompt"];
   text: string;
   ts: number;
   images?: string[] | null;
-  computerUse?: boolean;
+  remoteFailed?: boolean;
+  remoteFailedAt?: number;
 }
 
 interface Replay {
   rows: Message[];
+  positions: number[];
+  firstVisibleSeq?: number;
   index: number;
   offset: number;
 }
@@ -52,36 +39,99 @@ function nativeTime(row: Message): number {
   return /^\d+$/.test(value) ? Number(value) : Date.parse(value);
 }
 
-function matchesPrompt(row: Message, prompt: Prompt): boolean {
+function promptText(text: string) {
+  return text.replace(/(?:\r?\n)+$/, "");
+}
+
+function matchesPrompt(row: Message, prompt: Prompt, retry = false): boolean {
   const images = prompt.images ?? [];
-  return transcriptRows.has(row) && !row.remoteRequestId && row.role === "user" &&
-    row.text === prompt.text && nativeTime(row) >= prompt.ts - 1500 &&
+  return transcriptRows.has(row) && (!row.remoteRequestId || (retry && row.remoteFailed === true)) && startsUserTurn(row) &&
+    promptText(row.text) === promptText(prompt.text) && nativeTime(row) >= prompt.ts - 1500 &&
     (prompt.images == null || (
     (row.images?.length ?? 0) === images.length &&
     images.every((image, index) => imageIdentity(image) === imageIdentity(row.images![index]))));
 }
 
+function findPrompt(rows: Message[], prompt: Prompt) {
+  return rows.findIndex((row, index) => {
+    if (!matchesPrompt(row, prompt)) return false;
+    if (nativeTime(row) >= prompt.ts) return true;
+    // A timestamp rounded down by the CLI can still identify this turn if
+    // its answer was written after submission. A completed older reply cannot.
+    for (let i = index + 1; i < rows.length && rows[i].role !== "user"; i++) {
+      if (transcriptRows.has(rows[i]) && nativeTime(rows[i]) >= prompt.ts) return true;
+    }
+    return false;
+  });
+}
+
+export function failRemotePrompt(row: Message, at?: number): Message {
+  const failed = { ...row, remoteFailed: true, remoteFailedAt: at };
+  if (transcriptRows.has(row)) transcriptRows.add(failed);
+  return failed;
+}
+
+// A history page can include the successful retry before either launch echo.
+// A failed prompt may have provisionally claimed that later native row. Move
+// the claim only when its saved timestamp belongs to the new submission.
+function reclaimRetry(rows: Message[], prompt: Prompt): number {
+  const index = rows.findLastIndex(row => row.remoteFailed && row.remoteAcceptedAt != null &&
+    row.remoteAcceptedAt < prompt.ts && nativeTime(row) >= prompt.ts &&
+    (row.remoteFailedAt == null || nativeTime(row) > row.remoteFailedAt) && matchesPrompt(row, prompt, true));
+  if (index < 0) return -1;
+  const failed = rows[index];
+  const { remoteRequestId, remoteFailed, remoteFailedAt, remoteAcceptedAt, ...saved } = failed;
+  rows[index] = saved;
+  transcriptRows.add(saved);
+  insertAt(rows, index, { ...failed, ts: new Date(remoteAcceptedAt!).toISOString() });
+  return index + 1;
+}
+
 /** Claim one native turn, in order, without matching any other observer's
  * optimistic row. Callers own the array they pass in. */
 export function claimNativePrompt(rows: Message[], id: string, prompt: Prompt): boolean {
-  let index = rows.findIndex(row => row.role === "user" && row.remoteRequestId === id && transcriptRows.has(row));
-  if (index < 0) index = rows.findIndex(row => matchesPrompt(row, prompt));
+  let index = rows.findIndex(row => startsUserTurn(row) && row.remoteRequestId === id && transcriptRows.has(row));
+  if (index < 0) index = findPrompt(rows, prompt);
+  if (index < 0) index = reclaimRetry(rows, prompt);
   if (index < 0) return false;
-  rows[index] = { ...rows[index], remoteRequestId: id, remoteAcceptedAt: prompt.ts,
-    ...(prompt.computerUse && { computerUse: true }) };
+  rows[index] = { ...rows[index], text: prompt.text, remoteRequestId: id, remoteAcceptedAt: prompt.ts,
+    ...(prompt.localPrompt && { localPrompt: prompt.localPrompt }),
+    ...(prompt.remoteFailed && { remoteFailed: true, remoteFailedAt: prompt.remoteFailedAt }),
+    ...(prompt.images === null && { imagesWithheld: true }) };
   transcriptRows.add(rows[index]);
   beginReplay(rows, index + 1, id);
   return true;
 }
 
-function beginReplay(rows: Message[], start: number, id: string): void {
+// The first visible exchange may have started on a previous page. Bind its
+// prompt without resetting the cursor that already consumed part of the reply.
+export function restorePagedPrompt(
+  history: Message[], current: Message[], owners: { request: string; prompt?: Prompt }[],
+) {
+  const index = history.findLastIndex(startsUserTurn);
+  if (index < 0 || current[0]?.role === "user") return;
+  const matches = owners.filter(({ request, prompt }) => prompt &&
+    !current.some(row => row.remoteRequestId === request) && matchesPrompt(history[index], prompt));
+  if (matches.length !== 1) return;
+  const { request, prompt } = matches[0];
+  history[index] = { ...history[index], remoteRequestId: request, remoteAcceptedAt: prompt!.ts };
+  transcriptRows.add(history[index]);
+}
+
+function beginReplay(rows: Message[], start: number, id: string, origin = start): void {
   const content: Message[] = [];
+  const positions: number[] = [];
   for (let i = start; i < rows.length && rows[i].role !== "user"; i++) {
-    if (["assistant", "thinking", "tool"].includes(rows[i].role)) content.push(rows[i]);
+    if (["assistant", "thinking", "tool"].includes(rows[i].role)) {
+      content.push(rows[i]);
+      positions.push(i - origin);
+    }
   }
   replays.delete(id);
   if (content.length) {
-    replays.set(id, { rows: content, index: 0, offset: 0 });
+    replays.set(id, {
+      rows: content, positions, firstVisibleSeq: start === 0 ? rows[0].seq : undefined, index: 0, offset: 0,
+    });
     if (replays.size > 64) replays.delete(replays.keys().next().value!);
   }
 }
@@ -93,88 +143,148 @@ function sameCall(row: Message, text: string, call?: ToolMessageInput | Message)
     sameToolValue(row.args, call?.args);
 }
 
-export function consumeNativeContent(id: string | undefined, role: string, text: string, delta: boolean, hostTime?: number, call?: ToolMessageInput | Message) {
+interface ContentMatch {
+  index: number;
+  remainder: string;
+  insertBefore?: boolean;
+  splitAt?: number;
+  nextItem?: Message;
+}
+
+// Row sequence numbers change whenever a sibling receives new content. Store
+// positions relative to the prompt and verify the target on every replay.
+export function consumeNativeContent(
+  rows: Message[], id: string | undefined, role: string, text: string, delta: boolean,
+  hostTime?: number, call?: ToolMessageInput | Message, itemKey?: string,
+): ContentMatch | undefined {
   const replay = id ? replays.get(id) : undefined;
   if (!replay || !id) return;
+  // Loading an older page prepends rows while the current turn is replaying.
+  const start = replay.firstVisibleSeq == null
+    ? rows.findIndex(row => startsUserTurn(row) && row.remoteRequestId === id) + 1
+    : rows.findIndex(row => row.seq === replay.firstVisibleSeq);
+  if (start < 0 || (!start && replay.firstVisibleSeq == null)) return;
   const current = replay.rows[replay.index];
   if (role === "tool" || role !== current.role) {
     const found = replay.rows.findIndex((row, i) => i >= replay.index &&
       (role === "tool" ? sameCall(row, text, call) : row.role === role));
-    if (found < 0) return { seq: current.seq, remainder: "", insertBefore: true };
+    if (found < 0 || replay.offset > 0) {
+      const index = start + replay.positions[replay.index];
+      if (rows[index]?.role !== current.role) return;
+      return { index, remainder: "", insertBefore: true, splitAt: replay.offset };
+    }
     replay.index = found;
-    replay.offset = 0;
-  }
-  // A newly attached observer may have missed the first events of the turn.
-  // Both timestamps here originate on the host.
-  if (hostTime !== undefined && replay.offset === 0) {
-    while (replay.index + 1 < replay.rows.length && replay.rows[replay.index].role !== role &&
-           nativeTime(replay.rows[replay.index]) <= hostTime) replay.index++;
   }
   const row = replay.rows[replay.index];
-  const expected = delta ? row.text.slice(replay.offset) : row.text;
-  if (delta && row.role === role && hostTime !== undefined && replay.offset === 0 &&
+  const index = start + replay.positions[replay.index];
+  if (rows[index]?.role !== role) return;
+  const advance = () => {
+    replay.offset = 0;
+    if (++replay.index === replay.rows.length) replays.delete(id);
+  };
+  if (role === "tool") {
+    if (!sameCall(rows[index], text, call)) return;
+    advance();
+    return { index, remainder: "" };
+  }
+  const expected = row.text.slice(replay.offset);
+  if (delta && hostTime !== undefined && replay.offset === 0 &&
       !expected.startsWith(text) && !text.startsWith(expected)) {
     const recorded = nativeTime(row);
     const seen = hostTime <= recorded && expected.endsWith(text);
     if (seen || (hostTime > recorded && replay.index === replay.rows.length - 1)) {
-      if (++replay.index === replay.rows.length) replays.delete(id);
-      return { seq: row.seq, remainder: seen ? "" : text };
+      advance();
+      return { index, remainder: seen ? "" : text };
     }
   }
-  if (row.role !== role || (!expected.startsWith(text) && !text.startsWith(expected)) ||
-      (role === "tool" && text !== expected)) {
+  if (!expected.startsWith(text) && !text.startsWith(expected)) {
     replays.delete(id);
     return;
   }
-  if (role === "assistant" && text.length > expected.length && text.startsWith(expected) &&
+  if (role === "assistant" && text.length > expected.length &&
       replay.rows[replay.index + 1]?.role === role) {
-    replay.index++;
+    advance();
+    return consumeNativeContent(rows, id, role, text.slice(expected.length), true, hostTime, call, itemKey);
+  }
+  // Older transcripts can store multiple Codex items in one paragraph.
+  // The next item owns its own phase and citation, even when the text matches.
+  let nextItem: Message | undefined;
+  const previousKey = rows[index].assistantItemKey;
+  if (role === "assistant" && replay.offset && itemKey && previousKey && itemKey !== previousKey) {
+    nextItem = { ...row, text: expected };
+    replay.rows[replay.index] = nextItem;
     replay.offset = 0;
-    return consumeNativeContent(id, role, text.slice(expected.length), true, hostTime, call);
+    for (let i = replay.index; i < replay.positions.length; i++) replay.positions[i]++;
   }
   const matched = Math.min(expected.length, text.length);
-  if (matched === expected.length || !delta) {
-    replay.index++;
-    replay.offset = 0;
-    if (replay.index === replay.rows.length) replays.delete(id);
-  } else {
-    replay.offset += matched;
-  }
-  return { seq: row.seq, remainder: text.slice(matched) };
+  if (matched === expected.length) advance();
+  else replay.offset += matched;
+  return { index, remainder: text.slice(matched), nextItem };
 }
 
-export function insertReplayRow(rows: Message[], index: number, item: Message, request: string): void {
+// A source saved at the end of a native paragraph belongs to its suffix.
+// Only explicit live metadata for the first item stays on the prefix.
+function splitPrefix(row: Message, offset: number, suffix: Message): Message {
+  const prefix = { ...row, text: row.text.slice(0, offset), live: false };
+  if (prefix.memoryCitation === suffix.memoryCitation) delete prefix.memoryCitation;
+  transcriptRows.add(prefix);
+  return prefix;
+}
+
+export function applyItemBoundary(rows: Message[], match: ContentMatch): number {
+  const { index, nextItem } = match;
+  if (!nextItem) return index;
+  const row = rows[index];
+  rows[index] = splitPrefix(row, row.text.length - nextItem.text.length, nextItem);
+  insertAt(rows, index + 1, { ...nextItem, seq: row.seq + 1 });
+  transcriptRows.add(rows[index + 1]);
+  return index + 1;
+}
+
+export function insertReplayRow(rows: Message[], index: number, item: Message, request: string, splitAt = 0): void {
   const replay = replays.get(request)!;
-  rows.splice(index, 0, { ...item, seq: rows[index].seq, ...(pendingControl(item) && { actionSeq: item.actionSeq ?? item.seq }) });
-  let cursor = replay.index;
-  for (let position = index + 1; position < rows.length; position++) {
-    const previous = rows[position];
-    const next = resequenceAfter(previous, rows[position - 1].seq);
-    if (next === previous) break;
-    if (transcriptRows.has(previous)) transcriptRows.add(next);
-    if (replay.rows[cursor]?.seq === previous.seq) replay.rows[cursor++] = next;
-    rows[position] = next;
+  const original = rows[index];
+  if (splitAt) {
+    const native = replay.rows[replay.index];
+    const suffix = { ...native, seq: original.seq, text: native.text.slice(splitAt) };
+    const prefix = splitPrefix(original, splitAt, suffix);
+    transcriptRows.add(suffix);
+    rows.splice(index, 1, prefix, suffix);
+    index++;
+    replay.rows[replay.index] = suffix;
+    replay.offset = 0;
   }
+  for (let i = replay.index; i < replay.positions.length; i++) replay.positions[i] += splitAt ? 2 : 1;
+  insertAt(rows, index, item);
 }
 
-// If the prompt is on an older page, a unique call in the visible suffix
-// identifies the turn even when only the live stream includes thinking.
+// Compare consecutive calls when the first visible tool has a repeated path.
+// A live-only thought immediately preceding the anchor belongs to this page.
 function partialTurn(page: Message[], live: Message[]) {
   const anchor = page[0];
   if (anchor?.role !== "tool") return;
-  const hasIdentity = !!anchor.path || (typeof anchor.args === "object" && anchor.args !== null && Object.keys(anchor.args).length > 0);
-  const hasIdMatch = !!anchor.toolCallId && live.some(row =>
-    row.role === "tool" && row.toolCallId === anchor.toolCallId);
-  if (!hasIdMatch && !hasIdentity) return;
+  const calls = [];
+  for (const row of page) {
+    if (row.role === "user") break;
+    if (row.role === "tool") calls.push(row);
+  }
   let request: string | undefined;
   let match: { start: number; request: string } | undefined;
   for (let i = 0; i < live.length; i++) {
     const row = live[i];
-    if (row.role === "user") request = row.remoteRequestId;
-    if (row.role !== "tool") continue;
-    if (hasIdMatch ? row.toolCallId !== anchor.toolCallId : !sameCall(anchor, row.text, row)) continue;
-    if (match || !request) return;
-    match = { start: i, request };
+    if (startsUserTurn(row)) request = row.remoteRequestId;
+    if (!request || row.role !== "tool" || !sameCall(anchor, row.text, row)) continue;
+    let count = 0;
+    for (let j = i; j < live.length && count < calls.length && live[j].role !== "user"; j++) {
+      if (live[j].role !== "tool") continue;
+      if (!sameCall(calls[count], live[j].text, live[j])) break;
+      count++;
+    }
+    if (count < calls.length) continue;
+    if (match) return;
+    let start = i;
+    while (live[start - 1]?.role === "thinking") start--;
+    match = { start, request };
   }
   return match;
 }
@@ -196,12 +306,30 @@ function pagedStart(page: Message[], live: Message[]): number {
   if (!first) return 0;
   for (let index = live.length - 1; index > 0; index--) {
     const prompt = live[index];
-    if (prompt.role !== "user" || !prompt.remoteRequestId || prompt.remoteAcceptedAt == null) continue;
+    if (!startsUserTurn(prompt) || !prompt.remoteRequestId || prompt.remoteAcceptedAt == null) continue;
     if (matchesPrompt(first, { ...prompt, ts: prompt.remoteAcceptedAt }) &&
-        live.slice(0, index).every(row => row.role !== "user" ||
+        live.slice(0, index).every(row => !startsUserTurn(row) ||
           (row.remoteAcceptedAt != null && row.remoteAcceptedAt < prompt.remoteAcceptedAt!))) return index;
   }
   return 0;
+}
+
+// Codex stores a supplement as a plain user row. Match only the next
+// unclaimed prompt within this turn and keep replay offsets relative to its root.
+function mergeSupplement(rows: Message[], request: string, item: Message) {
+  const root = rows.findIndex(row => startsUserTurn(row) && row.remoteRequestId === request);
+  if (root < 0) return false;
+  const next = rows.findIndex((row, i) => i > root && startsUserTurn(row));
+  if (next >= 0 && matchesPrompt(rows[next], { text: item.text, ts: nativeTime(item), images: item.images ?? [] })) {
+    const saved = rows[next];
+    rows[next] = { ...saved, ...item, seq: saved.seq, ts: saved.ts };
+    transcriptRows.add(rows[next]);
+    beginReplay(rows, next + 1, request, root + 1);
+  } else {
+    finishHistoryReplay(request);
+    insertAt(rows, next < 0 ? rows.length : next, item);
+  }
+  return true;
 }
 
 /** An observer can receive several complete turns during the first read.
@@ -217,32 +345,37 @@ export function mergeInitialHistory(page: Message[], live: Message[], streaming:
     const item = live[position];
     if (position < start && !pendingControl(item) && !item.planReview) continue;
     if (item.role === "user") {
-      finishHistoryReplay(request);
+      if (request && !startsUserTurn(item) && mergeSupplement(rows, request, item)) continue;
+      if (!streaming) finishHistoryReplay(request);
       request = item.remoteRequestId;
       if (item.remoteFailed && !rows.some(row => row.remoteRequestId === request)) {
-        const retry = live.slice(position + 1).find(row => row.role === "user");
-        const index = retry?.text === item.text && retry.remoteAcceptedAt != null
-          ? rows.findIndex(row => matchesPrompt(row, { ...retry, ts: retry.remoteAcceptedAt! })) : -1;
+        const retry = live.slice(position + 1).find(startsUserTurn);
+        const saved = item.remoteAcceptedAt == null ? -1 : findPrompt(rows, { ...item, ts: item.remoteAcceptedAt });
+        const retryIndex = retry && promptText(retry.text) === promptText(item.text) && retry.remoteAcceptedAt != null
+          ? findPrompt(rows, { ...retry, ts: retry.remoteAcceptedAt }) : -1;
+        // History can include a successful retry before its launch echo.
+        // Leave an answered prompt unclaimed by a failed, output-free attempt.
+        const laterAnswer = !retry && saved >= 0 && live[position + 1] == null &&
+          rows[saved + 1]?.role === "assistant" && transcriptRows.has(rows[saved + 1]) &&
+          !(item.remoteFailedAt != null && nativeTime(rows[saved + 1]) <= item.remoteFailedAt);
+        const index = laterAnswer ? saved : saved >= 0 && saved < retryIndex ? -1 : retryIndex;
         if (index >= 0) {
-          rows.splice(index, 0, item);
-          for (let i = index; i < rows.length; i++) {
-            const prev = rows[i];
-            rows[i] = resequenceAfter(prev, rows[i - 1]?.seq ?? 0);
-            if (transcriptRows.has(prev)) transcriptRows.add(rows[i]);
-          }
+          insertAt(rows, index, item);
           request = undefined;
           continue;
         }
       }
       if (request && item.remoteAcceptedAt !== undefined && claimNativePrompt(rows, request, {
-        text: item.text, images: item.imagesWithheld ? null : (item.images ?? []), ts: item.remoteAcceptedAt, computerUse: item.computerUse,
+        localPrompt: item.localPrompt,
+        text: item.text, images: item.imagesWithheld ? null : (item.images ?? []), ts: item.remoteAcceptedAt,
+        remoteFailed: item.remoteFailed, remoteFailedAt: item.remoteFailedAt,
       })) continue;
     } else {
-      const matched = consumeNativeContent(request, item.role, item.text, true, undefined, item);
+      const matched = consumeNativeContent(rows, request, item.role, item.text, true, undefined, item, item.assistantItemKey);
       if (matched) {
-        const index = rows.findIndex((row) => row.seq === matched.seq);
+        const index = applyItemBoundary(rows, matched);
         if (matched.insertBefore && request) {
-          insertReplayRow(rows, index, item, request);
+          insertReplayRow(rows, index, item, request, matched.splitAt);
           continue;
         }
         const native = rows[index];
@@ -253,6 +386,14 @@ export function mergeInitialHistory(page: Message[], live: Message[], streaming:
           } : {}),
           text: native.text + matched.remainder };
         transcriptRows.add(rows[index]);
+        continue;
+      }
+    }
+    if (request && item.role !== "user") {
+      const anchor = rows.findIndex(row => row.role === "user" && row.remoteRequestId === request);
+      const next = rows.findIndex((row, i) => i > anchor && startsUserTurn(row));
+      if (anchor >= 0 && next >= 0) {
+        insertAt(rows, next, item);
         continue;
       }
     }

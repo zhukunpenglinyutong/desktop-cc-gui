@@ -2,6 +2,7 @@ import { elapsedTurnMs } from "./engine-display";
 import { ipc, type Message } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import { computerUseRuns, ownsComputerUse, setComputerUseShortcut } from "./computer-use";
+import { originalPrompt } from "./message-order";
 import { codexProviderError, errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { turnAwaitsUser, turnReplyText } from "./turn-notice";
@@ -14,7 +15,7 @@ import {
   drainPending,
   stoppingRuns,
   hasUnackedSend,
-  observedRuns,
+  preparingRun,
   staleRunKey,
   patchSession,
   rememberSettledRun,
@@ -198,26 +199,22 @@ function usageSnapshot(totals: ParsedUsage): Record<string, number> {
   };
 }
 
-// A resumed turn can end between a local send and its ACK (or just after
-// the ACK). Settle the old rows, but leave the composer and queue to the
-// registered send. Remember the overlap even after the old route is gone.
-function hasConcurrentObserver(event: ChatEngineEvent, key: string): boolean {
-  if (!observedRuns.get(event.runId)?.overlapping) return false;
+// A resumed Claude turn can replace a send during plugin preparation.
+// Once registered, the new send owns its queue even if the prior turn ends first.
+function hasConcurrentRun(event: ChatEngineEvent, key: string, resumedRunId?: string): boolean {
+  const resumed = event.engine === "claude" && resumedRunId === event.runId;
+  const preparing = preparingRun(key);
+  // A legacy host can replace the provisional ID before replaying early events.
+  if (!resumed && preparing && preparing !== event.runId &&
+      preparing !== runLifecycles.get(event.runId)?.turnId) return true;
+  let concurrent = false;
   for (const [id, route] of runRouting) {
-    if (id !== event.runId && route === key && !stoppingRuns.has(id)) return true;
+    if (id === event.runId || route !== key || stoppingRuns.has(id)) continue;
+    const owner = runLifecycles.get(id);
+    if (resumed && owner) owner.priorTurnSettled = true;
+    concurrent = true;
   }
-  return false;
-}
-
-function hasLocalSuccessor(event: ChatEngineEvent, key: string): boolean {
-  if (event.engine !== "claude") return false;
-  for (const [id, lifecycle] of runLifecycles) {
-    if (id !== event.runId && runRouting.get(id) === key && !stoppingRuns.has(id)) {
-      lifecycle.priorTurnSettled = true;
-      return true;
-    }
-  }
-  return false;
+  return concurrent;
 }
 
 function flushLastFrame(event: ChatEngineEvent, key: string, deps: EngineEventDeps) {
@@ -256,12 +253,14 @@ export function onError(
   // Fold unflushed chunks into rows and settle them: the turn stops here,
   // and the scheduled flush must not write them in after the fact.
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = hasConcurrentObserver(event, key) ||
-    (prev.resumedRunId === event.runId && hasLocalSuccessor(event, key));
+  const continuing = hasConcurrentRun(event, key, prev.resumedRunId);
   const owner = providerError && !continuing && !prev.interrupted
     ? runLifecycles.get(event.runId) : undefined;
-  const input = owner?.sessionId && sessionKey(owner.engine, owner.sessionId, owner.workspace.path) === key
+  const submitted = owner?.sessionId && sessionKey(owner.engine, owner.sessionId, owner.workspace.path) === key
     ? owner.codexInput : undefined;
+  const input = submitted && {
+    ...submitted, row: prev.messages.find(row => originalPrompt(row) === submitted.row) ?? submitted.row,
+  };
   const pending = drainPending(key);
   deps.set((s) => {
     const cur = s.bySession[key] ?? EMPTY_SESSION;
@@ -500,8 +499,7 @@ export function onDone(
   if (askLoops.get(key)?.runId === event.runId) askLoops.delete(key);
   if (deps.get().bySession[key]?.compaction) patchSession(deps.set, key, { compaction: null });
   const prev = deps.get().bySession[key] ?? EMPTY_SESSION;
-  const continuing = hasConcurrentObserver(event, key) ||
-    (prev.resumedRunId === event.runId && hasLocalSuccessor(event, key));
+  const continuing = hasConcurrentRun(event, key, prev.resumedRunId);
   flushLastFrame(event, key, deps);
   settleReply(event, key, deps, prev, continuing);
   // The run is over: drop its routing entry so the map cannot grow forever.

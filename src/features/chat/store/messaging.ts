@@ -18,6 +18,7 @@ import {
 } from "./stream";
 import { ASK_OTHER_OPTION, askLoops, beginAskSubmit, revertAskSubmit } from "./ask-loop";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
+import { originalPrompt } from "./message-order";
 import { patchPlanReview, planReviewsIn, updatePendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
 import type { LoadHistoryPage, StoreGet, StoreSet, StoreSubscribe } from "./context";
@@ -418,7 +419,7 @@ export function createMessagingActions(
         ) ?? (keyOfTarget(null, s.active) === key ? s.active : null);
       if (!tab) return false;
       return sendPrompt(tab, lastUser.text, lastUser.images ?? [], {
-        computerUse: lastUser.computerUse === true || computerUseRows.has(lastUser),
+        computerUse: computerUseRows.has(originalPrompt(lastUser)),
       });
     },
 

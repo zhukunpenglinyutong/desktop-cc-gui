@@ -74,8 +74,7 @@ export async function listExternalSessionMetas(): Promise<SessionMeta[]> {
   const settled = await Promise.allSettled(
     [...sources.values()].map((list) => Promise.resolve().then(list)),
   );
-  const out: SessionMeta[] = [];
-  const seen = new Set<string>();
+  const seen = new Map<string, SessionMeta>();
   for (const r of settled) {
     if (r.status !== "fulfilled" || !Array.isArray(r.value)) continue;
     const rows =
@@ -86,17 +85,31 @@ export async function listExternalSessionMetas(): Promise<SessionMeta[]> {
           r.value.slice(0, MAX_ROWS_PER_SOURCE))
         : r.value;
     for (const row of rows) {
-      if (!row?.engine || !row?.sessionId || !row?.workspacePath) continue;
-      const key = `${row.engine}/${row.sessionId}/${row.workspacePath}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (typeof row?.engine !== "string" || !row.engine ||
+          typeof row.sessionId !== "string" || !row.sessionId ||
+          typeof row.workspacePath !== "string" || !row.workspacePath) continue;
+      const key = JSON.stringify([row.engine, row.sessionId, row.workspacePath]);
       // 插件输入的字段类型防御:不合规字段回落缺省,不透传进 SessionMeta。
       const updatedAt = typeof row.updatedAt === "number" ? row.updatedAt : null;
       // Leave missing titles empty so the UI can localize them on language changes.
       const title = typeof row.title === "string" ? row.title : "";
       const remotePath =
         typeof row.remotePath === "string" && row.remotePath ? row.remotePath : undefined;
-      out.push({
+      const prior = seen.get(key);
+      if (prior) {
+        // A pathless legacy source is fine. Never pick between conflicting
+        // transcripts based on plugin registration order.
+        if (!prior.remotePathConflict && remotePath) {
+          if (prior.remotePath && prior.remotePath !== remotePath) {
+            prior.remotePathConflict = true;
+            prior.remotePath = undefined;
+          } else {
+            prior.remotePath = remotePath;
+          }
+        }
+        continue;
+      }
+      seen.set(key, {
         engine: row.engine,
         sessionId: row.sessionId,
         workspacePath: row.workspacePath,
@@ -108,5 +121,5 @@ export async function listExternalSessionMetas(): Promise<SessionMeta[]> {
       });
     }
   }
-  return out;
+  return [...seen.values()];
 }

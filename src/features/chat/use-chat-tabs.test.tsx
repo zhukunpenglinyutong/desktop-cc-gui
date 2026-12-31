@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { BROWSER_TAB_PREFIX, useBrowserStore } from "@/features/browser/store";
+import { useFilesStore } from "@/features/files/store";
 import {
   MISSION_WORKBENCH_TAB_KEY,
   resetMissionStore,
@@ -186,13 +187,44 @@ describe("useChatTabs beta entry gate", () => {
   });
 });
 
-describe("batch tab close handlers", () => {
+describe("tab selection and close handlers", () => {
   let handlersRef: { current: UseChatTabsResult | null } = { current: null };
 
   function HandlersProbe() {
     handlersRef.current = useChatTabs({ setDialog: () => {} });
     return null;
   }
+
+  it("targets the focused tab without hiding the other half of a file split", () => {
+    const path = "/w/notes.ts";
+    const chat = { engine: "claude", sessionId: "1", workspacePath: "/w" };
+    const previous = useFilesStore.getState();
+    const { focusTab } = useChatStore.getState();
+    useChatStore.setState({ openTabs: [chat], active: chat, focusTab: () => {} });
+    useFilesStore.setState({
+      openFiles: [path], activeFilePath: path, fileSplit: { side: "left", focus: "editor" },
+      fileStates: { [path]: { path, loading: false, error: null, loadNonce: 0, content: null } },
+    });
+    try {
+      act(() => root.render(<HandlersProbe />));
+      expect(handlersRef.current?.activeTabKey).toBe("file:" + path);
+      act(() => handlersRef.current?.handleTabSelect("claude/1"));
+      expect(handlersRef.current?.activeTabKey).toBe("claude/1");
+      expect(handlersRef.current?.activeFilePath).toBe(path);
+      act(() => handlersRef.current?.handleTabSelect("file:" + path));
+      expect(useFilesStore.getState().fileSplit).toEqual({ side: "left", focus: "editor" });
+      act(() => useFilesStore.getState().focusFileSplit("chat"));
+      expect(handlersRef.current?.activeTabKey).toBe("claude/1");
+      act(() => handlersRef.current?.handleTabSelect(PLUGIN_HUB_TAB_KEY));
+      expect(useFilesStore.getState().fileSplit).toBeNull();
+      expect(handlersRef.current?.activeFilePath).toBeNull();
+    } finally {
+      act(() => {
+        useFilesStore.setState(previous, true);
+        useChatStore.setState({ focusTab });
+      });
+    }
+  });
 
   it("closes tabs to the left and to the right of target session tab", () => {
     useChatStore.setState({

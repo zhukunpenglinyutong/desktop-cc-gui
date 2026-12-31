@@ -1,4 +1,6 @@
 import i18n from "@/lib/i18n";
+import { requestAppClose } from "@/lib/close-confirm";
+import { isWeb } from "@/lib/platform";
 import { commandRegistry } from "@ccgui/plugin-sdk";
 import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 import { useShortcutsStore } from "@/features/shortcuts/store";
@@ -77,3 +79,12 @@ commandRegistry.register({
     useShortcutsStore.getState().setGuideOpen(true);
   },
 });
+
+// Also reachable on desktops without a system tray.
+if (!isWeb) {
+  commandRegistry.register({
+    id: "builtin:quitApp",
+    title: () => i18n.t("common.quitApp"),
+    run: requestAppClose,
+  });
+}

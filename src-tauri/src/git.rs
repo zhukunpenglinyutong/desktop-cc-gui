@@ -7,6 +7,7 @@ mod remote;
 mod repository;
 mod status;
 mod tree;
+mod vcs_cache;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use status::git_status_blocking;
 pub(crate) use status::{repository_status, INDEX_ENTRY_SKIP_WORKTREE};
 pub use tree::file_tree_colors;
 use tree::{repository_summaries_blocking, tree_status_blocking, TreeSnapshots};
+pub(crate) use vcs_cache::{invalidate_workspace_vcs_metadata, workspace_vcs_metadata_cached};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +36,7 @@ pub struct GitFileEntry {
     pub additions: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletions: Option<usize>,
+    pub discardable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -49,6 +52,20 @@ pub struct GitStatus {
     pub ahead: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behind: Option<usize>,
+}
+
+/// The changes panel's reviewed commit scope. Older clients omit it.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitExpectation {
+    pub branch: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub to_stage: Vec<String>,
+    #[serde(default)]
+    pub to_unstage: Vec<String>,
+    /// Older clients reviewed paths only. An explicit empty list permits no deletion.
+    pub deletions: Option<Vec<String>>,
 }
 
 /// Compact status for a directory that is itself a Git worktree root,
@@ -194,10 +211,16 @@ pub async fn git_discard(path: String, files: Vec<String>) -> Result<(), String>
 }
 
 #[tauri::command]
-pub async fn git_commit(path: String, message: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || git_commit_blocking(&path, &message))
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn git_commit(
+    path: String,
+    message: String,
+    expected: Option<GitCommitExpectation>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git_commit_blocking(&path, &message, expected.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -227,12 +250,22 @@ pub async fn git_branches(path: String) -> Result<Vec<BranchInfo>, String> {
 /// exists, so it keeps to the registered workspaces like the file tree's
 /// create commands — the remote bridge routes here too.
 #[tauri::command]
-pub fn git_init(
+pub async fn git_init(
     db: tauri::State<'_, std::sync::Arc<crate::db::Db>>,
     path: String,
 ) -> Result<(), String> {
-    crate::files::ensure_allowed(&path, &db)?;
-    init_repository(&path)
+    let db = std::sync::Arc::clone(db.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let allowed = crate::files::ensure_allowed(&path, &db)?;
+        let path = dunce::simplified(&allowed)
+            .to_str()
+            .ok_or("invalid workspace path")?;
+        let gate = mutation::repo_write_gate(path);
+        let _queued = gate.lock();
+        init_repository(path)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

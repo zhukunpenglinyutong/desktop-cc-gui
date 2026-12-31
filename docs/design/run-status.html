@@ -1,0 +1,1219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>运行状态 · CC GUI 交互设计稿</title>
+  <!-- 独立设计稿。文件名、增删统计与代理名取自截图，路径、代码、对话、耗时为演示数据。 -->
+  <link rel="icon" href="data:image/png;base64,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">
+  <style>
+/* Nengyong Bot 的中性阶、系统字体与分段控件尺寸。 */
+:root {
+  color-scheme: light;
+  --ground: #f2f3f5; --canvas: #fafafa; --surface: #fff;
+  --line: #e9e9ea; --well: #f0f0f1; --hover: #f3f4f5;
+  --ink: #1a1a1a; --soft: #606064; --muted: #69696e; --faint: #99999e;
+  --plus: #0f7954; --minus: #bd3640; --blue: #285fc9;
+  --raised: 0 0 0 1px #00000009, 0 1px 3px #0000000f;
+  --pop: 0 0 0 1px #0000000b, 0 8px 24px #00000014, 0 2px 5px #00000007;
+  --sharp: cubic-bezier(.165,.84,.44,1);
+  --mono: "SF Mono", Menlo, Consolas, monospace;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --ground: #121213; --canvas: #1c1c1c; --surface: #262626;
+  --line: #373737; --well: #323232; --hover: #343434;
+  --ink: #ececec; --soft: #bcbcbc; --muted: #a5a5a5; --faint: #888;
+  --plus: #48cd9b; --minus: #ff8086; --blue: #80aeff;
+  --raised: 0 0 0 1px #ffffff0f, 0 1px 4px #0002;
+  --pop: 0 0 0 1px #ffffff12, 0 8px 24px #0004;
+}
+* { box-sizing: border-box; }
+html { background: var(--ground); color: var(--ink); }
+body {
+  margin: 0; min-height: 100vh; min-height: 100dvh;
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: color-mix(in srgb, var(--blue) 22%, transparent); }
+button, textarea, select { border: 0; font: inherit; color: inherit; background: transparent; margin: 0; padding: 0; }
+button, select { cursor: pointer; }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+  border-radius: 7px; user-select: none; transition: background-color .13s, color .13s, transform .14s var(--sharp); }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+button:active:not(:disabled,.proto-picker-item) { transform: scale(.97); }
+@media (hover:hover) {
+  button:hover:not(:disabled,.proto-picker-item) { background-color: var(--hover); color: var(--ink); }
+}
+svg.icon { width: var(--size,16px); height: var(--size,16px); stroke: currentColor; stroke-width: 1.8;
+  stroke-linejoin: round; stroke-linecap: round; fill: none; flex: none; }
+.square { width: 30px; height: 30px; color: var(--soft); flex: none; --size: 16px; }
+.truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fill { flex: 1; min-width: 0; }
+.divider { width: 1px; height: 15px; background: var(--line); margin: 0 5px; }
+.subdued { color: var(--muted); font-size: 13px; font-weight: 400; }
+.bound { width: min(1024px, 100% - 64px); margin-inline: auto; }
+.reviewbar, .notes, .brand, .settings, .scene, .titlebar, .project, .branch, .sender,
+.tools, .seg, .summary, .controls, .panel-head, .group-line, .numbers, .meta, .keys {
+  display: flex; align-items: center;
+}
+.reviewbar, .notes { justify-content: space-between; font-size: 13px; color: var(--soft); }
+.reviewbar { height: 84px; }
+.brand { gap: 9px; }
+.brand h1 { font-size: 15px; font-weight: 600; color: var(--ink); margin: 0; }
+.subtitle { color: var(--muted); margin-left: 1px; }
+.settings { gap: 12px; }
+.scene { position: relative; gap: 8px; --size: 14px; }
+.scene select {
+  appearance: none; padding: 5px 28px 5px 11px; background: var(--surface);
+  color: var(--ink); border-radius: 9px; box-shadow: var(--raised); height: 32px;
+}
+.scene select:hover { background: var(--canvas); }
+.scene svg { position: absolute; right: 8px; pointer-events: none; }
+#theme { --size: 18px; }
+.notes { height: 56px; font-size: 12.5px; color: var(--muted); padding-inline: 2px; }
+.keys { gap: 4px; }
+kbd { font: inherit; font-size: 12px; line-height: 19px; height: 20px; min-width: 20px;
+  padding: 0 4px; text-align: center; background: var(--canvas); box-shadow: var(--raised); border-radius: 5px; }
+kbd:nth-child(3), kbd:last-child { margin-right: 3px; }
+kbd:last-child { margin-left: 12px; }
+.toast { position: fixed; bottom: 26px; left: 50%; transform: translate(-50%,0); color: var(--surface);
+  font-size: 13px; background: var(--ink); border-radius: 10px; padding: 9px 15px; box-shadow: var(--pop); z-index: 12; }
+.toast:empty { display: none; }
+
+/* 会话窗口。输入框和状态面板共用 768px 轨道。 */
+#stage {
+  min-height: 470px; height: clamp(470px, 100vh - 140px, 810px);
+  height: clamp(470px, 100dvh - 140px, 810px);
+  margin-block: max(0px, (100dvh - 950px) * .38) 0;
+  background: var(--canvas); border-radius: 18px;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / .06), 0 10px 38px rgb(0 0 0 / .055), 0 2px 6px rgb(0 0 0 / .025);
+  overflow: hidden; display: flex; flex-direction: column; position: relative;
+  container-type: size;
+}
+[data-theme=dark] #stage { box-shadow: 0 0 0 1px #ffffff18, 0 10px 38px #0003; }
+.titlebar { flex: none; height: 52px; padding: 0 22px; gap: 11px; font-size: 14px; border-bottom: 1px solid var(--line); }
+.titlebar h2 { margin: 0; font-size: 14px; font-weight: 550; }
+.project, .branch { gap: 7px; color: var(--soft); font-size: 13px; white-space: nowrap; }
+.titlebar > .icon { --size: 13px; color: var(--faint); }
+.branch { margin-left: auto; --size: 14px; }
+.layout { flex: 1; display: flex; min-height: 0; position: relative; }
+.thread { min-width: 0; flex: 1; padding: 0 32px 26px; }
+.column { max-width: 768px; height: 100%; margin: auto; display: flex; flex-direction: column; }
+.timeline { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 0 5px; }
+.messages { display: flex; flex-direction: column; gap: 21px; padding: 24px 1px 22px; min-height: 100%; }
+.bubble { background: var(--well); padding: 10px 16px; border-radius: 17px; align-self: flex-end;
+  max-width: 88%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sender { gap: 8px; font-size: 14px; font-weight: 600; margin-bottom: 6px; --size: 19px; }
+.sender time { font-size: 12.5px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+.reply { line-height: 1.72; margin: 0; text-wrap: pretty; }
+.more-context { margin-top: 9px; color: var(--soft); font-size: 14px; }
+.more-context code { font: 12.5px var(--mono); }
+.layout[data-mode="1"] .more-context { display: none; }
+.composer { position: relative; flex: none; margin-top: 12px; border-radius: 19px; padding: 14px 13px 11px;
+  box-shadow: var(--raised); background: var(--surface); }
+.composer:focus-within { box-shadow: 0 0 0 1px color-mix(in srgb,var(--ink) 25%,transparent), 0 2px 6px #00000009; }
+textarea { display: block; width: 100%; height: 35px; resize: none; padding: 0 5px; outline: none !important; caret-color: var(--blue); }
+textarea::placeholder { color: var(--muted); }
+.tools { gap: 5px; font-size: 13px; color: var(--soft); margin-top: 5px; }
+.tools button:not(.square) { height: 30px; padding-inline: 7px; }
+.tools .icon:last-child:not(:first-child) { --size: 13px; color: var(--muted); }
+.tools .add { --size: 19px; }
+.tools .send { background: var(--ink); color: var(--surface); --size: 19px; border-radius: 50%; width: 33px; height: 33px; margin-left: auto; }
+.tools .send:disabled { background: var(--well); color: var(--faint); }
+.tools .send:not(:disabled):hover { background: var(--ink); color: var(--surface); opacity: .83; }
+.detail-top button:disabled { opacity: .35; }
+[data-theme=dark] .seg button[aria-pressed=true] { background-color: #484848; }
+.menu { position: absolute; z-index: 6; left: 0; bottom: calc(100% + 7px); width: max-content; max-width: min(320px, 100cqw - 28px);
+  max-height: min(300px,50cqh); overflow: auto; padding: 5px; border-radius: 12px; background: var(--surface); box-shadow: var(--pop);
+  font-size: 13px; transform-origin: left bottom; animation: pop .14s var(--sharp); }
+.menu button { display: flex; justify-content: flex-start; gap: 9px; padding: 7px 10px; width: 100%; }
+.menu button > svg:last-child { margin-left: auto; --size: 14px; }
+.menu p { margin: 5px 10px; font-size: 12.5px; color: var(--muted); }
+.menu:empty { display: none; }
+.menu-host, .dock { position: relative; flex: none; }
+.menu-host.end .menu { right: 0; left: auto; transform-origin: right bottom; }
+
+/* 一行摘要，三种展开方式。 */
+.sheet, .popover, .inspector { background: var(--surface); }
+.sheet { border-radius: 16px; box-shadow: var(--raised); transition: box-shadow .16s, background-color .16s; }
+.sheet:not(.open) { background: transparent; box-shadow: none; }
+.panel-head { padding: 10px 11px 10px 12px; gap: 7px; min-height: 50px; }
+.sheet:not(.open) .panel-head { padding: 0; min-height: 32px; }
+.seg { gap: 2px; padding: 2px; background: var(--well); border-radius: 10px; }
+.seg button, .summary button:not(.square) { height: 28px; padding: 0 12px; font-size: 13px; gap: 6px; color: var(--soft); --size: 15px; }
+.seg button { border-radius: 7px; }
+.seg button[aria-pressed=true], .seg button[aria-pressed=true]:hover {
+  color: var(--ink); font-weight: 500; box-shadow: var(--raised); background-color: var(--surface);
+}
+.count, .duration, .numbers, .position { font-variant-numeric: tabular-nums; }
+.count { color: var(--muted); font-weight: 400; }
+.controls { gap: 1px; margin-left: auto; }
+.controls .square { color: var(--muted); --size: 17px; }
+.numbers { gap: 10px; font-size: 13px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.inc { color: var(--plus); }
+.dec, .failed { color: var(--minus); }
+.totals { margin-left: auto; font-size: 13px; white-space: nowrap; }
+.totals .numbers { gap: 9px; font-size: 13.5px; }
+.totals + .controls { margin-left: 2px; }
+.section-body { border-top: 1px solid var(--line); }
+.body-scroll { max-height: min(44cqh, 305px); overflow-y: auto; overscroll-behavior: contain; scroll-padding: 6px; }
+.rows { padding: 6px 7px 7px; }
+.row { width: 100%; height: 37px; display: flex; justify-content: flex-start;
+  gap: 10px; padding: 0 10px; border-radius: 8px; font-size: 14px; text-align: left; }
+.row:active:not(:disabled) { transform: scale(.995); }
+.row:focus-visible { outline-offset: -2px; }
+.row .name { font-weight: 450; flex: 0 0 auto; max-width: calc(100% - 143px); }
+.folder { font-size: 12.5px; color: var(--muted); flex: 1; min-width: 0; }
+.filetype { display: inline-flex; width: 17px; height: 17px; align-items: center; justify-content: center; flex: none; }
+.filetype b { display: grid; place-items: center; width: 16px; height: 16px; border-radius: 3.5px;
+  background: #347bc1; color: white; font: bold 9px/1 -apple-system,BlinkMacSystemFont,sans-serif; }
+.filetype .tsx { font-size: 7.3px; }
+.filetype .js { background: #f2d341; color: #473e10; }
+.filetype .dts { color: #347bc1; background: transparent; border: 1.3px solid currentColor; }
+[data-theme=dark] .filetype .dts { color: #82bafb; }
+.row .numbers { margin-left: auto; text-align: right; gap: 12px; justify-content: flex-end; }
+.row .inc { min-width: 34px; }
+.row .zero { color: var(--muted); }
+.row .dec { min-width: 28px; }
+.into { flex: none; display: inline-flex; color: var(--faint); --size: 14px; transition: transform .15s var(--sharp); }
+.row:hover .into, .row:focus-visible .into { color: var(--soft); transform: translateX(2px); }
+.agent { height: 45px; }
+.agent .name { font-size: 14px; }
+.duration { font-size: 12.5px; color: var(--muted); margin-left: auto; }
+.state { display: inline-flex; align-items: center; --size: 17px; }
+.complete { color: var(--plus); }
+.live { color: var(--blue); }
+.live svg { animation: spin 1.2s linear infinite; }
+.agent em { font-style: normal; font-size: 12.5px; }
+.single { justify-content: end; display: flex; }
+.summary { gap: 3px; font-size: 13px; min-height: 32px; }
+.summary button:not(.square) { padding: 0 8px; height: 31px; }
+.summary button[aria-expanded=true] { background: var(--well); color: var(--ink); }
+.summary .numbers { gap: 7px; margin-left: 2px; }
+.summary .square { margin-left: auto; }
+.summary button > .icon:last-child { --size: 13px; color: var(--muted); transition: transform .15s var(--sharp); }
+.summary button[aria-expanded=true] > .icon:last-child { transform: rotate(180deg); }
+.popover { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 4; width: min(465px,100%);
+  border-radius: 14px; box-shadow: var(--pop); transform-origin: left bottom; }
+.popover .panel-head, .inspector .panel-head { padding: 7px 10px 7px 17px; min-height: 44px; font-size: 14px; }
+.popover .row { height: 33px; font-size: 13.5px; gap: 8px; }
+.popover .agent { height: 38px; }
+.popover .body-scroll { max-height: min(48cqh,330px); }
+.popover .folder, .inspector .folder { display: none; }
+.popover .row .into, .inspector .row .into { display: none; }
+.popover .row .name, .inspector .row .name { max-width: calc(100% - 113px); }
+.popover strong, .inspector strong { font-weight: 550; }
+.inspector { width: min(382px, 41%); flex: none; border-left: 1px solid var(--line); display: flex; flex-direction: column; }
+.inspector .panel-head { min-height: 50px; padding-left: 16px; border-bottom: 1px solid var(--line); }
+.inspector .body-scroll { max-height: none; flex: 1; }
+.inspector .row { font-size: 13.5px; height: 34px; gap: 8px; }
+.inspector .agent { height: 38px; }
+.group-line { padding: 0 16px; border-radius: 0; width: 100%; gap: 7px; justify-content: flex-start; font-size: 13px; font-weight: 500; height: 43px;
+  --size: 14px; background-color: var(--canvas); }
+.group-line[aria-expanded=false] > svg:first-child { transform: rotate(-90deg); }
+.group-line[aria-expanded=false] { border-bottom: 1px solid var(--line); }
+.group-line .numbers { margin-left: auto; }
+.group-line[aria-expanded=true] + .rows { padding-top: 4px; }
+.inspector .rows + .group-line { border-top: 1px solid var(--line); }
+.inspector .rows, .inspector .detail { border-bottom: 0; }
+.inspector .row .agent-id { display: none; }
+.inspector .group-line > svg { transition: transform .15s var(--sharp); }
+.inspector .rows { overflow: hidden; }
+.inspector .group-line:active { transform: none; }
+.screen { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@keyframes pop { from { transform: translateY(3px) scale(.98); opacity: 0; } }
+@keyframes reveal { from { transform: translateX(5px); opacity: .3; } }
+@keyframes slide { from { transform: translateX(16px); opacity: 0; } }
+@media (prefers-reduced-motion:no-preference) {
+  .popover { animation: pop .15s var(--sharp); }
+  .inspector { animation: slide .2s var(--sharp); }
+  .detail { animation: reveal .16s var(--sharp); }
+}
+
+/* 详情在原区域中打开，返回后恢复滚动位置和焦点。 */
+.detail-top { display: flex; align-items: center; gap: 7px; padding: 7px 11px 7px 9px; font-size: 14px; }
+.detail-top strong { font-weight: 550; }
+.position { font-size: 12.5px; color: var(--muted); min-width: 30px; text-align: center; }
+.pathline { display: flex; gap: 8px; align-items: center; padding: 0 17px 10px; color: var(--soft); font-size: 12.5px; }
+.pathline .path { overflow-wrap: anywhere; }
+.pathline .square { width: 24px; height: 24px; --size: 14px; }
+.pathline .numbers { margin-left: auto; }
+.excerpt { padding: 8px 0 10px; border-top: 1px solid var(--line); font: 12.5px/1.76 var(--mono); }
+.excerpt .line { display: grid; grid-template-columns: 38px 18px 1fr; padding: 0 10px; }
+.excerpt .line > span:first-child { color: var(--muted); text-align: right; padding-right: 11px; user-select: none; }
+.excerpt .line > b { user-select: none; font-weight: 500; }
+.excerpt code { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.line.add { background: color-mix(in srgb, var(--plus) 9%, transparent); }
+.line.del { background: color-mix(in srgb, var(--minus) 9%, transparent); }
+.caption { font-size: 12.5px; color: var(--muted); padding: 0 18px 10px; }
+.brief { padding: 0 19px 16px; font-size: 14px; }
+.brief .meta { gap: 7px; flex-wrap: wrap; font-size: 12.5px; color: var(--soft); }
+.brief h3 { font-size: 13px; color: var(--soft); font-weight: 500; margin: 14px 0 3px; }
+.brief p { margin: 0; }
+.brief .related { margin-top: 14px; padding: 6px 9px; background: var(--well); font-size: 13px; --size: 14px; }
+.sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+@container (height < 710px) {
+  .thread { padding-bottom: 19px; }
+  .messages { padding-block: 18px; gap: 16px; }
+  .row { height: 34px; }
+  .agent { height: 42px; }
+  .sheet .body-scroll { max-height: min(46cqh, 310px); }
+  .composer { padding-block: 11px 10px; }
+  textarea { height: 31px; }
+}
+@container (height < 630px) {
+  .titlebar { height: 46px; }
+  .messages { padding-block: 13px; gap: 12px; }
+  .sender { margin-bottom: 3px; }
+  .bubble { padding-block: 7px; }
+  .row { height: 32px; }
+  .agent { height: 39px; }
+  .panel-head { padding-block: 8px; }
+}
+@container (height < 560px) {
+  .sheet .body-scroll { max-height: min(47cqh, 239px); }
+  .popover .body-scroll { max-height: 41cqh; }
+  .thread { padding-bottom: 12px; }
+  .messages { padding: 10px 0; }
+  .composer { margin-top: 8px; }
+}
+@container (width < 835px) {
+  .thread { padding-inline: 20px; }
+  .titlebar { padding-inline: 19px; }
+  .inspector { position: absolute; z-index: 8; inset: 0 0 0 auto; width: min(390px, 94%); box-shadow: var(--pop); }
+  .screen { display: block; position: absolute; z-index: 7; inset: 0 min(390px,94%) 0 0; background: #0002; }
+}
+@media (max-width: 820px) {
+  .bound { width: calc(100% - 32px); }
+  .subtitle, .scene > span { display: none; }
+}
+@media (max-width: 660px) {
+  .brand h1, .keys { display: none; }
+  .settings { gap: 4px; }
+  .brand img { width: 25px; height: 25px; }
+  .notes { justify-content: center; font-size: 12px; height: 44px; }
+  #stage { height: calc(100dvh - 128px); margin-top: 0; }
+}
+@media (max-width: 570px) {
+  .reviewbar { height: 116px; padding-top: 66px; }
+  .brand h1 { display: block; font-size: 14px; }
+  .bound { width: calc(100% - 20px); }
+  .brand { gap: 6px; }
+  .reviewbar { padding-inline: 4px; }
+  #stage { height: calc(100dvh - 160px); border-radius: 14px; }
+}
+@container (width < 610px) {
+  .branch, .divider, .folder, .agent-id, .totals .subdued { display: none; }
+  .titlebar { padding-inline: 15px; gap: 7px; height: 45px; }
+  .project { font-size: 12px; min-width: 0; }
+  .titlebar h2 { font-size: 13px; }
+  .thread { padding-inline: 12px; padding-bottom: 16px; }
+  .messages { padding-block: 15px; gap: 15px; font-size: 14px; }
+  .bubble { padding: 8px 13px; }
+  .reply { line-height: 1.65; }
+  .layout[data-mode="2"] .more-context { display: none; }
+  .panel-head { padding: 8px; gap: 4px; min-height: 46px; }
+  .seg button, .summary button:not(.square) { padding: 0 7px; gap: 4px; }
+  .totals + .controls { margin-left: 0; }
+  .controls .square { width: 26px; }
+  .row { padding: 0 6px; gap: 7px; font-size: 13.5px; }
+  .row .name { max-width: calc(100% - 126px); }
+  .row .numbers { gap: 7px; }
+  .row .inc { min-width: 32px; }
+  .row .dec { min-width: 25px; }
+  .agent .name { max-width: calc(100% - 154px); }
+  .row .into { --size: 12px; }
+  .numbers, .totals .numbers { font-size: 12.5px; }
+  .tools { gap: 1px; font-size: 12.5px; }
+  .composer { padding: 12px 10px 9px; }
+  textarea { font-size: 14px; }
+  .detail-top { gap: 4px; }
+  .detail-top .square { width: 25px; }
+  .sheet .seg button > svg { display: none; }
+  .controls .divider { display: none; }
+  .summary { gap: 0; }
+}
+@container (width < 380px) {
+  .seg button, .summary button:not(.square) { font-size: 12.5px; padding-inline: 6px; }
+  .summary button:not(.square) > svg:last-child { display: none; }
+  .totals .numbers, .summary .numbers { gap: 5px; }
+  .row .into { display: none; }
+  .row .name { max-width: calc(100% - 102px); }
+  .titlebar .project { max-width: 42%; }
+  .segment-long { display: none; }
+  .tools .permission > svg:first-child { display: none; }
+  .sheet .seg .state { --size: 14px; }
+}
+@container (width < 335px) {
+  .panel-head { gap: 1px; padding-inline: 5px; }
+  .seg button { padding-inline: 4px; }
+  .summary button:not(.square) > svg:first-child, .tools .permission { display: none; }
+  .sheet .controls .square { width: 24px; }
+  .sheet.open .controls .more { display: none; }
+  .row .name { max-width: calc(100% - 92px); font-size: 13px; }
+  .row .numbers { gap: 5px; }
+  .sheet .totals .numbers { font-size: 12px; }
+  .sheet .seg button { gap: 3px; }
+  .detail-top > .filetype, .pathline .numbers { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+
+.proto-picker {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(10, 10, 10, 0.82);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08) inset,
+    0 8px 24px rgba(0, 0, 0, 0.24),
+    0 2px 6px rgba(0, 0, 0, 0.12);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.proto-picker-highlight {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* The slide is enabled only after first paint (data-ready), so load doesn't animate. */
+.proto-picker[data-ready] .proto-picker-highlight {
+  transition:
+    transform 250ms cubic-bezier(0.23, 1, 0.32, 1),
+    width 250ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .proto-picker[data-ready] .proto-picker-highlight { transition: none; }
+}
+
+.proto-picker-item {
+  position: relative; /* sits above the highlight */
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.55);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    color 150ms ease-out,
+    transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .proto-picker-item:hover {
+    color: rgba(255, 255, 255, 0.85);
+  }
+}
+
+.proto-picker-item:active {
+  transform: scale(0.97);
+}
+
+.proto-picker-item:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.4);
+  outline-offset: 2px;
+}
+
+.proto-picker-item[data-active] {
+  color: #fff;
+}
+
+.proto-picker-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.proto-picker-replay {
+  padding: 0 10px;
+  font-size: 14px;
+}
+
+.proto-picker[data-position="top"] {
+  bottom: auto;
+  top: 24px;
+}
+  </style>
+</head>
+<body>
+<!--
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2025.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+
+The MIT License (MIT) (for portions derived from Feather)
+
+Copyright (c) 2013-2023 Cole Bemis
+Codex icon (MIT) © LobeHub
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" aria-hidden="true" style="position:absolute">
+  <symbol id="Sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2"></path><path d="M12 20v2"></path><path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path><path d="M2 12h2"></path><path d="M20 12h2"></path><path d="m6.34 17.66-1.41 1.41"></path><path d="m19.07 4.93-1.41 1.41"></path></symbol>
+  <symbol id="Moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"></path></symbol>
+  <symbol id="ChevronDown" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"></path></symbol>
+  <symbol id="ChevronUp" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"></path></symbol>
+  <symbol id="ChevronRight" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"></path></symbol>
+  <symbol id="ArrowLeft" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"></path><path d="M19 12H5"></path></symbol>
+  <symbol id="ArrowUp" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"></path><path d="M12 19V5"></path></symbol>
+  <symbol id="Files" viewBox="0 0 24 24"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8"></path><path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z"></path><path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1"></path></symbol>
+  <symbol id="Folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></symbol>
+  <symbol id="GitBranch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15"></line><circle cx="18" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle><path d="M18 9a9 9 0 0 1-9 9"></path></symbol>
+  <symbol id="Users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><path d="M16 3.128a4 4 0 0 1 0 7.744"></path><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><circle cx="9" cy="7" r="4"></circle></symbol>
+  <symbol id="CircleCheck" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="m9 12 2 2 4-4"></path></symbol>
+  <symbol id="CircleAlert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><line x1="12" x2="12" y1="8" y2="12"></line><line x1="12" x2="12.01" y1="16" y2="16"></line></symbol>
+  <symbol id="LoaderCircle" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></symbol>
+  <symbol id="Copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path></symbol>
+  <symbol id="Check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"></path></symbol>
+  <symbol id="X" viewBox="0 0 24 24"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></symbol>
+  <symbol id="PanelTopClose" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="m9 16 3-3 3 3"></path></symbol>
+  <symbol id="PanelTopOpen" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="m15 14-3 3-3-3"></path></symbol>
+  <symbol id="PanelRight" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M15 3v18"></path></symbol>
+  <symbol id="PanelRightClose" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M15 3v18"></path><path d="m8 9 3 3-3 3"></path></symbol>
+  <symbol id="Plus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol>
+  <symbol id="ShieldCheck" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="m9 12 2 2 4-4"></path></symbol>
+  <symbol id="Ellipsis" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"></circle><circle cx="19" cy="12" r="1"></circle><circle cx="5" cy="12" r="1"></circle></symbol>
+  <symbol id="RotateCcw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></symbol>
+  <symbol id="Codex" viewBox="0 0 24 24" fill="currentColor" stroke="none" fill-rule="evenodd"><path clip-rule="evenodd" d="M8.086.457a6.105 6.105 0 013.046-.415c1.333.153 2.521.72 3.564 1.7a.117.117 0 00.107.029c1.408-.346 2.762-.224 4.061.366l.063.03.154.076c1.357.703 2.33 1.77 2.918 3.198.278.679.418 1.388.421 2.126a5.655 5.655 0 01-.18 1.631.167.167 0 00.04.155 5.982 5.982 0 011.578 2.891c.385 1.901-.01 3.615-1.183 5.14l-.182.22a6.063 6.063 0 01-2.934 1.851.162.162 0 00-.108.102c-.255.736-.511 1.364-.987 1.992-1.199 1.582-2.962 2.462-4.948 2.451-1.583-.008-2.986-.587-4.21-1.736a.145.145 0 00-.14-.032c-.518.167-1.04.191-1.604.185a5.924 5.924 0 01-2.595-.622 6.058 6.058 0 01-2.146-1.781c-.203-.269-.404-.522-.551-.821a7.74 7.74 0 01-.495-1.283 6.11 6.11 0 01-.017-3.064.166.166 0 00.008-.074.115.115 0 00-.037-.064 5.958 5.958 0 01-1.38-2.202 5.196 5.196 0 01-.333-1.589 6.915 6.915 0 01.188-2.132c.45-1.484 1.309-2.648 2.577-3.493.282-.188.55-.334.802-.438.286-.12.573-.22.861-.304a.129.129 0 00.087-.087A6.016 6.016 0 015.635 2.31C6.315 1.464 7.132.846 8.086.457zm-.804 7.85a.848.848 0 00-1.473.842l1.694 2.965-1.688 2.848a.849.849 0 001.46.864l1.94-3.272a.849.849 0 00.007-.854l-1.94-3.393zm5.446 6.24a.849.849 0 000 1.695h4.848a.849.849 0 000-1.696h-4.848z"></path></symbol>
+</svg>
+  <header class="reviewbar bound">
+    <div class="brand">
+      <img width="27" height="27" src="data:image/png;base64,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" alt="CC GUI">
+      <h1>运行状态</h1>
+      <span class="subtitle">交互设计稿</span>
+    </div>
+    <div class="settings">
+      <label class="scene">
+        <span>场景</span>
+        <select id="scene" aria-label="演示场景">
+          <option value="done">已完成</option>
+          <option value="live">运行中</option>
+          <option value="error">有异常</option>
+        </select>
+        <svg class="icon" aria-hidden="true"><use href="#ChevronDown"/></svg>
+      </label>
+      <button class="square" id="theme" title="切换到深色" aria-label="切换到深色">
+        <svg class="icon" aria-hidden="true"><use href="#Moon"/></svg>
+      </button>
+    </div>
+  </header>
+<nav data-position="top" class="proto-picker" aria-label="Prototype variants">
+  <span class="proto-picker-highlight" aria-hidden="true"></span>
+  <button class="proto-picker-item" data-active aria-current="true">分段面板</button>
+  <button class="proto-picker-item">紧凑浮层</button>
+  <button class="proto-picker-item">侧边审阅</button>
+  <span class="proto-picker-divider" aria-hidden="true"></span>
+  <button class="proto-picker-item proto-picker-replay" aria-label="Replay animation (R)">↻</button>
+</nav>
+  <main id="stage" class="bound" aria-label="会话预览"></main>
+  <footer class="notes bound">
+    <span id="hint"></span>
+    <span class="keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切换方案 <kbd>Esc</kbd> 返回或收起</span>
+  </footer>
+  <div class="toast" role="status" aria-live="polite"></div>
+  <script>
+// 独立数据，不读项目目录，不发送消息。每段差异只展示一个片段。
+const files = [
+  { name:'package.json', dir:'', plus:1, minus:1, line:12, lines:[
+    ' "scripts": {', '-  "test": "vitest run",', '+  "test": "node scripts/test-helper-encoding.mjs && vitest run",', '   "build": "tsc && vite build"', ' }'
+  ] },
+  { name:'ccgui-plugin.d.ts', dir:'src/types', plus:2, minus:1, line:48, lines:[
+    ' interface SessionEvent {', '   sessionId: string;', '-  title: string;', '+  title?: string;', '+  titleSource?: "manual" | "generated";', ' }'
+  ] },
+  { name:'main.tsx', dir:'src', plus:9, minus:5, line:29, lines:[
+    ' export function activate(ctx: PluginContext) {', '-  ctx.on("message", generateTitle);',
+    '+  const off = ctx.on("turn.completed", (event) => {', '+    if (event.titleSource === "manual") return;', '+    generateTitle(event);', '+  });', '+  return () => off();', ' }'
+  ] },
+  { name:'naming.ts', dir:'src/lib', plus:83, minus:41, line:67, lines:[
+    ' export function titleFor(session: Session, reply: string) {',
+    '-  return reply.slice(0, MAX_LENGTH);', '+  if (session.titleSource === "manual") return session.title;',
+    '+  const text = reply.trim().replace(/\\s+/g, " ");', '+  if (!text) return session.title;',
+    '+  return Array.from(text).slice(0, MAX_LENGTH).join("");', ' }'
+  ] },
+  { name:'helper.ts', dir:'src/lib', plus:104, minus:30, line:36, lines:[
+    '-export function readTitle(chunks: Uint8Array[]) {', '-  return chunks.map(chunk => new TextDecoder().decode(chunk)).join("");',
+    '+export function readTitle(chunks: Uint8Array[]) {', '+  const utf8 = new TextDecoder("utf-8");',
+    '+  let text = "";', '+  for (const chunk of chunks) {', '+    text += utf8.decode(chunk, { stream: true });',
+    '+  }', '+  return text + utf8.decode();', ' }'
+  ] },
+  { name:'events.test.ts', dir:'src/features/plugins/runtime', plus:27, minus:0, line:121, lines:[
+    ' describe("turn.completed", () => {', '+  it("保留手动修改的标题", () => {',
+    '+    const session = { title: "迭代计划", titleSource: "manual" };',
+    '+    expect(titleFor(session, "回复内容")).toBe("迭代计划");', '+  });', ' });'
+  ] },
+  { name:'test-helper-encoding.mjs', dir:'scripts', plus:7, minus:1, line:15, lines:[
+    '-assert.equal(readTitle([bytes]), title);', '+for (let i = 0; i <= bytes.length; i++) {',
+    '+  const chunks = [', '+    bytes.subarray(0, i),', '+    bytes.subarray(i),', '+  ];',
+    '+  assert.equal(readTitle(chunks), title);', '+}'
+  ] },
+];
+const totals = files.reduce((sum, f) => ({plus:sum.plus + f.plus, minus:sum.minus + f.minus}), {plus:0,minus:0});
+const agents = [
+  { id:'event_path', title:'追踪插件事件', duration:'28 秒', task:'跟踪一次对话从收到回复到触发自动命名的过程，找出插件重复生成标题的原因。', result:'改为在本轮回复完成后触发命名。离开会话时取消事件订阅。', file:2 },
+  { id:'titles', title:'修复标题生成逻辑', duration:'1 分 12 秒', task:'保留用户手动设置的标题，忽略空回复，确保中文和表情符号能完整显示。', result:'只有有效回复才会生成标题。分块到达的 UTF-8 字节会在解码时保留未完成的字符。', file:3 },
+  { id:'helper_tests', title:'补充编码回归测试', duration:'54 秒', task:'在不同的字节位置切开同一段中文和表情符号，检查重新解码后能否还原原文。', result:'新增跨字节分块和空分块用例，逐一比对解码后的标题与原文。', file:6 },
+  { id:'review', title:'审查代码变更', duration:'36 秒', task:'核对命名触发条件、事件订阅清理和测试覆盖，重点检查用户改名后收到迟到回复的情况。', result:'手动标题的保护条件已覆盖，新增了延迟回复到达时的回归用例。', file:5 },
+];
+const scenes = {
+  done: { label:'已完成', time:'2 分 16 秒', reply:'已修复中文标题乱码。现在只在收到首条有效回复后自动命名，手动改过的标题会保留。', more:'补充了分块解码和手动改名的回归测试，全部通过。' },
+  live: { label:'运行中', time:'1 分 58 秒', reply:'中文标题的分块解码已修复。最后一个子代理正在检查手动改名后，迟到的回复会不会覆盖标题。', more:'另外三个子代理已完成各自的任务。' },
+  error: { label:'有异常', time:'2 分 16 秒', reply:'已修复中文标题乱码。代码审查超时，手动改名后的边界情况还需要复核。', more:'其他三个子代理已完成，文件变更已保留。' },
+};
+const scene = document.querySelector('#scene');
+const byId = id => document.getElementById(id);
+const safe = value => String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const pathOf = f => f.dir ? f.dir + '/' + f.name : f.name;
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#${name}"/></svg>`;
+const btn = (act, glyph, label, cls='', attr='') =>
+  `<button type="button" class="square ${cls}" data-act="${act}" title="${label}" aria-label="${label}" ${attr}>${icon(glyph)}</button>`;
+const status = i => i === agents.length - 1 ? scene.value : 'done';
+const count = () => agents.filter((_,i) => status(i) === 'done').length + '/' + agents.length;
+const names = {files:'文件变更', agents:'子代理'};
+const labels = {done:'已完成', live:'运行中', error:'超时'};
+const modelOptions = ['GPT-6.3 Astra','GPT-6.3 Astra mini'];
+const permissions = ['默认权限','只读模式','完全访问'];
+const drafts = {text:'', model:0, permission:0, messages:[]};
+const motionOff = matchMedia('(prefers-reduced-motion: reduce)');
+const slim = () => byId('stage').clientWidth < 835;
+let view, hideToast, flashed;
+function numbers(file) {
+  return `<span class="numbers" aria-label="新增 ${file.plus} 行，删除 ${file.minus} 行">
+    <span class="inc">+${file.plus}</span><span class="dec${file.minus ? '':' zero'}">−${file.minus}</span></span>`;
+}
+function typeMark(file) {
+  const kind = file.name.endsWith('.d.ts') ? 'dts' : file.name.split('.').pop();
+  const mark = kind === 'json' ? '<svg width="17" height="17" viewBox="0 0 18 18" fill="none" stroke="#c28c1a" stroke-width="1.65" stroke-linecap="round"><path d="M6.5 2.5Q4 2.5 4 5v2Q4 9 2 9q2 0 2 2v2q0 2.5 2.5 2.5M11.5 2.5Q14 2.5 14 5v2q0 2 2 2-2 0-2 2v2q0 2.5-2.5 2.5"/></svg>'
+    : `<b class="${kind === 'mjs' ? 'js' : kind}">${kind === 'mjs' ? 'JS' : kind === 'tsx' ? 'TSX' : 'TS'}</b>`;
+  return `<span class="filetype" aria-hidden="true">${mark}</span>`;
+}
+function marker(s) {
+  return `<span class="state ${{done:'complete', live:'live', error:'failed'}[s]}">
+    ${icon({done:'CircleCheck',live:'LoaderCircle',error:'CircleAlert'}[s])}
+    <span class="sr-only">${labels[s]}</span></span>`;
+}
+function fileRow(f) {
+  return `<button class="row" data-file="${files.indexOf(f)}" title="查看差异 · ${pathOf(f)}">
+    ${typeMark(f)}<span class="name truncate">${f.name}</span>
+    <span class="folder truncate">${view.folders ? f.dir : ''}</span>
+    ${numbers(f)}<span class="into">${icon('ChevronRight')}</span></button>`;
+}
+function agentRow(a,i) {
+  const s = status(i);
+  return `<button class="row agent" data-agent="${i}" title="查看 ${a.id} 的任务详情">
+    ${marker(s)}<span class="name truncate">${a.title}</span>
+    <span class="folder truncate agent-id">${a.id}</span>
+    <span class="duration">${s === 'live' ? '18 秒' : a.duration}</span>
+    ${s === 'done' ? '' : `<em class="${s === 'error' ? 'failed' : 'live'}">${labels[s]}</em>`}
+    <span class="into">${icon('ChevronRight')}</span></button>`;
+}
+function sortedFiles() {
+  return view.sorted ? [...files].sort((a,b) => (b.plus+b.minus) - (a.plus+a.minus)) : files;
+}
+function rows(key) {
+  return `<div class="rows" aria-label="${names[key]}">${key === 'files' ? sortedFiles().map(fileRow).join('') : agents.map(agentRow).join('')}</div>`;
+}
+function diff(f) {
+  let old = f.line, next = f.line;
+  const body = f.lines.map(line => {
+    const sign = line[0];
+    const n = sign === '-' ? old : next;
+    if (sign !== '-') next++;
+    if (sign !== '+') old++;
+    return `<div class="line ${sign==='+'?'add':sign==='-'?'del':''}"><span>${n}</span><b class="${sign==='+'?'inc':'dec'}">${sign}</b><code>${safe(line.slice(1))}</code></div>`;
+  }).join('');
+  return `<div class="pathline"><span class="path">${pathOf(f)}</span>${btn('copy','Copy','复制相对路径') }${numbers(f)}</div>
+    <div class="excerpt">${body}</div><div class="caption">示例差异片段 · 统计为整个文件的增删行数</div>`;
+}
+function brief(a,i) {
+  const s = status(i);
+  const result = s === 'done' ? a.result : s === 'live' ? '正在复核手动改名后的事件顺序。' : '等待审查结果超时。其余任务的结果已保留，可以单独重试代码审查。';
+  return `<div class="brief">
+    <div class="meta">${marker(s)} ${labels[s]} · ${s === 'live' ? '18 秒' : a.duration}<span class="divider"></span>${a.id} · gpt-6.3-astra</div>
+    <h3>任务</h3><p>${a.task}</p>
+    <h3>${s === 'live' ? '当前进度' : '结果'}</h3><p>${result}</p>
+    ${s === 'error' ? `<button class="related" data-act="retry">${icon('RotateCcw')} 重试审查</button>` :
+    `<button class="related" data-act="related">${typeMark(files[a.file])} ${files[a.file].name} ${icon('ChevronRight')}</button>`}
+  </div>`;
+}
+function detail() {
+  const isFile = view.key === 'files';
+  const list = isFile ? sortedFiles() : agents;
+  const obj = (isFile ? files : agents)[view.detail];
+  const n = list.indexOf(obj);
+  const noun = isFile ? '文件' : '子代理';
+  return `<section class="detail"><div class="detail-top">
+    ${btn('back','ArrowLeft',view.origin != null ? '返回子代理详情' : '返回'+names[view.key]+'列表')}
+    ${isFile ? typeMark(obj) : ''}<strong class="truncate">${obj.name ?? obj.title}</strong>
+    <span class="fill"></span>
+    ${btn('prev','ChevronUp','上一个'+noun,'',n===0?'disabled':'')}
+    <span class="position">${n+1} / ${list.length}</span>
+    ${btn('next','ChevronDown','下一个'+noun,'',n===list.length-1?'disabled':'')}
+    </div>${isFile ? diff(obj) : brief(obj, view.detail)}</section>`;
+}
+function contents() {
+  return view.detail !== null ? detail() : rows(view.key);
+}
+function tab(key, compact=false) {
+  const file = key === 'files';
+  const pressed = !!view.open && view.key === key;
+  const label = file ? '<span>文件<span class="segment-long">变更</span></span>' : '子代理';
+  const prefix = file ? icon('Files') : scene.value === 'done' ? icon('Users') : marker(scene.value);
+  return `<button data-act="${key}" aria-expanded="${pressed}" ${compact ? '' : `aria-pressed="${pressed}"`}>
+    ${prefix} ${label} <span class="count">${file ? files.length : count()}</span>
+    ${compact && file ? numbers(totals) : ''}${compact ? icon('ChevronUp') : ''}</button>`;
+}
+function more() {
+  return `<div class="menu-host end">
+    ${btn('more','Ellipsis','更多选项','more','aria-expanded="false"')}
+    <div class="menu"></div></div>`;
+}
+function aggregate() {
+  const label = {done:'全部完成', live:'1 个运行中', error:'1 个超时'}[scene.value];
+  return `<div class="totals">${view.key === 'files' ? numbers(totals) : `<span class="subdued ${scene.value==='error'?'failed':''}">${label}</span>`}</div>`;
+}
+function sheet() {
+  return `<section class="sheet ${view.open ? 'open':''}" aria-label="运行状态">
+    <div class="panel-head">
+      <div class="seg" role="group" aria-label="切换运行状态">${tab('files')}${tab('agents')}</div>
+      ${view.open ? aggregate() : `<div class="totals">${numbers(totals)}</div>`}
+      <div class="controls"><span class="divider"></span>${more()}
+        ${view.open ? btn('collapse','ChevronDown','收起面板') : btn('expand','ChevronUp','展开面板')}
+      </div>
+    </div>
+    ${view.open ? `<div class="section-body"><div class="body-scroll">${contents()}</div></div>` : ''}
+  </section>`;
+}
+function summary() {
+  return `<div class="summary">${tab('files',true)}<span class="divider"></span>${tab('agents',true)}
+    ${btn('hide','PanelTopClose','隐藏运行状态')}</div>`;
+}
+function floating() {
+  const key = view.key;
+  return `${view.open ? `<section class="popover" aria-label="${names[key]}">
+    <div class="panel-head"><strong>${key === 'files' ? '已编辑 7 个文件' : '子代理'}</strong>
+      ${key === 'agents' ? aggregate() : ''}
+      <div class="controls">${key === 'files' ? more() : ''}${btn('collapse','X','收起面板')}</div>
+    </div><div class="section-body"><div class="body-scroll">${contents()}</div></div>
+  </section>` : ''}${summary()}`;
+}
+function group(key) {
+  const open = view.groups[key];
+  return `<button data-act="${key}" class="group-line" aria-expanded="${open}">${icon('ChevronDown')}
+    ${names[key]}<span class="count">${key==='files'?files.length:count()}</span>
+    ${key==='files'?numbers(totals):''}</button>${open ? rows(key):''}`;
+}
+function aside() {
+  return `<div class="screen" data-act="collapse" aria-hidden="true"></div>
+    <aside class="inspector" aria-label="运行状态">
+      <div class="panel-head">${icon('PanelRight')} <strong>运行状态</strong>
+        <div class="controls">${view.detail == null ? more():''}${btn('collapse','PanelRightClose','收起侧栏')}</div>
+      </div>
+      <div class="body-scroll">${view.detail == null ? group('files') + group('agents') : detail()}</div>
+    </aside>`;
+}
+function dockContent() {
+  if (view.hidden) return `<div class="single">${btn('show', 'PanelTopOpen','显示运行状态')}</div>`;
+  if (view.mode === 3) return view.open ? '' : summary();
+  return view.mode === 1 ? sheet() : floating();
+}
+
+function messages() {
+  const sample = scenes[scene.value];
+  return `<div class="messages">
+    <div class="bubble">修复会话自动命名时的中文乱码，再补上回归测试。</div>
+    <div>
+      <div class="sender">${icon('Codex')} Codex <time>${sample.time}</time></div>
+      <p class="reply">${sample.reply}</p>
+      <div class="more-context">${sample.more}</div>
+    </div>
+    ${drafts.messages.map(text => `<div class="bubble">${safe(text)}</div>`).join('')}
+  </div>`;
+}
+function sendButton() {
+  return btn('send','ArrowUp','在设计稿中演示发送','send',drafts.text.trim()?'':'disabled');
+}
+function composer() {
+  return `<div class="composer">
+    <textarea rows="1" placeholder="输入消息，或引用本轮文件…" spellcheck="false" aria-label="输入消息，仅在本页演示">${safe(drafts.text)}</textarea>
+    <div class="tools">
+      <div class="menu-host">${btn('attach','Plus','引用本轮文件','add','aria-expanded="false"')}<div class="menu"></div></div>
+      <div class="menu-host"><button data-act="model" aria-expanded="false" aria-label="模型">
+        ${icon('Codex')} ${modelOptions[drafts.model]} ${icon('ChevronDown')}</button><div class="menu"></div></div>
+      <span class="divider"></span>
+      <div class="menu-host"><button data-act="permission" class="permission" aria-expanded="false" aria-label="权限模式">
+        ${icon('ShieldCheck')} ${permissions[drafts.permission]} ${icon('ChevronDown')}</button><div class="menu"></div></div>
+      ${sendButton()}
+    </div>
+  </div>`;
+}
+const hints = [
+  '点击文件查看差异，点击子代理查看任务。',
+  '点击摘要打开浮层，点击空白处收起。',
+  '文件和子代理可分别展开，点击行查看详情。',
+];
+function preview(mode) {
+  view = {mode, key:'files', open:true, hidden:false, detail:null, origin:null,
+    groups:{files:true, agents:true}, folders:true, sorted:false, scroll:0};
+  byId('hint').textContent = hints[mode-1];
+  const drawer = mode === 3 && slim();
+  return `<div class="titlebar">
+    <div class="project">${icon('Folder')}<span class="truncate">desktop-cc-gui</span></div>
+    ${icon('ChevronRight')}<h2 class="truncate">修复会话自动命名</h2>
+    <div class="branch">${icon('GitBranch')} feat/session-title</div>
+  </div>
+  <div class="layout" data-mode="${mode}">
+    <section class="thread" aria-label="对话" ${drawer?'inert':''}>
+      <div class="column">
+        <div class="timeline">${messages()}</div>
+        <div class="dock">${dockContent()}</div>
+        ${composer()}
+      </div>
+    </section>
+    ${mode===3 ? aside() : ''}
+  </div>`;
+}
+const variants = [1,2,3].map(mode => () => preview(mode));
+const query = selector => stage.querySelector(selector);
+function focusOn(selector) {
+  const target = query(selector);
+  if (!target) return;
+  target.focus({preventScroll:true});
+  if (target.closest('.body-scroll')) target.scrollIntoView({block:'nearest'});
+}
+function toast(text) {
+  const el = document.querySelector('.toast');
+  el.textContent = text;
+  clearTimeout(hideToast);
+  hideToast = setTimeout(() => { el.textContent = ''; }, 2100);
+}
+function setDrawer() {
+  const thread = query('.thread');
+  if (thread) thread.inert = slim() && !!query('.inspector');
+}
+new ResizeObserver(setDrawer).observe(byId('stage'));
+
+// 只更新状态区域。切换时保留草稿、输入框位置和原列表滚动位置。
+function paint(focus='', animate=true) {
+  const dock = query('.dock');
+  const previous = dock.querySelector('.section-body');
+  const from = previous?.getBoundingClientRect().height || 0;
+  const isSheet = view.mode === 1 && !view.hidden;
+  const asideEl = query('.inspector');
+  if (!view.open && previous && isSheet && from && !motionOff.matches && animate) {
+    previous.inert = true;
+    previous.setAttribute('aria-hidden','true');
+    previous.style.overflow = 'hidden';
+    const sequence = previous.animate([{height:from+'px',opacity:1},{height:'0px',opacity:0}],{duration:155,easing:'ease-out',fill:'forwards'});
+    const temp = document.createElement('template');
+    temp.innerHTML = sheet();
+    const root = dock.firstElementChild;
+    const head = temp.content.querySelector('.panel-head');
+    const was = root.querySelector('.panel-head');
+    const height = was.getBoundingClientRect().height;
+    was.replaceWith(head);
+    root.classList.remove('open');
+    head.animate([{height:height+'px'}, {height:'32px'}],{duration:155,easing:'ease-out'});
+    sequence.onfinish = () => previous.remove();
+  } else {
+    dock.innerHTML = dockContent();
+    const body = query('.section-body');
+    if (isSheet && body && animate && !motionOff.matches) {
+      const to = body.getBoundingClientRect().height;
+      if (Math.abs(to-from)>1) {
+        body.style.overflow = 'hidden';
+        body.animate([{height:from+'px',opacity:from?1:0},{height:to+'px',opacity:1}],{duration:180,easing:'cubic-bezier(.165,.84,.44,1)'}).onfinish = () => body.style.overflow = '';
+      }
+    }
+    if (view.mode===2 && from && body) query('.popover').style.animation = 'none';
+  }
+  if (view.mode === 3) {
+    if (!view.open) {
+      query('.screen')?.remove();
+      asideEl?.remove();
+    } else if (asideEl) {
+      const template = document.createElement('template');
+      template.innerHTML = aside();
+      asideEl.replaceChildren(...template.content.querySelector('.inspector').childNodes);
+    } else {
+      query('.layout').insertAdjacentHTML('beforeend',aside());
+    }
+    setDrawer();
+  }
+  const scroll = query('.body-scroll');
+  if (scroll && view.detail===null) scroll.scrollTop = view.scroll;
+  if (focus) focusOn(focus);
+}
+function showPart(key, keypress) {
+  const side = view.mode === 3;
+  const wasOpen = view.open;
+  if (view.open && !side && key === view.key) return collapse();
+  if (side && wasOpen) {
+    const trigger = query('[data-act='+key+']');
+    const open = !view.groups[key];
+    view.groups[key] = open;
+    trigger.setAttribute('aria-expanded',String(open));
+    let list = trigger.nextElementSibling;
+    if (open && !list?.classList.contains('rows')) {
+      trigger.insertAdjacentHTML('afterend',rows(key));
+      list = trigger.nextElementSibling;
+    }
+    const from = open && !list.inert ? 0 : list.getBoundingClientRect().height;
+    list.inert = !open;
+    list.setAttribute('aria-hidden',String(!open));
+    list.getAnimations().forEach(animation=>animation.cancel());
+    if (motionOff.matches) {
+      if (!open) list.remove();
+    } else {
+      const to = open ? list.scrollHeight : 0;
+      const animation = list.animate([{height:from+'px'},{height:to+'px'}],
+        {duration:open ? 200 : 155,easing:'cubic-bezier(.165,.84,.44,1)'});
+      animation.onfinish=()=>{ if(list.inert) list.remove(); };
+    }
+    return;
+  }
+  if (side) view.groups[key] = true;
+  Object.assign(view,{key, open:true, detail:null, origin:null, scroll:0});
+  const where = side && !wasOpen ? 'button[data-act=collapse]' :
+    keypress && !side ? '.row' : `button[data-act="${key}"]`;
+  paint(where);
+}
+function collapse() {
+  Object.assign(view,{open:false, detail:null, origin:null, scroll:0});
+  paint(`button[data-act="${view.key}"]`);
+}
+function openItem(key, index, focus='[data-act=back]') {
+  if (view.detail === null) view.scroll = query('.body-scroll').scrollTop;
+  view.key = key;
+  view.detail = index;
+  paint(focus);
+}
+function back() {
+  if (view.origin !== null) {
+    const target = view.origin;
+    view.origin = null;
+    return openItem('agents',target,'[data-act=related]');
+  }
+  const row = view.key === 'files' ? 'file' : 'agent';
+  const focus = `[data-${row}="${view.detail}"]`;
+  view.detail = null;
+  paint(focus);
+}
+function step(dir) {
+  const file = view.key==='files';
+  const originals = file ? files : agents;
+  const list = file ? sortedFiles() : agents;
+  const pos = list.indexOf(originals[view.detail])+dir;
+  if (pos<0 || pos>=list.length) return;
+  const forward = pos===0 || (dir>0 && pos<list.length-1);
+  openItem(view.key, originals.indexOf(list[pos]),forward ? '[data-act=next]':'[data-act=prev]');
+}
+function changeScene(s, inspect=true) {
+  clearTimeout(flashed);
+  scene.value = s;
+  query('.timeline').innerHTML = messages();
+  if (inspect) {
+    Object.assign(view,{key:'agents', open:true, hidden:false, detail:null, origin:null, scroll:0});
+    view.groups.agents = true;
+    if (view.mode===3 && s!=='done') view.groups.files = false;
+  }
+  paint();
+}
+scene.addEventListener('change', () => changeScene(scene.value));
+byId('theme').addEventListener('click',event => {
+  const dark = document.documentElement.dataset.theme !== 'dark';
+  document.documentElement.dataset.theme = dark?'dark':'light';
+  const toggle = event.currentTarget;
+  toggle.innerHTML = icon(dark?'Sun':'Moon');
+  toggle.title = dark?'切换到浅色':'切换到深色';
+  toggle.setAttribute('aria-label',toggle.title);
+});
+async function copyPath() {
+  const path = pathOf(files[view.detail]);
+  try {
+    await navigator.clipboard.writeText(path);
+    toast('已复制相对路径');
+  } catch {
+    const el = query('.path');
+    if (!el || el.textContent !== path) return;
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+    toast('已选中路径，请手动复制');
+  }
+}
+
+function closeMenus(focus=false) {
+  const opener = query('.menu-host button[aria-expanded=true]');
+  if (!opener) return false;
+  opener.setAttribute('aria-expanded','false');
+  opener.nextElementSibling.replaceChildren();
+  if (focus) opener.focus();
+  return true;
+}
+function menu(btn) {
+  if (btn.getAttribute('aria-expanded')==='true') return closeMenus(true);
+  closeMenus();
+  const action = btn.dataset.act;
+  const container = btn.nextElementSibling;
+  const choice = (label, value, checked=false) => `<button data-option="${value}" data-menu="${action}">
+    ${label} ${checked?icon('Check'):''}</button>`;
+  if (action==='more') {
+    container.innerHTML = (view.detail===null && (view.key==='files'||view.mode===3) ?
+      choice('按改动行数排序','sorted',view.sorted) + (view.mode===1?choice('显示目录','folders',view.folders):'') : '')+
+      choice('隐藏运行状态','hide');
+  } else if (action==='attach') {
+    container.innerHTML = '<p>引用本轮文件</p>'+files.map((f,i)=>choice(typeMark(f)+f.name,i)).join('');
+  } else {
+    const options = action==='model' ? modelOptions : permissions;
+    container.innerHTML = options.map((label,i)=>choice(label,i,drafts[action]===i)).join('');
+  }
+  btn.setAttribute('aria-expanded','true');
+  const frame = stage.getBoundingClientRect();
+  const host = btn.parentElement.getBoundingClientRect();
+  container.removeAttribute('style');
+  const b = container.offsetWidth;
+  const start = btn.parentElement.classList.contains('end') ? host.right - b : host.left;
+  container.style.left = Math.max(frame.left+8,Math.min(start,frame.right-8-b))-host.left+'px';
+  container.style.right = 'auto';
+  if (host.top - 7 - container.offsetHeight < frame.top+6) {
+    container.style.bottom = 'auto';
+    container.style.top = 'calc(100% + 6px)';
+    container.style.transformOrigin = 'top right';
+  }
+  container.querySelector('button')?.focus({preventScroll:true});
+}
+function choose(btn) {
+  const {menu:kind, option} = btn.dataset;
+  closeMenus(true);
+  if (kind==='more') {
+    if (option==='hide') return hide();
+    view[option]=!view[option];
+    return paint('[data-act=more]');
+  }
+  if (kind==='attach') {
+    const field = query('textarea');
+    field.setRangeText('@'+pathOf(files[Number(option)])+' ',field.selectionStart,field.selectionEnd,'end');
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+    field.focus();
+  } else {
+    drafts[kind]=Number(option);
+    query('.composer').outerHTML = composer();
+    focusOn('[data-act='+kind+']');
+  }
+}
+function hide() {
+  Object.assign(view,{open:false,hidden:true,detail:null,origin:null,scroll:0});
+  paint('[data-act=show]');
+}
+function send() {
+  if (!drafts.text.trim()) return;
+  drafts.messages.push(drafts.text.trim());
+  drafts.text='';
+  query('textarea').value='';
+  query('[data-act=send]').disabled=true;
+  const timeline = query('.timeline');
+  timeline.innerHTML = messages();
+  if (view.mode!==3 && view.open) dismissDock();
+  timeline.scrollTop=timeline.scrollHeight;
+  query('textarea').focus();
+  toast('演示消息仅显示在本页');
+}
+function dismissDock() {
+  Object.assign(view,{open:false,detail:null,origin:null});
+  paint('',false);
+}
+
+
+
+byId('stage').addEventListener('input', e => {
+  if (!e.target.matches('textarea')) return;
+  drafts.text = e.target.value;
+  query('.send').disabled=!drafts.text.trim();
+});
+document.addEventListener('pointerdown', e => {
+  if (!e.target.closest('.menu-host')) closeMenus();
+  if (view?.mode===2 && view.open && !e.target.closest('.dock,.reviewbar,.proto-picker')) {
+    dismissDock();
+  }
+});
+document.addEventListener('focusin', e => {
+  if (!e.target.closest('.menu-host')) closeMenus();
+});
+byId('stage').addEventListener('click', e => {
+  const btn = e.target.closest('button,.screen');
+  if (!btn) return;
+  const {act,file,agent,option} = btn.dataset;
+  if (file!==undefined) return openItem('files',Number(file));
+  if (agent!==undefined) return openItem('agents',Number(agent));
+  if (option!==undefined) return choose(btn);
+  switch (act) {
+    case 'files': case 'agents': return showPart(act,e.detail===0);
+    case 'collapse': return collapse();
+    case 'expand': return showPart(view.key,e.detail===0);
+    case 'back': return back();
+    case 'next': return step(1);
+    case 'prev': return step(-1);
+    case 'copy': return copyPath();
+    case 'hide': return hide();
+    case 'show':
+      Object.assign(view,{hidden:false, open:false});
+      return paint('[data-act=files]');
+    case 'related':
+      view.origin=view.detail;
+      return openItem('files',agents[view.detail].file);
+    case 'retry':
+      changeScene('live',false);
+      focusOn('[data-act=back]');
+      toast('正在模拟重试');
+      flashed=setTimeout(() => { changeScene('done',false); toast('审查已完成'); },3000);
+      return;
+    case 'more': case 'attach': case 'model': case 'permission': return menu(btn);
+    case 'send': return send();
+  }
+});
+document.addEventListener('keydown',e=>{
+  if (e.isComposing || !view || !query('.dock')) return;
+  if (e.target.matches('textarea') && e.key==='Enter' && !e.shiftKey && !e.altKey) {
+    e.preventDefault(); return send();
+  }
+  if (e.key==='Escape') {
+    if (closeMenus(true)) return;
+    if (view.detail!==null) return back();
+    if (view.open) return collapse();
+    if (e.target.matches('textarea')) e.target.blur();
+    return;
+  }
+  if (!['ArrowUp','ArrowDown'].includes(e.key) || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  const dir = e.key==='ArrowDown'?1:-1;
+  const parent = e.target.closest('.menu,.body-scroll');
+  if (!parent) return;
+  if (view.detail!==null && parent.classList.contains('body-scroll')) {
+    e.preventDefault();
+    return step(dir);
+  }
+  const buttons = [...parent.querySelectorAll('button:not(:disabled)')];
+  if (!buttons.includes(e.target)) return;
+  e.preventDefault();
+  buttons[(buttons.indexOf(e.target)+dir+buttons.length)%buttons.length].focus();
+});
+
+
+// `variants` is an array of render functions, one per variant, in picker order.
+const stage = document.getElementById('stage');
+const picker = document.querySelector('.proto-picker');
+const highlight = picker.querySelector('.proto-picker-highlight');
+const items = [...picker.querySelectorAll('.proto-picker-item:not(.proto-picker-replay)')];
+const replay = picker.querySelector('.proto-picker-replay');
+let current = 0;
+
+function moveHighlight() {
+  const el = items[current];
+  highlight.style.width = el.offsetWidth + 'px';
+  highlight.style.transform = `translateX(${el.offsetLeft}px)`;
+}
+
+function mount(i) {
+  stage.innerHTML = '';
+  // Clear first, render next frame, so entrance animations re-run.
+  requestAnimationFrame(() => { stage.innerHTML = variants[i](); });
+}
+
+function setActive(i) {
+  if (i < 0 || i >= variants.length) return;
+  current = i;
+  items.forEach((el, j) => {
+    el.toggleAttribute('data-active', j === i);
+    if (j === i) el.setAttribute('aria-current', 'true');
+    else el.removeAttribute('aria-current');
+  });
+  moveHighlight();
+  const url = new URL(location);
+  url.searchParams.set('v', i + 1);
+  history.replaceState(null, '', url);
+  mount(i);
+}
+
+items.forEach((el, i) => el.addEventListener('click', () => setActive(i)));
+replay?.addEventListener('click', () => mount(current));
+window.addEventListener('resize', moveHighlight);
+
+document.addEventListener('keydown', (e) => {
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const num = parseInt(e.key, 10);
+  if (num >= 1 && num <= variants.length) setActive(num - 1);
+  else if (e.key === 'ArrowRight') setActive((current + 1) % variants.length);
+  else if (e.key === 'ArrowLeft') setActive((current - 1 + variants.length) % variants.length);
+  else if (e.key === 'r' || e.key === 'R') mount(current);
+});
+
+const requested = parseInt(new URLSearchParams(location.search).get('v'), 10);
+setActive(requested >= 1 && requested <= variants.length ? requested - 1 : 0);
+// Enable the slide only after first paint, so load doesn't animate.
+requestAnimationFrame(() => requestAnimationFrame(() => picker.setAttribute('data-ready', '')));
+  </script>
+</body>
+</html>

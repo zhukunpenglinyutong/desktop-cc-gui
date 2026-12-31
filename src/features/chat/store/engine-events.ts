@@ -1,12 +1,14 @@
 import { knownRunIds, rememberRunId, runLifecycles } from "./engine-lifecycle";
 import { applyNativeReplay } from "./engine-display";
 import { exchangeRange, linkOverlappingRuns, moveCompletedExchange, withObservedExchange } from "./remote-exchanges";
-import { claimNativePrompt, finishHistoryReplay, mergeInitialHistory, transcriptRows } from "./remote-history";
+import { claimNativePrompt, failRemotePrompt, finishHistoryReplay, mergeInitialHistory } from "./remote-history";
+import { transcriptRows } from "./message-order";
 import { applyPendingStream, drainPending, EMPTY_SESSION, moveSessionFlag, settleLiveRows } from "./stream";
 import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
+import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
   stoppingRuns,
@@ -99,6 +101,8 @@ export type ChatEngineEvent = Omit<EngineEventPayload, "kind"> & {
 };
 
 export interface EngineEventDeps {
+  /** Controls can outlive a projection or move to a different display row. */
+  allRows?: () => import("@/lib/ipc").Message[];
   set: (fn: (s: ChatStore) => Partial<ChatStore>) => void;
   get: () => ChatStore;
   /** After a turn ends, send the oldest queued message for that session. */
@@ -341,7 +345,9 @@ function recordFirstTerminal(event: ChatEngineEvent, key: string, state: ChatSto
   recordTerminal(event.runId, event.kind);
   const recorded = settledRuns.get(event.runId)!;
   const owner = observedRuns.get(event.runId);
-  if (owner && !owner.localRow) recorded.observed = { key, request: owner.request, seq: event.seq };
+  if (owner && !owner.localRow) recorded.observed = {
+    key, request: owner.request, seq: event.seq, workspacePath: event.workspacePath ?? owner.workspacePath,
+  };
   if (event.sessionId) recorded.sessionId = event.sessionId;
   if (event.kind === "error" && typeof event.data === "string") recorded.error = event.data;
   if (runRouting.has(event.runId) && ownsComputerUse(state.bySession[key], event.runId)) {
@@ -377,6 +383,7 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps, remoteKe
   if (key) touchRun(event.runId);
   if (!key && event.sessionId) {
     key = sessionKey(event.engine, event.sessionId, "");
+    if (ambiguousEventSource(state, key)) return;
   }
   if (!key) {
     if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -476,7 +483,7 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
       const reported = typeof event.data === "string" ? event.data.trim() : "";
       if (!reported) break;
       const apply = event.kind === "model" ? applyModelDisplay : applyEffortDisplay;
-      apply(reported, key, deps);
+      apply(reported, key, deps, event);
       break;
     }
     case "launch":
@@ -490,6 +497,14 @@ function dispatchEvent(event: ChatEngineEvent, key: string, deps: EngineEventDep
   }
 }
 
+function visibleWorkspace(state: ChatStore, key: string): string | undefined {
+  const tab = state.active;
+  return state.bySession[key]?.historySource?.workspacePath ??
+    (tab && sessionKey(tab.engine, tab.sessionId, tab.workspacePath) === key
+      ? tab.workspacePath
+      : state.openTabs.find(t => sessionKey(t.engine, t.sessionId, t.workspacePath) === key)?.workspacePath);
+}
+
 /** Resolve an event's session key (run routing, then session-id match) and
  * dispatch to the per-kind handler. */
 export function handleEngineEvents(
@@ -498,19 +513,33 @@ export function handleEngineEvents(
 ) {
   let toolBatch: { event: ChatEngineEvent; key: string; tools: ToolMessageInput[] } | undefined;
   const flushTools = () => {
+    if (toolBatch) withObservedExchange(toolBatch.event, toolBatch.key, deps, appendBatch);
+  };
+  const appendBatch = (deps: EngineEventDeps) => {
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    withObservedExchange(event, key, deps, view => {
-      appendToolMessages(view.set, key, tools, stampedModel(view, event.engine, key));
-    });
+    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
   };
   for (const frame of events) {
-    const observer = frame.kind === "session" ? observedRuns.get(frame.runId) : undefined;
-    const request = frame.remoteRequestId ?? (frame.kind === "session" && !observer?.localRow
-      ? observer?.request ?? settledRuns.get(frame.runId)?.observed?.request : undefined);
-    const event = frame.kind === "session" && typeof frame.data === "string" && frame.data && request
-      ? { ...frame, sessionId: frame.data, remoteRequestId: request } : frame;
+    const observer = observedRuns.get(frame.runId);
+    const receipt = settledRuns.get(frame.runId)?.observed;
+    // The host releases remote input at done, before exit diagnostics.
+    if (!frame.remoteRequestId && !observer && !runLifecycles.has(frame.runId)) {
+      if (otherWorkspaceRuns.has(frame.runId)) continue;
+      if (receipt?.workspacePath) {
+        const workspace = visibleWorkspace(deps.get(), receipt.key);
+        if (workspace && workspace !== receipt.workspacePath) continue;
+      }
+    }
+    const request = frame.remoteRequestId ?? (!observer?.localRow
+      ? observer?.request ?? (frame.kind === "session" ? receipt?.request : undefined) : undefined);
+    const event = request && frame.kind === "session" && typeof frame.data === "string" && frame.data
+      ? { ...frame, sessionId: frame.data, remoteRequestId: request,
+          workspacePath: frame.workspacePath ?? observer?.workspacePath ?? receipt?.workspacePath }
+      : request && !frame.remoteRequestId && (frame.kind === "done" || frame.kind === "error")
+        ? { ...frame, remoteRequestId: request, workspacePath: frame.workspacePath ?? observer?.workspacePath }
+        : frame;
     const data = event.kind === "message"
       ? event.data as ToolMessageInput & { role: string }
       : undefined;
@@ -532,8 +561,13 @@ export function handleEngineEvents(
     }
     const remoteObserver = event.remoteRequestId !== undefined &&
       !runLifecycles.has(event.remoteRequestId) && !runLifecycles.has(event.runId);
+    if (remoteObserver && event.engine === "opencode" && event.kind === "error" &&
+        event.data === "CCGUI_OPENCODE_SESSION_BUSY" && !observer) {
+      remotePrefixes.delete(event.remoteRequestId!);
+      continue;
+    }
     if (!remoteObserver && event.remotePrompt) acceptLocalPrompt(event, deps);
-    const remoteKey = remoteObserver && event.sessionId
+    let remoteKey = remoteObserver && event.sessionId
       ? sessionKey(event.engine, event.sessionId, event.workspacePath ?? "")
       : undefined;
     if (remoteObserver && !remoteKey) {
@@ -541,6 +575,28 @@ export function handleEngineEvents(
       continue;
     }
     if (remoteKey) {
+      // The live store is keyed by engine and native ID. An observation from
+      // a different workspace must not change the open owner's transcript.
+      const state = deps.get();
+      const workspace = visibleWorkspace(state, remoteKey);
+      const origin = event.workspacePath ?? observer?.workspacePath ?? receipt?.workspacePath;
+      if (workspace && origin && workspace !== origin) {
+        const routed = runRouting.get(event.runId);
+        // A late native ID can be in use by a different workspace. Keep
+        // delivering to the original exchange, including its terminal event.
+        if (routed && routed !== remoteKey && observer?.request === event.remoteRequestId &&
+            observer?.workspacePath === origin && (visibleWorkspace(state, routed) ?? origin) === origin) {
+          remoteKey = routed;
+        } else {
+          otherWorkspaceRuns.add(event.runId);
+          if (otherWorkspaceRuns.size > 256) otherWorkspaceRuns.delete(otherWorkspaceRuns.values().next().value!);
+          const prefix = remotePrefixes.get(event.remoteRequestId!);
+          if (prefix) clearTimeout(prefix.timer);
+          remotePrefixes.delete(event.remoteRequestId!);
+          continue;
+        }
+      }
+      otherWorkspaceRuns.delete(event.runId);
       if (event.kind === "turn_resumed" && event.remotePrompt && knownRunIds.has(event.remoteRequestId!)) continue;
       if (event.kind === "session" && settledRuns.get(event.runId)?.observed?.request === event.remoteRequestId) {
         const prompt = moveCompletedExchange(event, remoteKey, deps);
@@ -563,7 +619,7 @@ export function handleEngineEvents(
       if (key && event.kind === "error" && event.remoteRequestId) {
         const rows = deps.get().bySession[key]?.messages;
         if (rows) patchSession(deps.set, key, { messages: rows.map(row =>
-          row.remoteRequestId === event.remoteRequestId ? { ...row, remoteFailed: true } : row) });
+          row.remoteRequestId === event.remoteRequestId ? failRemotePrompt(row, event.ts) : row) });
       }
     }
     if (remoteKey && event.kind === "session") continue;
@@ -594,7 +650,10 @@ function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDe
   const existing = previous?.messages ?? [];
   const live = applyPendingStream(previous ?? EMPTY_SESSION, pending);
   const overlapping = linkOverlappingRuns(event.runId, key, previous, live);
-  const owner = { request: remoteRequestId, turn: ++nextObservedTurn, startedAt: Date.now(), overlapping };
+  const owner = {
+    request: remoteRequestId, prompt: remotePrompt, workspacePath,
+    turn: ++nextObservedTurn, startedAt: Date.now(), overlapping,
+  };
   observedRuns.set(event.runId, owner);
   const rows = (overlapping ? live : settleLiveRows(live)).slice();
   if (!claimNativePrompt(rows, remoteRequestId, remotePrompt)) {
@@ -615,6 +674,7 @@ function onRemotePrompt(event: ChatEngineEvent, key: string, deps: EngineEventDe
     error: null,
     interrupted: false,
     turnStartedAt: owner.startedAt,
+    responseCheck: null,
     observedTurn: owner.turn,
   });
   ensureRemoteMeta(event, key, remotePrompt.text, deps);
@@ -709,6 +769,7 @@ interface Prefix {
 }
 
 const remotePrefixes = new Map<string, Prefix>();
+const otherWorkspaceRuns = new Set<string>();
 const incomplete = new Map<string, ChatEngineEvent | undefined>();
 
 function expirePrefix(id: string) {

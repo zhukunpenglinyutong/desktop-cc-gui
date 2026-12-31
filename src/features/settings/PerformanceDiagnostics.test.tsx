@@ -54,11 +54,26 @@ function copyButton() {
 }
 
 describe("performance diagnostic feedback", () => {
+  it("explains the default and waits for opt-in before requesting a report", async () => {
+    mocks.enabled = false;
+    await render();
+    const toggle = container.querySelector<HTMLInputElement>('input[role="switch"]')!;
+    expect(toggle.checked).toBe(false);
+    expect(container.textContent).toContain("默认关闭");
+    expect(mocks.native).not.toHaveBeenCalled();
+    expect(copyButton().disabled).toBe(true);
+    await act(async () => toggle.click());
+    expect(mocks.toggle).toHaveBeenCalledWith(true);
+    expect(mocks.native).toHaveBeenCalledOnce();
+    expect(copyButton().disabled).toBe(false);
+  });
+
   it("retries an unknown preference when the panel opens", async () => {
     mocks.enabled = null;
     mocks.sync.mockImplementation(async () => { mocks.enabled = true; mocks.listeners.forEach((callback) => callback()); });
     await render();
     expect(mocks.sync).toHaveBeenCalledOnce();
+    expect(mocks.native).toHaveBeenCalledOnce();
     expect(container.querySelector<HTMLInputElement>('input[role="switch"]')!.checked).toBe(true);
     expect(container.querySelector<HTMLInputElement>('input[role="switch"]')!.disabled).toBe(false);
   });

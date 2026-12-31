@@ -205,15 +205,15 @@ function Harness() {
         }
         const expansion = await sample(region, () => row.click(), "worktree thread A");
         if (!expansion.content.at(-1)) throw new Error("child threads missing after expand");
-        const archive = document.querySelector<HTMLButtonElement>("#sidebar-archived-tab");
-        if (!archive) throw new Error("archived header missing");
+        const archive = document.querySelector<HTMLButtonElement>("#sidebar-open-archive");
+        if (!archive) throw new Error("archive entry missing");
         if (finalWorktree.getAttribute("aria-expanded") !== "true") finalWorktree.click();
         await new Promise((r) => setTimeout(r, 300));
         const scroll = document.querySelector<HTMLElement>("#sidebar-workspaces-panel");
         if (!scroll) throw new Error("sidebar scroll container missing");
         const archiveRect = archive.getBoundingClientRect();
         const archiveHit = document.elementFromPoint(archiveRect.left + 12, archiveRect.top + archiveRect.height / 2);
-        if (archiveRect.left < 0 || archiveRect.right > innerWidth || archiveRect.top < 0 || archiveRect.bottom > innerHeight || archiveHit?.closest("button") !== archive) throw new Error("archived tab is not clickable");
+        if (archiveRect.left < 0 || archiveRect.right > innerWidth || archiveRect.top < 0 || archiveRect.bottom > innerHeight || archiveHit?.closest("button") !== archive) throw new Error("archive entry is not clickable");
         const finalChild = buttons().find((b) => b.textContent?.includes("worktree thread C"));
         if (!finalChild) throw new Error("final worktree child session missing");
         const assertChildArchiveLayout = (archiveState: string) => {
@@ -229,12 +229,14 @@ function Harness() {
         assertChildArchiveLayout("expanded");
         archive.click();
         await new Promise((r) => setTimeout(r, 300));
-        const collapsedArchiveRect = archive.getBoundingClientRect();
-        if (collapsedArchiveRect.top < 0 || collapsedArchiveRect.bottom > innerHeight || document.elementFromPoint(collapsedArchiveRect.left + 12, collapsedArchiveRect.top + collapsedArchiveRect.height / 2)?.closest("button") !== archive) throw new Error("archived tab is not clickable after switching views");
-        document.querySelector<HTMLButtonElement>("#sidebar-workspaces-tab")?.click();
+        const back = document.querySelector<HTMLButtonElement>("#sidebar-back-to-workspaces");
+        if (!back) throw new Error("archive back button missing");
+        const backRect = back.getBoundingClientRect();
+        if (backRect.top < 0 || backRect.bottom > innerHeight || document.elementFromPoint(backRect.left + 12, backRect.top + backRect.height / 2)?.closest("button") !== back) throw new Error("archive back button is not clickable");
+        back.click();
         await new Promise((r) => setTimeout(r, 300));
-        assertChildArchiveLayout("after returning from archive tab");
-        setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expand ${expansion.middle} frames; archived tab and final child/workspace-section hit targets pass`);
+        assertChildArchiveLayout("after returning from archive");
+        setAssertion(`PASS — collapse ${closing.middle} frames; reopen ${reopening.middle} frames; child expand ${expansion.middle} frames; archive entry and final child/workspace-section hit targets pass`);
       } catch (error) { setAssertion(`FAIL — ${error instanceof Error ? error.message : String(error)}`); }
     };
     void run();

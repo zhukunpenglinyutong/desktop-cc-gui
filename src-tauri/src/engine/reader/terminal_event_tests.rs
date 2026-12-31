@@ -1,5 +1,7 @@
 use super::*;
 
+mod remote_review;
+
 #[derive(Default)]
 struct Collector(Mutex<Vec<Value>>);
 impl event_sink::Emit for Collector {

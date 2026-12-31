@@ -36,6 +36,10 @@ pub(super) async fn finish_process(
     if status.is_some() {
         state.confirm_exit(&ctx.core);
     }
+    // A synthesized terminal needs the same request identity as streamed events.
+    ctx.core
+        .registry
+        .remove_run_if_pid(&ctx.core.run_id, ctx.pid);
     ctx.core.sink.flush();
     drop(ctx);
     drop(idle_exit);
@@ -68,9 +72,6 @@ fn retire_run(ctx: &RunContext, state: &mut TurnState) {
     // Snapshot the exact owner before notifying observers. A resumed run
     // may already hold the original session id while these notices flush.
     settle_pending_cards(&ctx.core, state, ctx.pid);
-    ctx.core
-        .registry
-        .remove_run_if_pid(&ctx.core.run_id, ctx.pid);
 }
 
 fn report_exit(ctx: &RunContext, state: &mut TurnState, status: Option<std::process::ExitStatus>) {

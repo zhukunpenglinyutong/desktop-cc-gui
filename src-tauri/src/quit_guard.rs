@@ -1,4 +1,4 @@
-//! Quit guard for macOS.
+//! Quit confirmation for the system tray and macOS.
 //!
 //! Cmd+Q, Dock → Quit, and `osascript -e 'tell application "CC GUI" to quit'`
 //! all go through Cocoa's `-[NSApplication terminate:]`, which never reaches
@@ -14,21 +14,29 @@
 //!
 //! [`install`] adds `applicationShouldTerminate:` to the live app delegate.
 //! With at least one engine run in the registry it answers
-//! `NSTerminateCancel` and emits [`EXIT_REQUESTED_EVENT`]; the frontend then
-//! raises the same close-confirm dialog the window X uses, and only an
+//! `NSTerminateCancel`, brings the main window back from the Dock and emits
+//! [`EXIT_REQUESTED_EVENT`]. The frontend asks for confirmation. Only an
 //! explicit confirm destroys the window (running the normal `Destroyed`
 //! cleanup and letting the runtime exit). Quitting an idle app proceeds
 //! untouched — no new ceremony.
 
-/// Event the frontend listens on to raise the close-confirm dialog for a
-/// cancelled system quit. Keep in lockstep with the literal in
+/// Request a quit confirmation in the main window. Keep in lockstep with
 /// `src/lib/close-confirm.ts` (pinned by `close-confirm.test.ts`).
-#[cfg(target_os = "macos")]
 pub const EXIT_REQUESTED_EVENT: &str = "app://exit-requested";
 
+pub(crate) fn request_confirmation<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    use tauri::Emitter;
+
+    let Some(window) = crate::single_instance::show_main_window(app) else {
+        return;
+    };
+    if let Err(error) = window.emit_to(window.label(), EXIT_REQUESTED_EVENT, ()) {
+        eprintln!("[quit-guard] failed to request quit confirmation: {error}");
+    }
+}
+
 /// Install the guard on the running app. Idempotent; call once from `setup`
-/// after the main window exists. No-op on non-macOS targets, where the only
-/// quit path is the (already intercepted) window close.
+/// after the main window exists. Other platforms use the tray menu.
 #[cfg(target_os = "macos")]
 pub fn install(app: &tauri::AppHandle) {
     macos::install(app);
@@ -42,9 +50,8 @@ mod macos {
     use std::ffi::{c_char, c_void};
     use std::sync::OnceLock;
 
-    use tauri::{Emitter, Manager};
+    use tauri::Manager;
 
-    use super::EXIT_REQUESTED_EVENT;
     use crate::AppState;
 
     /// `NSApplicationTerminateReply`.
@@ -103,11 +110,7 @@ mod macos {
             .unwrap_or(0);
         let reply = should_terminate_reply(active);
         if reply == NS_TERMINATE_CANCEL {
-            // An emit failure would leave a cancelled quit with no dialog:
-            // still the better outcome — the alternative is silently killing
-            // every live run. The frontend's close-confirm store is the only
-            // listener.
-            let _ = app.emit(EXIT_REQUESTED_EVENT, ());
+            super::request_confirmation(app);
         }
         reply
     }

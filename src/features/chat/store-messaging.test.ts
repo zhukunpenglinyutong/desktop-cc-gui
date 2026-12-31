@@ -467,17 +467,13 @@ describe("Claude parked send ownership", () => {
 
   it("reloads history after done when oversized early events arrived before ACK", async () => {
     const e = { ...tab, runId: "large-still-streaming" };
-    const meta = {
-      engine: tab.engine,
-      sessionId: tab.sessionId,
-      workspacePath: "/w",
-      title: "t",
-      updatedAt: new Date().toISOString(),
-      messageCount: 1,
+    const meta: SessionMeta = {
+      ...tab, title: "t", filePath: "/ws/ownership", fileSize: 10, fileMtimeMs: 1,
+      preview: "", createdAt: 1, updatedAt: 1, messageCount: 1, pinned: false, customTitle: null,
     };
     const originalReload = get().reloadSession;
     const reloadSession = vi.fn().mockResolvedValue(undefined);
-    useChatStore.setState({ sessions: [meta] as never, reloadSession });
+    useChatStore.setState({ sessions: [meta], reloadSession });
     vi.mocked(ipc.sendMessage).mockImplementationOnce(async () => {
       handleEngineEvents([
         { ...e, seq: 0, kind: "delta", data: "大".repeat(1024 * 1024) },
@@ -536,5 +532,77 @@ describe("Claude parked send ownership", () => {
     } finally {
       dispose();
     }
+  });
+
+  it("send inherits remote historySource from catalog when bySession has no prior source", async () => {
+    const remoteMeta: SessionMeta = {
+      engine: "codex",
+      sessionId: "remote-send-1",
+      workspacePath: WS,
+      filePath: "",
+      fileSize: 0,
+      fileMtimeMs: 0,
+      title: "remote",
+      preview: "",
+      createdAt: null,
+      updatedAt: null,
+      messageCount: 1,
+      pinned: false,
+      customTitle: null,
+      remote: true,
+      remotePath: "/home/u/.codex/sessions/remote-send-1.jsonl",
+    };
+    const remoteTab = { engine: "codex", sessionId: "remote-send-1", workspacePath: WS };
+    useChatStore.setState({
+      sessions: [remoteMeta],
+      active: remoteTab,
+      openTabs: [remoteTab],
+      bySession: {},
+    });
+    await useChatStore.getState().send("hello remote", []);
+    expect(useChatStore.getState().bySession["codex/remote-send-1"]?.historySource).toEqual({
+      workspacePath: WS,
+      remote: true,
+      remotePath: remoteMeta.remotePath,
+      filePath: "",
+    });
+
+    const oldPath = remoteMeta.remotePath;
+    const updated = { ...remoteMeta, remotePath: "/home/u/.codex/sessions/new.jsonl" };
+    useChatStore.setState({
+      sessions: [updated], streamingByKey: {},
+      bySession: { "codex/remote-send-1": {
+        ...useChatStore.getState().bySession["codex/remote-send-1"], streaming: false,
+      } },
+    });
+    await useChatStore.getState().send("new question", []);
+    const changed = useChatStore.getState().bySession["codex/remote-send-1"];
+    expect(changed.messages.map((m) => m.text)).toEqual(["new question"]);
+    expect(changed.historySource?.remotePath).not.toBe(oldPath);
+    expect(changed.historySource?.remotePath).toBe(updated.remotePath);
+
+    // When a stale historySource from another workspace (or missing remote info)
+    // is already cached under the shared sessionKey, send refreshes it from the
+    // matching catalog entry rather than keeping the wrong workspace/source.
+    useChatStore.setState({
+      sessions: [remoteMeta],
+      active: remoteTab,
+      openTabs: [remoteTab],
+      bySession: {
+        "codex/remote-send-1": {
+          ...useChatStore.getState().bySession["codex/remote-send-1"],
+          streaming: false,
+          historySource: { workspacePath: "/other/ws", remote: false, filePath: "/other/ws/stale.jsonl" },
+        },
+      },
+      streamingByKey: {},
+    });
+    await useChatStore.getState().send("hello again", []);
+    expect(useChatStore.getState().bySession["codex/remote-send-1"]?.historySource).toEqual({
+      workspacePath: WS,
+      remote: true,
+      remotePath: remoteMeta.remotePath,
+      filePath: "",
+    });
   });
 });

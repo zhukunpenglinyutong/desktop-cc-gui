@@ -524,6 +524,49 @@ it("moves only the active remote exchange when the engine changes its session ID
   expect(runRouting.has("reassigned")).toBe(false);
 });
 
+it("restores the destination workspace in the sidebar when a native ID correction follows completion", () => {
+  const original = thread("unconfirmed-id");
+  const confirmed = thread("confirmed-id");
+  const foreground = { ...thread("active-elsewhere"), workspacePath: "D:/other" };
+  installOpen(foreground, original);
+  const source = remoteTurn(original, "late-correction");
+  const target = remoteTurn(confirmed, "late-correction");
+  apply(source(1, "launch", {}, latest), source(2, "delta", "Answer"), source(3, "done", done));
+  const correction = target(4, "session", confirmed.sessionId);
+  delete correction.workspacePath;
+  delete correction.remoteRequestId;
+  apply(correction, correction);
+  expect(shown(confirmed)).toEqual([["user", latest.text], ["assistant", "Answer"]]);
+  expect(shown(original)).toEqual([]);
+  expect(getState().sessions.filter(row => row.sessionId === confirmed.sessionId)).toMatchObject([confirmed]);
+  expect(getState().active).toEqual(foreground);
+  expect(runRouting.size).toBe(0);
+});
+
+it("bounds completed turns moved into unopened sessions while preserving sidebar entries", async () => {
+  const source = thread("migration-source");
+  installOpen(source);
+  const targets = Array.from({ length: 6 }, (_, i) => thread("migration-target-" + i));
+  for (const t of targets) {
+    const turn = remoteTurn(source, t.sessionId);
+    const moved = remoteTurn(t, t.sessionId);
+    apply(
+      turn(1, "launch", {}, { text: t.sessionId, ts: hostTime }),
+      turn(2, "delta", "Answer"), turn(3, "done", done),
+      moved(4, "session", t.sessionId),
+    );
+    await Promise.resolve();
+  }
+  expect(targets.filter(t => getState().bySession[key(t)])).toEqual(targets.slice(-4));
+  expect(getState().sessions.map(row => row.sessionId)).toEqual(expect.arrayContaining(targets.map(t => t.sessionId)));
+  expect(shown(source)).toEqual([]);
+  for (const t of targets.slice(-4)) {
+    expect(shown(t)).toEqual([["user", t.sessionId], ["assistant", "Answer"]]);
+    expect(getState().bySession[key(t)].streaming).toBe(false);
+  }
+  expect(runRouting.size).toBe(0);
+});
+
 it("keeps the newest four unopened sessions after their remote turns settle", async () => {
   const threads = Array.from({ length: 6 }, (_, index) => thread(`background-${index}`));
   for (const conversation of threads) {

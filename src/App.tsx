@@ -61,8 +61,8 @@ function useMainWindowServices() {
   // Plugin system bootstrap: hardening + event bridge + builtin/installed
   // plugin activation. Failures are logged, never fatal to the host UI.
   useEffect(() => startPluginSystem(), []);
-  // Intercept the window close button so quitting needs a confirmation.
-  useEffect(() => installCloseConfirm(), []);
+  // The native host hides on close. Explicit quit requests ask for confirmation.
+  useEffect(installCloseConfirm, []);
   // Global keyboard-shortcut runtime: one dispatcher handler binding the
   // configured keys to registered action handlers / palette commands.
   useEffect(() => startShortcutRuntime(), []);

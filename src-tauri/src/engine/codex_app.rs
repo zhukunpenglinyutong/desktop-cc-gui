@@ -11,7 +11,7 @@
 //!
 //! Wire (verified against the installed CLI, whose shipped JSON schema is the
 //! source of truth here): `initialize {clientInfo}` → [`config/read` for a
-//! channel-bound resume] → `thread/start
+//! non-isolated resume] → `thread/start
 //! {cwd, sandbox, approvalPolicy}` (or `thread/resume {threadId, excludeTurns}`
 //! for a session the app already holds) → `turn/start {threadId, input}`, which
 //! acknowledges immediately with `{turn:{id}}`; the work then streams as `item/*` and

@@ -2,7 +2,7 @@ import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { sessionKey, useChatStore } from "./store";
-import { EMPTY_SESSION } from "./store/stream";
+import { EMPTY_SESSION, runRouting } from "./store/stream";
 
 /** Captured by the mocked listener so a test can settle a turn the way the
  *  backend does: through the store's real wiring, queue drain included. */
@@ -76,6 +76,7 @@ describe("queued messages after a turn settles", () => {
   });
 
   beforeEach(() => {
+    runRouting.clear();
     runId = `queue-run-${++runCounter}`;
     vi.clearAllMocks();
     localStorage.clear();

@@ -151,11 +151,11 @@ struct Cache {
 }
 
 impl Cache {
-    fn new() -> Self {
+    fn new(enabled: bool) -> Self {
         Self {
-            enabled: true,
+            enabled,
             session_started_at_ms: timestamp_ms(),
-            status: "starting",
+            status: if enabled { "starting" } else { "disabled" },
             samples: VecDeque::with_capacity(SAMPLE_CAPACITY),
         }
     }
@@ -208,7 +208,7 @@ impl MetricsState {
             Ok(content) => serde_json::from_str::<DiagnosticsPreference>(&content)
                 .map(|preference| preference.enabled)
                 .map_err(|error| format!("parse diagnostics preference: {error}")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(format!("read diagnostics preference: {error}")),
         };
         let enabled = match preference {
@@ -218,16 +218,8 @@ impl MetricsState {
                 false
             }
         };
-        let mut state = Self::empty();
+        let mut state = Self::empty(enabled);
         state.preference_path = Some(path);
-        {
-            let mut cache = state
-                .cache
-                .lock()
-                .map_err(|_| "metrics cache unavailable")?;
-            cache.enabled = enabled;
-            cache.status = if enabled { "starting" } else { "disabled" };
-        }
         if enabled {
             let _ = state.start_collector();
         }
@@ -235,14 +227,12 @@ impl MetricsState {
     }
 
     pub fn new() -> Self {
-        let state = Self::empty();
-        let _ = state.start_collector();
-        state
+        Self::empty(false)
     }
 
-    fn empty() -> Self {
+    fn empty(enabled: bool) -> Self {
         Self {
-            cache: Arc::new(Mutex::new(Cache::new())),
+            cache: Arc::new(Mutex::new(Cache::new(enabled))),
             lifecycle: Mutex::new(Lifecycle::default()),
             transition: Mutex::new(()),
             preference_path: None,

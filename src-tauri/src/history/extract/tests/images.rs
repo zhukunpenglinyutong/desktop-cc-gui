@@ -46,7 +46,6 @@ fn image_only_turns_count_in_summaries_without_loading_the_payload() {
             &json!({"role":"user"}),
             &[json!({"type":"file","mime":"image/png","url":"data:image/png;base64,aGk="})],
             ImageMode::SkipDataUrls,
-            &HashSet::new(),
         ),
     );
     let mut empty = codex;

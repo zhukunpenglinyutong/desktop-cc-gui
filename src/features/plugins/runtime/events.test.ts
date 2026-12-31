@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { listenEngineEvents, type EngineEventPayload } from "@/lib/events";
 
 import {
+  bridgeUsageEvents,
   emitSessionActivated,
   emitSessionSelectionChanged,
   pluginBus,
@@ -9,6 +11,31 @@ import {
   SESSION_SELECTION_CHANGED_TOPIC,
   USAGE_UPDATED_TOPIC,
 } from "./events";
+
+vi.mock("@/lib/events", () => ({ listenEngineEvents: vi.fn(async () => () => {}) }));
+
+it("forwards turn ends separately from live usage, even without a usage report", () => {
+  resetPluginBusForTests();
+  const updates = vi.fn();
+  const ends = vi.fn();
+  pluginBus.on("usage://updated", updates);
+  pluginBus.on("usage://done", ends);
+  bridgeUsageEvents();
+  const [deliver] = vi.mocked(listenEngineEvents).mock.calls[0];
+  // Codex / Claude 可以只有 done，Pi / OMP 也可以有中途用量、结束用量为空。
+  const completed: EngineEventPayload[] = ["codex", "claude", "pi", "omp"].map((engine) => ({
+    engine,
+    runId: `run-${engine}`,
+    sessionId: `session-${engine}`,
+    seq: 3,
+    kind: "done",
+    data: { usage: engine === "codex" ? { total_tokens: 42 } : null },
+  }));
+  const update: EngineEventPayload = { ...completed[2], kind: "usage", seq: 2, data: { tokens: 5 } };
+  deliver([update, ...completed, { ...completed[3], kind: "error", data: "failed" }]);
+  expect(updates.mock.calls).toEqual([[update]]);
+  expect(ends.mock.calls).toEqual(completed.map((event) => [event]));
+});
 
 describe("pluginBus retained topics", () => {
   beforeEach(() => resetPluginBusForTests());

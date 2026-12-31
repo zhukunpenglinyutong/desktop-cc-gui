@@ -2,7 +2,7 @@
 // Exercises the real sidebar drag with synthetic pointer gestures: dropping
 // a workspace row onto another group's container calls
 // onDropWorkspaceToSection (group id / 已归档 sentinel / null = ungrouped),
-// single-member sections stay draggable, the visible Archived tab is the
+// single-member sections stay draggable, the fixed archive entry is the
 // archive target, empty groups stay visible, and a plain in-section drag
 // still commits a reorder. No app, no
 // backend, no saved state.
@@ -131,9 +131,9 @@ function Test() {
           failures.push(`group drop also committed a reorder: ${JSON.stringify(reorders.current)}`);
         }
 
-        // 2. Single-member group g1 → visible Archived tab.
-        const archiveTab = document.querySelector('#sidebar-archived-tab');
-        if (!archiveTab || archiveTab.getAttribute("role") !== "tab") throw new Error("Archived tab missing");
+        // 2. Single-member group g1 → fixed archive entry.
+        const archiveEntry = document.querySelector('#sidebar-open-archive');
+        if (!archiveEntry || archiveEntry.getAttribute("data-workspace-drop-target") !== "__archived__") throw new Error("Archive entry missing");
 
         const groupedHost = document.createElement("div");
         groupedHost.style.cssText = "position:fixed;top:0;right:280px;width:260px;height:100vh";
@@ -143,7 +143,7 @@ function Test() {
         const renderGrouped = () => groupedRoot.render(<GroupedFixture onDrop={(id, target) => drops.current.push({ id, target })} />);
         renderGrouped();
         await sleep(100);
-        const workspaceHeader = groupedHost.querySelector<HTMLElement>('#sidebar-workspaces-tab');
+        const workspaceHeader = groupedHost.querySelector<HTMLElement>('#sidebar-workspaces-heading');
         if (!workspaceHeader || !workspaceHeader.getClientRects().length) {
           failures.push("visible 工作区 header missing in all-grouped state");
         } else {
@@ -167,7 +167,7 @@ function Test() {
         groupedHost.remove();
         localStorage.removeItem(groupedStorageKey);
 
-        const archivePoint = center(archiveTab);
+        const archivePoint = center(archiveEntry);
         await dragRowTo("ws-2", [archivePoint.x, archivePoint.y]);
         if (!drops.current.some((d) => d.id === "ws-2" && d.target === "__archived__")) {
           failures.push(`drop onto 已归档 not reported: ${JSON.stringify(drops.current)}`);
@@ -204,7 +204,7 @@ function Test() {
           onReorderWorkspaces={(ids) => reorders.current.push(ids)}
           onDropWorkspaceToSection={(id, target) => emptyDrops.push({ id, target })} />);
         await sleep(100);
-        const emptyArchive = center(emptyHost.querySelector("#sidebar-archived-tab")!);
+        const emptyArchive = center(emptyHost.querySelector("#sidebar-open-archive")!);
         await dragRowTo("ws-4", [emptyArchive.x, emptyArchive.y], emptyHost);
         if (emptyDrops.length !== 1 || emptyDrops[0].id !== "ws-4" || emptyDrops[0].target !== "__archived__" || reorders.current.length) {
           failures.push(`empty archive drop: ${JSON.stringify(emptyDrops)}; reorders: ${JSON.stringify(reorders.current)}`);

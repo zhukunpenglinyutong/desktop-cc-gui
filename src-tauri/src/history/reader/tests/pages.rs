@@ -2,6 +2,30 @@ use super::*;
 use base64::Engine as _;
 
 #[test]
+fn subagent_history_retains_failure_flags_without_full_tool_output() {
+    for mut result in [
+        json!({"isError": true}),
+        json!({"is_error": true}),
+        json!({"success": false}),
+        json!({"status": "failed"}),
+        json!({"status": "declined", "details": {"jobs": []}}),
+    ] {
+        let expected = result.clone();
+        result["content"] = json!("large output");
+        let row = Message {
+            role: "tool".into(),
+            text: "Agent".into(),
+            seq: 1,
+            result: Some(result),
+            ..Message::default()
+        };
+        let compact = subagent_history(&[row]);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].result.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
 fn session_page_restores_subagents_older_than_the_visible_page() {
     let scratch = Scratch::new();
     let path = scratch.0.join("session.jsonl");
@@ -550,4 +574,226 @@ fn truncated_fold_matches_a_fresh_prefix_fold() {
         let fresh = serde_json::to_value(subagent_history(&messages[..start])).unwrap();
         assert_eq!(cut, fresh, "start={start}");
     }
+}
+
+#[test]
+fn load_all_session_messages_returns_full_transcript_across_pages() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("full-export.jsonl");
+    let db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+
+    let mut lines = vec![json!({"type":"session","id":"full-export","cwd":"/ws"})];
+    for i in 0..8 {
+        lines.push(json!({
+            "type": "message",
+            "message": { "role": "user", "content": format!("question {i}") }
+        }));
+        lines.push(json!({
+            "type": "message",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("answer {i}") }] }
+        }));
+    }
+    let body = lines
+        .into_iter()
+        .map(|value| value.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, format!("{body}\n")).unwrap();
+    register_history_source(&db, "omp", "full-export", &path);
+
+    // Timeline paging cuts at limit=4...
+    let page = load_session_page_blocking(&db, "omp", "full-export", Some(4), None, false).unwrap();
+    assert_eq!(page.messages.len(), 4);
+    assert!(page.next_before.is_some());
+
+    // ...while full export returns every message in order without truncation.
+    let all = load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/ws",
+        &path.to_string_lossy(),
+    )
+    .unwrap();
+    assert!(load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/other",
+        &path.to_string_lossy()
+    )
+    .is_err());
+    assert_eq!(all.len(), 16);
+    assert_eq!(all[0].text, "question 0");
+    assert_eq!(all[15].text, "answer 7");
+    assert_eq!(
+        load_all_session_messages_blocking(&db, "omp", "full-export", "/ws", "old").unwrap_err(),
+        "export_source_mismatch"
+    );
+    std::fs::write(&path, format!("{body}\n{{bad\n{body}")).unwrap();
+    assert!(load_all_session_messages_blocking(
+        &db,
+        "omp",
+        "full-export",
+        "/ws",
+        &path.to_string_lossy()
+    )
+    .is_err());
+    for (engine, image) in [
+        (
+            "omp",
+            json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":"blob:sha256:missing"}]}}),
+        ),
+        (
+            "dsh",
+            json!({"type":"user/message","data":{"content":[{"type":"image_url"}]}}),
+        ),
+    ] {
+        let header = json!({"type":"session","id":"image","cwd":"/ws"});
+        let bytes = format!("{header}\n{image}\n").into_bytes();
+        std::fs::write(
+            &path,
+            if engine == "dsh" {
+                zstd::encode_all(&bytes[..], 1).unwrap()
+            } else {
+                bytes
+            },
+        )
+        .unwrap();
+        let rows = load_all_remote_session_messages_blocking(&db, engine, "image", &path).unwrap();
+        assert_eq!(rows[0].images.len(), 1);
+    }
+    std::fs::write(
+        &path,
+        r#"{"type":"session","id":"indent","cwd":"/ws"}
+{"type":"message","message":{"role":"user","content":"    code"}}"#,
+    )
+    .unwrap();
+    let rows = load_all_remote_session_messages_blocking(&db, "omp", "indent", &path).unwrap();
+    assert_eq!(rows[0].text, "    code");
+}
+
+#[test]
+fn load_all_session_messages_hides_recorded_internal_frames() {
+    let home = scratch_dir("full-export-frames");
+    let workspace = Path::new("/ws");
+    let path = home.join("session.jsonl");
+    let recorded = "<CCGUI_INTERNAL_12345678>{\"pluginId\":\"bridge\"}</CCGUI_INTERNAL_12345678>";
+    let unrecorded = "<CCGUI_INTERNAL_87654321>{\"pluginId\":\"other\"}</CCGUI_INTERNAL_87654321>";
+    write_session(
+        &path,
+        workspace,
+        &format!("before {recorded} after {unrecorded}"),
+    );
+
+    let db = crate::db::Db::open_at(&home.join("app.db")).unwrap();
+    register_history_source(&db, "omp", "sid-1", &path);
+    db.record_accepted_internal_frame_hash(
+        "omp",
+        "sid-1",
+        &crate::history::internal_frame_hash(recorded),
+        &workspace.to_string_lossy(),
+    )
+    .unwrap();
+
+    let all =
+        load_all_session_messages_blocking(&db, "omp", "sid-1", "/ws", &path.to_string_lossy())
+            .unwrap();
+    let assistant = all
+        .iter()
+        .find(|m| m.role == "assistant")
+        .expect("assistant row");
+    assert_eq!(assistant.text, format!("before  after {unrecorded}"));
+
+    drop(db);
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn load_all_session_messages_externalizes_opencode_attachments_and_nested_tool_images() {
+    let scratch = Scratch::new();
+    let _home_lock = crate::paths::HOME_ENV_LOCK.lock();
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+    }
+    let _restore = RestoreHome(std::env::var_os("HOME"));
+    std::env::set_var("HOME", &scratch.0);
+
+    let db_file = scratch.0.join("opencode.db");
+    let conn = rusqlite::Connection::open(&db_file).unwrap();
+    // Minimal valid 1x1 PNG encoded as base64 data URL.
+    let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let user_msg = json!({"id":"msg_1","role":"user","time":{"created":1}}).to_string();
+    let asst_msg = json!({"id":"msg_2","role":"assistant","time":{"created":2}}).to_string();
+    let p_text = json!({"type":"text","text":"look at these"}).to_string();
+    let p_img1 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+    let p_img2 = json!({"type":"file","mime":"image/png","url":png_data_url}).to_string();
+    let p_tool = json!({
+        "type": "tool",
+        "tool": "inspect",
+        "callID": "call_img",
+        "state": {
+            "input": { "screenshot": { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=" } } },
+            "output": "ok"
+        }
+    })
+    .to_string();
+    conn.execute_batch(
+        "CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES('msg_1','ses_img',1,?1)",
+        [&user_msg],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES('msg_2','ses_img',2,?1)",
+        [&asst_msg],
+    )
+    .unwrap();
+    conn.execute("INSERT INTO part VALUES('p1','msg_1',1,?1)", [&p_text])
+        .unwrap();
+    conn.execute("INSERT INTO part VALUES('p2','msg_1',2,?1)", [&p_img1])
+        .unwrap();
+    conn.execute("INSERT INTO part VALUES('p3','msg_1',3,?1)", [&p_img2])
+        .unwrap();
+    conn.execute("INSERT INTO part VALUES('p4','msg_2',4,?1)", [&p_tool])
+        .unwrap();
+    drop(conn);
+
+    let address = crate::history::opencode_db_session_path(&db_file, "ses_img");
+    let app_db = crate::db::Db::open_at(&scratch.0.join("app.db")).unwrap();
+    register_history_source(&app_db, "opencode", "ses_img", &address);
+
+    let exported = load_all_session_messages_blocking(
+        &app_db,
+        "opencode",
+        "ses_img",
+        "/ws",
+        &address.to_string_lossy(),
+    )
+    .unwrap();
+    let user = exported
+        .iter()
+        .find(|m| m.role == "user")
+        .expect("user row");
+    assert_eq!(user.images.len(), 2);
+    assert!(user.images.iter().all(|img| img.starts_with("ccgui-image:")));
+    assert!(user.images.iter().all(|img| !img.contains("data:image/")));
+
+    let tool = exported
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("tool row");
+    let serialized_args = serde_json::to_string(&tool.args).unwrap();
+    assert!(serialized_args.contains("ccguiImage"));
+    assert!(!serialized_args.contains("iVBORw0KGgo"));
 }

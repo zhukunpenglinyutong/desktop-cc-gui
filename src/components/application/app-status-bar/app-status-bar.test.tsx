@@ -9,6 +9,7 @@ import i18n from "@/lib/i18n";
 vi.mock("@/lib/ipc", () => ({
   ipc: {
     appMetrics: vi.fn(() => Promise.withResolvers<unknown>().promise),
+    performanceDiagnosticsSetEnabled: vi.fn(async (enabled: boolean) => enabled),
     rescanSessions: vi.fn(() => Promise.resolve()),
   },
 }));
@@ -26,6 +27,7 @@ vi.mock("@/lib/platform", () => ({
 }));
 
 import { ipc, type AppMetrics } from "@/lib/ipc";
+import { setPerformanceEnabled } from "@/lib/performance-preference";
 import { AppStatusBar } from "./app-status-bar";
 import { getAppVersion } from "@/lib/platform";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
@@ -181,6 +183,39 @@ describe("AppStatusBar version chip", () => {
   });
 });
 
+it("keeps the performance entry available but only polls while diagnostics are enabled", async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const late = Promise.withResolvers<AppMetrics>();
+  const poll = vi.mocked(ipc.appMetrics).mockClear()
+    .mockResolvedValueOnce({ memoryBytes: 2 * 1024 ** 2, cpuPercent: 1 })
+    .mockReturnValueOnce(late.promise);
+  try {
+    await setPerformanceEnabled(false);
+    await act(async () => root.render(<AppStatusBar />));
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(poll).not.toHaveBeenCalled();
+    expect(container.textContent).toContain(i18n.t("statusbar.performance"));
+
+    await act(async () => setPerformanceEnabled(true));
+    expect(container.textContent).toContain("2 MB");
+    await act(async () => vi.advanceTimersByTimeAsync(3000));
+    expect(poll).toHaveBeenCalledTimes(2);
+    await act(async () => setPerformanceEnabled(false));
+    expect(container.textContent).not.toContain("2 MB");
+    await act(async () => late.resolve({ memoryBytes: 4 * 1024 ** 2, cpuPercent: 2 }));
+    await act(async () => vi.advanceTimersByTimeAsync(6000));
+    expect(poll).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain("4 MB");
+  } finally {
+    await act(async () => root.unmount());
+    hidden.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("polls metrics only when visible and idle, ignoring results from the previous mount", async () => {
   vi.useFakeTimers();
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
@@ -198,6 +233,7 @@ it("polls metrics only when visible and idle, ignoring results from the previous
   });
 
   try {
+    await setPerformanceEnabled(true);
     await act(async () => root.render(<AppStatusBar />));
     await tick(6000);
     expect(poll).toHaveBeenCalledTimes(1);
@@ -224,6 +260,7 @@ it("polls metrics only when visible and idle, ignoring results from the previous
     expect(poll).toHaveBeenCalledTimes(5);
   } finally {
     await act(async () => root.unmount());
+    await setPerformanceEnabled(false);
     hidden.mockRestore();
     vi.useRealTimers();
   }

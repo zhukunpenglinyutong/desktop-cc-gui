@@ -72,6 +72,7 @@ pub(crate) struct TurnState {
     seq: u64,
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
+    remote_workspace: Option<String>,
     #[cfg(any(windows, test))]
     new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
@@ -106,6 +107,7 @@ impl TurnState {
             seq: 0,
             slash_catalog: None,
             native_session_id: preassigned,
+            remote_workspace: None,
             #[cfg(any(windows, test))]
             new_agy_workspace: None,
             saw_done: false,
@@ -174,6 +176,15 @@ impl TurnState {
         });
         core.registry
             .project_remote_turn(&core.run_id, kind, &mut payload);
+        // The reader can correct a provisional session after its terminal.
+        // Retain only the workspace once the registry has released the input.
+        if matches!(kind, "done" | "error") {
+            self.remote_workspace = payload["workspacePath"].as_str().map(str::to_owned);
+        } else if kind == "session" && payload.get("workspacePath").is_none() {
+            if let Some(workspace) = &self.remote_workspace {
+                payload["workspacePath"] = Value::from(workspace.as_str());
+            }
+        }
         if let Some(gen_ms) = gen_ms {
             // Measured generation window (stream open → close, tool execution
             // excluded) for the report that just landed. Absent on every

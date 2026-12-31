@@ -171,17 +171,80 @@ pub async fn write_file(
 ) -> Result<(), String> {
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
-        let file = ensure_allowed(&path, &db)?;
-        let bytes = encode_text(
+        write_file_in(
+            &db,
+            &path,
             &content,
-            encoding.as_deref().unwrap_or("utf-8"),
+            encoding.as_deref(),
             bom.unwrap_or(false),
             line_ending.as_deref(),
-        )?;
-        std::fs::write(&file, bytes).map_err(|e| format!("write {}: {e}", file.display()))
+        )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn write_file_in(
+    db: &crate::db::Db,
+    path: &str,
+    content: &str,
+    encoding: Option<&str>,
+    bom: bool,
+    line_ending: Option<&str>,
+) -> Result<(), String> {
+    let file = ensure_allowed(path, db)?;
+    let bytes = encode_text(content, encoding.unwrap_or("utf-8"), bom, line_ending)?;
+    std::fs::write(&file, bytes).map_err(|e| format!("write {}: {e}", file.display()))?;
+    crate::git::invalidate_workspace_vcs_metadata(file.parent().unwrap_or(&file));
+    Ok(())
+}
+
+/// Desktop-only Markdown export: opens the native save dialog and writes
+/// directly to the user-selected destination so exports can target Desktop,
+/// Downloads, or any other folder without widening `write_file`'s workspace
+/// allowlist. Intentionally omitted from `web/dispatch.rs`.
+#[tauri::command]
+pub async fn save_markdown_export(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+    default_filename: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::{DialogExt as _, FilePath};
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_title(&title)
+        .set_file_name(&default_filename)
+        .add_filter("Markdown", &["md"])
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+
+    let picked = rx.await.map_err(|_| "save dialog closed".to_string())?;
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = match file_path {
+        FilePath::Path(path) => path,
+        FilePath::Url(url) => url
+            .to_file_path()
+            .map_err(|_| format!("unsupported save destination: {url}"))?,
+    };
+    let display = path.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || write_markdown_export_file(&path, &content))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(Some(display))
+}
+
+pub(crate) fn write_markdown_export_file(path: &std::path::Path, content: &str) -> Result<(), String> {
+    crate::settings::atomic_write_document(path, content)?;
+    crate::git::invalidate_workspace_vcs_metadata(path.parent().unwrap_or(path));
+    Ok(())
 }
 
 #[tauri::command]
@@ -212,7 +275,9 @@ pub async fn create_file(
             .create_new(true)
             .open(&file)
             .map(|_| ())
-            .map_err(|e| format!("create {}: {e}", file.display()))
+            .map_err(|e| format!("create {}: {e}", file.display()))?;
+        crate::git::invalidate_workspace_vcs_metadata(file.parent().unwrap_or(&file));
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -255,7 +320,14 @@ fn rename_item_in(db: &crate::db::Db, from: &str, to: &str) -> Result<(), String
         } else {
             format!("rename {} -> {}: {e}", src.display(), dst.display())
         }
-    })
+    })?;
+    let src_parent = src.parent().unwrap_or(&src);
+    let dst_parent = dst.parent().unwrap_or(&dst);
+    crate::git::invalidate_workspace_vcs_metadata(src_parent);
+    if dst_parent != src_parent {
+        crate::git::invalidate_workspace_vcs_metadata(dst_parent);
+    }
+    Ok(())
 }
 
 /// Move `path` to the OS trash in-process. On macOS the trash crate defaults
@@ -283,7 +355,9 @@ pub async fn trash_item(
     let db = Arc::clone(db.inner());
     tauri::async_runtime::spawn_blocking(move || {
         let target = ensure_allowed(&path, &db)?;
-        move_to_trash(&target).map_err(|e| format!("trash {}: {e}", target.display()))
+        move_to_trash(&target).map_err(|e| format!("trash {}: {e}", target.display()))?;
+        crate::git::invalidate_workspace_vcs_metadata(target.parent().unwrap_or(&target));
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -306,6 +380,7 @@ pub async fn duplicate_item(
             .parent()
             .ok_or_else(|| format!("invalid path {}", source.display()))?;
         let destination = copy_item_into_dir(&source, meta.is_dir(), parent, false)?;
+        crate::git::invalidate_workspace_vcs_metadata(parent);
         Ok(FileOpResult {
             path: destination.to_string_lossy().into_owned(),
             is_dir: meta.is_dir(),
@@ -334,6 +409,7 @@ pub async fn paste_item(
             return Err(format!("cannot copy symlink {}", source.display()));
         }
         let destination = copy_item_into_dir(&source, meta.is_dir(), &dir, true)?;
+        crate::git::invalidate_workspace_vcs_metadata(&dir);
         Ok(FileOpResult {
             path: destination.to_string_lossy().into_owned(),
             is_dir: meta.is_dir(),
@@ -367,9 +443,15 @@ pub async fn paste_clipboard_items(
     .await
     .map_err(|e| e.to_string())??;
     let snapshot = crate::clipboard::os_file_snapshot_on_main_thread(&app).await?;
-    tauri::async_runtime::spawn_blocking(move || copy_clipboard_items_into(&snapshot.paths, &dir))
-        .await
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = copy_clipboard_items_into(&snapshot.paths, &dir);
+        if !result.created.is_empty() {
+            crate::git::invalidate_workspace_vcs_metadata(&dir);
+        }
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

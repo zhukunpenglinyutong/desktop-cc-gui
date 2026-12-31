@@ -1,5 +1,6 @@
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
+import type { EngineEventPayload } from "@/lib/events";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
 import { ToolPatchIndex, applyToolPatch, type ToolMessageInput } from "./tool-patches";
 import type { ResponseCheckState } from "../response-check";
@@ -28,6 +29,15 @@ export interface QueuedMessage {
 export type QueueMoveDirection = "up" | "down";
 
 export interface SessionState {
+  /** The session key alone cannot distinguish identical IDs from different workspaces. */
+  historySource?: {
+    workspacePath: string;
+    remote?: boolean;
+    remotePath?: string;
+    filePath?: string;
+    /** Only a new turn launched here may acquire its first remote route. */
+    pendingWorkspaceId?: string;
+  };
   messages: Message[];
   /** Older delegation metadata kept outside the paginated message window. */
   subagentHistory: Message[];
@@ -255,14 +265,19 @@ export const settledRuns = new Map<string, {
   evictedKey?: string;
   error?: string;
   sessionId?: string;
-  observed?: { key: string; request: string; seq: number };
+  observed?: { key: string; request: string; seq: number; workspacePath?: string };
 }>();
 
 export const observedRuns = new Map<string, {
   request: string;
+  prompt?: EngineEventPayload["remotePrompt"];
   localRow?: Message;
+  workspacePath?: string;
+  model?: string | null;
+  effort?: string | null;
   turn?: number;
   startedAt: number;
+  responseCheck?: SessionState["responseCheck"];
   overlapping: boolean;
 }>();
 
@@ -362,7 +377,14 @@ export function trackUnackedSend(key: string, runId: string): () => void {
   noteSessionActivity(key);
   return () => {
     unackedSends.delete(entry);
+    if (!runRouting.has(runId) && observedRuns.get(runId)?.localRow) observedRuns.delete(runId);
   };
+}
+
+export function preparingRun(key: string) {
+  for (const send of unackedSends) {
+    if (send.key === key && !runRouting.has(send.runId) && !settledRuns.has(send.runId)) return send.runId;
+  }
 }
 
 /** True while a send to this session still waits for its acknowledgment. */

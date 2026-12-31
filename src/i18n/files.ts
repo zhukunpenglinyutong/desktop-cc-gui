@@ -3,6 +3,14 @@ import type { Localize } from "./catalog";
 export function filesMessages(text: Localize) {
   return {
     tab: text("文件", "Files", "파일"),
+    openSplitRight: text("在右侧分栏打开", "Open to the right of chat", "채팅 오른쪽에 열기"),
+    openSplitLeft: text("在左侧分栏打开", "Open to the left of chat", "채팅 왼쪽에 열기"),
+    swapSplit: text("交换对话和文件的位置", "Swap chat and file", "채팅과 파일 위치 바꾸기"),
+    closeSplit: text("收起文件栏", "Hide file pane", "파일 창 접기"),
+    fileOnly: text("仅查看文件", "Show file only", "파일만 보기"),
+    chatOnly: text("仅查看对话", "Show chat only", "채팅만 보기"),
+    chatPane: text("对话", "Chat", "채팅"),
+    resizeSplit: text("拖动调整分栏宽度，双击复位", "Drag to resize, double-click to reset", "드래그하여 너비 조절, 두 번 클릭하여 초기화"),
     saveFile: text("保存", "Save", "저장"),
     encoding: text("文件编码", "File encoding", "파일 인코딩"),
     encodingDecodeError: text("解码不完整，只读", "Incomplete decoding · read-only", "디코딩 불완전 · 읽기 전용"),
@@ -132,6 +140,7 @@ export function filesMessages(text: Localize) {
       "이 파일은 현재 세션의 작업 공간 밖에 있습니다. 해당 작업 공간의 세션으로 전환한 뒤 인용하세요",
     ),
     addToChat: text("添加到对话", "Add to chat", "채팅에 추가"),
+    dropToMention: text("松开以引用 {{name}}", "Drop to mention {{name}}", "놓아서 {{name}} 멘션하기"),
     newFile: text("新建文件", "New File", "새 파일"),
     newFolder: text("新建文件夹", "New Folder", "새 폴더"),
     searchFiles: text("搜索文件", "Search Files", "파일 검색"),

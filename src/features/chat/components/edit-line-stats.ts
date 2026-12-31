@@ -1,4 +1,5 @@
 import type { Message } from "@/lib/ipc";
+import { resolveEditedFiles } from "../edit-results";
 import { editToolRows } from "./agent-task-steps";
 
 /** Parsed arguments of an edit-class tool call ({ old_string, new_string,
@@ -47,6 +48,24 @@ export function parseEditArgs(args: unknown): EditArgs | null {
 
   if (!oldString && !newString && !content && !patch) return null;
   return { filePath, oldString, newString, content, patch };
+}
+
+/** Per-file receipts are already isolated by editToolRows. A raw patch or
+ *  aggregate receipt may still contain more than one file's text. Never show
+ *  that payload under the first file's name. */
+export function parseFileEditArgs(args: unknown, workspacePath: string, file: string): EditArgs | null {
+  const edit = parseEditArgs(args);
+  if (!edit?.patch) return edit;
+  const { patch } = edit;
+  if (/^[ \t]*(?:\*\*\* |\[)/m.test(patch)) {
+    const targets = resolveEditedFiles(undefined, workspacePath, { path: file, input: patch });
+    if (targets.length !== 1 || !targets[0].useRequest) return null;
+  }
+  // A git patch can have both kinds of headers for each target.
+  const gitHeader = /^diff --(?:git|cc|combined) /gm;
+  if (gitHeader.test(patch) && gitHeader.test(patch)) return null;
+  if (patch.includes("\n---") && scanPatch(patch, 0).fileHeaders > 1) return null;
+  return edit;
 }
 
 export interface DiffLine {
@@ -127,47 +146,65 @@ function oneSided(text: string, type: "add" | "del", limit: number): BoundedDiff
   };
 }
 
-const PATCH_HUNK = /@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+const PATCH_HUNK = /@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 
-function previewPatchLines(patch: string, limit: number): BoundedDiffLines {
+function scanPatch(patch: string, limit: number): { preview: BoundedDiffLines; fileHeaders: number } {
   const lines: DiffLine[] = [];
+  let fileHeaders = 0;
+  let remaining = 0;
   let addCount = 0;
   let delCount = 0;
   let total = 0;
   let oldLine = 1;
   let newLine = 1;
   const cursor = new LineCursor(patch);
-  for (let raw = cursor.next(); raw !== undefined; raw = cursor.next()) {
+  let next = cursor.next();
+  while (next !== undefined) {
+    const raw = next;
+    next = cursor.next();
     total++;
     if (raw.startsWith("@@")) {
       const match = PATCH_HUNK.exec(raw);
       if (match) {
         oldLine = parseInt(match[1], 10);
-        newLine = parseInt(match[2], 10);
+        newLine = parseInt(match[3], 10);
+        // Count both sides of the hunk. A context line belongs to both.
+        // Inside the hunk, even a paired --- / +++ is actual source text.
+        remaining = Number(match[2] ?? 1) + Number(match[4] ?? 1);
       }
       if (lines.length < limit) lines.push({ type: "header", text: raw });
+    } else if (remaining <= 0 && /^---[ \t]/.test(raw) && next !== undefined && /^\+\+\+[ \t]/.test(next)) {
+      fileHeaders++;
+      total++;
+      if (lines.length < limit) lines.push({ type: "header", text: raw });
+      if (lines.length < limit) lines.push({ type: "header", text: next });
+      next = cursor.next();
     } else if (raw.startsWith("-")) {
+      remaining--;
       delCount++;
       if (lines.length < limit) lines.push({ type: "del", text: raw.slice(1), oldLineNo: oldLine++ });
     } else if (raw.startsWith("+")) {
+      remaining--;
       addCount++;
       if (lines.length < limit) lines.push({ type: "add", text: raw.slice(1), newLineNo: newLine++ });
     } else {
+      if (raw.startsWith(" ")) remaining -= 2;
       const text = raw.startsWith(" ") ? raw.slice(1) : raw;
       if (lines.length < limit) lines.push({ type: "ctx", text, oldLineNo: oldLine, newLineNo: newLine });
       oldLine++;
       newLine++;
     }
   }
-  return { lines, total, addCount, delCount };
+  return { preview: { lines, total, addCount, delCount }, fileHeaders };
 }
 
 /** Stats, the 400-row preview and explicit expansion all use this order:
  *  a nonempty patch wins over a whole-file write, then an old/new pair.
- *  Limit zero counts only. Infinity renders all rows on demand. */
-export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLines {
+ *  Limit zero counts only. Infinity renders all rows on demand. Snapshot
+ *  previews can request a smaller context around the changed span. */
+export function previewEditLines(edit: EditArgs, limit: number, context = Infinity): BoundedDiffLines {
   const { patch, content, oldString, newString } = edit;
-  if (patch) return previewPatchLines(patch, limit);
+  if (patch) return scanPatch(patch, limit).preview;
   if (content !== undefined) return oneSided(content, "add", limit);
   if (!oldString) {
     return newString ? oneSided(newString, "add", limit) : { lines: [], total: 0, addCount: 0, delCount: 0 };
@@ -180,6 +217,9 @@ export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLine
   const lines: DiffLine[] = [];
   const oldCursor = new LineCursor(oldString);
   const newCursor = new LineCursor(newString);
+  // A long common prefix must not fill a compact preview before the first
+  // changed line. Keep just the last context lines in a circular buffer.
+  const before: string[] | null = Number.isFinite(context) && limit > 0 ? [] : null;
   let prefix = 0;
   let oldLine = oldCursor.next();
   let newLine = newCursor.next();
@@ -189,12 +229,19 @@ export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLine
     && newLine !== undefined
     && oldLine === newLine
   ) {
-    if (lines.length < limit) {
+    if (before) {
+      if (context > 0) before[prefix % context] = oldLine;
+    } else if (lines.length < limit) {
       lines.push({ type: "ctx", text: oldLine, oldLineNo: prefix + 1, newLineNo: prefix + 1 });
     }
     prefix++;
     oldLine = oldCursor.next();
     newLine = newCursor.next();
+  }
+  if (before) {
+    for (let i = prefix - before.length; i < prefix && lines.length < limit; i++) {
+      lines.push({ type: "ctx", text: before[i % context], oldLineNo: i + 1, newLineNo: i + 1 });
+    }
   }
 
   // Suffix walk, clamped so it can never overlap the common prefix.
@@ -230,7 +277,7 @@ export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLine
     newLookahead = undefined;
     lines.push({ type: "add", text: line, newLineNo: prefix + index + 1 });
   }
-  for (let index = 0; index < suffix && lines.length < limit; index++) {
+  for (let index = 0; index < Math.min(suffix, context) && lines.length < limit; index++) {
     const line = oldLookahead ?? oldCursor.next();
     if (line === undefined) break;
     oldLookahead = undefined;
@@ -241,7 +288,8 @@ export function previewEditLines(edit: EditArgs, limit: number): BoundedDiffLine
       newLineNo: newCount - suffix + index + 1,
     });
   }
-  return { lines, total: prefix + delCount + addCount + suffix, addCount, delCount };
+  const total = Math.min(prefix, context) + delCount + addCount + Math.min(suffix, context);
+  return { lines, total, addCount, delCount };
 }
 
 export interface EditLineStat {

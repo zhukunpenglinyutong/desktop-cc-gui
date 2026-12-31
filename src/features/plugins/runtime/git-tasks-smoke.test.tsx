@@ -2,7 +2,7 @@
  * git-tasks 插件的真宿主冒烟测试：把兄弟仓库 ccgui-plugin/git-tasks/main.js
  * 挂到真实的 createPluginContext 上跑一遍（多选 → 弹窗选 CLI/模型 → 建/复用
  * worktree → 聊天会话轮次 → 任务条收敛）。插件是仓库外的文件，CI / 其它机器
- * 上没有这个兄弟目录时整组跳过（跳过原因打印在 stderr，不假装跑过）。
+ * 上没有这个兄弟目录时只跳过依赖产物的用例，宿主删除契约始终验证。
  *
  * 覆盖的是插件 × host 能力面的契约：权限声明、worktrees.create 的入参/
  * errorKind、sessions.startRun 的 per-run 覆盖、plugin-run:// 回执、会话
@@ -13,6 +13,7 @@ import path from "node:path";
 import { act, createElement, type ComponentType } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createStore } from "zustand/vanilla";
 import { centerTabRegistry } from "@ccgui/plugin-sdk";
 import { createPluginContext, type PluginContextBackend } from "./context";
 import { useWorktreeStore } from "@/features/worktree/store";
@@ -67,20 +68,15 @@ const chatState = {
   refreshSessions: vi.fn(async () => {}),
   selectSession: vi.fn(),
   startNewChat: vi.fn(),
-  removeWorkspace: vi.fn(async () => {}),
-  setState: vi.fn(),
+  removeWorkspace: vi.fn(async (id: string): Promise<void> => {
+    chatStore.setState(s => ({ workspaces: s.workspaces.filter(row => row.id !== id) }));
+  }),
+  send: sendMock,
+  interrupt: interruptMock,
 };
-vi.mock("@/features/chat/store", () => ({
-  useChatStore: {
-    getState: () => ({
-      ...chatState,
-      send: sendMock,
-      interrupt: interruptMock,
-      selectSession: (...args: unknown[]) => chatState.selectSession(...args),
-    }),
-    setState: (patch: Record<string, unknown>) => Object.assign(chatState, patch),
-  },
-}));
+const chatStore = createStore(() => chatState);
+// Badge subscriptions observe the same workspace changes as the bridge.
+vi.mock("@/features/chat/store", () => ({ get useChatStore() { return chatStore; } }));
 vi.mock("@/features/chat/center-surfaces", () => ({ dismissCenterSurfaces: vi.fn() }));
 vi.mock("./composer-draft", () => ({ setActiveComposerDraft: vi.fn() }));
 vi.mock("@/features/terminal/store", () => ({
@@ -277,6 +273,47 @@ async function waitFor(check: () => boolean, label = "condition") {
   throw new Error(`waitFor timeout: ${label}`);
 }
 
+beforeEach(() => {
+  gitWorktreeRemove.mockClear();
+  chatState.removeWorkspace.mockClear();
+});
+
+it("keeps the badge target when a plugin removal is refused, then drops it after success", async () => {
+  const target = { repoPath: "/repo", worktreePath: "/repo-wt", branch: "pr-7", deleteBranch: true };
+  chatStore.setState({ workspaces: [{
+    id: "wt", parentId: "parent", kind: "worktree", path: target.worktreePath,
+    meta: { worktree: { branch: target.branch, prNumber: 7 } },
+  }] });
+  const { ctx, disposers } = createPluginContext({
+    id: "git-tasks", name: "Git Tasks", tier: "js", version: "1.0.0",
+    permissions: ["host:workspace", "host:worktree", "ui:worktree-badge"],
+  }, backend(), { appVersion: "1.1.1" });
+  try {
+    const badges = ctx.ui.registerWorktreeBadges({});
+    const changed = vi.fn();
+    badges.onChange(changed);
+    gitWorktreeRemove.mockRejectedValueOnce(new Error("WORKTREE_CHANGED"));
+    await expect(ctx.worktrees.remove(target)).rejects.toThrow("WORKTREE_CHANGED");
+    expect(badges.list()).toMatchObject([{ workspaceId: "wt" }]);
+    expect(changed).not.toHaveBeenCalled();
+    expect(chatState.removeWorkspace).not.toHaveBeenCalled();
+
+    await ctx.worktrees.remove(target);
+    expect(gitWorktreeRemove).toHaveBeenCalledTimes(2);
+    for (const args of gitWorktreeRemove.mock.calls) {
+      expect(args).toEqual([
+        target.repoPath, target.worktreePath, target.branch, true,
+        { expectUnregistered: false, force: false },
+      ]);
+    }
+    expect(chatState.removeWorkspace).toHaveBeenCalledExactlyOnceWith("wt");
+    expect(changed).toHaveBeenCalledExactlyOnceWith([]);
+  } finally {
+    disposers.reverse().forEach((dispose) => dispose());
+    chatStore.setState({ workspaces: [] });
+  }
+});
+
 describe.skipIf(!PLUGIN_AVAILABLE)("git-tasks smoke", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -285,14 +322,13 @@ describe.skipIf(!PLUGIN_AVAILABLE)("git-tasks smoke", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    chatState.sessions = [
+    chatStore.setState({ sessions: [
       { engine: "claude", sessionId: "sess-1", workspacePath: "/tmp/app-worktrees/pr-7-fix-bound" },
       { engine: "claude", sessionId: "sess-2", workspacePath: "/tmp/app-worktrees/pr-8-feat-new-panel" },
-    ];
-    chatState.workspaces = [
+    ], workspaces: [
       { id: "ws-app", path: "/tmp/app", name: "app", lastOpenedAt: 5, sortOrder: null, groupId: null },
       { id: "ws-wt", path: "/tmp/app-worktrees/pr-7-fix-bound", name: "pr-7-fix-bound", lastOpenedAt: null, sortOrder: null, groupId: null, kind: "worktree", parentId: "ws-app", meta: { worktree: { branch: "pr-7-fix-bound", prNumber: 7 } } },
-    ];
+    ] });
     useWorktreeStore.setState({ pending: [], prefs: { location: null, openSessionAfter: true } });
     gitWorktreeCreate.mockClear();
     startedRuns.length = 0;
@@ -727,7 +763,7 @@ describe.skipIf(!PLUGIN_AVAILABLE)("git-tasks smoke", () => {
     await act(async () => { branchCheck.click(); });
     await act(async () => { buttonByText("删除 worktree 并关闭", dialog)!.click(); });
     await waitFor(() => gitWorktreeRemove.mock.calls.length === 1, "worktree removed");
-    expect(gitWorktreeRemove).toHaveBeenCalledWith("/tmp/app", "/tmp/app-worktrees/pr-7-fix-bound", "pr-7-fix-bound", true);
+    expect(gitWorktreeRemove).toHaveBeenCalledWith("/tmp/app", "/tmp/app-worktrees/pr-7-fix-bound", "pr-7-fix-bound", true, { expectUnregistered: false, force: false });
     await waitFor(() => container.querySelectorAll(".gt-rv-item").length === 0, "record closed");
     expect(container.textContent).toContain("已关闭结果并删除 worktree");
 

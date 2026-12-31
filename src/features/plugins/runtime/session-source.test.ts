@@ -10,6 +10,28 @@ const row = (sessionId: string, workspacePath = "~/cxn", engine = "codex") => ({
 });
 
 describe("session source registry", () => {
+  it("keeps legacy pathless sources and refuses to choose between conflicting remote paths", async () => {
+    const dispose = registerSessionSource("one", "source", async () => [
+      row("legacy"), row("same"), { ...row("conflict"), remotePath: "/one" },
+    ]);
+    const disposeOther = registerSessionSource("two", "source", async () => [
+      { ...row("same"), remotePath: "/same" }, { ...row("same"), remotePath: "/same" },
+      { ...row("conflict"), remotePath: "/two" }, { ...row("conflict"), remotePath: "/one" },
+    ]);
+    try {
+      const sessions = await listExternalSessionMetas();
+      expect(sessions).toMatchObject([
+        { sessionId: "legacy", remotePath: undefined },
+        { sessionId: "same", remotePath: "/same" },
+        { sessionId: "conflict", remotePath: undefined, remotePathConflict: true },
+      ]);
+      expect(sessions[0].remotePathConflict).toBeUndefined();
+    } finally {
+      disposeOther();
+      dispose();
+    }
+  });
+
   it("merges rows from registered sources and fills SessionMeta defaults", async () => {
     const dispose = registerSessionSource("wsl", "main", async () => [row("s-1")]);
     const metas = await listExternalSessionMetas();

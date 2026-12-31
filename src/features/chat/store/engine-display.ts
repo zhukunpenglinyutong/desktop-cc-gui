@@ -1,4 +1,5 @@
 import { sessionKey } from "./persistence";
+import { codexMessageFields } from "./codex-message-fields";
 import {
   type ToolMessageInput,
   EMPTY_SESSION,
@@ -14,7 +15,8 @@ import {
   settleLiveRows,
   updatePendingStreamModel,
 } from "./stream";
-import { consumeNativeContent, insertReplayRow } from "./remote-history";
+import { joinCodexPatches } from "../codex-patches";
+import { applyItemBoundary, consumeNativeContent, insertReplayRow } from "./remote-history";
 import { runLifecycles } from "./engine-lifecycle";
 import type { ChatEngineEvent, EngineEventDeps } from "./engine-events";
 import { filterInternalFrameDelta, flushInternalFrameDelta } from "./engine-lifecycle";
@@ -55,6 +57,7 @@ export function applyModelDisplay(
   reported: string,
   key: string,
   deps: EngineEventDeps,
+  event?: Pick<ChatEngineEvent, "engine" | "runId">,
 ) {
   // The engine reports the bare model name; our own record spells it
   // "provider/model" (see ipc.rememberSessionModel). Same model, more
@@ -62,7 +65,7 @@ export function applyModelDisplay(
   const current = deps.get().bySession[key]?.activeModel ?? "";
   const model =
     current === reported || current.endsWith(`/${reported}`) ? current : reported;
-  updateStreamDisplayModel(key, model);
+  if (event) streamDisplayContext(event.runId, key, event.engine, deps).model = model;
   updatePendingStreamModel(key, model);
   deps.set((s) => {
     const cur = s.bySession[key];
@@ -95,8 +98,9 @@ export function applyEffortDisplay(
   reported: string,
   key: string,
   deps: EngineEventDeps,
+  event?: Pick<ChatEngineEvent, "engine" | "runId">,
 ) {
-  updateStreamDisplayEffort(key, reported);
+  if (event) streamDisplayContext(event.runId, key, event.engine, deps).effort = reported;
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur || cur.activeEffort === reported) return {};
@@ -140,8 +144,8 @@ export function onLaunch(event: ChatEngineEvent, key: string, deps: EngineEventD
   // Only an explicit true: older hosts never send the flag, and their
   // request-only check stays hidden as it always was.
   const reportsServed = data.reportsServed === true ? { reportsServed: true } : {};
-  if (model) applyModelDisplay(model, key, deps);
-  if (effort) applyEffortDisplay(effort, key, deps);
+  if (model) applyModelDisplay(model, key, deps, event);
+  if (effort) applyEffortDisplay(effort, key, deps, event);
   deps.set((s) => {
     const cur = s.bySession[key];
     if (!cur) return {};
@@ -195,31 +199,21 @@ export function onServed(
   });
 }
 
-// A remote Codex host may supply the item identity before the citation.
-// Keep it on the historical row so later metadata can find that answer.
-function replayAssistant(event: ChatEngineEvent) {
-  const citation = event.kind === "message"
-    ? (event.data as { memoryCitation?: import("@/lib/ipc").CodexMemoryCitation }).memoryCitation : undefined;
-  return {
-    ...(event.assistantItemId && { assistantItemKey: JSON.stringify([event.runId, event.assistantItemId]) }),
-    ...(event.assistantPhase && { assistantPhase: event.assistantPhase }),
-    ...(citation && { memoryCitation: citation }),
-  };
-}
-
 export function applyNativeReplay(
   event: ChatEngineEvent, key: string, deps: EngineEventDeps,
   role: string, text: string, delta: boolean, tool?: ToolMessageInput,
 ): boolean {
   const request = event.remoteRequestId ?? runLifecycles.get(event.runId)?.turnId;
-  const match = consumeNativeContent(request, role, text, delta, event.ts, tool);
-  if (!match) return false;
   const rows = deps.get().bySession[key]?.messages;
-  const index = rows?.findIndex((row) => row.seq === match.seq) ?? -1;
-  if (!rows || index < 0) return false;
-  const native = rows[index];
+  if (!rows || !request) return false;
+  if (tool && joinCodexPatches(rows, [tool])) return false;
+  const fields = role === "assistant" ? codexMessageFields(event) : undefined;
+  const match = consumeNativeContent(rows, request, role, text, delta, event.ts, tool, fields?.assistantItemKey);
+  if (!match) return false;
+  const separated = match.nextItem ? rows.slice() : rows;
+  const index = applyItemBoundary(separated, match);
+  const native = separated[index];
   const observedTurn = deps.get().bySession[key]?.observedTurn;
-  const fields = role === "assistant" && event.engine === "codex" ? replayAssistant(event) : undefined;
   if (match.insertBefore && request) {
     const updated = rows.slice();
     const previous = rows[index - 1];
@@ -234,19 +228,19 @@ export function applyNativeReplay(
           path: tool.path, args: tool.args, result: tool.result,
           toolCallId: tool.toolCallId ?? undefined, todos: tool.todos ?? undefined,
         }),
-      }, request);
+      }, request, match.splitAt);
     }
     patchSession(deps.set, key, { messages: updated });
     return true;
   }
   // A delta may end exactly at the last character present on disk. Mark
   // that row live so the next delta extends the same paragraph.
-  const live = delta && index === rows.length - 1;
+  const live = delta && index === separated.length - 1;
   // A reply already present in history still belongs to this observed turn:
   // adopting the turn number is what lets done stamp usage/duration on it.
   if (match.remainder || live !== Boolean(native.live) || tool || fields ||
       (observedTurn != null && native.observedTurn !== observedTurn)) {
-    const updated = rows.slice();
+    const updated = separated === rows ? rows.slice() : separated;
     updated[index] = {
       ...native, ...fields, text: native.text + match.remainder, live,
       ...(observedTurn != null && { observedTurn }),
@@ -294,18 +288,6 @@ function streamDisplayContext(
   };
   streamDisplayContexts.set(runId, context);
   return context;
-}
-
-function updateStreamDisplayModel(key: string, model: string) {
-  for (const context of streamDisplayContexts.values()) {
-    if (context.key === key) context.model = model;
-  }
-}
-
-function updateStreamDisplayEffort(key: string, effort: string) {
-  for (const context of streamDisplayContexts.values()) {
-    if (context.key === key) context.effort = effort;
-  }
 }
 
 export function dropStreamDisplayContext(runId: string) {
@@ -361,10 +343,13 @@ export function onMessage(
 ) {
   // Content resumed: a re-issued request succeeded, so the retry chip goes.
   if (retryingKeys.has(key)) clearRetry(key, deps);
+  const fields = codexMessageFields(event);
   const data = event.data as {
     role: string;
     text: string;
   };
+  if (data.role === "assistant" && data.text && !runLifecycles.get(event.runId)?.captures.length &&
+      applyNativeReplay(event, key, deps, "assistant", data.text, false)) return;
   if (data.role !== "assistant") return;
   // Snapshots are a stream boundary: feed them through the same run-scoped
   // capture parser as deltas, then flush any unmatched/incomplete text so it
@@ -375,7 +360,6 @@ export function onMessage(
   // Full-snapshot assistant lines (kimi/codex non-delta) append as settled
   // messages; any live row above is finished growing even when the snapshot
   // contained only an accepted internal frame.
-  if (text && applyNativeReplay(event, key, deps, "assistant", text, false)) return;
   const pending = drainPending(key);
   deps.set((s) => {
     const prev = s.bySession[key] ?? EMPTY_SESSION;
@@ -399,6 +383,7 @@ export function onMessage(
             ...settled,
             {
               role: "assistant",
+              ...fields,
               ...(prev.observedTurn != null && { observedTurn: prev.observedTurn }),
               text,
               ts: new Date().toISOString(),

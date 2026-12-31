@@ -49,6 +49,14 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
   });
 
+  it("保留创建时间，续聊只更新搜索和默认排序使用的时间", async () => {
+    const session = { ...SESSION, createdAt: 10, updatedAt: 20 };
+    await act(async () => useChatStore.setState({ sessions: [session] }));
+    expect(captured[0].threads[0]).toMatchObject({ createdAt: 10, time: 20 });
+    await act(async () => useChatStore.setState({ sessions: [{ ...session, updatedAt: 30 }] }));
+    expect(captured[0].threads[0]).toMatchObject({ createdAt: 10, time: 30 });
+  });
+
   it("隐藏只有初始化记录的会话，收到首条消息后按完整 ID 恢复，不改动索引", async () => {
     const empty = { ...SESSION, sessionId: "01a2682f-f99d", title: "", messageCount: 0 };
     const other = { ...empty, sessionId: "01a2682f-ce41", title: "  " };
@@ -83,6 +91,25 @@ describe("useChatSidebar repo mapping", () => {
       { id: "codex/branch", label: "开发 (fork #1)" },
       { id: "codex/reply", label: "未命名会话" },
     ]);
+  });
+
+  it("isolates visibility and activity for matching IDs across workspaces", async () => {
+    const empty = { ...SESSION, title: "", messageCount: 0 };
+    const remote = { ...SESSION, remote: true, workspacePath: "/remote", remotePath: "/r.jsonl", title: "Remote" };
+    const key = "codex/s-1";
+    await act(async () => useChatStore.setState({
+      workspaces: [WS, { ...WS, id: "r", path: "/remote" }],
+      sessions: [empty, remote],
+      bySession: { [key]: { ...EMPTY_SESSION, historySource: remote } },
+      streamingByKey: { [key]: true },
+    }));
+    expect(captured[0].threads).toHaveLength(0);
+    expect(captured[1].threads).toMatchObject([{ label: "Remote", streaming: true }]);
+    await act(async () => useChatStore.setState({
+      bySession: { [key]: { ...EMPTY_SESSION, historySource: empty } },
+    }));
+    expect(captured[0].threads).toMatchObject([{ streaming: true }]);
+    expect(captured[1].threads).toMatchObject([{ label: "Remote", streaming: false }]);
   });
 
   it("首轮发送、结束和重扫交错时，内存里已有消息的会话不消失", async () => {
