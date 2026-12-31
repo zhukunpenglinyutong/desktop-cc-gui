@@ -206,7 +206,7 @@ it("外部 Worktree 已锁定时右键仍可删除，弹窗说明锁定原因", 
   expect(document.querySelector('[role="dialog"]')!.textContent).toContain("worktree.deleteLockedReason");
   await act(async () => dialogButton("worktree.deleteSubmit").click());
   await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(
-    "/app", "/trees/pr", null, false, { expectUnregistered: true, force: true },
+    "/app", "/trees/pr", null, false, { reviewedRevision: "reviewed", expectUnregistered: true, force: true },
   ));
   expect(add).not.toHaveBeenCalled();
 });
@@ -221,10 +221,21 @@ it("其他窗口已经登记了外部目录时不能当作待添加项删除", a
   expect(remove).not.toHaveBeenCalled();
 });
 
-it.each(["unsaved", "changed", "failed"])("外部 Worktree 预检有风险时可直接删除，不登记 (%s)", async mode => {
+it("外部 Worktree 无法核实目录身份时不能删除或移除登记", async () => {
+  const { item, status, remove, unregister } = await openExternalMenu(checkout("/trees/pr", null));
+  status.mockRejectedValueOnce("offline");
+  await act(async () => item.click());
+  expect(dialogButton("worktree.deleteSubmit").disabled).toBe(true);
+  expect(dialogButton("worktree.deleteUnregisterOnly")).toBeUndefined();
+  expect(document.querySelector('[role="dialog"] [role="alert"]')!.textContent).toContain("worktree.deleteChanged");
+  expect(remove).not.toHaveBeenCalled();
+  expect(unregister).not.toHaveBeenCalled();
+});
+
+it.each(["unsaved", "changed", "directory"])("外部 Worktree 预检有风险时可直接删除，不登记 (%s)", async mode => {
   const entry = checkout("/trees/pr", null);
   const { item, list, main, status, remove, unregister } = await openExternalMenu(entry);
-  if (mode === "failed") status.mockRejectedValueOnce("offline");
+  if (mode === "directory") status.mockResolvedValueOnce({ revision: "v" });
   else {
     const head = mode === "changed" ? "other" : entry.head;
     list.mockResolvedValueOnce([main, { ...entry, head }]);
@@ -243,7 +254,7 @@ it.each(["unsaved", "changed", "failed"])("外部 Worktree 预检有风险时可
   list.mockResolvedValue([main]);
   await act(async () => dialogButton("worktree.deleteSubmit").click());
   await vi.waitFor(() => expect(remove).toHaveBeenCalledExactlyOnceWith(
-    "/app", "/trees/pr", null, false, { expectUnregistered: true, force: true },
+    "/app", "/trees/pr", null, false, { reviewedRevision: "v", expectUnregistered: true, force: true },
   ));
   expect(unregister).not.toHaveBeenCalled();
 });

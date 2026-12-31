@@ -110,9 +110,14 @@ describe("DeleteWorktreeDialog", () => {
     removeWorkspaceMock.mockClear();
   });
 
-  it.each(["status", "list", "detached", "missing"])("预检异常时可直接删除目录并保留分支 (%s)", async mode => {
+  it.each([
+    ["status", "directory"],
+    ["list", "version"],
+    ["detached", "detached"],
+    ["missing", "version"],
+  ])("预检异常时可直接删除目录并保留分支 (%s)", async (mode, reviewedRevision) => {
     const workspace = mode === "detached" ? { ...WT, meta: undefined } : WT;
-    if (mode === "status") gitStatusMock.mockRejectedValue(new Error("status failed"));
+    if (mode === "status") gitStatusMock.mockResolvedValue({ revision: "directory" });
     if (mode === "list") gitWorktreeListMock.mockRejectedValue(new Error("list failed"));
     if (mode === "missing") gitWorktreeListMock.mockResolvedValue([]);
     if (mode === "detached") {
@@ -129,14 +134,35 @@ describe("DeleteWorktreeDialog", () => {
     expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
     await act(async () => button("删除 Worktree")!.click());
     await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
-      PARENT.path, WT.path, null, false, { expectUnregistered: false, force: true },
+      PARENT.path, WT.path, null, false, { reviewedRevision, expectUnregistered: false, force: true },
     ));
     expect(closed).toBe(true);
     expect(removeWorkspaceMock).toHaveBeenCalledExactlyOnceWith(WT.id);
   });
 
+  it("无法核实目录身份时只允许移除登记", async () => {
+    gitStatusMock.mockRejectedValue(new Error("WORKTREE_CHANGED"));
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("已停止删除");
+    expect(button("删除 Worktree")!.disabled).toBe(true);
+    await act(async () => button("仅移除登记")!.click());
+    await vi.waitFor(() => expect(removeWorkspaceMock).toHaveBeenCalledExactlyOnceWith(WT.id));
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+  });
+
+  it("确认后目录变化时保留登记并提示重新检查", async () => {
+    gitStatusMock.mockResolvedValue({ revision: "directory" });
+    gitWorktreeRemoveMock.mockRejectedValueOnce("WORKTREE_CHANGED");
+    render();
+    await act(async () => {});
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(useChatStore.getState().actionError).toContain("请重新检查"));
+    expect(removeWorkspaceMock).not.toHaveBeenCalled();
+  });
+
   it("取消直接删除不写入，Git 拒绝时保留登记并显示错误", async () => {
-    gitStatusMock.mockRejectedValue(new Error("unreadable index"));
+    gitStatusMock.mockResolvedValue({ revision: "directory" });
     render();
     await act(async () => {});
     await act(async () => button("取消")!.click());
@@ -206,7 +232,7 @@ describe("DeleteWorktreeDialog", () => {
     expect(button("删除 Worktree")!.disabled).toBe(false);
     await act(async () => button("删除 Worktree")!.click());
     await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
-      PARENT.path, WT.path, null, false, { expectUnregistered: false, force: true },
+      PARENT.path, WT.path, null, false, { reviewedRevision: "new", expectUnregistered: false, force: true },
     ));
   });
 
@@ -246,7 +272,7 @@ describe("DeleteWorktreeDialog", () => {
     expect(submit.disabled).toBe(false);
     await act(async () => submit.click());
     await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
-      PARENT.path, WT.path, null, false, { expectUnregistered: false, force: true },
+      PARENT.path, WT.path, null, false, { reviewedRevision: "version", expectUnregistered: false, force: true },
     ));
   });
 

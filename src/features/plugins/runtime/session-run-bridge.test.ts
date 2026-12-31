@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EngineEventPayload } from "@/lib/events";
+import { dismissCenterSurfaces } from "@/features/chat/center-surfaces";
 
 vi.mock("@/features/chat/center-surfaces", () => ({ dismissCenterSurfaces: vi.fn() }));
 
@@ -157,6 +158,7 @@ describe("plugin session-run bridge", () => {
     chatState.bySession["claude/existing"] = { messages: [{ text: "original history" }] };
     sendMock.mockImplementation(async (_prompt, _images, options, target) => {
       expect(selectMock).toHaveBeenCalledWith("claude", "existing", "/repo");
+      expect(dismissCenterSurfaces).toHaveBeenCalledWith("keepSplit");
       expect(target.sessionId).toBe("existing");
       expect(chatState.bySession["claude/existing"].messages).toHaveLength(1);
       options.onStarted({ runId: "resume-run", sessionId: "existing" });

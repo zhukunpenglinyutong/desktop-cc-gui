@@ -2,6 +2,30 @@ use super::*;
 use base64::Engine as _;
 
 #[test]
+fn subagent_history_retains_failure_flags_without_full_tool_output() {
+    for mut result in [
+        json!({"isError": true}),
+        json!({"is_error": true}),
+        json!({"success": false}),
+        json!({"status": "failed"}),
+        json!({"status": "declined", "details": {"jobs": []}}),
+    ] {
+        let expected = result.clone();
+        result["content"] = json!("large output");
+        let row = Message {
+            role: "tool".into(),
+            text: "Agent".into(),
+            seq: 1,
+            result: Some(result),
+            ..Message::default()
+        };
+        let compact = subagent_history(&[row]);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(compact[0].result.as_ref(), Some(&expected));
+    }
+}
+
+#[test]
 fn session_page_restores_subagents_older_than_the_visible_page() {
     let scratch = Scratch::new();
     let path = scratch.0.join("session.jsonl");

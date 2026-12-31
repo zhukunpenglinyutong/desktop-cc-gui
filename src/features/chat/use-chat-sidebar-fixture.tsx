@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import type { AiChatRepo } from "@/components/application/ai-chat/ai-chat-sidebar";
 import type { SessionMeta, Workspace } from "@/lib/ipc";
 import { useChatSidebar } from "./use-chat-sidebar";
+import { useChatTabs } from "./use-chat-tabs";
 
 // Importing IPC registers settings://changed. Keep this jsdom suite off
 // the real web bridge and its reconnect timer.
@@ -76,7 +77,9 @@ let captured: AiChatRepo[];
 let sidebar: ReturnType<typeof useChatSidebar>;
 
 function Harness() {
+  const { activeTabKey } = useChatTabs({ setDialog: () => {} });
   sidebar = useChatSidebar({
+    activeTabKey,
     sessionById: new Map(),
     collapseSidebarOnMobile: () => {},
     composerInputRef: { current: null },

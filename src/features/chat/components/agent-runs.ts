@@ -151,7 +151,7 @@ const statusWords = new Map<string, JobState>([
   ["killed", STOPPED], ["stopped", STOPPED],
 ]);
 
-function jobState(status: unknown): JobState | undefined {
+export function jobState(status: unknown): Readonly<JobState> | undefined {
   return typeof status === "string" ? statusWords.get(status.trim().toLowerCase()) : undefined;
 }
 

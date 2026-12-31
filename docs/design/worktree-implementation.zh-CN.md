@@ -152,6 +152,7 @@ git2 与子进程并发的锁竞争：创建/删除期间不对同一仓库跑 g
 git_worktree_list(repo_path) -> Vec<WorktreeInfo>
 git_worktree_create(app, creation_id, args) -> ()          // 进度经事件上报
 git_worktree_create_cancel(creation_id) -> ()
+git_worktree_removal_status(repo_path, worktree_path, allow_directory_review?) -> RemovalStatus | { revision }
 git_worktree_remove(repo_path, worktree_path, branch, delete_branch, reviewed_revision?, expect_unregistered?, force?) -> RemoveResult
 git_branch_merged(repo_path, branch, base) -> bool
 git_resolve_pr(repo_path, input) -> PrPreview              // 见 §3.5
@@ -200,7 +201,9 @@ pub struct WorktreeCreateArgs {
 
 1. 在目标路径互斥期间，核对父仓库与关联目录的双向 Git 登记。待添加目录执行前还要核对本地工作区登记。只用 Git 删除关联目录，不递归清理失去 Git 关联的路径。
 2. 普通删除复核 HEAD、Git 登记、改动列表、暂存对象和改动路径元数据。只有状态版本匹配时才允许丢弃已确认的改动。分离提交须可从分支或标签到达。旧调用方和插件保持这一行为。
-3. 分离提交未保留、分支或 HEAD 不符、预检失败或锁定时，用户仍可点击「删除 Worktree」。此时弹窗传 `force: true`，不指定分支，不请求删分支。后端不依赖索引、分支或提交可达性，执行 `git worktree remove --force --force`，第二个 `--force` 允许删除锁定目录。这个模式拒绝连带删除分支。
+3. 分离提交未保留、分支或 HEAD 不符、状态不完整或锁定时，弹窗只允许删除目录。请求携带 `force: true` 和 `reviewedRevision`。后端在路径锁内重新预检，缺少版本、版本变化或要求连带删除分支都返回 `WORKTREE_CHANGED`。复核通过才执行 `git worktree remove --force --force`，第二个 `--force` 用于锁定目录。
+   - 默认预检要求完整 Git 状态。弹窗传入 `allowDirectoryReview: true` 时，如果索引损坏等原因导致状态不完整，可在确认 Git 双向关联后使用目录版本。此时只返回 `revision`，不推断分支和改动数量。
+   - 目录版本核对 HEAD、索引与锁文件元数据以及目录内各条目的路径和元数据。计入隐藏项，不跟随符号链接。超过 32,768 项或无法完成核对时停止。普通 Git 预检沿用 Git 对忽略项的过滤。路径锁只约束应用内的协作操作，无法阻止外部程序在复核后继续写入。
 4. 普通删除中用户勾选删除分支时，核对分支名和提交，再尝试 `git branch -d`。分支已变化、被占用或 Git 拒绝删除时保留并提示。
 
 `git_worktree_list` 返回 `{ path, branch, head, isMain, locked, lockReason?, prunable }`。侧栏按路径合并已登记工作区与 Git 清单，用主目录确认父仓库，Worktrees 分组不展示主目录，也不将其计入数量。未登记的关联目录提供「添加」。点击前不写库，点击后复用 `add_workspace`，无需执行 Git 创建或切换分支。

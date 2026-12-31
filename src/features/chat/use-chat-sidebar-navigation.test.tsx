@@ -243,25 +243,28 @@ describe("sidebar refresh keeps the current view until the refresh is accepted",
     expect(useBrowserStore.getState().activeId).toBe("b1");
   });
 
-  it.each(["chat", "browser"])("keeps the newer %s selection while the host checks B", async mode => {
+  it.each(["chat", "browser", "picker"])("keeps the newer %s selection while the host checks B", async mode => {
     const check = Promise.withResolvers<string[]>();
     vi.mocked(ipc.liveRuns).mockReturnValueOnce(check.promise);
     const key = "codex/s-b";
     routeRun("checking", key);
     try {
       await act(async () => useChatStore.setState({
+        workspaces: [WS, { ...WS, id: "other", path: "/other" }],
         bySession: { [key]: { ...EMPTY_SESSION, streaming: true } },
         streamingByKey: { [key]: true },
       }));
       await act(async () => handle.handleThreadAction(key, "refresh"));
       await act(async () => {
         if (mode === "chat") await useChatStore.getState().selectSession("codex", "s-c", WS.path);
+        else if (mode === "picker") handle.handleNewSession();
         else useBrowserStore.setState({ activeId: "b2" });
       });
       await act(async () => check.resolve([]));
       const state = useChatStore.getState();
       expect(state.active?.sessionId).toBe(mode === "chat" ? "s-c" : "s-a");
-      expect(useBrowserStore.getState().activeId).toBe(mode === "chat" ? "b1" : "b2");
+      expect(useBrowserStore.getState().activeId).toBe(mode === "browser" ? "b2" : "b1");
+      if (mode === "picker") expect(handle.workspacePicker).not.toBeNull();
       expect(state.unseen[key]).toBe(true);
       expect(state.bySession[key].streaming).toBe(false);
     } finally {
@@ -325,7 +328,21 @@ describe("新建会话按工作区选择", () => {
     await act(async () => root.unmount());
     container.remove();
     useChatStore.setState({ workspaceGroups: [], archivedWorkspaces: [], workspaceDefaultEngines: {}, unavailableNewChat: null });
-    useFilesStore.setState({ activeFilePath: null });
+    useFilesStore.setState({ activeFilePath: null, fileSplit: null, openFiles: [], fileStates: {} });
+  });
+
+  it("同一文件从整页改为分栏也会退出工作区选择", async () => {
+    const path = "/ws/a/main.ts";
+    act(() => useFilesStore.setState({
+      activeFilePath: path,
+      openFiles: [path],
+      fileStates: { [path]: { path, content: null, loading: false, error: null, loadNonce: 1 } },
+    }));
+    await act(async () => sidebar.handleNewSession());
+    expect(sidebar.workspacePicker).not.toBeNull();
+    act(() => useFilesStore.getState().activateFile(path, "right"));
+    expect(useFilesStore.getState().fileSplit?.side).toBe("right");
+    expect(sidebar.workspacePicker).toBeNull();
   });
 
   it("不沿用之前的工作区，取消不切换中心，确认才打开所选目录", async () => {

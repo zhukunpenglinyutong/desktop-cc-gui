@@ -75,6 +75,37 @@ it("分组右键选择页不能搜到其他组，Escape 返回原视图", async 
   expect(onSelect).not.toHaveBeenCalled();
 });
 
+it("WebKit 在 compositionend 后发来的 229 不触发确认或退出", async () => {
+  await act(async () => render());
+  const input = search("线上");
+  const imeKey = (key: string) => act(() => {
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key, keyCode: 229, bubbles: true }));
+  });
+  imeKey("Enter");
+  expect(onSelect).not.toHaveBeenCalled();
+  search("12313");
+  imeKey("Enter");
+  imeKey("Escape");
+  expect(onGroupAction).not.toHaveBeenCalled();
+  expect(onClose).not.toHaveBeenCalled();
+  act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  expect(onGroupAction).toHaveBeenCalledExactlyOnceWith("empty", "newSession");
+});
+
+it("搜索框仍向全局快捷键分发器传递关闭页签按键", async () => {
+  await act(async () => render());
+  const keydown = vi.fn();
+  window.addEventListener("keydown", keydown);
+  try {
+    const input = search("api");
+    act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "w", ctrlKey: true, bubbles: true })));
+    expect(keydown).toHaveBeenCalledOnce();
+  } finally {
+    window.removeEventListener("keydown", keydown);
+  }
+});
+
 it("网页端保留已有工作区，不显示本地目录操作", async () => {
   platform.isWeb = true;
   await act(async () => render());

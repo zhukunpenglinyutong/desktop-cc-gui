@@ -3,6 +3,7 @@ use crate::git::{repository_status, GitStatus};
 use git2::{Oid, Repository};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::fs::Metadata;
 use std::path::Path;
 
 const CHANGED: &str = "WORKTREE_CHANGED";
@@ -47,7 +48,7 @@ fn reachable(repo: &Repository, head: Oid) -> Result<bool, String> {
     Ok(false)
 }
 
-fn checkout_gitfile(target: &Path) -> Result<std::fs::Metadata, String> {
+fn checkout_gitfile(target: &Path) -> Result<Metadata, String> {
     let gitfile = target
         .join(".git")
         .symlink_metadata()
@@ -58,12 +59,62 @@ fn checkout_gitfile(target: &Path) -> Result<std::fs::Metadata, String> {
     Ok(gitfile)
 }
 
-/// A directory-only confirmation does not depend on a readable index,
-/// branch name, or another ref retaining a detached commit.
-pub(super) fn validate_force_target(parent: &str, path: &str) -> Result<(), String> {
-    checkout_gitfile(Path::new(path))?;
-    super::discovery::open_linked_checkout(parent, path)?;
+fn hash_metadata(hash: &mut Sha256, meta: &Metadata) -> Result<(), String> {
+    hash.update([meta.is_dir() as u8, meta.is_symlink() as u8]);
+    hash.update(meta.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(meta.dev().to_le_bytes());
+        hash.update(meta.ino().to_le_bytes());
+    }
+    let times = (meta.modified().map_err(|_| CHANGED)?, meta.created().ok());
+    serde_json::to_writer(hash, &times).map_err(|_| CHANGED.into())
+}
+
+fn hash_path(hash: &mut Sha256, path: &Path) -> Result<(), String> {
+    let name = path.as_os_str().as_encoded_bytes();
+    hash.update(name.len().to_le_bytes());
+    hash.update(name);
+    match path.symlink_metadata() {
+        Ok(meta) => hash_metadata(hash, &meta)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update(b"missing"),
+        Err(_) => return Err(CHANGED.into()),
+    }
     Ok(())
+}
+
+// A broken or conflicted index cannot provide a complete Git status. In
+// that case bind directory-only consent to the linked checkout and its
+// on-disk entries, including hidden paths. Never follow symlinks or accept
+// a partial scan. Cap this fallback so a large build tree fails closed.
+fn directory_revision(parent: &str, path: &str) -> Result<String, String> {
+    const MAX_ENTRIES: usize = 32_768;
+    let target = Path::new(path);
+    let gitfile = checkout_gitfile(target)?;
+    let repo = super::discovery::open_linked_checkout(parent, path)?;
+    let mut hash = Sha256::new();
+    hash_metadata(&mut hash, &gitfile)?;
+    hash.update(repo.refname_to_id("HEAD").map_err(|_| CHANGED)?.as_bytes());
+    for file in ["HEAD", "index", "locked"] {
+        hash_path(&mut hash, &repo.path().join(file))?;
+    }
+    let mut entries = Vec::new();
+    for entry in ignore::WalkBuilder::new(target)
+        .standard_filters(false)
+        .follow_links(false)
+        .build()
+    {
+        if entries.len() >= MAX_ENTRIES {
+            return Err(CHANGED.into());
+        }
+        entries.push(entry.map_err(|_| CHANGED)?.into_path());
+    }
+    entries.sort_unstable();
+    for path in entries {
+        hash_path(&mut hash, &path)?;
+    }
+    Ok(format!("directory:{:x}", hash.finalize()))
 }
 
 fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
@@ -82,8 +133,9 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
     let mut hash = Sha256::new();
     hash.update(repo.path().as_os_str().as_encoded_bytes());
     hash.update(head.as_bytes());
-    serde_json::to_writer(&mut hash, &gitfile.modified().map_err(|_| CHANGED)?)
-        .map_err(|e| e.to_string())?;
+    hash.update([head_saved as u8]);
+    hash_metadata(&mut hash, &gitfile)?;
+    hash_path(&mut hash, &repo.path().join("locked"))?;
     // Different staged blobs can have identical line counts and worktree metadata.
     if !status.staged.is_empty() {
         for entry in repo.index().map_err(|_| CHANGED)?.iter() {
@@ -99,15 +151,7 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
         .chain(&status.unstaged)
         .chain(&status.untracked)
     {
-        match target.join(&file.path).symlink_metadata() {
-            Ok(meta) => {
-                hash.update(meta.len().to_le_bytes());
-                serde_json::to_writer(&mut hash, &meta.modified().map_err(|_| CHANGED)?)
-                    .map_err(|e| e.to_string())?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update(b"missing"),
-            Err(_) => return Err(CHANGED.into()),
-        }
+        hash_path(&mut hash, &target.join(&file.path))?;
     }
     if repo.refname_to_id("HEAD").ok() != Some(head) {
         return Err(CHANGED.into());
@@ -120,12 +164,36 @@ fn inspect(parent: &str, path: &str) -> Result<RemovalStatus, String> {
     })
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum RemovalReview {
+    Complete(RemovalStatus),
+    Directory { revision: String },
+}
+
+impl RemovalReview {
+    pub(super) fn revision(&self) -> &str {
+        match self {
+            Self::Complete(status) => &status.revision,
+            Self::Directory { revision } => revision,
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn git_worktree_removal_status(
     repo_path: String,
     worktree_path: String,
-) -> Result<RemovalStatus, String> {
-    tauri::async_runtime::spawn_blocking(move || inspect(&repo_path, &worktree_path))
-        .await
-        .map_err(|e| e.to_string())?
+    allow_directory_review: Option<bool>,
+) -> Result<RemovalReview, String> {
+    tauri::async_runtime::spawn_blocking(move || match inspect(&repo_path, &worktree_path) {
+        Ok(status) => Ok(RemovalReview::Complete(status)),
+        Err(_) if allow_directory_review == Some(true) => {
+            let revision = directory_revision(&repo_path, &worktree_path)?;
+            Ok(RemovalReview::Directory { revision })
+        }
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

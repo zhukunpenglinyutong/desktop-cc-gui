@@ -404,6 +404,21 @@ fn create_main_window(app: &mut tauri::App) {
     let main_window = window_builder
         .build()
         .expect("failed to create main window");
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt;
+        // Tao restores windows with GTK show_all(). After the initial show,
+        // leave visibility of the webviews in this container to BrowserPane.
+        // Setting no_show_all on the individual views would also block Wry's
+        // own show_all() when the user switches back to a browser tab.
+        match main_window.default_vbox() {
+            Ok(container) if container.get_visible() => container.set_no_show_all(true),
+            Ok(container) => {
+                container.connect_show(|widget| widget.set_no_show_all(true));
+            }
+            Err(error) => eprintln!("[window] cannot preserve browser visibility: {error}"),
+        }
+    }
     if let Err(error) = window_state::apply_and_track(&main_window, &window_restore, saved_window) {
         eprintln!("[window] restore failed, showing default window: {error}");
         let _ = main_window.show();

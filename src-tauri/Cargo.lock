@@ -702,6 +702,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "git2",
+ "gtk",
  "ignore",
  "image",
  "libc",

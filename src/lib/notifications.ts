@@ -288,9 +288,8 @@ function navigateToSession(key: string): void {
   // Gone (e.g. deleted since): leave whatever the user has open alone.
   if (!tab && !session) return;
 
-  // A file, diff, browser or plugin page in the center would keep covering
-  // the session; clear it first, as the tab strip and the sidebar do.
-  dismissCenterSurfaces();
+  // Keep a split editor beside the session, as the tab strip and sidebar do.
+  dismissCenterSurfaces("keepSplit");
 
   // 1. 已打开的页签：与页签条同一入口。A pending tab has no session id yet
   //    (its first turn failed early); selectSession would add a second tab.

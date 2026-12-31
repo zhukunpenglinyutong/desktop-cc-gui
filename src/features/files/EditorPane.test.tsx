@@ -9,6 +9,7 @@ import type * as Platform from "@/lib/platform";
 import i18n from "@/lib/i18n";
 
 const mocks = vi.hoisted(() => ({
+  getAppSettings: vi.fn(),
   readFile: vi.fn(),
   writeFile: vi.fn(),
   readSessionFile: vi.fn(),
@@ -18,6 +19,10 @@ const mocks = vi.hoisted(() => ({
 const platform = vi.hoisted(() => ({ isWeb: false }));
 const focusComposer = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/ipc", () => ({ ipc: mocks }));
+vi.mock("@/lib/events", async (original) => ({
+  ...await original<typeof import("@/lib/events")>(),
+  listenSettingsChanged: async () => () => {},
+}));
 vi.mock("@/features/chat/focus-composer", () => ({ focusComposerWhenVisible: focusComposer }));
 vi.mock("@/features/chat/split/SplitLayout", () => ({ SplitLayout: () => null }));
 vi.mock("@/features/browser/BrowserPane", () => ({ useBrowserNavSync: vi.fn() }));
@@ -31,6 +36,8 @@ import { composerBridgeRef } from "@/features/chat/split/composer-bridge";
 import { useFilesStore } from "./store";
 import { EditorPane } from "./EditorPane";
 import { ChatCenterPane } from "@/features/chat/ChatCenterPane";
+import { startShortcutRuntime } from "@/features/shortcuts/runtime";
+import { isMacPlatform } from "@/features/shortcuts/shortcuts";
 
 // React's testing flag is a test-runner global, not part of the DOM globals.
 const reactTestGlobal = globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -81,11 +88,12 @@ describe("session editor recovery and wrapping", () => {
   const button = (key: string) =>
     container.querySelector<HTMLButtonElement>(`button[aria-label="${i18n.t(key)}"]`);
 
-  function Center() {
+  function Center({ covered = false }: { covered?: boolean }) {
     const openFiles = useFilesStore((s) => s.openFiles);
     const activeFilePath = useFilesStore((s) => s.activeFilePath);
     return (
       <ChatCenterPane
+        covered={covered}
         active={null} engines={[]} workspaces={[]} startNewChat={vi.fn()} composerInputRef={{ current: null }}
         openFiles={openFiles} activeFilePath={activeFilePath} browserTabs={[]} activeBrowserId={null}
         pluginTabs={[]} activePluginTabId={null} pluginHubOpen={false} pluginHubActive={false}
@@ -94,6 +102,47 @@ describe("session editor recovery and wrapping", () => {
       />
     );
   }
+
+  it("releases the editor DOM focus when the chat takes over a split", async () => {
+    const path = "/repo/file.ts";
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "original", dataUrl: null, truncated: false });
+    await useFilesStore.getState().openFile(path, undefined, "right");
+    await act(async () => root.render(<Center />));
+    const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+    act(() => view.focus());
+    expect(document.activeElement).toBe(view.contentDOM);
+    act(() => useFilesStore.getState().clearActiveFile("keepSplit"));
+    expect(document.activeElement).not.toBe(view.contentDOM);
+    expect(useFilesStore.getState().activeFilePath).toBe(path);
+    act(() => view.focus());
+    expect(useFilesStore.getState().fileSplit?.focus).toBe("editor");
+    expect(document.activeElement).toBe(view.contentDOM);
+  });
+
+  it("preserves the dirty draft while a picker covers the editor and prevents background saves", async () => {
+    const path = "/repo/file.ts";
+    mocks.readFile.mockResolvedValue({ kind: "text", text: "file", dataUrl: null, truncated: false });
+    mocks.getAppSettings.mockResolvedValue({});
+    const stop = startShortcutRuntime();
+    const save = () => window.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "s", metaKey: isMacPlatform(), ctrlKey: !isMacPlatform(), cancelable: true,
+    }));
+    try {
+      await useFilesStore.getState().openFile(path);
+      await act(async () => root.render(<Center />));
+      const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+      await act(async () => view.dispatch({ changes: { from: 4, insert: " draft" } }));
+      await act(async () => root.render(<Center covered />));
+      await act(async () => { save(); });
+      expect(mocks.writeFile).not.toHaveBeenCalled();
+      expect(useFilesStore.getState().dirtyPaths[path]).toBe(true);
+      await act(async () => root.render(<Center />));
+      await act(async () => { save(); });
+      expect(mocks.writeFile).toHaveBeenCalledExactlyOnceWith(path, "file draft", "utf-8", false, "lf");
+    } finally {
+      stop();
+    }
+  });
 
   it.each([false, true])("preserves a dirty draft on parent rename with an old save pending (%s)", async (saving) => {
     const from = "/repo/old/note.txt";

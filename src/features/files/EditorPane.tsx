@@ -54,7 +54,7 @@ const CM_LINE_SELECTION = lineNumbers({
   },
 });
 
-export function EditorPane({ path }: { path: string }) {
+export function EditorPane({ path, visible = true }: { path: string; visible?: boolean }) {
   const entry = useFilesStore((s) => s.fileStates[path]);
   const [wordWrap, setWordWrap] = useState(false);
   const [viewMode, setViewMode] = useState<{ path: string; mode: EditorViewMode } | null>(null);
@@ -87,6 +87,7 @@ export function EditorPane({ path }: { path: string }) {
     <FileEditor
       key={`${entry.editorId ?? path}:${entry.loadNonce}`}
       path={path}
+      visible={visible}
       content={entry.content}
       viewMode={mode}
       onViewModeChange={changeViewMode}
@@ -173,6 +174,7 @@ function FileLoadError({ path, entry }: { path: string; entry: OpenFileState }) 
 
 interface FileEditorProps {
   path: string;
+  visible: boolean;
   content: FileContent;
   viewMode: EditorViewMode;
   onViewModeChange: (mode: EditorViewMode) => void;
@@ -445,8 +447,8 @@ function FileEditor(props: FileEditorProps) {
   const entry = useFilesStore((s) => s.fileStates[path]);
   // Keep the visible file mounted when focus moves to the chat. Only
   // the focused side owns window-level shortcuts such as Cmd/Ctrl+S.
-  const isActiveTab = useFilesStore((s) => s.activeFilePath === path);
-  const focused = useFilesStore((s) => s.activeFilePath === path && s.fileSplit?.focus !== "chat");
+  const isActiveTab = useFilesStore((s) => props.visible && s.activeFilePath === path);
+  const focused = useFilesStore((s) => isActiveTab && s.fileSplit?.focus !== "chat");
   const name = entry?.name ?? fileName(path);
   const isMarkdown = isMarkdownFile(name);
   const isHtml = isHtmlFile(name);

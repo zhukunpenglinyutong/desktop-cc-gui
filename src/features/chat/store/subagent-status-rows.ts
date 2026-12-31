@@ -1,9 +1,9 @@
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
-import { agentState, dispatchRefsFromArgs, isCompleteJobsRoster, type AgentTaskStepState } from "../components/agent-task-steps";
+import { dispatchRefsFromArgs, isCompleteJobsRoster, jobState, type AgentOutcome, type AgentTaskStepState } from "../components/agent-runs";
 
 const SUBAGENT_STATUS_BUCKETS = ["jobs", "peers", "progress"] as const;
 
-type StatusJob = { id: string; state: AgentTaskStepState };
+type StatusJob = { id: string; state: AgentTaskStepState; outcome?: AgentOutcome };
 /** What an appended row was read from, before any job was filtered out:
  *  re-reads must be deduplicated against the source, not against what the
  *  display happened to keep. */
@@ -30,15 +30,17 @@ function recordValue(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function statusJobId(value: unknown): string | undefined {
+function statusJob(value: unknown): StatusJob | undefined {
   const entry = recordValue(value);
-  if (!entry || agentState(entry.status) === undefined) return undefined;
+  const job = jobState(entry?.status);
+  if (!entry || !job) return undefined;
   const id = typeof entry.id === "string" ? entry.id.trim() : "";
   // `agentId` is the real agent identity; `jobId` may carry a collision
   // suffix on the background handle (the backend also normalizes this).
   const agentId = typeof entry.agentId === "string" ? entry.agentId.trim() : "";
   const jobId = typeof entry.jobId === "string" ? entry.jobId.trim() : "";
-  return id || agentId || jobId || undefined;
+  const key = id || agentId || jobId;
+  return key ? { id: key, state: job.state, outcome: job.outcome } : undefined;
 }
 
 /** The ids and states one message asserts for its jobs. A roster row also
@@ -53,10 +55,8 @@ function statusJobEntries(message: Message): StatusJob[] {
     const values = details[bucket];
     if (!Array.isArray(values)) continue;
     for (const value of values) {
-      const entry = recordValue(value);
-      const id = statusJobId(value);
-      const state = entry ? agentState(entry.status) : undefined;
-      if (id && state) entries.push({ id, state });
+      const job = statusJob(value);
+      if (job) entries.push(job);
     }
   }
   return entries;
@@ -156,7 +156,7 @@ function withoutSupersededJobs(
     const filtered: unknown[] = [];
     let bucketChanged = false;
     for (const value of values) {
-      const id = statusJobId(value);
+      const id = statusJob(value)?.id;
       if (id && hasNewerJobEvidence(message, id, transcript, sameClock)) {
         bucketChanged = true;
         const entry = recordValue(value);
@@ -222,15 +222,19 @@ export function freshStatusRows(
   // one job. Coverage therefore keeps the state as well as the id, and it is
   // rebuilt from the rows' original sources: a locally filtered row must not
   // make an already-recorded job look new on the next read.
-  const timestampJobs = new Map<string, Map<string, AgentTaskStepState>>();
+  const timestampJobs = new Map<string, Map<string, StatusJob>>();
+  function remember(ts: string, jobs: StatusJob[]) {
+    const known = timestampJobs.get(ts) ?? new Map<string, StatusJob>();
+    for (const job of jobs) {
+      // A stale running snapshot cannot reopen a job, but a later terminal
+      // correction can change its outcome within the same millisecond.
+      if (job.state === "complete" || known.get(job.id)?.state !== "complete") known.set(job.id, job);
+    }
+    timestampJobs.set(ts, known);
+  }
   for (const message of current) {
     if (message.role !== AGENT_STATUS_ROLE || !message.ts) continue;
-    const known = timestampJobs.get(message.ts) ?? new Map<string, AgentTaskStepState>();
-    const jobs = statusRowSources.get(message)?.jobs ?? statusJobEntries(message);
-    for (const job of jobs) {
-      if (known.get(job.id) !== "complete") known.set(job.id, job.state);
-    }
-    timestampJobs.set(message.ts, known);
+    remember(message.ts, statusRowSources.get(message)?.jobs ?? statusJobEntries(message));
   }
   const signatures = new Set(
     current
@@ -249,15 +253,19 @@ export function freshStatusRows(
   for (const source of rows) {
     const signature = statusRowSignature(source);
     const key = sourceKey(source);
-    if (source.role === "tool" && currentSources.has(key)) continue;
-    if (signature && signatures.has(signature)) continue;
+    if (currentSources.has(key)) continue;
     const jobs = statusJobEntries(source);
     if (source.role === AGENT_STATUS_ROLE && source.ts && jobs.length > 0) {
       const known = timestampJobs.get(source.ts);
       if (known && jobs.every((job) => {
-        const state = known.get(job.id);
-        return state === "complete" || state === job.state;
+        const prior = known.get(job.id);
+        return prior && (job.state === "active" ||
+          (prior.state === job.state && prior.outcome === job.outcome));
       })) continue;
+    } else if ((!source.ts || !jobs.length) && signature && signatures.has(signature)) {
+      // For timestamped tool snapshots use the sequence-aware source key
+      // above. A later correction can repeat an earlier verdict verbatim.
+      continue;
     }
     const message = withoutSupersededJobs(source, transcript, sameClock);
     if (!message) continue;
@@ -271,13 +279,7 @@ export function freshStatusRows(
     fresh.push(appended);
     currentSources.add(key);
     if (signature) signatures.add(signature);
-    if (source.ts && jobs.length > 0) {
-      const known = timestampJobs.get(source.ts) ?? new Map<string, AgentTaskStepState>();
-      for (const job of jobs) {
-        if (known.get(job.id) !== "complete") known.set(job.id, job.state);
-      }
-      timestampJobs.set(source.ts, known);
-    }
+    if (source.ts && jobs.length > 0) remember(source.ts, jobs);
   }
   return fresh;
 }

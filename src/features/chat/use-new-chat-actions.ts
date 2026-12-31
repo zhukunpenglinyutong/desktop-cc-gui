@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
 import type { AiChatRepoSection, WorkspaceGroupHandler } from "@/components/application/ai-chat/sidebar-types";
+import { useFilesStore } from "@/features/files/store";
 import { errorText } from "@/lib/errors";
 import { isWeb, pickDirectories, pickDirectory } from "@/lib/platform";
 import type { ChatPageDialog } from "./ChatPageDialogs";
@@ -26,20 +27,24 @@ export function useNewChatActions(
   { activeTabKey, composerInputRef, collapseSidebarOnMobile, setDialog }: Options,
   sections: AiChatRepoSection[] | undefined,
   visibleCount: number,
+  request: React.MutableRefObject<number>,
 ) {
   const { t } = useTranslation();
   const [workspacePicker, setPicker] = useState<{ groupId: string | null; createdGroupId?: string } | null>(null);
   const [revealWorkspace, setRevealWorkspace] = useState<{ id: string } | null>(null);
-  const request = useRef(0);
   const picking = useRef(false);
   const closeWorkspacePicker = useCallback(() => {
     request.current++;
     setPicker(null);
-  }, []);
-  useEffect(() => {
-    closeWorkspacePicker();
-    return () => { request.current++; };
-  }, [activeTabKey, closeWorkspacePicker]);
+  }, [request]);
+  // A tab key alone cannot identify a navigation. The same conversation
+  // can receive its native id, and a file can switch placement mid-picker.
+  const fileSplit = useFilesStore(s => s.fileSplit);
+  const sameSelection = useRef<() => boolean>();
+  useLayoutEffect(() => {
+    if (sameSelection.current && !sameSelection.current()) closeWorkspacePicker();
+    sameSelection.current = captureCenterSelection();
+  }, [activeTabKey, fileSplit, closeWorkspacePicker]);
 
   const scope = workspacePicker?.groupId;
   useEffect(() => {
@@ -72,8 +77,7 @@ export function useNewChatActions(
     if (groupId && !group) return;
     const token = ++request.current;
     const sameSurface = captureCenterSelection();
-    const current = () => token === request.current && (!start ||
-      (sameSurface() && useChatStore.getState().active === before.active));
+    const current = () => token === request.current && (!start || sameSurface());
     picking.current = true;
     try {
       const title = group ? t("chat.addToGroup", { name: group.name }) : t("chat.addWorkspace");
@@ -93,14 +97,14 @@ export function useNewChatActions(
     } finally {
       picking.current = false;
     }
-  }, [open, t]);
+  }, [open, t, request]);
 
   const handleAddWorkspace = useCallback(() => add(undefined, false), [add]);
   const choose = useCallback((groupId: string | null) => {
     request.current++;
     setPicker({ groupId });
     collapseSidebarOnMobile();
-  }, [collapseSidebarOnMobile]);
+  }, [collapseSidebarOnMobile, request]);
   // Keep validation in the inline editor. After a successful creation the
   // fresh empty group should be reachable even in a long or filtered list.
   const handleCreateGroup = useCallback((name: string) => {
@@ -116,7 +120,7 @@ export function useNewChatActions(
       }
     }).catch(reportWorkspaceError);
     return null;
-  }, [collapseSidebarOnMobile, t]);
+  }, [collapseSidebarOnMobile, t, request]);
 
   const needsWorkspaceChoice = !!sections?.length || visibleCount > 1;
   const handleNewSession = useCallback(() => {

@@ -10,8 +10,7 @@ async fn deletion_checks_the_reviewed_revision_and_requires_consent_to_discard_c
     run_create(None, None, "create", &args, &cancel_handle())
         .await
         .unwrap();
-    let inspect =
-        || git_worktree_removal_status(args.repo_path.clone(), args.worktree_path.clone());
+    let inspect = || strict_removal_status(args.repo_path.clone(), args.worktree_path.clone());
     let remove = |review| {
         remove_worktree(
             None,
@@ -62,11 +61,9 @@ async fn removal_never_accepts_a_partial_status_during_a_merge_conflict() {
         .unwrap();
     assert!(linked.index().unwrap().has_conflicts());
     std::fs::write(target.join("untracked"), "also visible").unwrap();
-    assert!(
-        git_worktree_removal_status(args.repo_path, args.worktree_path)
-            .await
-            .is_err()
-    );
+    assert!(strict_removal_status(args.repo_path, args.worktree_path)
+        .await
+        .is_err());
     assert!(target.join("init.txt").is_file());
     drop(linked);
     force_remove_path(&root, &target).await.unwrap();
@@ -90,7 +87,7 @@ async fn ordinary_removal_requires_a_durable_ref_for_detached_commits() {
     .await
     .unwrap();
     assert!(out.status.success());
-    let before = git_worktree_removal_status(
+    let before = strict_removal_status(
         root.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
     )
@@ -144,7 +141,7 @@ async fn confirmed_removal_discards_unsaved_detached_head_and_edits() {
         "local",
         "only here",
     );
-    let status = git_worktree_removal_status(
+    let status = strict_removal_status(
         root.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
     )
@@ -179,13 +176,16 @@ async fn confirmed_removal_after_checkout_keeps_both_branches() {
         "local",
         "latest",
     );
+    let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
     assert!(remove_worktree(
         None,
         args.repo_path,
         args.worktree_path,
         Some(args.branch),
         true,
-        None,
+        Some(review.revision),
         true
     )
     .await
@@ -257,16 +257,14 @@ async fn remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRemoveRes
 }
 
 async fn force_remove_path(repo_dir: &Path, target: &Path) -> Result<WorktreeRemoveResult, String> {
-    remove_worktree(
-        None,
-        repo_dir.to_string_lossy().into_owned(),
-        target.to_string_lossy().into_owned(),
-        None,
-        false,
-        None,
-        true,
-    )
-    .await
+    let repo = repo_dir.to_string_lossy().into_owned();
+    let path = target.to_string_lossy().into_owned();
+    // Also exercise the removal command when preflight rejected a non-worktree.
+    let revision = match git_worktree_removal_status(repo.clone(), path.clone(), Some(true)).await {
+        Ok(review) => review.revision().to_owned(),
+        Err(_) => "invalid".to_string(),
+    };
+    remove_worktree(None, repo, path, None, false, Some(revision), true).await
 }
 
 #[tokio::test]
@@ -297,6 +295,29 @@ async fn locked_worktree_requires_explicit_force() {
 
     assert!(remove_path(&repo_dir, &target).await.is_err());
     assert!(target.join("work.txt").is_file());
+    let repo_path = repo_dir.to_string_lossy().into_owned();
+    let path = target.to_string_lossy().into_owned();
+    let review = strict_removal_status(repo_path.clone(), path.clone())
+        .await
+        .unwrap();
+    let remove = |revision| {
+        remove_worktree(
+            None,
+            repo_path.clone(),
+            path.clone(),
+            None,
+            false,
+            revision,
+            true,
+        )
+    };
+    assert_eq!(remove(None).await.unwrap_err(), "WORKTREE_CHANGED");
+    std::fs::write(target.join("notes"), "new").unwrap();
+    assert_eq!(
+        remove(Some(review.revision)).await.unwrap_err(),
+        "WORKTREE_CHANGED"
+    );
+    assert!(target.join("notes").is_file());
     force_remove_path(&repo_dir, &target).await.unwrap();
     assert!(!target.exists());
 }
@@ -502,4 +523,104 @@ async fn merge_check_follows_reachability_from_base_and_never_force_deletes() {
     assert!(!result.branch_deleted);
     assert!(result.branch_kept_reason.is_some());
     assert_eq!(repo.refname_to_id("refs/heads/feature").unwrap(), tip);
+}
+
+#[tokio::test]
+async fn force_removal_preserves_a_replacement_checkout_at_the_reviewed_path() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    init_repo(&root);
+    let target = scratch.join("review");
+    let args = create_args(&root, "first-review", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let (out, _) = run_git(&root, &["worktree", "lock", target.to_str().unwrap()], None)
+        .await
+        .unwrap();
+    assert!(out.status.success());
+    let before = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
+    assert!(!before.dirty());
+    // Replace checkout during the delay before pressing Delete.
+    let (out, _) = run_git(
+        &root,
+        &["worktree", "unlock", target.to_str().unwrap()],
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(out.status.success());
+    remove_path(&root, &target).await.unwrap();
+    let replacement = create_args(&root, "other-review", &target);
+    run_create(None, None, "create2", &replacement, &cancel_handle())
+        .await
+        .unwrap();
+    std::fs::write(target.join("new-notes"), "not reviewed").unwrap();
+    let after = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+        .await
+        .unwrap();
+    assert!(after.dirty());
+    assert_ne!(before.revision, after.revision);
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        None,
+        false,
+        Some(before.revision),
+        true,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");
+    assert_eq!(
+        std::fs::read_to_string(target.join("new-notes")).unwrap(),
+        "not reviewed"
+    );
+}
+
+#[tokio::test]
+async fn broken_index_requires_a_fresh_directory_review_and_detects_nested_changes() {
+    let scratch = Scratch::new();
+    let root = scratch.join("repo");
+    init_repo(&root);
+    let target = scratch.join("broken");
+    let args = create_args(&root, "broken", &target);
+    run_create(None, None, "create", &args, &cancel_handle())
+        .await
+        .unwrap();
+    let index = git2::Repository::open(&target)
+        .unwrap()
+        .path()
+        .join("index");
+    std::fs::write(index, "damaged index").unwrap();
+    let notes = target.join(".private/notes");
+    std::fs::create_dir(notes.parent().unwrap()).unwrap();
+    std::fs::write(&notes, "draft").unwrap();
+    let inspect = |allow| {
+        git_worktree_removal_status(args.repo_path.clone(), args.worktree_path.clone(), allow)
+    };
+    assert!(inspect(None).await.is_err());
+    let review = inspect(Some(true)).await.unwrap();
+    let value = serde_json::to_value(&review).unwrap();
+    let RemovalReview::Directory { revision } = review else {
+        panic!("the broken index must not look like a clean status")
+    };
+    assert_eq!(value, serde_json::json!({ "revision": revision }));
+    std::fs::write(&notes, "more edits").unwrap();
+    let result = remove_worktree(
+        None,
+        args.repo_path,
+        args.worktree_path,
+        None,
+        false,
+        Some(revision),
+        true,
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "WORKTREE_CHANGED");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "more edits");
+    force_remove_path(&root, &target).await.unwrap();
+    assert!(!target.exists());
 }

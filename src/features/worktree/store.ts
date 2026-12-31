@@ -297,7 +297,7 @@ function completeWorktree(target: PendingCreation, progress: WorktreeCreateProgr
       void import("@/features/chat/center-surfaces").then((surfaces) => {
         chat.useChatStore
           .getState()
-          .startNewChat(target.args.worktreePath, undefined, surfaces.dismissCenterSurfaces);
+          .startNewChat(target.args.worktreePath, undefined, () => surfaces.dismissCenterSurfaces("keepSplit"));
       });
     });
   });

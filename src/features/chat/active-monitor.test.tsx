@@ -241,9 +241,11 @@ describe("sidebar active monitor", () => {
 
     const header = monitor()?.querySelector("button[aria-expanded]") as HTMLButtonElement;
     expect(header.textContent).toBe("Active 2 1 pending");
-    const tab = container.querySelector('[role="tab"][aria-selected="true"]')!;
-    expect(tab.textContent).toBe("Workspaces");
-    const panel = document.getElementById(tab.getAttribute("aria-controls")!)!;
+    const panel = container.querySelector('#sidebar-workspaces-panel[role="region"]')!;
+    expect(panel.closest('[aria-hidden="true"]')).toBeNull();
+    const heading = document.getElementById(panel.getAttribute("aria-labelledby")!)!;
+    expect(heading.tagName).toBe("H2");
+    expect(heading.firstChild?.textContent?.trim()).toBe("Workspaces");
     expect(panel.contains(header)).toBe(true);
     const firstWorkspace = panel.querySelector("[data-workspace-id]")!;
     expect(firstWorkspace).not.toBeNull();

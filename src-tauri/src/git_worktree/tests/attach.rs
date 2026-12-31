@@ -144,7 +144,7 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
     let mut entries = list_worktrees_cli(&root).await.unwrap();
     discovery::mark_registered(&db, &mut entries).unwrap();
     assert!(entries[1].registered_paths.is_empty());
-    let review = git_worktree_removal_status(args.repo_path.clone(), args.worktree_path.clone())
+    let review = strict_removal_status(args.repo_path.clone(), args.worktree_path.clone())
         .await
         .unwrap();
     #[cfg(unix)]
@@ -176,7 +176,7 @@ async fn discovery_and_removal_recheck_workspace_identity_under_the_target_lease
         args.worktree_path.clone(),
         None,
         false,
-        None,
+        Some(review.revision.clone()),
         true,
     )
     .await;

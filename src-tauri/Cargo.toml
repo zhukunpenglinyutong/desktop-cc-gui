@@ -99,6 +99,8 @@ ryu-js = "1"
 tauri = { version = "2", features = ["tray-icon"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Use the same GTK/GIO runtime as Tauri for child visibility and tray host state.
+gtk = "0.18"
 # Use the StatusNotifier host directly. Unlike the GTK backend, this reports
 # missing tray support at creation and forwards primary clicks to the app.
 tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }

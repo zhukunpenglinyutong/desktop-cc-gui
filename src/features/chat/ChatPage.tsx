@@ -309,6 +309,7 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
         {...(sidebar.workspacePicker ? { inert: "" } : {})}
       >
         <ChatCenterPane
+          covered={Boolean(sidebar.workspacePicker)}
           chatTitle={tabs.tabItems.find((item) => item.key === chatKey)?.label}
           active={active}
           engines={engines}

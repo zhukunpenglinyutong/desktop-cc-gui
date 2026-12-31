@@ -140,6 +140,8 @@ export function centerSurfaces(input: {
 }
 
 interface ChatCenterProps {
+  /** The workspace picker keeps the selected surfaces mounted but inert. */
+  covered?: boolean;
   chatTitle?: string;
   active: ActiveSession | null;
   engines: EngineInfo[];
@@ -189,14 +191,14 @@ function useCreatorChat({ active, workspaces, composerInputRef }: ChatCenterProp
   }, [active, workspaces, composerInputRef]);
 }
 
-function FileEditors({ openFiles, activeFilePath }: Pick<ChatCenterProps, "openFiles" | "activeFilePath">) {
+function FileEditors({ openFiles, activeFilePath, covered }: Pick<ChatCenterProps, "openFiles" | "activeFilePath" | "covered">) {
   const editorKeys = useFilesStore(useShallow((s) => openFiles.map((path) => s.fileStates[path]?.editorId ?? path)));
   if (!openFiles.length) return null;
   return (
     <Suspense fallback={<CenteredSpinner />}>
       {openFiles.map((path, index) => (
         <SurfaceItem key={editorKeys[index]} active={path === activeFilePath}>
-          <EditorPane path={path} />
+          <EditorPane path={path} visible={!covered && path === activeFilePath} />
         </SurfaceItem>
       ))}
     </Suspense>
@@ -311,7 +313,7 @@ export function ChatCenterPane(pane: ChatCenterProps) {
         showEditor={surfaces.editor}
         title={pane.chatTitle}
         chat={
-          <TimelineVisibleContext.Provider value={surfaces.chat}>
+          <TimelineVisibleContext.Provider value={surfaces.chat && !pane.covered}>
             <SplitLayout
               active={active}
               engines={engines}
@@ -320,7 +322,7 @@ export function ChatCenterPane(pane: ChatCenterProps) {
             />
           </TimelineVisibleContext.Provider>
         }
-        editor={<FileEditors openFiles={pane.openFiles} activeFilePath={activeFilePath} />}
+        editor={<FileEditors openFiles={pane.openFiles} activeFilePath={activeFilePath} covered={pane.covered || !surfaces.editor} />}
       />
       <DocumentSurfaces pane={pane} surfaces={surfaces} />
       <WorkspaceSurfaces pane={pane} surfaces={surfaces} />

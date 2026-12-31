@@ -5,6 +5,8 @@ import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
 import { useReleaseNotesTabStore } from "@/features/update/notes-tab";
+import { sessionKey, useChatStore } from "./store";
+import { resolveAttachmentKey } from "./store/attachments";
 
 /**
  * 清掉中心区的非对话面（差异、文件编辑器、浏览器页签、插件页签、插件中心、
@@ -41,5 +43,16 @@ export function captureCenterSelection(): () => boolean {
     useReleaseNotesTabStore.getState().active,
   ];
   const before = read();
-  return () => read().every((value, index) => value === before[index]);
+  const { active, composerAttachmentMoves } = useChatStore.getState();
+  return () => {
+    if (!read().every((value, index) => value === before[index])) return false;
+    const { active: current, composerAttachmentMoves: moves } = useChatStore.getState();
+    if (active === current) return true;
+    if (!active || !current || active.workspacePath !== current.workspacePath) return false;
+    // A first send rekeys the same conversation on either acknowledgement
+    // or engine event. Only follow migrations since this request started.
+    const from = sessionKey(active.engine, active.sessionId, active.workspacePath);
+    const to = sessionKey(current.engine, current.sessionId, current.workspacePath);
+    return from === to || resolveAttachmentKey(moves, from, composerAttachmentMoves.seq) === to;
+  };
 }

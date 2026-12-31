@@ -58,7 +58,7 @@ export function WorkspacePicker({ repos, sections, groupId, createdGroupId, onSe
       aria-label={t("chat.chooseWorkspace")}
       className="flex min-h-0 min-w-0 flex-1 flex-col bg-background-primary-default"
       onKeyDownCapture={e => {
-        if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+        if (e.key === "Escape" && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
           e.preventDefault();
           e.stopPropagation();
           onClose();
@@ -80,8 +80,11 @@ export function WorkspacePicker({ repos, sections, groupId, createdGroupId, onSe
           <Input autoFocus aria-label={t("chat.searchWorkspace")} leadingIcon={Search} value={query} onChange={setQuery}
             placeholder={t("chat.searchWorkspace")}
             onKeyDown={e => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+              // React Aria stops unhandled keys, including the close-tab shortcut.
+              if (e.key !== "Enter") return e.continuePropagation();
               const first = matches[0];
-              if (e.key !== "Enter" || e.nativeEvent.isComposing || !search || !first) return;
+              if (!search || !first) return;
               e.preventDefault();
               if (first.rows[0]?.id) onSelect(first.rows[0].id);
               else if (!isWeb && first.id) onGroupAction(first.id, "newSession");

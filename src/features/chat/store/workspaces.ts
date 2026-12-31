@@ -6,7 +6,7 @@ import { prunePrompts } from "@/features/prompts/prompt-store";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
-import { persistSettings, queueSettingsEdit, updateSettings } from "@/features/settings/settings-write";
+import { persistSettings, queueSettingsEdit } from "@/features/settings/settings-write";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
@@ -236,103 +236,103 @@ function removeWorkspaceAction(deps: WorkspaceDeps): ChatStore["removeWorkspace"
   };
 }
 
-function groupNameActions({ get, set }: WorkspaceDeps): Pick<
+// A group is stored in settings, its memberships in the workspace database.
+// Keep the read, write, and any member cleanup in the same queue as moves.
+function editGroups(
+  { get, set }: WorkspaceDeps,
+  edit: (groups: WorkspaceGroup[]) => WorkspaceGroup[],
+  deleting?: string,
+) {
+  return queueSettingsEdit(async () => {
+    const settings = await ipc.getAppSettings();
+    let workspaceGroups = edit(settings.workspaceGroups ?? []);
+    const errors: unknown[] = [];
+    try {
+      await ipc.updateAppSettings({ ...settings, workspaceGroups });
+    } catch (error) {
+      // A sanitized write may commit and still reject. updateAppSettings
+      // invalidates its cache on either outcome, so read the committed state.
+      errors.push(error);
+      try {
+        workspaceGroups = (await ipc.getAppSettings()).workspaceGroups ?? [];
+      } catch (readError) {
+        throw new Error([error, readError].map(errorText).join("\n"));
+      }
+    }
+    if (deleting && !workspaceGroups.some(g => g.id === deleting)) {
+      const members = get().workspaces.filter(w => w.groupId === deleting);
+      const results = await Promise.allSettled(members.map(w => ipc.setWorkspaceGroup(w.id, null)));
+      const cleared = new Set<string>();
+      results.forEach((result, i) => {
+        if (result.status === "fulfilled") cleared.add(members[i].id);
+        else errors.push(result.reason);
+      });
+      set(s => ({
+        workspaceGroups,
+        workspaces: s.workspaces.map(w => cleared.has(w.id) ? { ...w, groupId: null } : w),
+      }));
+    } else {
+      set({ workspaceGroups });
+    }
+    if (errors.length) throw new Error(errors.map(errorText).join("\n"));
+    return workspaceGroups;
+  });
+}
+
+function groupNameActions(deps: WorkspaceDeps): Pick<
   ChatStore, "createWorkspaceGroup" | "renameWorkspaceGroup"
 > {
   return {
     createWorkspaceGroup: async (name) => {
       const trimmed = name.trim();
       if (!trimmed) throw new Error(i18n.t("settings.groupNameRequired"));
-      const current = get().workspaceGroups;
-      if (current.some((g) => g.name === trimmed)) {
-        throw new Error(i18n.t("settings.groupNameDuplicate"));
-      }
-      const group: WorkspaceGroup = {
-        id: newId(),
-        name: trimmed,
-        sortOrder:
-          current.reduce((max, g) => Math.max(max, g.sortOrder ?? -1), -1) + 1,
-      };
-      const saved = await updateSettings((settings) => {
-        const groups = settings.workspaceGroups ?? [];
+      const saved = await editGroups(deps, groups => {
         if (groups.some(g => g.name === trimmed)) throw new Error(i18n.t("settings.groupNameDuplicate"));
-        return { workspaceGroups: [...groups, group] };
+        const sortOrder = groups.reduce((max, g) => Math.max(max, g.sortOrder ?? -1), -1) + 1;
+        return [...groups, { id: newId(), name: trimmed, sortOrder }];
       });
-      set({ workspaceGroups: saved.workspaceGroups ?? [] });
-      return group;
+      return saved[saved.length - 1];
     },
     renameWorkspaceGroup: async (id, name) => {
       const trimmed = name.trim();
       if (!trimmed) throw new Error(i18n.t("settings.groupNameRequired"));
-      const current = get().workspaceGroups;
-      if (current.some((g) => g.id !== id && g.name === trimmed)) {
-        throw new Error(i18n.t("settings.groupNameDuplicate"));
-      }
-      const saved = await updateSettings((settings) => {
-        const groups = settings.workspaceGroups ?? [];
+      await editGroups(deps, groups => {
         if (!groups.some(g => g.id === id)) throw new Error(i18n.t("chat.groupUnavailable"));
         if (groups.some(g => g.id !== id && g.name === trimmed)) throw new Error(i18n.t("settings.groupNameDuplicate"));
-        return { workspaceGroups: groups.map(g => g.id === id ? { ...g, name: trimmed } : g) };
+        return groups.map(g => g.id === id ? { ...g, name: trimmed } : g);
       });
-      set({ workspaceGroups: saved.workspaceGroups ?? [] });
       return true;
     },
   };
 }
 
-function groupLayoutActions({ get, set }: WorkspaceDeps): Pick<
+function groupLayoutActions(deps: WorkspaceDeps): Pick<
   ChatStore, "reorderWorkspaceGroups" | "deleteWorkspaceGroup" | "assignWorkspaceGroup"
 > {
+  const { get, set } = deps;
   return {
     reorderWorkspaceGroups: async (orderedIds) => {
-      const current = get().workspaceGroups;
-      const byId = new Map(current.map((g) => [g.id, g]));
-      const ordered = orderedIds
-        .map((id) => byId.get(id))
-        .filter((g): g is WorkspaceGroup => Boolean(g));
-      // Groups missing from the submitted order keep trailing positions.
-      const orderedIdSet = new Set(orderedIds);
-      const rest = current.filter((g) => !orderedIdSet.has(g.id));
-      const workspaceGroups = [...ordered, ...rest].map((g, i) => ({
-        ...g,
-        sortOrder: i,
-      }));
-      set({ workspaceGroups });
-      await persistSettings(() => ({ workspaceGroups }));
+      // A drag can start before another edit commits. Take only its order,
+      // keeping new groups at the end and skipping ids since deleted.
+      const order = new Map(orderedIds.map((id, i) => [id, i]));
+      const rank = (group: WorkspaceGroup) => order.get(group.id) ?? orderedIds.length;
+      await editGroups(deps, groups => [...groups]
+        .sort((a, b) => rank(a) - rank(b))
+        .map((g, sortOrder) => ({ ...g, sortOrder })));
     },
     deleteWorkspaceGroup: async (id) => {
-      const saved = await updateSettings(settings => ({
-        workspaceGroups: (settings.workspaceGroups ?? []).filter(g => g.id !== id),
-      }));
-      const affected = get().workspaces.filter(w => w.groupId === id);
-      set({
-        workspaceGroups: saved.workspaceGroups ?? [],
-        workspaces: get().workspaces.map(w => w.groupId === id ? { ...w, groupId: null } : w),
-      });
-      // Never remove a workspace or its sessions when deleting a group.
-      await Promise.all(affected.map(w => ipc.setWorkspaceGroup(w.id, null)));
+      await editGroups(deps, groups => groups.filter(g => g.id !== id), id);
     },
-    assignWorkspaceGroup: async (workspaceId, groupId) => {
+    assignWorkspaceGroup: (workspaceId, groupId) => queueSettingsEdit(async () => {
       if (groupId && !get().workspaceGroups.some(g => g.id === groupId)) {
         throw new Error(i18n.t("chat.groupUnavailable"));
       }
-      const previous = get().workspaces.find(w => w.id === workspaceId);
-      if (!previous) throw new Error(i18n.t("chat.workspaceUnavailable"));
-      set({
-        workspaces: get().workspaces.map((w) =>
-          w.id === workspaceId ? { ...w, groupId } : w,
-        ),
-      });
-      try {
-        await ipc.setWorkspaceGroup(workspaceId, groupId);
-      } catch (error) {
-        set(s => ({
-          workspaces: s.workspaces.map(w => w.id === workspaceId && w.groupId === groupId
-            ? { ...w, groupId: previous.groupId } : w),
-        }));
-        throw error;
-      }
-    },
+      if (!get().workspaces.some(w => w.id === workspaceId)) throw new Error(i18n.t("chat.workspaceUnavailable"));
+      await ipc.setWorkspaceGroup(workspaceId, groupId);
+      set(s => ({
+        workspaces: s.workspaces.map(w => w.id === workspaceId ? { ...w, groupId } : w),
+      }));
+    }),
   };
 }
 

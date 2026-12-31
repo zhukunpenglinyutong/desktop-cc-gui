@@ -296,6 +296,7 @@ describe("notifications", () => {
       // keep covering the session the click switched to.
       const focusTab = h.store.focusTab as ReturnType<typeof vi.fn>;
       expect(h.dismissCenterSurfaces).toHaveBeenCalledTimes(1);
+      expect(h.dismissCenterSurfaces).toHaveBeenCalledWith("keepSplit");
       expect(h.dismissCenterSurfaces.mock.invocationCallOrder[0]).toBeLessThan(
         focusTab.mock.invocationCallOrder[0],
       );
@@ -318,6 +319,7 @@ describe("notifications", () => {
       await clickPostedNotice(KEY);
 
       expect(h.store.selectSession).toHaveBeenCalledWith("codex", "ses-1", "/workspace");
+      expect(h.dismissCenterSurfaces).toHaveBeenCalledWith("keepSplit");
       expect(h.store.focusTab).not.toHaveBeenCalled();
       expect(h.dismissCenterSurfaces).toHaveBeenCalledTimes(1);
     });

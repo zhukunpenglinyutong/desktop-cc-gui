@@ -119,11 +119,9 @@ function useThreadActions(
   { sessionById, setDialog, collapseSidebarOnMobile }: SidebarOptions,
   { pinSession, archiveSession, reloadSession, selectSession, closeTab, focusTab }: SidebarActions,
   t: TFunction,
+  navigation: React.MutableRefObject<number>,
+  closeWorkspacePicker: () => void,
 ) {
-  // A later selection or refresh supersedes a pending sidebar jump. The
-  // requested history can still refresh in the background.
-  const navigation = useRef(0);
-  useEffect(() => () => { navigation.current++; }, []);
   const thread = useCallback((id: string) => {
     const rows = useChatStore.getState().sessions;
     const current = sessionsByKey(rows).get(id);
@@ -139,7 +137,7 @@ function useThreadActions(
   }, [sessionById, t]);
   const handleThreadSelect = useCallback(
     (id: string) => {
-      navigation.current++;
+      closeWorkspacePicker();
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces("keepSplit");
@@ -155,7 +153,7 @@ function useThreadActions(
       }
       collapseSidebarOnMobile();
     },
-    [thread, selectSession, focusTab, collapseSidebarOnMobile],
+    [thread, selectSession, focusTab, collapseSidebarOnMobile, closeWorkspacePicker],
   );
 
   const refresh = useCallback(
@@ -165,17 +163,17 @@ function useThreadActions(
       // Leave the current view (and B's unread marker) alone until the
       // refresh is accepted: a refused or failed check must not switch.
       const request = ++navigation.current;
-      const selected = useChatStore.getState().active;
       const sameSurface = captureCenterSelection();
       void reloadSession(session, {
         onAccepted: () => {
-          if (request !== navigation.current || useChatStore.getState().active !== selected || !sameSurface()) return;
+          if (request !== navigation.current || !sameSurface()) return;
+          closeWorkspacePicker();
           dismissCenterSurfaces("keepSplit");
           void selectSession(session.engine, session.sessionId, session.workspacePath);
         },
       });
     },
-    [reloadSession, selectSession],
+    [reloadSession, selectSession, navigation, closeWorkspacePicker],
   );
 
   const handleThreadAction = useCallback(
@@ -364,16 +362,14 @@ export function useChatSidebar(options: SidebarOptions) {
   const data = useSidebarData();
   const actions = useSidebarActions();
   const tree = useChatSidebarRepos(data, t, i18n.language);
-  const threads = useThreadActions(options, actions, t);
+  // Directory dialogs, workspace choices and refreshes share one order.
+  // Superseded requests may finish, but cannot take over the center.
+  const navigation = useRef(0);
+  useEffect(() => () => { navigation.current++; }, []);
   const workspaces = useWorkspaceActions(data, actions, options.setDialog);
-  const create = useNewChatActions(options, tree.sections, tree.visibleWorkspaces.length);
+  const create = useNewChatActions(options, tree.sections, tree.visibleWorkspaces.length, navigation);
+  const threads = useThreadActions(options, actions, t, navigation, create.closeWorkspacePicker);
   const center = useCenterActions(options.collapseSidebarOnMobile, create.closeWorkspacePicker);
-  const { closeWorkspacePicker } = create;
-  const { handleThreadSelect } = threads;
-  const selectThread = useCallback((id: string) => {
-    closeWorkspacePicker();
-    handleThreadSelect(id);
-  }, [closeWorkspacePicker, handleThreadSelect]);
 
   return {
     active: data.active,
@@ -383,7 +379,6 @@ export function useChatSidebar(options: SidebarOptions) {
     sections: tree.sections,
     archivedRepos: tree.archivedRepos,
     ...threads,
-    handleThreadSelect: selectThread,
     ...workspaces,
     ...create,
     ...center,

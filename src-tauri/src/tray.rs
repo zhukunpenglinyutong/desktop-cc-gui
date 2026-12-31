@@ -15,7 +15,56 @@ struct TrayMenu {
 }
 
 pub(super) fn available<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.tray_by_id(TRAY_ID).is_some()
+    let Some(_tray) = app.tray_by_id(TRAY_ID) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        // Explorer may not have accepted the icon yet. tray-icon keeps the
+        // object and retries registration after TaskbarCreated.
+        _tray.rect().is_ok_and(|rect| rect.is_some())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::gio::prelude::DBusProxyExt;
+        app.try_state::<TrayHost>().is_some_and(|host| {
+            host.0.name_owner().is_some()
+                && host
+                    .0
+                    .cached_property("IsStatusNotifierHostRegistered")
+                    .and_then(|value| value.get::<bool>())
+                    == Some(true)
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    false
+}
+
+#[cfg(target_os = "linux")]
+struct TrayHost(gtk::gio::DBusProxy);
+
+/// GIO tracks owner changes and invalidates cached properties on disconnect.
+/// No synchronous bus call or polling in the close handler. Minimize until
+/// the watcher has confirmed a host, including while it is restarting.
+#[cfg(target_os = "linux")]
+fn watch_host(app: AppHandle) {
+    use gtk::gio;
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    gio::DBusProxy::for_bus(
+        gio::BusType::Session,
+        gio::DBusProxyFlags::DO_NOT_AUTO_START,
+        None,
+        WATCHER,
+        "/StatusNotifierWatcher",
+        WATCHER,
+        gio::Cancellable::NONE,
+        move |result| match result {
+            Ok(proxy) => {
+                app.manage(TrayHost(proxy));
+            }
+            Err(error) => eprintln!("[tray] cannot monitor tray host: {error}"),
+        },
+    );
 }
 
 fn handle_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
@@ -75,6 +124,12 @@ pub(super) fn configure_main_tray(
         .build(app)
         .map_err(|e| e.to_string())?;
     app.manage(TrayMenu { show, quit });
+    #[cfg(target_os = "linux")]
+    {
+        let handle = app.clone();
+        app.run_on_main_thread(move || watch_host(handle))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

@@ -22,7 +22,7 @@ use discovery::list_worktrees_cli;
 pub use discovery::parse_worktree_porcelain;
 pub(crate) use discovery::{ensure_unregistered, validate_linked_checkout};
 pub use pull_request::{github_owner_repo, parse_pr_input};
-use removal::git_worktree_removal_status;
+use removal::{git_worktree_removal_status, RemovalReview};
 use target::{is_plain_dir, TargetLease};
 
 use parking_lot::Mutex;
@@ -342,30 +342,37 @@ async fn remove_worktree(
     }
     let target = Path::new(&worktree_path);
     let _lease = TargetLease::acquire(target).map_err(|_| "WORKTREE_CHANGED")?;
+    // A different window may have registered the checkout since discovery.
+    // Check registration first, then re-inspect as close as possible to Git.
+    if let Some(db) = external_db {
+        let path = worktree_path.clone();
+        tauri::async_runtime::spawn_blocking(move || ensure_unregistered(&db, &path))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+    if force && (delete_branch || branch.is_some() || reviewed_revision.is_none()) {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    let review =
+        git_worktree_removal_status(repo_path.clone(), worktree_path.clone(), Some(force)).await?;
+    if reviewed_revision
+        .as_deref()
+        .is_some_and(|r| r != review.revision())
+    {
+        return Err("WORKTREE_CHANGED".into());
+    }
     let mut args = vec!["worktree", "remove"];
     let requested = if force {
-        // Explicit directory-only confirmation. Never infer it from a
-        // missing revision: plugins and older clients also omit that field.
-        if delete_branch || branch.is_some() {
-            return Err("WORKTREE_CHANGED".into());
-        }
-        let parent = repo_path.clone();
-        let path = worktree_path.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            removal::validate_force_target(&parent, &path)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        // Git requires --force twice for a locked checkout.
+        // Explicit directory-only confirmation. Git requires --force twice
+        // for a locked checkout. Never infer force from a missing revision.
         args.extend(["--force", "--force"]);
         None
     } else {
-        let check = git_worktree_removal_status(repo_path.clone(), worktree_path.clone()).await?;
+        let RemovalReview::Complete(check) = review else {
+            return Err("WORKTREE_CHANGED".into());
+        };
         if !check.head_saved
             || branch.as_ref().is_some_and(|b| b != &check.status.branch)
-            || reviewed_revision
-                .as_ref()
-                .is_some_and(|r| r != &check.revision)
             || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
             || (check.dirty() && reviewed_revision.is_none())
         {
@@ -378,14 +385,6 @@ async fn remove_worktree(
             .filter(|b| delete_branch && !b.trim().is_empty())
             .map(|name| (name, check.head))
     };
-    // A different window may have registered the checkout since discovery.
-    // Hold the same target lease as add_workspace until Git finishes.
-    if let Some(db) = external_db {
-        let path = worktree_path.clone();
-        tauri::async_runtime::spawn_blocking(move || ensure_unregistered(&db, &path))
-            .await
-            .map_err(|e| e.to_string())??;
-    }
     args.push(&worktree_path);
     let (out, _) = run_git(&repo, &args, None).await?;
     if !out.status.success() {

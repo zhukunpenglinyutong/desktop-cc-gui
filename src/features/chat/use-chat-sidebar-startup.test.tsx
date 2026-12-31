@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
 import { UNBOUND_DRAFT_KEY } from "./store/persistence";
+import { moveComposerState } from "./store/attachments";
 import * as platform from "@/lib/platform";
 
 let container: HTMLDivElement;
@@ -310,6 +311,24 @@ describe("空分组添加并新建会话", () => {
     expect(platform.pickDirectory).toHaveBeenCalledTimes(1);
     expect(ipc.addWorkspace).not.toHaveBeenCalled();
     expect(useChatStore.getState().active).toBeNull();
+  });
+
+  it.each([true, false])("首条消息取得正式会话 ID 时保留目录选择，主动切换则取消（迁移 %s）", async (adopting) => {
+    const pending = { engine: "codex", sessionId: null, workspacePath: old.path };
+    const native = { ...pending, sessionId: "native" };
+    act(() => useChatStore.setState({ active: pending, openTabs: [pending] }));
+    await act(async () => sidebar.handleNewSession());
+    const response = Promise.withResolvers<string | null>();
+    vi.mocked(platform.pickDirectory).mockReturnValueOnce(response.promise);
+    act(() => { sidebar.handleGroupAction(g.id, "newSession"); });
+    act(() => useChatStore.setState(s => ({
+      active: native, openTabs: [native],
+      ...(adopting ? moveComposerState(s, "new:codex:/old", "codex/native") : {}),
+    })));
+    expect(Boolean(sidebar.workspacePicker)).toBe(adopting);
+    await act(async () => response.resolve(picked.path));
+    expect(ipc.addWorkspace).toHaveBeenCalledTimes(adopting ? 1 : 0);
+    expect(useChatStore.getState().active?.workspacePath).toBe(adopting ? picked.path : old.path);
   });
 
   it("目录对话框取消时保留选择页和先前目录", async () => {

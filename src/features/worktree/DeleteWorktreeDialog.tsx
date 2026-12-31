@@ -50,7 +50,8 @@ function useDeletePreflight(
         ipc.gitWorktreeList(repoPath),
       ]);
       if (cancelled) return;
-      const status = statusRes.status === "fulfilled" ? statusRes.value : null;
+      const review = statusRes.status === "fulfilled" ? statusRes.value : null;
+      const status = review?.branch !== undefined ? review : null;
       const files = status ? [...status.staged, ...status.unstaged, ...status.untracked] : [];
       const entry =
         listRes.status === "fulfilled" && listRes.value
@@ -60,7 +61,7 @@ function useDeletePreflight(
         status.head === entry.head && status.branch === (entry.branch ?? "HEAD") &&
         (expectedHead === undefined || expectedHead === entry.head);
       setPreflight({
-        revision: status?.revision,
+        revision: review?.revision,
         branch: verified ? entry.branch : undefined,
         headSaved: status?.headSaved === true,
         newlyRegistered: expectedHead !== undefined && !!entry?.registeredPaths?.length,
@@ -123,8 +124,7 @@ function buildWarnings(
   return warnings;
 }
 
-/** Preflight findings are advisory. A newly registered checkout no longer
- *  belongs to the list of external worktrees. */
+/** Removal needs a reviewed target, even if we cannot read the Git index. */
 function DeleteStatusPanel({
   preflight,
   warnings,
@@ -143,11 +143,11 @@ function DeleteStatusPanel({
       </div>
     );
   }
-  if (preflight.newlyRegistered) {
+  if (!preflight.revision || preflight.newlyRegistered) {
     return (
       <div role="alert" className="flex items-start gap-2 rounded-lg bg-background-secondary-default p-2.5 text-body-medium text-text-error-primary">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {t("worktree.checkoutChanged")}
+        {t(preflight.newlyRegistered ? "worktree.checkoutChanged" : "worktree.deleteChanged")}
       </div>
     );
   }
@@ -341,7 +341,7 @@ function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const canSubmit = !submitting && (repoPath ? !!preflight && !preflight.newlyRegistered : target.id !== null);
+  const canSubmit = !submitting && (repoPath ? !!preflight?.revision && !preflight.newlyRegistered : target.id !== null);
   const warnings = buildWarnings(t, preflight, expectedBranch, baseRef);
 
   const submit = (onlyRegistration = false) => {
@@ -364,7 +364,7 @@ function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps
       branch,
       deleteBranch: !!branch && deleteBranch,
       force,
-      reviewedRevision: force ? undefined : preflight?.revision,
+      reviewedRevision: preflight?.revision,
       onResult: (result) => { if (result.ok) onRemoved?.(); },
     });
     onClose();

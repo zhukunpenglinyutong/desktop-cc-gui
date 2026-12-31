@@ -52,9 +52,18 @@ export function FileSplitLayout({ chat, editor, showChat, showEditor, title }: {
 }) {
   const { t } = useTranslation();
   const area = useRef<HTMLDivElement>(null);
+  const editorPane = useRef<HTMLDivElement>(null);
   const split = useFilesStore((s) => s.fileSplit);
   const focus = useFilesStore((s) => s.focusFileSplit);
   const both = showChat && showEditor;
+  // Keyboard navigation leaves the old editor visible. Release its focus
+  // before the composer's next-frame focus check, preserving a later click.
+  useLayoutEffect(() => {
+    const active = document.activeElement;
+    if (both && split?.focus === "chat" && active instanceof HTMLElement && editorPane.current?.contains(active)) {
+      active.blur();
+    }
+  }, [both, split?.focus]);
   const reversed = both && split?.side === "left";
   const [chatRatio, setChatRatio] = useState(DEFAULT_RATIO);
   const [width, setWidth] = useState(0);
@@ -91,6 +100,7 @@ export function FileSplitLayout({ chat, editor, showChat, showEditor, title }: {
         {chat}
       </div>
       <div
+        ref={editorPane}
         className={cx(pane, showEditor ? "relative shrink-0" : "invisible absolute inset-0")}
         style={showEditor ? { width: both ? `${(1 - ratio) * 100}%` : "100%" } : undefined}
         onPointerDownCapture={both ? focusEditor : undefined}
