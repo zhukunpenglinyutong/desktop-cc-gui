@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import X from "lucide-react/dist/esm/icons/x";
 import { Button } from "@/components/base/buttons/button";
 import { ModalShell } from "@/components/dialogs";
-import type { EngineId } from "./providers";
+import type { AgyWireProtocol, EngineId } from "./providers";
 import { ProviderFormSections } from "./ProviderFormSections";
 import { useProviderForm } from "./useProviderForm";
 
@@ -33,6 +33,10 @@ export interface ProviderFormValue {
   configToml: string;
   /** codex: auth.json text → stored as settingsConfig.auth. */
   authJson: string;
+  /** agy: gateway wire protocol ("openai" | "genai"). */
+  wireProtocol?: AgyWireProtocol;
+  /** Persisted model ids fetched from the gateway. */
+  models?: string[];
 }
 
 interface ProviderDialogProps {

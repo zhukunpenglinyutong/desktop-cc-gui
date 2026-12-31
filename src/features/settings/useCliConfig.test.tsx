@@ -120,4 +120,92 @@ describe("CLI configuration writes", () => {
     expect(ipc.importCcSwitchFromPath).not.toHaveBeenCalled();
     expect(notice).not.toHaveBeenCalled();
   });
+
+  it("persists agy wireProtocol and cleaned models while stripping legacy gateway env", async () => {
+    await show("agy");
+    act(() =>
+      cli.setDialog({
+        entry: {
+          id: "gw-1",
+          name: "Old",
+          remark: "",
+          baseUrl: "https://old.example",
+          apiKey: "sk-old",
+          model: "",
+          wireProtocol: "genai",
+          raw: {
+            env: {
+              AGY_LLM_GATEWAY_URL: "https://old.example",
+              AGY_LLM_GATEWAY_WIRE_PROTOCOL: "genai",
+              CUSTOM_KEEP: "1",
+            },
+          },
+        },
+      }),
+    );
+    await act(async () => {
+      cli.saveProvider({
+        ...value,
+        name: "My Agy GW",
+        baseUrl: "https://new.example",
+        apiKey: "sk-new",
+        model: "deepseek-r1",
+        wireProtocol: "openai",
+        models: [" deepseek-r1 ", "claude-sonnet-4-6", "deepseek-r1", ""],
+      });
+    });
+    expect(ipc.upsertProvider).toHaveBeenCalledWith("agy", "gw-1", {
+      name: "My Agy GW",
+      baseUrl: "https://new.example",
+      apiKey: "sk-new",
+      model: "deepseek-r1",
+      wireProtocol: "openai",
+      models: ["deepseek-r1", "claude-sonnet-4-6"],
+      env: { CUSTOM_KEEP: "1" },
+    });
+  });
+
+  it("clears removed optional fields when editing an existing agy channel", async () => {
+    await show("agy");
+    act(() =>
+      cli.setDialog({
+        entry: {
+          id: "gw-1",
+          name: "Old",
+          remark: "old-remark",
+          baseUrl: "https://old.example",
+          apiKey: "sk-old",
+          model: "stale-model",
+          wireProtocol: "openai",
+          models: ["stale-model"],
+          raw: {
+            name: "Old",
+            remark: "old-remark",
+            baseUrl: "https://old.example",
+            apiKey: "sk-old",
+            model: "stale-model",
+            wireProtocol: "openai",
+            models: ["stale-model"],
+          },
+        },
+      }),
+    );
+    await act(async () => {
+      cli.saveProvider({
+        ...value,
+        name: "Renamed",
+        remark: "   ",
+        baseUrl: "https://local.example",
+        apiKey: "",
+        model: "",
+        wireProtocol: "genai",
+        models: [],
+      });
+    });
+    expect(ipc.upsertProvider).toHaveBeenCalledWith("agy", "gw-1", {
+      name: "Renamed",
+      baseUrl: "https://local.example",
+      wireProtocol: "genai",
+    });
+  });
 });

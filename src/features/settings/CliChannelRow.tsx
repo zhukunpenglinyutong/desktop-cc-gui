@@ -103,8 +103,10 @@ interface ChannelRowProps {
   onDelete: () => void;
 }
 
-function ChannelDescription({ entry }: { entry: ProviderEntry }) {
+function ChannelDescription({ engine, entry }: { engine: EngineId; entry: ProviderEntry }) {
   const fromCcSwitch = (entry.raw as Record<string, unknown>).source === "cc-switch";
+  const protocolBadge =
+    engine === "agy" ? (entry.wireProtocol === "openai" ? "OpenAI" : "GenAI") : null;
   const subtitle = useMemo(() => {
     const parts = [
       entry.remark,
@@ -118,6 +120,7 @@ function ChannelDescription({ entry }: { entry: ProviderEntry }) {
     <div className="flex min-w-0 flex-1 flex-col">
       <p className="flex items-center gap-1.5 text-body-regular text-text-primary">
         <span className="truncate">{entry.name}</span>
+        {protocolBadge && <Badge>{protocolBadge}</Badge>}
         {fromCcSwitch && <Badge tone="warning">cc-switch</Badge>}
       </p>
       {subtitle && (
@@ -213,7 +216,7 @@ export function ChannelRow(props: ChannelRowProps) {
             : undefined
         }
       />
-      <ChannelDescription entry={entry} />
+      <ChannelDescription engine={engine} entry={entry} />
       <ChannelActions {...props} />
     </div>
   );

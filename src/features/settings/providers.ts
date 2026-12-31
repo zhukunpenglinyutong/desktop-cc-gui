@@ -98,6 +98,33 @@ const ENV_MODEL_KEY: Partial<Record<EngineId, string>> = {
   codebuddy: "CODEBUDDY_MODEL",
 };
 
+export type AgyWireProtocol = "openai" | "genai";
+
+/** Normalized Antigravity gateway protocol ("openai" | "genai", default "genai"). */
+export function agyWireProtocol(raw: unknown): AgyWireProtocol {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const rawValue =
+    asString(o.wireProtocol).trim() ||
+    asString(channelEnv(raw).AGY_LLM_GATEWAY_WIRE_PROTOCOL).trim();
+  return rawValue.toLowerCase() === "openai" ? "openai" : "genai";
+}
+
+/** Persisted model id list saved on a channel (e.g. from 拉取模型). */
+export function providerModels(raw: unknown): string[] {
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (!Array.isArray(o.models)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of o.models) {
+    const id = asString(item).trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 /**
  * Model id for the picker: the flat `model` field first, then the legacy
  * imported shape (`settingsConfig.env.<ENGINE_MODEL_VAR>` / `env.<…>`).
@@ -126,6 +153,11 @@ const ENV_CONVENTION_KEYS: Partial<Record<EngineId, string[]>> = {
   // has no 网络环境 field, so stripping it would permanently delete the key
   // from cc-switch-imported cloudhosted/selfhosted channels on any edit.
   codebuddy: ["CODEBUDDY_BASE_URL", "CODEBUDDY_API_KEY", "CODEBUDDY_MODEL"],
+  agy: [
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+  ],
 };
 
 /** Copy `raw` with the convention env keys removed (empty maps/objects
@@ -201,6 +233,10 @@ export interface ProviderEntry {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** agy: gateway wire protocol ("openai" | "genai"). */
+  wireProtocol?: AgyWireProtocol;
+  /** Persisted model ids fetched for this channel. */
+  models?: string[];
   /** Untouched stored record, merged back on save so unknown fields survive. */
   raw: unknown;
 }
@@ -214,13 +250,17 @@ export function providerEntries(
   if (!section) return [];
   return Object.entries(section.providers).map(([id, raw]) => {
     const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const env = engine === "agy" ? channelEnv(raw) : undefined;
+    const savedModels = providerModels(raw);
     return {
       id,
       name: asString(o.name).trim() || id,
       remark: asString(o.remark),
-      baseUrl: asString(o.baseUrl),
-      apiKey: asString(o.apiKey),
+      baseUrl: asString(o.baseUrl) || (env ? asString(env.AGY_LLM_GATEWAY_URL) : ""),
+      apiKey: asString(o.apiKey) || (env ? asString(env.AGY_LLM_GATEWAY_API_KEY) : ""),
       model: providerModel(engine, raw),
+      wireProtocol: engine === "agy" ? agyWireProtocol(raw) : undefined,
+      models: savedModels.length > 0 ? savedModels : undefined,
       raw,
     };
   });

@@ -831,3 +831,147 @@ describe("DSH 宿主切换", () => {
     expect(host.checking).toBe(false);
   });
 });
+
+describe("agy gateway channels", () => {
+  const EMPTY_SECTION: ProviderSection = { providers: {}, current: null };
+  const agyConfig = (agy: ProviderSection): CliConfig => ({
+    claude: EMPTY_SECTION,
+    kimi: EMPTY_SECTION,
+    grok: EMPTY_SECTION,
+    codex: EMPTY_SECTION,
+    pi: EMPTY_SECTION,
+    omp: EMPTY_SECTION,
+    dsh: EMPTY_SECTION,
+    agy,
+    opencode: EMPTY_SECTION,
+    qoder: EMPTY_SECTION,
+    "qoder-cn": EMPTY_SECTION,
+    minimax: EMPTY_SECTION,
+    codebuddy: EMPTY_SECTION,
+  });
+
+  it("exposes persisted agy channel models and re-probes on active channel switch", async () => {
+    const initial = agyConfig({
+      current: "gw-a",
+      providers: {
+        "gw-a": {
+          name: "GW A",
+          baseUrl: "https://a.example",
+          apiKey: "sk-a",
+          wireProtocol: "openai",
+          model: "deepseek-r1",
+          models: ["deepseek-r1", "claude-sonnet-4-6"],
+        },
+        "gw-b": {
+          name: "GW B",
+          baseUrl: "https://b.example",
+          apiKey: "sk-b",
+          wireProtocol: "genai",
+          models: ["gemini-2.5-pro"],
+        },
+      },
+    });
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(initial);
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "from-probe-a", name: "From Probe A", provider: "other", contextWindow: null }],
+      })
+      .mockResolvedValueOnce({
+        authoritative: true,
+        models: [{ id: "from-probe-b", name: "From Probe B", provider: "google", contextWindow: null }],
+      });
+
+    const pinModels = vi.fn(async () => {});
+    engines = [engineInfo("agy", true)];
+    await render({ models: { agy: "claude-sonnet-4-6" }, pinModels });
+    await settle();
+
+    // Persisted channel models appear in the picker and survive authoritative pin checks.
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual([
+      "deepseek-r1",
+      "claude-sonnet-4-6",
+      "from-probe-a",
+    ]);
+    expect(pinModels).not.toHaveBeenCalled();
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(1);
+
+    // Switching active agy channel triggers CLI_CONFIG_CHANGED_EVENT -> forced re-probe.
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...initial,
+      agy: { ...initial.agy, current: "gw-b" },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("ccgui:cli-config-changed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle();
+
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(2);
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false);
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual([
+      "gemini-2.5-pro",
+      "from-probe-b",
+      "claude-sonnet-4-6",
+    ]);
+
+    // If a subsequent channel switch probe fails, stale catalog models from the
+    // previous channel must not linger.
+    vi.mocked(ipc.listEngineModels).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...initial,
+      agy: { ...initial.agy, current: "__local_settings_json__" },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("ccgui:cli-config-changed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle();
+    expect(latest.catalogs.agy).toBeUndefined();
+  });
+
+  it("keeps remote WSL agy catalog isolated when local agy channel changes", async () => {
+    const initial = agyConfig({
+      current: "gw-a",
+      providers: {
+        "gw-a": { name: "GW A", baseUrl: "https://a.example", apiKey: "sk-a" },
+      },
+    });
+    vi.mocked(ipc.getCliConfig).mockResolvedValue(initial);
+    vi.mocked(ipc.listEngineModels)
+      .mockResolvedValueOnce({
+        authoritative: true,
+        remote: true,
+        models: [{ id: "remote-model", name: "Remote", provider: "google", contextWindow: null }],
+      })
+      .mockResolvedValueOnce({
+        authoritative: true,
+        remote: false,
+        models: [{ id: "local-official", name: "Local", provider: "google", contextWindow: null }],
+      });
+
+    engines = [engineInfo("agy", true)];
+    await render({ models: {}, pinModels: noopPin, workspacePath: WS_REMOTE });
+    await settle();
+    expect(latest.catalogs.agy?.remote).toBe(true);
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["remote-model"]);
+
+    vi.mocked(ipc.getCliConfig).mockResolvedValue({
+      ...initial,
+      agy: { ...initial.agy, current: "__local_settings_json__" },
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("ccgui:cli-config-changed"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await settle();
+
+    // Local catalog was probed via "" (not WS_REMOTE), and remote workspace kept its own catalog.
+    expect(ipc.listEngineModels).toHaveBeenLastCalledWith("agy", undefined, false);
+    expect(latest.catalogs.agy?.remote).toBe(true);
+    expect(latest.modelsByEngine.agy.map((m) => m.id)).toEqual(["remote-model"]);
+  });
+});

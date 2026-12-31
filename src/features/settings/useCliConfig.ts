@@ -81,6 +81,7 @@ function providerPayload(engine: EngineId, dialog: DialogState, value: ProviderF
   const put = (key: string, val: string) => {
     const trimmed = val.trim();
     if (trimmed) next[key] = trimmed;
+    else delete next[key];
   };
   put("name", value.name);
   put("remark", value.remark);
@@ -107,6 +108,14 @@ function providerPayload(engine: EngineId, dialog: DialogState, value: ProviderF
     if (value.configToml.trim()) sc.config = value.configToml.trim();
     if (value.authJson.trim()) sc.auth = JSON.parse(value.authJson);
     if (Object.keys(sc).length > 0) next.settingsConfig = sc;
+  } else if (engine === "agy") {
+    put("model", value.model);
+    next.wireProtocol = value.wireProtocol === "openai" ? "openai" : "genai";
+    const cleaned = Array.from(
+      new Set((value.models ?? []).map((item) => item.trim()).filter(Boolean)),
+    );
+    if (cleaned.length > 0) next.models = cleaned;
+    else delete next.models;
   } else {
     put("model", value.model);
   }

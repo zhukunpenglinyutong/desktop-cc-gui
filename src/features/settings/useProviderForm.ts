@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { ipc } from "@/lib/ipc";
-import type { EngineId } from "./providers";
+import type { AgyWireProtocol, EngineId } from "./providers";
 import type { ProviderFormValue } from "./ProviderDialog";
 import {
   CLAUDE_MODEL_SLOTS,
@@ -71,6 +71,13 @@ function initialForm(engine: EngineId, initial?: ProviderFormValue): ProviderFor
             )
           : OFFICIAL_CODEX_CONFIG_TOML,
       authJson: base.authJson.trim() ? base.authJson : DEFAULT_CODEX_AUTH_JSON,
+    };
+  }
+  if (engine === "agy") {
+    return {
+      ...base,
+      wireProtocol: initial?.wireProtocol ?? "genai",
+      models: initial?.models ?? [],
     };
   }
   return base;
@@ -249,12 +256,20 @@ function usePresetSelection(
   return { selectPreset, selectOfficial, selectCustom };
 }
 
-function useModelFetch(baseUrl: string, apiKey: string) {
+function useModelFetch(
+  baseUrl: string,
+  apiKey: string,
+  engine: EngineId,
+  wireProtocol: AgyWireProtocol | undefined,
+  onModelsFetched: (models: string[]) => void,
+) {
   const { t } = useTranslation();
   const [fetchedModels, setFetchedModels] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
   const [fetchError, setFetchError] = useState("");
   const request = useRef(0);
+  const onFetchedRef = useRef(onModelsFetched);
+  onFetchedRef.current = onModelsFetched;
   const resetFetch = useCallback(() => {
     request.current++;
     setFetchedModels([]);
@@ -265,7 +280,7 @@ function useModelFetch(baseUrl: string, apiKey: string) {
   useLayoutEffect(() => {
     resetFetch();
     return () => { request.current++; };
-  }, [baseUrl, apiKey, resetFetch]);
+  }, [baseUrl, apiKey, engine, wireProtocol, resetFetch]);
 
   const handleFetchModels = async () => {
     const id = ++request.current;
@@ -276,10 +291,17 @@ function useModelFetch(baseUrl: string, apiKey: string) {
     setFetching(true);
     setFetchError("");
     try {
-      const result = await ipc.fetchProviderModels(baseUrl, apiKey);
+      const result =
+        engine === "agy"
+          ? await ipc.fetchProviderModels(baseUrl, apiKey, engine, wireProtocol)
+          : await ipc.fetchProviderModels(baseUrl, apiKey);
       if (id !== request.current) return;
       setFetchedModels(result.models);
-      if (result.models.length === 0) setFetchError(t("settings.cliFetchModelsEmpty"));
+      if (result.models.length > 0) {
+        onFetchedRef.current(result.models);
+      } else {
+        setFetchError(t("settings.cliFetchModelsEmpty"));
+      }
     } catch (e) {
       if (id !== request.current) return;
       const message = e instanceof Error ? e.message : String(e);
@@ -330,15 +352,38 @@ export function useProviderForm({
   const { t } = useTranslation();
   const isClaude = engine === "claude";
   const isCodex = engine === "codex";
+  const isAgy = engine === "agy";
   const [value, setValue] = useState<ProviderFormValue>(() => initialForm(engine, initial));
   const [authError, setAuthError] = useState("");
   const presets = PRESETS[engine] ?? [];
-  const patch = (p: Partial<ProviderFormValue>) => setValue((v) => ({ ...v, ...p }));
+  const patch = useCallback(
+    (p: Partial<ProviderFormValue>) =>
+      setValue((v) => {
+        const next = { ...v, ...p };
+        if (
+          isAgy &&
+          p.models === undefined &&
+          ((p.baseUrl !== undefined && p.baseUrl.trim() !== v.baseUrl.trim()) ||
+            (p.wireProtocol !== undefined && p.wireProtocol !== v.wireProtocol))
+        ) {
+          next.models = [];
+        }
+        return next;
+      }),
+    [isAgy],
+  );
   const baseUrl = isCodex ? tomlBaseUrl(value.configToml) : value.baseUrl;
   const { resetFetch, ...models } = useModelFetch(
     isCodex ? baseUrl : baseUrl.trim(),
     isCodex ? authJsonApiKey(value.authJson) : value.apiKey,
+    engine,
+    isAgy ? (value.wireProtocol ?? "genai") : undefined,
+    (fetched) => {
+      if (isAgy) setValue((v) => ({ ...v, models: fetched }));
+    },
   );
+  const availableModels =
+    models.fetchedModels.length > 0 ? models.fetchedModels : (value.models ?? []);
   const claude = useClaudeFields(isClaude, initial, value, setValue);
   const { slots, setSlots, jsonError, jsonValid, updateClaudeEnv, onJsonChange, handleFormatJson } = claude;
   const selection = usePresetSelection(engine, setValue, claude, resetFetch);
@@ -380,6 +425,7 @@ export function useProviderForm({
     authError,
     setAuthError,
     ...models,
+    availableModels,
     ...selection,
     presets,
     official,

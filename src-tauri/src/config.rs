@@ -268,7 +268,11 @@ pub(crate) fn mutate_section_unlocked(
     let previous = section.clone();
     mutate(section)?;
     crate::provider_files::migrate_legacy(engine, &previous)?;
-    write_config(&config)
+    write_config(&config)?;
+    if engine == "agy" {
+        crate::engine::models::invalidate_local_catalog("agy");
+    }
+    Ok(())
 }
 
 /// Lock the store, apply `mutate` to one engine's section, persist. A

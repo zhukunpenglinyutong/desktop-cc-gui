@@ -10,6 +10,7 @@ import {
   providerEntries,
   providerFamilyModels,
   providerModel,
+  providerModels,
   PSEUDO_LOCAL,
   type DshHostChange,
   type EngineId,
@@ -56,6 +57,25 @@ function configuredModel(
 ): string {
   const raw = channelRaw(engineId, cliConfig, channelId);
   return raw ? providerModel(engineId as EngineId, raw).trim() : "";
+}
+
+function channelSavedModels(
+  engineId: string,
+  cliConfig: CliConfig | null,
+  channelId?: string,
+): string[] {
+  const raw = channelRaw(engineId, cliConfig, channelId);
+  return raw ? providerModels(raw) : [];
+}
+
+/** Fingerprint of the active `agy` channel configuration so switching or
+ *  editing the active Antigravity gateway channel re-probes `agy models`. */
+function agyActiveChannelSignature(cliConfig: CliConfig | null): string | null {
+  if (!cliConfig) return null;
+  const section = cliConfig.agy;
+  const current = (section?.current ?? "").trim();
+  if (!current || isPseudoProvider(current)) return "official";
+  return JSON.stringify([current, section?.providers?.[current] ?? null]);
 }
 
 /** Catalog ids can be `provider/model` composites (DSH's model catalog
@@ -282,9 +302,10 @@ function useWorkspaceCatalogs(wsKey: string) {
       }),
     [],
   );
-  const forgetCatalog = useCallback((id: string) => {
+  const forgetCatalog = useCallback((id: string, localOnly = false) => {
     // A cached entry suppresses discovery on re-enable and can immediately
-    // overwrite a newer selection. Forget it in every workspace bucket.
+    // overwrite a newer selection. Forget it in every workspace bucket (or
+    // local-only when a local channel config changed).
     const withoutEngine = (bucket: Record<string, EngineCatalog>) => {
       if (!(id in bucket)) return bucket;
       const next = { ...bucket };
@@ -292,9 +313,11 @@ function useWorkspaceCatalogs(wsKey: string) {
       return next;
     };
     setLocalCatalogs(withoutEngine);
-    setRemoteCatalogsByWs(prev => Object.fromEntries(
-      Object.entries(prev).map(([ws, bucket]) => [ws, withoutEngine(bucket)]),
-    ));
+    if (!localOnly) {
+      setRemoteCatalogsByWs(prev => Object.fromEntries(
+        Object.entries(prev).map(([ws, bucket]) => [ws, withoutEngine(bucket)]),
+      ));
+    }
   }, []);
   return { wsKey, contextByWs, catalogs, context, pending, applyCatalog, markPending, forgetCatalog };
 }
@@ -390,10 +413,36 @@ function useCatalogProbe(
 
 function useCatalogDiscovery(
   engines: EngineInfo[],
+  cliConfig: CliConfig | null,
   workspace: WorkspaceCatalogs,
   { dshRequests, probedByWs, probeCatalog }: ReturnType<typeof useCatalogProbe>,
 ) {
-  const { wsKey, context, markPending, catalogs } = workspace;
+  const { wsKey, context, contextByWs, markPending, catalogs, forgetCatalog } = workspace;
+  const prevAgySignature = useRef<string | null>(null);
+  useEffect(() => {
+    const nextSig = agyActiveChannelSignature(cliConfig);
+    if (nextSig === null) return;
+    if (prevAgySignature.current === null) {
+      prevAgySignature.current = nextSig;
+      return;
+    }
+    if (prevAgySignature.current === nextSig) return;
+    prevAgySignature.current = nextSig;
+    const engine = engines.find((item) => item.id === "agy" && item.enabled);
+    if (!engine) return;
+    forgetCatalog("agy", true);
+    for (const [ws, keys] of Object.entries(probedByWs.current)) {
+      if (contextByWs[ws] === "remote") continue;
+      keys.delete("agy:0");
+      keys.delete("agy:1");
+    }
+    const targetWs = context === "remote" ? "" : wsKey;
+    (probedByWs.current[targetWs] ??= new Set()).add(probeKey(engine));
+    // Backend invalidates the agy catalog cache on config mutation and keys the
+    // cache by channel env hash, so `force: false` re-probes once while still
+    // coalescing split panes onto a single CLI spawn.
+    void probeCatalog("agy", targetWs, false);
+  }, [cliConfig, engines, context, contextByWs, wsKey, probedByWs, probeCatalog, forgetCatalog]);
   useEffect(() => {
     const onHostChange = (event: Event) => {
       const { detail } = event as CustomEvent<DshHostChange>;
@@ -480,7 +529,11 @@ function useModelOptions(
         engine.id,
         channelRaw(engine.id, cliConfig, providers[engine.id]),
       );
-      const providerModels = configured ? [configured] : [];
+      const savedModels = channelSavedModels(engine.id, cliConfig, providers[engine.id]);
+      const providerModelIds = [
+        ...(configured ? [configured] : []),
+        ...savedModels,
+      ];
       const current = resolveCompositeId(models[engine.id]?.trim() ?? "", catalog, engine.id, "saved");
       // Remote workspace (WSL distro): local channel/custom models cannot
       // run there — the distro CLI's own list is the entire menu.
@@ -494,12 +547,13 @@ function useModelOptions(
         }));
         continue;
       }
-      // Channel model leads (it is what the CLI would run unprompted), the
-      // backend catalog follows, then engine-level custom models, and the
-      // current-override append last so the selection never vanishes.
+      // Channel model leads (it is what the CLI would run unprompted), then
+      // persisted channel models, the backend catalog, engine-level custom
+      // models, and the current-override append last so the selection never
+      // vanishes.
       const known = [
         ...new Set([
-          ...providerModels,
+          ...providerModelIds,
           ...catalog.map((m) => m.id),
           ...(customModels[engine.id] ?? []),
           ...(current ? [current] : []),
@@ -569,12 +623,14 @@ function useModelPins(
       // Pin/invalidation follows the engine default, not the session channel —
       // opening a session on another channel must not rewrite defaultModels.
       const configured = configuredModel(engine.id, cliConfig);
+      const savedModels = channelSavedModels(engine.id, cliConfig);
       const ids = new Set((catalogs[engine.id]?.models ?? []).map((m) => m.id));
       // Remote workspace: only the distro CLI's list is selectable — no
       // local channel/custom ids. Custom ids stay selectable past the
       // authoritative-catalog reset on local workspaces only.
       if (!catalogs[engine.id]?.remote) {
         if (configured) ids.add(configured);
+        for (const id of savedModels) ids.add(id);
         for (const id of customModels[engine.id] ?? []) ids.add(id);
       }
       result[engine.id] = ids;
@@ -618,6 +674,7 @@ function useModelPins(
       }
       const fallback =
         configuredModel(engine.id, cliConfig) ||
+        channelSavedModels(engine.id, cliConfig)[0] ||
         catalogs[engine.id]?.models[0]?.id ||
         customModels[engine.id]?.[0];
       if (!fallback) continue;
@@ -653,7 +710,7 @@ export function useEngineModels(
   const { catalogs, context, contextByWs, pending } = workspace;
   const probe = useCatalogProbe(workspace, engines);
   const { probeCatalog } = probe;
-  useCatalogDiscovery(engines, workspace, probe);
+  useCatalogDiscovery(engines, cliConfig, workspace, probe);
   const inputs = { engines, cliConfig, catalogs, wsKey, models, customModels };
   const modelsByEngine = useModelOptions(inputs, providers);
   const channelsByEngine = useChannels(engines, cliConfig);

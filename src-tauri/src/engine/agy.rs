@@ -4,7 +4,55 @@ use super::{
 };
 use crate::engine::usage::attach_context_window;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
+
+/// Gateway env vars owned by an Antigravity (`agy`) custom channel.
+pub(crate) const AGY_GATEWAY_ENV_KEYS: &[&str] = &[
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+    "AGY_LLM_GATEWAY_MODELS",
+    "AGY_LLM_GATEWAY_EXTRA_MODELS",
+];
+
+/// Apply an `agy` channel to the child command: drop inherited gateway vars
+/// absent from `channel_env` so shell state cannot leak across channels, and
+/// merge the turn's requested model into `AGY_LLM_GATEWAY_EXTRA_MODELS` so a
+/// custom model remains selectable even if the gateway's `/models` endpoint
+/// omits it or temporarily fails.
+pub(super) fn apply_channel(
+    cmd: &mut tokio::process::Command,
+    channel_env: &HashMap<String, String>,
+    req: &SendRequest,
+) -> Result<(), String> {
+    for key in AGY_GATEWAY_ENV_KEYS {
+        if !channel_env.contains_key(*key) {
+            cmd.env_remove(key);
+        }
+    }
+    if !channel_env.contains_key("AGY_LLM_GATEWAY_URL")
+        && !channel_env.contains_key("AGY_LLM_GATEWAY_EXTRA_MODELS")
+    {
+        return Ok(());
+    }
+    if let Some(model) = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        if let Some(merged) = crate::provider_files::merge_agy_extra_models(
+            channel_env
+                .get("AGY_LLM_GATEWAY_EXTRA_MODELS")
+                .map(String::as_str),
+            [model],
+        ) {
+            cmd.env("AGY_LLM_GATEWAY_EXTRA_MODELS", merged);
+        }
+    }
+    Ok(())
+}
 
 /// Antigravity CLI (`agy`) home: `$ANTIGRAVITY_HOME` or `~/.gemini/antigravity-cli`.
 pub(crate) fn agy_home() -> PathBuf {
@@ -513,5 +561,44 @@ mod tests {
             e,
             EngineEvent::Done { session_id: Some(id), .. } if id == "x"
         )));
+    }
+
+    #[test]
+    fn apply_channel_merges_requested_model_and_clears_absent_gateway_vars() {
+        let mut built = AgyEngine.build_command(&req(Some("auto")), "agy").unwrap();
+        let mut channel_env = HashMap::new();
+        channel_env.insert(
+            "AGY_LLM_GATEWAY_URL".to_string(),
+            "https://gateway.example".to_string(),
+        );
+        channel_env.insert(
+            "AGY_LLM_GATEWAY_EXTRA_MODELS".to_string(),
+            "deepseek-r1,claude-sonnet-4-6".to_string(),
+        );
+        for (k, v) in &channel_env {
+            built.command.env(k, v);
+        }
+        let mut request = req(Some("auto"));
+        request.model = Some("qwen3-coder".to_string());
+        apply_channel(&mut built.command, &channel_env, &request).unwrap();
+
+        let envs: HashMap<String, Option<String>> = built
+            .command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().to_string(),
+                    v.map(|val| val.to_string_lossy().to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get("AGY_LLM_GATEWAY_EXTRA_MODELS")
+                .and_then(|v| v.as_deref()),
+            Some("deepseek-r1,claude-sonnet-4-6,qwen3-coder")
+        );
+        assert_eq!(envs.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL"), Some(&None));
+        assert_eq!(envs.get("AGY_LLM_GATEWAY_MODELS"), Some(&None));
     }
 }

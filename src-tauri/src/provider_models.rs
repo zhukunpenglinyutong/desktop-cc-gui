@@ -26,16 +26,43 @@ fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) {
     }
 }
 
+fn origin_of(base: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(base).ok()?;
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
+        None => format!("{}://{}", parsed.scheme(), host),
+    })
+}
+
 /// Candidate model-list URLs for a channel base URL, most specific first:
-/// the URL itself + /v1/models, then derivations for the common conventions
-/// (trailing /v1, trailing /anthropic, bare origin).
-fn model_list_candidates(base_url: &str) -> Vec<String> {
+/// the URL itself + /v1/models (or /v1beta/models for GenAI), then derivations
+/// for common conventions (trailing /v1, /v1beta, /anthropic, bare origin).
+fn model_list_candidates_for(base_url: &str, wire_protocol: Option<&str>) -> Vec<String> {
     let base = base_url.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
         return Vec::new();
     }
 
     let mut candidates = Vec::new();
+    if wire_protocol == Some("genai") {
+        if base.ends_with("/v1beta") {
+            push_unique_candidate(&mut candidates, format!("{base}/models"));
+        } else if let Some(stripped) = base.strip_suffix("/v1") {
+            let stripped = stripped.trim_end_matches('/');
+            if !stripped.is_empty() {
+                push_unique_candidate(&mut candidates, format!("{stripped}/v1beta/models"));
+            }
+            push_unique_candidate(&mut candidates, format!("{base}/v1beta/models"));
+        } else {
+            push_unique_candidate(&mut candidates, format!("{base}/v1beta/models"));
+        }
+        if let Some(origin) = origin_of(&base) {
+            push_unique_candidate(&mut candidates, format!("{origin}/v1beta/models"));
+        }
+        return candidates;
+    }
+
     push_unique_candidate(&mut candidates, format!("{base}/v1/models"));
 
     if base.ends_with("/v1") {
@@ -49,20 +76,19 @@ fn model_list_candidates(base_url: &str) -> Vec<String> {
         }
     }
 
-    if let Ok(parsed) = reqwest::Url::parse(&base) {
-        if let Some(host) = parsed.host_str() {
-            let origin = match parsed.port() {
-                Some(port) => format!("{}://{}:{}", parsed.scheme(), host, port),
-                None => format!("{}://{}", parsed.scheme(), host),
-            };
-            push_unique_candidate(&mut candidates, format!("{origin}/v1/models"));
-        }
+    if let Some(origin) = origin_of(&base) {
+        push_unique_candidate(&mut candidates, format!("{origin}/v1/models"));
     }
 
     candidates
 }
 
-fn push_model_id(models: &mut Vec<String>, value: &Value) {
+#[cfg(test)]
+fn model_list_candidates(base_url: &str) -> Vec<String> {
+    model_list_candidates_for(base_url, None)
+}
+
+fn push_model_id(models: &mut Vec<String>, value: &Value, genai: bool) {
     let candidate = match value {
         Value::String(value) => Some(value.as_str()),
         Value::Object(map) => {
@@ -73,7 +99,27 @@ fn push_model_id(models: &mut Vec<String>, value: &Value) {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-                .or_else(|| map.get("slug").and_then(Value::as_str))
+                .or_else(|| {
+                    map.get("slug")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                })
+                .or_else(|| {
+                    map.get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .and_then(|name| {
+                            if let Some(stripped) = name.strip_prefix("models/") {
+                                Some(stripped)
+                            } else if genai {
+                                Some(name)
+                            } else {
+                                None
+                            }
+                        })
+                        .filter(|value| !value.is_empty())
+                })
         }
         _ => None,
     };
@@ -85,21 +131,22 @@ fn push_model_id(models: &mut Vec<String>, value: &Value) {
     }
 }
 
-/// Model ids out of the OpenAI (`data`), bare-array, Anthropic (`models`), and
-/// Codex (`models[].slug`) response shapes. `data` keeps precedence when it
-/// yields usable entries; otherwise the parser falls back to `models`.
-fn extract_model_ids(value: &Value) -> Vec<String> {
+/// Model ids out of the OpenAI (`data`), bare-array, Anthropic (`models`),
+/// Codex (`models[].slug`), and GenAI (`models[].name`) response shapes.
+/// `data` keeps precedence when it yields usable entries; otherwise the parser
+/// falls back to `models`.
+fn extract_model_ids_for(value: &Value, genai: bool) -> Vec<String> {
     let mut models = Vec::new();
 
     if let Some(data) = value.get("data").and_then(Value::as_array) {
         for item in data {
-            push_model_id(&mut models, item);
+            push_model_id(&mut models, item, genai);
         }
     }
 
     if let Some(data) = value.as_array() {
         for item in data {
-            push_model_id(&mut models, item);
+            push_model_id(&mut models, item, genai);
         }
         return models;
     }
@@ -107,7 +154,7 @@ fn extract_model_ids(value: &Value) -> Vec<String> {
     if models.is_empty() {
         if let Some(data) = value.get("models").and_then(Value::as_array) {
             for item in data {
-                push_model_id(&mut models, item);
+                push_model_id(&mut models, item, genai);
             }
         }
     }
@@ -115,18 +162,16 @@ fn extract_model_ids(value: &Value) -> Vec<String> {
     models
 }
 
-/// GET the channel's model list. The key rides both auth headers — OpenAI
-/// relays read `Authorization: Bearer`, Anthropic relays read `x-api-key`.
-/// Shared by the `fetch_provider_models` command and the plugin model
-/// catalog; not itself a command.
-pub(crate) async fn fetch_provider_models_inner(
-    base_url: String,
-    api_key: String,
-) -> Result<ProviderModelList, String> {
-    if base_url.trim().is_empty() {
-        return Err("empty base url".to_string());
-    }
+#[cfg(test)]
+fn extract_model_ids(value: &Value) -> Vec<String> {
+    extract_model_ids_for(value, false)
+}
 
+async fn fetch_provider_models_http(
+    base_url: &str,
+    api_key: &str,
+    wire_protocol: Option<&str>,
+) -> Result<ProviderModelList, String> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
@@ -135,14 +180,16 @@ pub(crate) async fn fetch_provider_models_inner(
     let api_key = api_key.trim().to_string();
     let mut last_error: Option<String> = None;
 
-    for endpoint in model_list_candidates(&base_url) {
-        let response = match client
+    for endpoint in model_list_candidates_for(base_url, wire_protocol) {
+        let mut request = client
             .get(&endpoint)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .header("x-api-key", api_key.as_str())
-            .send()
-            .await
-        {
+            .header("Authorization", format!("Bearer {api_key}"));
+        if wire_protocol == Some("genai") {
+            request = request.header("x-goog-api-key", api_key.as_str());
+        } else {
+            request = request.header("x-api-key", api_key.as_str());
+        }
+        let response = match request.send().await {
             Ok(response) => response,
             Err(e) => {
                 last_error = Some(format!("{endpoint}: {e}"));
@@ -173,7 +220,7 @@ pub(crate) async fn fetch_provider_models_inner(
         };
 
         return Ok(ProviderModelList {
-            models: extract_model_ids(&value),
+            models: extract_model_ids_for(&value, wire_protocol == Some("genai")),
             endpoint,
         });
     }
@@ -184,12 +231,72 @@ pub(crate) async fn fetch_provider_models_inner(
     ))
 }
 
+/// Fetch a channel's model list.
+///
+/// For `agy`, delegate discovery to `agy models` first so the CLI itself owns
+/// protocol routing, auth, and its versioned client headers; if `agy` is
+/// unavailable or returns only its offline fallback, fall back to direct HTTP
+/// (supporting both OpenAI `/v1/models` and GenAI `/v1beta/models`) so the UI
+/// either still fetches models or surfaces the real HTTP error.
+///
+/// Shared by the `fetch_provider_models` command and the plugin model
+/// catalog; not itself a command.
+pub(crate) async fn fetch_provider_models_inner(
+    base_url: String,
+    api_key: String,
+    engine: Option<String>,
+    wire_protocol: Option<String>,
+) -> Result<ProviderModelList, String> {
+    if base_url.trim().is_empty() {
+        return Err("empty base url".to_string());
+    }
+
+    let engine_id = engine
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let protocol = if engine_id == Some("agy") {
+        Some(
+            wire_protocol
+                .as_deref()
+                .and_then(crate::provider_files::normalize_agy_wire_protocol)
+                .unwrap_or("genai"),
+        )
+    } else {
+        wire_protocol
+            .as_deref()
+            .and_then(crate::provider_files::normalize_agy_wire_protocol)
+    };
+
+    if engine_id == Some("agy") {
+        let proto = protocol.unwrap_or("genai");
+        let bin = tokio::task::spawn_blocking(|| {
+            let settings = crate::settings::read_settings().unwrap_or_default();
+            crate::engine::engine_bin(&settings, "agy")
+        })
+        .await
+        .unwrap_or_else(|_| "agy".to_string());
+        if let Ok(Some(models)) =
+            crate::engine::models::probe_agy_gateway_models(&bin, &base_url, &api_key, proto).await
+        {
+            return Ok(ProviderModelList {
+                models,
+                endpoint: format!("agy models ({proto})"),
+            });
+        }
+    }
+
+    fetch_provider_models_http(&base_url, &api_key, protocol).await
+}
+
 #[tauri::command]
 pub async fn fetch_provider_models(
     base_url: String,
     api_key: String,
+    engine: Option<String>,
+    wire_protocol: Option<String>,
 ) -> Result<ProviderModelList, String> {
-    fetch_provider_models_inner(base_url, api_key).await
+    fetch_provider_models_inner(base_url, api_key, engine, wire_protocol).await
 }
 
 #[cfg(test)]
@@ -303,5 +410,88 @@ mod tests {
             "models": [{"slug": "codex-model"}]
         });
         assert_eq!(extract_model_ids(&value), vec!["openai-model"]);
+    }
+
+    #[test]
+    fn candidates_genai_protocol() {
+        assert_eq!(
+            model_list_candidates_for("https://gw.example.com", Some("genai")),
+            vec!["https://gw.example.com/v1beta/models"]
+        );
+        assert_eq!(
+            model_list_candidates_for("https://gw.example.com/v1beta/", Some("genai")),
+            vec![
+                "https://gw.example.com/v1beta/models",
+            ]
+        );
+        assert_eq!(
+            model_list_candidates_for("https://gw.example.com/proxy/v1", Some("genai")),
+            vec![
+                "https://gw.example.com/proxy/v1beta/models",
+                "https://gw.example.com/proxy/v1/v1beta/models",
+                "https://gw.example.com/v1beta/models",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_genai_models_strips_models_prefix() {
+        let value = serde_json::json!({
+            "models": [
+                {"name": "models/gemini-2.5-pro", "displayName": "Gemini 2.5 Pro"},
+                {"name": "models/claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6"},
+                {"name": "models/gemini-2.5-pro"}
+            ]
+        });
+        assert_eq!(
+            extract_model_ids(&value),
+            vec!["gemini-2.5-pro", "claude-sonnet-4-6"]
+        );
+        // Non-GenAI endpoints must not treat arbitrary display `name` fields
+        // without `models/` prefix as model ids, whereas GenAI mode accepts bare names.
+        let bare_name = serde_json::json!({
+            "models": [{"id": "", "name": "Bare Display Name"}]
+        });
+        assert!(extract_model_ids_for(&bare_name, false).is_empty());
+        assert_eq!(
+            extract_model_ids_for(&bare_name, true),
+            vec!["Bare Display Name"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_provider_models_http_genai_sends_auth_and_strips_prefix() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"models":[{"name":"models/gemini-2.5-pro","displayName":"Gemini 2.5 Pro"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let result = fetch_provider_models_http(
+            &format!("http://{addr}"),
+            "sk-genai-test",
+            Some("genai"),
+        )
+        .await
+        .unwrap();
+        let raw_req = server.await.unwrap();
+        let lower_req = raw_req.to_ascii_lowercase();
+        assert!(raw_req.starts_with("GET /v1beta/models HTTP/1.1"));
+        assert!(lower_req.contains("x-goog-api-key: sk-genai-test"));
+        assert!(lower_req.contains("authorization: bearer sk-genai-test"));
+        assert_eq!(result.models, vec!["gemini-2.5-pro"]);
+        assert_eq!(result.endpoint, format!("http://{addr}/v1beta/models"));
     }
 }

@@ -199,3 +199,77 @@ fn raw_values_precede_conventions_only_when_usable() {
     let probe = safe_provider_probe_config("codex", &provider);
     assert_eq!(probe.api_key.as_deref(), Some("fixture-auth"));
 }
+
+#[test]
+fn channel_env_agy_maps_gateway_fields_and_merges_extra_models() {
+    let provider = serde_json::json!({
+        "name": "Relay",
+        "baseUrl": "https://gateway.example",
+        "apiKey": "sk-agy",
+        "wireProtocol": "openai",
+        "model": "deepseek-r1",
+        "models": ["deepseek-r1", "claude-sonnet-4-6", "  "],
+    });
+    let env = channel_env("agy", &provider).unwrap();
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+        Some("https://gateway.example")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_API_KEY").map(String::as_str),
+        Some("sk-agy")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").map(String::as_str),
+        Some("openai")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_EXTRA_MODELS").map(String::as_str),
+        Some("deepseek-r1,claude-sonnet-4-6")
+    );
+    let probe = safe_provider_probe_config("agy", &provider);
+    assert_eq!(probe.wire_protocol.as_deref(), Some("openai"));
+    assert_eq!(
+        probe.saved_models,
+        vec!["deepseek-r1", "claude-sonnet-4-6"]
+    );
+
+    // Raw env wins over flat fields, normalizes mixed-case wire protocol so
+    // `agy` accepts it, and preserves its leading extra models.
+    let raw_override = serde_json::json!({
+        "baseUrl": "https://flat.example",
+        "apiKey": "sk-flat",
+        "wireProtocol": "openai",
+        "model": "claude-sonnet-4-6",
+        "models": ["qwen3-coder"],
+        "env": {
+            "AGY_LLM_GATEWAY_URL": "https://raw.example",
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "GenAI",
+            "AGY_LLM_GATEWAY_EXTRA_MODELS": "raw-first,claude-sonnet-4-6",
+        }
+    });
+    let env = channel_env("agy", &raw_override).unwrap();
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_URL").map(String::as_str),
+        Some("https://raw.example")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").map(String::as_str),
+        Some("genai")
+    );
+    assert_eq!(
+        env.get("AGY_LLM_GATEWAY_EXTRA_MODELS").map(String::as_str),
+        Some("raw-first,claude-sonnet-4-6,qwen3-coder")
+    );
+    let probe = safe_provider_probe_config("agy", &raw_override);
+    assert_eq!(probe.wire_protocol.as_deref(), Some("genai"));
+
+    // Invalid wireProtocol values are ignored rather than injected verbatim.
+    let invalid_proto = serde_json::json!({
+        "baseUrl": "https://gateway.example",
+        "apiKey": "sk-agy",
+        "wireProtocol": "bogus",
+    });
+    let env = channel_env("agy", &invalid_proto).unwrap();
+    assert!(!env.contains_key("AGY_LLM_GATEWAY_WIRE_PROTOCOL"));
+}

@@ -130,6 +130,7 @@ impl LaunchChannel {
                 codex::apply_channel(&mut built.command, provider, channel_env, req)
             }
             ("grok", Some(provider)) => grok::isolate_channel(built, provider, req),
+            ("agy", Some(_)) => agy::apply_channel(&mut built.command, channel_env, req),
             _ => Ok(()),
         }
     }

@@ -131,15 +131,36 @@ fn local_probe(engine: &str) -> Arc<LocalProbe> {
     engines.entry(engine.to_string()).or_default().clone()
 }
 
+fn agy_channel_cache_fingerprint(channel_env: Option<&HashMap<String, String>>) -> String {
+    use sha2::{Digest, Sha256};
+    let Some(env) = channel_env else {
+        return "official".to_string();
+    };
+    let mut pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_unstable();
+    let mut hasher = Sha256::new();
+    for (k, v) in pairs {
+        hasher.update(k.as_bytes());
+        hasher.update([0]);
+        hasher.update(v.as_bytes());
+        hasher.update([0]);
+    }
+    format!("channel:{:x}", hasher.finalize())
+}
+
 pub(super) fn local_catalog_cache_key(
     settings: &crate::settings::AppSettings,
     engine: &str,
     bin: &str,
+    agy_channel_env: Option<&HashMap<String, String>>,
 ) -> String {
-    if engine == "dsh" {
-        format!("{bin}@{}", crate::dsh_host::configured_origin(settings))
-    } else {
-        bin.to_string()
+    match engine {
+        "dsh" => format!("{bin}@{}", crate::dsh_host::configured_origin(settings)),
+        "agy" => format!("{bin}@{}", agy_channel_cache_fingerprint(agy_channel_env)),
+        _ => bin.to_string(),
     }
 }
 

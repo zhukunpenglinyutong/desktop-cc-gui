@@ -19,6 +19,10 @@ struct FetchProviderModelsArgs {
     base_url: String,
     #[serde(default)]
     api_key: String,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    wire_protocol: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -46,7 +50,12 @@ routes! {
     import_cc_switch_from_path(a: ImportCcSwitchFromPathArgs) =>
         ser(crate::cc_switch::import_cc_switch_from_path(app.state(), a.path, a.engine)),
     fetch_provider_models(a: FetchProviderModelsArgs) =>
-        ser(crate::provider_models::fetch_provider_models(a.base_url, a.api_key).await),
+        ser(crate::provider_models::fetch_provider_models(
+            a.base_url,
+            a.api_key,
+            a.engine,
+            a.wire_protocol,
+        ).await),
     // settings
     get_app_settings => ser(crate::settings::get_app_settings()),
     set_workspace_default_engine(a: Args) =>

@@ -87,6 +87,11 @@ fn env_mapping(engine: &str) -> [(&'static str, &'static str); 3] {
             ("apiKey", "CODEBUDDY_API_KEY"),
             ("model", "CODEBUDDY_MODEL"),
         ],
+        "agy" => [
+            ("baseUrl", "AGY_LLM_GATEWAY_URL"),
+            ("apiKey", "AGY_LLM_GATEWAY_API_KEY"),
+            ("model", ""),
+        ],
         _ => [("baseUrl", ""), ("apiKey", ""), ("model", "")],
     }
 }
@@ -196,6 +201,93 @@ fn infer_codebuddy_environment(out: &mut HashMap<String, String>) {
     }
 }
 
+pub(crate) fn normalize_agy_wire_protocol(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "openai" => Some("openai"),
+        "genai" => Some("genai"),
+        _ => None,
+    }
+}
+
+pub(crate) fn agy_wire_protocol(provider: &Value) -> Option<&'static str> {
+    channel_env_maps(provider)
+        .find_map(|map| {
+            non_empty_str(map.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL"))
+                .and_then(|value| normalize_agy_wire_protocol(&value))
+        })
+        .or_else(|| {
+            non_empty_str(provider.get("wireProtocol"))
+                .and_then(|value| normalize_agy_wire_protocol(&value))
+        })
+}
+
+/// Merge comma-separated `AGY_LLM_GATEWAY_EXTRA_MODELS` with additional model
+/// ids, trimming empties and preserving first-seen order without duplicates.
+pub(crate) fn merge_agy_extra_models<I, S>(existing: Option<&str>, extra: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut merged = Vec::new();
+    let mut push = |raw: &str| {
+        let model = raw.trim();
+        if !model.is_empty() && !merged.iter().any(|item: &String| item == model) {
+            merged.push(model.to_string());
+        }
+    };
+    if let Some(existing) = existing {
+        for item in existing.split(',') {
+            push(item);
+        }
+    }
+    for item in extra {
+        for part in item.as_ref().split(',') {
+            push(part);
+        }
+    }
+    (!merged.is_empty()).then(|| merged.join(","))
+}
+
+fn apply_agy_gateway(provider: &Value, out: &mut HashMap<String, String>) {
+    // `agy` rejects mixed-case protocol values (e.g. "OpenAI" exits 1), so
+    // normalize both raw env and flat `wireProtocol`.
+    if let Some(existing) = out.get("AGY_LLM_GATEWAY_WIRE_PROTOCOL").cloned() {
+        if let Some(normalized) = normalize_agy_wire_protocol(&existing) {
+            out.insert(
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(),
+                normalized.to_string(),
+            );
+        }
+    } else if let Some(proto) = non_empty_str(provider.get("wireProtocol"))
+        .and_then(|value| normalize_agy_wire_protocol(&value))
+    {
+        out.insert(
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL".to_string(),
+            proto.to_string(),
+        );
+    }
+    if !out.contains_key("AGY_LLM_GATEWAY_URL") && !out.contains_key("AGY_LLM_GATEWAY_EXTRA_MODELS")
+    {
+        return;
+    }
+    let mut extra = Vec::new();
+    if let Some(model) = non_empty_str(provider.get("model")) {
+        extra.push(model);
+    }
+    if let Some(models) = provider.get("models").and_then(Value::as_array) {
+        for item in models {
+            if let Some(model) = non_empty_str(Some(item)) {
+                extra.push(model);
+            }
+        }
+    }
+    if let Some(merged) =
+        merge_agy_extra_models(out.get("AGY_LLM_GATEWAY_EXTRA_MODELS").map(String::as_str), extra)
+    {
+        out.insert("AGY_LLM_GATEWAY_EXTRA_MODELS".to_string(), merged);
+    }
+}
+
 /// Channel env for spawn injection (and leftover file-materialize helpers):
 /// raw env maps first (blocked keys and empties refused), convention fields
 /// only where raw env has no value — raw env wins.
@@ -226,6 +318,7 @@ pub(crate) fn channel_env(
         }
         "grok" => translate_grok_aliases(&mut out),
         "codebuddy" => infer_codebuddy_environment(&mut out),
+        "agy" => apply_agy_gateway(provider, &mut out),
         _ => {}
     }
     Ok(out)

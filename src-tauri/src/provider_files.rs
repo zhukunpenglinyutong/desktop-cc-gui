@@ -23,7 +23,9 @@ mod channel;
 mod migration;
 mod render;
 
-pub(crate) use channel::channel_env;
+pub(crate) use channel::{
+    agy_wire_protocol, channel_env, merge_agy_extra_models, normalize_agy_wire_protocol,
+};
 use channel::{channel_field, codex_api_key, non_empty_str};
 pub(crate) use migration::migrate_legacy;
 pub(crate) use render::render_grok;
@@ -281,6 +283,8 @@ pub(crate) struct SafeProviderProbeConfig {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub configured_model: Option<String>,
+    pub saved_models: Vec<String>,
+    pub wire_protocol: Option<String>,
 }
 
 pub(crate) fn safe_provider_probe_config(
@@ -298,6 +302,16 @@ pub(crate) fn safe_provider_probe_config(
             .and_then(|text| text.parse::<DocumentMut>().ok())
             .and_then(|doc| doc.get("model").and_then(Item::as_str).map(str::to_string))
     });
+    let mut saved_models = Vec::new();
+    if let Some(models) = provider.get("models").and_then(Value::as_array) {
+        for item in models {
+            if let Some(id) = non_empty_str(Some(item)) {
+                if !saved_models.contains(&id) {
+                    saved_models.push(id);
+                }
+            }
+        }
+    }
     SafeProviderProbeConfig {
         name,
         base_url: channel_field(engine, provider, "baseUrl"),
@@ -307,6 +321,10 @@ pub(crate) fn safe_provider_probe_config(
             channel_field(engine, provider, "apiKey")
         },
         configured_model,
+        saved_models,
+        wire_protocol: (engine == "agy")
+            .then(|| agy_wire_protocol(provider).map(str::to_string))
+            .flatten(),
     }
 }
 

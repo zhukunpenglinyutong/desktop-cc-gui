@@ -296,7 +296,7 @@ impl Drop for InFlight {
 /// 一次渠道调用需要的全部字段（已从 provider JSON / env 映射解析出来）。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Wire {
-    /// `anthropic` | `openai` | `openai-responses`
+    /// `anthropic` | `openai` | `openai-responses` | `genai`
     pub kind: &'static str,
     pub base_url: String,
     pub api_key: String,
@@ -333,6 +333,12 @@ pub(crate) fn resolve_wire(
 
     let kind = if engine == "claude" {
         "anthropic"
+    } else if engine == "agy" {
+        if crate::provider_files::agy_wire_protocol(provider) == Some("openai") {
+            "openai"
+        } else {
+            "genai"
+        }
     } else if responses {
         "openai-responses"
     } else {
@@ -343,6 +349,7 @@ pub(crate) fn resolve_wire(
         "OPENAI_BASE_URL",
         "KIMI_BASE_URL",
         "XAI_API_BASE_URL",
+        "AGY_LLM_GATEWAY_URL",
         "baseUrl",
     ])
     .ok_or_else(|| "channel has no base URL".to_string())?;
@@ -352,6 +359,7 @@ pub(crate) fn resolve_wire(
         "OPENAI_API_KEY",
         "KIMI_API_KEY",
         "XAI_API_KEY",
+        "AGY_LLM_GATEWAY_API_KEY",
         "apiKey",
     ])
     .ok_or_else(|| "channel has no API key".to_string())?;
@@ -360,6 +368,16 @@ pub(crate) fn resolve_wire(
     // 的 beta 约定，不是模型 id）。
     // "default" 是界面上的「渠道默认」，不是模型 id。
     let session_model = non_empty(session_model).filter(|model| model != "default");
+    let first_saved_model = || {
+        provider
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|items| items.iter().find_map(|item| non_empty(item.as_str())))
+            .or_else(|| {
+                from_env("AGY_LLM_GATEWAY_EXTRA_MODELS")
+                    .and_then(|raw| raw.split(',').find_map(|item| non_empty(Some(item))))
+            })
+    };
     let model = if engine == "claude" {
         crate::engine::resolve_claude_channel_model(
             session_model.as_deref(),
@@ -374,6 +392,7 @@ pub(crate) fn resolve_wire(
             .or_else(|| from_json("model"))
             .or_else(|| from_env("ANTHROPIC_MODEL"))
             .or_else(|| from_env("KIMI_MODEL_NAME"))
+            .or_else(first_saved_model)
     }
     .map(|model| model.strip_suffix("[1m]").unwrap_or(&model).to_string())
     .ok_or_else(|| "channel has no model".to_string())?;
@@ -390,19 +409,38 @@ pub(crate) fn resolve_wire(
 /// 请求）；没带版本段的两种拼法都试。
 fn request_urls(wire: &Wire) -> Vec<String> {
     let base = wire.base_url.trim().trim_end_matches('/').to_string();
-    let versioned = base
-        .rsplit('/')
-        .next()
-        .is_some_and(|segment| {
-            segment.len() > 1
-                && segment.starts_with('v')
-                && segment[1..].chars().all(|c| c.is_ascii_digit())
-        });
     fn push_unique(urls: &mut Vec<String>, url: String) {
         if !urls.contains(&url) {
             urls.push(url);
         }
     }
+    if wire.kind == "genai" {
+        let model = wire
+            .model
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(wire.model.trim());
+        let suffix = format!("/models/{model}:generateContent");
+        let mut urls: Vec<String> = Vec::new();
+        if base.ends_with("/v1beta") {
+            push_unique(&mut urls, format!("{base}{suffix}"));
+        } else if let Some(stripped) = base.strip_suffix("/v1") {
+            let stripped = stripped.trim_end_matches('/');
+            if !stripped.is_empty() {
+                push_unique(&mut urls, format!("{stripped}/v1beta{suffix}"));
+            }
+            push_unique(&mut urls, format!("{base}{suffix}"));
+        } else {
+            push_unique(&mut urls, format!("{base}/v1beta{suffix}"));
+            push_unique(&mut urls, format!("{base}{suffix}"));
+        }
+        return urls;
+    }
+    let versioned = base.rsplit('/').next().is_some_and(|segment| {
+        segment.len() > 1
+            && segment.starts_with('v')
+            && segment[1..].chars().all(|c| c.is_ascii_digit())
+    });
     let suffix = match wire.kind {
         "anthropic" => "/messages",
         "openai-responses" => "/responses",
@@ -434,6 +472,13 @@ fn request_body(wire: &Wire, prompt: &str) -> Value {
             "model": wire.model,
             "max_output_tokens": MAX_REPLY_TOKENS,
             "input": prompt,
+        }),
+        "genai" => json!({
+            "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
+            "generationConfig": {
+                "temperature": 0,
+                "maxOutputTokens": MAX_REPLY_TOKENS,
+            },
         }),
         _ => json!({
             "model": wire.model,
@@ -471,6 +516,18 @@ fn reply_text(wire: &Wire, body: &Value) -> Option<String> {
                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                         out.push_str(text);
                     }
+                }
+            }
+            (!out.trim().is_empty()).then_some(out)
+        }
+        "genai" => {
+            let mut out = String::new();
+            for part in body.pointer("/candidates/0/content/parts")?.as_array()? {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    out.push_str(text);
                 }
             }
             (!out.trim().is_empty()).then_some(out)
@@ -514,6 +571,10 @@ async fn call_channel(wire: &Wire, prompt: &str) -> Result<String, String> {
             request = request
                 .header("x-api-key", wire.api_key.as_str())
                 .header("anthropic-version", "2023-06-01")
+                .header("authorization", format!("Bearer {}", wire.api_key));
+        } else if wire.kind == "genai" {
+            request = request
+                .header("x-goog-api-key", wire.api_key.as_str())
                 .header("authorization", format!("Bearer {}", wire.api_key));
         } else {
             request = request.header("authorization", format!("Bearer {}", wire.api_key));

@@ -218,3 +218,82 @@ async fn cancelling_probe_releases_waiters_without_publishing_a_fallback() {
         .unwrap();
     assert!(fresh.authoritative);
 }
+
+#[test]
+fn agy_cache_key_tracks_active_channel_and_channel_mutation_invalidates_cache() {
+    let _lock = crate::paths::HOME_ENV_LOCK.lock();
+    let dir = std::env::temp_dir().join(format!(
+        "ccgui-next-agy-cache-test-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prev_home = std::env::var_os("HOME");
+    let prev_profile = std::env::var_os("USERPROFILE");
+    std::env::set_var("HOME", &dir);
+    std::env::set_var("USERPROFILE", &dir);
+
+    let settings = crate::settings::AppSettings::default();
+    let store = crate::config::ConfigStore::default();
+    crate::paths::ensure_dirs().unwrap();
+
+    let key_official = local_catalog_cache_key(&settings, "agy", "agy", None);
+    assert_eq!(key_official, "agy@official");
+
+    let catalog = EngineCatalog::authoritative(vec![EngineModel {
+        id: "gemini-2.5-pro".to_string(),
+        name: None,
+        description: None,
+        provider: "google".to_string(),
+        context_window: None,
+    }]);
+    write_cached_local_catalog("agy", key_official.clone(), &catalog);
+    assert!(read_cached_local_catalog("agy", &key_official).is_some());
+
+    crate::config::mutate_section_unlocked("agy", |section| {
+        section.providers.insert(
+            "gw-a".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://a.example",
+                "apiKey": "sk-a",
+                "wireProtocol": "openai",
+            }),
+        );
+        section.current = Some("gw-a".to_string());
+        Ok(())
+    })
+    .unwrap();
+    // Mutating the agy section invalidates the cached catalog.
+    assert!(read_cached_local_catalog("agy", &key_official).is_none());
+
+    let env_a = crate::config::resolve_provider_env("agy", None).unwrap();
+    let key_a = local_catalog_cache_key(&settings, "agy", "agy", Some(&env_a));
+    assert_ne!(key_a, key_official);
+    assert!(!key_a.contains("sk-a"), "cache key must not leak raw apiKey");
+
+    crate::config::mutate_section_unlocked("agy", |section| {
+        section.providers.insert(
+            "gw-a".to_string(),
+            serde_json::json!({
+                "baseUrl": "https://a.example",
+                "apiKey": "sk-a",
+                "wireProtocol": "genai",
+            }),
+        );
+        Ok(())
+    })
+    .unwrap();
+    let env_a_genai = crate::config::resolve_provider_env("agy", None).unwrap();
+    let key_a_genai = local_catalog_cache_key(&settings, "agy", "agy", Some(&env_a_genai));
+    assert_ne!(key_a_genai, key_a);
+
+    drop(store);
+    match prev_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    match prev_profile {
+        Some(v) => std::env::set_var("USERPROFILE", v),
+        None => std::env::remove_var("USERPROFILE"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
