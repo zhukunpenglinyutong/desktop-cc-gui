@@ -28,10 +28,12 @@ use crate::history::reader::{MAX_RECORDED_FRAMES_PER_SESSION, MAX_RECORDED_FRAME
 mod anchor;
 mod codex_channel;
 mod landing;
+mod pi;
 mod title;
 
 use anchor::*;
 use landing::*;
+use pi::*;
 use title::*;
 
 // anchor_turn 要给同层的 fork_dsh 用，按 crate 可见性单独再导出。
@@ -185,7 +187,12 @@ fn remove_written_file(written: &Path) {
 ///
 /// 前端 `src/features/chat/fork.ts` 的 `FORK_ENGINES` 是这张表的镜像，加引擎时
 /// 两处一起改（前端没有别的办法知道后端收了哪些引擎）。
-const FORK_SUPPORT: &[ForkSupport] = &[CLAUDE_FORK, CODEX_FORK, super::fork_dsh::DSH_FORK];
+const FORK_SUPPORT: &[ForkSupport] = &[
+    CLAUDE_FORK,
+    CODEX_FORK,
+    PI_FORK,
+    super::fork_dsh::DSH_FORK,
+];
 
 /// 按引擎 id 查能力表。两行数据线性查，不为此引入 map。
 pub(crate) fn fork_support(engine: &str) -> Option<&'static ForkSupport> {
@@ -225,6 +232,23 @@ const CODEX_FORK: ForkSupport = ForkSupport {
     target_id: new_bare_uuid,
     keep_count: fork_keep_count_codex,
     copy_prefix: codex_copy_prefix,
+    derive_landing: None,
+    cleanup: remove_written_file,
+};
+
+/// Pi：明文 JSONL 会话日志，落在源会话同目录 `<UTC 时间戳>_<新id>.jsonl`。
+///
+/// - 来源 id：Pi 的 `assertValidSessionId` 允许字母/数字起止的 `[A-Za-z0-9._-]`
+///   （支持原生 UUIDv7 及 `--session-id` 自定义 id），且不能以 `.jsonl` 结尾
+///   （Pi 会把 `.jsonl` 后缀当作文件路径解析）。
+/// - 切点与导出：见 `pi.rs`（按锚点子树界定切点，沿 `parentId` 导出活跃单链以
+///   兼容外部 `/tree` 与 `branch_summary`，并追加 `session_info` 写入分支标题）。
+const PI_FORK: ForkSupport = ForkSupport {
+    engine: "pi",
+    source_id_ok: pi_source_id_ok,
+    target_id: new_bare_uuid,
+    keep_count: fork_keep_count_pi,
+    copy_prefix: pi_copy_prefix,
     derive_landing: None,
     cleanup: remove_written_file,
 };
@@ -427,7 +451,7 @@ pub(crate) fn resolve_fork_plan(
     // 来源 id 的形状由引擎自己定（`ForkSupport::source_id_ok`）：Claude 的
     // `--resume` 只收 UUID，dsh 的规范 id 是 `session-<uuid>`，混用一条判据会挡掉一半。
     if !(support.source_id_ok)(session_id) {
-        return Err(format!("会话 id 不是合法 UUID: {session_id}"));
+        return Err(format!("会话 id 格式不合法: {session_id}"));
     }
     if let Some(anchor) = at {
         // 锚点必须是 64 位十六进制 SHA-256；形状不对就是调用方构造有误，

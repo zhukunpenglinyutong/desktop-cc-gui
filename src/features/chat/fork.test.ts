@@ -10,7 +10,7 @@ describe("fork availability", () => {
   it("is available for every engine the backend can fork, at rest", () => {
     // 逐引擎列出来而不是只挑两个：漏掉任何一个，那个引擎的分叉入口会永远置灰，
     // 而其余测试**照样全绿**（行为测试只覆盖被列出的引擎）。
-    for (const engine of ["claude", "codex", "dsh"]) {
+    for (const engine of ["claude", "codex", "dsh", "pi"]) {
       expect(engineSupportsFork(engine), engine).toBe(true);
       expect(forkUnavailableReason({ ...base, engine }), engine).toBeNull();
     }
@@ -20,7 +20,7 @@ describe("fork availability", () => {
     // 权威在后端：能力表每行都有一个 `engine: "<id>",`。前端这份是**镜像**，漏一个
     // 就会静默少一个引擎的入口——所以这里直接读后端源码比对。不这样做的话，这份
     // 清单只能靠人记得改，而它恰恰是最容易漏的一处。
-    // 权威在后端 `engine/fork/mod.rs` 的能力表（`FORK_SUPPORT` 的三行），以及
+    // 权威在后端 `engine/fork/mod.rs` 的能力表（`FORK_SUPPORT`），以及
     // `fork_dsh.rs` 里的 `DSH_FORK`。**只读这两个文件**：`fork/` 下还有测试与
     // 其它子模块，夹具里也写着 `engine: "..."`，整目录扫会把它们算成后端引擎。
     const sources = [
@@ -32,7 +32,7 @@ describe("fork availability", () => {
     const declared = [...sources.matchAll(/^\s{4}engine:\s*"([a-z]+)",$/gm)].map(
       (match) => match[1],
     );
-    expect(declared.length).toBeGreaterThanOrEqual(3);
+    expect(declared.length).toBeGreaterThanOrEqual(4);
     expect([...new Set(declared)].sort()).toEqual([...FORK_ENGINES].sort());
   });
 

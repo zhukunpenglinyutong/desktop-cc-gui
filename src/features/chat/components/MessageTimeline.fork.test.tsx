@@ -238,6 +238,42 @@ describe("fork entry through the real row build", () => {
     expect(forkSession).not.toHaveBeenCalled();
   });
 
+  it("enables the fork entry for local Pi sessions and disables remote Pi sessions", async () => {
+    const forkSession = spyOnFork();
+    useChatStore.setState({
+      active: { engine: "pi", sessionId: "pi-session-1", workspacePath: "/ws" },
+      sessions: [
+        { engine: "pi", sessionId: "pi-session-1", workspacePath: "/ws" } as never,
+      ],
+    });
+    await renderTimeline();
+
+    const fork = replyForkButton();
+    expect(fork.disabled).toBe(false);
+    expect(fork.getAttribute("aria-disabled")).toBeNull();
+    await act(async () => fork.click());
+    expect(forkSession).toHaveBeenCalledWith(
+      "pi",
+      "pi-session-1",
+      "/ws",
+      expect.objectContaining({ seqHint: 1 }),
+    );
+
+    forkSession.mockClear();
+    await act(async () => {
+      useChatStore.setState({
+        sessions: [
+          { engine: "pi", sessionId: "pi-session-1", workspacePath: "/ws", remote: true } as never,
+        ],
+      });
+    });
+    const remoteFork = replyForkButton();
+    expect(remoteFork.getAttribute("aria-disabled")).toBe("true");
+    expect(remoteFork.getAttribute("title")).toBe(i18n.t("chat.forkUnavailableRemote"));
+    await act(async () => remoteFork.click());
+    expect(forkSession).not.toHaveBeenCalled();
+  });
+
   it("marks the entry busy with the wait cursor while a fork is in flight", async () => {
     const forkSession = spyOnFork();
     useChatStore.setState({ forkingByKey: { "claude/s-1": true } });

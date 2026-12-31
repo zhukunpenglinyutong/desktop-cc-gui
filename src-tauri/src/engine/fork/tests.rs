@@ -6,6 +6,7 @@ mod anchors;
 mod claude;
 mod lineage;
 mod naming;
+mod pi;
 mod rollout;
 mod transaction;
 
