@@ -13,7 +13,16 @@ pub(super) enum DeleteOutcome {
     Refused,
 }
 
+#[cfg(test)]
 pub(super) fn delete_session_disk(engine: &str, path: &Path) -> Result<DeleteOutcome, String> {
+    delete_source(None, engine, path)
+}
+
+fn delete_source(
+    app: Option<&crate::db::Db>,
+    engine: &str,
+    path: &Path,
+) -> Result<DeleteOutcome, String> {
     match engine {
         "claude" | "codex" | "pi" | "omp" | "agy" | "qoder" | "qoder-cn" => {
             if engine == "claude" {
@@ -43,7 +52,7 @@ pub(super) fn delete_session_disk(engine: &str, path: &Path) -> Result<DeleteOut
         // opencode: the db row points at `storage/session/<project>/<id>.json`;
         // the transcript also lives in `storage/message/<id>/` and one
         // `storage/part/<msg>/` dir per message — all under the same storage root.
-        "opencode" => delete_opencode_session_disk(path),
+        "opencode" => delete_opencode_session_disk(app, path),
         "kimi" | "grok" | "dsh" | "minimax" => delete_dir_session_disk(engine, path),
         // 未知引擎硬失败:宁可删除报错,也不能静默跳过磁盘删除让会话在下次
         // 扫描"复活"(dsh 曾落进 kimi/grok 兜底 arm,锚定校验必失败而删不掉)。
@@ -172,11 +181,15 @@ pub(super) fn delete_dir_session_disk_anchored(
 /// (`…/storage/session/*/*.json`) anchors the removal so a corrupt db row
 /// can never point remove_dir_all at an arbitrary tree — same guard as the
 /// kimi/grok arm above.
-fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
+fn delete_opencode_session_disk(
+    app: Option<&crate::db::Db>,
+    path: &Path,
+) -> Result<DeleteOutcome, String> {
     // OpenCode ≥1.18: one SQLite file holds every session; the virtual address
     // carries the session id. Delete the row (FK cascades clear message/part).
     if let Some((db, session_id)) = crate::history::split_opencode_db_path(path) {
         return delete_opencode_db_session(
+            app,
             &db,
             &session_id,
             crate::history::is_opencode_v2_address(path),
@@ -243,6 +256,7 @@ fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
 /// The filename + id-shape guard mirrors the storage
 /// arm so a corrupt history row can never point a delete at an arbitrary db.
 fn delete_opencode_db_session(
+    app: Option<&crate::db::Db>,
     db: &Path,
     session_id: &str,
     v2: bool,
@@ -284,6 +298,14 @@ fn delete_opencode_db_session(
             DeleteOutcome::Refused
         });
     }
+    let legacy = if v2 {
+        Some(
+            crate::history::opencode_db::LegacyCopies::snapshot(&tx, db, session_id)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let sql = if v2 {
         if !crate::history::opencode_db::has_table(&tx, "session_message")
             .map_err(|e| e.to_string())?
@@ -314,6 +336,10 @@ fn delete_opencode_db_session(
     let deleted = tx.execute(sql, [session_id]).map_err(|e| e.to_string())?;
     if v2 && deleted != 1 {
         return Ok(DeleteOutcome::Refused);
+    }
+    // 先持久化旧副本版本。标记写入失败时回滚原生删除；仍存在的 2.x 始终优先。
+    if let (Some(app), Some(legacy)) = (app, legacy) {
+        legacy.remember(app, db, session_id)?;
     }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(if deleted > 0 {
@@ -349,6 +375,7 @@ fn remove_session_backup_files(backups: &[std::path::PathBuf]) -> Result<(), Str
 /// Resolve every backup this session owns before deleting the source: a
 /// reverted rollout's `history_base` is only readable while the file exists.
 pub(super) fn delete_session_with_backups(
+    app: &crate::db::Db,
     engine: &str,
     session_id: &str,
     path: &Path,
@@ -397,7 +424,7 @@ pub(super) fn delete_session_with_backups(
         _ => crate::history::edit::session_backup_files(engine, path),
     };
     check_sibling()?;
-    match delete_session_disk(engine, path)? {
+    match delete_source(Some(app), engine, path)? {
         DeleteOutcome::Deleted | DeleteOutcome::AlreadyAbsent => {
             check_sibling()?;
             remove_session_backup_files(&backups)
@@ -426,7 +453,7 @@ pub(in crate::history) fn delete_session_blocking(
     }
     if let Some(path) = path {
         check_claude_path_identity(engine, session_id, &path)?;
-        delete_session_with_backups(engine, session_id, &path)?;
+        delete_session_with_backups(db, engine, session_id, &path)?;
     }
     // No indexed transcript after the scan is a valid empty/failed session.
     // Model and effort can already exist even when no transcript was created.

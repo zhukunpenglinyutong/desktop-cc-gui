@@ -69,7 +69,7 @@ fn collect_identified(
 /// Enumerate every candidate session file (filename/index engines use no content).
 pub(super) fn gather_candidates(
     workspaces: &[String],
-    _db: &crate::db::Db,
+    db: &crate::db::Db,
 ) -> Result<Vec<Candidate>, String> {
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen_paths = HashSet::new();
@@ -77,10 +77,11 @@ pub(super) fn gather_candidates(
     // transcript's recorded cwd. Its bounded cache reads only new/changed heads,
     // once per file rather than once per workspace.
     let codebuddy = codebuddy_transcripts();
+    let deleted = crate::history::opencode_db::deleted_copies(db)?;
     #[cfg(windows)]
     {
         let roots: Vec<_> = workspaces.iter().map(PathBuf::from).collect();
-        let mut files = discover_agy(&roots, _db)?;
+        let mut files = discover_agy(&roots, db)?;
         files.sort_unstable_by(|a, b| a.session_id.cmp(&b.session_id));
         collect_identified(&mut candidates, &mut seen_paths, files);
     }
@@ -105,7 +106,7 @@ pub(super) fn gather_candidates(
                 &workspace,
                 crate::engine::qoder::QoderDistribution::Cn,
             ))
-            .chain(discover_opencode(&workspace))
+            .chain(discover_opencode(&workspace, &deleted))
             .chain(discover_codebuddy_in(&codebuddy, &workspace));
         collect_identified(&mut candidates, &mut seen_paths, files);
     }

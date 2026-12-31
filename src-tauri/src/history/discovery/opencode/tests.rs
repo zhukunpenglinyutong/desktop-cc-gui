@@ -26,7 +26,7 @@ fn discover_opencode_matches_directory_field() {
     std::fs::write(project.join("broken.json"), "{ not json").unwrap();
 
     let _guard = HomeGuard::set(&home);
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].engine, "opencode");
     assert_eq!(found[0].session_id, "ses_a");
@@ -65,7 +65,7 @@ fn discover_opencode_reads_sqlite_database() {
     drop(conn);
 
     let _guard = HomeGuard::set(&home);
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     let ids: Vec<&str> = found.iter().map(|f| f.session_id.as_str()).collect();
     assert_eq!(ids, ["ses_live"]);
     let (db_path, session_id) =
@@ -124,7 +124,7 @@ fn discover_opencode_db_skips_subagent_and_empty_sessions() {
     drop(conn);
 
     let _guard = HomeGuard::set(&home);
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     let ids: Vec<&str> = found.iter().map(|f| f.session_id.as_str()).collect();
     assert_eq!(ids, ["ses_top"]);
 
@@ -172,7 +172,7 @@ fn discover_opencode_prefers_database_rows_over_frozen_tree_copies() {
     drop(conn);
 
     let _guard = HomeGuard::set(&home);
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     let mut ids: Vec<&str> = found.iter().map(|f| f.session_id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, ["ses_downgraded", "ses_migrated", "ses_tree_only"]);
@@ -250,7 +250,7 @@ fn opencode_v2_discovers_and_reads_history_after_reopening_database() {
     ).unwrap();
     drop(conn);
 
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     assert_eq!(
         found
             .iter()
@@ -325,7 +325,7 @@ fn opencode_v2_discovers_and_reads_history_after_reopening_database() {
     }
     drop(conn);
 
-    let found = discover_opencode(&workspace);
+    let found = discover_opencode(&workspace, &Default::default());
     assert_eq!(
         found
             .iter()
@@ -374,7 +374,13 @@ fn opencode_v2_other_workspaces_do_not_consume_the_entire_scan_budget() {
     )
     .unwrap();
     let mut found = Vec::new();
-    discover_opencode_db(&scratch.0, &scratch.0, &mut Default::default(), &mut found);
+    discover_opencode_db(
+        &scratch.0,
+        &scratch.0,
+        &mut Default::default(),
+        &mut found,
+        &Default::default(),
+    );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].session_id, "ses_target");
 }

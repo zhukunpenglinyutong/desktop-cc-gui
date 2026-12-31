@@ -1,5 +1,5 @@
 use super::{same_or_child, SessionFile};
-use crate::history::opencode_db::has_table;
+use crate::history::opencode_db::{has_table, DeletedCopies};
 use std::path::{Path, PathBuf};
 
 /// OpenCode data roots holding `storage/{session,message,part}/…` and
@@ -156,13 +156,24 @@ pub(in crate::history) fn opencode_db_visible_sessions(
 /// shape `{id, projectID, directory, title, time:{created,updated}}`); ≥1.18
 /// keeps one SQLite database per root (`<root>/opencode.db`). Both attribute a
 /// session to a workspace by its recorded `directory`.
-pub(in crate::history) fn discover_opencode(workspace: &Path) -> Vec<SessionFile> {
+pub(in crate::history) fn discover_opencode(
+    workspace: &Path,
+    deleted: &DeletedCopies,
+) -> Vec<SessionFile> {
     let mut out = Vec::new();
     let mut seen_sessions = std::collections::HashSet::new();
     for root in opencode_data_roots(workspace) {
-        let in_database = opencode_db_updated_times(&root);
+        let mut in_database = opencode_db_updated_times(&root);
+        if let Some(copies) = deleted.get(&root.join("opencode.db")) {
+            for (id, copy) in copies {
+                if let Some(until) = copy.tree_until {
+                    let updated = in_database.entry(id.clone()).or_insert(until);
+                    *updated = (*updated).max(until);
+                }
+            }
+        }
         discover_opencode_tree(&root, workspace, &in_database, &mut seen_sessions, &mut out);
-        discover_opencode_db(&root, workspace, &mut seen_sessions, &mut out);
+        discover_opencode_db(&root, workspace, &mut seen_sessions, &mut out, deleted);
     }
     out
 }
@@ -318,6 +329,7 @@ fn discover_opencode_db(
     workspace: &Path,
     seen_sessions: &mut std::collections::HashSet<String>,
     out: &mut Vec<SessionFile>,
+    deleted: &DeletedCopies,
 ) {
     let db = root.join("opencode.db");
     if !db.is_file() {
@@ -337,7 +349,7 @@ fn discover_opencode_db(
         return;
     }
     let source = queries.join(" UNION ALL ");
-    let query = format!("SELECT id, directory, v2 FROM ({source}) ORDER BY time_updated DESC, id");
+    let query = format!("SELECT id, directory, v2, coalesce(time_updated,0) FROM ({source}) ORDER BY time_updated DESC, id");
     let Ok(mut stmt) = conn.prepare(&query) else {
         return;
     };
@@ -346,18 +358,25 @@ fn discover_opencode_db(
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, bool>(2)?,
+            r.get::<_, i64>(3)?,
         ))
     }) else {
         return;
     };
     // 在工作区匹配之后再限制数量，避免其他项目占满整个配额。
-    let matching = rows.flatten().filter(|(id, directory, _)| {
+    let copies = deleted.get(&db);
+    let matching = rows.flatten().filter(|(id, directory, v2, updated)| {
         !id.is_empty()
             && !id.contains(crate::history::OPENCODE_DB_SEP)
             && !directory.is_empty()
             && same_or_child(Path::new(directory), workspace)
+            && (*v2
+                || copies
+                    .and_then(|rows| rows.get(id))
+                    .and_then(|copy| copy.sqlite)
+                    != Some(*updated))
     });
-    for (session_id, _, v2) in matching.take(MAX_OPENCODE_SESSION_FILES) {
+    for (session_id, _, v2, _) in matching.take(MAX_OPENCODE_SESSION_FILES) {
         if !seen_sessions.insert(session_id.clone()) {
             continue;
         }
