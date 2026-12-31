@@ -71,63 +71,165 @@ it("switches a future date to local time at midnight and resumes relative time w
   }
 });
 
-it("workspace / archived tabs filter only the middle list and expose count and keyboard selection", async () => {
-  const workspaces = [repo("workspace-a", true), repo("workspace-b")];
-  const archived = [{ id: "old-a", label: "old-a", threads: [] }];
-  await act(async () => {
-    root.render(<AiChatSidebar repos={workspaces} archivedRepos={archived} />);
-  });
+function sidebarButton(selector: string) {
+  const button = node.querySelector<HTMLButtonElement>(selector);
+  if (!button) throw new Error("missing sidebar button " + selector);
+  return button;
+}
 
-  const workspacesTab = node.querySelector<HTMLButtonElement>('#sidebar-workspaces-tab');
-  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
-  if (!workspacesTab || !archivedTab) throw new Error("workspace/archive tabs not rendered");
-  expect(workspacesTab.getAttribute("role")).toBe("tab");
-  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
-  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
-  expect(workspacesTab.getAttribute("aria-controls")).toBe("sidebar-workspaces-panel");
+const collapse = () => sidebarButton('[aria-label="chat.collapseAllWorkspaces"]');
+const restore = () => sidebarButton('[aria-label="chat.restoreExpandedWorkspaces"]');
 
-  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
-  expect(archivedTab.querySelector("[aria-label='1']")).toBeNull();
-
-  const workspacePanel = node.querySelector<HTMLElement>("#sidebar-workspaces-panel");
-  const archivedPanel = node.querySelector<HTMLElement>("#sidebar-archived-panel");
-  if (!workspacePanel || !archivedPanel) throw new Error("tab panels missing");
+it("keeps the archive entry outside the scroller, transfers focus and preserves both lists", async () => {
+  const onSetWorkspaceArchived = vi.fn();
+  await act(async () => root.render(
+    <AiChatSidebar repos={[repo("workspace-a", true), repo("workspace-b")]}
+      archivedRepos={[repo("old-a")]} onSetWorkspaceArchived={onSetWorkspaceArchived} />,
+  ));
+  const open = sidebarButton("#sidebar-open-archive");
+  const back = sidebarButton("#sidebar-back-to-workspaces");
+  const workspacePanel = node.querySelector<HTMLElement>("#sidebar-workspaces-panel")!;
+  const archivedPanel = node.querySelector<HTMLElement>("#sidebar-archived-panel")!;
+  expect(node.querySelector('[role="tablist"]')).toBeNull();
+  expect(workspacePanel.contains(open)).toBe(false);
+  expect(workspacePanel.compareDocumentPosition(open) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(open.getAttribute("data-workspace-drop-target")).toBe("__archived__");
+  expect(open.getAttribute("aria-controls")).toBe(archivedPanel.id);
+  expect(back.getAttribute("aria-controls")).toBe(workspacePanel.id);
+  expect(open.getAttribute("aria-label")).toBe("chat.archivedWorkspaces 1");
+  expect(open.textContent).toBe("chat.archived 1");
+  expect(node.querySelector("#sidebar-workspaces-heading")?.textContent).toBe("chat.workspaces 2");
+  expect(archivedPanel.closest("[inert]")).toBeTruthy();
+  expect(workspacePanel.closest("[inert]")).toBeNull();
   workspacePanel.scrollTop = 24;
-  await act(async () => workspacePanel.dispatchEvent(new Event("scroll")));
-
-  await act(async () => archivedTab.click());
-  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
-  expect(workspacePanel.getAttribute("aria-hidden")).toBe("true");
-  expect(node.textContent).toContain("old-a");
+  await act(async () => open.click());
+  expect(document.activeElement).toBe(back);
+  expect(workspacePanel.closest('[aria-hidden="true"]')).toBeTruthy();
+  expect(collapse().closest("[inert]")).toBeTruthy();
+  expect(archivedPanel.closest("[inert]")).toBeNull();
+  expect(archivedPanel.textContent).toContain("old-a");
   archivedPanel.scrollTop = 12;
-  await act(async () => archivedPanel.dispatchEvent(new Event("scroll")));
-  expect(archivedPanel.scrollTop).toBe(12);
-
-  await act(async () => workspacesTab.click());
-  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
+  await act(async () => sidebarButton('[aria-label="chat.unarchiveWorkspace"]').click());
+  expect(onSetWorkspaceArchived).toHaveBeenCalledWith("old-a", false);
+  await act(async () => back.click());
+  expect(document.activeElement).toBe(open);
+  expect(workspacePanel.closest("[inert]")).toBeNull();
   expect(node.querySelector('[data-workspace-id="workspace-a"]')).toBeTruthy();
-  expect(archivedTab.getAttribute("aria-selected")).toBe("false");
   expect(workspacePanel.scrollTop).toBe(24);
-  const workspaceArrow = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true });
-  await act(async () => workspacesTab.dispatchEvent(workspaceArrow));
-  expect(archivedTab.getAttribute("aria-selected")).toBe("true");
-  expect(document.activeElement).toBe(archivedTab);
-  const archiveArrow = new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true });
-  await act(async () => archivedTab.dispatchEvent(archiveArrow));
-  expect(workspacesTab.getAttribute("aria-selected")).toBe("true");
-  expect(document.activeElement).toBe(workspacesTab);
+  await act(async () => open.click());
+  expect(archivedPanel.scrollTop).toBe(12);
 });
+
+it("keeps an empty archive available as a drop target and disables collapse without workspaces", async () => {
+  await render([]);
+  expect(collapse().disabled).toBe(true);
+  const open = sidebarButton("#sidebar-open-archive");
+  expect(open.getAttribute("aria-label")).toBe("chat.archivedWorkspaces 0");
+  await act(async () => open.click());
+  expect(node.querySelector("#sidebar-archived-panel")?.textContent).toContain("chat.noArchivedWorkspaces");
+  await act(async () => sidebarButton("#sidebar-back-to-workspaces").click());
+  expect(localStorage.getItem(KEY)).toBeNull();
+});
+
+it("collapses defaults and worktrees together and restores only the previous expansion set", async () => {
+  const parent = { ...repo("ws-a", true), worktrees: [
+    { ...repo("child", true), worktree: { branch: "child" } },
+  ] };
+  const onThreadSelect = vi.fn();
+  const grouped = [parent, repo("ws-b"), repo("ws-c", true)];
+  await act(async () => root.render(
+    <AiChatSidebar sections={[{ id: "g", name: "Projects", repos: grouped }]}
+      onThreadSelect={onThreadSelect} workspaceMonitor={<span id="monitor">monitor</span>} />,
+  ));
+  expect(node.querySelector("#sidebar-workspaces-heading")?.textContent).toBe("chat.workspaces 3");
+  expect(rowFor("child").getAttribute("aria-expanded")).toBe("true");
+  const monitor = node.querySelector("#monitor");
+  await act(async () => collapse().click());
+  expect(localStorage.getItem(KEY)).toBe("[]");
+  for (const name of ["ws-a", "ws-b", "ws-c"]) expect(rowFor(name).getAttribute("aria-expanded")).toBe("false");
+  expect(rowFor("Projects").getAttribute("aria-expanded")).toBe("true");
+  expect(monitor?.isConnected).toBe(true);
+  await act(async () => sidebarButton("#sidebar-open-archive").click());
+  await act(async () => sidebarButton("#sidebar-back-to-workspaces").click());
+  await act(async () => restore().click());
+  expect(new Set(JSON.parse(localStorage.getItem(KEY)!))).toEqual(new Set(["ws-a", "ws-c", "child"]));
+  expect(rowFor("child").getAttribute("aria-expanded")).toBe("true");
+  expect(rowFor("ws-b").getAttribute("aria-expanded")).toBe("false");
+  expect(onThreadSelect).not.toHaveBeenCalled();
+});
+
+it("does not restore removed ids, override a manual toggle or persist undo after remount", async () => {
+  const initial = [repo("ws-a", true), repo("ws-b", true)];
+  await render(initial);
+  await act(async () => collapse().click());
+  const updated = [repo("ws-b"), repo("ws-c", true)];
+  await render(updated);
+  await act(async () => restore().click());
+  expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual(["ws-b"]);
+  await act(async () => collapse().click());
+  await act(async () => rowFor("ws-c").click());
+  expect(node.querySelector('[aria-label="chat.restoreExpandedWorkspaces"]')).toBeNull();
+  await act(async () => collapse().click());
+  await act(async () => root.unmount());
+  remount();
+  await render(updated);
+  expect(collapse().disabled).toBe(true);
+  expect(rowFor("ws-c").getAttribute("aria-expanded")).toBe("false");
+});
+
+it("a new draft supersedes collapse, but an existing draft does not reopen its workspace", async () => {
+  const drafts = ["ws-a", "ws-b"].map((id) => ({
+    ...repo(id), threads: [{ id, label: "draft", isDraft: true, time: "" }],
+  }));
+  const show = (id: string) => act(async () => root.render(<AiChatSidebar repos={drafts} activeThreadId={id} />));
+  await show("ws-a");
+  await act(async () => collapse().click());
+  await show("ws-a");
+  expect(rowFor("ws-a").getAttribute("aria-expanded")).toBe("false");
+  await show("ws-b");
+  expect(rowFor("ws-b").getAttribute("aria-expanded")).toBe("true");
+  expect(collapse().disabled).toBe(false);
+});
+
+it("a worktree draft opens both levels after collapse without reopening unrelated workspaces", async () => {
+  const child = {
+    ...repo("branch"), worktree: { branch: "branch" },
+    threads: [{ id: "draft", label: "Draft", time: "", isDraft: true }],
+  };
+  const repos = [repo("first", true), { ...repo("parent"), worktrees: [child] }];
+  await render(repos);
+  await act(async () => collapse().click());
+  await act(async () => root.render(<AiChatSidebar repos={repos} activeThreadId="draft" />));
+  expect(rowFor("first").getAttribute("aria-expanded")).toBe("false");
+  expect(rowFor("parent").getAttribute("aria-expanded")).toBe("true");
+  expect(rowFor("branch").getAttribute("aria-expanded")).toBe("true");
+  expect(node.querySelector('[aria-label="chat.restoreExpandedWorkspaces"]')).toBeNull();
+});
+
+it("bulk collapse and undo respect groups already hidden by the user", async () => {
+  const groupKey = "ccgui-next.sidebarCollapsedGroups:v1";
+  localStorage.setItem(groupKey, '["closed"]');
+  await act(async () => root.render(<AiChatSidebar sections={[
+    { id: "closed", name: "Closed", repos: [repo("hidden", true)] },
+    { id: "open", name: "Visible", repos: [repo("shown", true)] },
+  ]} />));
+  const button = collapse();
+  await act(async () => { button.click(); button.click(); });
+  expect(rowFor("Closed").getAttribute("aria-expanded")).toBe("false");
+  expect(rowFor("shown").getAttribute("aria-expanded")).toBe("true");
+  expect(JSON.parse(localStorage.getItem(KEY)!)).toEqual(["hidden", "shown"]);
+  expect(localStorage.getItem(groupKey)).toBe('["closed"]');
+});
+
 it("adds bottom scroll safety to the V1 middle scroll container", async () => {
   await act(async () => {
     root.render(<AiChatSidebar repos={[{ id: "parent", label: "parent", defaultOpen: true, threads: [], worktrees: [{ id: "parent::final", label: "final-worktree", defaultOpen: true, threads: [{ id: "final-thread", label: "final child thread", time: "" }], worktree: { branch: "pr-1865-fix" } }] }]} archivedRepos={[{ id: "archived", label: "archived", threads: [] }]} />);
   });
-  const tabPanel = node.querySelector<HTMLElement>('[role="tabpanel"]');
-  if (!tabPanel) throw new Error("sidebar tabpanel scroll container missing");
+  const tabPanel = node.querySelector<HTMLElement>("#sidebar-workspaces-panel");
+  if (!tabPanel) throw new Error("sidebar workspace scroll container missing");
   expect(tabPanel.className).toContain("pb-12");
   expect(tabPanel.querySelector('button[aria-label="pr-1865-fix"]')).toBeTruthy();
-  const archivedTab = node.querySelector<HTMLButtonElement>('#sidebar-archived-tab');
-  if (!archivedTab) throw new Error("archive tab missing");
-  expect(archivedTab.textContent).toBe("chat.archivedWorkspaces 1");
+  expect(sidebarButton("#sidebar-open-archive").getAttribute("aria-label")).toBe("chat.archivedWorkspaces 1");
 });
 
 it("real Chinese and English archive translations include the count once", async () => {
@@ -146,7 +248,7 @@ it("flat workspace lists remain an ungrouped workspace drop target", async () =>
 it("the visible workspace header accepts ungrouping when every workspace is grouped", async () => {
   const grouped = repo("grouped");
   await act(async () => root.render(<AiChatSidebar repos={[grouped]} sections={[{ id: "g", name: "Group", repos: [grouped] }]} />));
-  const header = node.querySelector<HTMLButtonElement>('#sidebar-workspaces-tab');
+  const header = node.querySelector<HTMLElement>("#sidebar-workspaces-heading");
   expect(header?.getAttribute("data-workspace-drop-target")).toBe("");
   expect(node.querySelectorAll('[data-workspace-drop-target=""]')).toHaveLength(1);
 });

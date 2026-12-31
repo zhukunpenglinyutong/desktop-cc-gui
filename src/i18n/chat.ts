@@ -165,6 +165,11 @@ export function chatMessages(text: Localize) {
     workspaces: text("工作区", "Workspaces", "작업공간"),
     expandWorkspace: text("展开会话列表", "Expand session list", "세션 목록 펼치기"),
     collapseWorkspace: text("收起会话列表", "Collapse session list", "세션 목록 접기"),
+    collapseAllWorkspaces: text("收起全部工作区", "Collapse all workspaces", "모든 작업공간 접기"),
+    restoreExpandedWorkspaces: text("恢复之前展开的工作区", "Restore previously expanded workspaces", "이전에 펼친 작업공간 복원"),
+    backToWorkspaces: text("返回工作区", "Back to workspaces", "작업공간으로 돌아가기"),
+    archived: text("已归档", "Archived", "보관됨"),
+    noArchivedWorkspaces: text("暂无已归档工作区", "No archived workspaces", "보관된 작업공간이 없습니다"),
     noProjectSelected: text("未选择项目", "No project selected", "선택한 프로젝트 없음"),
     dragToReorder: text(
       "拖拽排序，拖到分组或「已归档」上可移动",

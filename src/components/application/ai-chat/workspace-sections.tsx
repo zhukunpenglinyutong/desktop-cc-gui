@@ -1,8 +1,9 @@
 "use client";
 
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import ArchiveRestore from "lucide-react/dist/esm/icons/archive-restore";
 import { isWeb } from "@/lib/platform";
 import FolderInput from "lucide-react/dist/esm/icons/folder-input";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
@@ -139,47 +140,69 @@ function GroupComposerRow({
   );
 }
 
-/** A grayed, non-expandable archived workspace row: right-click is the only
- *  interaction (unarchive / set alias via the shared workspace menu). */
+/** Archived rows retain the shared context menu alongside a direct way back. */
 function ArchivedRepoRow({
   repo,
   onContextMenu,
+  onUnarchive,
 }: {
   repo: AiChatRepo;
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>) => void;
+  onUnarchive?: () => void;
 }) {
+  const { t } = useTranslation();
+  const nameId = useId();
   return (
     <div
       onContextMenu={onContextMenu}
-      className="flex w-full cursor-default items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease hover:bg-background-secondary-hover"
+      className="flex w-full cursor-default items-center gap-2 rounded-2lg px-2 py-1.5 transition-colors duration-150 hover:bg-background-secondary-hover motion-reduce:transition-none"
     >
       <span className="flex size-6 shrink-0 items-center justify-center" aria-hidden>
         <FolderSymlink className="size-4 text-foreground-icon-tertiary" />
       </span>
       <span
+        id={nameId}
         title={repo.originalLabel}
         className="min-w-0 flex-1 truncate text-body-2-medium whitespace-nowrap text-text-tertiary"
       >
         {repo.label}
       </span>
+      {onUnarchive && (
+        <button
+          type="button"
+          aria-label={t("chat.unarchiveWorkspace")}
+          aria-describedby={nameId}
+          title={t("chat.unarchiveWorkspace")}
+          onClick={onUnarchive}
+          className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-icon-secondary outline-none transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+        >
+          <ArchiveRestore aria-hidden className="size-4" />
+        </button>
+      )}
     </div>
   );
 }
 
-/** Archived tab contents are a plain list; the tab itself names the section. */
 export function ArchivedSection({
   repos,
   onRepoContextMenu,
+  onSetWorkspaceArchived,
 }: {
   repos: AiChatRepo[];
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
+  onSetWorkspaceArchived?: (id: string, archived: boolean) => void;
 }) {
+  const { t } = useTranslation();
+  if (!repos.length) {
+    return <p className="px-2 text-body-2-regular text-text-tertiary">{t("chat.noArchivedWorkspaces")}</p>;
+  }
   return (
     <div className="flex w-full flex-col gap-1">
       {repos.map((repo) => (
         <ArchivedRepoRow
           key={repo.id ?? repo.label}
           repo={repo}
+          onUnarchive={onSetWorkspaceArchived && repo.id ? () => onSetWorkspaceArchived(repo.id!, false) : undefined}
           onContextMenu={
             onRepoContextMenu && repo.id
               ? (event) => onRepoContextMenu(event, repo.id!)
@@ -314,7 +337,7 @@ function WorkspaceRows({
   return <>{renderPart(pinned, true)}{renderPart(regular, false)}</>;
 }
 
-/** Sortable workspace tree under the sidebar tabs.
+/** Sortable workspace tree under the sidebar toolbar.
  *  With workspace groups configured, repos render under collapsible group
  *  headers (工作区二级分类); otherwise the flat list renders unchanged. */
 export function WorkspaceSection(props: WorkspaceSectionProps) {

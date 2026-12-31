@@ -397,14 +397,16 @@ single-member section still has a working grip, empty groups stay visible
 and accept drops, and a plain in-section drag still commits
 `onReorderWorkspaces` without also firing a section drop. Dropping on blank
 panel padding and cancelling must discard the preview. Dragging to the
-empty Archived tab must archive once without reordering.
+fixed Archived entry with a zero count must archive once without reordering.
 
-Open `/tests/browser/sidebar-narrow-english.html` to check both tabs and
-the Filter and Add actions at 200px. Use `?lang=zh` or `?lang=ko` for
+Open `/tests/browser/sidebar-narrow-english.html` to check the workspace heading,
+Collapse, Restore, Filter, Add, Archived and Back controls at 200px. Use `?lang=zh` or `?lang=ko` for
 localized labels and `?many` for a three-digit archive count.
-`/tests/browser/workspace-tab-roundtrip.html` checks that switching tabs
-preserves loaded sessions and scroll position. These fixtures use synthetic
-data without a native backend.
+`/tests/browser/workspace-tab-roundtrip.html` checks that visiting the archive
+preserves loaded sessions and scroll position, including at the end of the list.
+It also checks that undoing Collapse All restores the previous scroll position
+unless the user scrolls during expansion. These fixtures use synthetic data
+without a native backend.
 
 Open `/tests/browser/sidebar-collapse.html` to check the sidebar's worktree
 disclosures frame by frame: collapsing the「WORKTREES · n」group, re-expanding

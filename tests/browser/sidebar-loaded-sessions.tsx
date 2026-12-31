@@ -51,7 +51,10 @@ function Harness() {
       try {
         await waitFor(() => countRows() === initialCount);
         const header = findButton("合成会话工作区")?.parentElement;
-        const boundary = grouped ? findButton("工作区分组") : document.querySelector("aside");
+        // The group header also contains its live count.
+        const boundary = grouped
+          ? document.querySelector('[data-workspace-drop-target="group"] > button[aria-expanded]')
+          : document.querySelector("aside");
         if (!header || !boundary || header.getBoundingClientRect().right > boundary.getBoundingClientRect().right + 1) {
           throw new Error("长会话标题把工作区操作区挤出了侧栏");
         }
