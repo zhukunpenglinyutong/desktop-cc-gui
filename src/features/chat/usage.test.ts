@@ -136,6 +136,28 @@ describe("mergeUsage", () => {
     });
   });
 
+  it("keeps the usage_update window across a later result without one", () => {
+    const afterUpdate = mergeUsage(
+      { input_tokens: 25045, model_context_window: 1_048_576 },
+      undefined,
+    );
+    const afterResult = mergeUsage(
+      { input_tokens: 25045, output_tokens: 20, total_tokens: 25065 },
+      afterUpdate,
+    );
+    expect(reportedContextWindow(afterResult)).toBe(1_048_576);
+    expect(usageBreakdown(afterResult, 1_048_576)?.pct).toBe(2);
+  });
+
+  it("reports 0% for a zero-token usage_update with a real window", () => {
+    const usage = { input_tokens: 0, model_context_window: 1_048_576 };
+    expect(reportedContextWindow(usage)).toBe(1_048_576);
+    expect(usageBreakdown(usage, 1_048_576)).toEqual({
+      pct: 0,
+      parts: [{ kind: "total", tokens: 0 }],
+    });
+  });
+
 describe("usageBreakdown", () => {
   /** 验证空用量安全返回 null */
   it("returns null when usage cannot be parsed", () => {

@@ -1,3 +1,4 @@
+use super::qoder_session::usage_update_fields;
 use super::{
     command_for_binary, images, parse_tool_args_value, safe_prompt_arg, tool_call_message,
     tool_result_patch, BuiltCommand, Engine, EngineEvent, SendRequest,
@@ -135,6 +136,14 @@ impl Engine for AgyEngine {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        // ACP `session/update` frames carry the real context window on
+        // `usage_update { used, size }`; stream-json usage does not report a
+        // window, so consume the ACP form when it arrives and leave the
+        // frontend's 200k fallback untouched otherwise.
+        if let Some(usage) = acp_usage_update(&value) {
+            out.push(EngineEvent::Usage(usage));
+            return;
+        }
         match event_name(&value) {
             "init" => {
                 push_conversation_id(nested(&value, "init"), out);
@@ -171,6 +180,18 @@ fn model_encodes_effort(model: &str) -> bool {
         || lower.ends_with("-max")
         || lower.ends_with("-medium")
         || lower.ends_with("-low")
+}
+
+/// ACP `session/update` carrying `usage_update { used, size }` (agy acp).
+/// Accepts the JSON-RPC envelope, a bare `params` object, or a bare update.
+fn acp_usage_update(value: &Value) -> Option<Value> {
+    let update = if value.get("method").and_then(Value::as_str) == Some("session/update") {
+        let params = value.get("params")?;
+        params.get("update").unwrap_or(params)
+    } else {
+        value.get("update").unwrap_or(value)
+    };
+    usage_update_fields(update)
 }
 
 fn event_name(value: &Value) -> &str {
@@ -512,6 +533,59 @@ mod tests {
         assert!(ev.iter().any(|e| matches!(
             e,
             EngineEvent::Done { session_id: Some(id), .. } if id == "x"
+        )));
+    }
+
+    #[test]
+    fn acp_usage_update_sets_real_context_window_and_used_tokens() {
+        let ev = events(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"usage_update","used":25045,"size":1048576}}}"#,
+        );
+        match &ev[..] {
+            [EngineEvent::Usage(usage)] => {
+                assert_eq!(usage["input_tokens"], 25045);
+                assert_eq!(usage["model_context_window"], 1_048_576);
+            }
+            other => panic!("unexpected usage_update: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_usage_update_zero_used_still_reports_the_window() {
+        let ev = events(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"abc","update":{"sessionUpdate":"usage_update","used":0,"size":1048576}}}"#,
+        );
+        match &ev[..] {
+            [EngineEvent::Usage(usage)] => {
+                assert_eq!(usage["input_tokens"], 0);
+                assert_eq!(usage["model_context_window"], 1_048_576);
+            }
+            other => panic!("unexpected usage_update: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn acp_usage_update_accepts_total_alias_and_ignores_incomplete() {
+        let ev = events(r#"{"update":{"sessionUpdate":"usage_update","used":12,"total":262144}}"#);
+        match &ev[..] {
+            [EngineEvent::Usage(usage)] => {
+                assert_eq!(usage["input_tokens"], 12);
+                assert_eq!(usage["model_context_window"], 262144);
+            }
+            other => panic!("unexpected usage_update: {other:?}"),
+        }
+        assert!(events(r#"{"update":{"sessionUpdate":"usage_update","used":12}}"#).is_empty());
+        assert!(events(r#"{"update":{"sessionUpdate":"usage_update","size":262144}}"#).is_empty());
+    }
+
+    #[test]
+    fn result_without_usage_update_keeps_the_fallback_window() {
+        let done = events(
+            r#"{"event":"result","result":{"status":"SUCCESS","conversation_id":"abc-1","usage":{"input_tokens":3,"output_tokens":4}}}"#,
+        );
+        assert!(done.iter().any(|e| matches!(
+            e,
+            EngineEvent::Usage(usage) if usage.get("model_context_window").is_none()
         )));
     }
 }
