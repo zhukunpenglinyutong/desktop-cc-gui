@@ -51,12 +51,14 @@ function Harness() {
       try {
         await waitFor(() => countRows() === initialCount);
         const header = findButton("合成会话工作区")?.parentElement;
-        // The group header also contains its live count.
         const boundary = grouped
           ? document.querySelector('[data-workspace-drop-target="group"] > button[aria-expanded]')
           : document.querySelector("aside");
         if (!header || !boundary || header.getBoundingClientRect().right > boundary.getBoundingClientRect().right + 1) {
           throw new Error("长会话标题把工作区操作区挤出了侧栏");
+        }
+        if (grouped && Math.abs(header.getBoundingClientRect().left - boundary.getBoundingClientRect().left) > 1) {
+          throw new Error("组内工作区行与分组标题行未左对齐");
         }
         const title = findButton(longTitle)?.querySelector<HTMLElement>("span[title]");
         if (!title || !title.clientWidth || title.scrollWidth <= title.clientWidth || getComputedStyle(title).textOverflow !== "ellipsis") {

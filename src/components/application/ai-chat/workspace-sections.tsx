@@ -7,7 +7,6 @@ import ArchiveRestore from "lucide-react/dist/esm/icons/archive-restore";
 import { isWeb } from "@/lib/platform";
 import FolderInput from "lucide-react/dist/esm/icons/folder-input";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
-import Layers from "lucide-react/dist/esm/icons/layers";
 import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import Pencil from "lucide-react/dist/esm/icons/pencil";
 import Plus from "lucide-react/dist/esm/icons/plus";
@@ -16,7 +15,7 @@ import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import { WORKSPACE_DROP_TARGET_ATTR, WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
-import { Input } from "@/components/base/input/input";
+import { GroupNameEditor } from "@/components/application/ai-chat/workspace-group-name-editor";
 import { RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
 import type { AiChatRepo, AiChatRepoSection, ThreadAction, WorkspaceGroupHandler, WorkspaceGroupAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
@@ -28,7 +27,7 @@ const dropTargetClasses = cx(
   "data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active",
 );
 
-/** Workspace group header (› name): click toggles the group's
+/** Workspace group header (name ›): click toggles the group's
  *  repo list; collapsed state is owned (and persisted) by the sidebar. */
 function GroupHeaderRow({
   section,
@@ -70,11 +69,9 @@ function GroupHeaderRow({
         }}
         className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-2lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
       >
-        <Layers className="mr-1 size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
-        <span className="min-w-0 truncate text-left text-body-2-medium text-text-primary">
+        <span className="min-w-0 flex-1 truncate text-left text-caption-1-medium text-text-tertiary">
           {section.name}
         </span>
-        <span className="mr-auto ml-1 text-caption-2-regular text-text-tertiary">{section.repos.length}</span>
         <ChevronRight
           className={cx(
             "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-200 ease-out motion-reduce:transition-none",
@@ -87,56 +84,6 @@ function GroupHeaderRow({
         <ContextMenu {...menu} ariaLabel={section.name} entries={entries} onClose={() => setMenu(null)} />
       )}
     </>
-  );
-}
-
-/** Inline composer for creating a group straight from the sidebar (blank-area
- *  right-click → 新建分组). Enter commits — validation errors stay inline and
- *  keep the row open; Escape or leaving the field cancels. Same rules as the
- *  settings page's GroupNameEditor, minus the confirm button the narrow
- *  sidebar row has no room for. */
-function GroupComposerRow({
-  placeholder,
-  onCommit,
-  onCancel,
-}: {
-  placeholder: string;
-  /** Returns a localized validation error, or null when the name was accepted. */
-  onCommit: (name: string) => string | null;
-  onCancel: () => void;
-}) {
-  const [value, setValue] = useState("");
-  const [hint, setHint] = useState<string | null>(null);
-  return (
-    <div className="flex w-full items-center gap-1 rounded-2lg px-1 py-[5px]">
-      <ChevronRight className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
-      <Input
-        autoFocus
-        size="small"
-        className="min-w-0 flex-1"
-        placeholder={placeholder}
-        isInvalid={Boolean(hint)}
-        hint={hint ?? undefined}
-        value={value}
-        onChange={(v) => {
-          setValue(v);
-          if (hint) setHint(null);
-        }}
-        onKeyDown={(e) => {
-          // Enter/Escape during IME composition (e.g. picking a Chinese
-          // candidate) belong to the IME — never submit or cancel.
-          if (e.nativeEvent.isComposing) return;
-          if (e.key === "Enter") {
-            e.preventDefault();
-            setHint(onCommit(value));
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
-          }
-        }}
-        onBlur={onCancel}
-      />
-    </div>
   );
 }
 
@@ -382,19 +329,21 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
                   Thread lists still fold shut inside the hidden rows. */}
               <SidebarDisclosure
                 expanded={!collapsedGroups.has(section.id)}
-                className="pl-3"
                 keepMounted
               >
                 {!section.repos.length && (
-                  <div className="my-1 flex flex-col items-start gap-1 border-l border-border-button-default py-1 pl-3 text-caption-1-regular text-text-tertiary">
-                    {t("chat.emptyGroup")}
-                    {!isWeb && props.onGroupAction && (
-                      <button type="button" className="flex cursor-pointer items-center gap-1.5 rounded-md py-1 text-button-ghost-foreground hover:underline"
-                        onClick={() => props.onGroupAction?.(section.id!, "add")}>
-                        <FolderPlus className="size-3.5" aria-hidden />{t("chat.addWorkspace")}
-                      </button>
-                    )}
-                  </div>
+                  !isWeb && props.onGroupAction ? (
+                    <button
+                      type="button"
+                      className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-2lg px-2 text-caption-1-regular text-text-tertiary transition-colors duration-150 hover:bg-background-secondary-hover hover:text-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none"
+                      onClick={() => props.onGroupAction?.(section.id!, "add")}
+                    >
+                      <FolderPlus className="mx-0.5 size-4 shrink-0" aria-hidden />
+                      {t("chat.addWorkspace")}
+                    </button>
+                  ) : (
+                    <p className="py-1 pl-9 text-caption-1-regular text-text-tertiary">{t("chat.emptyGroup")}</p>
+                  )
                 )}
                 <WorkspaceRows
                   repos={section.repos}
@@ -413,11 +362,13 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
         </button>
       )}
       {creatingGroup && onCreateGroup && (
-        <GroupComposerRow
-          placeholder={t("settings.newGroupPlaceholder")}
-          onCommit={onCreateGroup}
-          onCancel={onCreateGroupCancel ?? (() => {})}
-        />
+        <div className="flex w-full items-center gap-1 rounded-2lg px-1 py-[5px]">
+          <ChevronRight className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
+          <GroupNameEditor
+            onCommit={onCreateGroup}
+            onCancel={onCreateGroupCancel ?? (() => {})}
+          />
+        </div>
       )}
     </div>
   );

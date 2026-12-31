@@ -464,6 +464,57 @@ async function typeInto(input: HTMLInputElement, value: string) {
   });
 }
 
+async function startGroup(onCreateGroup: (name: string) => string | null) {
+  await act(async () => {
+    root.render(<AiChatSidebar repos={[repo("a")]} onCreateGroup={onCreateGroup} />);
+  });
+  const add = [...workspaceScrollArea().querySelectorAll("button")].find(button => button.textContent === "chat.newGroup");
+  await act(async () => add!.click());
+  await act(async () => composerInput().focus());
+  return composerInput();
+}
+
+it("侧栏新建分组在输入法选字时不提交，点击空白处失焦后只创建一次", async () => {
+  const onCreateGroup = vi.fn(() => null);
+  const input = await startGroup(onCreateGroup);
+  await typeInto(input, "测试环境");
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }));
+  });
+  expect(onCreateGroup).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(input);
+  await act(async () => input.blur());
+  expect(onCreateGroup).toHaveBeenCalledExactlyOnceWith("测试环境");
+  expect(input.isConnected).toBe(false);
+});
+
+it("失焦时遇到重名保留分组名称和提示，修改后可再次提交", async () => {
+  const onCreateGroup = vi.fn((name: string) => name === "已有" ? "settings.groupNameDuplicate" : null);
+  const input = await startGroup(onCreateGroup);
+  await typeInto(input, "已有");
+  await act(async () => input.blur());
+  expect(composerInput().value).toBe("已有");
+  expect(node.textContent).toContain("settings.groupNameDuplicate");
+  await act(async () => input.focus());
+  await typeInto(input, "新名称");
+  expect(node.textContent).not.toContain("settings.groupNameDuplicate");
+  await act(async () => input.blur());
+  expect(onCreateGroup.mock.calls).toEqual([["已有"], ["新名称"]]);
+  expect(input.isConnected).toBe(false);
+});
+
+it.each(["", "   ", "取消创建"])("空白名称失焦或按 Esc 时取消新建分组（%s）", async name => {
+  const onCreateGroup = vi.fn(() => null);
+  const input = await startGroup(onCreateGroup);
+  await typeInto(input, name);
+  await act(async () => {
+    if (name.trim()) input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    input.blur();
+  });
+  expect(onCreateGroup).not.toHaveBeenCalled();
+  expect(input.isConnected).toBe(false);
+});
+
 it("creates a group from the blank-area right-click menu", async () => {
   const onCreateGroup = vi.fn((name: string) =>
     name.trim() ? null : "settings.groupNameRequired",
@@ -484,8 +535,12 @@ it("creates a group from the blank-area right-click menu", async () => {
 
   await typeInto(composerInput(), "中转站项目");
   await act(async () => {
-    composerInput().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const input = composerInput();
+    input.focus();
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    input.blur();
   });
+  expect(onCreateGroup).toHaveBeenCalledTimes(2);
   expect(onCreateGroup).toHaveBeenLastCalledWith("中转站项目");
   // Accepted (null) → the composer closes.
   expect(node.querySelector("input[placeholder='settings.newGroupPlaceholder']")).toBeNull();
@@ -526,6 +581,9 @@ it("分组行只有折叠按钮，右键管理该组，不冒泡出空白菜单"
     />,
   ));
   const header = rowFor("线上服务器");
+  expect(header.textContent).toBe("线上服务器");
+  expect(header.querySelectorAll("svg")).toHaveLength(1);
+  expect(header.lastElementChild?.classList.contains("lucide-chevron-right")).toBe(true);
   expect(header.querySelector(".lucide-ellipsis")).toBeNull();
   expect(header.parentElement?.querySelectorAll(":scope > button")).toHaveLength(1);
   await act(async () => header.click());
@@ -536,6 +594,24 @@ it("分组行只有折叠按钮，右键管理该组，不冒泡出空白菜单"
   await act(async () => menuItem(openMenu(), "chat.deleteGroup").click());
   expect(onGroupAction).toHaveBeenCalledWith("g", "delete");
   expect(header.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("桌面端空分组只提供一行添加入口，点击时指定该组", async () => {
+  platform.isWeb = false;
+  const onGroupAction = vi.fn();
+  await act(async () => root.render(
+    <AiChatSidebar
+      sections={[{ id: "empty", name: "313", repos: [] }]}
+      onGroupAction={onGroupAction}
+    />,
+  ));
+  const section = node.querySelector('[data-workspace-drop-target="empty"]')!;
+  expect(section.textContent).not.toContain("chat.emptyGroup");
+  const buttons = [...section.querySelectorAll("button")];
+  expect(buttons.map(button => button.textContent)).toEqual(["313", "chat.addWorkspace"]);
+  await act(async () => buttons[1].click());
+  expect(onGroupAction).toHaveBeenCalledExactlyOnceWith("empty", "add");
+  expect(buttons[0].getAttribute("aria-expanded")).toBe("true");
 });
 
 it("桌面端分组右键可添加工作区，空工作区的新会话直接指定该目录", async () => {
@@ -551,7 +627,9 @@ it("桌面端分组右键可添加工作区，空工作区的新会话直接指�
       onGroupAction={onGroupAction}
     />,
   ));
-  await rightClick(rowFor("线上服务器"));
+  const header = rowFor("线上服务器");
+  expect(header.textContent).toBe("线上服务器");
+  await rightClick(header);
   await act(async () => menuItem(openMenu(), "chat.addWorkspace").click());
   expect(onGroupAction).toHaveBeenCalledExactlyOnceWith("g", "add");
   const create = [...node.querySelectorAll("button")].find(b => b.textContent === "chat.newSession" && !b.closest("nav"));
