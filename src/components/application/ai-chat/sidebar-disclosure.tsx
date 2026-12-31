@@ -31,10 +31,15 @@ function prefersReducedMotion(): boolean {
 export function SidebarDisclosure({
   expanded,
   keepMounted = false,
+  as: Tag = "div",
+  className,
   children,
 }: {
   expanded: boolean;
   keepMounted?: boolean;
+  /** Use phrasing content for disclosures inside a session button. */
+  as?: "div" | "span";
+  className?: string;
   children: ReactNode;
 }) {
   const [mounted, setMounted] = useState(expanded);
@@ -64,7 +69,11 @@ export function SidebarDisclosure({
     }
 
     const from = region.getBoundingClientRect().height;
-    const to = expanded ? contentRef.current!.scrollHeight : 0;
+    // An inline preview may reserve the first line. Animating below its CSS
+    // minimum would make the visible part of the collapse finish too early.
+    const to = expanded
+      ? contentRef.current!.scrollHeight
+      : parseFloat(getComputedStyle(region).minHeight) || 0;
     const previous = transition.current;
     const now = performance.now();
     const remaining = previous
@@ -101,19 +110,20 @@ export function SidebarDisclosure({
   }, [expanded, keepMounted, reducedMotion]);
 
   return (
-    <div
+    <Tag
       ref={regionRef}
       aria-hidden={!expanded}
       {...(!expanded ? { inert: "" } : {})}
       className={cx(
-        "min-h-0 w-full overflow-clip motion-reduce:transition-none",
+        "block min-h-0 w-full overflow-clip motion-reduce:transition-none",
         "transition-[height]",
         "ease-[cubic-bezier(0.22,1,0.36,1)]",
+        className,
       )}
     >
-      <div ref={contentRef} className="min-h-0 min-w-0">
+      <Tag ref={contentRef} className="block min-h-0 min-w-0">
         {expanded || mounted ? children : null}
-      </div>
-    </div>
+      </Tag>
+    </Tag>
   );
 }

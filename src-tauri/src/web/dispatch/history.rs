@@ -94,6 +94,10 @@ routes! {
             a.history_revision.as_deref(),
         )
     },
+    load_all_session_messages(raw: Value) => {
+        let messages = load_export_messages(app, &raw).await?;
+        export_payload(messages, &raw)
+    },
     delete_session(a: EngineSessionArgs) =>
         ser(crate::history::reader::delete_session(app.state(), a.engine, a.session_id).await),
     delete_remote_session(a: DeleteRemoteSessionArgs) =>

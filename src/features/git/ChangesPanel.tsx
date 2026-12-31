@@ -307,7 +307,7 @@ function ChangesConfirmDialogs({
 }: {
   visible: boolean;
   discardTarget: string[] | null;
-  pendingCommitPlan: { message: string; toStage: string[]; toUnstage: string[] } | null;
+  pendingCommitPlan: ChangesActions["pendingCommitPlan"];
   onConfirmDiscard: () => void;
   onCancelDiscard: () => void;
   onConfirmPlan: () => void;

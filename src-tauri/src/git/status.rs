@@ -141,52 +141,52 @@ fn collect_status_entries(
             continue;
         }
         let status = entry.status();
-        // Sparse checkouts keep unmaterialized paths in the index with the
-        // skip-worktree bit set. libgit2's status walk ignores the bit and
-        // reports those paths as worktree-deleted; they are not user edits,
-        // so the worktree-side buckets must drop them.
-        let skip_worktree = status.intersects(
-            git2::Status::WT_MODIFIED
+        // A cached removal may leave a new file at the same path. Neither
+        // side of the status may hide or supply the label of the other.
+        let index_flags = status
+            & (git2::Status::INDEX_NEW
+                | git2::Status::INDEX_MODIFIED
+                | git2::Status::INDEX_DELETED
+                | git2::Status::INDEX_RENAMED
+                | git2::Status::INDEX_TYPECHANGE);
+        let worktree_flags = status
+            & (git2::Status::WT_MODIFIED
                 | git2::Status::WT_DELETED
                 | git2::Status::WT_TYPECHANGE
-                | git2::Status::WT_RENAMED,
-        ) && is_skip_worktree(Some(index), &path);
-        if status.contains(git2::Status::WT_NEW) && !status.intersects(git2::Status::INDEX_NEW) {
+                | git2::Status::WT_RENAMED);
+        // Sparse paths not materialized on disk are not worktree deletions.
+        let skip_worktree = !worktree_flags.is_empty() && is_skip_worktree(Some(index), &path);
+        if !index_flags.is_empty() {
+            staged.push(GitFileEntry {
+                path: path.clone(),
+                status: status_label(index_flags).to_string(),
+                additions: None,
+                deletions: None,
+                discardable: false,
+            });
+        }
+        let discardable = !path.ends_with('/')
+            && entry.index_to_workdir().is_some_and(|delta| {
+                !matches!(
+                    delta.new_file().mode(),
+                    git2::FileMode::Tree | git2::FileMode::Commit | git2::FileMode::Link
+                ) && delta.old_file().mode() != git2::FileMode::Commit
+            });
+        if status.contains(git2::Status::WT_NEW) {
             untracked.push(GitFileEntry {
                 path,
                 status: "added".to_string(),
                 additions: None,
                 deletions: None,
+                discardable,
             });
-            continue;
-        }
-        if status.intersects(
-            git2::Status::INDEX_NEW
-                | git2::Status::INDEX_MODIFIED
-                | git2::Status::INDEX_DELETED
-                | git2::Status::INDEX_RENAMED
-                | git2::Status::INDEX_TYPECHANGE,
-        ) {
-            staged.push(GitFileEntry {
-                path: path.clone(),
-                status: status_label(status).to_string(),
-                additions: None,
-                deletions: None,
-            });
-        }
-        if !skip_worktree
-            && status.intersects(
-                git2::Status::WT_MODIFIED
-                    | git2::Status::WT_DELETED
-                    | git2::Status::WT_TYPECHANGE
-                    | git2::Status::WT_RENAMED,
-            )
-        {
+        } else if !skip_worktree && !worktree_flags.is_empty() {
             unstaged.push(GitFileEntry {
                 path,
-                status: status_label(status).to_string(),
+                status: status_label(worktree_flags).to_string(),
                 additions: None,
                 deletions: None,
+                discardable,
             });
         }
     }
@@ -217,6 +217,15 @@ fn fill_line_stats(
         }
     }
     for entry in unstaged.iter_mut() {
+        // libgit2 can report a deletion for a tracked file now occupied by
+        // an untracked directory. Never offer to replace the directory.
+        if entry.status == "deleted"
+            && repo
+                .workdir()
+                .is_some_and(|root| root.join(&entry.path).is_dir())
+        {
+            entry.discardable = false;
+        }
         if let Some(&(a, d)) = unstaged_counts.get(&entry.path) {
             entry.additions = Some(a);
             entry.deletions = Some(d);
@@ -245,7 +254,7 @@ fn ahead_behind(repo: &Repository) -> Option<(usize, usize)> {
 /// Branch label for the status header. An unborn HEAD (fresh `git init`, no
 /// commit yet) fails `repo.head()` but still points at its branch
 /// symbolically — show that name rather than a bare "HEAD".
-fn head_branch_label(repo: &Repository) -> String {
+pub(super) fn head_branch_label(repo: &Repository) -> String {
     if let Some(name) = repo
         .head()
         .ok()

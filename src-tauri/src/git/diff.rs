@@ -18,7 +18,7 @@ const DIFF_TRUNCATED_MARKER: &str = "[... diff truncated: file too large to prev
 pub(super) fn git_diff_blocking(path: &str, file: &str, staged: bool) -> Result<String, String> {
     let repo = open_repo(path)?;
     let mut opts = git2::DiffOptions::new();
-    opts.pathspec(file);
+    opts.pathspec(file).disable_pathspec_match(true);
     if !staged {
         // Worktree diffs exclude untracked files by default. Include their
         // content so a newly created file produces a real patch for preview.

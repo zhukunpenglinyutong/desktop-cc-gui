@@ -8,15 +8,18 @@ import { Button } from "@/components/base/buttons/button";
 import { Checkbox } from "@/components/base/checkbox/checkbox";
 import { sessionKey, useChatStore } from "@/features/chat/store";
 import { useTerminalStore } from "@/features/terminal/store";
-import { ipc, worktreeMetaOf, type Workspace } from "@/lib/ipc";
+import { ipc, worktreeMetaOf, type Workspace, type WorktreeInfo } from "@/lib/ipc";
+import { dirNameOf } from "./pr-input";
 import { useWorktreeStore } from "./store";
-import { worktreePathKey } from "./use-worktree-list";
+import { checkoutPaths, refreshWorktreeList, worktreePathKey } from "./use-worktree-list";
 
 /** 预检结果：null = 还在加载。 */
 interface Preflight {
   revision?: string;
-  blocked: "unknown" | "detached" | null;
-  detached: boolean;
+  /** undefined = 状态无法核实，null = 分离 HEAD。 */
+  branch: string | null | undefined;
+  headSaved: boolean;
+  newlyRegistered: boolean;
   uncommitted: number;
   /** 前两个有变更的文件名（行内示例）。 */
   samples: string[];
@@ -33,6 +36,7 @@ function useDeletePreflight(
   repoPath: string | undefined,
   branch: string | null,
   baseRef: string,
+  expectedHead?: string,
 ): Preflight | null {
   const [preflight, setPreflight] = useState<Preflight | null>(null);
 
@@ -46,18 +50,21 @@ function useDeletePreflight(
         ipc.gitWorktreeList(repoPath),
       ]);
       if (cancelled) return;
-      const status = statusRes.status === "fulfilled" ? statusRes.value : null;
+      const review = statusRes.status === "fulfilled" ? statusRes.value : null;
+      const status = review?.branch !== undefined ? review : null;
       const files = status ? [...status.staged, ...status.unstaged, ...status.untracked] : [];
       const entry =
         listRes.status === "fulfilled" && listRes.value
-          ? listRes.value.find((w) => worktreePathKey(w.path) === worktreePathKey(workspacePath))
+          ? listRes.value.find((w) => checkoutPaths(w).includes(worktreePathKey(workspacePath)))
           : undefined;
       const verified = status?.revision && entry?.head && !entry.isMain && !entry.prunable &&
-        entry.branch === branch && status.head === entry.head && status.branch === (branch ?? "HEAD");
+        status.head === entry.head && status.branch === (entry.branch ?? "HEAD") &&
+        (expectedHead === undefined || expectedHead === entry.head);
       setPreflight({
-        revision: status?.revision,
-        detached: branch == null,
-        blocked: !verified ? "unknown" : status.headSaved ? null : "detached",
+        revision: review?.revision,
+        branch: verified ? entry.branch : undefined,
+        headSaved: status?.headSaved === true,
+        newlyRegistered: expectedHead !== undefined && !!entry?.registeredPaths?.length,
         uncommitted: files.length,
         samples: files.slice(0, 2).map((f) => f.path),
         unpushed: status?.ahead,
@@ -68,7 +75,7 @@ function useDeletePreflight(
     return () => {
       cancelled = true;
     };
-  }, [workspacePath, repoPath, branch, baseRef]);
+  }, [workspacePath, repoPath, branch, baseRef, expectedHead]);
 
   return preflight;
 }
@@ -90,32 +97,40 @@ function buildWarnings(
         }),
       );
     }
-    if (preflight.detached) {
-      warnings.push(t("worktree.deleteDetachedSaved"));
-    } else if (preflight.unpushed == null) {
-      warnings.push(t("worktree.deleteNoUpstream"));
-    } else if (preflight.unpushed > 0) {
-      warnings.push(t("worktree.deleteUnpushed", { count: preflight.unpushed }));
+    if (preflight.locked !== null) {
+      warnings.push(preflight.locked
+        ? t("worktree.deleteLockedReason", { reason: preflight.locked })
+        : t("worktree.deleteLocked"));
     }
-    if (preflight.merged == null && branch) {
-      warnings.push(t("worktree.deleteMergeUnknown"));
-    } else if (preflight.merged === false && branch) {
-      warnings.push(t("worktree.deleteUnmerged", { branch, base: baseRef }));
+    if (preflight.branch === undefined) {
+      warnings.push(t("worktree.deleteUnknown"));
+    } else if (preflight.branch === null) {
+      warnings.push(t(preflight.headSaved ? "worktree.deleteDetachedSaved" : "worktree.deleteDetached"));
+    } else if (preflight.branch !== branch) {
+      warnings.push(t("worktree.deleteSwitched", { branch: preflight.branch }));
+    } else {
+      if (preflight.unpushed == null) {
+        warnings.push(t("worktree.deleteNoUpstream"));
+      } else if (preflight.unpushed > 0) {
+        warnings.push(t("worktree.deleteUnpushed", { count: preflight.unpushed }));
+      }
+      if (preflight.merged == null) {
+        warnings.push(t("worktree.deleteMergeUnknown"));
+      } else if (!preflight.merged) {
+        warnings.push(t("worktree.deleteUnmerged", { branch, base: baseRef }));
+      }
     }
   }
   return warnings;
 }
 
-/** Preflight body: loading spinner, lock alert, or the warning list plus the
- *  busy-session notice. */
+/** Removal needs a reviewed target, even if we cannot read the Git index. */
 function DeleteStatusPanel({
   preflight,
-  locked,
   warnings,
   busy,
 }: {
   preflight: Preflight | null;
-  locked: boolean;
   warnings: string[];
   busy: boolean;
 }) {
@@ -128,25 +143,22 @@ function DeleteStatusPanel({
       </div>
     );
   }
-  if (locked || preflight.blocked) {
-    const message = locked
-      ? preflight.locked || t("worktree.lockedDeleteDisabled")
-      : t(preflight.blocked === "detached" ? "worktree.deleteDetached" : "worktree.deleteUnknown");
+  if (!preflight.revision || preflight.newlyRegistered) {
     return (
       <div role="alert" className="flex items-start gap-2 rounded-lg bg-background-secondary-default p-2.5 text-body-medium text-text-error-primary">
         <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-        {message}
+        {t(preflight.newlyRegistered ? "worktree.checkoutChanged" : "worktree.deleteChanged")}
       </div>
     );
   }
   return (
     <>
       {warnings.length > 0 ? (
-        <div className="flex items-start gap-2 rounded-lg bg-background-secondary-default p-2.5">
+        <div role="alert" className="flex items-start gap-2 rounded-lg bg-background-secondary-default p-2.5">
           <TriangleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-text-warning-primary" />
           <ul className="flex min-w-0 flex-col gap-0.5 text-body-medium text-text-secondary">
             {warnings.map((w) => (
-              <li key={w}>{w}</li>
+              <li className="break-words" key={w}>{w}</li>
             ))}
           </ul>
         </div>
@@ -249,23 +261,48 @@ function DeleteDialogFooter({
 /** 删除 worktree 的分级确认：预加载 git status / 合入状态 / 锁定状态，
  *  把「会丢什么」说清楚；默认保守（不删分支）。确认后对话框即关，删除
  *  走 store.remove 后台执行。 */
-export function DeleteWorktreeDialog({
-  workspace,
-  onClose,
-}: {
-  workspace: Workspace;
-  onClose: () => void;
-}) {
+type DeleteWorktreeDialogProps = { onClose: () => void } & (
+  | { workspace: Workspace }
+  | { external: WorktreeInfo; parentId: string }
+);
+
+export function DeleteWorktreeDialog(props: DeleteWorktreeDialogProps) {
   // Remount the preflight when the target changes so a previous approval
   // can never apply to the next dialog, even for a single render.
-  const parent = useChatStore((s) => s.workspaces.find((w) => w.id === workspace.parentId));
-  const identity = JSON.stringify([workspace.id, workspace.path, parent?.path, worktreeMetaOf(workspace)]);
-  return <RemovalDialog key={identity} workspace={workspace} repoPath={parent?.path} onClose={onClose} />;
+  const parentId = "external" in props ? props.parentId : props.workspace.parentId;
+  const repoPath = useChatStore((s) => s.workspaces.find((w) => w.id === parentId)?.path);
+  if ("external" in props) {
+    if (!repoPath) return null;
+    const { path, branch, head } = props.external;
+    return <RemovalDialog
+      key={JSON.stringify([props.parentId, repoPath, path, branch, head])}
+      target={{ id: null, path, name: branch ?? dirNameOf(path), branch, head }}
+      repoPath={repoPath}
+      onRemoved={() => refreshWorktreeList(props.parentId, repoPath, path)}
+      onClose={props.onClose}
+    />;
+  }
+  const { id, path, name } = props.workspace;
+  const meta = worktreeMetaOf(props.workspace);
+  return <RemovalDialog
+    key={JSON.stringify([id, path, repoPath, meta])}
+    target={{ id, path, name, branch: meta?.branch ?? null, baseRef: meta?.baseRef }}
+    repoPath={repoPath}
+    onClose={props.onClose}
+  />;
 }
 
 interface RemovalDialogProps {
-  workspace: Workspace;
+  target: {
+    id: string | null;
+    path: string;
+    name: string;
+    branch: string | null;
+    baseRef?: string;
+    head?: string;
+  };
   repoPath?: string;
+  onRemoved?: () => void;
   onClose: () => void;
 }
 
@@ -285,76 +322,81 @@ function useWorktreeBusy(workspacePath: string) {
 }
 
 async function unregisterOnly(workspaceId: string) {
-  // Unknown checkout state can only remove the sidebar registration.
   const { useChatStore } = await import("@/features/chat/store");
   await useChatStore.getState().removeWorkspace(workspaceId);
 }
 
-function useRemoval({ workspace, repoPath, onClose }: RemovalDialogProps) {
+function useRemoval({ target, repoPath, onRemoved, onClose }: RemovalDialogProps) {
   const { t } = useTranslation();
-  const meta = worktreeMetaOf(workspace);
-  const registeredBranch = meta?.branch ?? null;
-  const baseRef = meta?.baseRef ?? "main";
+  const { branch: expectedBranch, baseRef = "main" } = target;
 
-  const preflight = useDeletePreflight(workspace.path, repoPath, registeredBranch, baseRef);
-  const branch = preflight?.blocked || preflight?.merged == null ? null : registeredBranch;
+  const preflight = useDeletePreflight(target.path, repoPath, expectedBranch, baseRef, target.head);
+  // A changed or unreadable checkout still supports directory removal. Never
+  // use a stale branch name to remove a ref, even if the user had selected it.
+  const force = !!preflight && (
+    preflight.branch !== expectedBranch || !preflight.headSaved || preflight.locked !== null
+  );
+  const branch = force || preflight?.merged == null || preflight.newlyRegistered ? null : expectedBranch;
   const [deleteBranch, setDeleteBranch] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  const locked = preflight?.locked != null;
-  const canSubmit = !submitting && (!repoPath || (!!preflight && !locked && !preflight.blocked));
-  const warnings = buildWarnings(t, preflight, preflight?.blocked ? null : registeredBranch, baseRef);
+  const canSubmit = !submitting && (repoPath ? !!preflight?.revision && !preflight.newlyRegistered : target.id !== null);
+  const warnings = buildWarnings(t, preflight, expectedBranch, baseRef);
 
   const submit = (onlyRegistration = false) => {
     if (submitting || (!onlyRegistration && !canSubmit)) return;
-    setSubmitting(true);
-    setSubmitError(null);
     if (!repoPath || onlyRegistration) {
-      void unregisterOnly(workspace.id).then(onClose).catch((error: unknown) => {
+      if (target.id === null) return;
+      setSubmitting(true);
+      setSubmitError(null);
+      void unregisterOnly(target.id).then(onClose).catch((error: unknown) => {
         setSubmitting(false);
         setSubmitError(String(error));
       });
       return;
     }
+    setSubmitting(true);
     useWorktreeStore.getState().remove({
-      workspaceId: workspace.id,
-      worktreePath: workspace.path,
+      workspaceId: target.id,
+      worktreePath: target.path,
       repoPath,
       branch,
       deleteBranch: !!branch && deleteBranch,
+      force,
       reviewedRevision: preflight?.revision,
+      onResult: (result) => { if (result.ok) onRemoved?.(); },
     });
     onClose();
   };
 
   return {
-    preflight, branch, baseRef, locked, warnings,
+    preflight, branch, baseRef, force, warnings,
     deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
   };
 }
 
 function RemovalDialog(props: RemovalDialogProps) {
   const { t } = useTranslation();
-  const { workspace, repoPath, onClose } = props;
-  const busy = useWorktreeBusy(workspace.path);
+  const { target, repoPath, onClose } = props;
+  const busy = useWorktreeBusy(target.path);
   const {
-    preflight, branch, baseRef, locked, warnings,
+    preflight, branch, baseRef, force, warnings,
     deleteBranch, setDeleteBranch, submitting, canSubmit, submit, submitError,
   } = useRemoval(props);
   return (
     <ModalShell
-      label={t("worktree.deleteTitle", { branch: branch ?? workspace.name })}
+      label={t("worktree.deleteTitle", { branch: branch ?? target.name })}
       onClose={onClose}
       className="w-[26rem]"
     >
       <div className="flex flex-col gap-3">
         <div>
-          <h3 className="text-title-3-semibold text-text-primary">
-            {t("worktree.deleteTitle", { branch: branch ?? workspace.name })}
+          <h3 className="break-all text-title-3-semibold text-text-primary">
+            {t("worktree.deleteTitle", { branch: branch ?? target.name })}
           </h3>
-          <div className="mt-0.5 truncate text-caption-1-regular text-text-tertiary" title={workspace.path}>
-            {workspace.path}
+          <div className="mt-0.5 break-all text-caption-1-regular text-text-tertiary" title={target.path}>
+            {target.path}
           </div>
         </div>
 
@@ -368,18 +410,20 @@ function RemovalDialog(props: RemovalDialogProps) {
         {repoPath && (
           <DeleteStatusPanel
             preflight={preflight}
-            locked={locked}
             warnings={warnings}
             busy={busy}
           />
         )}
-        {repoPath && preflight?.blocked && !locked && (
-          <Button variant="secondary" size="small" disabled={submitting} onClick={() => submit(true)}>
-            {t("worktree.deleteUnregisterOnly")}
-          </Button>
+        {target.id !== null && repoPath && force && (
+          <>
+            <p className="text-caption-1-regular text-text-secondary">{t("worktree.deleteUnregisterHint")}</p>
+            <Button variant="secondary" size="small" disabled={submitting} onClick={() => submit(true)}>
+              {t("worktree.deleteUnregisterOnly")}
+            </Button>
+          </>
         )}
 
-        {repoPath && branch && !locked && (
+        {repoPath && branch && (
           <DeleteBranchOption
             branch={branch}
             baseRef={baseRef}
@@ -389,9 +433,12 @@ function RemovalDialog(props: RemovalDialogProps) {
           />
         )}
 
-        <div className="text-caption-1-regular text-text-tertiary">
-          {t("worktree.deleteSessionsKept")}
-        </div>
+        {canSubmit && (target.id === null || force) && (
+          <div className="text-caption-1-regular text-text-secondary">{t("worktree.deleteExternalHint")}</div>
+        )}
+        {target.id !== null && (
+          <div className="text-caption-1-regular text-text-tertiary">{t("worktree.deleteSessionsKept")}</div>
+        )}
 
         <DeleteDialogFooter
           repoPath={repoPath}

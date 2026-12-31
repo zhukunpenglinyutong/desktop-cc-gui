@@ -312,9 +312,15 @@ describe("subagent counting", () => {
     ]);
   });
 
-  it.each(["completed", "failed", "cancelled", "aborted"])(
+  it.each([
+    ["completed", undefined],
+    ["failed", "failed"],
+    ["cancelled", "stopped"],
+    ["aborted", "stopped"],
+    ["timed_out", "timeout"],
+  ])(
     "settles a renamed dispatch from a hidden %s delivery without a hub wait",
-    (status) => {
+    (status, outcome) => {
       const dispatch = tool(2, "task · Dispatching worker", {
         tasks: [{
           name: "Worker",
@@ -335,6 +341,7 @@ describe("subagent counting", () => {
 
       expect(deriveAgentTaskSteps([dispatch], false, "omp")).toEqual([{
         key: "2:Worker-2",
+        agentId: "Worker-2",
         label: "Review the relay",
         state: "active",
         subagentType: "reviewer",
@@ -342,13 +349,72 @@ describe("subagent counting", () => {
       }]);
       expect(deriveAgentTaskSteps([dispatch, delivery], false, "omp")).toEqual([{
         key: "2:Worker-2",
+        agentId: "Worker-2",
         label: "Review the relay",
         state: "complete",
+        outcome,
         subagentType: "reviewer",
         detail: "# Target\nReview relay.rs.",
       }]);
     },
   );
+
+  it("only displays explicit duration and outcome for the corresponding agent", () => {
+    const dispatch = {
+      ...tool(2, "task", { tasks: [{ name: "A" }, { name: "B" }, { name: "C" }] }, {
+        details: { progress: [
+          { index: 1, id: "B-2", status: " TIMEOUT ", durationMs: 24000 },
+          { index: 0, id: "A", status: "errored", durationMs: -100 },
+          { index: 2, id: "C", status: "done" },
+        ] },
+      }),
+      durationMs: 90000,
+    };
+    const steps = deriveAgentTaskSteps([dispatch], false, "omp");
+    expect(steps.map(({ label, state, outcome, durationMs }) => [label, state, outcome, durationMs])).toEqual([
+      ["A", "complete", "failed", undefined],
+      ["B-2", "complete", "timeout", 24000],
+      ["C", "complete", undefined, undefined],
+    ]);
+  });
+
+  it("replaces failure details with the next recognized snapshot, including after a resume", () => {
+    const dispatch = tool(1, "task", { tasks: [{ name: "Worker" }] });
+    const update = (seq: number, status: string, durationMs?: number) => tool(seq, "hub", {}, {
+      details: { peers: [{ id: "Worker", status, durationMs }] },
+    });
+    const messages = [dispatch, update(2, "failed", 550), update(3, "unknown")];
+    expect(deriveAgentTaskSteps(messages, false, "omp")[0]).toMatchObject({ outcome: "failed", durationMs: 550 });
+    messages.push(update(4, "running"));
+    const resumed = deriveAgentTaskSteps(messages, false, "omp")[0];
+    expect(resumed.state).toBe("active");
+    expect(resumed.outcome).toBeUndefined();
+    expect(resumed.durationMs).toBeUndefined();
+    messages.push(update(5, "completed", 750));
+    const done = deriveAgentTaskSteps(messages, false, "omp")[0];
+    expect(done.state).toBe("complete");
+    expect(done.outcome).toBeUndefined();
+    expect(done.durationMs).toBe(750);
+  });
+
+  it("keeps outcomes on their own generation when an agent name is reused", () => {
+    const dispatch = (seq: number) => tool(seq, "task", { tasks: [{ name: "Worker" }] });
+    const update = (seq: number, status: string, durationMs: number) => tool(seq, "hub", {}, {
+      details: { jobs: [{ id: "Worker", status, durationMs }] },
+    });
+    const messages = [dispatch(1), update(2, "killed", 950), dispatch(3)];
+    const runs = () => deriveAgentTaskSteps(messages, true, "omp")
+      .map(({ key, state, outcome, durationMs }) => [key, state, outcome, durationMs]);
+    expect(runs()).toEqual([
+      ["1:Worker", "complete", "stopped", 950],
+      ["3:Worker", "active", undefined, undefined],
+    ]);
+    messages.push(update(4, "error", 220));
+    expect(runs()).toEqual([
+      ["1:Worker", "complete", "stopped", 950],
+      ["3:Worker", "complete", "failed", 220],
+    ]);
+  });
 
   it("accepts an unindexed singleton dispatch progress id", () => {
     const dispatch = tool(2, "task", { tasks: [{ name: "Worker" }] }, {
@@ -483,6 +549,7 @@ describe("subagent counting", () => {
     ]);
     expect(deriveAgentTaskSteps([dispatch, progress, delivery], false, "omp")).toEqual([{
       key: "2:Worker-2",
+      agentId: "Worker-2",
       label: "Worker-2",
       state: "complete",
       subagentType: "reviewer",

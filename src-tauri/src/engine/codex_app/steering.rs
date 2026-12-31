@@ -86,6 +86,7 @@ pub(super) fn open<'a>(
     killed: &Arc<AtomicBool>,
 ) -> Option<Lease<'a>> {
     if !core.sink.is_chat()
+        || req.wsl
         || req.native_compact
         || req.no_tools
         || req.allowed_tools.is_some()
@@ -153,11 +154,17 @@ struct PendingReply<'a> {
     registry: &'a ProcessRegistry,
     run: &'a str,
     id: &'a str,
+    frame_complete: bool,
 }
 
 impl Drop for PendingReply<'_> {
     fn drop(&mut self) {
-        self.registry.remove_pending_rpc_reply(self.run, self.id);
+        if self.frame_complete {
+            self.registry.remove_pending_rpc_reply(self.run, self.id);
+        } else {
+            // A partial JSON line retires this writer and all of its pending replies.
+            self.registry.settle_pending_rpc_replies(self.run);
+        }
     }
 }
 
@@ -167,6 +174,13 @@ pub(in crate::engine) async fn send(registry: &ProcessRegistry, request: Request
     let Some(target) = turns.get(run) else {
         return Outcome::Unavailable;
     };
+    // Enter the FIFO writer before assigning an ID or encoding a large prompt.
+    let Ok(mut guard) = timeout(REPLY_TIMEOUT, target.stdin.lock()).await else {
+        return Outcome::Unavailable;
+    };
+    if guard.is_none() {
+        return Outcome::Unavailable;
+    }
     let id = format!("{PREFIX}{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let message = match frame(&target, &request, &id) {
         Ok(message) => message,
@@ -174,13 +188,6 @@ pub(in crate::engine) async fn send(registry: &ProcessRegistry, request: Request
     };
     let Ok(bytes) = encode_ndjson(&message) else {
         return Outcome::Rejected;
-    };
-    let Ok(mut guard) = timeout(REPLY_TIMEOUT, target.stdin.lock()).await else {
-        return Outcome::Unavailable;
-    };
-    // Recheck after waiting behind an approval, an interrupt, or another write.
-    let Some(stdin) = guard.as_mut() else {
-        return Outcome::Unavailable;
     };
     if target.killed.load(Ordering::SeqCst)
         || !turns
@@ -192,20 +199,28 @@ pub(in crate::engine) async fn send(registry: &ProcessRegistry, request: Request
     let Ok(reply) = registry.register_pending_rpc_reply(run, &id) else {
         return Outcome::Unavailable;
     };
-    let _pending = PendingReply {
+    let mut pending = PendingReply {
         registry,
         run,
         id: &id,
+        frame_complete: false,
+    };
+    // Keep the pipe out of circulation until the newline has been flushed.
+    // Dropping this future during write_all must close the pipe, too.
+    let Some(mut stdin) = guard.take() else {
+        return Outcome::Unavailable;
     };
     let write = timeout(REPLY_TIMEOUT, async {
         stdin.write_all(&bytes).await?;
         stdin.flush().await
     })
     .await;
-    drop(guard);
     if !matches!(write, Ok(Ok(()))) {
         return Outcome::Uncertain;
     }
+    pending.frame_complete = true;
+    *guard = Some(stdin);
+    drop(guard);
     match timeout(REPLY_TIMEOUT, reply).await {
         Ok(Ok(Ok(value))) if value["turnId"].as_str() == Some(target.turn_id.as_str()) => {
             Outcome::Accepted

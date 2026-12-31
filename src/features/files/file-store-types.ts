@@ -40,6 +40,12 @@ export type ExternalEditorLaunch =
   | { status: "opened" }
   | { status: "error"; error: string };
 
+export type FileSide = "left" | "right";
+export interface FileSplit {
+  side: FileSide;
+  focus: "chat" | "editor";
+}
+
 export interface FilesStore {
   /** Folder the tree is rooted at; "" = unset. Persisted to localStorage. */
   root: string;
@@ -60,8 +66,9 @@ export interface FilesStore {
   openFiles: string[];
   /** Per-tab load state keyed by absolute path. */
   fileStates: Record<string, OpenFileState>;
-  /** File tab shown in the center area; null = a chat tab is active. */
+  /** The visible file is independent of which side owns the tab shortcuts. */
   activeFilePath: string | null;
+  fileSplit: FileSplit | null;
   lineLocation: (FileLineRange & { path: string }) | null;
   /** Paths with unsaved editor drafts (reported by EditorPane). */
   dirtyPaths: Record<string, true>;
@@ -91,16 +98,18 @@ export interface FilesStore {
   loadGitStatus: (levels: Record<string, DirEntry[]>) => Promise<void>;
   selectPath: (path: string | null, isDir?: boolean) => void;
   /** Open a file as a center tab (or focus its existing tab). */
-  openFile: (path: string, range?: FileLineRange) => Promise<void>;
+  openFile: (path: string, range?: FileLineRange, side?: FileSide) => Promise<void>;
   /** Open the CLI's complete native transcript in the existing editor. */
   openSessionFile: (session: SessionMeta) => Promise<void>;
   /** Ask the host's default text editor to open a stopped, local transcript. */
   openSessionFileExternally: (path: string) => Promise<void>;
   saveFile: (path: string, content: string) => Promise<string>;
   /** Switch the center area to an already-open file tab. */
-  activateFile: (path: string) => void;
-  /** Return the center area to the chat (a chat tab was selected). */
-  clearActiveFile: () => void;
+  activateFile: (path: string, placement?: FileSide | "solo") => void;
+  focusFileSplit: (focus: FileSplit["focus"]) => void;
+  swapFileSplit: () => void;
+  /** Chat navigation can leave the file beside it. Other surfaces take the full center. */
+  clearActiveFile: (mode?: "keepSplit") => void;
   /** Re-read a file from disk, resetting its editor draft. */
   reloadFile: (path: string, encoding?: "utf-8" | "gbk") => Promise<void>;
   closeFile: (path: string) => void;

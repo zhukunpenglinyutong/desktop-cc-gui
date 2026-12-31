@@ -1,3 +1,4 @@
+import { resolveAttachmentKey } from "./attachments";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
@@ -28,6 +29,7 @@ export interface PreferenceDeps {
 type SelectionActions = Pick<ChatStore, "setEffort" | "setModel" | "setProvider" | "pinModels">;
 
 function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): SelectionActions {
+  const pendingProviders = new Map<string, number>();
   return {
     setEffort: async (engine, effort, active = get().active ?? undefined) => {
       if (effort === "persistent" && (engine !== "codex" || active?.engine !== engine)) return;
@@ -49,6 +51,10 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
           patchSession(set, key, { activeEffort: effort, nextEffort: undefined });
         }
         if (active.sessionId) {
+          if (model && engine === "codex") {
+            patchSession(set, key, { requestedModel: model });
+            void ipc.rememberSessionModel(engine, active.sessionId, model).catch(() => {});
+          }
           void ipc.rememberSessionEffort(engine, active.sessionId, effort).catch(() => {});
         }
         return;
@@ -60,10 +66,10 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
       }));
     },
     setModel: async (engine, model, active = get().active ?? undefined, supportsPersistent) => {
-      if (active?.sessionId && engine !== active.engine) {
+      if (active && engine !== active.engine) {
         const sourceKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
         set({ nextChatModel: model ? { sourceKey, workspacePath: active.workspacePath, engine, model, supportsPersistent } : undefined });
-        return;
+        if (active.sessionId) return;
       }
       // Model choice is a property of the CONVERSATION: picking one inside a
       // session must not rewrite the engine-wide default, or a second session
@@ -100,10 +106,26 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
           });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
+          const requested = nextCatalogRevision();
+          const since = get().composerAttachmentMoves?.seq ?? 0;
+          const draft = active?.engine === engine && !active.sessionId
+            ? sessionKey(engine, null, active.workspacePath) : null;
+          pendingProviders.set(engine, requested);
           await ipc.setCurrentProvider(engine, providerId);
+          if (pendingProviders.get(engine) !== requested) return;
           set({ providers: { ...get().providers, [engine]: providerId } });
-          if (get().active === active && active?.engine === engine) {
-            stampActiveTab({ provider: providerId || undefined });
+          const owner = draft && resolveAttachmentKey(get().composerAttachmentMoves, draft, since);
+          if (active && owner && owner === draft) {
+            stampActiveTab({ provider: providerId || undefined }, active);
+          } else if (owner?.startsWith(engine + "/") && !get().archivedSessionKeys[owner] &&
+              (get().bySession[owner]?.providerChoice?.requested ?? 0) < requested) {
+            const id = owner.slice(engine.length + 1);
+            await ipc.rememberSessionProvider(engine, id, providerId);
+            if (pendingProviders.get(engine) !== requested || !get().bySession[owner] || get().archivedSessionKeys[owner] ||
+                (get().bySession[owner]?.providerChoice?.requested ?? 0) > requested) return;
+            patchSession(set, owner, {
+              activeProvider: providerId, providerChoice: { requested, committed: nextCatalogRevision() },
+            });
           }
           notifyCliConfigChanged();
         }

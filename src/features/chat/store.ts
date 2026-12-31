@@ -1,3 +1,4 @@
+import { historyRoute, sessionForHistoryKey } from "./store/session-utils";
 import { create } from "zustand";
 import { ipc, type SessionMeta, type SessionPage } from "@/lib/ipc";
 import { botById } from "@/features/bots/bot-store";
@@ -46,10 +47,7 @@ function loadHistoryPage(
   forceReload?: boolean,
 ): Promise<SessionPage> {
   // The usage refresh of a closed tab only has the engine/session key.
-  const { sessions, hiddenRemoteSessions } = useChatStore.getState();
-  const matches = (s: SessionMeta) => s.engine === engine && s.sessionId === sessionId &&
-    (!workspacePath || s.workspacePath === workspacePath);
-  const source = meta ?? sessions.find(matches) ?? hiddenRemoteSessions.find(matches);
+  const source = meta ?? historyRoute(useChatStore.getState(), engine, sessionId, workspacePath);
   if (source?.remote) {
     const { remotePath } = source;
     // Summary-only sources support resume but have no transcript to load.
@@ -75,11 +73,7 @@ function createMemoryReviewCallbacks(get: StoreGet) {
     const tab = s.openTabs.find(
       (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
     );
-    const meta = tab
-      ? undefined
-      : s.sessions.find(
-          (m) => sessionKey(m.engine, m.sessionId, m.workspacePath) === key,
-        );
+    const meta = tab ? undefined : sessionForHistoryKey(s, key);
     const engine = tab?.engine ?? meta?.engine;
     const sessionId = tab?.sessionId ?? meta?.sessionId;
     const workspacePath = tab?.workspacePath ?? meta?.workspacePath;
@@ -186,6 +180,8 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     createMessagingActions({
       set,
       queuePermissions,
+      hasPendingInput: session => !!session.pendingSteers?.length,
+      reservedInputs: session => session.streaming ? session.codexSteer?.waiting : undefined,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),

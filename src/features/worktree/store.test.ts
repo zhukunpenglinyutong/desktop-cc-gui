@@ -123,10 +123,13 @@ describe("worktree store", () => {
     useWorktreeStore.getState().applyProgress(progress(id, "done"));
 
     expect(useWorktreeStore.getState().pending).toHaveLength(0);
-    // Surfaces clear inside startNewChat, only once the chat really opens.
+    // Clear other surfaces only when the new chat opens, keeping the file split.
     await vi.waitFor(() =>
-      expect(startNewChatMock).toHaveBeenCalledWith(ARGS.worktreePath, undefined, dismissCenterSurfacesMock),
+      expect(startNewChatMock).toHaveBeenCalledWith(ARGS.worktreePath, undefined, expect.any(Function)),
     );
+    expect(dismissCenterSurfacesMock).not.toHaveBeenCalled();
+    startNewChatMock.mock.calls[0][2]();
+    expect(dismissCenterSurfacesMock).toHaveBeenCalledExactlyOnceWith("keepSplit");
     expect(refreshWorkspacesMock).toHaveBeenCalled();
   });
 

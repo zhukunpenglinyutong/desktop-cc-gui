@@ -18,9 +18,21 @@ pub(super) fn try_collect_session(
     extract: &LineExtractor<'_>,
     accepted_internal_frames: &HashSet<String>,
 ) -> std::io::Result<ParsedSession> {
+    collect_rows(|emit| {
+        walk_lines(reader, extract, accepted_internal_frames, |_, row| {
+            emit(row)
+        })
+    })
+}
+
+/// Both the tolerant timeline reader and strict export must resolve Codex tool
+/// receipts against exactly the same calls before folding messages.
+pub(super) fn collect_rows<E>(
+    walk: impl FnOnce(&mut dyn FnMut(LineRow)) -> Result<(), E>,
+) -> Result<ParsedSession, E> {
     let mut rows = Vec::new();
     let mut calls = HashMap::new();
-    walk_lines(reader, extract, accepted_internal_frames, |_, mut row| {
+    walk(&mut |mut row| {
         // Native Codex receipts never use the legacy nearest-unresolved fallback.
         // Resolve after reading so an early receipt and duplicate IDs are safe.
         if let (Some(kind), Some(id)) = (row.codex_tool, &row.tool_call_id) {
@@ -136,6 +148,7 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    let mut last_user_scope = 0;
     let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
@@ -165,7 +178,8 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         {
             continue;
         }
-        if row.role == "user" {
+        if row.role == "user" && (row.request_scope == 0 || row.request_scope != last_user_scope) {
+            last_user_scope = row.request_scope;
             last_user_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         }
         let duration_ms = row

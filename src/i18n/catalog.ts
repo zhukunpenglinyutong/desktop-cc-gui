@@ -34,9 +34,9 @@ export function messages(text: Localize) {
       title: text("性能诊断", "Performance diagnostics", "성능 진단"),
       open: text("查看性能诊断", "View performance diagnostics", "성능 진단 보기"),
       description: text(
-        "默认自动记录最近五分钟的性能指标。卡顿恢复后复制简短摘要反馈，需要深入排查时导出完整 JSON 文件。",
-        "The last five minutes of performance metrics are recorded by default. Copy a short summary after a slowdown, or export the complete JSON file for deeper investigation.",
-        "기본적으로 최근 5분간의 성능 지표를 기록합니다. 속도가 느려지면 간단한 요약을 복사하거나 전체 JSON 파일을 내보내 자세히 조사할 수 있습니다.",
+        "排查卡顿时，请先开启自动性能诊断，再复现问题。应用恢复后，可复制最近 5 分钟的诊断摘要，或导出完整 JSON 文件。",
+        "Turn on automatic performance diagnostics before reproducing a slowdown. Once the app recovers, copy a summary of the last 5 minutes or export the full JSON file.",
+        "속도 저하 문제를 재현하기 전에 자동 성능 진단을 켜세요. 앱이 정상으로 돌아오면 최근 5분간의 진단 요약을 복사하거나 전체 JSON 파일을 내보낼 수 있습니다.",
       ),
       privacy: text(
         "仅本地记录数值和进程角色，不记录对话、代码、文件路径、命令参数或凭据，不会自动上传。",
@@ -70,14 +70,14 @@ export function messages(text: Localize) {
       ),
       enabled: text("自动性能诊断", "Automatic performance diagnostics", "자동 성능 진단"),
       toggleHint: text(
-        "默认开启，开关设置会保存。关闭会停止前端和原生采样并清空记录；需要保留证据时请先导出。",
-        "Enabled by default; your preference is saved. Turning off stops renderer and native sampling and clears history. Export first if you need to preserve evidence.",
-        "기본적으로 켜져 있으며 선택한 설정이 저장됩니다. 끄면 렌더러와 네이티브 샘플 수집이 중단되고 기록이 삭제됩니다. 증거를 보존하려면 먼저 내보내세요.",
+        "默认关闭，重启后会保留你的选择。关闭会停止前端和原生采样并清空记录。如需保留记录，请先导出。",
+        "Off by default. Your choice is saved across restarts. Turning diagnostics off stops renderer and native sampling and clears the history. Export any records you need first.",
+        "기본값은 꺼짐이며 앱을 다시 시작해도 설정이 유지됩니다. 끄면 렌더러와 네이티브 샘플 수집이 중단되고 기록이 삭제됩니다. 필요한 기록은 먼저 내보내세요.",
       ),
       disabled: text(
-        "性能诊断已关闭，历史记录已清空。重新开启后开始收集新记录。",
-        "Diagnostics are off and history is cleared. Turning on starts a new recording window.",
-        "진단이 꺼져 있고 기록이 삭제되었습니다. 켜면 새 기록이 시작됩니다.",
+        "性能诊断已关闭，开启后开始记录。",
+        "Diagnostics are off. Recording starts when you turn them on.",
+        "성능 진단이 꺼져 있습니다. 켜면 기록이 시작됩니다.",
       ),
       saveFailed: text(
         "设置保存失败，开关仍保持原状态，请重试。",
@@ -141,6 +141,8 @@ export function messages(text: Localize) {
       error: text("错误", "Error", "오류"),
       refresh: text("刷新", "Refresh", "새로고침"),
       copied: text("已复制", "Copied", "복사됨"),
+      showMainWindow: text("显示主窗口", "Show main window", "기본 창 표시"),
+      quitApp: text("退出 CC GUI", "Quit CC GUI", "CC GUI 종료"),
       confirmCloseApp: text(
         "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。",
         "Quit CC GUI? All running sessions and terminals will be terminated.",
@@ -182,10 +184,31 @@ export function messages(text: Localize) {
         "Discard all changes to {{count}} files? This cannot be undone.",
         "파일 {{count}}개의 변경 사항을 모두 버릴까요? 되돌릴 수 없습니다.",
       ),
+      statusTimeout: text("读取 Git 状态超时，请重试。", "Git status timed out. Try again.", "Git 상태 조회 시간이 초과되었습니다. 다시 시도하세요."),
+      commitChanged: text(
+        "分支或待提交文件已变化，未提交。请核对后重试。",
+        "The branch or files changed. Nothing was committed. Review your selection and try again.",
+        "브랜치 또는 커밋할 파일이 변경되어 커밋하지 않았습니다. 선택 항목을 확인하고 다시 시도하세요.",
+      ),
+      writeBusy: text(
+        "仓库正在执行其他 Git 操作，请稍后重试。",
+        "Another Git operation is in progress. Try again shortly.",
+        "다른 Git 작업이 진행 중입니다. 잠시 후 다시 시도하세요.",
+      ),
+      discardUnsafe: text(
+        "文件已变化或无法安全撤销。请刷新后核对。",
+        "The file changed or cannot be safely discarded. Refresh and check the changes.",
+        "파일이 변경되었거나 안전하게 되돌릴 수 없습니다. 새로 고친 후 확인하세요.",
+      ),
+      commitIndexFailed: text(
+        "提交已创建，但暂存区更新失败。请核对 Git 状态，勿重复提交。{{message}}",
+        "The commit was created, but the index update failed. Check Git status before committing again. {{message}}",
+        "커밋은 생성되었지만 인덱스 업데이트에 실패했습니다. 다시 커밋하기 전에 Git 상태를 확인하세요. {{message}}",
+      ),
       commitUnstageConfirm: text(
-        "提交所选变更前，需要先将 {{count}} 个已暂存但未勾选的文件移出暂存区（改动本身不会丢失）。继续提交吗？",
-        "Committing the selected files will first unstage {{count}} staged file(s) that are not selected (their changes stay in the worktree). Continue?",
-        "선택한 파일을 커밋하려면 먼저 선택하지 않은 스테이징된 파일 {{count}}개의 스테이징을 해제합니다 (변경 사항은 워크트리에 유지됩니다). 계속할까요?",
+        "提交所选变更会取消暂存 {{count}} 个未勾选的文件，工作区文件保持原样。继续提交吗？",
+        "Committing your selection will unstage {{count}} unselected file(s) without changing the working tree. Continue?",
+        "선택 항목을 커밋하면 선택하지 않은 파일 {{count}}개의 스테이징이 해제됩니다. 작업 폴더의 파일은 변경되지 않습니다. 계속할까요?",
       ),
       stageAll: text("全部暂存", "Stage all", "모두 스테이징"),
       unstageAll: text("全部取消暂存", "Unstage all", "모두 스테이징 해제"),
@@ -353,6 +376,16 @@ export function messages(text: Localize) {
       ),
       toggleSidebar: text("切换侧边栏", "Toggle Sidebar", "사이드바 표시/숨기기"),
       toggleSidebarKeywords: text("sidebar,sessions,cebian,侧边栏", "sidebar,sessions,cebian,侧边栏", "사이드바,세션,cebian,侧边栏"),
+      exportSessionMarkdown: text(
+        "导出当前会话为 Markdown",
+        "Export Current Session as Markdown",
+        "현재 세션을 Markdown으로 내보내기",
+      ),
+      exportSessionMarkdownKeywords: text(
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "export,markdown,md,share,daochu,导出,会话,分享",
+        "내보내기,마크다운,markdown,md,export,share,daochu,导出",
+      ),
       openShortcutsGuide: text("快捷键指南", "Keyboard Shortcuts", "키보드 단축키"),
       openShortcutsGuideKeywords: text(
         "shortcuts,keyboard,hotkeys,kuaijiejian,快捷键,键盘",

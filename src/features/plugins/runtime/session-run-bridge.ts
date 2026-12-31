@@ -144,7 +144,7 @@ export async function startPluginChatRun(
   let handle: PluginChatRunHandle | null = null;
   try {
     if (sessionId) {
-      dismissCenterSurfaces();
+      dismissCenterSurfaces("keepSplit");
       await store.selectSession(engine, sessionId, workspacePath);
       const current = chat.useChatStore.getState();
       if (current.streamingByKey[resumeKey!] || current.bySession[resumeKey!]?.loading) {

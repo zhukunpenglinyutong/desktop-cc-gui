@@ -1,5 +1,9 @@
 import { useTranslation } from "react-i18next";
 import Eye from "lucide-react/dist/esm/icons/eye";
+import Columns2 from "lucide-react/dist/esm/icons/columns-2";
+import Maximize2 from "lucide-react/dist/esm/icons/maximize-2";
+import TextQuote from "lucide-react/dist/esm/icons/text-quote";
+import X from "lucide-react/dist/esm/icons/x";
 import PencilLine from "lucide-react/dist/esm/icons/pencil-line";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Save from "lucide-react/dist/esm/icons/save";
@@ -8,8 +12,41 @@ import { Select, SelectItem } from "@/components/base/select/select";
 import WrapText from "lucide-react/dist/esm/icons/wrap-text";
 import { ActionFeedbackIcon, type ActionFeedback } from "@/components/base/action-feedback";
 import { Button } from "@/components/base/buttons/button";
-import type { EditorViewMode } from "./editor-view-mode";
+import { PANEL_TOGGLE_CLASSES } from "@/features/chat/panel-toggle-classes";
 import { cx } from "@/utils/cx";
+import type { EditorViewMode } from "./editor-view-mode";
+import { useFilesStore } from "./store";
+
+/** Use the visible tab's store key, not an editor's display path (transcripts
+ * can share that path). Hiding the pane never closes its file or draft. */
+export function FilePaneControls() {
+  const { t } = useTranslation();
+  const split = useFilesStore((s) => !!s.fileSplit);
+  const label = t(split ? "files.fileOnly" : "files.openSplitRight");
+  return (
+    <div className="flex shrink-0 items-center gap-0.5">
+      <button
+        type="button" className={PANEL_TOGGLE_CLASSES}
+        title={label} aria-label={label}
+        onClick={() => {
+          const { activeFilePath, activateFile } = useFilesStore.getState();
+          if (activeFilePath) activateFile(activeFilePath, split ? "solo" : "right");
+        }}
+      >
+        {split ? <Maximize2 className="size-4" aria-hidden /> : <Columns2 className="size-4" aria-hidden />}
+      </button>
+      {split && (
+        <button
+          type="button" className={PANEL_TOGGLE_CLASSES}
+          title={t("files.closeSplit")} aria-label={t("files.closeSplit")}
+          onClick={() => useFilesStore.getState().clearActiveFile()}
+        >
+          <X className="size-4" aria-hidden />
+        </button>
+      )}
+    </div>
+  );
+}
 
 interface HeaderProps {
   path: string;
@@ -175,8 +212,8 @@ export function FileEditorHeader(props: HeaderProps) {
   const { t } = useTranslation();
 
   return (
-    <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border-button-default px-3">
-      <span className="truncate text-body-medium text-text-primary" title={path}>
+    <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1.5 border-b border-border-button-default px-2 py-1">
+      <span className="min-w-0 flex-1 basis-16 truncate text-body-medium text-text-primary" title={path}>
         {name}
       </span>
       {decodeError && (
@@ -194,36 +231,49 @@ export function FileEditorHeader(props: HeaderProps) {
           {t("files.fileTruncated")}
         </span>
       )}
-      <div className="flex-1" />
-      <EncodingSelect {...props} />
-      {onQuoteSelection && (
-        <button
-          type="button"
-          onClick={quoteBlockedReason ? undefined : onQuoteSelection}
-          aria-disabled={quoteBlockedReason ? true : undefined}
-          title={quoteBlockedReason}
-          className="shrink-0 rounded-lg border border-border-button-default px-2 py-0.5 text-caption-1-regular text-text-secondary hover:text-text-primary aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-text-secondary"
-        >
-          {t("files.quoteSelection")}
-        </button>
-      )}
-      {isHtml && viewMode === "preview" && <ReloadPreviewButton {...props} />}
-      {isMarkdown && viewMode === "preview" && <PreviewSearchButton {...props} />}
-      {canPreview && <ViewModeToggle {...props} />}
-      {viewMode === "edit" && (
-        <Button
-          variant="secondary"
-          size="xs"
-          iconOnly
-          leadingIcon={WrapText}
-          aria-label={t("files.wordWrap")}
-          title={t("files.wordWrap")}
-          aria-pressed={wordWrap}
-          className={wordWrap ? "bg-background-tertiary-default text-text-primary" : "text-text-tertiary"}
-          onClick={onToggleWordWrap}
-        />
-      )}
-      {!readOnly && <SaveButton {...props} />}
+      <div
+        className={cx(
+          "flex max-w-full flex-wrap items-center gap-1.5",
+          canPreview
+            ? "@max-[620px]/editor:order-last @max-[620px]/editor:w-full"
+            : "@max-[420px]/editor:order-last @max-[420px]/editor:w-full",
+        )}
+      >
+        <EncodingSelect {...props} />
+        {onQuoteSelection && (
+          <button
+            type="button"
+            aria-label={t("files.quoteSelection")}
+            onClick={quoteBlockedReason ? undefined : onQuoteSelection}
+            aria-disabled={quoteBlockedReason ? true : undefined}
+            title={quoteBlockedReason}
+            className="flex h-6 shrink-0 items-center gap-1 rounded-lg border border-border-button-default px-1.5 text-caption-1-regular text-text-secondary hover:text-text-primary aria-disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:hover:text-text-secondary"
+          >
+            <span title={quoteBlockedReason ?? t("files.quoteSelection")}>
+              <TextQuote className="size-3.5" aria-hidden />
+            </span>
+            <span className="hidden @[490px]/editor:block">{t("files.quoteSelection")}</span>
+          </button>
+        )}
+        {isHtml && viewMode === "preview" && <ReloadPreviewButton {...props} />}
+        {isMarkdown && viewMode === "preview" && <PreviewSearchButton {...props} />}
+        {canPreview && <ViewModeToggle {...props} />}
+        {viewMode === "edit" && (
+          <Button
+            variant="secondary"
+            size="xs"
+            iconOnly
+            leadingIcon={WrapText}
+            aria-label={t("files.wordWrap")}
+            title={t("files.wordWrap")}
+            aria-pressed={wordWrap}
+            className={wordWrap ? "bg-background-tertiary-default text-text-primary" : "text-text-tertiary"}
+            onClick={onToggleWordWrap}
+          />
+        )}
+        {!readOnly && <SaveButton {...props} />}
+      </div>
+      <FilePaneControls />
     </div>
   );
 }

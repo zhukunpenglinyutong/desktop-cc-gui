@@ -199,6 +199,15 @@ fn force_reload_opencode_part_change_replaces_metadata_stat_cache() {
         ),
         "before"
     );
+    let exported = load_all_session_messages_blocking(
+        &db,
+        "opencode",
+        "ses_edit",
+        "/ws",
+        &file.to_string_lossy(),
+    )
+    .unwrap();
+    assert_eq!(exported[0].text, "after!");
     assert_eq!(
         assistant_text(
             &load_session_page_blocking(&db, "opencode", "ses_edit", None, None, true,).unwrap()
@@ -250,6 +259,15 @@ fn force_reload_opencode_wal_preserves_other_session_cache() {
         ),
         "before"
     );
+    let exported = load_all_session_messages_blocking(
+        &db,
+        "opencode",
+        "ses_edit",
+        "/ws",
+        &edited.to_string_lossy(),
+    )
+    .unwrap();
+    assert_eq!(exported[0].text, "after!");
     assert_eq!(
         assistant_text(
             &load_session_page_blocking(&db, "opencode", "ses_edit", None, None, true,).unwrap()
@@ -304,6 +322,10 @@ fn force_reload_agy_prompt_change_replaces_conversation_stat_cache() {
             .text,
         "before"
     );
+    let exported =
+        load_all_session_messages_blocking(&db, "agy", "conv_edit", "/ws", &file.to_string_lossy())
+            .unwrap();
+    assert_eq!(exported[0].text, "after!");
     let refreshed = load_session_page_blocking(&db, "agy", "conv_edit", None, None, true).unwrap();
     assert_eq!(refreshed.messages[0].text, "after!");
     assert_eq!(refreshed.messages[0].role, "user");

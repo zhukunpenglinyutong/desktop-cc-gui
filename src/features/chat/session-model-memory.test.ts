@@ -329,6 +329,7 @@ describe("a session's provider and model memory", () => {
     it.each([
       [WS, "manual"], [other, "bypass"],
     ] as const)("isolates the same session id in %s", async (workspacePath, permission) => {
+      useChatStore.setState({ sessions: [history, { ...history, workspacePath: other, filePath: "other.jsonl" }] });
       await store().selectSession("codex", SID, WS);
       store().setPermission("manual");
       store().closeTab("codex", SID, WS);
@@ -479,12 +480,23 @@ describe("a session's provider and model memory", () => {
     });
 
     it.each([WS, other])("removes both tabs on deletion and reopens the reused id in %s with auto", async path => {
+      useChatStore.setState({ sessions: [history, { ...history, workspacePath: other, filePath: "other.jsonl" }] });
       await store().selectSession("codex", SID, WS);
       store().setPermission("manual");
+      const first = store().active!;
+      await store().selectSession("codex", SID, other);
+      expect(store().active).toEqual(first);
+      store().closeTab("codex", SID, WS);
       await store().selectSession("codex", SID, other);
       store().setPermission("bypass");
+      // A saved layout can still contain both workspaces for this native ID.
+      useChatStore.setState({ openTabs: [first, store().active!] });
       expect(store().openTabs.map(tab => tab.workspacePath)).toEqual([WS, other]);
 
+      await store().deleteSession("codex", SID);
+      expect(ipc.deleteSession).not.toHaveBeenCalled();
+      expect(store().actionError).toBe(i18n.t("chat.sessionDeleteTargetChanged"));
+      useChatStore.setState({ sessions: [history] });
       await store().deleteSession("codex", SID);
       expect(ipc.deleteSession).toHaveBeenCalledExactlyOnceWith("codex", SID);
       expect.soft(store().openTabs).toHaveLength(0);
@@ -694,8 +706,8 @@ describe("a session's provider and model memory", () => {
         expect(ipc.steerCodexTurn).not.toHaveBeenCalled();
         handleEngineEvents([live], deps());
         expect(store().bySession[key].queue.map(entry => entry.text)).toEqual(["queued last", "queued first"]);
-        expect(vi.mocked(ipc.steerCodexTurn).mock.calls.map(([request]) => request.prompt))
-          .toEqual(["补充 1", "补充 2"]);
+        await vi.waitFor(() => expect(vi.mocked(ipc.steerCodexTurn).mock.calls.map(([request]) => request.prompt))
+          .toEqual(["补充 1", "补充 2"]));
         expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
       });
 
@@ -801,7 +813,7 @@ describe("a session's provider and model memory", () => {
         expect(steer("details", ["picture.png"])).toBe(true);
         expect(steer("", ["second.png"])).toBe(true);
         expect(steer("  ")).toBe(false);
-        expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => expect(ipc.steerCodexTurn).toHaveBeenCalledTimes(2));
         expect(ipc.steerCodexTurn).toHaveBeenNthCalledWith(1, {
           runId: live.runId, sessionId: SID, turnId: "turn-1", permission: "manual",
           workspacePath: WS, prompt: "details", imagePaths: ["picture.png"],
@@ -1153,12 +1165,13 @@ describe("a session's provider and model memory", () => {
       expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
     });
 
-    it.each(["auto", "plan"] as const)("does not promote a visible %s selection to full access on send", async mode => {
-      store().setPermission(mode);
-      localStorage.setItem(permissionKey, "bypass");
-      await store().send("first", []);
-      expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ permission: mode }));
-    });
+    it.each([["auto", "bypass"], ["plan", "bypass"], ["plan", "auto"]] as const)(
+      "keeps the visible %s selection until the %s notification arrives", async (mode, saved) => {
+        store().setPermission(mode);
+        localStorage.setItem(permissionKey, saved);
+        await store().send("first", []);
+        expect(ipc.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ permission: mode }));
+      });
 
     it("sends with manual permission before the other window's storage event arrives", async () => {
       store().setPermission("bypass");

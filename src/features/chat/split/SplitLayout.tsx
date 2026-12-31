@@ -17,13 +17,11 @@ import { PANEL_TOGGLE_CLASSES } from "../panel-toggle-classes";
 import { McpCommandPanel } from "@/features/mcp/McpCommandPanel";
 import { composerBridgeRef, registerPaneComposerRef } from "./composer-bridge";
 import { useDragSource, useOptionalSplitDrag } from "./drag";
+import { SplitDivider } from "./SplitDivider";
 import { installSplitSync, useSplitStore } from "./store";
 import {
   layoutGeometry,
-  MAX_RATIO,
-  MIN_RATIO,
   SOLO_PANE_ID,
-  type DividerRect,
   type PaneNode,
   type Rect,
 } from "./tree";
@@ -36,11 +34,6 @@ import {
  * - 格子标题栏可拖动重排（拖到别的格子边上=整格搬家，拖到中心=两边互换）。
  */
 
-/** 拖动分隔条时两侧各自保留的最小像素（小于它就把比例夹回去）。 */
-const MIN_PANE_PX = 220;
-const MIN_PANE_PX_COLUMN = 140;
-const KEYBOARD_RATIO_STEP = 0.02;
-
 function rectStyle(rect: Rect) {
   return {
     left: `${rect.x * 100}%`,
@@ -48,19 +41,6 @@ function rectStyle(rect: Rect) {
     width: `${rect.w * 100}%`,
     height: `${rect.h * 100}%`,
   };
-}
-
-function ratioBounds(sizePx: number, minPanePx: number): [number, number] {
-  if (!(sizePx > 0)) return [MIN_RATIO, MAX_RATIO];
-  const min = minPanePx / sizePx;
-  // 分支本身比两倍最小格子还小：退回全局比例下限，别再互相挤压。
-  if (min * 2 >= 1) return [MIN_RATIO, MAX_RATIO];
-  return [Math.max(MIN_RATIO, min), Math.min(MAX_RATIO, 1 - min)];
-}
-
-function clampTo(ratio: number, [lo, hi]: [number, number]): number {
-  if (!Number.isFinite(ratio)) return (lo + hi) / 2;
-  return Math.min(hi, Math.max(lo, ratio));
 }
 
 export function SplitLayout({
@@ -77,6 +57,7 @@ export function SplitLayout({
   // 分屏布局与聊天 store 的同步订阅（幂等，卸载不解除：布局活在 store 里）。
   useEffect(() => installSplitSync(), []);
   const root = useSplitStore((s) => s.root);
+  const setRatio = useSplitStore((s) => s.setRatio);
   const focusedPaneId = useSplitStore((s) => s.focusedPaneId);
   const resizing = useOptionalSplitDrag()?.resizing ?? false;
   // 单栏模式的输入框句柄：登记到 SOLO_PANE_ID 上，供全局 ref 桥解析。
@@ -115,7 +96,11 @@ export function SplitLayout({
           />
         ))}
         {geometry.dividers.map((divider) => (
-          <SplitDivider key={divider.branchId} divider={divider} />
+          <SplitDivider
+            key={divider.branchId}
+            divider={divider}
+            onResize={(value) => setRatio(divider.branchId, value)}
+          />
         ))}
       </div>
     );
@@ -144,7 +129,7 @@ function PaneHeader({ pane, focused }: { pane: PaneNode; focused: boolean }) {
     if (!session) return "";
     if (!session.sessionId) return t("chat.newChat");
     const meta = sessions.find(
-      (item) => item.engine === session.engine && item.sessionId === session.sessionId,
+      (item) => item.engine === session.engine && item.sessionId === session.sessionId && item.workspacePath === session.workspacePath,
     );
     return meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat");
   }, [session, sessions, t]);
@@ -324,133 +309,5 @@ function EmptyPane({
         {t("chat.emptyPaneNewChat")}
       </button>
     </EmptyState>
-  );
-}
-
-const containerBox = (element: HTMLElement) =>
-  element.parentElement?.getBoundingClientRect() ?? null;
-
-// Body styles belong to one pointer, even when different input devices
-// each report a primary pointer over different dividers.
-let resizingDivider = false;
-
-function useDividerResize(divider: DividerRect) {
-  const stop = useRef<(() => void) | null>(null);
-  useEffect(() => () => stop.current?.(), [divider.branchId]);
-  const setRatio = useSplitStore((s) => s.setRatio);
-  const drag = useOptionalSplitDrag();
-  const isRow = divider.direction === "row";
-
-  const handlePointerDown = useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      if (event.button !== 0 || event.isPrimary === false || resizingDivider) return;
-      const box = containerBox(event.currentTarget);
-      if (!box) return;
-      event.preventDefault();
-      event.stopPropagation();
-      resizingDivider = true;
-      const pointerId = event.pointerId;
-      const { userSelect, cursor } = document.body.style;
-      drag?.setResizing(true);
-      document.body.style.userSelect = "none";
-      document.body.style.cursor = isRow ? "col-resize" : "row-resize";
-      const branch = divider.branchRect;
-      const onMove = (moveEvent: PointerEvent) => {
-        if (moveEvent.pointerId !== pointerId) return;
-        if (divider.direction === "row") {
-          const left = box.left + branch.x * box.width;
-          const size = branch.w * box.width;
-          const bounds = ratioBounds(size, MIN_PANE_PX);
-          setRatio(divider.branchId, clampTo((moveEvent.clientX - left) / size, bounds));
-          return;
-        }
-        const top = box.top + branch.y * box.height;
-        const size = branch.h * box.height;
-        const bounds = ratioBounds(size, MIN_PANE_PX_COLUMN);
-        setRatio(divider.branchId, clampTo((moveEvent.clientY - top) / size, bounds));
-      };
-      const onUp = (endEvent?: PointerEvent) => {
-        if (endEvent && endEvent.pointerId !== pointerId) return;
-        resizingDivider = false;
-        stop.current = null;
-        drag?.setResizing(false);
-        Object.assign(document.body.style, { userSelect, cursor });
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-        window.removeEventListener("blur", cancel);
-      };
-      const cancel = () => onUp();
-      stop.current = cancel;
-      window.addEventListener("blur", cancel);
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [divider, drag, isRow, setRatio],
-  );
-
-  const handleKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLDivElement>) => {
-      const forward = isRow ? "ArrowRight" : "ArrowDown";
-      const backward = isRow ? "ArrowLeft" : "ArrowUp";
-      if (event.key !== forward && event.key !== backward) return;
-      event.preventDefault();
-      const box = containerBox(event.currentTarget);
-      if (!box) return;
-      const size = isRow
-        ? divider.branchRect.w * box.width
-        : divider.branchRect.h * box.height;
-      const bounds = ratioBounds(size, isRow ? MIN_PANE_PX : MIN_PANE_PX_COLUMN);
-      const delta = event.key === forward ? KEYBOARD_RATIO_STEP : -KEYBOARD_RATIO_STEP;
-      setRatio(divider.branchId, clampTo(divider.ratio + delta, bounds));
-    },
-    [divider, isRow, setRatio],
-  );
-
-  return { handlePointerDown, handleKeyDown };
-}
-
-function SplitDivider({ divider }: { divider: DividerRect }) {
-  const { t } = useTranslation();
-  const isRow = divider.direction === "row";
-  const { handlePointerDown, handleKeyDown } = useDividerResize(divider);
-  return (
-    <div
-      role="separator"
-      data-split-divider=""
-      aria-orientation={isRow ? "vertical" : "horizontal"}
-      aria-label={t("chat.resizePane")}
-      aria-valuenow={Math.round(divider.ratio * 100)}
-      tabIndex={0}
-      onPointerDown={handlePointerDown}
-      onKeyDown={handleKeyDown}
-      className={cx(
-        "group/divider absolute z-10 touch-none outline-none",
-        isRow ? "cursor-col-resize -translate-x-1/2" : "cursor-row-resize -translate-y-1/2",
-      )}
-      style={
-        isRow
-          ? {
-              left: `${divider.rect.x * 100}%`,
-              top: `${divider.rect.y * 100}%`,
-              height: `${divider.rect.h * 100}%`,
-              width: 9,
-            }
-          : {
-              left: `${divider.rect.x * 100}%`,
-              top: `${divider.rect.y * 100}%`,
-              width: `${divider.rect.w * 100}%`,
-              height: 9,
-            }
-      }
-    >
-      <span
-        className={cx(
-          "absolute bg-separator-border transition-colors duration-150 group-hover/divider:bg-border-focus-ring group-focus-visible/divider:bg-border-focus-ring",
-          isRow ? "top-0 bottom-0 left-1/2 w-px -translate-x-1/2" : "left-0 right-0 top-1/2 h-px -translate-y-1/2",
-        )}
-      />
-    </div>
   );
 }

@@ -5,6 +5,7 @@ import { ipc, type SessionMeta } from "@/lib/ipc";
 import { registerTurnHooks } from "@/features/plugins/runtime/hooks";
 import { useChatStore } from "./store";
 import { handleEngineEvents, unregisterRunLifecycle, type EngineEventDeps } from "./store/engine-events";
+import { rememberCodexPermission } from "./store/permissions";
 import { sessionKey } from "./store/persistence";
 import { EMPTY_SESSION, hasUnackedSend, runRouting, settledRuns, untrackRun } from "./store/stream";
 
@@ -314,4 +315,63 @@ it.each([false, true])("resolves a saved provider alias only when the suffix is 
       prompt: "检查", effort: "persistent",
     }));
   }
+});
+
+it.each(["A", null])("keeps failed computer use on its original channel %s after a switch", async provider => {
+  get().startNewChat(workspacePath, engine);
+  if (provider) await get().setProvider(engine, provider);
+  get().setPermission("bypass");
+  await get().setEffort(engine, "persistent");
+  const gate = Promise.withResolvers<typeof catalog>();
+  vi.mocked(ipc.listEngineModels).mockReturnValueOnce(gate.promise);
+  const sending = get().send("private A", ["private.png"], { computerUse: true });
+  await vi.waitFor(() => expect(ipc.listEngineModels).toHaveBeenCalled());
+  await get().setProvider(engine, "B");
+  get().setDraft(draftKey, "C");
+  gate.reject(new Error("catalog offline"));
+  await sending;
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
+  get().setDraft(draftKey, "");
+  await get().send("C", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledTimes(1));
+  const sent = vi.mocked(ipc.sendMessage).mock.calls[0][0];
+  expect.soft(sent).toMatchObject({ prompt: "C", providerId: "B", computerUse: false, permission: "bypass",
+    workspacePath, imagePaths: null });
+  finish(sent.runId!);
+  await vi.waitFor(() => expect(get().bySession[key].streaming).toBe(false));
+  expect(ipc.sendMessage).toHaveBeenCalledTimes(1);
+  expect(get().bySession[key].queue).toMatchObject([{
+    text: "private A", images: ["private.png"], computerUse: true, source: { provider }, manualOnly: true,
+  }]);
+});
+
+it("observes a revoke and restore before the storage events are delivered", async () => {
+  await openPersistent();
+  const release = await holdCatalog(() => get().send("private A", [], { computerUse: true }));
+  rememberCodexPermission({ ...tab, permission: "manual" });
+  rememberCodexPermission({ ...tab, permission: "bypass" });
+  await release();
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
+  expect(get().bySession[key].streaming).toBe(false);
+});
+
+it("keeps a later draft separate from revoked computer use during plugin preparation", async () => {
+  await openPersistent();
+  const started = Promise.withResolvers<void>();
+  const wait = Promise.withResolvers<void>();
+  const clear = registerTurnHooks("review", { beforeTurn: async () => { started.resolve(); await wait.promise; } });
+  try {
+    const pending = get().send("private A", ["private.png"], { computerUse: true });
+    await started.promise;
+    get().setDraft(key, "C");
+    get().setPermission("manual");
+    wait.resolve();
+    await pending;
+    expect(ipc.sendMessage).not.toHaveBeenCalled();
+    expect.soft(get().drafts[key]).toBe("C");
+    expect(get().bySession[key].queue).toMatchObject([{
+      text: "private A", images: ["private.png"], computerUse: true, manualOnly: true,
+    }]);
+    expect(get().bySession[key].messages).toEqual([]);
+  } finally { wait.resolve(); clear(); }
 });

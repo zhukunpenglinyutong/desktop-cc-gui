@@ -16,12 +16,15 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     if (method === 'initialize') {
         assert.equal(params.capabilities.experimentalApi, true);
         send({id, result:{}});
+    } else if (method === 'config/read') {
+        assert.equal(mode, 'resume');
+        send({id, result:{config:{model_provider:null}}});
     } else if (method === 'thread/start' || method === 'thread/resume') {
         assert.equal(method, mode === 'resume' ? 'thread/resume' : 'thread/start');
         assert.equal(params.sandbox, 'read-only');
         assert.equal(params.approvalPolicy, 'on-request');
         assert.equal(params.approvalsReviewer, 'user');
-        send({id, result:{thread:{id:threadId}, model:'test', sandbox:{type:'readOnly'},
+        send({id, result:{thread:{id:threadId}, modelProvider:'openai', model:'test', sandbox:{type:'readOnly'},
             approvalPolicy:'on-request', approvalsReviewer:mode === 'mismatch' ? 'auto_review' : 'user'}});
     } else if (method === 'turn/start') {
         assert.notEqual(mode, 'mismatch');

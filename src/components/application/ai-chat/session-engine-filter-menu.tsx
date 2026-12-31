@@ -1,85 +1,124 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, type ReactNode, type Ref } from "react";
 import { useTranslation } from "react-i18next";
+import ArrowDown from "lucide-react/dist/esm/icons/arrow-down";
+import ArrowUp from "lucide-react/dist/esm/icons/arrow-up";
+import Check from "lucide-react/dist/esm/icons/check";
 import ListFilter from "lucide-react/dist/esm/icons/list-filter";
-import { Dropdown, DropdownDivider, DropdownGroup, DropdownItem, DropdownPopover, DropdownTrigger } from "@/components/base/dropdown/dropdown";
-import { MENU_ITEM, MENU_ITEM_INTERACTIVE } from "@/components/base/dropdown/menu-styles";
-import { CheckboxGlyph } from "@/components/base/checkbox/checkbox-glyph";
+import { Dropdown, DropdownPopover, DropdownTrigger } from "@/components/base/dropdown/dropdown";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { cx } from "@/utils/cx";
 import type { AiChatRepo } from "./sidebar-types";
 import { engineDisplayName, engineSessionCounts, toggleFilterEngine, type SessionEngineFilter } from "./session-engine-filter";
 
-/** One engine row: the row body toggles the checkbox; 仅此 is a sibling
- *  button (no nested controls) revealed on hover / keyboard focus. */
-function EngineFilterRow({
-  engine,
-  count,
-  checked,
-  locked,
-  onToggle,
-  onOnly,
+interface EngineFilterMenuProps {
+  repos: readonly AiChatRepo[];
+  filter: SessionEngineFilter;
+  onChange: (change: Partial<SessionEngineFilter>) => void;
+}
+
+interface Choice {
+  text: string;
+  hint?: string;
+  icon?: ReactNode;
+  selected: boolean;
+  onSelect: () => void;
+}
+
+const focusRing = "outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring";
+const rowLabel = "min-w-8 pl-0.5 text-text-secondary";
+
+function ChoiceRow({ label, choices, selectedRef }: {
+  label: string;
+  choices: Choice[];
+  selectedRef?: Ref<HTMLButtonElement>;
+}) {
+  return (
+    <>
+      <span className={rowLabel}>{label}</span>
+      <div role="group" aria-label={label} className="flex gap-px rounded-lg bg-background-tertiary-default/65 p-0.5 dark:bg-background-tertiary-hover/40">
+        {choices.map(({ text, hint, icon, selected, onSelect }) => (
+          <button
+            key={text}
+            ref={selected ? selectedRef : undefined}
+            type="button"
+            title={hint}
+            aria-pressed={selected}
+            onClick={onSelect}
+            className={cx(
+              focusRing,
+              "flex min-h-[25px] min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 rounded-md py-0.5 transition-colors duration-150 motion-reduce:transition-none",
+              selected
+                ? "bg-background-primary-default text-caption-1-semibold text-text-primary shadow-sm dark:bg-background-tertiary-hover"
+                : "text-text-secondary hover:text-text-primary",
+            )}
+          >
+            {icon}
+            <span className="truncate">{text}</span>
+          </button>
+        ))}
+      </div>
+    </>
+  );
+}
+
+/** The check shares its space with “Only” on hover or keyboard focus.
+ *  Keep both buttons as siblings so either action works independently. */
+function EngineChoice({
+  engine, count, checked, locked, onToggle, onOnly,
 }: {
   engine: string;
   count: number;
   checked: boolean;
-  /** The last checked engine: unchecking it would hide every session. */
   locked: boolean;
   onToggle: () => void;
-  /** Absent on a hidden engine with no sessions left: showing only it would
-   *  leave nothing checked in the list. */
-  onOnly?: () => void;
+  onOnly: () => void;
 }) {
   const { t } = useTranslation();
   const name = engineDisplayName(engine);
+  const summary = t("chat.engineFilterCount", { engine: name, count });
+  const hint = locked ? `${summary}\n${t("chat.engineFilterKeepOne")}` : summary;
   return (
     <div
       className={cx(
-        MENU_ITEM,
-        MENU_ITEM_INTERACTIVE,
-        // The row div never takes focus itself: highlight it when either
-        // button inside is keyboard-focused.
-        "group/engine px-2 py-1.5 has-[:focus-visible]:bg-dropdown-item-hover-background",
+        "group/engine flex min-w-0 items-center rounded-[7px] transition-colors duration-150 motion-reduce:transition-none",
+        checked
+          ? "bg-background-tertiary-default/65 text-text-primary dark:bg-background-tertiary-hover/40"
+          : "text-text-secondary ring-1 ring-border-button-default ring-inset",
       )}
     >
       <button
         type="button"
+        aria-label={name}
         aria-pressed={checked}
         aria-disabled={locked || undefined}
-        title={locked ? t("chat.engineFilterKeepOne") : undefined}
+        title={hint}
         onClick={locked ? undefined : onToggle}
         className={cx(
-          "flex min-w-0 flex-1 items-center gap-2 text-left outline-none",
+          focusRing,
+          "flex min-h-7 min-w-0 flex-1 items-center gap-0.5 rounded-[7px] px-1 py-1 text-left text-caption-2-medium tracking-normal",
           locked ? "cursor-not-allowed" : "cursor-pointer",
         )}
       >
-        <CheckboxGlyph
-          state={{
-            isSelected: checked,
-            isIndeterminate: false,
-            isFocusVisible: false,
-            isDisabled: locked,
-            isHovered: false,
-          }}
-        />
-        <EngineIcon engine={engine} size={14} className="size-3.5 shrink-0 text-foreground-icon-secondary" />
-        <span className="min-w-0 flex-1 truncate text-body-medium text-text-primary">{name}</span>
-      </button>
-      <span
-        className={cx(
-          "text-caption-2-medium text-text-tertiary",
-          onOnly && "group-focus-within/engine:hidden group-hover/engine:hidden",
+        <EngineIcon engine={engine} size={12} className={cx("size-3 shrink-0", !checked && "opacity-55")} />
+        <span className="truncate">{engineDisplayName(engine, true)}</span>
+        {checked && (
+          <Check
+            aria-hidden
+            className={cx("ml-auto size-[11px] shrink-0", !locked && "group-focus-within/engine:hidden group-hover/engine:hidden")}
+          />
         )}
-      >
-        {count}
-      </span>
-      {onOnly && (
+      </button>
+      {count > 0 && !locked && (
         <button
           type="button"
           onClick={onOnly}
           title={t("chat.engineFilterOnlyHint", { engine: name })}
-          className="hidden shrink-0 cursor-pointer rounded-sm px-1 text-caption-2-medium text-button-ghost-foreground outline-none group-focus-within/engine:inline-flex group-hover/engine:inline-flex focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+          className={cx(
+            focusRing,
+            "mr-[3px] hidden min-h-[22px] shrink-0 cursor-pointer items-center rounded-[5px] bg-background-primary-default px-[3px] text-caption-2-medium text-button-ghost-foreground group-focus-within/engine:inline-flex group-hover/engine:inline-flex",
+          )}
         >
           {t("chat.engineFilterOnly")}
         </button>
@@ -88,124 +127,107 @@ function EngineFilterRow({
   );
 }
 
-interface EngineFilterMenuProps {
-  repos: readonly AiChatRepo[];
-  filter: SessionEngineFilter;
-  onHiddenChange: (hidden: readonly string[]) => void;
-  onGroupedChange: (grouped: boolean) => void;
-}
-
-function SessionLayoutOptions({
-  filter,
-  onGroupedChange,
-}: Pick<EngineFilterMenuProps, "filter" | "onGroupedChange">) {
+/** One persistent menu for the whole tree. Sorting stays available even
+ *  when there is only one engine and there is nothing to filter. */
+export function SessionEngineFilterMenu({ repos, filter, onChange }: EngineFilterMenuProps) {
   const { t } = useTranslation();
-  return (
-    <DropdownGroup label={t("chat.sessionLayout")}>
-      <DropdownItem
-        selected={!filter.grouped}
-        className="px-2 py-1.5"
-        onSelect={() => onGroupedChange(false)}
-      >
-        <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutMixed")}</span>
-      </DropdownItem>
-      <DropdownItem
-        selected={filter.grouped}
-        className="px-2 py-1.5"
-        onSelect={() => onGroupedChange(true)}
-      >
-        <span className="text-body-medium text-text-primary">{t("chat.sessionLayoutGrouped")}</span>
-      </DropdownItem>
-    </DropdownGroup>
-  );
-}
-
-function useFilterOptions(repos: readonly AiChatRepo[], filter: SessionEngineFilter) {
-  const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
-  const counts = useMemo(() => engineSessionCounts(repos, filter.hidden), [repos, filter.hidden]);
-  const filtering = filter.hidden.length > 0;
-  const available = counts.map((item) => item.engine);
-  const shown = available.filter((engine) => !filter.hidden.includes(engine));
-  const label = filtering
-    ? t("chat.engineFilterActive", { engines: shown.map(engineDisplayName).join(", ") })
-    : t("chat.engineFilter");
-  return { open, setOpen, counts, filtering, available, shown, label };
-}
-
-/** 工作区标题行的筛选按钮 + 弹层：按引擎多选筛选会话，并切换「按时间混排 /
- *  按引擎分组」。只有一个引擎有会话且没在筛选时不渲染（没有可筛的）。
- *  生效时只靠按钮着色 + 圆点提示，不在侧栏额外占位。 */
-export function SessionEngineFilterMenu({
-  repos,
-  filter,
-  onHiddenChange,
-  onGroupedChange,
-}: EngineFilterMenuProps) {
-  const { t } = useTranslation();
-  const { open, setOpen, counts, filtering, available, shown, label } = useFilterOptions(repos, filter);
-  if (counts.length < 2 && !filtering && !filter.grouped) {
-    // Close while hidden, or the popover would pop back open by itself the
-    // next time a second engine brings the button back.
-    if (open) setOpen(false);
-    return null;
-  }
+  const { hidden, grouped, sortBy, direction } = filter;
+  const sortChoice = useRef<HTMLButtonElement>(null);
+  // “All”, “Only” or a zero-count engine can disappear on activation.
+  // Keep Escape/Tab inside the dialog even before the next focus-scope frame.
+  useLayoutEffect(() => {
+    if (document.activeElement === document.body) sortChoice.current?.focus({ preventScroll: true });
+  }, [filter]);
+  const counts = useMemo(() => engineSessionCounts(repos, hidden), [repos, hidden]);
+  const available = counts.map(({ engine }) => engine);
+  const shown = available.filter(engine => !hidden.includes(engine));
+  const filtering = hidden.length > 0;
+  const showEngines = counts.length > 1 || filtering;
+  const created = sortBy === "createdAt";
+  const ascending = direction === "asc";
+  const active = filtering || grouped || created || ascending;
+  const label = t("chat.engineFilter");
+  const hint = [
+    label,
+    [t("chat.sessionSortScope"), created ? t("chat.sessionSortCreated") : t("chat.sessionSortUpdated"),
+      ascending ? t("chat.sessionOldestFirst") : t("chat.sessionNewestFirst")].join(" · "),
+    filtering && t("chat.engineFilterActive", { engines: shown.map(engine => engineDisplayName(engine)).join(", ") }),
+    grouped && t("chat.sessionLayoutGrouped"),
+  ].filter(Boolean).join("\n");
 
   return (
-    <Dropdown isOpen={open} onOpenChange={setOpen}>
-      {/* The trigger (react-aria Button) takes no title; the wrapper carries
-          the hover tooltip listing the active engines. */}
-      <span title={label} className="flex">
+    <Dropdown>
+      <span title={hint} className="flex">
         <DropdownTrigger
           aria-label={label}
           className={cx(
             "relative flex size-7 items-center justify-center rounded-full transition-colors duration-150 hover:bg-background-tertiary-hover/55",
-            filtering
-              ? "text-button-ghost-foreground"
-              : "text-foreground-icon-secondary hover:text-foreground-icon-primary",
+            active ? "text-button-ghost-foreground" : "text-foreground-icon-secondary hover:text-foreground-icon-primary",
           )}
         >
           <ListFilter className="size-4" aria-hidden />
-          {filtering && (
-            <span aria-hidden className="absolute top-1 right-1 size-1.5 rounded-full bg-current" />
-          )}
+          {active && <span aria-hidden className="absolute top-1 right-1 size-1.5 rounded-full bg-current" />}
         </DropdownTrigger>
       </span>
       <DropdownPopover
-        aria-label={t("chat.engineFilter")}
+        aria-label={label}
         placement="bottom end"
-        // Right-aligned under the button, so scale in from its top-right corner.
-        className="data-[placement=bottom]:origin-top-right"
+        className="w-fit rounded-[13px] p-[11px] data-[placement=bottom]:origin-top-right data-[placement=top]:origin-bottom-right"
+        // Size the two choices independently of translated row labels.
+        dialogClassName="grid grid-cols-[max-content_minmax(0,calc(203px*max(1,var(--ui-font-scale,1))))] items-center gap-x-[7px] gap-y-2 text-caption-1-medium whitespace-nowrap"
       >
-        <DropdownGroup label={t("chat.engineFilterTitle")}>
-          {counts.map(({ engine, count }) => {
-            const checked = !filter.hidden.includes(engine);
-            return (
-              <EngineFilterRow
-                key={engine}
-                engine={engine}
-                count={count}
-                checked={checked}
-                locked={checked && shown.length === 1}
-                onToggle={() => onHiddenChange(toggleFilterEngine(filter.hidden, engine, available))}
-                onOnly={
-                  count > 0
-                    ? () => onHiddenChange(available.filter((item) => item !== engine))
-                    : undefined
-                }
-              />
-            );
-          })}
-        </DropdownGroup>
-        <DropdownDivider />
-        <SessionLayoutOptions filter={filter} onGroupedChange={onGroupedChange} />
-        {filtering && (
+        <ChoiceRow label={t("chat.sessionSort")} selectedRef={sortChoice} choices={[
+          { text: t("chat.sessionSortUpdated"), selected: !created, onSelect: () => onChange({ sortBy: "updatedAt" }) },
+          { text: t("chat.sessionSortCreated"), selected: created, onSelect: () => onChange({ sortBy: "createdAt" }) },
+        ]} />
+        <ChoiceRow label={t("chat.sessionDirection")} choices={[
+          {
+            text: t("chat.sessionSortDesc"), hint: t("chat.sessionNewestFirst"), icon: <ArrowDown size={13} aria-hidden />,
+            selected: !ascending, onSelect: () => onChange({ direction: "desc" }),
+          },
+          {
+            text: t("chat.sessionSortAsc"), hint: t("chat.sessionOldestFirst"), icon: <ArrowUp size={13} aria-hidden />,
+            selected: ascending, onSelect: () => onChange({ direction: "asc" }),
+          },
+        ]} />
+        {showEngines && (
           <>
-            <DropdownDivider />
-            <DropdownItem className="px-2 py-1.5" onSelect={() => onHiddenChange([])}>
-              <span className="text-body-medium text-text-primary">{t("chat.clearEngineFilter")}</span>
-            </DropdownItem>
+            <div className={cx(rowLabel, "relative flex min-h-7 items-center self-start")}>
+              <span className={filtering ? "invisible" : undefined}>{t("chat.engineFilterLabel")}</span>
+              {filtering && (
+                <button
+                  type="button"
+                  title={t("chat.clearEngineFilter")}
+                  className={cx(focusRing, "absolute inset-0 cursor-pointer rounded-md pl-0.5 text-left text-button-ghost-foreground")}
+                  onClick={() => onChange({ hidden: [] })}
+                >
+                  {t("chat.engineFilterAll")}
+                </button>
+              )}
+            </div>
+            <div role="group" aria-label={t("chat.engineFilterTitle")} className="grid grid-cols-2 gap-[5px]">
+              {counts.map(({ engine, count }) => {
+                const checked = !hidden.includes(engine);
+                return (
+                  <EngineChoice
+                    key={engine}
+                    engine={engine}
+                    count={count}
+                    checked={checked}
+                    locked={checked && shown.length === 1}
+                    onToggle={() => onChange({ hidden: toggleFilterEngine(hidden, engine, available) })}
+                    onOnly={() => onChange({ hidden: available.filter(item => item !== engine) })}
+                  />
+                );
+              })}
+            </div>
           </>
+        )}
+        {(showEngines || grouped) && (
+          <ChoiceRow label={t("chat.sessionLayout")} choices={[
+            { text: t("chat.sessionLayoutMixed"), selected: !grouped, onSelect: () => onChange({ grouped: false }) },
+            { text: t("chat.sessionLayoutGrouped"), selected: grouped, onSelect: () => onChange({ grouped: true }) },
+          ]} />
         )}
       </DropdownPopover>
     </Dropdown>

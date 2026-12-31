@@ -61,7 +61,21 @@ export function copyTextWithExecCommand(text: string): boolean {
   }
 }
 
-export async function copyText(text: string): Promise<boolean> {
+// Browser writes cannot be cancelled once started. Serialize guarded export
+// writes across dialog remounts and skip obsolete queued/fallback attempts.
+let pendingCopy: Promise<boolean> | undefined;
+
+export function copyText(text: string, current?: () => boolean): Promise<boolean> {
+  if (!current) return writeClipboard(text);
+  const start = () => current() ? writeClipboard(text, current) : Promise.resolve(false);
+  const next = pendingCopy ? pendingCopy.then(start, start) : start();
+  pendingCopy = next;
+  const release = () => { if (pendingCopy === next) pendingCopy = undefined; };
+  void next.then(release, release);
+  return next;
+}
+
+async function writeClipboard(text: string, current?: () => boolean): Promise<boolean> {
   if (
     typeof navigator !== "undefined" &&
     navigator.clipboard &&
@@ -75,7 +89,7 @@ export async function copyText(text: string): Promise<boolean> {
     }
   }
 
-  return copyTextWithExecCommand(text);
+  return (!current || current()) && copyTextWithExecCommand(text);
 }
 
 async function writeWithFallback(text: string): Promise<void> {

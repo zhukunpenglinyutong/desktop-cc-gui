@@ -15,15 +15,17 @@ import type { AiChatRepo, AiChatThread } from "./sidebar-types";
 export interface SessionEngineFilter {
   hidden: readonly string[];
   grouped: boolean;
+  sortBy: "updatedAt" | "createdAt";
+  direction: "desc" | "asc";
 }
 
 export const SESSION_ENGINE_FILTER_KEY = "ccgui-next.sidebarEngineFilter:v2";
 
-const NO_FILTER: SessionEngineFilter = { hidden: [], grouped: false };
+const NO_FILTER: SessionEngineFilter = { hidden: [], grouped: false, sortBy: "updatedAt", direction: "desc" };
 
 export function parseSessionEngineFilter(value: unknown): SessionEngineFilter | null {
   if (typeof value !== "object" || value === null) return null;
-  const { hidden, grouped } = value as Record<string, unknown>;
+  const { hidden, grouped, sortBy, direction } = value as Record<string, unknown>;
   return {
     // Deduped: a repeated id would defeat the last-checked-engine lock.
     hidden: Array.isArray(hidden)
@@ -36,6 +38,8 @@ export function parseSessionEngineFilter(value: unknown): SessionEngineFilter | 
         ]
       : [],
     grouped: grouped === true,
+    sortBy: sortBy === "createdAt" ? sortBy : NO_FILTER.sortBy,
+    direction: direction === "asc" ? direction : NO_FILTER.direction,
   };
 }
 
@@ -48,15 +52,11 @@ export function useSessionEngineFilter() {
   useEffect(() => {
     writeStored(SESSION_ENGINE_FILTER_KEY, JSON.stringify(filter));
   }, [filter]);
-  const setHidden = useCallback(
-    (hidden: readonly string[]) => setFilter((prev) => ({ ...prev, hidden })),
+  const updateFilter = useCallback(
+    (change: Partial<SessionEngineFilter>) => setFilter((prev) => ({ ...prev, ...change })),
     [],
   );
-  const setGrouped = useCallback(
-    (grouped: boolean) => setFilter((prev) => ({ ...prev, grouped })),
-    [],
-  );
-  return { filter, setHidden, setGrouped };
+  return { filter, updateFilter };
 }
 
 /** The tree rows read the filter from context instead of props threaded
@@ -67,8 +67,12 @@ export function useSessionEngineFilterView(): SessionEngineFilter {
   return useContext(SessionEngineFilterContext);
 }
 
-export function engineDisplayName(engine: string): string {
-  return CLI_DISPLAY_NAMES[engine] ?? engine;
+export function engineDisplayName(engine: string, compact = false): string {
+  const name = CLI_DISPLAY_NAMES[engine];
+  if (typeof name !== "string") return engine;
+  if (!compact) return name;
+  if (engine === "pi") return "Pi";
+  return name.replace(/ CLI\b| (Code|Harness)$/, "");
 }
 
 export function threadMatchesEngines(thread: AiChatThread, hidden: readonly string[]): boolean {
@@ -108,8 +112,39 @@ export function toggleFilterEngine(
   return shown.length === 1 && shown[0] === engine ? hidden : [...hidden, engine];
 }
 
-/** Threads bucketed by engine, groups ordered by their most recent session
- *  (the input is already newest-first, pinned first). */
+/** The catalog already supplies drafts, pins, then ordinary sessions in
+ *  last-updated order. Only sort a copy for a non-default view. */
+export function sortSidebarThreads(
+  threads: AiChatThread[],
+  sortBy: SessionEngineFilter["sortBy"],
+  direction: SessionEngineFilter["direction"],
+): AiChatThread[] {
+  if (threads.length < 2 || (sortBy === "updatedAt" && direction === "desc")) return threads;
+  const sign = direction === "asc" ? 1 : -1;
+  const timestamp = (thread: AiChatThread) => {
+    const ms = sortBy === "createdAt" ? thread.createdAt : thread.time;
+    return typeof ms === "number" && ms && Number.isFinite(ms) ? ms : null;
+  };
+  return threads.slice().sort((a, b) => {
+    if (a.isDraft || b.isDraft) return Number(!!b.isDraft) - Number(!!a.isDraft);
+    if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+    const left = timestamp(a);
+    const right = timestamp(b);
+    // Unknown dates stay at the end of their tier in either direction.
+    if (left !== right) {
+      if (left === null) return 1;
+      if (right === null) return -1;
+      return sign * (left - right);
+    }
+    // Ties must not inherit the moving last-update order after a reply.
+    if (sortBy !== "createdAt") return 0;
+    const leftId = a.id ?? "";
+    const rightId = b.id ?? "";
+    return leftId === rightId ? 0 : leftId < rightId ? -1 : 1;
+  });
+}
+
+/** Groups follow their first matching thread, retaining the selected order inside. */
 export function groupThreadsByEngine(
   threads: readonly AiChatThread[],
 ): { engine: string; threads: AiChatThread[] }[] {

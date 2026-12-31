@@ -69,7 +69,7 @@ pub(super) enum ClientFrame {
 /// ping the read loop schedules.
 pub(super) enum OutFrame {
     Text(String),
-    Ping,
+    Ping(tokio::sync::oneshot::Sender<tokio::time::Instant>),
 }
 
 pub(super) async fn send(out: &mpsc::Sender<OutFrame>, frame: &ClientFrame) -> Result<(), ()> {

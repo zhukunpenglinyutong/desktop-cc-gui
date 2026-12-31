@@ -1,3 +1,4 @@
+import { newId } from "@/lib/id";
 import type { EngineInfo } from "@/lib/ipc";
 import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
 import { PERMISSION_PREF_KEY, type ActiveSession } from "./persistence";
@@ -35,7 +36,7 @@ export function queuePermissions(tab: ActiveSession, permission: ComposerPermiss
   const fallback = tab.engine === "codex" && tab.sessionId && visible === "bypass"
     ? { ...tab, permission: "auto" as const } : tab;
   const saved = tabPermission(tab.engine, restoreCodexPermission(fallback), permission);
-  return { visible, saved };
+  return { visible, saved, revision: permissionRevision(tab) };
 }
 
 // A native session can be opened from two different workspaces. sessionKey
@@ -44,6 +45,22 @@ const PERMISSION_PREFIX = "ccgui-next.codexPermission:v1:";
 
 function permissionKey(workspacePath: string, sessionId: string) {
   return PERMISSION_PREFIX + JSON.stringify([workspacePath, sessionId]);
+}
+
+// Keep mode and revision in one storage write. An intervening change must be
+// visible even when both cross-window storage notifications are still queued.
+function storedMode(record: string | null) {
+  const value = record?.split(":", 1)[0];
+  return PERMISSION_MODES.find(mode => mode === value);
+}
+
+export function permissionRevision(tab: ActiveSession): string | null | undefined {
+  if (tab.engine !== "codex" || !tab.sessionId || !tab.workspacePath) return undefined;
+  try {
+    return localStorage.getItem(permissionKey(tab.workspacePath, tab.sessionId));
+  } catch {
+    return null;
+  }
 }
 
 // Reading storage after compaction can miss a revoke followed by a restore.
@@ -57,7 +74,7 @@ export function watchCompactionPermission(
   const key = permissionKey(tab.workspacePath, tab.sessionId);
   const onStorage = (event: StorageEvent) => {
     if (event.storageArea && event.storageArea !== window.localStorage) return;
-    if (event.key === null || (event.key === key && event.newValue !== initial)) invalidate();
+    if (event.key === null || (event.key === key && storedMode(event.newValue) !== initial)) invalidate();
   };
   window.addEventListener("storage", onStorage);
   return () => window.removeEventListener("storage", onStorage);
@@ -69,9 +86,9 @@ export function rememberCodexPermission(tab: ActiveSession, onlyIfMissing = fals
   const mode = tabPermission(tab.engine, tab, "auto");
   try {
     const saved = localStorage.getItem(key);
-    if (saved === mode || (onlyIfMissing && saved !== null)) return;
+    if (storedMode(saved) === mode || (onlyIfMissing && saved !== null)) return;
     // Explicit auto also supersedes permissions in older open-tab snapshots.
-    localStorage.setItem(key, mode);
+    localStorage.setItem(key, mode + ":" + newId());
   } catch {
     try { localStorage.removeItem(key); } catch { /* Storage unavailable. */ }
   }
@@ -85,7 +102,7 @@ export function watchCodexPermissions(
   if (typeof window === "undefined") return () => {};
   const onStorage = (event: StorageEvent) => {
     if (event.key !== null && !event.key.startsWith(PERMISSION_PREFIX)) return;
-    const observed = PERMISSION_MODES.find(mode => mode === event.newValue) ?? "auto";
+    const observed = storedMode(event.newValue) ?? "auto";
     const transitions: ActiveSession[] = [];
     if (event.key && observed !== "bypass") {
       try {
@@ -127,7 +144,7 @@ export function restoreCodexPermission(tab: ActiveSession): ActiveSession {
   if (tab.engine !== "codex" || !tab.sessionId || !tab.workspacePath) return tab;
   try {
     const saved = localStorage.getItem(permissionKey(tab.workspacePath, tab.sessionId));
-    const permission = PERMISSION_MODES.find(mode => mode === saved);
+    const permission = storedMode(saved);
     if (permission) return { ...tab, permission };
   } catch {
     // Keep the new tab's default if local storage is unavailable.

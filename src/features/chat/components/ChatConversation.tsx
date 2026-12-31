@@ -281,7 +281,7 @@ function useSessionFields(key: string) {
   return { streaming, sessionError, dismissSessionError, queue, sessionUsage, hasSession, draft, sendShortcut };
 }
 
-function useTimelineActions(key: string, prepareFollow: () => ReturnType<PrepareFollow>) {
+function useTimelineActions(key: string, active: ActiveSession | null, prepareFollow: () => ReturnType<PrepareFollow>) {
   const { loadEarlier, removeQueued, moveQueued, sendQueuedNow, clearQueue } = useChatStore(
     useShallow((s) => ({
       loadEarlier: s.loadEarlier,
@@ -298,23 +298,23 @@ function useTimelineActions(key: string, prepareFollow: () => ReturnType<Prepare
 
   // 队列操作都按本栏的会话 key 发出：分屏后每格管自己的队列。
   const handleRemoveQueued = useCallback(
-    (id: string) => removeQueued(id, key),
-    [removeQueued, key],
+    (id: string) => removeQueued(id, key, active ?? undefined),
+    [removeQueued, active, key],
   );
   const handleMoveQueued = useCallback(
-    (id: string, direction: QueueMoveDirection) => moveQueued(id, direction, key),
-    [moveQueued, key],
+    (id: string, direction: QueueMoveDirection) => moveQueued(id, direction, key, active ?? undefined),
+    [moveQueued, active, key],
   );
   const handleSendQueuedNow = useCallback(
     async (id: string) => {
       const resume = prepareFollow();
-      if (await sendQueuedNow(id, key)) resume?.();
+      if (await sendQueuedNow(id, key, active ?? undefined)) resume?.();
     },
-    [sendQueuedNow, key, prepareFollow],
+    [sendQueuedNow, active, key, prepareFollow],
   );
   const handleClearQueue = useCallback(
-    () => clearQueue(key),
-    [clearQueue, key],
+    () => clearQueue(key, active ?? undefined),
+    [clearQueue, active, key],
   );
   return { handleLoadEarlier, handleRemoveQueued, handleMoveQueued, handleSendQueuedNow, handleClearQueue };
 }
@@ -467,14 +467,14 @@ function useConversation(
     : "";
   const session = useSessionFields(key);
   const { streaming, dismissSessionError, sessionUsage } = session;
-  const actions = useTimelineActions(key, prepareFollow);
+  const actions = useTimelineActions(key, active, prepareFollow);
   const branch = useBranchSwitcher(active);
   const { contextMax, supportsImages, menu, pickedEngine } = useEngineControls(active, engines, key, sessionUsage);
   // Session-scoped, exactly like the draft below: this component instance
   // outlives tab switches (SplitLayout swaps `active` on the same instance),
   // so attachments cannot live in its local state. With no tab open `key` is
   // the unbound "" — pasted pictures wait there for the first new chat.
-  const attachments = useComposerImages(key);
+  const attachments = useComposerImages(key, active?.workspacePath);
   const { images, clearImages, importImageFiles } = attachments;
   const handleDismissSessionError = useCallback(
     () => dismissSessionError(key),

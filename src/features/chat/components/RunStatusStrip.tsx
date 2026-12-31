@@ -1,33 +1,19 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useId, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
+import ChevronUp from "lucide-react/dist/esm/icons/chevron-up";
+import CircleAlert from "lucide-react/dist/esm/icons/circle-alert";
+import Files from "lucide-react/dist/esm/icons/files";
+import ListChecks from "lucide-react/dist/esm/icons/list-checks";
+import PanelTopClose from "lucide-react/dist/esm/icons/panel-top-close";
+import PanelTopOpen from "lucide-react/dist/esm/icons/panel-top-open";
+import Users from "lucide-react/dist/esm/icons/users";
 import { cx } from "@/utils/cx";
-import type { TodoItem } from "@/lib/ipc";
-import type { AgentTaskStep } from "./agent-task-steps";
-import type { EditLineStat as FileStat } from "./edit-line-stats";
-import { RollingStat } from "./RollingStat";
-import { BreathingDot, SubagentRows, TodoRows } from "./RunStatusDetails";
-import { useRunSummary } from "./use-run-summary";
+import { useDismissOnOutsidePress } from "@/utils/use-dismiss-on-outside-press";
+import { BreathingDot, LineStats, StatusButton, type SectionId } from "./RunStatusDetails";
+import { RunStatusPanel } from "./RunStatusPanel";
+import { useRunSummary, type RunSummary } from "./use-run-summary";
 
 export { BreathingDot };
-
-/**
- * Run-status strip above the composer, ported from the reference app's
- * Composer run-status interaction contract:
- *
- * - Data surfaces as dashed pills (子代理 / 已编辑) on a toolbar row, not
- *   stacked cards; the right edge holds a chrome toggle that hides the whole
- *   pill row (persisted in localStorage).
- * - Clicking a pill floats its panel ABOVE the strip (absolute, never pushes
- *   the message list). Single-open: clicking another pill switches, clicking
- *   the same pill or pressing Esc collapses.
- * - Pills never auto-hide after a turn completes — counts freeze until a
- *   newer turn contributes fresh data. A panel auto-collapses when its
- *   section's data disappears.
- * - The 已编辑 pill carries line stats (+/−) aggregated over the files this
- *   session edited, counted from the session's own edit tool payloads with
- *   workspace git status as a fallback. Each number rolls like an odometer as
- *   the tally grows (see RollingStat) instead of swapping text.
- */
 
 const CHROME_OPEN_KEY = "ccgui.chat.runStatusChromeOpen";
 
@@ -35,7 +21,7 @@ function readChromeOpen(): boolean {
   try {
     return localStorage.getItem(CHROME_OPEN_KEY) !== "0";
   } catch {
-    return true; // storage unavailable (private mode) — default to open
+    return true;
   }
 }
 
@@ -43,356 +29,179 @@ function writeChromeOpen(open: boolean) {
   try {
     localStorage.setItem(CHROME_OPEN_KEY, open ? "1" : "0");
   } catch {
-    // preference simply doesn't persist
+    // Keep the in-memory preference when storage is unavailable.
   }
 }
 
-type SectionId = "todo" | "subagent" | "files";
-
-function baseName(path: string): string {
-  const trimmed = path.replace(/[/\\]+$/, "");
-  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  return idx < 0 ? trimmed : trimmed.slice(idx + 1);
-}
-
-function LineStats({ stat }: { stat: FileStat }) {
-  // min-w + justify-end: one-digit values keep the pill from twitching, and a
-  // growing digit count pushes leftward instead of shifting the label.
-  return (
-    <span className="inline-flex items-center gap-1 tabular-nums">
-      <RollingStat
-        className="min-w-[1.5ch] justify-end text-[var(--color-status-unseen)]"
-        prefix="+"
-        value={stat.additions}
-        data-testid="run-status-edit-additions"
-      />
-      <RollingStat
-        className="min-w-[1.5ch] justify-end text-text-error-primary"
-        prefix="−"
-        value={stat.deletions}
-        data-testid="run-status-edit-deletions"
-      />
-    </span>
-  );
-}
-
-function BotIcon() {
-  return (
-    <svg aria-hidden viewBox="0 0 16 16" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="3" y="5" width="10" height="8" rx="2" />
-      <path d="M8 2v3M5.5 9h.01M10.5 9h.01" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function ListChecksIcon() {
-  return (
-    <svg aria-hidden viewBox="0 0 16 16" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M6 4h8M6 8h8M6 12h8" />
-      <path d="M2 4l1 1 1.5-1.5M2 8l1 1 1.5-1.5M2 12l1 1 1.5-1.5" />
-    </svg>
-  );
-}
-
-function PencilIcon() {
-  return (
-    <svg aria-hidden viewBox="0 0 16 16" className="size-3.5 shrink-0" fill="currentColor">
-      <path d="M11.013 1.427a1.75 1.75 0 0 1 2.474 0l1.086 1.086a1.75 1.75 0 0 1 0 2.474l-8.61 8.61c-.21.21-.47.364-.756.445l-3.251.93a.75.75 0 0 1-.927-.928l.929-3.25c.081-.286.235-.547.445-.758l8.61-8.61Zm.176 1.237-8.61 8.61a.25.25 0 0 0-.063.108l-.62 2.168 2.168-.62a.25.25 0 0 0 .108-.064l8.61-8.61a.25.25 0 0 0 0-.354l-1.086-1.086a.25.25 0 0 0-.354 0Z" />
-    </svg>
-  );
-}
-
-function PanelTopIcon() {
-  return (
-    <svg aria-hidden viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="2" y="2" width="12" height="12" rx="3" />
-      <path d="M2 6h12" />
-    </svg>
-  );
-}
-
-function PanelTopCloseIcon() {
-  return (
-    <svg aria-hidden viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="2" y="2" width="12" height="12" rx="3" />
-      <path d="M2 6h12M6.5 12.5 8 11l1.5 1.5" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function Pill({
-  selected,
-  running,
-  label,
-  count,
-  stats,
-  title,
-  onClick,
-  icon,
-}: {
-  selected: boolean;
-  running?: boolean;
+type Section = {
+  id: SectionId;
   label: string;
-  count?: string;
-  stats?: React.ReactNode;
+  count: string;
+  icon: ReactNode;
   title?: string;
-  onClick: () => void;
-  icon: React.ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={selected}
-      title={title}
-      onClick={onClick}
-      className={cx(
-        "flex h-[26px] cursor-pointer items-center gap-1.5 rounded-[5px] border border-dashed px-2 text-caption-1-medium transition-colors duration-150",
-        selected
-          ? "border-foreground-icon-secondary bg-background-tertiary-default/60 text-text-primary"
-          : "border-border-button-default text-text-secondary hover:bg-background-tertiary-default/60",
-      )}
-    >
-      {running && <BreathingDot active={true} className="mr-0.5" />}
-      {icon}
-      <span>{label}</span>
-      {count ? <span className="tabular-nums text-text-tertiary">{count}</span> : null}
-      {stats}
-    </button>
-  );
-}
+  running?: boolean;
+  alert?: boolean;
+};
 
-function FileRows({
-  files,
-  perFile,
-  total,
-  live,
-}: {
-  files: string[];
-  perFile: Map<string, FileStat>;
-  total: FileStat | null;
-  live: boolean;
-}) {
-  const { t } = useTranslation();
-  return (
-    <div data-testid="run-status-files">
-      <div className="flex h-8 items-center gap-1.5 px-2.5 text-caption-1-medium text-text-secondary">
-        <span>{t("chat.editedFiles", { count: files.length })}</span>
-        {total ? <LineStats stat={total} /> : null}
-        {live ? (
-          <span className="size-1.5 animate-pulse rounded-full bg-foreground-icon-secondary" />
-        ) : null}
-      </div>
-      <ul className="flex flex-col gap-0.5 px-1 pb-1">
-        {files.map((file) => {
-          const stat = perFile.get(file);
-          return (
-            <li
-              key={file}
-              title={file}
-              className="flex h-7 items-center gap-2 rounded px-2 text-caption-1-medium"
-            >
-              <span className="size-1.5 shrink-0 rounded-full bg-background-quaternary-default" />
-              <span className="min-w-0 flex-1 truncate text-text-primary">{baseName(file)}</span>
-              {stat && <LineStats stat={stat} />}
-            </li>
-          );
-        })}
-      </ul>
-    </div>
-  );
-}
-
-/** Floating panel anchored above the toolbar so it overlays the message
- * list instead of pushing it; collapses via grid-rows animation. */
-function RunStatusPanel({
-  section,
-  steps,
-  todos,
-  files,
-  perFile,
-  total,
-  live,
-}: {
-  section: SectionId | null;
-  steps: AgentTaskStep[];
-  todos: TodoItem[];
-  files: string[];
-  perFile: Map<string, FileStat>;
-  total: FileStat | null;
-  live: boolean;
-}) {
-  return (
-    <div
-      className={cx(
-        "absolute inset-x-0 bottom-full z-20 grid transition-[grid-template-rows,opacity] duration-200 ease-out",
-        section ? "grid-rows-[1fr] opacity-100" : "pointer-events-none grid-rows-[0fr] opacity-0",
-      )}
-    >
-      <div className="min-h-0 overflow-hidden">
-        <div
-          role="tabpanel"
-          className="mb-1.5 max-h-[min(40vh,280px)] overflow-y-auto rounded-md border border-dashed border-border-button-default bg-background-primary-default shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
-        >
-          {section === "subagent" && <SubagentRows steps={steps} />}
-          {section === "todo" && <TodoRows items={todos} live={live} />}
-          {section === "files" && (
-            <FileRows files={files} perFile={perFile} total={total} live={live} />
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** The dashed pill row: one pill per data section, hidden entirely when the
- * section has no data. Counts freeze after a turn completes. */
-function RunStatusPills({
-  section,
-  steps,
-  todos,
-  files,
-  stats,
-  streaming,
-  onToggle,
-}: {
-  section: SectionId | null;
-  steps: AgentTaskStep[];
-  todos: TodoItem[];
-  files: string[];
-  stats: FileStat | null;
-  streaming: boolean;
-  onToggle: (id: SectionId) => void;
-}) {
-  const { t } = useTranslation();
-  const completedCount = steps.filter((step) => step.state === "complete").length;
-  const anyRunning = streaming && completedCount < steps.length;
-  const todosDone = todos.filter((item) => item.status === "complete").length;
-  const todosRunning = streaming && todos.some((item) => item.status === "active");
-  return (
-    <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5" role="tablist">
-      {todos.length > 0 && (
-        <Pill
-          selected={section === "todo"}
-          running={todosRunning}
-          label={t("chat.todoPill")}
-          count={`${todosDone}/${todos.length}`}
-          icon={<ListChecksIcon />}
-          onClick={() => onToggle("todo")}
-        />
-      )}
-      {steps.length > 0 && (
-        <Pill
-          selected={section === "subagent"}
-          running={anyRunning}
-          label={t("chat.subagentPill")}
-          count={`${completedCount}/${steps.length}`}
-          icon={<BotIcon />}
-          onClick={() => onToggle("subagent")}
-        />
-      )}
-      {files.length > 0 && (
-        <Pill
-          selected={section === "files"}
-          label={t("chat.editedPill")}
-          title={t("chat.editedFiles", { count: files.length })}
-          icon={<PencilIcon />}
-          stats={stats ? <LineStats stat={stats} /> : undefined}
-          onClick={() => onToggle("files")}
-        />
-      )}
-    </div>
-  );
-}
-
-/** Right-edge chrome toggle: hides/shows the whole pill row. */
-function ChromeToggle({ open, onToggle }: { open: boolean; onToggle: () => void }) {
-  const { t } = useTranslation();
-  const label = open ? t("chat.runStatusCollapse") : t("chat.runStatusExpand");
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-label={label}
-      title={label}
-      className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-[5px] border border-dashed border-border-button-default text-foreground-icon-tertiary transition-colors hover:bg-background-tertiary-default/60 hover:text-foreground-icon-secondary"
-    >
-      {open ? <PanelTopCloseIcon /> : <PanelTopIcon />}
-    </button>
-  );
-}
-
+/** Share the transcript folds across panel switches. A session change resets
+ * navigation immediately, without resetting the Git refresh history. */
 export const RunStatusStrip = memo(function RunStatusStrip({
-  sessionKey,
-  engine,
-  workspacePath,
+  sessionKey, engine, workspacePath,
 }: {
   sessionKey: string;
   engine: string;
   workspacePath: string;
 }) {
-  const { streaming, steps, todos, files, perFile, total } = useRunSummary(sessionKey, engine, workspacePath);
+  const summary = useRunSummary(sessionKey, engine, workspacePath);
+  if (!summary.files.length && !summary.steps.length && !summary.todos.length) return null;
+  return <StatusBar key={sessionKey} {...summary} />;
+});
+
+const StatusBar = memo(function StatusBar(summary: RunSummary) {
+  const { total, files, steps, todos, streaming } = summary;
+  const { t } = useTranslation();
+  const panelId = useId();
+  const bar = useRef<HTMLDivElement>(null);
   const [chromeOpen, setChromeOpen] = useState(readChromeOpen);
+  const [sortByChanges, setSortByChanges] = useState(false);
   const [section, setSection] = useState<SectionId | null>(null);
+  const sections: Section[] = [];
+  if (files.length) {
+    sections.push({
+      id: "files", label: t("chat.editedPill"), count: String(files.length),
+      icon: <Files />, title: t("chat.editedFiles", { count: files.length }),
+    });
+  }
+  if (steps.length) {
+    const done = steps.filter(step => step.state === "complete" && !step.outcome).length;
+    sections.push({
+      id: "subagent", label: t("chat.subagentPill"), count: `${done}/${steps.length}`,
+      icon: <Users />, running: steps.some(step => step.state === "active"),
+      alert: steps.some(step => step.outcome),
+    });
+  }
+  if (todos.length) {
+    const done = todos.filter(item => item.status === "complete").length;
+    sections.push({
+      id: "todo", label: t("chat.todoPill"), count: `${done}/${todos.length}`,
+      icon: <ListChecks />, running: streaming && todos.some(item => item.status === "active"),
+    });
+  }
 
-  // A section whose data vanished collapses itself.
-  // Render-time adjustment (React re-renders before paint): an effect would
-  // flash the stale panel for a frame first.
-  const sectionData: Record<SectionId, number> = {
-    todo: todos.length,
-    subagent: steps.length,
-    files: files.length,
-  };
-  if (section && sectionData[section] === 0) setSection(null);
+  const active = sections.find(item => item.id === section);
+  if (section && !active) setSection(null);
+  useDismissOnOutsidePress(!!active, () => setSection(null), [bar]);
 
-  // Esc collapses the open panel.
-  useEffect(() => {
-    if (!section) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSection(null);
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [section]);
-
-  if (steps.length === 0 && files.length === 0 && todos.length === 0) return null;
-
-  const toggleSection = (id: SectionId) =>
-    setSection((current) => (current === id ? null : id));
-  const toggleChrome = () => {
+  function toggleChrome() {
     setSection(null);
-    const next = !chromeOpen;
-    writeChromeOpen(next);
-    setChromeOpen(next);
-  };
+    writeChromeOpen(!chromeOpen);
+    setChromeOpen(!chromeOpen);
+    bar.current?.querySelector<HTMLButtonElement>("[data-toggle-status]")?.focus({ preventScroll: true });
+  }
+
+  function close() {
+    bar.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    setSection(null);
+  }
 
   return (
-    <div className="relative" data-testid="run-status-strip">
-      <RunStatusPanel
-        section={section}
-        steps={steps}
-        todos={todos}
-        files={files}
-        perFile={perFile}
-        total={total}
-        live={streaming}
+    <div
+      ref={bar}
+      data-testid="run-status-strip"
+      className="@container relative flex min-h-8 items-center gap-1"
+      onBlur={event => {
+        if (!active || !(event.relatedTarget instanceof Node) || event.currentTarget.contains(event.relatedTarget)) return;
+        // The HTTP clipboard fallback temporarily focuses an offscreen
+        // textarea, then synchronously restores focus to the copy button.
+        queueMicrotask(() => {
+          if (bar.current && !bar.current.contains(document.activeElement)) setSection(null);
+        });
+      }}
+    >
+      {chromeOpen && (
+        <div
+          role="tablist"
+          aria-label={t("chat.runStatusLabel")}
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-y-0.5"
+          onKeyDown={event => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+            if (active && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+              const rows = bar.current?.querySelectorAll<HTMLButtonElement>("[data-run-key]");
+              if (!rows?.length) return;
+              event.preventDefault();
+              rows[event.key === "ArrowDown" ? 0 : rows.length - 1].focus();
+              return;
+            }
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            const tabs = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+            const index = tabs.indexOf(event.target as HTMLButtonElement);
+            const next = (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+            event.preventDefault();
+            tabs[next].focus();
+            if (active) setSection(sections[next].id);
+          }}
+        >
+          {sections.map(({ id, label, title, count, icon, running, alert }, i) => (
+            <div key={id} className="flex max-w-full items-center">
+              {i > 0 && <span aria-hidden className="mx-1.5 h-3.5 w-px bg-separator-border @max-[410px]:hidden" />}
+              <button
+                id={`${panelId}-${id}`}
+                role="tab"
+                type="button"
+                aria-selected={section === id}
+                aria-expanded={section === id}
+                aria-controls={section === id ? panelId : undefined}
+                title={title}
+                onClick={() => setSection(section === id ? null : id)}
+                className={cx(
+                  "group flex min-h-8 min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 text-body-2-regular",
+                  "outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none",
+                  "hover:bg-background-primary-hover hover:text-text-primary active:bg-background-primary-active",
+                  "aria-selected:bg-background-tertiary-default/60 aria-selected:text-text-primary",
+                  "@max-[410px]:gap-1 @max-[410px]:px-1.5",
+                  section === id ? "text-text-primary" : "text-text-secondary",
+                )}
+              >
+                {alert ? (
+                  <CircleAlert aria-hidden className="size-4 shrink-0 text-foreground-icon-error" />
+                ) : running ? (
+                  <BreathingDot active={streaming} />
+                ) : (
+                  <span aria-hidden className="shrink-0 [&>svg]:size-4 @max-[335px]:hidden">{icon}</span>
+                )}
+                {id === "files" ? (
+                  <>
+                    <span className="truncate @max-[380px]:sr-only">{label}</span>
+                    <span aria-hidden className="hidden truncate @max-[380px]:block">{t("files.tab")}</span>
+                  </>
+                ) : <span className="truncate">{label}</span>}
+                <span className="text-text-secondary tabular-nums">{count}</span>
+                {id === "files" && total && <LineStats stat={total} rolling />}
+                <ChevronUp aria-hidden className="size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-150 group-aria-selected:rotate-180 motion-reduce:transition-none @max-[410px]:hidden" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <StatusButton
+        data-toggle-status=""
+        className="ml-auto"
+        label={t(chromeOpen ? "chat.runStatusCollapse" : "chat.runStatusExpand")}
+        icon={chromeOpen ? PanelTopClose : PanelTopOpen}
+        onClick={toggleChrome}
       />
-      <div className="flex min-h-7 items-center gap-1.5">
-        {chromeOpen ? (
-          <RunStatusPills
-            section={section}
-            steps={steps}
-            todos={todos}
-            files={files}
-            stats={total}
-            streaming={streaming}
-            onToggle={toggleSection}
-          />
-        ) : (
-          <div className="flex-1" />
-        )}
-        <ChromeToggle open={chromeOpen} onToggle={toggleChrome} />
-      </div>
+      {active && (
+        <RunStatusPanel
+          key={active.id}
+          id={panelId}
+          section={active.id}
+          summary={summary}
+          sorted={sortByChanges}
+          onToggleSort={() => setSortByChanges(value => !value)}
+          onClose={close}
+          onHide={toggleChrome}
+        />
+      )}
     </div>
   );
 });

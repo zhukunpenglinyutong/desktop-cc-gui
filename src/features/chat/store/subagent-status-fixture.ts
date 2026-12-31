@@ -52,10 +52,10 @@ export function page(messages: Message[], subagentHistory: Message[] = []): Sess
 
 export function setup(messages: Message[] = [dispatch()], subagentHistory: Message[] = []) {
   const store = createStore<ChatStore>(() => ({
-    archivedSessionKeys: {},
+    archivedSessionKeys: {}, drafts: {}, composerAttachments: {},
     pendingPlanReviewsByKey: {},
     bySession: { [KEY]: { ...EMPTY_SESSION, messages, subagentHistory, nextBefore: 77 } },
-    openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], unseen: {}, providers: {}, models: {},
+    openTabs: [TAB], active: TAB, activeEngine: "omp", sessions: [], hiddenRemoteSessions: [], unseen: {}, providers: {}, models: {},
     restoredSessionKeys: { [KEY]: true }, streamingByKey: {}, retryingByKey: {},
   }) as unknown as ChatStore);
   const loadHistoryPage = vi.fn<LoadHistoryPage>(async () => page([]));

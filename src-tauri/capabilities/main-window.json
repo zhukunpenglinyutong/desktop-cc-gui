@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-window",
+  "description": "Restore the hidden main window when a desktop notification is clicked.",
+  "windows": ["main"],
+  "permissions": ["core:window:allow-show"]
+}

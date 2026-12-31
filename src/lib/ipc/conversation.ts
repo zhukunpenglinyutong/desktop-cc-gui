@@ -25,6 +25,8 @@ export interface SessionMeta {
   remote?: boolean;
   /** Absolute path of the transcript inside the distro (remote rows only). */
   remotePath?: string;
+  /** Frontend only. Two plugin sources gave different paths for the same row. */
+  remotePathConflict?: true;
   /** In-app channel this session last ran. Spawn injects that channel's env;
    * native CLI files stay official. Absent until a send remembers one. */
   provider?: string | null;
@@ -72,6 +74,7 @@ export interface Message {
   seq: number;
   /** Supplemental user input within the current Codex turn. */
   steerId?: string;
+  steerUncertain?: boolean;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
@@ -80,6 +83,11 @@ export interface Message {
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */
   args?: unknown;
+  /** Web export truncates tool payloads before transmission. */
+  argsOmitted?: number;
+  argsLang?: string;
+  resultOmitted?: number;
+  resultLang?: string;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
   /** Engine call id, shared by live events and transcript rows when available.
@@ -107,6 +115,9 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime identity shared by copies of a local prompt. Its source and
+   * computer-use permission stay in the sending client's weak collections. */
+  localPrompt?: { readonly requestId: string };
   /** Runtime-only grouping for output received without a local prompt.
    *  Retained when history loading renumbers a live row. */
   observedTurn?: number;

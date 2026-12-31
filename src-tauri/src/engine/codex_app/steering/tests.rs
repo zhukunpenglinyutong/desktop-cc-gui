@@ -4,6 +4,8 @@ use crate::event_sink::{Emit, EventSink, PLUGIN_AGENT_EVENT_NAME};
 use std::process::Stdio;
 use tokio::process::{Child, Command};
 
+mod writes;
+
 struct Noop;
 impl Emit for Noop {
     fn emit_json(&self, _: &str, _: &str) {}
@@ -54,6 +56,7 @@ fn chat_for(
         allowed_tools: None,
         no_tools: false,
         workspace_extensions: false,
+        wsl: false,
     };
     let started = TurnStarted {
         thread_id: "thread".into(),
@@ -249,6 +252,10 @@ async fn only_live_persistent_chat_can_register_and_queued_writes_recheck_owners
         )
     };
     for excluded in [
+        SendRequest {
+            wsl: true,
+            ..req.clone()
+        },
         SendRequest {
             no_tools: true,
             ..req.clone()

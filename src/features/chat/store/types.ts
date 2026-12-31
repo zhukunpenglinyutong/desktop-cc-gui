@@ -29,6 +29,8 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** Explicit submit of a restored prompt, even after its banner was dismissed. */
+  retryInput?: boolean;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
@@ -160,10 +162,9 @@ export interface ChatStore {
   refreshEngines: () => Promise<void>;
   refreshWorkspaces: () => Promise<void>;
   /** 登记工作区（单个 / 多个目录同一入口，侧栏「添加工作区」支持一次多选）：
-   *  返回真正登记成功的路径（失败原因只留 actionError）——零工作区的
-   *  「新建会话」据此取首个成功目录接着开待发会话（见 use-chat-sidebar 的
-   *  handleAddWorkspace）。 */
-  addWorkspaces: (paths: string[]) => Promise<string[]>;
+   *  指定分组时需同时确认归组成功。返回成功路径供 useNewChatActions
+   *  开启会话，失败原因按行汇总到 actionError。 */
+  addWorkspaces: (paths: string[], groupId?: string) => Promise<string[]>;
   reorderWorkspaces: (ids: string[]) => Promise<void>;
   setWorkspacePinned: (id: string, pinned: boolean) => Promise<void>;
   removeWorkspace: (id: string) => Promise<void>;
@@ -321,15 +322,15 @@ export interface ChatStore {
     target?: ActiveSession | null,
   ) => void;
   /** Drop a queued message (default: the active session). */
-  removeQueued: (id: string, key?: string) => void;
+  removeQueued: (id: string, key?: string, pane?: ActiveSession) => void;
   /** Move a queued message one row up or down in the queue card; directions
    *  are screen-relative, see `QueueMoveDirection`. */
-  moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;
+  moveQueued: (id: string, direction: QueueMoveDirection, key?: string, pane?: ActiveSession) => void;
   /** Send one queued message now: it takes the head of the queue, and a
    *  running turn is stopped so the send is not left behind it. */
-  sendQueuedNow: (id: string, key?: string) => Promise<boolean>;
+  sendQueuedNow: (id: string, key?: string, pane?: ActiveSession) => Promise<boolean>;
   /** Drop every queued message from a session (default: the active one). */
-  clearQueue: (key?: string) => void;
+  clearQueue: (key?: string, pane?: ActiveSession) => void;
   /** Stop the running turn (default: the active session). */
   interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;

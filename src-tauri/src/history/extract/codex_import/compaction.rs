@@ -9,6 +9,7 @@ pub(super) struct Compaction {
     // A task can start without a prompt (native compaction), and a prompt
     // can start a request in a legacy rollout without task events.
     request_scope: usize,
+    identified_prompt: bool,
     public_message: bool,
     pending: Option<LineRow>,
     response_id: Option<String>,
@@ -83,13 +84,25 @@ impl Compaction {
         if event == "task_started" || changed_context {
             self.request_scope += 1;
             self.turn_id = record_id(&payload["turn_id"]);
+            self.identified_prompt = false;
             self.public_message = false;
         } else if kind == "session_meta" || matches!(event, "task_complete" | "turn_aborted") {
             self.request_scope += 1;
             self.turn_id = None;
+            self.identified_prompt = false;
             self.public_message = false;
         } else if kind == "response_item" && payload["role"] == "user" {
-            self.request_scope += 1;
+            let metadata = &payload["internal_chat_message_metadata_passthrough"];
+            let identified = self.turn_id.as_ref().is_some_and(|turn| {
+                metadata["turn_id"].as_str() == Some(turn.as_str())
+                    && payload["turn_id"].as_str().is_none_or(|id| id == turn)
+            });
+            // A steering message can arrive between a call and its receipt.
+            // Only consecutive prompts identified by the active turn share calls.
+            if !identified || !self.identified_prompt {
+                self.request_scope += 1;
+            }
+            self.identified_prompt = identified;
         } else if event == "item_completed" && type_str(&payload["item"]) == "AgentMessage" {
             // An explicit public reply must survive even when quoted verbatim.
             self.public_message = true;

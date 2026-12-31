@@ -50,7 +50,7 @@ function QueuedMessagePreview({ item }: { item: QueuedMessage }) {
   const { t } = useTranslation();
   return (
     <div className="flex min-w-0 flex-wrap items-center gap-x-2">
-      {item.computerUse && <strong className="shrink-0">{t("chat.queueComputerUse")}</strong>}
+      {item.computerUse && <strong className="max-w-full basis-full break-words @[24rem]:basis-auto">{t("chat.queueComputerUse")}</strong>}
       <span
         className="min-w-0 max-w-full flex-[1_1_6rem] truncate text-body-regular text-text-primary"
         title={item.text}
@@ -85,13 +85,13 @@ function QueuedRow({ item, reversedIndex, count, onMove, onSendNow, onRemove }: 
   const canMoveDown = reversedIndex < count - 1;
   return (
     <div
-      className="group grid grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
+      className="group grid grid-cols-[18px_minmax(0,1fr)] @[24rem]:grid-cols-[18px_minmax(0,1fr)_auto] items-center gap-2 rounded-xl px-2 py-1.5 transition-colors hover:bg-background-tertiary-hover"
     >
       <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-button-primary text-caption-2-medium text-text-white">
         {position}
       </span>
       <QueuedMessagePreview item={item} />
-      <span className="flex shrink-0 items-center gap-0.5">
+      <span className="col-span-2 flex flex-wrap items-center justify-end gap-0.5 @[24rem]:col-span-1">
         {onMove && count > 1 && (
           <>
             <button
@@ -152,7 +152,7 @@ export function MessageQueue({ queue, onRemove, onMove, onSendNow, onClear, clas
   return (
     <div
       className={cx(
-        "flex flex-col rounded-2xl border border-separator-border bg-background-secondary-default shadow-dropdown",
+        "@container flex flex-col rounded-2xl border border-separator-border bg-background-secondary-default shadow-dropdown",
         className,
       )}
     >

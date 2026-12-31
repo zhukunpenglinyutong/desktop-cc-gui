@@ -87,6 +87,168 @@ function pill(label: string): Element {
 }
 
 describe("RunStatusStrip", () => {
+  it("opens compact sections in order and closes outside without collapsing the strip", async () => {
+    seed(TURN, true);
+    await renderStrip();
+    const files = pill("文件变更");
+    expect(files.getAttribute("title")).toBe("已编辑 1 个文件");
+    expect(files).toBe(container.querySelector('[role="tab"]'));
+    expect(files.getAttribute("aria-expanded")).toBe("false");
+    await click(files);
+    expect(files.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[role="tabpanel"]')?.id).toBe(files.getAttribute("aria-controls"));
+    await act(async () => {
+      document.body.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    });
+    expect(files.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector('[role="tabpanel"]')).toBeNull();
+    await click(files);
+    await click(container.querySelector('[aria-label="关闭"]')!);
+    expect(document.activeElement).toBe(files);
+  });
+
+  it("sorts by changed lines without losing the selection and navigates back one layer per Escape", async () => {
+    seed([
+      msg(1, "tool", "edit_file", "/ws/src/a.ts"),
+      { ...msg(2, "tool", "edit_file", "/ws/other/a.ts"), args: { content: "x\n".repeat(20) }, result: "ok" },
+      msg(3, "tool", "edit_file", "/ws/no-stats.ts"),
+    ], false);
+    await renderStrip();
+    const files = pill("文件变更");
+    await click(files);
+    const paths = () => [...container.querySelectorAll("[data-run-file]")].map(row => row.getAttribute("data-run-file"));
+    expect(paths()).toEqual(["src/a.ts", "other/a.ts", "no-stats.ts"]);
+    expect(container.querySelector('[data-run-file="src/a.ts"]')?.textContent).toContain("src/");
+    expect(container.querySelector('[data-run-file="other/a.ts"]')?.textContent).toContain("other/");
+    await click(container.querySelector("[aria-label='文件选项']")!);
+    await click(container.querySelector("[aria-pressed='false']")!);
+    expect(paths()).toEqual(["other/a.ts", "src/a.ts", "no-stats.ts"]);
+    await click(container.querySelector("[data-run-file]")!);
+    expect(container.querySelector('[data-testid="run-file-detail"]')?.textContent).toContain("other/a.ts");
+    await click(container.querySelector("[aria-label='下一项']")!);
+    expect(container.querySelector('[data-testid="run-file-detail"]')?.textContent).toContain("src/a.ts");
+    expect(container.textContent).toContain("此会话没有可预览的文件差异");
+    const escape = async (isComposing = false) => {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing, cancelable: true }));
+      });
+    };
+    await escape(true);
+    expect(container.querySelector('[data-testid="run-file-detail"]')).not.toBeNull();
+    await escape();
+    expect(document.activeElement?.getAttribute("data-run-file")).toBe("src/a.ts");
+    await escape();
+    expect(document.activeElement).toBe(files);
+    expect(container.querySelector('[role="tabpanel"]')).toBeNull();
+    await click(files);
+    expect(paths()).toEqual(["other/a.ts", "src/a.ts", "no-stats.ts"]);
+  });
+
+  it("moves from the summary into the list, and leaves no hidden menu in the Escape stack", async () => {
+    seed(TURN, true);
+    await renderStrip();
+    const files = pill("文件变更") as HTMLButtonElement;
+    files.focus();
+    await click(files);
+    const press = (key: string) => act(async () => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    });
+    await press("ArrowDown");
+    const row = container.querySelector<HTMLButtonElement>("[data-run-file]")!;
+    expect(document.activeElement).toBe(row);
+    const options = container.querySelector<HTMLButtonElement>("[aria-label='文件选项']")!;
+    options.focus();
+    await click(options);
+    expect(options.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => row.focus());
+    expect(options.getAttribute("aria-expanded")).toBe("false");
+    await click(row);
+    await press("Escape");
+    expect(document.activeElement?.getAttribute("data-run-file")).toBe("src/a.ts");
+  });
+
+  it("keeps a file open across temporary clipboard focus and closes on tabbing outside", async () => {
+    seed(TURN, false);
+    await renderStrip();
+    await click(pill("文件变更"));
+    await click(container.querySelector("[data-run-file]")!);
+    const back = document.activeElement as HTMLElement;
+    const external = document.body.appendChild(document.createElement("textarea"));
+    try {
+      await act(async () => { external.focus(); back.focus(); });
+      expect(container.querySelector("[data-testid='run-file-detail']")).not.toBeNull();
+      await act(async () => external.focus());
+      expect(container.querySelector("[role='tabpanel']")).toBeNull();
+    } finally {
+      external.remove();
+    }
+  });
+
+  it("keeps duplicate task names distinct within and across phases", async () => {
+    seed([todoMsg(1, { replace: true, items: [
+      { content: "测试", phase: "客户端", detail: "检查视图" },
+      { content: "测试", phase: "服务端", detail: "检查 API" },
+      { content: "测试", phase: "服务端", detail: "检查数据库" },
+    ] })], true);
+    await renderStrip();
+    await click(pill("任务"));
+    await click(container.querySelectorAll("[data-todo-item-key]")[1]);
+    const detail = () => container.querySelector("[data-testid='todo-detail-overlay']")?.textContent;
+    expect(detail()).toContain("检查 API");
+    await click(container.querySelector('[aria-label="下一项"]')!);
+    expect(detail()).toContain("检查数据库");
+    await click(container.querySelector('[aria-label="返回任务列表"]')!);
+    expect(document.activeElement).toBe(container.querySelectorAll("[data-todo-item-key]")[2]);
+  });
+
+  it("does not count an explicitly failed standalone agent as a successful task", async () => {
+    seed([{ ...msg(1, "tool", "Agent"), result: { isError: true } }], false);
+    await renderStrip();
+    const agents = pill("子代理");
+    expect(agents.textContent).toContain("0/1");
+    await click(agents);
+    expect(container.querySelector("[data-agent-step-key]")?.textContent).toContain("失败");
+    expect(container.textContent).not.toContain("全部完成");
+  });
+
+  it("keeps terminal errors distinct from success and only uses individual duration in the list", async () => {
+    seed([
+      { ...msg(1, "tool", "task"), args: { tasks: [
+        { name: "review", agent: "gpt-6.3-astra", task: "检查测试" },
+        { name: "titles", agent: "gpt-6.3-astra", task: "检查命名" },
+      ] }, durationMs: 90_000 },
+      { ...msg(2, AGENT_STATUS_ROLE, ""), result: { details: { jobs: [
+        { id: "review", status: "timed_out", durationMs: 12000 }, { id: "titles", status: "completed" },
+      ] } } },
+    ], false);
+    await renderStrip();
+    const agents = pill("子代理");
+    expect(agents.textContent).toContain("1/2");
+    await click(agents);
+    const rows = container.querySelectorAll("[data-agent-step-key]");
+    expect(rows[0].textContent).toContain("超时");
+    expect(rows[0].textContent).not.toContain("已完成");
+    expect(rows[0].textContent).toContain("12.0s");
+    expect(rows[1].querySelector("time")).toBeNull();
+    await click(rows[0]);
+    const detail = container.querySelector("[data-testid='subagent-detail-overlay']");
+    expect(detail?.textContent).toContain("gpt-6.3-astra");
+    expect(detail?.textContent).toContain("检查测试");
+  });
+
+  it("does not carry an open detail into another session with an identical file path", async () => {
+    seed(TURN, true);
+    await renderStrip();
+    await click(pill("文件变更"));
+    await click(container.querySelector("[data-run-file]")!);
+    await act(async () => {
+      useChatStore.setState({ bySession: { other: { messages: TURN, streaming: false } as never } });
+      root.render(<RunStatusStrip sessionKey="other" engine="pi" workspacePath={WS} />);
+    });
+    expect(pill("文件变更").getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector("[data-testid='run-file-detail']")).toBeNull();
+  });
+
   it("does not reread a completed edit payload when assistant text grows", async () => {
     const readContent = vi.fn(() => "one\ntwo");
     const tool: Message = {
@@ -230,7 +392,7 @@ describe("RunStatusStrip", () => {
     expect(pill("子代理").textContent).toContain("0/1");
     // The +/− numbers render as odometer digit columns, so the pill's text
     // content is the 0-9 strip: read the semantic value instead.
-    const edited = pill("已编辑");
+    const edited = pill("文件变更");
     const additions = edited.querySelector("[data-testid='run-status-edit-additions']");
     const deletions = edited.querySelector("[data-testid='run-status-edit-deletions']");
     expect(additions?.getAttribute("aria-label")).toBe("+10");
@@ -247,7 +409,7 @@ describe("RunStatusStrip", () => {
       ] } },
     }], false);
     await renderStrip();
-    const edited = pill("已编辑");
+    const edited = pill("文件变更");
     expect(edited.querySelector("[data-testid='run-status-edit-additions']")?.getAttribute("data-value")).toBe("1");
     await click(edited);
     expect(container.querySelectorAll("[data-testid='run-status-files'] li")).toHaveLength(1);
@@ -263,14 +425,14 @@ describe("RunStatusStrip", () => {
     );
 
     // Single-open: switching pills swaps the panel.
-    await click(pill("已编辑"));
+    await click(pill("文件变更"));
     expect(container.querySelector("[data-testid='run-status-subagents']")).toBeNull();
     expect(container.querySelector("[data-testid='run-status-files']")?.textContent).toContain(
       "a.ts",
     );
 
     // Same pill toggles closed…
-    await click(pill("已编辑"));
+    await click(pill("文件变更"));
     expect(container.querySelector("[data-testid='run-status-files']")).toBeNull();
 
     // …and Esc collapses an open panel.
@@ -355,7 +517,7 @@ describe("RunStatusStrip", () => {
       false,
     );
     await renderStrip();
-    await click(pill("已编辑"));
+    await click(pill("文件变更"));
     const files = container.querySelector("[data-testid='run-status-files']");
     expect(files?.textContent).toContain("a.ts");
     expect(files?.textContent).not.toContain("browser");
@@ -372,7 +534,7 @@ describe("RunStatusStrip", () => {
       false,
     );
     await renderStrip();
-    await click(pill("已编辑"));
+    await click(pill("文件变更"));
     expect(container.querySelector("[data-testid='run-status-files']")?.textContent).toContain(
       "old.ts",
     );
@@ -710,7 +872,8 @@ describe("RunStatusStrip", () => {
     await click(back!);
     expect(container.querySelector("[data-testid='todo-detail-overlay']")).toBeNull();
     expect(container.querySelectorAll("[data-todo-item-key]")).toHaveLength(1);
-    expect(document.activeElement?.getAttribute("data-todo-item-key")).toBe("定位页面查询零条数原因");
+    expect(document.activeElement?.getAttribute("data-todo-item-key")).toBe(row.getAttribute("data-todo-item-key"));
+    expect(document.activeElement?.textContent).toContain("定位页面查询零条数原因");
   });
 });
 

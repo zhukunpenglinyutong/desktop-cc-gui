@@ -4,7 +4,7 @@ use super::{extract_claude_line, ts_string, type_str, ImageMode, LineRow, LineRo
 /// `timestamp`) with three extras (reference engine/qoder_history.rs):
 /// `isSidechain` marks subagent transcripts, `toolUseResult` envelopes carry
 /// tool output, and the typed prompt is mirrored under `humanInput.text`.
-fn qoder_is_sidechain(value: &Value) -> bool {
+pub(super) fn qoder_is_sidechain(value: &Value) -> bool {
     match value.get("isSidechain") {
         Some(Value::Bool(true)) => true,
         Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
@@ -58,9 +58,8 @@ pub(super) fn extract_qoder_line(value: &Value, images: ImageMode) -> LineRows {
         .get("humanInput")
         .and_then(|input| input.get("text"))
         .and_then(Value::as_str)
-        .map(str::trim)
     {
-        Some(text) if !text.is_empty() => vec![LineRow::new("user", text.to_string(), ts)],
+        Some(text) if !text.trim().is_empty() => vec![LineRow::new("user", text.to_string(), ts)],
         _ => Vec::new(),
     }
 }

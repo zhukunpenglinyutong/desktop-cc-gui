@@ -746,9 +746,7 @@ export function useEngineModels(
       // effect: the request spawns the CLI, and disabled engines are hidden
       // from everything the flyout shows.
       for (const engine of engines.filter((e) => e.enabled)) {
-        probes.push(engine.id === "dsh" || engine.id === "codex"
-          ? probeCatalog(engine.id, ws, true, config)
-          : config.then(() => probeCatalog(engine.id, ws, true)));
+        probes.push(probeCatalog(engine.id, ws, true, config));
       }
     }
     await Promise.all(probes);

@@ -6,37 +6,97 @@ async fn native_compact_sends_the_thread_command_not_a_chat_message() {
     // `thread/compact/start`. A `turn/start` carrying "/compact" as input
     // makes the model answer a chat message and never compacts, which is
     // the reported bug.
+    for tier in [None, Some("default"), Some("priority")] {
+        check_compact_handshake(tier, "ok").await;
+    }
+    check_compact_handshake(Some("priority"), "reject-update").await;
+    check_compact_handshake(Some("priority"), "reject-start").await;
+    check_compact_handshake(Some("default"), "reject-start").await;
+    check_compact_handshake(Some("priority"), "cancel").await;
+}
+
+async fn check_compact_handshake(tier: Option<&str>, mode: &str) {
     let peer = r#"
 const assert = require('node:assert/strict');
-const methods = ['initialize', 'thread/resume', 'thread/compact/start'];
-let step = 0;
+const tier = process.argv[1];
+const mode = process.argv[2];
+const previous = tier === 'priority' ? null : 'priority';
+let updated = false;
+let pending;
+const methods = ['initialize', 'config/read', 'thread/resume'];
+if (tier) methods.push('thread/settings/update');
+if (mode === 'cancel') methods.push('test/release', 'thread/settings/update');
+else if (mode !== 'reject-update') methods.push('thread/compact/start');
+if (mode === 'reject-start') methods.push('thread/settings/update');
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
-  assert.equal(method, methods[step++], `unexpected method ${method}`);
-  let result = {};
+  assert.equal(method, methods.shift(), `unexpected method ${method}`);
+  let result = method === 'config/read' ? {config:{model_provider:null}} : {};
   if (method === 'thread/resume') {
     assert.equal(params.threadId, 'thread-123');
-    result = {thread: {id: 'thread-123'}, model: 'test-model'};
+    assert.equal(params.serviceTier, undefined);
+    result = {thread: {id: 'thread-123'}, modelProvider: 'openai', model: 'test-model', serviceTier: previous};
+  } else if (method === 'thread/settings/update') {
+    assert.deepEqual(params, {threadId: 'thread-123', serviceTier: updated ? previous : tier});
+    updated = true;
+    if (mode === 'cancel' && !pending) {
+      pending = id;
+      return process.stderr.write('ready\n');
+    }
+    if (mode === 'reject-update') {
+      const error = {code: -32602, message: 'tier rejected'};
+      return process.stdout.write(JSON.stringify({id, error}) + '\n');
+    }
+  } else if (method === 'test/release') {
+    return process.stdout.write(JSON.stringify({id: pending, result}) + '\n');
   } else if (method === 'thread/compact/start') {
     // The command names the thread and carries no prompt of its own.
-    assert.equal(params.threadId, 'thread-123');
-    assert.equal(params.input, undefined);
+    assert.deepEqual(params, {threadId: 'thread-123'});
+    if (mode === 'reject-start') {
+      const error = {code: -32600, message: 'compact rejected'};
+      return process.stdout.write(JSON.stringify({id, error}) + '\n');
+    }
   }
-  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n', () => {
-    if (method === 'thread/compact/start') process.exit(0);
-  });
-});
+  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n');
+}).on('close', () => assert.deepEqual(methods, []));
 "#;
-    let mut child = Command::new("node")
-        .args(["-e", peer])
+    let mut command = Command::new("node");
+    if mode == "cancel" {
+        command.stderr(Stdio::piped());
+    }
+    let mut child = command
+        .args(["-e", peer, tier.unwrap_or_default(), mode])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .expect("protocol test requires the project's Node runtime");
     let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+    let killed = Arc::new(AtomicBool::new(false));
+    let cancel = child.stderr.take().map(|mut ready| {
+        let killed = killed.clone();
+        let stdin = stdin.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut signal = [0; 6];
+            ready.read_exact(&mut signal).await.unwrap();
+            assert_eq!(&signal, b"ready\n");
+            killed.store(true, Ordering::SeqCst);
+            stdin
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .write_all(b"{\"method\":\"test/release\"}\n")
+                .await
+                .unwrap();
+        })
+    });
     let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
-    let req = compact_request();
+    let req = SendRequest {
+        service_tier: tier.map(str::to_owned),
+        ..compact_request()
+    };
     let (core, _registry, _emitter) = test_core();
     let result = handshake_and_start(
         &mut server,
@@ -44,16 +104,30 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
         &mut TurnState::new(req.session_id.clone()),
         &mut TurnView::default(),
         &req,
-        &Arc::new(AtomicBool::new(false)),
+        &killed,
         None,
         Some(Duration::from_secs(5)),
     )
     .await;
+    drop(server);
+    if let Some(cancel) = cancel {
+        cancel.await.unwrap();
+    }
     let status = timeout(Duration::from_secs(5), child.wait())
         .await
         .expect("protocol peer must exit")
         .unwrap();
     assert!(status.success(), "peer rejected the compaction handshake");
+    if mode != "ok" {
+        let error = result.err().expect("rejection must fail compaction");
+        let message = match mode {
+            "reject-update" => "tier rejected",
+            "cancel" => CANCELLED,
+            _ => "compact rejected",
+        };
+        assert!(error.contains(message), "{error}");
+        return;
+    }
     let started = result
         .expect("compaction handshake")
         .expect("the thread must open");
@@ -77,7 +151,8 @@ const started = (threadId, id) => send({method: 'turn/started', params: {threadI
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
   if (method === 'initialize') return send({id, result: {}});
-  if (method === 'thread/resume') return send({id, result: {thread: {id: threadId}}});
+  if (method === 'config/read') return send({id, result: {config: {model_provider: null}}});
+  if (method === 'thread/resume') return send({id, result: {modelProvider: 'openai', thread: {id: threadId}}});
   if (method === 'thread/compact/start') {
     ack = {id, result: {}};
     if (timing === 'first' || timing === 'early-after-ack') send(ack);

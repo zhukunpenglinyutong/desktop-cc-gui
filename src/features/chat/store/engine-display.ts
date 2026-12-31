@@ -5,6 +5,7 @@ import {
   bufferStreamPart,
   drainPending,
   patchSession,
+  holdWaitingInput,
   retryingKeys,
   resolveSessionEffort,
   resolveSessionModel,
@@ -182,7 +183,7 @@ export function onServed(
         [key]: {
           ...cur,
           ...(cur.codexSteer?.runId === event.runId && effort && effort !== "persistent" &&
-            { codexSteer: undefined }),
+            { ...holdWaitingInput(cur), codexSteer: undefined }),
           responseCheck: {
             ...prev,
             served: {

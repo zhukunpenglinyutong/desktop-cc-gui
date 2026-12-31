@@ -1,4 +1,4 @@
-import { restoreCodexPermission, tabPermission, watchCompactionPermission } from "../store/permissions";
+import { permissionRevision, restoreCodexPermission, tabPermission, watchCompactionPermission } from "../store/permissions";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -6,6 +6,7 @@ import {
   StatusBar,
   type ComposerInputHandle,
 } from "@/components/application/ai-chat/ai-chat-composer";
+import { resolveSessionProvider } from "../store/stream";
 import { MessageQueue } from "@/components/application/ai-chat/message-queue";
 import type { ContextSegment } from "@/components/application/agent-limits/agent-limits-card";
 import type { BranchInfo, Workspace } from "@/lib/ipc";
@@ -343,9 +344,10 @@ function useSessionCompaction(active: ActiveSession | null, sessionKeyValue: str
       if (!active || !key || streaming || compacting || inFlight.current.has(key)) return;
       const source = active;
       const initial = tabPermission(source.engine, source, useChatStore.getState().permission);
+      const revision = permissionRevision(source);
       let valid = true;
       const canResume = () => {
-        if (!valid) return false;
+        if (!valid || permissionRevision(source) !== revision) return false;
         const fallback = source.sessionId && initial === "bypass"
           ? { ...source, permission: "auto" as const } : source;
         return tabPermission(source.engine, restoreCodexPermission(fallback), useChatStore.getState().permission) === initial;
@@ -579,28 +581,68 @@ interface FooterProps {
   startNewChat: (workspacePath: string) => void;
 }
 
+function RecoveredInput({ active, session }: { active: ActiveSession; session: string }) {
+  const { t } = useTranslation();
+  const input = useChatStore(state => state.bySession[session]?.recoveredInput);
+  const provider = useChatStore(state => resolveSessionProvider(
+    active, state.bySession[session], state.providers[active.engine],
+  ) ?? null);
+  if (!input?.source || input.source.workspacePath !== active.workspacePath || input.source.engine !== active.engine) return null;
+  const changed = input.source.provider !== undefined && input.source.provider !== provider;
+  if (!input.computerUse && !changed) return null;
+  const update = (choice: "provider" | "text") => useChatStore.setState(state => {
+    const current = state.bySession[session];
+    if (current?.recoveredInput !== input || !input.source) return {};
+    const recoveredInput = choice === "text" ? { ...input, computerUse: false }
+      : { ...input, source: { ...input.source, provider } };
+    const error = current.error === t("chat.retryOriginalProvider") ? null : current.error;
+    return { bySession: { ...state.bySession, [session]: { ...current, recoveredInput, error } } };
+  });
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-caption-1-medium text-text-secondary">
+      {input.computerUse && <>
+        <strong>{t("chat.queueComputerUse")}</strong>
+        <button type="button" onClick={() => update("text")}>{t("chat.retryAsText")}</button>
+      </>}
+      {changed && <>
+        <span>{t("chat.retryOriginalProvider")}</span>
+        <button type="button" onClick={() => update("provider")}>{t("chat.retryUseProvider")}</button>
+      </>}
+    </div>
+  );
+}
+
 function QueuedMessagesAndErrors({
-  active, queue, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
+  active, queue: allItems, onRemoveQueued, onMoveQueued, onSendQueuedNow, onClearQueued,
   imageError, branchError, onDismissImageError, onDismissBranchError,
 }: FooterProps) {
   const { t } = useTranslation();
   const queueKey = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : "";
+  const visible = (item: QueuedMessage) => !item.source ||
+    (item.source.engine === active?.engine && item.source.workspacePath === active.workspacePath);
+  const queue = allItems.filter(visible);
   // 宽幕布: the queue follows the same track as the composer below it.
   const waiting = useChatStore(state => waitingSteers(state.bySession[queueKey]));
   const starting = waiting?.length ? queue.filter(item => waiting.includes(item)) : [];
   const wideLayout = useChatStore((s) => s.wideLayout);
   return (
     <>
-      {starting.map(item => (
-        <div key={item.id} role="status" className={centerColumnClass(wideLayout)}>
-          <div className="flex items-center gap-2 text-caption-1-medium text-text-secondary">
-            <span>{t("chat.steerStarting")}</span>
-            {item.images.length > 0 && <span>{t("chat.queueImages", { count: item.images.length })}</span>}
-            <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-            <button type="button" onClick={() => onRemoveQueued(item.id)}>{t("common.cancel")}</button>
+      {starting.length > 0 && (
+        <div className={centerColumnClass(wideLayout)}>
+          <div className="@container max-h-28 space-y-1 overflow-y-auto">
+            {starting.map(item => (
+              <div key={item.id} role="status" className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-caption-1-medium text-text-secondary">
+                <span className="min-w-0 break-words">{t("chat.steerStarting")}</span>
+                {item.images.length > 0 && <span>{t("chat.queueImages", { count: item.images.length })}</span>}
+                <span className="order-last w-full min-w-0 truncate @[24rem]:order-none @[24rem]:w-auto @[24rem]:flex-1" title={item.text}>
+                  {item.text}
+                </span>
+                <button type="button" className="ml-auto shrink-0" onClick={() => onRemoveQueued(item.id)}>{t("common.cancel")}</button>
+              </div>
+            ))}
           </div>
         </div>
-      ))}
+      )}
       <MessageQueue
         queue={starting.length ? queue.filter(item => !starting.includes(item)) : queue}
         onRemove={onRemoveQueued}
@@ -611,6 +653,7 @@ function QueuedMessagesAndErrors({
       />
       <ErrorBanner message={imageError} onDismiss={onDismissImageError} />
       <ErrorBanner message={branchError} onDismiss={onDismissBranchError} />
+      {active && <RecoveredInput active={active} session={queueKey} />}
     </>
   );
 }
@@ -659,18 +702,23 @@ export function ConversationFooter(props: FooterProps) {
   } = props;
   /** Composer attachment chip lightbox: preview URL + display name. */
   const [zoomImage, setZoomImage] = useState<ZoomImage>(null);
+  const source = useChatStore(state => active
+    ? state.bySession[sessionKey(active.engine, active.sessionId, active.workspacePath)]?.recoveredInput?.source
+    : undefined);
+  const elsewhere = !!source && (source.engine !== active?.engine || source.workspacePath !== active.workspacePath);
   // The draft prop is the store's per-session value, so watching it covers
   // every change source at once: typing, submit-clear, and session switches
   // all re-emit with the latest text (empty string included).
   useEffect(() => {
-    pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft });
-  }, [draft]);
+    if (!elsewhere) pluginBus.emit(COMPOSER_DRAFT_TOPIC, { text: draft });
+    else setZoomImage(null);
+  }, [draft, elsewhere]);
 
   const { t } = useTranslation();
   // OS file drop target: the whole footer column (chips + composer + status
   // bar). Images become attachments, other files @mentions at the caret.
   const { dropRef, isDragOver } = useComposerFileDrop({
-    disabled: !onDropPaths,
+    disabled: elsewhere || !onDropPaths,
     onDropPaths,
     onDropFiles,
   });
@@ -690,13 +738,15 @@ export function ConversationFooter(props: FooterProps) {
         )}
         <QueuedMessagesAndErrors {...props} />
         <AttachmentChips
-          images={images}
+          images={elsewhere ? [] : images}
           previews={previews}
           onRemoveImage={onRemoveImage}
           onZoomImage={setZoomImage}
         />
         <ActiveRunStatus active={active} />
-        <ComposerOrRequest {...props} />
+        {elsewhere
+          ? <p role="status" className="text-body-medium text-text-secondary">{t("chat.sessionUnsentSourceChanged")}</p>
+          : <ComposerOrRequest {...props} />}
         <FooterStatusBar
           active={active}
           streaming={streaming}
@@ -711,7 +761,7 @@ export function ConversationFooter(props: FooterProps) {
         />
 
       </div>
-      <AttachmentLightbox zoom={zoomImage} onClose={() => setZoomImage(null)} />
+      <AttachmentLightbox zoom={elsewhere ? null : zoomImage} onClose={() => setZoomImage(null)} />
     </>
   );
 }

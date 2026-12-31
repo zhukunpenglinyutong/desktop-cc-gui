@@ -616,6 +616,29 @@ describe("useEngineModels refresh scope", () => {
     expect(pinModels).not.toHaveBeenCalled();
   });
 
+  it("手动刷新 OMP 等待配置时，旧查询不能改写仍在新目录中的选择", async () => {
+    const old = Promise.withResolvers<EngineCatalog>();
+    const config = Promise.withResolvers<CliConfig>();
+    const pinModels = vi.fn(noopPin);
+    vi.mocked(ipc.listEngineModels)
+      .mockReturnValueOnce(old.promise)
+      .mockResolvedValueOnce({ models: [{ id: "user", provider: "omp" }], authoritative: true });
+    await render({ models: { omp: "user" }, pinModels, workspacePath: "/local" });
+    expect(ipc.listEngineModels).toHaveBeenCalledTimes(1);
+    vi.mocked(ipc.getCliConfig).mockReturnValueOnce(config.promise);
+    let pending!: Promise<void>;
+    await act(async () => { pending = latest.refresh(); });
+    await act(async () => old.resolve({
+      models: [{ id: "stale", provider: "omp" }], authoritative: true,
+    }));
+    await act(async () => {
+      config.resolve({} as CliConfig);
+      await pending;
+    });
+    expect(latest.catalogs.omp.models[0].id).toBe("user");
+    expect(pinModels).not.toHaveBeenCalled();
+  });
+
   it("关闭面板后，等待配置读取的旧刷新不会启动新探测", async () => {
     await show([engineInfo("omp", true)], "/local");
     const config = Promise.withResolvers<CliConfig>();

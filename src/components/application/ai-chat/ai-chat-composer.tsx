@@ -320,8 +320,10 @@ export function Composer(props: ComposerProps = {}) {
   return (
     <div
       ref={wrapperRef}
+      data-file-mention-target={workspacePath && !disabledReason && !isCollapsed ? "" : undefined}
       className={cx(
         "relative flex w-full flex-col gap-1 rounded-2xl border p-2 shadow-xs",
+        "data-[file-mention-over]:ring-2 data-[file-mention-over]:ring-border-focus-ring",
         isCollapsed
           ? "h-2 gap-0 border-transparent bg-transparent p-0 shadow-none"
           : "border-separator-border bg-background-primary-default",

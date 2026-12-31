@@ -1,0 +1,1281 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<title>会话排序与筛选 · CC GUI 交互稿 2</title>
+<link rel="icon" href="data:image/png;base64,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">
+<!-- 独立原型。直接在浏览器打开，无网络请求，不使用应用数据。示例时间固定在 2026 年 12 月 30 日。 -->
+<style>
+/* Light / dark neutrals, 13/18px rows and the 30px pitch follow the app sidebar. */
+:root {
+  color-scheme: light;
+  --board:#e9edf2; --paper:#fff; --side:#f7f7f7; --hover:#ebebeb; --chip:#ebebeb;
+  --ink:#17191c; --body:#41464e; --quiet:#666b72; --row:#666; --edge:#e6e7ea;
+  --branch:#d4d4d4; --accent:#1559ce; --accent-bold:#144bb3; --tint:#eaf2ff;
+  --glow:#b4d0ff; --highlight:#d7e7ff; --cta:#1c2026; --on-cta:#fff;
+  --panel-shadow:0 18px 54px -18px rgb(36 47 66/.24),0 4px 12px -4px rgb(36 47 66/.08);
+  --popover:0 10px 32px -8px rgb(24 32 50/.17),0 2px 6px rgb(24 32 50/.05);
+  --sidebar:300px; --ease:cubic-bezier(.23,1,.32,1);
+  font: 14px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  color:var(--ink); background:var(--board); -webkit-font-smoothing:antialiased;
+  accent-color:var(--accent);
+}
+:root.dark {
+  color-scheme:dark; --board:#080a0e; --paper:#171717; --side:#111; --hover:#242424; --chip:#252525;
+  --ink:#f0f1f3; --body:#cdced1; --quiet:#a6aab1; --row:#c8c8c8; --edge:#303134;
+  --branch:#38383a; --accent:#8cbbff; --accent-bold:#b7d3ff; --tint:#1c2e49; --glow:#315589;
+  --highlight:#274775; --cta:#f0f1f3; --on-cta:#181819;
+  --panel-shadow:0 18px 60px -10px rgb(0 0 0/.66); --popover:0 12px 30px rgb(0 0 0/.42);
+}
+* { box-sizing:border-box }
+body,h1,h2,p { margin:0 }
+body { word-break:keep-all }
+#stage,#float,#tip { word-break:normal; overflow-wrap:anywhere }
+
+[hidden] { display:none!important }
+::selection { background:var(--highlight); color:var(--ink) }
+button,input,select { font:inherit; color:inherit }
+button { cursor:pointer; border:0; padding:0; background:none; line-height:inherit; -webkit-tap-highlight-color:transparent }
+button:disabled { cursor:not-allowed }
+button:focus-visible,input:focus-visible,[tabindex]:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+#stage button,#float button { display:inline-flex; align-items:center; justify-content:center; gap:7px; min-width:0;
+  transition:background-color 150ms ease,color 150ms ease,transform 150ms var(--ease) }
+#stage button:active:not(:disabled),#float button:active:not(:disabled) { transform:scale(.98) }
+#stage button.start,#float button.start { justify-content:flex-start; text-align:left }
+#stage button.end { justify-content:flex-end }
+#stage button.between { justify-content:space-between }
+#stage,.pop { font-variant-numeric:tabular-nums }
+.ic { width:var(--s,16px); height:var(--s,16px); fill:none; stroke:currentColor; stroke-width:1.85; stroke-linecap:round; stroke-linejoin:round; flex:none; pointer-events:none }
+.cut { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0 }
+.spacer { flex:1 }
+.sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap }
+#stage { display:flex; justify-content:center; align-items:center; padding:clamp(18px,5vh,58px) 36px max(92px,10vh); min-height:100vh; min-height:100dvh }
+.window { background:var(--paper); border-radius:16px; box-shadow:var(--panel-shadow);
+  display:grid; grid-template-columns:var(--sidebar) minmax(0,1fr); grid-template-rows:48px minmax(0,1fr);
+  width:min(100%,calc(616px + var(--sidebar))); height:clamp(584px,calc(100dvh - 140px),690px);
+  overflow:hidden; position:relative }
+.bar,.mac,.side,.guide,.bar-brand,.tools,.switcher,.switcher-actions,.foot,.row,
+.option,.caption,.form-head,.form-actions,.narrow-bar { display:flex; align-items:center; min-width:0 }
+.bar,.mac { border-bottom:1px solid var(--edge); gap:10px }
+.bar { padding:0 18px 0 24px; justify-content:space-between }
+.bar-brand { gap:9px; font-size:13px; font-weight:600 }
+.logo { width:23px; height:23px; flex:none }
+.slash { color:var(--branch); font-weight:400; margin:0 1px }
+.prototext { font-size:12px; font-weight:400; color:var(--quiet) }
+.tools { gap:4px }
+.tool,.square { border-radius:8px; color:var(--quiet); flex:none; height:28px }
+.tool { padding:0 9px; font-size:12px; font-weight:500 }
+.square { width:28px; position:relative }
+.tool:hover,.square:hover,.square[aria-expanded=true],.foot-button:hover { background:var(--hover); color:var(--ink) }
+.mac,.side { background:var(--side); border-right:1px solid var(--edge); user-select:none; -webkit-user-select:none }
+.mac { padding:0 12px 0 17px; gap:3px }
+.lights { display:flex; gap:8px; align-items:center }
+.lights i { background:#ff5f58; width:12px; height:12px; border-radius:50%; box-shadow:inset 0 0 0 .6px rgb(0 0 0/.13) }
+.lights i:nth-child(2) { background:#ffbf34 }
+.lights i:nth-child(3) { background:#28c840 }
+.side { flex-direction:column; align-items:stretch; padding:10px 12px 8px; min-height:0; color:var(--row); font-size:13px; font-weight:500; line-height:18px }
+.new { flex:none; border-radius:10px; padding:8px; margin-bottom:12px }
+.new:hover { color:var(--ink); background:var(--hover) }
+.switcher { justify-content:space-between; gap:4px; flex-wrap:wrap; flex:none; padding-bottom:8px; border-bottom:1px solid var(--edge); margin-bottom:6px }
+.switcher-actions { gap:2px; margin-left:auto }
+.switcher-actions .square { border-radius:50% }
+.square.active,.option.chosen,.entry-link,.scope .ic { color:var(--accent) }
+.switcher .square[aria-expanded=true],.switcher .square.active:hover,.entry-link:hover { color:var(--accent); background:var(--tint) }
+
+.square .dot { position:absolute; top:2px; right:2px; height:6px; width:6px; border-radius:50%; background:var(--accent) }
+.seg { display:flex; gap:2px; padding:2px; border-radius:8px; background:var(--paper); font-size:12px; letter-spacing:.15px; font-weight:500; max-width:100% }
+.seg button { flex:auto; border-radius:6px; min-height:24px; padding:0 5px; white-space:nowrap; color:var(--quiet) }
+.seg button:hover { color:var(--ink) }
+.seg [aria-selected=true],.seg [aria-pressed=true] { background:var(--hover); color:var(--ink); box-shadow:0 1px 2px rgb(0 0 0/.06) }
+.tree,.pop,.guide { scrollbar-width:thin; scrollbar-color:var(--branch) transparent }
+.tree { overflow:auto; overscroll-behavior:contain; flex:1; min-height:0; padding:0 0 10px; margin:0 -3px; scrollbar-width:none }
+.tree::-webkit-scrollbar { display:none }
+.workspace { margin:0 3px 3px }
+.repo { width:100%; padding:8px; border-radius:10px }
+.repo:hover { background:var(--hover); color:var(--ink) }
+.repo .num,.group .num { color:var(--quiet); font-size:11px; margin-left:auto }
+
+.empty { font-size:12px; margin:2px 8px 10px 32px; color:var(--quiet) }
+.bodywrap { overflow:clip }
+.group { width:calc(100% - 28px); margin:2px 0 0 28px; padding:5px 8px 5px 3px; border-radius:7px; font-size:12px }
+.group:hover { background:var(--hover) }
+.row { height:30px; padding:2px 8px 0 36px; position:relative; gap:10px }
+.row::before,.row::after { content:""; position:absolute; pointer-events:none; top:0; left:16px }
+.row::before { height:16px; width:11px; border:solid var(--branch); border-width:0 0 1px 1px; border-bottom-left-radius:5px }
+.row:not(:last-child)::after { height:100%; border-left:1px solid var(--branch) }
+.grouped .row { padding-left:51px }
+.grouped .row::before,.grouped .row::after { left:34px }
+#stage .thread { flex:1; gap:10px; border-radius:10px; height:28px; font-weight:500 }
+.thread:hover,.thread[aria-current=true] { background:var(--hover); color:var(--ink) }
+.thread[aria-current=true] { background:var(--highlight); color:var(--accent-bold) }
+.muted .thread[aria-current=true] { background:color-mix(in srgb,var(--highlight) 40%,var(--side)); color:var(--body) }
+.muted .thread > .ic { opacity:.55 }
+.thread .pinned { fill:currentColor; display:inline-block; vertical-align:-1px; margin-right:4px }
+.stamp { display:inline-flex; align-items:center; background:var(--chip); line-height:15px; font-size:11px; padding:1px 4px; border-radius:4px;
+  flex:none; white-space:nowrap; cursor:help; color:var(--row); letter-spacing:.2px }
+.pin-action { display:none!important; flex:none; width:24px; height:24px; color:var(--quiet); border-radius:6px }
+@media (hover:hover) {
+  .row:has(.thread:hover,.pin-action:hover) .pin-action { display:inline-flex!important }
+  .row:has(.thread:hover,.pin-action:hover) .stamp { display:none }
+  .pin-action:hover { background:var(--hover); color:var(--accent) }
+}
+.foot { gap:4px; margin-top:5px; padding-top:8px; border-top:1px solid var(--edge); font-size:13px }
+.foot-button { border-radius:8px; padding:7px 8px; color:var(--body) }
+.foot .width { margin-left:auto; font-size:12px }
+.grab { position:absolute; top:48px; bottom:0; left:calc(var(--sidebar) - 4px); width:8px; cursor:col-resize; touch-action:none; z-index:2 }
+.grab::after { content:""; position:absolute; background:var(--accent); opacity:0; width:2px; left:2px; top:0; bottom:0; transition:opacity 150ms }
+.grab:hover::after,.dragging .grab::after { opacity:.5 }
+.dragging { cursor:col-resize; user-select:none }
+.primary,.secondary { font-weight:500; font-size:13px; min-height:36px; padding:7px 15px; border-radius:10px; flex:none }
+.primary { background:var(--cta); color:var(--on-cta); box-shadow:0 1px 3px rgb(0 0 0/.1) }
+.primary:enabled:hover { background:color-mix(in srgb,var(--cta) 87%,var(--on-cta)) }
+.secondary { border:1px solid var(--edge); color:var(--body) }
+.secondary:hover { background:var(--side) }
+.narrow-bar {display:none}
+#tip,.pop { position:fixed; z-index:8 }
+.pop { background:var(--paper); width:min(266px,calc(100vw - 24px)); border-radius:16px; padding:10px; border:1px solid var(--edge);
+  box-shadow:var(--popover); overflow:auto; overscroll-behavior:contain; transform-origin:top right }
+.caption { font-weight:500; font-size:12px; color:var(--quiet); padding:4px 8px 5px; gap:8px; justify-content:space-between }
+.option { width:100%; min-height:32px; padding:6px 8px; border-radius:10px; font-weight:500; line-height:20px; font-size:14px; gap:8px }
+.option:hover,.option:focus-visible { background:var(--side) }
+.option.chosen { background:var(--tint) }
+.option+.option { margin-top:2px }
+hr { border:0; border-top:1px solid var(--edge); margin:8px 0 }
+#float .option .ic:last-child:not(:first-child) { margin-left:auto }
+#tip { background:var(--cta); color:var(--on-cta); border-radius:8px; pointer-events:none; font-size:12px; padding:7px 11px;
+  white-space:pre-line; max-width:min(300px,90vw); box-shadow:var(--popover); line-height:1.65; z-index:12; font-variant-numeric:tabular-nums }
+.form-head { justify-content:space-between; margin:0 0 9px 3px; font-weight:600 }
+.form-actions { gap:6px; margin-top:12px; flex-wrap:wrap; justify-content:flex-end }
+.field { display:block; margin:10px 2px; font-size:12px; color:var(--quiet) }
+.field input,.field select { display:block; width:100%; margin-top:4px; padding:7px 8px; border-radius:7px; color:var(--ink);
+  border:1px solid var(--branch); background:var(--paper); font-size:14px; caret-color:var(--accent) }
+.form-actions .primary { min-height:32px; padding:5px 12px }
+.compact { width:min(216px,calc(100vw - 24px)) }
+.pop .seg { background:var(--side) }
+.pop .seg [aria-pressed=true] { background:var(--paper) }
+.form-note { padding:4px 6px 6px; color:var(--quiet); font-size:12px; line-height:1.7 }
+
+/* Focused preview. The workspace trigger opens the same menu at 100%. */
+:root {
+  --canvas:#f0f2f5; --track:#f1f2f4; --surface:#fff; --key:#1c2026; --label:#5f646d;
+  --thumb:#fff; --quiet-line:#e7e9ec; --off:#c9ccd1; --track-on:#2b73e7;
+  --lift:0 1px 3px rgb(26 32 47/.13),0 1px 1px rgb(26 32 47/.035);
+  --menu-shadow:0 12px 25px -7px rgb(27 34 45/.12),0 2px 5px rgb(27 34 45/.045),0 0 0 .6px rgb(27 34 45/.06);
+}
+:root.dark {
+  --canvas:#1e1f22; --track:#353639; --surface:#28292c; --key:#f3f4f6; --label:#bbbec5;
+  --thumb:#505155; --quiet-line:#3d3f42; --off:#5d6065; --track-on:#387cea;
+  --lift:0 1px 3px rgb(0 0 0/.23); --menu-shadow:0 12px 24px -6px rgb(0 0 0/.3),0 2px 6px rgb(0 0 0/.15),0 0 0 .6px rgb(255 255 255/.08);
+}
+.side { position:relative }
+.switcher .square[aria-expanded=true], .switcher .square:hover { color:var(--ink); background:var(--hover) }
+.switcher .square.active { color:var(--accent) }
+.foot { justify-content:space-between; padding:7px 2px 0 8px; color:var(--quiet); font-size:12px }
+.foot .width { margin-left:0; font-weight:500 }
+.guide { display:flex; flex-direction:column; align-items:stretch; overflow:auto; min-width:0; min-height:0; background:var(--paper) }
+.board { display:flex; flex-direction:column; flex:auto; background:var(--canvas); min-height:max-content }
+.board-bar,.board-foot,.scenario,.metric,.demo-head,.times,.times>span,.feedback,.current-order { display:flex; align-items:center; min-width:0 }
+.board-bar,.board-foot { justify-content:space-between; gap:10px; padding:16px 24px; font-size:12px; color:var(--quiet) }
+.board-foot { padding-block:8px 14px }
+.scenario { gap:10px }
+.scenario .seg { background:color-mix(in srgb, var(--key) 6%,transparent); padding:2px; gap:0; border-radius:7px }
+.scenario .seg button { min-width:28px!important; height:23px; min-height:23px; border-radius:5px }
+.scenario .seg [aria-pressed=true] { background:var(--surface); color:var(--key); box-shadow:var(--lift) }
+.board .tool { padding-inline:7px; margin-right:-7px; font-size:12px; color:var(--body); background:transparent }
+.board .tool:hover,.board .tool[aria-expanded=true] { color:var(--ink); background:color-mix(in srgb, var(--key) 6%,transparent) }
+.board .zoom { color:var(--quiet) }
+.menu-space { display:grid; place-items:center; flex:auto; width:100%; padding-block:12px 16px; min-height:min-content }
+.magnifier { width:266px }
+.magnifier .session-menu { transform-origin:top left }
+.metric { gap:6px; line-height:18px; white-space:nowrap }
+.metric>.ic:first-child { margin-right:1px }
+.metric b { color:var(--body); font-weight:600 }
+
+.inspector { flex:none; padding:22px 32px 26px; border-top:1px solid var(--edge) }
+.current-order { gap:10px; font-size:12px; color:var(--quiet); flex-wrap:wrap }
+.current-order b { color:var(--body); font-weight:500; border-left:1px solid var(--branch); padding-left:10px; line-height:14px }
+.demo-head { gap:8px; margin-top:19px }
+.demo-head h2 { font-size:17px; font-weight:600; line-height:26px; letter-spacing:-.02em }
+.demo-head .pin-tool[aria-pressed=true] { color:var(--accent) }
+.demo-head .primary { min-height:33px; font-size:13px; padding:6px 12px; border-radius:9px }
+.times { margin-top:9px; gap:7px 22px; font-size:12px; color:var(--quiet); flex-wrap:wrap }
+.times span { gap:6px; white-space:nowrap }
+.times .emphasis { color:var(--ink); font-weight:500 }
+.feedback { margin-top:19px; gap:5px 12px; font-size:13px; line-height:21px; color:var(--quiet); flex-wrap:wrap }
+.feedback strong { font-weight:600; color:var(--accent-bold) }
+.feedback .exception { color:var(--quiet); font-size:12px }
+#float .session-pop { background:var(--surface); padding:0; border:0; width:266px; border-radius:13px; box-shadow:var(--menu-shadow); overflow-x:hidden }
+
+/* The menu is 266 px wide. Labels and targets stay legible at actual size. */
+.session-menu { display:grid; width:266px; grid-template-columns:minmax(0,1fr); gap:8px; padding:12px;
+  font-size:12px; line-height:18px; font-weight:500; background:var(--surface); color:var(--key);
+  border-radius:13px; box-shadow:var(--menu-shadow); white-space:nowrap; font-variant-numeric:tabular-nums;
+  user-select:none; -webkit-user-select:none }
+.session-pop .session-menu { box-shadow:none }
+.menu-row { display:flex; align-items:center; gap:7px; min-width:0 }
+.property { flex:0 0 32px; text-align:left; color:var(--label); font-weight:500; padding-left:2px }
+.segment { flex:1; display:flex; min-width:0; border-radius:8px; background:var(--track); padding:2px; gap:1px; height:29px }
+:is(#stage,#float) .segment button { flex:1 1 0; position:relative; color:var(--label); line-height:18px; border-radius:6px; font-size:12px; gap:4px; isolation:isolate }
+:is(#stage,#float) .segment button:hover { color:var(--key) }
+:is(#stage,#float) .segment button[aria-pressed=true] { color:var(--key); font-weight:600 }
+.segment .thumb { position:absolute; inset:0; z-index:-1; background:var(--thumb); border-radius:6px; box-shadow:var(--lift) }
+.segment button>span { display:inline-flex; align-items:center; gap:4px; justify-content:center; min-width:0; pointer-events:none }
+:is(#stage,#float) .segment button:focus-visible { outline-offset:0; z-index:1 }
+:is(#stage,#float) .segment button:active { transform:none!important }
+:is(#stage,#float) .reverse { border-radius:7px; gap:4px; height:29px; width:54px; font-size:12px; color:var(--key); background:var(--track) }
+:is(#stage,#float) .reverse:hover,:is(#stage,#float) .summary:hover { background:color-mix(in srgb,var(--key) 10%,var(--surface)) }
+.reverse .ic { stroke-width:2.1 }
+:is(#stage,#float) .quick-engines button:first-child { flex:.64 }
+:is(#stage,#float) .quick-engines button:not(:first-child) { flex:1.13 }
+.switch-line { padding-top:7px; border-top:1px solid var(--quiet-line); margin-top:1px }
+:is(#stage,#float) button.group-toggle { padding:0 2px; width:100%; min-height:24px; font-size:12px; border-radius:6px; justify-content:space-between; color:var(--body) }
+.group-toggle:hover { color:var(--ink) }
+.toggle-track { position:relative; flex:none; background:var(--off); border-radius:10px; width:30px; height:17px; transition:background-color 150ms ease }
+.toggle-track i { position:absolute; top:2px; left:2px; width:13px; height:13px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgb(0 0 0/.18) }
+.group-toggle[aria-checked=true] .toggle-track { background:var(--track-on) }
+.group-toggle[aria-checked=true] i { left:15px }
+:is(#stage,#float) .summary { flex:1; background:var(--track); height:29px; font-size:12px; color:var(--body); border-radius:8px; padding:0 8px; gap:6px; justify-content:flex-start }
+.summary>.ic { margin-left:auto; color:var(--label) }
+.summary .faces { display:inline-flex; align-items:center; gap:3px; color:var(--key) }
+.condensed .tiny { flex:none; width:90px }
+.style-1 .reverse { width:80px!important }
+.style-1 .fields button span { gap:6px }
+.many { align-items:flex-start }
+.many .property { padding-top:4px }
+:is(#stage,#float) button.all { font-size:12px; color:var(--accent); height:20px }
+.engine-grid { min-width:0; flex:1; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:5px }
+.engine-pick { position:relative; display:flex; color:var(--label); border-radius:7px; min-width:0; align-items:center; background:var(--track) }
+.engine-pick.included { color:var(--key); background:var(--track) }
+.engine-pick:not(.included) { background:transparent; box-shadow:inset 0 0 0 1px var(--quiet-line) }
+.engine-pick:not(.included) .ic { opacity:.55 }
+:is(#stage,#float) button.chip { justify-content:flex-start; height:28px; width:100%; gap:3px; font-size:11.5px; border-radius:7px; padding:0 5px }
+.chip[aria-disabled=true] { cursor:default }
+.chip-check { margin-left:auto; display:inline-flex; width:11px; color:var(--body); flex:none }
+:is(#stage,#float) .engine-pick button.only { display:none; position:absolute; right:3px; top:3px; border-radius:5px; font-size:10px; padding-inline:3px; height:22px; background:var(--surface); color:var(--accent) }
+.engine-pick:is(:hover,:focus-within) .chip-check { visibility:hidden }
+:is(#stage,#float) .engine-pick:is(:hover,:focus-within) button.only { display:inline-flex }
+.engine-pick:is(:hover,:focus-within) .chip .cut { max-width:40px }
+@media (max-height:745px) and (min-width:761px) {
+  #stage { padding:14px 24px 78px }
+  .window { height:clamp(540px,calc(100dvh - 92px),648px) }
+  .inspector { padding-block:17px 19px }
+  .board-bar { padding-top:13px }
+  .board-foot { padding-bottom:12px }
+  .demo-head,.feedback { margin-top:12px }
+  .menu-space { padding-block:10px 17px }
+}
+@media(max-width:930px) {
+  #stage { padding-inline:18px }
+  .prototext { display:none }
+  .bar { padding:0 12px 0 18px }
+  .board-bar,.board-foot,.inspector { padding-inline:18px }
+  .times { font-size:11.5px; column-gap:14px }
+}
+@media(max-width:760px) {
+  #stage { padding:10px 10px 86px; align-items:start }
+  .window { display:flex; flex-direction:column; width:100%; max-width:506px; max-height:calc(100dvh - 90px); height:auto; overflow:auto; scrollbar-width:none; border-radius:14px }
+  .window::-webkit-scrollbar { display:none }
+  .mac,.grab,#stage .foot,.prototext,.times { display:none }
+  .bar { flex:none; height:44px; padding:0 8px 0 14px; order:0 }
+  .bar-brand { gap:6px; font-size:12px }
+  .side { order:2; flex:none; height:clamp(365px,54dvh,530px); border:none; border-top:1px solid var(--edge); padding-block:6px 8px }
+  .guide { order:1; flex:none; overflow:visible; min-height:0 }
+  .new { margin:0; flex:1 }
+  .top-line { display:flex; align-items:center; gap:3px; margin-bottom:5px }
+  .narrow-bar { display:flex }
+  .tree { overscroll-behavior:auto }
+  .board-bar { padding:10px 14px 4px }
+  .board-foot { padding:4px 14px 9px }
+  .menu-space { padding:13px 0 17px }
+  .inspector { padding:11px 15px 13px }
+  .demo-head { margin-top:5px; gap:5px }
+  .demo-head .primary { font-size:12px; min-height:30px; padding:5px 9px }
+  .demo-head h2 { font-size:14px }
+  .feedback { gap:4px 8px; font-size:12px; margin-top:5px }
+  .in-app .ic { transform:rotate(-90deg) }
+  .current-order { gap:8px; font-size:11px }
+  .scenario { gap:5px }
+  .board-bar .tool { gap:3px!important }
+}
+@media (prefers-reduced-motion:reduce) {
+  #stage *,#float *,#tip { transition:none!important; animation:none!important }
+}
+
+.proto-picker {
+  position: fixed;
+  bottom: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2147483647;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(10, 10, 10, 0.82);
+  -webkit-backdrop-filter: blur(12px) saturate(1.4);
+  backdrop-filter: blur(12px) saturate(1.4);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08) inset,
+    0 8px 24px rgba(0, 0, 0, 0.24),
+    0 2px 6px rgba(0, 0, 0, 0.12);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  line-height: 1;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.proto-picker-highlight {
+  position: absolute;
+  top: 4px;
+  left: 0;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+/* The slide is enabled only after first paint (data-ready), so load doesn't animate. */
+.proto-picker[data-ready] .proto-picker-highlight {
+  transition:
+    transform 250ms cubic-bezier(0.23, 1, 0.32, 1),
+    width 250ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .proto-picker[data-ready] .proto-picker-highlight { transition: none; }
+}
+
+.proto-picker-item {
+  position: relative; /* sits above the highlight */
+  display: flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.55);
+  font: inherit;
+  cursor: pointer;
+  transition:
+    color 150ms ease-out,
+    transform 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .proto-picker-item:hover {
+    color: rgba(255, 255, 255, 0.85);
+  }
+}
+
+.proto-picker-item:active {
+  transform: scale(0.97);
+}
+
+.proto-picker-item:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.4);
+  outline-offset: 2px;
+}
+
+.proto-picker-item[data-active] {
+  color: #fff;
+}
+
+.proto-picker-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.proto-picker-replay {
+  padding: 0 10px;
+  font-size: 14px;
+}
+
+.proto-picker[data-position="top"] {
+  bottom: auto;
+  top: 24px;
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" width="0" height="0" style="position:absolute"><defs>
+<symbol viewBox="0 0 24 24" id="i-list-filter"><path d="M2 5h20"/><path d="M6 12h12"/><path d="M9 19h6"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-down-wide-narrow"><path d="m3 16 4 4 4-4"/><path d="M7 20V4"/><path d="M11 4h10"/><path d="M11 8h7"/><path d="M11 12h4"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-clock-3"><path d="M12 6v6h4"/><circle cx="12" cy="12" r="10"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-calendar-days"><path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="M8 14h.01"/><path d="M12 14h.01"/><path d="M16 14h.01"/><path d="M8 18h.01"/><path d="M12 18h.01"/><path d="M16 18h.01"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-check"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-folder-plus"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-folder-open"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-folder"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-message-square-plus"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M12 8v6"/><path d="M9 11h6"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-scan-search"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/><path d="m16 16-1.9-1.9"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-moon"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-pin"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-pin-off"><path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path d="m2 2 20 20"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-rotate-ccw"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-left"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-up"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-down"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-up-narrow-wide"><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/><path d="M11 12h4"/><path d="M11 16h7"/><path d="M11 20h10"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-chevron-up"><path d="m18 15-6-6-6 6"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-up-left"><path d="M7 17V7h10"/><path d="M17 17 7 7"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-layers"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-list"><path d="M3 5h.01"/><path d="M3 12h.01"/><path d="M3 19h.01"/><path d="M8 5h13"/><path d="M8 12h13"/><path d="M8 19h13"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-list-tree"><path d="M8 5h13"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="M3 10a2 2 0 0 0 2 2h3"/><path d="M3 5v12a2 2 0 0 0 2 2h3"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-zoom-in"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="11" x2="11" y1="8" y2="14"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-zoom-out"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-ruler"><path d="M21.3 15.3a2.4 2.4 0 0 1 0 3.4l-2.6 2.6a2.4 2.4 0 0 1-3.4 0L2.7 8.7a2.41 2.41 0 0 1 0-3.4l2.6-2.6a2.41 2.41 0 0 1 3.4 0Z"/><path d="m14.5 12.5 2-2"/><path d="m11.5 9.5 2-2"/><path d="m8.5 6.5 2-2"/><path d="m17.5 15.5 2-2"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-send-horizontal"><path d="M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z"/><path d="M6 12h16"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-settings-2"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-panel-left"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-chevron-down"><path d="m6 9 6 6 6-6"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-chevron-right"><path d="m9 18 6-6-6-6"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-x"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-plus"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-right"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-archive-restore"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h2"/><path d="M20 8v11a2 2 0 0 1-2 2h-2"/><path d="m9 15 3-3 3 3"/><path d="M12 12v9"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-history"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-search"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-eye"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-arrow-up-down"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-claude"><path fill="#D97757" stroke="none" fill-rule="evenodd" d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-codex"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 0 0-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 0 1 .476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 0 1 4.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 0 1-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 0 0 5.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0 0 10.205 0a5.947 5.947 0 0 0-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 0 0 4.162 1.713z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-grok"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-kimi"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M21.846 0a1.923 1.923 0 110 3.846H20.15a.226.226 0 01-.227-.226V1.923C19.923.861 20.784 0 21.846 0z"/><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-pi"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M1 1h16.5v11H12v5.5H6.5V23H1V1zm5.5 5.5V12H12V6.5H6.5z"/><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M17.5 12H23v11h-5.5V12z"/></symbol>
+<symbol viewBox="0 0 24 24" id="i-opencode"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/></symbol>
+</defs></svg>
+<main id="stage"></main>
+<div id="float"></div>
+<div id="tip" role="tooltip" hidden></div>
+<div id="live" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<nav class="proto-picker" aria-label="Prototype variants">
+  <span class="proto-picker-highlight" aria-hidden="true"></span>
+  <button class="proto-picker-item" data-active aria-current="true">三行直选</button>
+  <button class="proto-picker-item">两行收纳</button>
+  <button class="proto-picker-item">四行平铺</button>
+  <span class="proto-picker-divider" aria-hidden="true"></span>
+  <button class="proto-picker-item proto-picker-replay" aria-label="Replay animation (R)">↻</button>
+</nav>
+<script>
+'use strict';
+const $ = (selector, base=document) => base.querySelector(selector);
+const all = (selector, base=document) => [...base.querySelectorAll(selector)];
+const esc = text => String(text).replace(/[&<>"']/g, ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+const icon = (name,size=16,extra='') => `<svg aria-hidden="true" class="ic ${extra}" style="--s:${size}px"><use href="#i-${name}"></use></svg>`;
+const attr = text => `aria-label="${esc(text)}" title="${esc(text)}"`;
+const square = (action,name,label,cls='',more='') =>
+  `<button type="button" data-do="${action}" class="square ${cls}" ${attr(label)} ${more}>${icon(name)}</button>`;
+const popRoot = $('#float'), tip = $('#tip');
+const isSmall = matchMedia('(max-width:760px)');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const engines = {claude:'Claude Code',codex:'Codex CLI',opencode:'OpenCode',kimi:'Kimi CLI',grok:'Grok CLI',pi:'PI CLI'};
+const shortName = {claude:'Claude',codex:'Codex',opencode:'OpenCode',kimi:'Kimi',grok:'Grok',pi:'Pi'};
+const fields = {updated:'最后更新',created:'创建时间'};
+const modes = ['三行直选','两行收纳','四行平铺'];
+const directions = {
+  desc:{text:'倒序',hint:'最新在前',icon:'arrow-down'},
+  asc:{text:'正序',hint:'最早在前',icon:'arrow-up'}
+};
+const moment = (day,hour,minute=0) => Date.UTC(2026,11,day,hour,minute);
+const pad = n => String(n).padStart(2,'0');
+function calendar(t,kind='full'){
+  const d = new Date(t);
+  const md = pad(d.getUTCMonth()+1)+'/'+pad(d.getUTCDate());
+  const hm = pad(d.getUTCHours())+':'+pad(d.getUTCMinutes());
+  if (kind==='short') return md === calendar(s.now,'date') ? hm : md;
+  if (kind==='date') return md;
+  return d.getUTCMonth()+1+' 月 '+d.getUTCDate()+' 日  '+hm;
+}
+function ago(t) {
+  const age = Math.floor((s.now-t)/60000);
+  if (age<1) return '刚刚';
+  if (age<60) return age+'分钟';
+  if (age<1440) return Math.floor(age/60)+'小时';
+  return Math.floor(age/1440)+'天';
+}
+function example(){
+  const seeds=[
+    ['pay','claude','支付接口字段对照表',16,10,29,11,30,true],
+    ['pay','codex','支付回调重试',30,11,30,14,28],
+    ['pay','claude','导出对账清单',25,15,30,14,24],
+    ['pay','codex','FPay 数据迁移',18,9,30,14,23],
+    ['pay','claude','核对退款状态',28,16,30,11,8],
+    ['pay','codex','修复重复扣款提示',29,14,29,18,45],
+    ['pay','claude','补充结算测试',24,10,26,12,20],
+    ['gui','codex','侧边栏界面调整',22,10,30,14,16],
+    ['gui','claude','会话搜索优化',30,8,30,13,19],
+    ['gui','codex','关闭主界面后保留托盘',27,17,28,21,20],
+    ['docs','claude','更新快速开始',21,8,28,11,6],
+    ['docs','codex','补充安装说明',27,11,27,12,5],
+    ['pay','grok','结算异常处理',24,9,29,15,15],
+    ['pay','kimi','同步支付记录',22,17,28,17,5],
+    ['pay','pi','订单金额精度',29,9,30,12,14],
+    ['pay','opencode','梳理回调日志',28,9,30,10,4],
+    ['gui','opencode','对比深浅色主题',24,10,30,13,34],
+    ['gui','kimi','整理项目图标',20,11,26,10,4],
+    ['docs','grok','补充打包文档',26,11,29,9,10],
+  ];
+  return {now:moment(30,14,30),active:3,field:'updated',direction:'desc',tab:'live',count:2,
+    hidden:[],group:false,expanded:false,folded:new Set(['docs']),note:'',
+    repos:[{id:'pay',name:'FPay'},{id:'gui',name:'desktop-cc-gui'},{id:'docs',name:'docs-site'}],
+    archived:['FPay-legacy','notes-2025'],
+    rows:seeds.map(([repo,engine,title,day,hour,d,h,m,pin=false],id)=>
+      ({repo,engine,title,id,pin,created:moment(day,hour,30),updated:moment(d,h,m)}))};
+}
+let s=example(),width=300,preferredWidth=300,floating=null,lastKey=false,tipTimer,drag=null,actual=false;
+const query=new URLSearchParams(location.search);
+if(query.get('order')==='created') s.field='created';
+if(query.get('direction')==='asc') s.direction='asc';
+function rememberOrder(){
+  const url=new URL(location.href);
+  for(const [name,value,defaultValue] of [['order',s.field,'updated'],['direction',s.direction,'desc']]){
+    if(value===defaultValue) url.searchParams.delete(name);
+    else url.searchParams.set(name,value);
+  }
+  history.replaceState(null,'',url);
+}
+const active=()=>s.rows[s.active];
+const repoName=key=>s.repos.find(w=>w.id===key).name;
+const available=()=>s.count===1?['codex']:Object.keys(engines).slice(0,s.count);
+const selected=()=>available().filter(e=>!s.hidden.includes(e));
+const visible=r=>available().includes(r.engine) && !s.hidden.includes(r.engine);
+const direction=()=>directions[s.direction];
+const sortDescription=()=>fields[s.field]+' · '+direction().text+'（'+direction().hint+'）';
+function rowsFor(repo){
+  // Direction changes the order within a pin partition, never the partition order.
+  const sign=s.direction==='desc'?-1:1;
+  return s.rows.filter(r=>r.repo===repo && (visible(r)||r.id===s.active))
+    .sort((a,b)=>Number(b.pin)-Number(a.pin) || sign*(a[s.field]-b[s.field]) || b.id-a.id);
+}
+function position(){
+  const r=active();
+  return rowsFor(r.repo).filter(other=>!s.group||other.engine===r.engine).findIndex(other=>r===other)+1;
+}
+const rankText=n=>(s.group?'组内第 ':'第 ')+n+' 位';
+const stamp=row=>s.field==='created'?calendar(row.created,'short'):ago(row.updated);
+const details=row=>'创建时间　'+calendar(row.created)+'\n最后更新　'+calendar(row.updated);
+
+function thread(r,grouped=false){
+  const title=r.title+(visible(r)?'':'（筛选外的当前会话）');
+  const pinLabel=r.pin?'取消置顶':'置顶会话';
+  return `<div class="row${visible(r)?'':' muted'}" data-id="${r.id}">
+    <button class="thread start" data-do="select" aria-current="${r.id===s.active}" ${attr((r.pin?'已置顶，':'')+title)}>
+      ${grouped?'':icon(r.engine,12)}<span class="cut">${r.pin?icon('pin',12,'pinned'):''}${esc(r.title)}</span>
+    </button>
+    <button data-do="pin" class="pin-action" ${attr(pinLabel)}>${icon(r.pin?'pin-off':'pin',14)}</button>
+    <span class="stamp" tabindex="0" title="${esc(details(r))}" aria-label="${esc(details(r))}">${stamp(r)}</span>
+  </div>`;
+}
+function content(repo,rows){
+  if (!rows.length) return `<p class="empty">${s.rows.some(r=>r.repo===repo)?'没有符合筛选的会话':'还没有会话'}</p>`;
+  if (!s.group) return rows.map(r=>thread(r)).join('');
+  return available().map(e=>{
+    const group = rows.filter(r=>r.engine===e);
+    if(!group.length) return '';
+    const id=repo+'-'+e, closed=s.folded.has(id);
+    return `<div class="grouped">
+      <button data-do="fold" data-key="${id}" class="group start" aria-expanded="${!closed}">
+      ${icon(closed?'chevron-right':'chevron-down',12)}${icon(e,13)}${engines[e]}<span class="num">${group.length}</span>
+      </button><div class="bodywrap" ${closed?'hidden':''}>${group.map(r=>thread(r,true)).join('')}</div>
+    </div>`;
+  }).join('');
+}
+function treeView(){
+  if(s.tab==='archive') return s.archived.map((name,id)=> `<button class="repo start" data-do="restore" data-key="${id}" ${attr('恢复工作区 '+name)}>
+    ${icon('folder')}<span class="cut">${esc(name)}</span><span class="spacer"></span>${icon('archive-restore',15)}</button>`).join('') || '<p class="empty">没有已归档的工作区</p>';
+  return s.repos.map(repo=>{
+    const rows=rowsFor(repo.id);
+    const total=s.rows.filter(r=>r.repo===repo.id && available().includes(r.engine));
+    const closed=s.folded.has(repo.id);
+    return `<section class="workspace">
+      <button class="repo start" data-do="fold" data-key="${repo.id}" aria-expanded="${!closed}">
+        ${icon(closed?'folder':'folder-open')}<span class="cut">${esc(repo.name)}</span>
+        <span class="num">${s.hidden.length?total.filter(visible).length+'/':''}${total.length}</span>
+      </button>
+      <div class="bodywrap" ${closed?'hidden':''}>${content(repo.id,rows)}</div>
+    </section>`;
+  }).join('');
+}
+function controls(){
+  const archived=s.tab==='archive', nonDefault=s.hidden.length>0 || s.group || s.field!=='updated' || s.direction!=='desc';
+  const label='会话筛选与排序\n'+sortDescription()+'\n'+(!s.hidden.length?'全部引擎':selected().map(e=>engines[e]).join('、'))+(s.group?' · 按引擎分组':'');
+  return `<div class="switcher">
+    <div class="seg" role="group" aria-label="工作区视图">
+      <button data-do="live" aria-pressed="${!archived}">工作区</button>
+      <button data-do="archive" aria-pressed="${archived}">已归档 (${s.archived.length})</button>
+    </div>
+    <div class="switcher-actions" ${archived?'inert style="visibility:hidden"':''}>
+      <button class="square ${nonDefault?'active':''}" data-do="sort" aria-haspopup="dialog" aria-expanded="false" ${attr(label)}>
+        ${icon('list-filter')}${nonDefault?'<i class="dot"></i>':''}
+      </button>${square('add','folder-plus','添加示例工作区')}
+    </div>
+  </div>`;
+}
+function sidebar(){
+  return `<div class="top-line"><button class="new start" data-do="new">${icon('message-square-plus')}新建会话</button>
+    <div class="narrow-bar">${square('search','scan-search','搜索会话')}</div></div>
+    ${controls()}
+    <div class="tree">${treeView()}</div>
+    <div class="foot">
+      <span>侧栏宽度</span>
+      <button class="tool width" data-do="width" title="调整侧栏宽度">${width} px ${icon('chevron-down',13)}</button>
+    </div>`;
+}
+function scenarioControl(){
+  return `<div class="scenario" role="group" aria-label="示例引擎数量"><span>示例引擎</span>
+    <div class="seg">${[1,2,6].map(n=>`<button data-do="scenario" data-key="${n}" aria-pressed="${n===s.count}" ${attr('显示 '+n+' 个示例引擎')}>${n}</button>`).join('')}</div>
+  </div>`;
+}
+function selectedInfo(){
+  const r=active(), info=s.note || (s.field==='created'?'续聊不会改变创建时间。':'模拟续聊，看看会话会排在哪里。');
+  const tag=visible(r)?'':`<span class="exception">当前会话在筛选范围外</span>`;
+  return `<div class="demo-head">
+    ${icon(r.engine,17)}<h2 class="cut" title="${esc(r.title)}">${esc(r.title)}</h2>
+    ${square('pin',r.pin?'pin-off':'pin',r.pin?'取消置顶':'置顶会话','pin-tool',`aria-pressed="${r.pin}"`)}
+    <span class="spacer"></span>
+    <button class="primary" data-do="reply">${icon('send-horizontal',14)}模拟续聊</button>
+  </div>
+  <div class="times">
+    <span class="${s.field==='created'?'emphasis':''}">${icon('calendar-days',14)}创建 ${calendar(r.created)}</span>
+    <span class="${s.field==='updated'?'emphasis':''}">${icon('clock-3',14)}更新 ${calendar(r.updated)}</span>
+  </div>
+  <div class="feedback">
+    <strong>${rankText(position())}</strong><span>${esc(info)}</span>${tag}
+  </div>`;
+}
+function caption(){
+  return `<span>所有工作区</span><b>${fields[s.field]} · ${direction().text}</b><span>${direction().hint}</span>`;
+}
+function view(i){
+  closePop(); hideTip();
+  s.expanded=false;
+  requestAnimationFrame(measure);
+  return `<div class="window">
+    <div class="mac"><div class="lights" aria-hidden="true"><i></i><i></i><i></i></div><span class="spacer"></span>
+      ${square('search','scan-search','搜索会话')}${square('width','panel-left','调整侧栏宽度')}
+    </div>
+    <header class="bar">
+      <div class="bar-brand"><img class="logo" alt="" src="${$('link[rel=icon]').href}">CC GUI <span class="slash">/</span> 排序与筛选 <span class="prototext">交互稿 02</span></div>
+      <div class="tools"><button class="tool" data-do="reset" aria-label="重置示例">${icon('rotate-ccw',14)}重置</button>${themeButton()}</div>
+    </header>
+    <aside class="side" aria-label="侧栏预览">${sidebar()}</aside>
+    <div class="grab" title="拖动调整侧栏宽度，双击恢复 260 px"></div>
+    <section class="guide" aria-label="交互设计稿">
+      <div class="board">
+        <div class="board-bar">
+          ${scenarioControl()}
+          <button class="tool in-app" data-do="show" aria-expanded="false">${icon('arrow-up-left',14)}在侧栏打开</button>
+        </div>
+        <div class="menu-space"><div class="magnifier">${menu(i)}</div></div>
+        <div class="board-foot">
+          <span class="metric"></span>
+          <button class="tool zoom" data-do="zoom"></button>
+        </div>
+      </div>
+      <section class="inspector" aria-label="选中会话">
+        <div class="current-order">${caption()}</div>
+        <div class="info">${selectedInfo()}</div>
+      </section>
+    </section>
+  </div>`;
+}
+const variants=modes.map((_,i)=>()=>view(i));
+function popState(open){
+  const button=$('[data-do=show]');
+  if(!button)return;
+  button.setAttribute('aria-expanded',open);
+  button.lastChild.textContent=open?'收起菜单':'在侧栏打开';
+}
+function measure(){
+  const box=$('.magnifier'),pane=$('.menu-space');
+  if(!box || !pane)return;
+  const item=$('.session-menu',box);
+  const natural=item.offsetHeight;
+  const chrome=$('.board-bar').offsetHeight+$('.board-foot').offsetHeight;
+  const room=$('.guide').clientHeight-$('.inspector').offsetHeight-chrome-32;
+  const limit=Math.min(1.6,(pane.clientWidth-32)/266,isSmall.matches?1.4:room/natural);
+  const zoom=actual?1:Math.max(1,Math.floor(limit*10)/10);
+  box.style.width=266*zoom+'px';
+  box.style.height=natural*zoom+'px';
+  item.style.transform='scale('+zoom+')';
+  const control=$('.zoom');
+  control.innerHTML=icon(actual?'zoom-in':'zoom-out',14)+zoom.toFixed(1)+'×';
+  control.setAttribute('aria-label',actual?'放大预览':'按实际尺寸预览');
+  control.title=control.getAttribute('aria-label');
+  control.hidden=limit<1.1;
+  // 333 px is the measured height of the original, unfiltered two-engine menu.
+  const comparable=s.count===2 && !s.expanded;
+  $('.metric').innerHTML=icon('ruler',15)+'菜单高度 '+(comparable?' <span>333 px</span> '+icon('arrow-right',13):'')+`<b>${natural} px</b>`;
+}
+
+function themeButton(){
+  const dark=document.documentElement.classList.contains('dark');
+  return square('theme',dark?'sun':'moon',dark?'切换到浅色':'切换到深色');
+}
+
+function option(action,text,checked,attributes='',glyph=''){
+  return `<button data-do="${action}" class="option start ${checked?'chosen':''}" aria-pressed="${checked}" ${attributes}>
+    ${glyph?icon(glyph):''}${text}<span class="spacer"></span>${checked?icon('check'):''}</button>`;
+}
+// This is the same control in the large preview and in the sidebar.
+function segment(label,choices,cls=''){
+  return `<div role="group" aria-label="${label}" class="segment ${cls}">${choices.map(([action,key,text,on,title])=>
+    `<button data-do="${action}" data-key="${key}" aria-pressed="${on}" ${title?attr(title):''}>
+      ${on?'<i class="thumb"></i>':''}<span>${text}</span>
+    </button>`).join('')}</div>`;
+}
+function line(label,content,cls=''){
+  return `<div class="menu-row ${cls}">${label?`<span class="property">${label}</span>`:''}${content}</div>`;
+}
+function fieldPicker(){
+  return segment('排序依据',Object.keys(fields).map(key=>['order',key,fields[key],key===s.field,'按'+fields[key]+'排序']),'fields');
+}
+function directionToggle(full=false){
+  const d=direction(),next=s.direction==='desc'?'asc':'desc';
+  const label=`${d.text}，${d.hint}。切换为${directions[next].text}，${directions[next].hint}`;
+  return `<button class="reverse" data-do="direction" data-key="${next}" ${attr(label)}>
+    ${icon(d.icon,14)}${full?d.hint:d.text}
+  </button>`;
+}
+function directionPicker(){
+  return segment('排序方向',Object.entries(directions).map(([key,d])=>
+    ['direction',key,icon(d.icon,13)+d.text,s.direction===key,d.text+'，'+d.hint]));
+}
+function grouping(compact=false){
+  return segment('显示方式',[
+    ['layout','mix',compact?'混排':'时间混排',!s.group,'按时间混排'],
+    ['layout','group',compact?'分组':'按引擎分组',s.group,'按引擎分组']
+  ],compact?'tiny':'');
+}
+function groupingSwitch(){
+  return `<button class="group-toggle" data-do="layout" data-key="${s.group?'mix':'group'}"
+    role="switch" aria-checked="${s.group}" aria-label="按引擎分组">
+    按引擎分组<span class="toggle-track"><i></i></span>
+  </button>`;
+}
+const counts=key=>s.rows.filter(r=>r.engine===key).length;
+function quickEngines(){
+  return segment('按引擎筛选',[
+    ['all','all','全部',!s.hidden.length,'显示全部引擎'],
+    ...available().map(key=>['only',key,icon(key,13)+shortName[key],selected().length===1 && !s.hidden.includes(key),
+      `只看 ${engines[key]}（${counts(key)} 个会话）`])
+  ],'quick-engines');
+}
+function engineSummary(){
+  const list=selected();
+  const faces=list.slice(0,3).map(key=>icon(key,13)).join('');
+  const label=!s.hidden.length?'全部引擎':list.length===1?shortName[list[0]]:`已选 ${list.length} 项`;
+  return `<button class="summary" data-do="expand" aria-expanded="${s.expanded}"
+      aria-label="按引擎筛选，${label}" title="${list.map(e=>engines[e]).join('、')}">
+    <span class="faces">${faces}</span><span class="cut">${label}</span>${icon(s.expanded?'chevron-up':'chevron-down',13)}
+  </button>`;
+}
+function multiEngines(){
+  const chips=available().map(key=>{
+    const on=!s.hidden.includes(key),locked=on && selected().length===1;
+    const name=engines[key],n=counts(key);
+    const hint=locked?`${name}（${n} 个会话），至少保留一个引擎`:`${on?'隐藏':'显示'} ${name}（${n} 个会话）`;
+    return `<div class="engine-pick ${on?'included':''}">
+      <button class="chip" data-do="engine" data-key="${key}" aria-pressed="${on}" ${attr(hint)}
+        ${locked?'aria-disabled="true"':''}>
+        ${icon(key,12)}<span class="cut">${shortName[key]}</span><span class="chip-check">${on?icon('check',11):''}</span>
+      </button>
+      <button class="only" data-do="only" data-key="${key}" ${attr('只看 '+name)}>仅此</button>
+    </div>`;
+  }).join('');
+  return `<div class="engine-grid" role="group" aria-label="引擎多选">${chips}</div>`;
+}
+function engineList(expanded=false){
+  const label=expanded||s.hidden.length
+    ?`<button data-do="all" class="all" ${attr('显示全部引擎')}>全选</button>`:'引擎';
+  return line(label,multiEngines(),'many');
+}
+function menu(i){
+  const field=fieldPicker(),single=s.count===1;
+  const sortLine=line(i===1?'':'排序',field+directionToggle(i===1),'sort-line');
+  let rows=sortLine;
+  if(i===0 && !single) {
+    rows+=line('引擎',s.count===2?quickEngines():engineSummary());
+    if(s.count>2 && s.expanded)rows+=engineList(true);
+    rows+=`<div class="switch-line">${groupingSwitch()}</div>`;
+  } else if(i===1 && !single) {
+    rows+=line('',engineSummary()+grouping(true),'condensed');
+    if(s.expanded)rows+=engineList(true);
+  } else if(i===2){
+    rows=line('排序',field)+line('方向',directionPicker());
+    if(!single) rows+=engineList()+line('显示',grouping());
+  }
+  return `<div class="session-menu style-${i}" aria-label="会话排序与筛选" role="group">${rows}</div>`;
+}
+
+const formHead = title=>`<div class="form-head">${title}${square('close','x','关闭')}</div>`;
+function searchResults(q){
+  const matches=s.rows.filter(r=>available().includes(r.engine) && (r.title+' '+repoName(r.repo)).toLowerCase().includes(q.trim().toLowerCase()));
+  return matches.map(r=>`<button class="option start" data-do="select" data-id="${r.id}">
+      ${icon(r.engine,14)}<span class="cut">${esc(r.title)}</span></button>`).join('') || '<p class="form-note">没有匹配的会话</p>';
+}
+function popContent(key){
+  if(key==='sort') return menu(current);
+  if(key==='width') return '<div class="caption">侧栏宽度</div>'+[200,260,300,360,480].filter(n=>n<=maxWidth()).map(n=>
+    option('size',n+' px'+(n===260?'（默认）':''),n===width,`data-key="${n}"`)).join('');
+  if(key==='search') return `${formHead('搜索会话')}
+    <label class="field"><input name="q" type="search" autocomplete="off" aria-label="搜索会话" placeholder="输入会话或工作区名称"></label>
+    <div id="matches">${searchResults('')}</div>`;
+  const add=key==='add';
+  return `${formHead(add?'添加示例工作区':'新建示例会话')}
+    <form data-kind="${key}"><label class="field">${add?'工作区名称':'会话标题'}
+    <input name="name" required maxlength="50" autocomplete="off" placeholder="${add?'例如 mobile-app':'例如 核对订单状态'}"></label>
+    ${add?'':`<label class="field">工作区<select name="repo">${s.repos.map(w=>`<option ${active().repo===w.id?'selected':''} value="${w.id}">${esc(w.name)}</option>`).join('')}</select></label>
+      <label class="field">引擎<select name="engine">${available().map(e=>`<option value="${e}" ${!s.hidden.includes(e)&&active().engine===e?'selected':''}>${engines[e]}</option>`).join('')}</select></label>`}
+    <div class="form-actions"><button type="button" class="tool" data-do="close">取消</button><button class="primary" type="submit">${add?'添加':'创建'}</button></div></form>`;
+}
+function closePop(returnFocus=false){
+  if(!floating) return;
+  const {anchor}=floating;
+  if(floating.kind==='sort') popState(false);
+  floating=null;
+  anchor.setAttribute('aria-expanded','false');
+  popRoot.replaceChildren();
+  if(returnFocus && anchor.isConnected) anchor.focus({preventScroll:true});
+}
+function alignPop(){
+  if(!floating) return;
+  const {anchor,panel}=floating;
+  if(!anchor.isConnected || !anchor.offsetWidth) {closePop();return}
+  const rect=anchor.getBoundingClientRect();
+  const min=10, bottom=innerHeight-74, below=bottom-rect.bottom-6, above=rect.top-min-6;
+  const up = panel.scrollHeight>below && above>below;
+  panel.style.maxHeight=Math.max(100,up?above:below)+'px';
+  const bounds=$('.window').getBoundingClientRect();
+  const left=Math.max(bounds.left+min,Math.min(bounds.right-panel.offsetWidth-min,rect.right-panel.offsetWidth));
+  panel.style.left=left+'px';
+  panel.style.top=Math.max(min,Math.min(bottom-panel.offsetHeight,up?rect.top-panel.offsetHeight-6:rect.bottom+6))+'px';
+  panel.style.transformOrigin=`${Math.min(panel.offsetWidth-12,Math.max(12,rect.left+rect.width/2-left))}px ${up?'bottom':'top'}`;
+}
+function showPop(kind,anchor,keyboard=false){
+  closePop(); hideTip();
+  const panel=document.createElement('div');
+  const sort=kind==='sort';
+  panel.setAttribute('role','dialog');
+  panel.setAttribute('aria-label',sort?'会话排序与筛选':anchor.getAttribute('aria-label')||anchor.innerText);
+  panel.className='pop'+(kind==='width'?' compact':sort?' session-pop':'');
+  panel.innerHTML=popContent(kind);
+  popRoot.append(panel);
+  anchor.setAttribute('aria-expanded','true');
+  if(sort) popState(true);
+  floating={kind,anchor,panel};
+  alignPop();
+  if(!reduced.matches) panel.animate([{opacity:0,transform:'scale(.95)',filter:'blur(2px)'},{opacity:1,transform:'scale(1)',filter:'blur(0)'}],{duration:150,easing:'ease-out'});
+  const focus=$('input',panel) || (keyboard&&($('[aria-pressed=true]',panel)||$('button',panel)));
+  if(focus) focus.focus({preventScroll:true});
+}
+function hideTip(){
+  clearTimeout(tipTimer); tip.hidden=true;
+}
+function scheduleTip(el){
+  hideTip();
+  if(!el || !el.isConnected) return;
+  if(el.title){ el.dataset.tip=el.title; el.removeAttribute('title') }
+  if(!el.dataset.tip || el.getAttribute('aria-expanded')==='true') return;
+  tipTimer=setTimeout(()=>{
+    if(!el.isConnected || (floating && !popRoot.contains(el))) return;
+    tip.textContent=el.dataset.tip; tip.hidden=false;
+    const rect=el.getBoundingClientRect();
+    tip.style.left=Math.max(8,Math.min(innerWidth-tip.offsetWidth-8,rect.left+(rect.width-tip.offsetWidth)/2))+'px';
+    tip.style.top=(rect.top>tip.offsetHeight+12?rect.top-tip.offsetHeight-6:rect.bottom+6)+'px';
+    if(!reduced.matches) tip.animate([{opacity:0},{opacity:1}],{duration:150});
+  },500);
+}
+function announce(text){ $('#live').textContent=text }
+function openSelected(){
+  const r=active();
+  s.tab='live';
+  s.folded.delete(r.repo); s.folded.delete(r.repo+'-'+r.engine);
+}
+function ensureVisible(){
+  const currently=$('.thread[aria-current=true]'),tree=$('.tree');
+  if(!currently || !currently.offsetHeight) return;
+  const item=currently.getBoundingClientRect(),box=tree.getBoundingClientRect();
+  if(item.bottom>box.bottom-3) tree.scrollTop+=item.bottom-box.bottom+5;
+  if(item.top<box.top+3) tree.scrollTop+=item.top-box.top-5;
+}
+const visibleButton=sel=>all(sel).find(el=>el.offsetWidth);
+function refreshMenus(){
+  const hasPop=floating?.kind==='sort';
+  const before=$('.magnifier').getBoundingClientRect();
+  const startHeight=hasPop?floating.panel.offsetHeight:0;
+  const containers=[$('.magnifier'),...(hasPop?[floating.panel]:[])];
+  for(const box of containers){
+    const previous=$('.session-menu',box);
+    const offset=selector=>all(selector,box).map(el=>el.getBoundingClientRect().left);
+    const old=offset('.thumb,.toggle-track i');
+    const oldHeight=previous.offsetHeight;
+    box.innerHTML=menu(current);
+    const fresh=$('.session-menu',box);
+    fresh.style.transform=previous.style.transform;
+    if(reduced.matches)continue;
+    const next=all('.thumb,.toggle-track i',box);
+    const scale=fresh.getBoundingClientRect().width/266;
+    if(oldHeight===fresh.offsetHeight && old.length===next.length){
+      next.forEach((el,i)=>{
+        const dx=(old[i]-el.getBoundingClientRect().left)/scale;
+        if(Math.abs(dx)<1)return;
+        el.animate([{transform:`translateX(${dx}px)`},{transform:'none'}],{duration:180,easing:'cubic-bezier(.23,1,.32,1)'});
+      });
+    }
+  }
+  measure();
+  if(hasPop)alignPop();
+  const preview=$('.magnifier'),after=preview.getBoundingClientRect();
+  if(!reduced.matches && Math.abs(before.height-after.height)>1){
+    const duration=before.height<after.height?220:160;
+    const timing={duration,easing:'cubic-bezier(.23,1,.32,1)'};
+    preview.animate([{transform:`translateY(${before.top-after.top}px)`},{transform:'none'}],timing);
+    if(hasPop){
+      floating.panel.animate([{height:startHeight+'px'},{height:floating.panel.offsetHeight+'px'}],timing);
+    }
+  }
+}
+function render({reveal=false,animate=false,focus=null,keep=false}={}){
+  const was=$('.tree').scrollTop;
+  const prev=new Map(animate?all('.row').filter(node=>node.offsetHeight).map(node=>[node.dataset.id,node.getBoundingClientRect().top]):[]);
+  hideTip();
+  if(!keep)closePop();
+  if(reveal)openSelected();
+  $('.side').innerHTML=sidebar();
+  if(keep){
+    floating.anchor=$('[data-do=sort]');
+    floating.anchor.setAttribute('aria-expanded','true');
+  }
+  $('.scenario').outerHTML=scenarioControl();
+  $('.current-order').innerHTML=caption();
+  $('.info').innerHTML=selectedInfo();
+  refreshMenus();
+  $('.tree').scrollTop=was;
+  if(reveal)ensureVisible();
+  if(animate && !reduced.matches && was===$('.tree').scrollTop) {
+    for(const node of all('.row')){
+      const dy=prev.get(node.dataset.id)-node.getBoundingClientRect().top;
+      if(!dy || !node.offsetHeight)continue;
+      node.animate([{transform:`translateY(${dy}px)`},{transform:'translateY(0)'}],{duration:230,easing:'cubic-bezier(.23,1,.32,1)'});
+    }
+  }
+  if(focus && lastKey)visibleButton(focus)?.focus({preventScroll:true});
+}
+
+function reply(){
+  const old=position(),r=active();
+  const focus='[data-do=reply]';
+  r.updated=(s.now+=60000);
+  const now=position();
+  s.note=s.field==='created'?'已续聊，创建时间没变，位置不变。':old===now?'已续聊，位置不变。':'续聊后'+movement(old,now);
+  render({reveal:true,animate:true,focus});
+  announce(s.note);
+}
+function selectSession(id){
+  s.active=id; s.note='';
+  render({reveal:true,focus:'.thread[aria-current=true]'});
+  announce(active().title+'，'+rankText(position()));
+}
+function fold(btn){
+  const key=btn.dataset.key,body=btn.nextElementSibling,closed=s.folded.has(key);
+  const from=body.getBoundingClientRect().height;
+  body.getAnimations().forEach(a=>a.cancel());
+  if(closed) s.folded.delete(key); else s.folded.add(key);
+  btn.setAttribute('aria-expanded',String(closed));
+  $('svg use',btn).setAttribute('href','#i-'+(btn.classList.contains('repo')?(closed?'folder-open':'folder'):(closed?'chevron-down':'chevron-right')));
+  body.inert=!closed;
+  body.hidden=false;
+  if(reduced.matches){ body.hidden=!closed; return }
+  const h=closed?body.scrollHeight:0;
+  const motion=body.animate([{height:from+'px'},{height:h+'px'}],{duration:closed?240:160,easing:'ease-out'});
+  motion.onfinish=()=>{ body.hidden=!closed };
+}
+function maxWidth(){ return Math.min(480,Math.max(200,innerWidth-(innerWidth<=930?436:494))) }
+function resize(n=preferredWidth){
+  preferredWidth=Math.max(200,Math.min(480,n));
+  width=isSmall.matches?preferredWidth:Math.round(Math.min(maxWidth(),preferredWidth));
+  document.documentElement.style.setProperty('--sidebar',width+'px');
+  const label=$('.foot .width');
+  if(label) label.firstChild.textContent=width+' px ';
+  alignPop();
+  measure();
+}
+function reset(){
+  s=example(); rememberOrder();
+  closePop(); resize(300);
+  $('.tree').scrollTop=0;
+  render(); announce('已重置示例数据和排序');
+}
+function movement(from,to){
+  return `向${to<from?'前':'后'}移动了 ${Math.abs(to-from)} 位。`;
+}
+function menuClick(button){
+  const {do:action,key}=button.dataset;
+  const keep=popRoot.contains(button);
+  const from=position();
+  let focus=`[data-do="${action}"]`+(key?`[data-key="${key}"]`:'');
+  let animate=false;
+  if(action==='order' || action==='direction'){
+    if(action==='order')s.field=key;
+    else s.direction=key;
+    animate=true;
+    rememberOrder();
+    const to=position();
+    s.note=to===from?'排序已切换，位置不变。':movement(from,to);
+  } else if(action==='layout'){
+    s.group=key==='group';
+    s.note=s.group?'同一引擎的会话排在一起，组内置顶优先。':'所有引擎按时间混排，置顶优先。';
+  } else if(action==='expand'){
+    s.expanded=!s.expanded;
+    refreshMenus();
+    if(lastKey)$(focus,keep?popRoot:stage)?.focus({preventScroll:true});
+    return;
+  } else {
+    if(action==='all')s.hidden=[];
+    if(action==='only')s.hidden=available().filter(e=>e!==key);
+    if(action==='engine'){
+      const hidden=s.hidden.includes(key);
+      if(!hidden && selected().length===1)return;
+      s.hidden=hidden?s.hidden.filter(e=>e!==key):[...s.hidden,key];
+    }
+    s.note=s.hidden.length?`显示 ${selected().length} 个引擎的会话。`:'已显示全部引擎。';
+  }
+  render({reveal:true,animate,keep});
+  const root=keep?popRoot:$('.magnifier');
+  if(lastKey){
+    const next=$(focus,root) || $(`[data-do="${action}"]`,root) || $('[data-do=engine]',root);
+    next?.focus({preventScroll:true});
+  }
+  announce(sortDescription()+'。'+s.note);
+}
+
+document.addEventListener('click',event=>{
+  const btn=event.target.closest('button[data-do]');
+  hideTip();
+  if(floating && !popRoot.contains(event.target)) {
+    const same=btn===floating.anchor || (btn?.dataset.do==='show' && floating.kind==='sort');
+    closePop();
+    if(same) return;
+  }
+  if(!btn || btn.getAttribute('aria-disabled')==='true') return;
+  const {do:action,key}=btn.dataset;
+  const id=Number(btn.closest('[data-id]')?.dataset.id ?? s.active);
+  if(btn.closest('.session-menu')) return menuClick(btn);
+  switch(action) {
+    case 'theme':
+      document.documentElement.classList.toggle('dark');
+      btn.outerHTML=themeButton();
+      if(lastKey) $('[data-do=theme]').focus(); return;
+    case 'reset': return reset();
+    case 'close': return closePop(true);
+    case 'scenario': {
+      const n=Number(key);
+      if(s.count===n)return;
+      s.count=n;s.hidden=[];s.expanded=false;s.note='';
+      if(n===1)s.group=false;
+      if(!visible(active()))s.active=3;
+      render({reveal:true,focus:`[data-do=scenario][data-key="${n}"]`});
+      announce('切换到 '+n+' 个示例引擎');return;
+    }
+    case 'show':
+      if(s.tab==='archive'){s.tab='live';render()}
+      if(isSmall.matches) $('.switcher').scrollIntoView({block:'center'});
+      return showPop('sort',$('[data-do=sort]'),lastKey);
+    case 'sort':case 'width':case 'add':case 'new':case 'search':
+      return showPop(action,btn,lastKey);
+    case 'size':closePop(true);resize(Number(key));return;
+    case 'zoom':actual=!actual;measure();return;
+
+    case 'reply':return reply();
+    case 'select':return selectSession(id);
+    case 'pin': {
+      const r=s.rows.find(item=>item.id===id);
+      r.pin=!r.pin;
+      s.note=(r.pin?'已置顶':'已取消置顶')+'「'+r.title+'」。';
+      render({reveal:id===s.active,animate:true,focus:'.pin-tool'}); announce(s.note); return;
+    }
+    case 'fold':return fold(btn);
+    case 'live':case 'archive':
+      s.tab=action==='archive'?'archive':'live';
+      render({focus:`[data-do=${action}]`}); $('.tree').scrollTop=0;return;
+    case 'restore':
+      s.repos.push({id:'extra'+s.repos.length,name:s.archived.splice(Number(key),1)[0]});
+      s.tab='live'; render(); $('.tree').scrollTop=$('.tree').scrollHeight; return;
+  }
+});
+document.addEventListener('submit',event=>{
+  event.preventDefault();
+  const form=event.target, data=new FormData(form), name=data.get('name').trim();
+  const input=form.elements.namedItem('name');
+  if(!name || (form.dataset.kind==='add' && s.repos.some(r=>r.name===name))){
+    input.setCustomValidity(name?'这个工作区已经存在':'请输入名称');
+    input.reportValidity();return;
+  }
+  if(form.dataset.kind==='add'){
+    s.repos.push({name,id:'extra'+s.repos.length});
+    s.tab='live'; render(); $('.tree').scrollTop=$('.tree').scrollHeight;
+  }else{
+    s.now+=60000;
+    s.rows.push({title:name,id:s.rows.length,repo:data.get('repo'),engine:data.get('engine'),created:s.now,updated:s.now,pin:false});
+    selectSession(s.rows.length-1);
+  }
+});
+popRoot.addEventListener('input',event=>{
+  const input=event.target;
+  if(input.name==='name') input.setCustomValidity('');
+  if(input.name==='q'){ $('#matches').innerHTML=searchResults(input.value); alignPop() }
+});
+document.addEventListener('keydown',event=>{
+  lastKey=true; hideTip();
+  if(event.metaKey || event.ctrlKey || event.altKey) return;
+  if(event.key==='Escape' && s.expanded && (!floating || floating.kind==='sort')) {
+    const root=floating?.kind==='sort'?popRoot:stage;
+    event.preventDefault(); s.expanded=false; refreshMenus();
+    $('[data-do=expand]',root)?.focus({preventScroll:true});return;
+  }
+  if(!floating) return;
+  if(event.key==='Escape'){ event.preventDefault();closePop(true);return }
+  if(!['Tab','ArrowUp','ArrowDown'].includes(event.key)) return;
+  if(event.target.tagName==='SELECT' && event.key!=='Tab') return;
+  const controls=all('input,select,button',popRoot).filter(el=>el.offsetWidth && !el.disabled);
+  const backwards=event.key==='ArrowUp'||event.shiftKey;
+  const index=controls.indexOf(document.activeElement);
+  event.preventDefault();
+  controls[(index<0?(backwards?controls.length-1:0):(index+(backwards?-1:1)+controls.length)%controls.length)]?.focus();
+});
+document.addEventListener('pointerover',event=>{
+  if(event.pointerType==='touch') return;
+  const el=event.target.closest('[data-tip],[title]');
+  if(el && !el.contains(event.relatedTarget)) scheduleTip(el);
+});
+document.addEventListener('pointerout',event=>{
+  if(event.target.closest('[data-tip]') && !event.target.closest('[data-tip]').contains(event.relatedTarget)) hideTip();
+});
+document.addEventListener('focusin',event=>{if(lastKey) scheduleTip(event.target.closest('[data-tip],[title]'))});
+document.addEventListener('focusout',hideTip);
+document.addEventListener('scroll',event=>{hideTip(); if(floating && !popRoot.contains(event.target)) alignPop()},true);
+document.addEventListener('pointerdown',event=>{
+  lastKey=false; hideTip();
+  if(!event.target.closest('.grab')) return;
+  closePop();
+  drag={start:event.clientX,width};
+  document.documentElement.classList.add('dragging');
+  event.target.setPointerCapture(event.pointerId);
+});
+document.addEventListener('pointermove',event=>{ if(drag)resize(drag.width+event.clientX-drag.start) });
+document.addEventListener('lostpointercapture',()=>{drag=null;document.documentElement.classList.remove('dragging')});
+document.addEventListener('dblclick',event=>{if(event.target.closest('.grab'))resize(260)});
+window.addEventListener('resize',()=>resize());
+resize(width);
+
+
+// `variants` is an array of render functions, one per variant, in picker order.
+const stage = document.getElementById('stage');
+const picker = document.querySelector('.proto-picker');
+const highlight = picker.querySelector('.proto-picker-highlight');
+const items = [...picker.querySelectorAll('.proto-picker-item:not(.proto-picker-replay)')];
+const replay = picker.querySelector('.proto-picker-replay');
+let current = 0;
+
+function moveHighlight() {
+  const el = items[current];
+  highlight.style.width = el.offsetWidth + 'px';
+  highlight.style.transform = `translateX(${el.offsetLeft}px)`;
+}
+
+function mount(i) {
+  stage.innerHTML = '';
+  // Clear first, render next frame, so entrance animations re-run.
+  requestAnimationFrame(() => { stage.innerHTML = variants[i](); });
+}
+
+function setActive(i) {
+  if (i < 0 || i >= variants.length) return;
+  current = i;
+  items.forEach((el, j) => {
+    el.toggleAttribute('data-active', j === i);
+    if (j === i) el.setAttribute('aria-current', 'true');
+    else el.removeAttribute('aria-current');
+  });
+  moveHighlight();
+  const url = new URL(location);
+  url.searchParams.set('v', i + 1);
+  history.replaceState(null, '', url);
+  mount(i);
+}
+
+items.forEach((el, i) => el.addEventListener('click', () => setActive(i)));
+replay?.addEventListener('click', () => mount(current));
+window.addEventListener('resize', moveHighlight);
+
+document.addEventListener('keydown', (e) => {
+  if (/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const num = parseInt(e.key, 10);
+  if (num >= 1 && num <= variants.length) setActive(num - 1);
+  else if (e.key === 'ArrowRight') setActive((current + 1) % variants.length);
+  else if (e.key === 'ArrowLeft') setActive((current - 1 + variants.length) % variants.length);
+  else if (e.key === 'r' || e.key === 'R') mount(current);
+});
+
+const requested = parseInt(new URLSearchParams(location.search).get('v'), 10);
+setActive(requested >= 1 && requested <= variants.length ? requested - 1 : 0);
+// Enable the slide only after first paint, so load doesn't animate.
+requestAnimationFrame(() => requestAnimationFrame(() => picker.setAttribute('data-ready', '')));
+</script>
+<!--
+ISC License
+
+Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2023 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2025.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+—-
+
+The MIT License (MIT) (for portions derived from Feather)
+
+Copyright (c) 2013-2023 Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+CC GUI · src-tauri/icons/64x64.png, src/assets/model-icons/claude.svg, src/components/foundations/icons/engine-icon.tsx
+
+-->
+</body>
+</html>

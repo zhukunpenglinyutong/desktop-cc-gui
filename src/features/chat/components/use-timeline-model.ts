@@ -130,6 +130,9 @@ export function useTimelineVirtualizer(
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Measuring a row above the viewport can notify React while it attaches
+    // the row ref. Let that commit finish before rendering the new sizes.
+    useFlushSync: false,
     // Keep the visible row by key when an earlier history page arrives.
     anchorTo: "end",
     // End anchoring also pins row resizes within this distance. A negative

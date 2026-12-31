@@ -1,8 +1,9 @@
 "use client";
 
 import { useChatStore } from "@/features/chat/store";
+import { sessionsByKey } from "@/features/chat/store/session-utils";
 import type { MouseEvent as ReactMouseEvent } from "react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ThreadMenuState } from "@/components/application/ai-chat/thread-context-menu";
 import type {
   BlankMenuState,
@@ -22,8 +23,7 @@ import { useRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
 
 /** localStorage key for the collapsed workspace-group id set. */
 const COLLAPSED_GROUPS_KEY = "ccgui-next.sidebarCollapsedGroups:v1";
-/** Reserved id in the collapsed-group set for the 已归档 section (group ids
- *  are generated, so a sentinel can't collide). */
+/** Drag target for the archive entry, distinct from generated group ids. */
 export const ARCHIVED_SECTION_ID = "__archived__";
 
 function readCollapsedGroups(): Set<string> {
@@ -87,11 +87,23 @@ function writeExpandedWorkspaces(expanded: Set<string>) {
   }
 }
 
-/** Workspace expansion: likewise persisted. null = the user never toggled a
- *  workspace, so the built-in default (the first one open) still applies. */
-export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: string) {
-  const [expandedWorkspaces, setExpandedWorkspaces] = useState<Set<string> | null>(
-    readExpandedWorkspaces,
+interface WorkspaceExpansion {
+  expanded: Set<string> | null;
+  // One in-memory undo. An individual toggle or a new draft supersedes it.
+  beforeCollapse: Set<string> | null;
+}
+
+export function useExpandedWorkspaces(topLevelRepos: AiChatRepo[], activeThreadId?: string) {
+  const allRepos = useMemo(
+    () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
+    [topLevelRepos],
+  );
+  const [{ expanded: expandedWorkspaces, beforeCollapse }, setExpansion] = useState<WorkspaceExpansion>(
+    () => ({ expanded: readExpandedWorkspaces(), beforeCollapse: null }),
+  );
+  const defaults = useCallback(
+    () => new Set(allRepos.flatMap((r) => (r.defaultOpen && r.id ? [r.id] : []))),
+    [allRepos],
   );
   const isRepoExpanded = useCallback(
     (repo: AiChatRepo) =>
@@ -104,22 +116,27 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
     (repo: AiChatRepo) => {
       const id = repo.id;
       if (!id) return;
-      setExpandedWorkspaces((prev) => {
-        // First toggle materializes the current defaults, so workspaces the
-        // user never touched keep the state they were showing.
-        const base =
-          prev ??
-          new Set(
-            allRepos.flatMap((r) => (r.defaultOpen && r.id ? [r.id] : [])),
-          );
-        const next = new Set(base);
+      setExpansion(({ expanded }) => {
+        const next = expanded ? new Set(expanded) : defaults();
         if (next.has(id)) next.delete(id);
         else next.add(id);
-        return next;
+        return { expanded: next, beforeCollapse: null };
       });
     },
-    [allRepos],
+    [defaults],
   );
+  const canRestore = beforeCollapse !== null && topLevelRepos.some((r) => r.id && beforeCollapse.has(r.id));
+  const canCollapse = topLevelRepos.some((r) => r.id && isRepoExpanded(r));
+  function toggleAllWorkspaces() {
+    setExpansion(({ expanded, beforeCollapse }) => {
+      if (beforeCollapse) {
+        // A workspace may have been removed or archived while the tree was closed.
+        const restored = new Set(allRepos.flatMap((r) => r.id && beforeCollapse.has(r.id) ? [r.id] : []));
+        return { expanded: restored, beforeCollapse: null };
+      }
+      return { expanded: new Set(), beforeCollapse: expanded ?? defaults() };
+    });
+  }
   // Persist after commit, not inside the updater: React may replay updater
   // functions, and a replayed localStorage write would be a duplicate side
   // effect. null = the user never toggled, so there is nothing to store yet;
@@ -140,10 +157,55 @@ export function useExpandedWorkspaces(allRepos: AiChatRepo[], activeThreadId?: s
     );
     if (repo?.id) {
       setRevealedDraftId(activeThreadId);
+      const parent = topLevelRepos.find((r) => r.worktrees?.includes(repo));
+      if (parent && !isRepoExpanded(parent)) toggleRepoExpanded(parent);
       if (!isRepoExpanded(repo)) toggleRepoExpanded(repo);
     }
   }
-  return { isRepoExpanded, toggleRepoExpanded };
+  return { allRepos, isRepoExpanded, toggleRepoExpanded, canRestore, canCollapse, toggleAllWorkspaces };
+}
+
+/** Restore the old offset only for explicit undo. Wait for the expanding
+ *  disclosures, otherwise the shorter list clamps scrollTop. */
+export function useWorkspaceCollapseScroll(
+  { canRestore, toggleAllWorkspaces }: Pick<ReturnType<typeof useExpandedWorkspaces>, "canRestore" | "toggleAllWorkspaces">,
+  archived: boolean,
+) {
+  const list = useRef<HTMLDivElement>(null);
+  const offset = useRef(0);
+  const pending = useRef(false);
+  const handleToggleAll = () => {
+    pending.current = canRestore;
+    if (!canRestore) offset.current = list.current?.scrollTop ?? 0;
+    toggleAllWorkspaces();
+  };
+
+  useLayoutEffect(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    const panel = list.current;
+    if (!panel || archived || panel.scrollTop === offset.current) return;
+    const start = panel.scrollTop;
+    const transitions = panel.getAnimations?.({ subtree: true })
+      .filter((a) => "transitionProperty" in a && a.transitionProperty === "height") ?? [];
+    if (!transitions.length) {
+      panel.scrollTop = offset.current;
+      return;
+    }
+    // A wheel gesture or click during expansion takes precedence, even when
+    // the list was still too short for the wheel to change scrollTop.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    panel.addEventListener("wheel", cancel, { signal, passive: true });
+    panel.addEventListener("pointerdown", cancel, { signal });
+    void Promise.allSettled(transitions.map((a) => a.finished)).then(() => {
+      if (!signal.aborted && panel.scrollTop === start) panel.scrollTop = offset.current;
+      cancel();
+    });
+    return cancel;
+  }, [canRestore, archived]);
+  return { list, handleToggleAll };
 }
 
 /** Workspace right-click menu: pointer-anchored, one open at a time. The
@@ -209,13 +271,14 @@ export function useThreadMenu(
   onCopyThreadId?: (id: string) => void,
 ) {
   const [threadMenu, setThreadMenu] = useState<ThreadMenuState | null>(null);
+  const catalog = useChatStore((state) => sessionsByKey(state.sessions));
   const openThreadMenu = useCallback(
     (event: ReactMouseEvent<HTMLElement>, threadId: string) => {
       if (!onThreadAction && !onCopyThreadId) return;
       event.preventDefault();
-      setThreadMenu({ x: event.clientX, y: event.clientY, threadId });
+      setThreadMenu({ x: event.clientX, y: event.clientY, threadId, source: catalog.get(threadId) });
     },
-    [onThreadAction, onCopyThreadId],
+    [onThreadAction, onCopyThreadId, catalog],
   );
   const closeThreadMenu = useCallback(() => setThreadMenu(null), []);
   return { threadMenu, openThreadMenu, closeThreadMenu };

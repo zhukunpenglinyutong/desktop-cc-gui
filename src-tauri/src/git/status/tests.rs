@@ -230,3 +230,51 @@ fn status_omits_ahead_behind_without_upstream() {
     assert_eq!(status.ahead, None, "status={status:?}");
     assert_eq!(status.behind, None, "status={status:?}");
 }
+
+#[test]
+fn cached_removal_reports_both_staged_deletion_and_untracked_file() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+    commit_file(&repo, "README.md", "keep");
+    let mut index = repo.index().unwrap();
+    index.remove_path(Path::new("README.md")).unwrap();
+    index.write().unwrap();
+
+    let status = git_status_blocking(scratch.0.to_str().unwrap()).unwrap();
+    assert_eq!(status.staged.len(), 1);
+    assert_eq!(status.staged[0].status, "deleted");
+    assert_eq!(status.untracked.len(), 1);
+    assert_eq!(status.untracked[0].status, "added");
+    assert_eq!(status.staged[0].path, status.untracked[0].path);
+}
+
+#[test]
+fn nested_repositories_are_not_discardable() {
+    let scratch = Scratch::new();
+    let repo = Repository::init(&scratch.0).unwrap();
+    commit_file(&repo, "tracked", "base");
+    std::fs::remove_file(scratch.0.join("tracked")).unwrap();
+    for dir in ["embedded", "tracked"] {
+        let child = scratch.0.join(dir);
+        Repository::init(&child).unwrap();
+        std::fs::write(child.join("notes"), "keep").unwrap();
+    }
+    std::fs::write(scratch.0.join("ordinary"), "new").unwrap();
+    let status = git_status_blocking(scratch.0.to_str().unwrap()).unwrap();
+    assert!(status
+        .untracked
+        .iter()
+        .any(|f| f.path == "ordinary" && f.discardable));
+    assert!(status
+        .untracked
+        .iter()
+        .any(|f| f.path.starts_with("embedded")));
+    for f in status
+        .untracked
+        .iter()
+        .chain(&status.unstaged)
+        .filter(|f| f.path != "ordinary")
+    {
+        assert!(!f.discardable, "unexpected discard action for {f:?}");
+    }
+}

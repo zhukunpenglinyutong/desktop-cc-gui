@@ -39,7 +39,7 @@ export function startCreatorChat(workspacePath: string): string {
       }
     })
     .catch((error) => console.warn("[creator-skill] install failed", error));
-  dismissCenterSurfaces();
+  dismissCenterSurfaces("keepSplit");
   const { startNewChat, activeEngine, setDraft } = useChatStore.getState();
   startNewChat(workspacePath, activeEngine);
   const key = sessionKey(activeEngine, null, workspacePath);

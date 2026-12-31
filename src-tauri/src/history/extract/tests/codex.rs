@@ -305,3 +305,20 @@ fn codex_token_count_prefers_last_usage_and_attaches_context_window() {
         Some(1000000)
     );
 }
+
+#[test]
+fn codex_function_results_follow_call_ids_in_reverse_completion_order() {
+    let input = r#"{"type":"response_item","payload":{"type":"function_call","name":"read","call_id":"a","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call","name":"list","call_id":"b","arguments":"{}"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"b","output":"B"}}
+{"type":"response_item","payload":{"type":"function_call_output","call_id":"a","output":"A"}}"#;
+    let parsed = collect_session(
+        std::io::Cursor::new(input),
+        &extractor_for("codex", ImageMode::Collect),
+        &HashSet::new(),
+    );
+    assert_eq!(parsed.messages.len(), 2);
+    assert_eq!(parsed.messages[0].role, "tool");
+    assert_eq!(parsed.messages[0].result, Some(Value::from("A")));
+    assert_eq!(parsed.messages[1].result, Some(Value::from("B")));
+}

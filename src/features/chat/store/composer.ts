@@ -1,3 +1,4 @@
+import i18n from "@/lib/i18n";
 import { patchSession } from "./stream";
 import { isEmptyAttachments } from "./attachments";
 import type { ChatStore } from "./types";
@@ -26,9 +27,19 @@ export function createComposerActions(
 > {
   const { set } = deps;
 
+  function clearRecovery(s: ChatStore, key: string) {
+    const session = s.bySession[key];
+    if (!session?.recoveredInput) return {};
+    const error = session.error === i18n.t("chat.retryOriginalProvider") ? null : session.error;
+    return { bySession: { ...s.bySession, [key]: { ...session, recoveredInput: undefined, error } } };
+  }
+
   return {
     setDraft: (key, text) => {
-      set((s) => ({ drafts: { ...s.drafts, [key]: text } }));
+      set((s) => ({
+        drafts: { ...s.drafts, [key]: text },
+        ...(!text && !s.composerAttachments[key]?.images.length && clearRecovery(s, key)),
+      }));
     },
     setComposerAttachments: (key, next) => {
       set((s) => {
@@ -44,7 +55,10 @@ export function createComposerActions(
         const composerAttachments = { ...s.composerAttachments };
         if (stored === null) delete composerAttachments[key];
         else composerAttachments[key] = stored;
-        return { composerAttachments };
+        return {
+          composerAttachments,
+          ...(!stored?.images.length && !s.drafts[key] && clearRecovery(s, key)),
+        };
       });
     },
     requestMention: (path) => {

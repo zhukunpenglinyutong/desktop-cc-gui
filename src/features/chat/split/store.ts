@@ -1,6 +1,8 @@
 import { create } from "zustand";
+import i18n from "@/lib/i18n";
 import { readStoredJson, writeStored } from "@/lib/storage";
 import { useChatStore } from "../store";
+import { composerSourceChanged, historyRoute, sessionsByKey, sourceConflict } from "../store/session-utils";
 import { parseDraftSessionKey, sessionKey, type ActiveSession } from "../store/persistence";
 import {
   findPane,
@@ -58,7 +60,7 @@ interface SplitActions {
 export type SplitStore = SplitState & SplitActions;
 
 function keyOf(session: ActiveSession | null | undefined): string | null {
-  return session ? sessionKey(session.engine, session.sessionId, session.workspacePath) : null;
+  return session ? JSON.stringify([session.engine, session.sessionId, session.workspacePath]) : null;
 }
 
 function paneHolding(root: LayoutNode | null, session: ActiveSession | null): string | null {
@@ -105,6 +107,18 @@ function createDropActions(
     dropSession: (targetPaneId, zone, session) => {
       const { root } = get();
       const sessionKeyValue = keyOf(session);
+      // Recheck on drop. A drag can outlive a rescan or the original tab.
+      // Never commit a pane if the chat store will refuse to activate it.
+      if (session.sessionId && sessionKeyValue) {
+        const chat = useChatStore.getState();
+        const row = historyRoute(chat, session.engine, session.sessionId, session.workspacePath);
+        const conflict = row ? sourceConflict(chat, sessionKey(session.engine, session.sessionId, session.workspacePath), row)
+          : composerSourceChanged(chat, session) ? "chat.exportMarkdown.sourceError" : undefined;
+        if (conflict) {
+          useChatStore.setState({ actionError: i18n.t(conflict) });
+          return;
+        }
+      }
 
       if (!root) {
         // 单栏模式：中心 = 直接切到该会话；边 = 以当前会话为邻切出分屏。
@@ -266,6 +280,16 @@ export interface ReconcileResult {
   lastActiveKey: string | null;
 }
 
+/** A scan can correct a path in place only when the native ID is unique on both sides. */
+function correctedTab(session: ActiveSession, before: ActiveSession[] | null | undefined, after: ActiveSession[]) {
+  if (!before || before.length !== after.length) return;
+  const matches = (tab: ActiveSession) => tab.engine === session.engine && tab.sessionId === session.sessionId;
+  const index = before.findIndex(tab => keyOf(tab) === keyOf(session));
+  if (index >= 0 && matches(after[index]) && before.filter(matches).length === 1 && after.filter(matches).length === 1) {
+    return after[index];
+  }
+}
+
 /** 原位替换的草稿（包括后台格）沿用格子。关闭会缩短列表，不能把
  * 紧随其后的旧页签当成草稿转正，切引擎合并到已有草稿时也一样。 */
 function draftReplacement(
@@ -294,24 +318,28 @@ export function reconcileLayout(
   input: ReconcileInput,
   chat: { active: ActiveSession | null; openTabs: ActiveSession[] },
 ): ReconcileResult {
-  const activeKey = keyOf(chat.active);
+  const identity = keyOf(chat.active);
+  const activeKey = chat.active && !chat.openTabs.some(t => t.engine === chat.active!.engine &&
+    t.sessionId === chat.active!.sessionId && t.workspacePath !== chat.active!.workspacePath)
+    ? sessionKey(chat.active.engine, chat.active.sessionId, chat.active.workspacePath)
+    : identity;
   if (!input.root) {
     return { root: null, focusedPaneId: null, lastActiveKey: activeKey };
   }
   const tabs = new Map(chat.openTabs.map(tab => [keyOf(tab), tab]));
   // 关页签先移除 openTabs 再激活邻居；onSession 刚好相反，先给 active
   // 分配原生 id 再改页签。两个同步写入之间的快照不能用来决定格子的去留。
-  if (activeKey && !tabs.has(activeKey)) return input;
-  if (chat.active) tabs.set(activeKey, chat.active);
+  if (identity && !tabs.has(identity)) return input;
+  if (chat.active) tabs.set(identity, chat.active);
 
   let root: LayoutNode | null = input.root;
   for (const pane of listPanes(root)) {
     const session = pane.session;
     if (!session) continue;
     const tab = tabs.get(keyOf(session)) ??
-      (session.sessionId === null ? draftReplacement(session, input, chat.openTabs) : undefined);
+      (session.sessionId === null ? draftReplacement(session, input, chat.openTabs) :
+        correctedTab(session, input.lastOpenTabs, chat.openTabs));
     if (tab) {
-      // 原生会话按引擎和 id 匹配，扫描纠正工作区路径时原格子跟随。
       if (tab !== session) root = updatePaneSession(root, pane.id, tab);
     } else {
       root = removePane(root, pane.id);
@@ -324,7 +352,7 @@ export function reconcileLayout(
   const panes = listPanes(root);
   let focused = panes.find(pane => pane.id === input.focusedPaneId) ?? panes[0];
   if (chat.active && activeKey !== input.lastActiveKey) {
-    focused = panes.find(pane => keyOf(pane.session) === activeKey) ?? focused;
+    focused = panes.find(pane => keyOf(pane.session) === identity) ?? focused;
     root = updatePaneSession(root, focused.id, chat.active);
   }
   return { root, focusedPaneId: focused.id, lastActiveKey: activeKey };
@@ -345,15 +373,22 @@ export function sessionFromThreadId(threadId: string | undefined): ActiveSession
       ? { engine: draft.engine, sessionId: null, workspacePath: draft.workspacePath }
       : null;
   }
+  const chat = useChatStore.getState();
+  const source = sessionsByKey(chat.sessions).get(threadId);
+  if (source) {
+    const { engine, sessionId, workspacePath } = source;
+    // Split panes also use the live engine/id slot. Never re-use another workspace's tab.
+    if (sourceConflict(chat, sessionKey(engine, sessionId, workspacePath), source)) return null;
+    return { engine, sessionId, workspacePath };
+  }
+  if (threadId.startsWith("[")) return null;
   const slash = threadId.indexOf("/");
   if (slash <= 0) return null;
   const engine = threadId.slice(0, slash);
   const sessionId = threadId.slice(slash + 1);
-  const chat = useChatStore.getState();
-  const tab = chat.openTabs.find((t) => t.engine === engine && t.sessionId === sessionId);
-  if (tab) return tab;
-  const meta = chat.sessions.find((s) => s.engine === engine && s.sessionId === sessionId);
-  return meta ? { engine, sessionId, workspacePath: meta.workspacePath } : null;
+  if (chat.sessions.some((s) => s.engine === engine && s.sessionId === sessionId)) return null;
+  const tabs = chat.openTabs.filter((t) => t.engine === engine && t.sessionId === sessionId);
+  return tabs.length === 1 ? tabs[0] : null;
 }
 
 /** 「在右侧/下方分屏打开」类入口：等价于把会话拖到聚焦格的对应边上。 */

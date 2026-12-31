@@ -65,6 +65,7 @@ describe("FileTreeContextMenu open in browser", () => {
     render({ path: "/repo/docs/pr-flow-design.html", isDir: false });
 
     const all = labels();
+    expect(all).toContain("files.openSplitRight");
     const index = all.indexOf("files.openInBrowser");
     expect(all[index - 1]).toBe("files.sendPathToComposer");
     expect(all[index + 1]).toBe("files.revealInFileManager");
@@ -80,6 +81,7 @@ describe("FileTreeContextMenu open in browser", () => {
 
     render({ path: "/repo/site.html", isDir: true });
     expect(labels()).not.toContain("files.openInBrowser");
+    expect(labels()).not.toContain("files.openSplitRight");
 
     platform.isWeb = true;
     render({ path: "/repo/docs/pr-flow-design.html", isDir: false });

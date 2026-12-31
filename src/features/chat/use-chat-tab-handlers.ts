@@ -58,7 +58,7 @@ interface ChatTabHandlerDeps {
   openFiles: string[];
   dirtyPaths: Record<string, true>;
   activateFile: (path: string) => void;
-  clearActiveFile: () => void;
+  clearActiveFile: (mode?: "keepSplit") => void;
   closeFile: (path: string) => void;
   moveOpenFile: (path: string, toIndex: number) => void;
   // Diff tab (git store).
@@ -136,7 +136,7 @@ function useTabSelection(deps: ChatTabHandlerDeps) {
         activateFile(tabKey.slice(FILE_TAB_PREFIX.length));
         return;
       }
-      clearActiveFile();
+      clearActiveFile("keepSplit");
       const item = sessionTabItems.find((i) => i.key === tabKey);
       if (item) focusTab(item.tab.engine, item.tab.sessionId, item.tab.workspacePath);
     },

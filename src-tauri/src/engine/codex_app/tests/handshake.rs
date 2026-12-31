@@ -128,33 +128,44 @@ fn resumed_threads_skip_full_history_hydration() {
 }
 
 // Exercise the real pipe, request builder and reply parser. The peer
-// enforces the older experimental gate and sends no hydrated turns.
+// enforces the older experimental gate and sends no hydrated turns. Keep the
+// saved tier across handshakes, just as Codex keeps it across processes.
 const HANDSHAKE_PEER: &str = r#"
 const assert = require('node:assert/strict');
-const mode = process.argv[1];
-const resumed = mode !== 'new';
-const methods = ['initialize', resumed ? 'thread/resume' : 'thread/start'];
-if (mode === 'decision') methods.push('thread/turns/list');
-methods.push('turn/start');
-let step = 0;
+const steps = JSON.parse(process.argv[1]).flatMap(([mode, tier, saved]) => {
+  const resumed = mode !== 'new';
+  const methods = resumed ? ['initialize', 'config/read', 'thread/resume'] : ['initialize', 'thread/start'];
+  if (mode === 'decision' || mode === 'stale') methods.push('thread/turns/list');
+  if (mode !== 'stale') methods.push('turn/start');
+  return methods.map(method => ({method, resumed, mode, tier, saved}));
+});
+let savedTier;
 require('node:readline').createInterface({input: process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
-  assert.equal(method, methods[step++]);
+  const step = steps.shift();
+  assert.equal(method, step.method);
+  const {resumed, mode, tier, saved} = step;
+  const writesTier = method === 'thread/start' || (resumed && method === 'turn/start');
+  assert.equal(params.serviceTier, writesTier ? tier ?? undefined : undefined);
+  if (method === 'thread/start' || params.serviceTier !== undefined) savedTier = params.serviceTier;
   let result;
   if (method === 'initialize') {
     assert.equal(params.capabilities.experimentalApi, resumed);
     result = {};
+  } else if (method === 'config/read') {
+    result = {config: {model_provider: null}};
   } else if (method === 'thread/resume' || method === 'thread/start') {
     assert.equal(params.approvalPolicy, 'never');
     assert.equal(params.sandbox, 'workspace-write');
     assert.equal(params.excludeTurns, resumed ? true : undefined);
     assert.equal(params.threadId, resumed ? 'thread-123' : undefined);
     assert.equal(params.history, undefined);
-    result = {thread: {id: 'thread-123', turns: []}, model: 'test-model', reasoningEffort: 'high'};
+    result = {thread: {id: 'thread-123', turns: []}, modelProvider: 'openai', serviceTier: savedTier, model: 'test-model', reasoningEffort: 'high'};
   } else if (method === 'thread/turns/list') {
     assert.equal(params.threadId, 'thread-123');
     assert.equal(params.itemsView, 'full');
-    result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text: '# Plan'}]}]};
+    const text = mode === 'stale' ? '# Changed' : '# Plan';
+    result = {data: [{id: 'plan-turn', items: [{id: 'plan-1', type: 'plan', text}]}]};
   } else {
     assert.equal(params.threadId, 'thread-123');
     assert.equal(params.input[0].text, 'Continue the conversation');
@@ -170,31 +181,49 @@ require('node:readline').createInterface({input: process.stdin}).on('line', line
     }
     result = {turn: {id: 'next-turn'}};
   }
-  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n', () => {
-    if (method === 'turn/start') process.exit(0);
-  });
-});
+  if (method === 'turn/start' || (mode === 'stale' && method === 'thread/turns/list')) {
+    assert.equal(savedTier, saved ?? undefined);
+  }
+  process.stdout.write(JSON.stringify({jsonrpc: '2.0', id, result}) + '\n');
+}).on('close', () => assert.deepEqual(steps, []));
 "#;
 #[tokio::test]
 async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake() {
-    for mode in ["new", "resume", "decision"] {
-        let mut child = Command::new("node")
-            .args(["-e", HANDSHAKE_PEER, mode])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("protocol test requires the project's Node runtime");
-        let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
-        let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+    let off = Some("default");
+    let on = Some("priority");
+    // Mode, requested override, expected saved tier after this attempt.
+    let cases = [
+        ("new", None, None),
+        ("new", off, off),
+        ("new", on, on),
+        ("resume", off, off),
+        ("stale", on, off),
+        ("resume", None, off),
+        ("resume", on, on),
+        ("stale", off, on),
+        ("decision", None, on),
+        ("decision", off, off),
+        ("decision", on, on),
+    ];
+    let mut child = Command::new("node")
+        .args(["-e", HANDSHAKE_PEER, &json!(cases).to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("protocol test requires the project's Node runtime");
+    let stdin = Arc::new(TokioMutex::new(child.stdin.take()));
+    let mut server = AppServer::new(stdin, child.stdout.take().unwrap());
+    for (mode, tier, _) in cases {
         let req = SendRequest {
             session_id: (mode != "new").then(|| "thread-123".into()),
+            service_tier: tier.map(str::to_owned),
             workspace: std::env::temp_dir(),
             prompt: "Continue the conversation".into(),
             permission: Some("auto".into()),
             ..Default::default()
         };
-        let decision = (mode == "decision").then(|| DecisionCheck {
+        let decision = matches!(mode, "decision" | "stale").then(|| DecisionCheck {
             mode: "default",
             native_plan_id: "plan-1".into(),
             content_hash: plan_review::content_hash("# Plan"),
@@ -211,13 +240,22 @@ async fn metadata_only_resume_preserves_the_turn_and_plan_verification_handshake
             Some(Duration::from_secs(5)),
         )
         .await;
-        let status = timeout(Duration::from_secs(5), child.wait())
-            .await
-            .expect("protocol peer must exit")
-            .unwrap();
-        assert!(status.success(), "{mode}: peer rejected the handshake");
+        if mode == "stale" {
+            let error = result.err().expect("a changed plan must block turn/start");
+            assert!(
+                error.starts_with(super::super::plan::PLAN_STALE_PREFIX),
+                "{error}"
+            );
+            continue;
+        }
         let started = result.expect(mode).expect("turn must be acknowledged");
         assert_eq!(started.thread_id, "thread-123");
         assert_eq!(started.turn_id.as_deref(), Some("next-turn"));
     }
+    drop(server);
+    let status = timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("protocol peer must exit")
+        .unwrap();
+    assert!(status.success(), "peer rejected the handshake");
 }
