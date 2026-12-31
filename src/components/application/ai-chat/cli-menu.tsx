@@ -81,63 +81,68 @@ function EngineRow({
   onSelect,
   onHover,
   onHoverEnd,
-  onFocusEngine,
+  onPreview,
+  isMobile,
 }: {
   option: MenuOption;
   selected: boolean;
   /** This engine's flyout is currently open. */
   flyoutOpen: boolean;
-  /** Row click: show this engine's model list (the engine itself switches
-   *  when a model is picked there). */
+  /** Switch directly on desktop, drill into the model dialog on mobile. */
   onSelect: () => void;
   /** Pointer enters the row: schedule this engine's flyout after the
    *  hover-intent delay (desktop only; mobile passes nothing). */
   onHover?: () => void;
   /** Pointer leaves the row: cancel a pending hover-open. */
   onHoverEnd?: () => void;
-  /** Keyboard focus lands on the row: open the flyout immediately — Tab
-   *  is deliberate, no intent delay needed. */
-  onFocusEngine?: () => void;
+  /** Desktop only: preview models without changing the active engine. */
+  onPreview?: () => void;
+  isMobile: boolean;
 }) {
+  const { t } = useTranslation();
+  const name = CLI_DISPLAY_NAMES[option.id] ?? option.label;
+  const chevron = <ChevronRight className="size-4 text-foreground-icon-secondary" aria-hidden />;
   return (
-    <button
-      type="button"
-      aria-disabled={option.disabled || undefined}
+    <div
       title={option.disabled ? option.disabledReason : undefined}
-      aria-pressed={selected}
-      onClick={onSelect}
       onMouseEnter={onHover}
       onMouseLeave={onHoverEnd}
-      onFocus={onFocusEngine}
+      onFocus={onPreview}
       className={cx(
-        "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 outline-none transition-colors",
-        selected || flyoutOpen
-          ? "bg-background-primary-hover"
-          : "hover:bg-background-primary-hover focus-visible:bg-background-primary-hover",
-        option.disabled && "cursor-not-allowed opacity-40",
+        "flex w-full items-stretch rounded-md transition-colors",
+        selected || flyoutOpen ? "bg-background-primary-hover" : "hover:bg-background-primary-hover",
+        option.disabled && "opacity-40",
       )}
     >
-      <EngineIcon
-        engine={option.id}
-        size={18}
-        className="shrink-0 text-foreground-icon-primary"
-      />
-      <span className="text-body-medium text-text-primary">
-        {CLI_DISPLAY_NAMES[option.id] ?? option.label}
-      </span>
-      <span className="ml-auto flex shrink-0 items-center gap-1.5">
-        {selected && (
-          <span
-            aria-hidden
-            className="size-1.5 rounded-full bg-notification-success-foreground"
-          />
-        )}
-        <ChevronRight
-          className="size-4 text-foreground-icon-secondary"
-          aria-hidden
-        />
-      </span>
-    </button>
+      <button
+        type="button"
+        disabled={option.disabled}
+        aria-pressed={selected}
+        onClick={onSelect}
+        className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1.5 pl-2 pr-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed"
+      >
+        <EngineIcon engine={option.id} size={18} className="shrink-0 text-foreground-icon-primary" />
+        <span className="text-body-medium text-text-primary">{name}</span>
+        <span className="ml-auto flex shrink-0 items-center gap-1.5">
+          {selected && (
+            <span aria-hidden className="size-1.5 rounded-full bg-notification-success-foreground" />
+          )}
+          {isMobile && chevron}
+        </span>
+      </button>
+      {onPreview && (
+        <button
+          type="button"
+          disabled={option.disabled}
+          aria-label={t("chat.previewEngineModels", { name })}
+          aria-expanded={flyoutOpen}
+          onClick={onPreview}
+          className="flex w-8 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none hover:bg-background-primary-hover focus-visible:ring-2 focus-visible:ring-border-focus-ring disabled:cursor-not-allowed"
+        >
+          {chevron}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -248,8 +253,8 @@ interface EngineMenuBodyProps {
   onHoverEngine: (option: MenuOption) => void;
   /** Row hover end: cancel a pending hover-open. */
   onHoverEngineEnd: () => void;
-  /** Row keyboard focus: open this engine's flyout immediately. */
-  onFocusEngine: (option: MenuOption) => void;
+  /** Keyboard focus or chevron click: open the flyout immediately. */
+  onPreviewEngine: (option: MenuOption) => void;
   onPickModel: (engine: string, id: string) => void;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   channelsByEngine?: Record<string, ChannelOption[]>;
@@ -277,7 +282,7 @@ function EngineMenuBody({
   onSelectEngine,
   onHoverEngine,
   onHoverEngineEnd,
-  onFocusEngine,
+  onPreviewEngine,
   onPickModel,
   onEffortChange,
   channelsByEngine,
@@ -303,8 +308,6 @@ function EngineMenuBody({
                   className="-mx-1 my-1 border-t border-separator-border"
                 />
               )}
-              {/* Not `disabled`: that attribute would swallow the click that
-                  switches the panel. */}
               <EngineRow
                 option={option}
                 selected={option.id === value}
@@ -312,7 +315,12 @@ function EngineMenuBody({
                 onSelect={() => onSelectEngine(option)}
                 onHover={isMobile ? undefined : () => onHoverEngine(option)}
                 onHoverEnd={isMobile ? undefined : onHoverEngineEnd}
-                onFocusEngine={isMobile ? undefined : () => onFocusEngine(option)}
+                isMobile={isMobile}
+                onPreview={
+                  !isMobile && modelsByEngine[option.id]?.length
+                    ? () => onPreviewEngine(option)
+                    : undefined
+                }
               />
             </Fragment>
           ))}
@@ -387,9 +395,11 @@ function EngineModelDialog({
   onRefreshModels?: () => void | Promise<void>;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   if (!option) return null;
   return (
     <ModalShell
+      label={t("chat.previewEngineModels", { name: CLI_DISPLAY_NAMES[option.id] ?? option.label })}
       onClose={onClose}
       className="max-w-[calc(100vw-32px)]"
     >
@@ -492,13 +502,11 @@ function useEngineHover(
     }, HOVER_INTENT_MS);
   };
 
-  const focusEngine = (option: MenuOption) => {
+  const previewEngine = (option: MenuOption) => {
     clearHoverTimer();
-    if (option.disabled) return;
-    if ((modelsByEngine[option.id] ?? []).length === 0) return;
-    setOpenEngine(option.id);
+    if (!option.disabled) setOpenEngine(option.id);
   };
-  return { hoverEngine, focusEngine, clearHoverTimer };
+  return { hoverEngine, previewEngine, clearHoverTimer };
 }
 
 function useEnginePicker(props: CliMenuProps) {
@@ -555,6 +563,7 @@ function useEnginePicker(props: CliMenuProps) {
 
   const selectEngine = (option: MenuOption) => {
     clearHoverTimer();
+    if (option.disabled) return;
     // Mobile: the row tap drills into the second-level model dialog instead
     // of switching engines outright — the engine switches when a model is
     // picked there.
@@ -563,18 +572,10 @@ function useEnginePicker(props: CliMenuProps) {
       close();
       return;
     }
-    if (option.disabled) return;
-    // Desktop: the row switches WHICH model list is shown, nothing more. The
-    // engine itself changes when a model is picked from that list (see
-    // pickModel), so browsing another CLI can never switch the active engine.
-    // An engine with no catalog has nothing to browse: keep the old
-    // behaviour of switching outright.
-    if ((modelsByEngine[option.id] ?? []).length === 0) {
-      onChange(option.id);
-      close();
-      return;
-    }
-    setOpenEngine(option.id);
+    // The store resolves the target engine's saved model and effort, falling
+    // back to its defaults. A quick switch must not overwrite either choice.
+    if (option.id !== value) onChange(option.id);
+    close();
   };
   return {
     ...hover, isOpen, triggerRef, popoverRef, handleOpenChange, openEngine, dialogOption,
@@ -585,7 +586,7 @@ function useEnginePicker(props: CliMenuProps) {
 export function CliMenu(props: CliMenuProps) {
   const { t } = useTranslation();
   const {
-    hoverEngine, focusEngine, clearHoverTimer, isOpen, triggerRef, popoverRef,
+    hoverEngine, previewEngine, clearHoverTimer, isOpen, triggerRef, popoverRef,
     handleOpenChange, openEngine, dialogOption, isMobile, pickModel, pickChannel,
     selectEngine, query, setQuery, setDialogEngine,
   } = useEnginePicker(props);
@@ -640,7 +641,7 @@ export function CliMenu(props: CliMenuProps) {
             onSelectEngine={selectEngine}
             onHoverEngine={hoverEngine}
             onHoverEngineEnd={clearHoverTimer}
-            onFocusEngine={focusEngine}
+            onPreviewEngine={previewEngine}
             onPickModel={pickModel}
             onEffortChange={onEffortChange}
             channelsByEngine={channelsByEngine}

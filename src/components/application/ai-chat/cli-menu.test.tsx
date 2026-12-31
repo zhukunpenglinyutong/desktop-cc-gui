@@ -2,6 +2,7 @@ import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
+import { MOBILE_MEDIA } from "@/hooks/use-media-query";
 import { CliMenu } from "./cli-menu";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT =
@@ -11,11 +12,15 @@ const OPTIONS = [
   { id: "claude", label: "Claude Code", available: true },
   { id: "codex", label: "Codex", available: true },
   { id: "omp", label: "OMP", available: true },
+  { id: "dsh", label: "DeepSeek Harness", available: true },
+  { id: "empty", label: "Empty", available: true },
+  { id: "disabled", label: "Disabled", disabled: true },
 ];
 
 const MODELS = {
   claude: [{ id: "default", label: "Default" }],
-  codex: [{ id: "gpt-6-astra", label: "gpt-6-astra" }],
+  codex: [{ id: "default", label: "Default" }, { id: "gpt-6-astra", label: "gpt-6-astra" }],
+  dsh: [{ id: "flash", label: "DeepSeek Flash" }],
   omp: [{ id: "openai/gpt-5", label: "gpt-5" }],
 };
 
@@ -28,6 +33,7 @@ const CHANNELS = {
 
 function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
   const [engine, setEngine] = useState(initialEngine);
+  const [models, setModels] = useState({ codex: "gpt-6-astra", dsh: "flash" });
   const [selectedChannels, setSelectedChannels] = useState({ codex: "c1" });
   return (
     <CliMenu
@@ -35,9 +41,9 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
       value={engine}
       onChange={setEngine}
       modelsByEngine={MODELS}
-      models={{}}
-      onModelChange={() => {}}
-      efforts={{}}
+      models={models}
+      onModelChange={(id, model) => setModels((prev) => ({ ...prev, [id]: model }))}
+      efforts={{ codex: "max", dsh: "medium" }}
       onEffortChange={() => {}}
       channelsByEngine={CHANNELS}
       selectedChannels={selectedChannels}
@@ -55,11 +61,12 @@ function Harness({ initialEngine = "claude" }: { initialEngine?: string }) {
 describe("CliMenu flyout switching", () => {
   let container: HTMLDivElement;
   let root: Root;
+  let mobile: boolean;
 
   beforeEach(() => {
-    // jsdom has no matchMedia; desktop (no match) is the branch under test.
+    mobile = false;
     vi.stubGlobal("matchMedia", (query: string) => ({
-      matches: false,
+      matches: mobile && query === MOBILE_MEDIA,
       media: query,
       onchange: null,
       addEventListener: () => {},
@@ -100,6 +107,10 @@ describe("CliMenu flyout switching", () => {
       ) ?? null
     );
   };
+
+  const chipLabel = () => container.querySelector("button")?.getAttribute("aria-label");
+  const previewButton = (name: string) =>
+    document.querySelector<HTMLButtonElement>(`button[aria-label="查看 ${name} 的模型"]`)!;
 
   const openMenu = async () => {
     const chip = container.querySelector<HTMLButtonElement>("button")!;
@@ -177,7 +188,7 @@ describe("CliMenu flyout switching", () => {
   it("切换 Codex 渠道后保留面板并将焦点交回渠道按钮", async () => {
     render("codex");
     await openMenu();
-    await click(engineRow("Codex")!);
+    await click(previewButton("Codex CLI"));
     const trigger = document.querySelector<HTMLButtonElement>(
       "[data-engine-flyout] button[aria-expanded]",
     )!;
@@ -204,7 +215,7 @@ describe("CliMenu flyout switching", () => {
   it("指针掠过引擎行不触发切换", async () => {
     render();
     await openMenu();
-    await click(engineRow("Codex")!);
+    await click(previewButton("Codex CLI"));
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
 
     // A pointer crossing Claude's row on its way into the panel leaves
@@ -218,19 +229,20 @@ describe("CliMenu flyout switching", () => {
   it("悬停停留后打开对应引擎面板", async () => {
     render();
     await openMenu();
-    await click(engineRow("Codex")!);
+    await click(previewButton("Codex CLI"));
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
 
-    // Dwelling on a row past the intent delay pre-opens its flyout.
-    await enter(engineRow("Claude")!);
+    // Dwelling on another row previews it without committing the change.
+    await enter(engineRow("DeepSeek")!);
     await settleHover();
-    expect(flyoutTitle()).toBe("Claude Code 引擎");
+    expect(flyoutTitle()).toBe("DeepSeek Harness 引擎");
+    expect(engineRow("Claude")?.getAttribute("aria-pressed")).toBe("true");
   });
 
   it("面板搜索框输入期间悬停不换面板", async () => {
     render();
     await openMenu();
-    await click(engineRow("Codex")!);
+    await click(previewButton("Codex CLI"));
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
 
     // While the user is typing in the panel's search field, a dwelling
@@ -246,13 +258,53 @@ describe("CliMenu flyout switching", () => {
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
   });
 
-  it("点击引擎行切换面板", async () => {
+  it("点击引擎名立即切换并关闭，往返切换沿用各自的模型和推理档位", async () => {
+    render("codex");
+    await openMenu();
+    await click(engineRow("DeepSeek")!);
+    expect(chipLabel()).toBe("DeepSeek Harness / DeepSeek Flash · medium");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    await openMenu();
+    expect(engineRow("DeepSeek")?.getAttribute("aria-pressed")).toBe("true");
+    await click(engineRow("Codex")!);
+    expect(chipLabel()).toBe("Codex CLI / gpt-6-astra · max");
+    expect(flyoutTitle()).toBeNull();
+  });
+
+  it("聚焦和点击箭头只预览，选具体模型才切换并保留面板", async () => {
     render();
     await openMenu();
-    await click(engineRow("Codex")!);
+    await act(async () => { engineRow("Codex")!.focus(); });
     expect(flyoutTitle()).toBe("Codex CLI 引擎");
-
-    await click(engineRow("Claude")!);
+    expect(engineRow("Claude")?.getAttribute("aria-pressed")).toBe("true");
+    await click(previewButton("Claude Code"));
     expect(flyoutTitle()).toBe("Claude Code 引擎");
+    await click(previewButton("Codex CLI"));
+    expect(previewButton("Codex CLI").getAttribute("aria-expanded")).toBe("true");
+    expect(engineRow("Codex")?.getAttribute("aria-pressed")).toBe("false");
+    await click(document.querySelector('[data-engine-flyout] [role="radio"][aria-checked="false"]')!);
+    expect(chipLabel()).toBe("Codex CLI / Default · max");
+    expect(flyoutTitle()).toBe("Codex CLI 引擎");
+  });
+
+  it("移动端点按引擎行仍先打开模型弹窗", async () => {
+    mobile = true;
+    render("codex");
+    await openMenu();
+    expect(previewButton("DeepSeek Harness")).toBeNull();
+    await click(engineRow("DeepSeek")!);
+    expect(document.querySelector('[role="dialog"]')?.getAttribute("aria-label")).toBe("查看 DeepSeek Harness 的模型");
+    expect(chipLabel()).toBe("Codex CLI / gpt-6-astra · max");
+  });
+
+  it("禁用引擎不切换，没有模型列表的可用引擎仍可直接选中", async () => {
+    render();
+    await openMenu();
+    await click(engineRow("Disabled")!);
+    expect(engineRow("Claude")?.getAttribute("aria-pressed")).toBe("true");
+    await click(engineRow("Empty")!);
+    expect(chipLabel()).toContain("Empty");
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 });
