@@ -31,7 +31,7 @@ Download CC GUI from [GitHub Releases][download] or the [AtomGit mirror][mirror]
 | Platform | Installer |
 | --- | --- |
 | macOS | `_aarch64.dmg` for Apple silicon, `_x86_64.dmg` for Intel |
-| Windows x64 | `-setup.exe` |
+| Windows | `_x64-setup.exe`, or `_arm64-setup.exe` for Windows on Arm |
 | Linux x86_64 | `.AppImage` or `.rpm` (requires rpm 4.14 or later) |
 
 1. **Connect an engine.** Install a [supported CLI](#supported-engines). Sign in through the CLI or configure a supported provider under **Settings → CLI Management**.

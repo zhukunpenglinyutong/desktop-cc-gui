@@ -401,10 +401,20 @@ jobs:
           if-no-files-found: error
 
   build_windows:
-    name: windows (x64)
-    runs-on: windows-latest
+    name: windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.platform }}
     environment: release
     needs: preflight
+    # A failed Arm64 build must not hold back the release.
+    continue-on-error: ${{ matrix.arch == 'arm64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            arch: x64
+          - platform: windows-11-arm
+            arch: arm64
     steps:
       - uses: actions/checkout@v4
 
@@ -425,7 +435,7 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
           cache-bin: false
-          shared-key: v1-win-x64-rust
+          shared-key: v1-win-${{ matrix.arch }}-rust
           cache-on-failure: true
 
       - name: Install dependencies
@@ -548,7 +558,7 @@ jobs:
       - name: Upload Windows installer
         uses: actions/upload-artifact@v4
         with:
-          name: windows-x64
+          name: windows-${{ matrix.arch }}
           path: |
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/nsis/*.exe.sig
@@ -587,11 +597,12 @@ jobs:
           name: rpm-x86_64
           path: release-artifacts
 
-      - name: Download Windows installer
+      - name: Download Windows installers
         uses: actions/download-artifact@v4
         with:
-          name: windows-x64
+          pattern: windows-*
           path: release-artifacts
+          merge-multiple: true
 
       # latest.json schema is the Tauri v2 updater manifest — the same shape
       # the 0.9.x clients already poll, keyed by platform triple.
@@ -706,13 +717,14 @@ jobs:
 
           nsis_exes = [f for f in artifacts_dir.rglob("*-setup.exe") if not f.name.endswith(".sig")]
           for nsis_exe in nsis_exes:
+            # The x64 installer is named "x64", which detect_arch doesn't know.
+            arch = detect_arch(nsis_exe.name) or "x86_64"
             sig_path = Path(str(nsis_exe) + ".sig")
             if sig_path.exists():
-              platforms["windows-x86_64"] = {
+              platforms[f"windows-{arch}"] = {
                 "url": f"https://github.com/zhukunpenglinyutong/desktop-cc-gui/releases/download/v${VERSION}/{asset_name(nsis_exe.name)}",
                 "signature": sig_path.read_text().strip(),
               }
-              break
 
           payload = {
             "version": "${VERSION}",
