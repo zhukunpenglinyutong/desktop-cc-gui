@@ -382,17 +382,32 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         row.text = message.text.clone();
         row.args = message.args.clone();
         row.todos = message.todos.clone();
-        // Status snapshots and result presence matter; the full output still
-        // lives in the paginated timeline and need not cross IPC twice.
-        row.result = message
-            .result
-            .as_ref()
-            .map(|result| match result.get("details") {
-                Some(details) => serde_json::json!({ "details": details }),
-                None => serde_json::Value::Bool(true),
-            });
+        row.result = message.result.as_ref().map(compact_agent_result);
     }
     row
+}
+
+/// Match resultFailed in edit-results.ts without copying tool output into
+/// every history page. A plain true still represents a settled result.
+fn compact_agent_result(result: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let mut summary = serde_json::Map::new();
+    if let Some(details) = result.get("details") {
+        summary.insert("details".into(), details.clone());
+    }
+    for (key, value) in [("isError", true), ("is_error", true), ("success", false)] {
+        if result.get(key).and_then(Value::as_bool) == Some(value) {
+            summary.insert(key.into(), Value::Bool(value));
+        }
+    }
+    if let Some(status @ ("failed" | "declined")) = result.get("status").and_then(Value::as_str) {
+        summary.insert("status".into(), Value::String(status.into()));
+    }
+    if summary.is_empty() {
+        Value::Bool(true)
+    } else {
+        Value::Object(summary)
+    }
 }
 
 /// Slice a cached parse into a page (shared by local and remote loaders).

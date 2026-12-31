@@ -67,6 +67,7 @@ async fn create_list_merged_remove_round_trip() {
         Some("feat-x".to_string()),
         true,
         None,
+        false,
     )
     .await
     .unwrap();

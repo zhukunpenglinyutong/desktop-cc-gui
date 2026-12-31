@@ -49,6 +49,14 @@ describe("useChatSidebar repo mapping", () => {
     expect(captured[0]?.threads.map((t) => t.id)).toEqual(["codex/s-1"]);
   });
 
+  it("保留创建时间，续聊只更新搜索和默认排序使用的时间", async () => {
+    const session = { ...SESSION, createdAt: 10, updatedAt: 20 };
+    await act(async () => useChatStore.setState({ sessions: [session] }));
+    expect(captured[0].threads[0]).toMatchObject({ createdAt: 10, time: 20 });
+    await act(async () => useChatStore.setState({ sessions: [{ ...session, updatedAt: 30 }] }));
+    expect(captured[0].threads[0]).toMatchObject({ createdAt: 10, time: 30 });
+  });
+
   it("隐藏只有初始化记录的会话，收到首条消息后按完整 ID 恢复，不改动索引", async () => {
     const empty = { ...SESSION, sessionId: "01a2682f-f99d", title: "", messageCount: 0 };
     const other = { ...empty, sessionId: "01a2682f-ce41", title: "  " };

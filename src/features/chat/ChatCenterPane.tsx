@@ -15,6 +15,7 @@ import { creatorChatWorkspace, startCreatorChat } from "@/features/plugins/hub/c
 import { ReleaseNotesPane } from "@/features/update/ReleaseNotesPane";
 import { focusComposerWhenVisible } from "@/features/chat/focus-composer";
 import { TimelineVisibleContext } from "./components/timeline-visibility";
+import { FileSplitLayout } from "./split/FileSplitLayout";
 import { SplitLayout } from "./split/SplitLayout";
 import type { ActiveSession } from "./store";
 
@@ -73,12 +74,13 @@ function PluginCenterTab({ tabId, active }: { tabId: string; active: boolean }) 
   );
 }
 
-/** Exactly one center surface may be visible at a time. Single-instance
+/** Only the chat and its file split may share the center. Single-instance
  * native tabs race only when handlers set both flags in one commit — the
  * priority order below keeps the previous last-resort tie-breaker (mission
  * workbench wins over the plugin hub) and never stacks surfaces. */
 export function centerSurfaces(input: {
   activeFilePath: string | null;
+  fileSplit?: boolean;
   activeBrowserId: string | null;
   activePluginTabId: string | null;
   pluginHubActive: boolean;
@@ -115,7 +117,7 @@ export function centerSurfaces(input: {
   const notesInView = input.notesActive && !missionInView && !hubInView;
   return {
     chat: !(
-      input.activeFilePath ||
+      (input.activeFilePath && !input.fileSplit) ||
       browserInView ||
       pluginInView ||
       hubInView ||
@@ -138,6 +140,9 @@ export function centerSurfaces(input: {
 }
 
 interface ChatCenterProps {
+  /** The workspace picker keeps the selected surfaces mounted but inert. */
+  covered?: boolean;
+  chatTitle?: string;
   active: ActiveSession | null;
   engines: EngineInfo[];
   workspaces: Workspace[];
@@ -186,26 +191,24 @@ function useCreatorChat({ active, workspaces, composerInputRef }: ChatCenterProp
   }, [active, workspaces, composerInputRef]);
 }
 
-function DocumentSurfaces({ pane, surfaces }: SurfaceProps) {
-  const {
-    openFiles, activeFilePath, browserTabs, activeBrowserId, pluginTabs,
-    activePluginTabId,
-  } = pane;
+function FileEditors({ openFiles, activeFilePath, covered }: Pick<ChatCenterProps, "openFiles" | "activeFilePath" | "covered">) {
   const editorKeys = useFilesStore(useShallow((s) => openFiles.map((path) => s.fileStates[path]?.editorId ?? path)));
+  if (!openFiles.length) return null;
+  return (
+    <Suspense fallback={<CenteredSpinner />}>
+      {openFiles.map((path, index) => (
+        <SurfaceItem key={editorKeys[index]} active={path === activeFilePath}>
+          <EditorPane path={path} visible={!covered && path === activeFilePath} />
+        </SurfaceItem>
+      ))}
+    </Suspense>
+  );
+}
+
+function DocumentSurfaces({ pane, surfaces }: SurfaceProps) {
+  const { browserTabs, activeBrowserId, pluginTabs, activePluginTabId } = pane;
   return (
     <>
-      {openFiles.length > 0 && (
-        <Surface visible={surfaces.editor}>
-          <Suspense fallback={<CenteredSpinner />}>
-            {openFiles.map((path, index) => (
-              <SurfaceItem key={editorKeys[index]} active={path === activeFilePath}>
-                <EditorPane path={path} />
-              </SurfaceItem>
-            ))}
-          </Suspense>
-        </Surface>
-      )}
-
       {/* Browser tabs: one pane per tab, each owning a native child webview
           painted over its placeholder rect (see BrowserPane). */}
       {browserTabs.length > 0 && (
@@ -284,7 +287,7 @@ function WorkspaceSurfaces({ pane, surfaces }: SurfaceProps) {
 }
 
 /** Center tab content: the chat conversation, open file editors, and the
- * changes diff, stacked so only the active surface is visible. */
+ * changes diff. A file can share the chat area without replacing its panes. */
 export function ChatCenterPane(pane: ChatCenterProps) {
   const {
     active, engines, workspaces, startNewChat, activeFilePath, activeBrowserId, activePluginTabId,
@@ -292,7 +295,9 @@ export function ChatCenterPane(pane: ChatCenterProps) {
   } = pane;
   // 原生 nav/title events → store, mounted once while this pane lives.
   useBrowserNavSync();
+  const fileSplit = useFilesStore((s) => !!s.fileSplit);
   const surfaces = centerSurfaces({
+    fileSplit,
     activeFilePath,
     activeBrowserId,
     activePluginTabId,
@@ -303,17 +308,22 @@ export function ChatCenterPane(pane: ChatCenterProps) {
   });
   return (
     <>
-      <Surface visible={surfaces.chat}>
-        <TimelineVisibleContext.Provider value={surfaces.chat}>
-          <SplitLayout
-            active={active}
-            engines={engines}
-            workspaces={workspaces}
-            startNewChat={startNewChat}
-          />
-        </TimelineVisibleContext.Provider>
-      </Surface>
-
+      <FileSplitLayout
+        showChat={surfaces.chat}
+        showEditor={surfaces.editor}
+        title={pane.chatTitle}
+        chat={
+          <TimelineVisibleContext.Provider value={surfaces.chat && !pane.covered}>
+            <SplitLayout
+              active={active}
+              engines={engines}
+              workspaces={workspaces}
+              startNewChat={startNewChat}
+            />
+          </TimelineVisibleContext.Provider>
+        }
+        editor={<FileEditors openFiles={pane.openFiles} activeFilePath={activeFilePath} covered={pane.covered || !surfaces.editor} />}
+      />
       <DocumentSurfaces pane={pane} surfaces={surfaces} />
       <WorkspaceSurfaces pane={pane} surfaces={surfaces} />
     </>

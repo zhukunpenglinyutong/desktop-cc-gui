@@ -34,9 +34,9 @@ export function messages(text: Localize) {
       title: text("性能诊断", "Performance diagnostics", "성능 진단"),
       open: text("查看性能诊断", "View performance diagnostics", "성능 진단 보기"),
       description: text(
-        "默认自动记录最近五分钟的性能指标。卡顿恢复后复制简短摘要反馈，需要深入排查时导出完整 JSON 文件。",
-        "The last five minutes of performance metrics are recorded by default. Copy a short summary after a slowdown, or export the complete JSON file for deeper investigation.",
-        "기본적으로 최근 5분간의 성능 지표를 기록합니다. 속도가 느려지면 간단한 요약을 복사하거나 전체 JSON 파일을 내보내 자세히 조사할 수 있습니다.",
+        "排查卡顿时，请先开启自动性能诊断，再复现问题。应用恢复后，可复制最近 5 分钟的诊断摘要，或导出完整 JSON 文件。",
+        "Turn on automatic performance diagnostics before reproducing a slowdown. Once the app recovers, copy a summary of the last 5 minutes or export the full JSON file.",
+        "속도 저하 문제를 재현하기 전에 자동 성능 진단을 켜세요. 앱이 정상으로 돌아오면 최근 5분간의 진단 요약을 복사하거나 전체 JSON 파일을 내보낼 수 있습니다.",
       ),
       privacy: text(
         "仅本地记录数值和进程角色，不记录对话、代码、文件路径、命令参数或凭据，不会自动上传。",
@@ -70,14 +70,14 @@ export function messages(text: Localize) {
       ),
       enabled: text("自动性能诊断", "Automatic performance diagnostics", "자동 성능 진단"),
       toggleHint: text(
-        "默认开启，开关设置会保存。关闭会停止前端和原生采样并清空记录；需要保留证据时请先导出。",
-        "Enabled by default; your preference is saved. Turning off stops renderer and native sampling and clears history. Export first if you need to preserve evidence.",
-        "기본적으로 켜져 있으며 선택한 설정이 저장됩니다. 끄면 렌더러와 네이티브 샘플 수집이 중단되고 기록이 삭제됩니다. 증거를 보존하려면 먼저 내보내세요.",
+        "默认关闭，重启后会保留你的选择。关闭会停止前端和原生采样并清空记录。如需保留记录，请先导出。",
+        "Off by default. Your choice is saved across restarts. Turning diagnostics off stops renderer and native sampling and clears the history. Export any records you need first.",
+        "기본값은 꺼짐이며 앱을 다시 시작해도 설정이 유지됩니다. 끄면 렌더러와 네이티브 샘플 수집이 중단되고 기록이 삭제됩니다. 필요한 기록은 먼저 내보내세요.",
       ),
       disabled: text(
-        "性能诊断已关闭，历史记录已清空。重新开启后开始收集新记录。",
-        "Diagnostics are off and history is cleared. Turning on starts a new recording window.",
-        "진단이 꺼져 있고 기록이 삭제되었습니다. 켜면 새 기록이 시작됩니다.",
+        "性能诊断已关闭，开启后开始记录。",
+        "Diagnostics are off. Recording starts when you turn them on.",
+        "성능 진단이 꺼져 있습니다. 켜면 기록이 시작됩니다.",
       ),
       saveFailed: text(
         "设置保存失败，开关仍保持原状态，请重试。",
@@ -141,6 +141,8 @@ export function messages(text: Localize) {
       error: text("错误", "Error", "오류"),
       refresh: text("刷新", "Refresh", "새로고침"),
       copied: text("已复制", "Copied", "복사됨"),
+      showMainWindow: text("显示主窗口", "Show main window", "기본 창 표시"),
+      quitApp: text("退出 CC GUI", "Quit CC GUI", "CC GUI 종료"),
       confirmCloseApp: text(
         "确定要退出 CC GUI 吗？退出将结束所有进行中的会话和终端。",
         "Quit CC GUI? All running sessions and terminals will be terminated.",

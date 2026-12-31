@@ -80,7 +80,9 @@ async function press(el: Element) {
 describe("DeleteWorktreeDialog", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useChatStore.setState({ workspaces: [PARENT, WT], openTabs: [], streamingByKey: {} });
+    useChatStore.setState({
+      workspaces: [PARENT, WT], openTabs: [], streamingByKey: {}, actionError: null, removeWorkspace: removeWorkspaceMock,
+    });
     useTerminalStore.setState({ tabsByWorkspace: {} });
     useWorktreeStore.setState({ gitByParent: {} });
     gitStatusMock.mockResolvedValue({
@@ -108,9 +110,14 @@ describe("DeleteWorktreeDialog", () => {
     removeWorkspaceMock.mockClear();
   });
 
-  it.each(["status", "list", "detached", "missing"])("refuses unsafe removal (%s)", async mode => {
+  it.each([
+    ["status", "directory"],
+    ["list", "version"],
+    ["detached", "detached"],
+    ["missing", "version"],
+  ])("预检异常时可直接删除目录并保留分支 (%s)", async (mode, reviewedRevision) => {
     const workspace = mode === "detached" ? { ...WT, meta: undefined } : WT;
-    if (mode === "status") gitStatusMock.mockRejectedValue(new Error("status failed"));
+    if (mode === "status") gitStatusMock.mockResolvedValue({ revision: "directory" });
     if (mode === "list") gitWorktreeListMock.mockRejectedValue(new Error("list failed"));
     if (mode === "missing") gitWorktreeListMock.mockResolvedValue([]);
     if (mode === "detached") {
@@ -120,12 +127,60 @@ describe("DeleteWorktreeDialog", () => {
     render(workspace);
     await act(async () => {});
     expect(bodyText()).not.toContain("没有未提交或未推送的改动");
-    expect(button("删除 Worktree")!.disabled).toBe(true);
     expect(button("仅移除登记")).not.toBeNull();
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
+    expect(bodyText()).toContain(mode === "detached" ? "分离 HEAD" : "无法确认");
+    expect(button("删除 Worktree")!.disabled).toBe(false);
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, null, false, { reviewedRevision, expectUnregistered: false, force: true },
+    ));
+    expect(closed).toBe(true);
+    expect(removeWorkspaceMock).toHaveBeenCalledExactlyOnceWith(WT.id);
+  });
+
+  it("无法核实目录身份时只允许移除登记", async () => {
+    gitStatusMock.mockRejectedValue(new Error("WORKTREE_CHANGED"));
+    render();
+    await act(async () => {});
+    expect(bodyText()).toContain("已停止删除");
+    expect(button("删除 Worktree")!.disabled).toBe(true);
+    await act(async () => button("仅移除登记")!.click());
+    await vi.waitFor(() => expect(removeWorkspaceMock).toHaveBeenCalledExactlyOnceWith(WT.id));
     expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
   });
 
-  it("只在分离提交已有持久引用时允许移除，并保留引用", async () => {
+  it("确认后目录变化时保留登记并提示重新检查", async () => {
+    gitStatusMock.mockResolvedValue({ revision: "directory" });
+    gitWorktreeRemoveMock.mockRejectedValueOnce("WORKTREE_CHANGED");
+    render();
+    await act(async () => {});
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(useChatStore.getState().actionError).toContain("请重新检查"));
+    expect(removeWorkspaceMock).not.toHaveBeenCalled();
+  });
+
+  it("取消直接删除不写入，Git 拒绝时保留登记并显示错误", async () => {
+    gitStatusMock.mockResolvedValue({ revision: "directory" });
+    render();
+    await act(async () => {});
+    await act(async () => button("取消")!.click());
+    expect(closed).toBe(true);
+    expect(gitWorktreeRemoveMock).not.toHaveBeenCalled();
+    expect(removeWorkspaceMock).not.toHaveBeenCalled();
+
+    await act(async () => root.render(null));
+    gitWorktreeRemoveMock.mockRejectedValueOnce("Git refused removal");
+    render();
+    await act(async () => {});
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(useChatStore.getState().actionError).toBe("Git refused removal"));
+    expect(useWorktreeStore.getState().removingPaths.has(WT.path)).toBe(false);
+    expect(removeWorkspaceMock).not.toHaveBeenCalled();
+  });
+
+  it("分离提交已有持久引用时提示引用仍保留", async () => {
     gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch: null, head: "abc", isMain: false }]);
     gitStatusMock.mockResolvedValue({
       branch: "HEAD", head: "abc", headSaved: true, revision: "saved",
@@ -162,16 +217,26 @@ describe("DeleteWorktreeDialog", () => {
     expect(text).not.toContain("分支 pr-1842-fix 未合入");
   });
 
-  it.each([null, "new-branch"])("外部切换到 %s 后不会提供删除原分支的选项", async (branch) => {
+  it.each([null, "new-branch"])("外部切换到 %s 后直接删除目录，保留原分支和当前分支", async (branch) => {
     gitWorktreeListMock.mockResolvedValue([{ path: WT.path, branch, head: "aaa", isMain: false }]);
+    gitStatusMock.mockResolvedValue({
+      branch: branch ?? "HEAD", head: "aaa", headSaved: branch !== null, revision: "new",
+      staged: [], unstaged: [], untracked: [{ path: "notes.md", status: "?" }],
+    });
     render();
     await act(async () => {});
     expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
     expect(bodyText()).not.toContain("pr-1842-fix 未合入");
-    expect(button("删除 Worktree")!.disabled).toBe(true);
+    expect(bodyText()).toContain(branch ?? "分离 HEAD");
+    expect(bodyText()).toContain("notes.md");
+    expect(button("删除 Worktree")!.disabled).toBe(false);
+    await act(async () => button("删除 Worktree")!.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, null, false, { reviewedRevision: "new", expectUnregistered: false, force: true },
+    ));
   });
 
-  it("无上游不显示已推送，分支切换后只移除登记", async () => {
+  it("无上游不显示已推送，分支切换后仍可选择仅移除登记", async () => {
     gitStatusMock.mockResolvedValue({ branch: "pr-1842-fix", head: "aaa", headSaved: true, revision: "v", staged: [], unstaged: [], untracked: [] });
     gitBranchMergedMock.mockResolvedValue(true);
     render();
@@ -179,7 +244,6 @@ describe("DeleteWorktreeDialog", () => {
     expect(bodyText()).toContain("无法确认推送状态");
     expect(bodyText()).not.toContain("没有未提交或未推送的改动");
     expect(button("删除 Worktree")!.disabled).toBe(false);
-    useChatStore.setState({ removeWorkspace: removeWorkspaceMock } as never);
     render({ ...WT, meta: undefined });
     await act(async () => {});
     await act(async () => button("仅移除登记")!.click());
@@ -196,19 +260,23 @@ describe("DeleteWorktreeDialog", () => {
     expect(button("删除 Worktree")!.disabled).toBe(false);
   });
 
-  it("locked 的 worktree 禁提交并说明原因", async () => {
+  it("锁定的 Worktree 显示原因，确认后强制移除目录", async () => {
     gitWorktreeListMock.mockResolvedValue([
-      { path: WT.path, branch: "b", head: "aaa", isMain: false, locked: true, lockReason: "out on loan", prunable: false },
+      { path: WT.path, branch: "pr-1842-fix", head: "aaa", isMain: false, locked: true, lockReason: "out on loan", prunable: false },
     ]);
     render();
     await act(async () => {});
     expect(bodyText()).toContain("out on loan");
+    expect(document.body.querySelector('input[type="checkbox"]')).toBeNull();
     const submit = button("删除 Worktree")!;
-    expect(submit.disabled).toBe(true);
+    expect(submit.disabled).toBe(false);
+    await act(async () => submit.click());
+    await vi.waitFor(() => expect(gitWorktreeRemoveMock).toHaveBeenCalledExactlyOnceWith(
+      PARENT.path, WT.path, null, false, { reviewedRevision: "version", expectUnregistered: false, force: true },
+    ));
   });
 
   it("勾选删除分支后按钮文案升级，提交走后台删除并立即关闭", async () => {
-    useChatStore.setState({ removeWorkspace: removeWorkspaceMock } as never);
     render();
     await act(async () => {});
     expect(button("删除 Worktree 和分支")).toBeNull();
@@ -232,8 +300,7 @@ describe("DeleteWorktreeDialog", () => {
       WT.path,
       "pr-1842-fix",
       true,
-      "version",
-      false,
+      { reviewedRevision: "version", expectUnregistered: false, force: false },
     ));
   });
 
@@ -260,9 +327,6 @@ describe("DeleteWorktreeDialog", () => {
 
   it("父工作区缺失时退化为仅移除登记（不碰 git）", async () => {
     useChatStore.setState({ workspaces: [WT] });
-    // removeWorkspace 走 chat store 的真实 action → ipc.removeWorkspace；这里
-    // 换成 spy 验证「仅登记移除、无 git 调用」的语义。
-    useChatStore.setState({ removeWorkspace: removeWorkspaceMock } as never);
     render();
     await act(async () => {});
     expect(bodyText()).toContain("无法定位主仓库");

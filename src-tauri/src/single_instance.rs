@@ -14,20 +14,53 @@ use tauri::{AppHandle, Manager, Runtime};
 
 /// 第二次启动的回调：恢复并前置已有主窗口。
 pub fn activate_main_window<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _cwd: String) {
-    let Some(window) = app.get_webview_window("main") else {
-        // 首个实例还在启动、主窗口尚未建出来：它马上会自己显示，这里无事可做。
-        return;
-    };
+    show_main_window(app);
+}
+
+/// 再次启动、点击程序坞或托盘图标和退出确认都要唤回同一个主窗口。
+/// 启动尚未建窗时没有可唤回的窗口，稍后建窗会自动显示。
+pub(crate) fn show_main_window<R: Runtime>(app: &AppHandle<R>) -> Option<tauri::Window<R>> {
+    // 内置浏览器标签是子 webview。存在多个 webview 时 get_webview_window
+    // 会返回 None，必须直接找它们共用的原生窗口。
+    let window = app.get_window("main")?;
     // 顺序有意义：最小化的窗口 show() 不会还原，要先 unminimize。插件的第二个进程
     // 已调用 AllowSetForegroundWindow，所以这里的 set_focus 能真正抢到前台（否则
     // Windows 前台锁会把这次激活降级成任务栏闪烁）。
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    if let Err(error) = window.unminimize() {
+        eprintln!("[window] failed to unminimize main window: {error}");
+    }
+    if let Err(error) = window.show().and_then(|_| window.set_focus()) {
+        eprintln!("[window] failed to bring main window forward: {error}");
+    }
+    Some(window)
 }
 
 #[cfg(test)]
 mod tests {
+    use tauri::Manager;
+
+    #[test]
+    fn restores_the_same_native_window_with_a_browser_tab_attached() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        assert!(super::show_main_window(app.handle()).is_none());
+        tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let main = app.get_window("main").unwrap();
+        main.add_child(
+            tauri::WebviewBuilder::new("browser-tab", Default::default()),
+            tauri::LogicalPosition::new(0, 0),
+            tauri::LogicalSize::new(100, 100),
+        )
+        .unwrap();
+        main.hide().unwrap();
+        let restored = super::show_main_window(app.handle()).unwrap();
+        assert_eq!(restored.label(), "main");
+        assert_eq!(restored.webviews().len(), 2);
+    }
+
     // The secondary process exits during plugin initialization. Moving any
     // crash cleanup above setup would delete live files before that exit.
     #[test]

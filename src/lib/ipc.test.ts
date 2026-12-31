@@ -122,6 +122,22 @@ it("forwards the exact reviewed file list and branch to git_commit", async () =>
   expect(invoke).toHaveBeenCalledExactlyOnceWith("git_commit", { path: "/repo", message: "update", expected });
 });
 
+it("opts into a directory review when Git cannot provide a complete status", async () => {
+  invoke.mockResolvedValueOnce({ revision: "directory" });
+  await expect(ipc.gitWorktreeRemovalStatus("/repo", "/review")).resolves.toEqual({ revision: "directory" });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("git_worktree_removal_status", {
+    repoPath: "/repo", worktreePath: "/review", allowDirectoryReview: true,
+  });
+});
+
+it("sends the reviewed revision with explicit force and registration flags", async () => {
+  await ipc.gitWorktreeRemove("/repo", "/review", null, false, { reviewedRevision: "directory", force: true, expectUnregistered: true });
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("git_worktree_remove", {
+    repoPath: "/repo", worktreePath: "/review", branch: null, deleteBranch: false,
+    reviewedRevision: "directory", force: true, expectUnregistered: true,
+  });
+});
+
 describe("git tree batch", () => {
   it("sends all directory levels through one command and preserves the response", async () => {
     const levels = [{ path: "C:/workspace", files: ["src"], directories: ["src"] }];

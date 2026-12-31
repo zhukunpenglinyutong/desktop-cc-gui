@@ -19,8 +19,6 @@ import Puzzle from "lucide-react/dist/esm/icons/puzzle";
 import ShieldCheck from "lucide-react/dist/esm/icons/shield-check";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useChatStore } from "@/features/chat/store";
-import { useWorktreeStore } from "@/features/worktree/store";
-import { worktreePathKey } from "@/features/worktree/use-worktree-list";
 import { useWorkspaceExtensionSetting } from "@/features/settings/useWorkspaceExtensionSetting";
 import { isWeb } from "@/lib/platform";
 import { ipc, worktreeMetaOf, type PiTrustTarget, type Workspace } from "@/lib/ipc";
@@ -62,7 +60,7 @@ function revealLabel(t: TFunction): string {
 export function workspacePathEntries(
   t: TFunction,
   path: string,
-  worktree?: { lockReason?: string; onDelete?: () => void },
+  worktree?: { onDelete?: () => void },
 ): (ContextMenuEntry | "separator")[] {
   const entries: (ContextMenuEntry | "separator")[] = [{
     id: "copy-path",
@@ -79,15 +77,13 @@ export function workspacePathEntries(
       useChatStore.setState({ actionError: errorText(error) });
     }),
   });
-  const { lockReason, onDelete } = worktree;
+  const { onDelete } = worktree;
   if (onDelete) {
     entries.push("separator", {
       id: "delete-worktree",
       label: t("worktree.deleteWorktree"),
       icon: <Trash2 className="size-4" aria-hidden />,
       danger: true,
-      disabled: lockReason !== undefined,
-      title: lockReason === undefined ? undefined : lockReason || t("worktree.lockedDeleteDisabled"),
       onSelect: onDelete,
     });
   }
@@ -98,8 +94,6 @@ interface WorkspaceMenuEntriesOptions {
   menu: WorkspaceMenuState;
   workspace: Workspace | undefined;
   isWorktree: boolean;
-  /** git-level lock reason; `undefined` = deletable, `""` = locked, no reason. */
-  lockReason: string | undefined;
   t: TFunction;
   onSetAlias?: (workspaceId: string) => void;
   onSetArchived?: (workspaceId: string, archived: boolean) => void;
@@ -115,7 +109,6 @@ function buildWorkspaceMenuEntries({
   menu,
   workspace,
   isWorktree,
-  lockReason,
   t,
   onSetAlias,
   onSetArchived,
@@ -150,7 +143,6 @@ function buildWorkspaceMenuEntries({
   }
   if (workspace) {
     entries.push(...workspacePathEntries(t, workspace.path, isWorktree ? {
-      lockReason,
       onDelete: onDeleteWorktree && (() => onDeleteWorktree(menu.workspaceId)),
     } : undefined));
   }
@@ -252,14 +244,7 @@ function useWorkspaceMenuTarget(menu: WorkspaceMenuState) {
   // 与「删除 Worktree…」，隐藏归档（子行不支持归档/分组/拖拽）。
   const workspace = useChatStore((s) => s.workspaces.find((w) => w.id === menu.workspaceId));
   const isWorktree = workspace != null && (worktreeMetaOf(workspace) != null || workspace.parentId != null);
-  // git 层面 locked 的 worktree 禁删（原因进 title，不谎报可点）。
-  const lockReason = useWorktreeStore((s) => {
-    if (!workspace?.parentId) return undefined;
-    const path = worktreePathKey(workspace.path);
-    const entry = s.gitByParent[workspace.parentId]?.entries.find((w) => worktreePathKey(w.path) === path);
-    return entry?.locked ? entry.lockReason ?? "" : undefined;
-  });
-  return { workspace, isWorktree, lockReason };
+  return { workspace, isWorktree };
 }
 
 function useWorkspaceTrust(piWorkspace: Workspace | undefined, t: TFunction) {
@@ -382,7 +367,7 @@ export function WorkspaceContextMenu({
   onDeleteWorktree,
 }: WorkspaceContextMenuProps) {
   const { t } = useTranslation();
-  const { workspace, isWorktree, lockReason } = useWorkspaceMenuTarget(menu);
+  const { workspace, isWorktree } = useWorkspaceMenuTarget(menu);
   // Read in render so a language flip or an owner's state change re-labels an
   // open menu.
   const extensionDefs = useRegistry(workspaceMenuRegistry);
@@ -392,7 +377,6 @@ export function WorkspaceContextMenu({
     menu,
     workspace,
     isWorktree,
-    lockReason,
     t,
     onSetAlias,
     onSetArchived,

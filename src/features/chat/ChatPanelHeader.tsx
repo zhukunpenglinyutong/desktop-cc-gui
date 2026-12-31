@@ -1,9 +1,15 @@
+import { useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import Download from "lucide-react/dist/esm/icons/download";
 import PanelRightClose from "lucide-react/dist/esm/icons/panel-right-close";
 import PanelRightOpen from "lucide-react/dist/esm/icons/panel-right-open";
 import { PillTab, PillTabList } from "@/components/base/tabs/pill-tab";
 import { HeaderOpenActions } from "@/features/open-app/HeaderOpenActions";
+import {
+  EXPORT_MARKDOWN_ACTION_ID,
+  readPinnedIds,
+  subscribePinnedIds,
+} from "@/features/open-app/open-app";
 import { LaunchScriptActions } from "@/features/launch-script/LaunchScriptActions";
 import { pluginPanelTabIcon } from "@/features/plugins/hub/PluginPanelTabIcon";
 import { cx } from "@/utils/cx";
@@ -75,17 +81,27 @@ export function ChatPanelHeader({
   const toggleLabel = t(
     panelCollapsed ? "openApp.expandPanel" : "openApp.collapsePanel",
   );
+  const pinnedIds = useSyncExternalStore(subscribePinnedIds, readPinnedIds);
   const exportLabel = t("chat.exportSessionMarkdown");
-  const exportTitle = canExportSession ? exportLabel : t("chat.exportMarkdown.noSessionHint");
+  const exportAction = showExportSession && onExportSession
+    ? {
+        id: EXPORT_MARKDOWN_ACTION_ID,
+        icon: Download,
+        label: exportLabel,
+        title: canExportSession ? exportLabel : t("chat.exportMarkdown.noSessionHint"),
+        disabled: !canExportSession,
+        onClick: onExportSession,
+      }
+    : undefined;
   return (
     <div className="flex h-full items-center">
-      {showExportSession && onExportSession && (
+      {exportAction && pinnedIds.includes(exportAction.id) && (
         <button
           type="button"
-          title={exportTitle}
-          aria-label={exportLabel}
-          disabled={!canExportSession}
-          onClick={onExportSession}
+          title={exportAction.title}
+          aria-label={exportAction.label}
+          disabled={exportAction.disabled}
+          onClick={exportAction.onClick}
           className={cx(
             PANEL_TOGGLE_CLASSES,
             "mr-1 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-foreground-icon-secondary",
@@ -95,7 +111,7 @@ export function ChatPanelHeader({
         </button>
       )}
       <LaunchScriptActions key={workspacePath} workspacePath={workspacePath} />
-      <HeaderOpenActions workspacePath={workspacePath} />
+      <HeaderOpenActions workspacePath={workspacePath} sessionAction={exportAction} />
       {
         // Deliberately outside the xl-gated chrome below: that wrapper is
         // display:none on narrow windows, and the toggle used to vanish with

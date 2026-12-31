@@ -22,7 +22,7 @@ use discovery::list_worktrees_cli;
 pub use discovery::parse_worktree_porcelain;
 pub(crate) use discovery::{ensure_unregistered, validate_linked_checkout};
 pub use pull_request::{github_owner_repo, parse_pr_input};
-use removal::git_worktree_removal_status;
+use removal::{git_worktree_removal_status, RemovalReview};
 use target::{is_plain_dir, TargetLease};
 
 use parking_lot::Mutex;
@@ -310,6 +310,7 @@ pub async fn git_worktree_remove(
     delete_branch: bool,
     reviewed_revision: Option<String>,
     expect_unregistered: Option<bool>,
+    force: Option<bool>,
 ) -> Result<WorktreeRemoveResult, String> {
     remove_worktree(
         expect_unregistered
@@ -320,6 +321,7 @@ pub async fn git_worktree_remove(
         branch,
         delete_branch,
         reviewed_revision,
+        force.unwrap_or(false),
     )
     .await
 }
@@ -331,6 +333,7 @@ async fn remove_worktree(
     branch: Option<String>,
     delete_branch: bool,
     reviewed_revision: Option<String>,
+    force: bool,
 ) -> Result<WorktreeRemoveResult, String> {
     let repo = PathBuf::from(&repo_path);
     // Git and the filesystem would resolve relative paths against different roots.
@@ -339,45 +342,57 @@ async fn remove_worktree(
     }
     let target = Path::new(&worktree_path);
     let _lease = TargetLease::acquire(target).map_err(|_| "WORKTREE_CHANGED")?;
-    // A missing link cannot prove ownership, even for an empty directory.
-    let check = git_worktree_removal_status(repo_path.clone(), worktree_path.clone()).await?;
-    if !check.head_saved
-        || branch.as_ref().is_some_and(|b| b != &check.status.branch)
-        || reviewed_revision
-            .as_ref()
-            .is_some_and(|r| r != &check.revision)
-        || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
-    {
-        return Err("WORKTREE_CHANGED".into());
-    }
     // A different window may have registered the checkout since discovery.
-    // Hold the same target lease as add_workspace until Git finishes.
+    // Check registration first, then re-inspect as close as possible to Git.
     if let Some(db) = external_db {
         let path = worktree_path.clone();
         tauri::async_runtime::spawn_blocking(move || ensure_unregistered(&db, &path))
             .await
             .map_err(|e| e.to_string())??;
     }
-    // Legacy callers and plugins cannot consent to discarding unseen edits.
-    // Clean checkouts also keep Git's last-moment dirty-tree guard.
+    if force && (delete_branch || branch.is_some() || reviewed_revision.is_none()) {
+        return Err("WORKTREE_CHANGED".into());
+    }
+    let review =
+        git_worktree_removal_status(repo_path.clone(), worktree_path.clone(), Some(force)).await?;
+    if reviewed_revision
+        .as_deref()
+        .is_some_and(|r| r != review.revision())
+    {
+        return Err("WORKTREE_CHANGED".into());
+    }
     let mut args = vec!["worktree", "remove"];
-    if check.dirty() {
-        if reviewed_revision.is_none() {
+    let requested = if force {
+        // Explicit directory-only confirmation. Git requires --force twice
+        // for a locked checkout. Never infer force from a missing revision.
+        args.extend(["--force", "--force"]);
+        None
+    } else {
+        let RemovalReview::Complete(check) = review else {
+            return Err("WORKTREE_CHANGED".into());
+        };
+        if !check.head_saved
+            || branch.as_ref().is_some_and(|b| b != &check.status.branch)
+            || (delete_branch && (branch.is_none() || check.status.branch == "HEAD"))
+            || (check.dirty() && reviewed_revision.is_none())
+        {
             return Err("WORKTREE_CHANGED".into());
         }
-        args.push("--force");
-    }
+        if check.dirty() {
+            args.push("--force");
+        }
+        branch
+            .filter(|b| delete_branch && !b.trim().is_empty())
+            .map(|name| (name, check.head))
+    };
     args.push(&worktree_path);
     let (out, _) = run_git(&repo, &args, None).await?;
     if !out.status.success() {
         return Err(summarize_stderr(&out.stderr));
     }
 
-    let requested = branch
-        .as_deref()
-        .filter(|b| delete_branch && !b.trim().is_empty());
-    let reason = match requested {
-        Some(name) => delete_reviewed_branch(&repo_path, name, &check.head).await?,
+    let reason = match &requested {
+        Some((name, head)) => delete_reviewed_branch(&repo_path, name, head).await?,
         None => None,
     };
 

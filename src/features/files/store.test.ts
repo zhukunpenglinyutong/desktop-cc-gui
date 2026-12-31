@@ -456,6 +456,7 @@ describe("文件打开时的中心面互斥", () => {
       openFiles: [],
       fileStates: {},
       activeFilePath: null,
+      fileSplit: null,
       dirtyPaths: {},
     });
     usePluginHubStore.setState({ open: true, active: true, view: "market" });
@@ -486,6 +487,48 @@ describe("文件打开时的中心面互斥", () => {
     await useFilesStore.getState().openFile("/repo/a.ts");
     expectOnlyFileLeft();
     expect(useFilesStore.getState().activeFilePath).toBe("/repo/a.ts");
+    expect(useFilesStore.getState().fileSplit).toBeNull();
+  });
+
+  it("分栏换文件不重开编辑器，重命名和关闭都跟随原文件页签", async () => {
+    const files = useFilesStore.getState;
+    await files().openFile("/repo/a.ts", undefined, "right");
+    expectOnlyFileLeft();
+    expect(files().fileSplit).toEqual({ side: "right", focus: "editor" });
+    const original = files().fileStates["/repo/a.ts"];
+    files().setFileDirty("/repo/a.ts", true);
+    files().clearActiveFile("keepSplit");
+    expect(files()).toMatchObject({ activeFilePath: "/repo/a.ts", fileSplit: { focus: "chat" } });
+    files().swapFileSplit();
+    expect(files().fileSplit).toEqual({ side: "left", focus: "chat" });
+    files().swapFileSplit();
+    await files().openFile("/repo/b.ts");
+    expect(files()).toMatchObject({ activeFilePath: "/repo/b.ts", fileSplit: { side: "right", focus: "editor" } });
+    files().activateFile("/repo/a.ts", "left");
+    expect(files().fileStates["/repo/a.ts"]).toBe(original);
+    files().remapOpenFiles("/repo/a.ts", "/repo/c.ts");
+    expect(files()).toMatchObject({ activeFilePath: "/repo/c.ts", fileSplit: { side: "left" }, dirtyPaths: { "/repo/c.ts": true } });
+    files().clearActiveFile();
+    expect(files()).toMatchObject({ activeFilePath: null, fileSplit: null, dirtyPaths: { "/repo/c.ts": true } });
+    files().activateFile("/repo/c.ts", "right");
+    files().closeFile("/repo/c.ts");
+    expect(files()).toMatchObject({ activeFilePath: "/repo/b.ts", fileSplit: { side: "right" } });
+    files().closeFile("/repo/b.ts");
+    expect(files()).toMatchObject({ activeFilePath: null, fileSplit: null });
+  });
+
+  it("迟到的读取失败不能抢回分栏或覆盖新打开的文件", async () => {
+    const files = useFilesStore.getState;
+    const pending = Promise.withResolvers<FileContent>();
+    mocks.readFile.mockReturnValueOnce(pending.promise);
+    const first = files().openFile("/repo/a.ts", undefined, "right");
+    expect(files().fileSplit?.side).toBe("right");
+    await files().openFile("/repo/b.ts");
+    files().activateFile("/repo/b.ts", "solo");
+    pending.reject(new Error("missing"));
+    await first;
+    expect(files().fileStates["/repo/a.ts"].error).toContain("missing");
+    expect(files()).toMatchObject({ activeFilePath: "/repo/b.ts", fileSplit: null });
   });
 
   it("activateFile（页签选择/已加载文件）同样清场", () => {

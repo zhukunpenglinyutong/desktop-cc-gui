@@ -7,7 +7,7 @@ import { sessionsByKey } from "./store/session-utils";
 type MonitorStatus = "permission" | "question" | "plan" | "running";
 type StatusByKey = Partial<Record<string, MonitorStatus>>;
 
-interface ActiveMonitorItem {
+export interface ActiveMonitorItem {
   key: string;
   engine: string;
   title: string;

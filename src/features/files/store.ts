@@ -11,7 +11,7 @@ import { ipc, type FileContent, type SessionFileDocument } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import i18n from "@/lib/i18n";
 import { installFilesBridge, readRemoteAware } from "./remote-files";
-import type { ExternalEditorLaunch, FileActions, FilesStore, OpenFileState } from "./file-store-types";
+import type { ExternalEditorLaunch, FileActions, FileSide, FileSplit, FilesStore, OpenFileState } from "./file-store-types";
 import {
   FILES_ROOT_KEY,
   fileName,
@@ -79,18 +79,26 @@ function dismissNonFileSurfaces() {
 
 let nextEditorId = 0;
 
+// Commit the destination with the selected path, before any read. Neither a
+// late response nor a tab rename should change where the editor is displayed.
+function fileSelection(state: FilesStore, path: string, placement?: FileSide | "solo") {
+  const side = placement ?? state.fileSplit?.side;
+  const fileSplit: FileSplit | null = side && side !== "solo" ? { side, focus: "editor" } : null;
+  return { activeFilePath: path, fileSplit };
+}
+
 const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => ({
-  openFile: async (path, range) => {
+  openFile: async (path, range, side) => {
     const rename = !get().fileStates[path] && pendingRename(path);
     if (rename) {
       await rename;
-      return get().openFile(path, range);
+      return get().openFile(path, range, side);
     }
     const lineLocation = range ? { path, ...range } : null;
     dismissNonFileSurfaces();
     const existing = get().fileStates[path];
     if (existing) {
-      set({ activeFilePath: path, selectedPath: path, selectedIsDir: false, lineLocation });
+      set({ ...fileSelection(get(), path, side), selectedPath: path, selectedIsDir: false, lineLocation });
       if (range && existing.error && !existing.loading) await get().reloadFile(path);
       return;
     }
@@ -100,7 +108,7 @@ const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => (
         ...s.fileStates,
         [path]: { path, editorId: ++nextEditorId, content: null, loading: true, error: null, loadNonce: 0 },
       },
-      activeFilePath: path,
+      ...fileSelection(s, path, side),
       lineLocation,
       selectedPath: path,
       selectedIsDir: false,
@@ -122,7 +130,7 @@ const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => (
     }
     dismissNonFileSurfaces();
     if (existing) {
-      set({ activeFilePath: key });
+      set(fileSelection(get(), key));
       if (!get().dirtyPaths[key] && !existing.saving) await get().reloadFile(key);
       return;
     }
@@ -140,7 +148,7 @@ const openActions: FileActions<"openFile" | "openSessionFile"> = (set, get) => (
         ...s.fileStates,
         [key]: { path: key, sourcePath, name: fileName(sourcePath), session: target, content: null, loading: true, error: null, loadNonce: 0 },
       },
-      activeFilePath: key,
+      ...fileSelection(s, key),
     }));
     await get().reloadFile(key);
   },
@@ -281,18 +289,29 @@ const documentActions: FileActions<"saveFile" | "reloadFile"> = (set, get) => ({
 });
 
 const tabActions: FileActions<
-  "activateFile" | "clearActiveFile" | "closeFile" | "moveOpenFile" | "remapOpenFiles" | "closeFilesUnder" | "setFileDirty"
+  "activateFile" | "clearActiveFile" | "focusFileSplit" | "swapFileSplit" |
+  "closeFile" | "moveOpenFile" | "remapOpenFiles" | "closeFilesUnder" | "setFileDirty"
 > = (set, get) => ({
-  activateFile: (path) => {
-    if (get().fileStates[path]) set({ activeFilePath: path });
-    // A file taking the center dismisses every other surface in view
-    // (mutual exclusion enforced here so file-tree opens cover it too).
+  activateFile: (path, placement) => {
+    if (!get().fileStates[path]) return;
     dismissNonFileSurfaces();
+    set(fileSelection(get(), path, placement));
   },
 
-  clearActiveFile: () => {
-    if (get().activeFilePath === null) return;
-    set({ activeFilePath: null });
+  focusFileSplit: (focus) => {
+    const { fileSplit } = get();
+    if (fileSplit && fileSplit.focus !== focus) set({ fileSplit: { ...fileSplit, focus } });
+  },
+
+  swapFileSplit: () => {
+    const { fileSplit } = get();
+    if (fileSplit) set({ fileSplit: { ...fileSplit, side: fileSplit.side === "right" ? "left" : "right" } });
+  },
+
+  clearActiveFile: (mode) => {
+    const { activeFilePath, fileSplit, focusFileSplit } = get();
+    if (mode === "keepSplit" && fileSplit) return focusFileSplit("chat");
+    if (activeFilePath !== null) set({ activeFilePath: null, fileSplit: null });
   },
 
   closeFile: (path) =>
@@ -311,7 +330,8 @@ const tabActions: FileActions<
         // Focus the tab that slid into the closed one's slot (or the last).
         activeFilePath = openFiles[Math.min(idx, openFiles.length - 1)] ?? null;
       }
-      return { openFiles, fileStates, dirtyPaths, activeFilePath, externalEditorLaunches };
+      const fileSplit = activeFilePath ? s.fileSplit : null;
+      return { openFiles, fileStates, dirtyPaths, activeFilePath, fileSplit, externalEditorLaunches };
     }),
   moveOpenFile: (path, toIndex) =>
     set((s) => {
@@ -383,6 +403,7 @@ export const useFilesStore = create<FilesStore>((set, get) => ({
   openFiles: [],
   fileStates: {},
   activeFilePath: null,
+  fileSplit: null,
   lineLocation: null,
   dirtyPaths: {},
   externalEditorLaunches: {},

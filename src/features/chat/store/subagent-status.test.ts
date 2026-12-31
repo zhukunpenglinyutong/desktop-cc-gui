@@ -5,6 +5,27 @@ import { deriveAgentTaskSteps } from "../components/agent-task-steps";
 import { EMPTY_SESSION } from "./stream";
 
 describe("refreshSubagentStatus", () => {
+  it.each<[string, string, string | undefined]>([
+    ["completed", "failed", "failed"],
+    ["failed", "timeout", "timeout"],
+    ["timeout", "stopped", "stopped"],
+    ["stopped", "completed", undefined],
+  ])("keeps a same-millisecond correction from %s to %s exactly once", async (first, last, outcome) => {
+    const ts = "2026-10-28T00:00:00.123Z";
+    const existing = status(2, [{ id: "Worker", status: first }], ts);
+    const correction = status(3, [{ id: "Worker", status: last }], ts);
+    const initial = [dispatch(1, ["Worker", "Other"]), existing];
+    const { store, actions, loadHistoryPage } = setup(initial);
+    loadHistoryPage.mockResolvedValue(page([...initial, correction]));
+
+    await actions.refreshSubagentStatus(KEY);
+    await actions.refreshSubagentStatus(KEY);
+
+    const messages = store.getState().bySession[KEY].messages;
+    expect(deriveAgentTaskSteps(messages, false, "omp")[0].outcome).toBe(outcome);
+    expect(messages).toHaveLength(3);
+  });
+
   it.each(["no session", "no tab", "streaming", "streaming flag", "no delegation"])(
     "does not read history with %s",
     async (reason) => {
@@ -453,6 +474,22 @@ describe("refreshSubagentStatus", () => {
 
     expect(deriveAgentTaskSteps(store.getState().bySession[KEY].messages, false, "omp")[0].state).toBe("complete");
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("accepts an outcome that recurs in a later wait at the same timestamp", async () => {
+    const { store, actions, loadHistoryPage } = setup([dispatch(1, ["Worker", "Other"])]);
+    const snapshots: Message[] = [];
+    for (const verdict of ["failed", "completed", "failed"]) {
+      snapshots.push(tool(snapshots.length + 2, { op: "wait", ids: ["Worker"] },
+        { details: { jobs: [{ id: "Worker", status: verdict }] } }, "2026-11-01T00:00:02Z"));
+      loadHistoryPage.mockResolvedValue(page([...snapshots]));
+      await actions.refreshSubagentStatus(KEY);
+      await actions.refreshSubagentStatus(KEY);
+      const messages = store.getState().bySession[KEY].messages;
+      expect(deriveAgentTaskSteps(messages, false, "omp")[0].outcome)
+        .toBe(verdict === "failed" ? "failed" : undefined);
+      expect(messages).toHaveLength(1 + snapshots.length);
+    }
   });
 
   it("does not duplicate a fetched tool snapshot while another agent is active", async () => {

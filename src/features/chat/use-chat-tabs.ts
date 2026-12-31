@@ -86,12 +86,13 @@ function useTabSources() {
     })),
   );
   // Open file tabs render alongside the session tabs in the center area.
-  const { openFiles, fileStates, activeFilePath, dirtyPaths, activateFile, clearActiveFile, closeFile, moveOpenFile } =
+  const { openFiles, fileStates, activeFilePath, chatFocused, dirtyPaths, activateFile, clearActiveFile, closeFile, moveOpenFile } =
     useFilesStore(
       useShallow((s) => ({
         openFiles: s.openFiles,
         fileStates: s.fileStates,
         activeFilePath: s.activeFilePath,
+        chatFocused: s.fileSplit?.focus === "chat",
         dirtyPaths: s.dirtyPaths,
         activateFile: s.activateFile,
         clearActiveFile: s.clearActiveFile,
@@ -149,7 +150,7 @@ function useTabSources() {
   const visibleMissionActive = missionEntryEnabled && missionActive;
   return {
     t, active, openTabs, sessions, unseen, focusTab, closeTab, moveTab,
-    openFiles, fileStates, activeFilePath, dirtyPaths, activateFile, clearActiveFile, closeFile, moveOpenFile,
+    openFiles, fileStates, activeFilePath, chatFocused, dirtyPaths, activateFile, clearActiveFile, closeFile, moveOpenFile,
     diffView, closeDiff, centerTabDefs,
     pluginTabs, activePluginTabIdRaw, activatePluginTab, deactivatePluginTab, closePluginTab, movePluginTab,
     browserTabs, activateBrowserTab, deactivateBrowserTab, closeBrowserTab, moveBrowserTab,
@@ -380,7 +381,8 @@ export function useChatTabs({
     hubActive,
     missionActive: visibleMissionActive,
     notesActive,
-    activeFilePath,
+    // Keep the editor visible, but send ⌘W and tab navigation to the focused pane.
+    activeFilePath: sources.chatFocused && active ? null : activeFilePath,
     active,
   });
   const handlers = useChatTabHandlers({

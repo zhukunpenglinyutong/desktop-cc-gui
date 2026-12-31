@@ -28,7 +28,7 @@ import { ChatPanelHeader } from "./ChatPanelHeader";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import { ChatSidePanel } from "./ChatSidePanel";
-import { ChatCenterPane, centerSurfaces } from "./ChatCenterPane";
+import { ChatCenterPane } from "./ChatCenterPane";
 import { SplitDragProvider } from "./split/drag";
 import { useComposerBridge } from "./split/composer-bridge";
 import { resolvePanelLayout } from "./panel-layout";
@@ -148,6 +148,8 @@ function PageSidebar({ layout, sidebar, newBrowser }: ChatFrameProps) {
       archivedRepos={archivedRepos}
       onNewSessionInWorkspace={handleNewSessionInWorkspace}
       onNewSession={handleNewSession}
+      revealWorkspace={sidebar.revealWorkspace}
+      onGroupAction={sidebar.handleGroupAction}
       onNewBrowser={newBrowser}
       onOpenPlugins={handleOpenPlugins}
       onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
@@ -183,8 +185,6 @@ function PageTabs({
   const {
     tabItems, activeTabKey, handleTabSelect, handleTabClose, handleTabCloseAll,
     handleTabCloseInactive, handleTabCloseLeft, handleTabCloseRight, handleTabReorder,
-    activeFilePath, activeBrowserId, activePluginTabId, pluginHubActive, missionActive, notesActive,
-    diffView,
   } = tabs;
   const activeSessionKey = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
@@ -214,22 +214,16 @@ function PageTabs({
   const inConversationMode = Boolean(
     active && (conversationMode.mode || conversationMode.exitBlocked),
   );
-  const isChatSurface =
-    !inConversationMode &&
-    centerSurfaces({
-      activeFilePath,
-      activeBrowserId,
-      activePluginTabId,
-      pluginHubActive,
-      missionActive,
-      notesActive,
-      diffOpen: diffView !== null,
-    }).chat;
+  // Both panes may be visible. Export belongs to the selected session tab.
+  const isChatSurface = !inConversationMode && activeTabKey === activeSessionKey;
   return (
     <SessionTabStrip
       tabs={tabItems}
       activeKey={activeTabKey}
-      onSelect={handleTabSelect}
+      onSelect={key => {
+        sidebar.cancelPendingNavigation();
+        handleTabSelect(key);
+      }}
       onClose={handleTabClose}
       onCloseAll={handleTabCloseAll}
       onCloseInactive={handleTabCloseInactive}
@@ -299,6 +293,7 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
     pluginHubOpen, pluginHubActive, missionOpen, missionActive, notesOpen, notesActive, diffView,
     closeDiff,
   } = tabs;
+  const chatKey = active && sessionKey(active.engine, active.sessionId, active.workspacePath);
   return (
     <div
       id="center-tabpanel"
@@ -307,6 +302,7 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
     >
       <ChatCenterPane
+        chatTitle={tabs.tabItems.find((item) => item.key === chatKey)?.label}
         active={active}
         engines={engines}
         workspaces={workspaces}
@@ -408,6 +404,7 @@ export default function ChatPage() {
   const { collapseSidebarOnMobile, dragging } = layout;
   const sidebar = useChatSidebar({
     sessionById,
+    activeTabKey,
     collapseSidebarOnMobile,
     composerInputRef,
     setDialog,
