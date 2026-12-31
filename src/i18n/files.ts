@@ -132,6 +132,7 @@ export function filesMessages(text: Localize) {
       "이 파일은 현재 세션의 작업 공간 밖에 있습니다. 해당 작업 공간의 세션으로 전환한 뒤 인용하세요",
     ),
     addToChat: text("添加到对话", "Add to chat", "채팅에 추가"),
+    dropToMention: text("松开以引用 {{name}}", "Drop to mention {{name}}", "놓아서 {{name}} 멘션하기"),
     newFile: text("新建文件", "New File", "새 파일"),
     newFolder: text("新建文件夹", "New Folder", "새 폴더"),
     searchFiles: text("搜索文件", "Search Files", "파일 검색"),

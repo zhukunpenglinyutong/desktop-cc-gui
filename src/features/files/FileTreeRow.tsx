@@ -11,6 +11,7 @@ import { cx } from "@/utils/cx";
 import type { DirEntry, FileTreeColor, RepositorySummary } from "@/lib/ipc";
 import { getFileTreeIconSvg } from "./fileIcons";
 import { useFilesStore } from "./store";
+import { useFileTreeMentionDrag } from "./useFileTreeMentionDrag";
 import { COLLAPSE_ALL_SHORTCUT, EXPAND_LOADED_SHORTCUT } from "./tree-shortcuts";
 
 /** Root-row action slot: hidden until the row's group hover (or keyboard
@@ -182,6 +183,7 @@ function RepositoryBadge({ repository }: { repository: RepositorySummary }) {
 function TreeNodeButton({ node, onSelectDir, onToggleDir, onOpenFile }: Pick<
   TreeRowProps, "node" | "onSelectDir" | "onToggleDir" | "onOpenFile"
 >) {
+  const drag = useFileTreeMentionDrag(node);
   const handleClick = useCallback(() => {
     if (node.isDir) {
       onSelectDir(node.path);
@@ -194,10 +196,11 @@ function TreeNodeButton({ node, onSelectDir, onToggleDir, onOpenFile }: Pick<
   return (
     <button
       type="button"
+      {...drag}
       onClick={handleClick}
       aria-expanded={node.isDir ? node.expanded : undefined}
       className={cx(
-        "flex min-w-0 flex-1 items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+        "flex min-w-0 flex-1 select-none items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring",
         // Git-ignored entries (`.git`, `.idea`, build output…) stay usable
         // but read as secondary: icon, name and badge fade together, while
         // the row's hover/selected background keeps full strength.
