@@ -155,6 +155,70 @@ describe("CliMenu flyout switching", () => {
     expect(tooltip?.textContent).toContain("relay/deepseek-v4.1-flash");
   });
 
+  // Programmatic clicks can defer React Aria's autofocus. Start each
+  // closing press with focus inside the dialog, as it is after opening.
+  const focusMenu = () =>
+    act(() => document.querySelector<HTMLElement>('[role="dialog"]')!.focus());
+
+  it("连续点击底部模型入口时，每次按下和松开只切换一次", async () => {
+    render("codex");
+    const chip = container.querySelector<HTMLButtonElement>("button")!;
+    const label = chip.getAttribute("aria-label");
+    for (const open of [true, false, true, false]) {
+      if (!open) focusMenu();
+      // Real presses move focus out of the dialog before React Aria receives
+      // the click. Flush that blur separately so a bare .click() cannot mask it.
+      await act(async () => {
+        chip.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        chip.focus();
+      });
+      await act(async () => {
+        chip.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+        chip.click();
+      });
+      expect(chip.getAttribute("aria-expanded")).toBe(String(open));
+      expect(document.querySelectorAll("[data-engine-flyout]")).toHaveLength(open ? 1 : 0);
+      expect(chip.getAttribute("aria-label")).toBe(label);
+    }
+  });
+
+  it("触屏松开后延迟到达的点击不会重新展开菜单", async () => {
+    render("codex");
+    await openMenu();
+    focusMenu();
+    const chip = container.querySelector<HTMLButtonElement>("button")!;
+    await act(async () => {
+      chip.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      chip.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+      chip.focus();
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    // Taps can deliver the compatibility click in a later task.
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await click(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    await click(chip);
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("按下入口后取消操作，不拦截下一次打开", async () => {
+    render("codex");
+    await openMenu();
+    focusMenu();
+    const chip = container.querySelector<HTMLButtonElement>("button")!;
+    await act(async () => {
+      chip.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+      chip.focus();
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => {
+      chip.dispatchEvent(new MouseEvent("pointercancel", { bubbles: true }));
+      chip.click();
+    });
+    expect(chip.getAttribute("aria-expanded")).toBe("true");
+    expect(flyoutTitle()).toContain("Codex");
+  });
+
   it("点击菜单外关闭后清空模型搜索", async () => {
     render();
     await openMenu();

@@ -57,38 +57,53 @@ export function useTriggerToggle(
   isOpen: boolean,
   triggerRef: RefObject<HTMLElement | null>,
 ) {
-  const suppressReopenRef = useRef(false);
+  // Blur can commit a close on mousedown, before React Aria handles click.
+  // Keep this one press alive across that render, regardless of hold time.
+  const press = useRef<AbortController | null>(null);
+  useEffect(() => () => press.current?.abort(), []);
 
   useEffect(() => {
     if (!isOpen) return;
 
-    let safetyTimer: number | undefined;
+    // Reopening during the exit animation reuses the panel, so React Aria's
+    // mount-only focus effect won't run. Restore keyboard navigation and Esc
+    // only if focus is still on the trigger, never over a focused child.
+    const trigger = triggerRef.current;
+    const id = trigger?.getAttribute("aria-controls");
+    if (id && document.activeElement === trigger) {
+      document.getElementById(id)?.focus({ preventScroll: true });
+    }
+
     const handlePointerDown = (event: PointerEvent) => {
-      if (!triggerRef.current?.contains(event.target as Node)) return;
-      suppressReopenRef.current = true;
-      // Safety valve: only the very next open within this click may be
-      // swallowed; never leave a stale suppression behind.
-      safetyTimer = window.setTimeout(() => {
-        suppressReopenRef.current = false;
-      }, 400);
+      if (event.button !== 0 || !triggerRef.current?.contains(event.target as Node)) return;
+      const controller = new AbortController();
+      press.current = controller;
+      const options = { capture: true, signal: controller.signal };
+      const reset = () => controller.abort();
+      // A cancelled or dragged press may never produce a click. Never consume
+      // the next pointer or keyboard activation in its place.
+      document.addEventListener("pointerdown", reset, options);
+      document.addEventListener("keydown", reset, options);
+      document.addEventListener("pointercancel", reset, options);
+      document.addEventListener("pointerup", (up) => {
+        if (!triggerRef.current?.contains(up.target as Node)) reset();
+      }, options);
+      document.addEventListener("click", () => {
+        // Touch may dispatch click in a later task than pointerup. Wait until
+        // that click reaches React before cleaning up an unused guard.
+        const timer = window.setTimeout(reset, 0);
+        controller.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
+      }, options);
     };
 
     document.addEventListener("pointerdown", handlePointerDown, true);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown, true);
-      clearTimeout(safetyTimer);
-      // Suppression only matters while open; never carry a stale one into
-      // the next open.
-      suppressReopenRef.current = false;
-    };
+    return () => document.removeEventListener("pointerdown", handlePointerDown, true);
   }, [isOpen, triggerRef]);
 
   return (next: boolean) => {
-    if (next && suppressReopenRef.current) {
-      suppressReopenRef.current = false;
-      return false;
-    }
-    return true;
+    if (!next || !press.current || press.current.signal.aborted) return true;
+    press.current.abort();
+    return false;
   };
 }
 
