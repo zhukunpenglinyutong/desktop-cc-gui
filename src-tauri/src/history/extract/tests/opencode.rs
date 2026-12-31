@@ -403,3 +403,58 @@ fn opencode_tree_export_fails_strictly_on_missing_meta_corrupt_json_overflow_and
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn opencode_v2_partial_migration_keeps_v1_readable() {
+    let (dir, db) = opencode_db_fixture();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_db');",
+    )
+    .unwrap();
+    let path = crate::history::opencode_db_session_path(&db, "ses_db");
+    let parsed = parse_session_file("opencode", &path, &Default::default()).unwrap();
+    assert_eq!(parsed.messages.last().unwrap().text, "done");
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opencode_v2_inline_corruption_and_limits_do_not_silently_truncate_exports() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let db = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(r#"CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_test');
+        CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+        INSERT INTO session_message VALUES
+           ('u','ses_test','user',1,1,'{"text":"问👋","files":[{"mime":"image/png","data":"YQ=="}]}'),
+           ('bad','ses_test','assistant',2,2,'{'),
+           ('a','ses_test','assistant',3,3,'{"content":[{"type":"reasoning","text":"分析"},{"type":"text","text":"结果"}]}');"#).unwrap();
+    let address = crate::history::opencode_v2_db_session_path(&db, "ses_test");
+    let export = || crate::history::extract::export_opencode_session(&address, &Default::default());
+    let parsed = parse_session_file("opencode", &address, &Default::default()).unwrap();
+    assert_eq!(parsed.messages.len(), 3);
+    assert_eq!(parsed.messages[0].images, ["data:image/png;base64,YQ=="]);
+    assert_eq!(parsed.messages[1].role, "thinking");
+    assert_eq!(parsed.messages[2].text, "结果");
+    assert!(export().is_err());
+    conn.execute("DELETE FROM session_message WHERE id='bad'", [])
+        .unwrap();
+    assert_eq!(export().unwrap().len(), 3);
+    let part = serde_json::json!({"type":"text","text":"a"});
+    for n in [512, 513] {
+        let data = serde_json::json!({"content":vec![part.clone(); n]});
+        conn.execute(
+            "UPDATE session_message SET data=?1 WHERE id='a'",
+            [data.to_string()],
+        )
+        .unwrap();
+        if n == 512 {
+            assert_eq!(export().unwrap().last().unwrap().text.len(), n);
+        } else {
+            assert_eq!(export().unwrap_err(), "export_opencode_limit");
+        }
+    }
+}

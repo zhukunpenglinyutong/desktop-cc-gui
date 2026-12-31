@@ -241,13 +241,20 @@ fn delete_opencode_db_removes_session_and_children() {
          INSERT INTO message VALUES('msg_a','ses_doomed');
          INSERT INTO message VALUES('msg_b','ses_keep');
          INSERT INTO part VALUES('prt_a','msg_a');
-         INSERT INTO part VALUES('prt_b','msg_b');",
+         INSERT INTO part VALUES('prt_b','msg_b');
+         CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+         INSERT INTO session_v2 VALUES('ses_keep');",
     )
     .unwrap();
     drop(conn);
 
     let address = crate::history::opencode_db_session_path(&db, "ses_doomed");
     delete_session_disk("opencode", &address).unwrap();
+    let migrated = crate::history::opencode_v2_db_session_path(&db, "ses_keep");
+    assert!(matches!(
+        delete_session_disk("opencode", &migrated).unwrap(),
+        crate::history::reader::deletion::DeleteOutcome::Refused
+    ));
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let count = |table: &str| -> i64 {

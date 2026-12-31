@@ -4,6 +4,8 @@ use super::{
 };
 use std::path::PathBuf;
 
+mod v2;
+
 /// OpenCode stores one session as a JSON tree under `<data>/storage/`:
 /// `session/<projectId>/<sessionId>.json` (metadata: id, directory, title,
 /// time), `message/<sessionId>/<messageId>.json` (role, time, model), and
@@ -150,7 +152,12 @@ fn opencode_rows(
     accepted_internal_frames: &HashSet<String>,
 ) -> Result<LineRows, String> {
     let messages = match crate::history::split_opencode_db_path(session_path) {
-        Some((db, session_id)) => opencode_db_messages(&db, &session_id, mode)?,
+        Some((db, session_id)) => opencode_db_messages(
+            &db,
+            &session_id,
+            mode,
+            crate::history::is_opencode_v2_address(session_path),
+        )?,
         None => opencode_tree_messages(session_path, mode)?,
     };
     let mut out = Vec::new();
@@ -308,6 +315,7 @@ fn opencode_db_messages(
     db: &Path,
     session_id: &str,
     mode: OpenCodeReadMode,
+    require_v2: bool,
 ) -> Result<Vec<(Value, Vec<Value>)>, String> {
     let conn = match rusqlite::Connection::open_with_flags(
         db,
@@ -322,6 +330,15 @@ fn opencode_db_messages(
         Err(err) if mode.strict => return Err(err.to_string()),
         Err(_) => return Ok(Vec::new()),
     };
+    use crate::history::opencode_db::{has_table, has_v2_session};
+    if has_v2_session(&transaction, session_id).map_err(|err| err.to_string())?
+        && has_table(&transaction, "session_message").map_err(|err| err.to_string())?
+    {
+        return v2::messages(&transaction, session_id, mode);
+    }
+    if require_v2 {
+        return Err("export_source_mismatch".into());
+    }
     let mut stmt = match transaction.prepare(
         "SELECT id, data FROM message WHERE session_id=?1 ORDER BY time_created, id LIMIT ?2",
     ) {

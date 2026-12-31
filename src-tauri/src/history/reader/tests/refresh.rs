@@ -377,3 +377,39 @@ fn parsed_footprint_counts_retained_tool_payloads() {
         "the payloads, not the row, drive the footprint",
     );
 }
+
+#[test]
+fn opencode_v2_wal_refreshes_inline_history_and_never_reads_a_stale_v1_copy() {
+    let _gate = PARSED_CACHE_TEST_GATE.write();
+    let scratch = Scratch::new();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch(
+        r#"PRAGMA journal_mode=WAL;
+           PRAGMA wal_autocheckpoint=0;
+           CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+           INSERT INTO session_v2 VALUES('ses_wal');
+           CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER, time_created INTEGER, data TEXT);
+           INSERT INTO session_message VALUES('msg_a','ses_wal','assistant',1,10,'{"content":[{"type":"text","text":"before"}]}');
+           CREATE TABLE message(id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+           CREATE TABLE part(id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+           INSERT INTO message VALUES('old','ses_wal',1,'{"role":"assistant"}');
+           INSERT INTO part VALUES('part','old',1,'{"type":"text","text":"legacy"}');
+           PRAGMA wal_checkpoint(TRUNCATE);"#,
+    ).unwrap();
+    let path = crate::history::opencode_v2_db_session_path(&file, "ses_wal");
+    let db = scratch.db();
+    register_history_source(&db, "opencode", "ses_wal", &path);
+    let page =
+        || load_session_page_blocking(&db, "opencode", "ses_wal", None, None, false).unwrap();
+    assert_eq!(assistant_text(&page()), "before");
+    conn.execute(
+        "UPDATE session_message SET data=replace(data,'before','after!')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(assistant_text(&page()), "after!");
+    conn.execute("DELETE FROM session_v2", []).unwrap();
+    assert!(page().messages.is_empty());
+    assert!(crate::history::extract::export_opencode_session(&path, &Default::default()).is_err());
+}

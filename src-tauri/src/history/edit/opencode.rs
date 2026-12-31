@@ -15,7 +15,7 @@ pub(super) fn read(path: &Path, session_id: &str) -> Result<(String, String), St
     check_session_id(session_id)?;
     let value = match crate::history::split_opencode_db_path(path) {
         Some((db, address_id)) => {
-            check_address(&db, &address_id, session_id)?;
+            check_address(path, &db, &address_id, session_id)?;
             let mut conn = open_db(&db, false)?;
             let tx = conn.transaction().map_err(db_error)?;
             let view = db_view(&tx, session_id)?;
@@ -42,7 +42,7 @@ pub(super) fn write(
     canonicalize_view(&mut view);
     match crate::history::split_opencode_db_path(path) {
         Some((db, address_id)) => {
-            check_address(&db, &address_id, session_id)?;
+            check_address(path, &db, &address_id, session_id)?;
             write_db(&db, session_id, &view, expected_version)
         }
         None => write_tree(path, session_id, &view, expected_version),
@@ -63,7 +63,10 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn check_address(db: &Path, address_id: &str, session_id: &str) -> Result<(), String> {
+fn check_address(path: &Path, db: &Path, address_id: &str, session_id: &str) -> Result<(), String> {
+    if crate::history::is_opencode_v2_address(path) {
+        return Err("OpenCode 2.x native session editing is unsupported".into());
+    }
     if address_id != session_id || db.file_name().and_then(|n| n.to_str()) != Some("opencode.db") {
         return Err("OpenCode database address does not match this session".into());
     }
@@ -367,6 +370,9 @@ fn check_db_data(row: &Value, session_id: &str, message_id: Option<&str>) -> Res
 }
 
 fn db_view(conn: &Connection, session_id: &str) -> Result<Value, String> {
+    if crate::history::opencode_db::has_v2_session(conn, session_id).map_err(db_error)? {
+        return Err("OpenCode 2.x native session editing is unsupported".into());
+    }
     let mut budget = Budget(0);
     let mut sessions = db_rows(
         conn,

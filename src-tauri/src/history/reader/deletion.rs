@@ -176,6 +176,9 @@ fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     // OpenCode ≥1.18: one SQLite file holds every session; the virtual address
     // carries the session id. Delete the row (FK cascades clear message/part).
     if let Some((db, session_id)) = crate::history::split_opencode_db_path(path) {
+        if crate::history::is_opencode_v2_address(path) {
+            return Ok(DeleteOutcome::Refused);
+        }
         return delete_opencode_db_session(&db, &session_id);
     }
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -256,17 +259,25 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutco
         Err(e) => return Err(format!("stat {}: {e}", db.display())),
         Ok(_) => {}
     }
-    let conn = rusqlite::Connection::open(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+    let mut conn =
+        rusqlite::Connection::open(db).map_err(|e| format!("open {}: {e}", db.display()))?;
     // Cascades are off by default per connection; without this the child rows
     // would orphan rather than follow the session.
     conn.execute_batch("PRAGMA foreign_keys=ON;")
         .map_err(|e| e.to_string())?;
-    let deleted = conn
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if crate::history::opencode_db::has_v2_session(&tx, session_id).map_err(|e| e.to_string())? {
+        return Ok(DeleteOutcome::Refused);
+    }
+    let deleted = tx
         .execute(
             "DELETE FROM session WHERE id=?1",
             rusqlite::params![session_id],
         )
         .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(if deleted > 0 {
         DeleteOutcome::Deleted
     } else {

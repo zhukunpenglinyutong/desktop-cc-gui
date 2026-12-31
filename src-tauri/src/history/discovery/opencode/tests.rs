@@ -191,3 +191,190 @@ fn discover_opencode_prefers_database_rows_over_frozen_tree_copies() {
 
     std::fs::remove_dir_all(&home).ok();
 }
+
+#[test]
+fn opencode_v2_discovers_and_reads_history_after_reopening_database() {
+    use crate::history::{extract::export_opencode_session, parse_session_file};
+    use rusqlite::{params, Connection};
+
+    let home = scratch_dir("discover-opencode-v2");
+    let _guard = HomeGuard::set(&home);
+    let workspace = home.join("ws");
+    let root = workspace.join(".opencode");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = root.join("opencode.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT,
+                time_archived INTEGER, time_updated INTEGER);
+         CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                seq INTEGER, time_created INTEGER, data TEXT);
+         CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, data TEXT);",
+    )
+    .unwrap();
+    let ws = workspace.to_str().unwrap();
+    for (id, directory, parent, archived) in [
+        ("ses_v2", ws, None, None),
+        ("ses_archived", ws, None, Some(1)),
+        ("ses_child", ws, Some("ses_v2"), None),
+        ("ses_empty", ws, None, None),
+        ("ses_elsewhere", "/elsewhere", None, None),
+    ] {
+        conn.execute(
+            "INSERT INTO session_v2 VALUES(?1,?2,?3,?4,9)",
+            params![id, directory, parent, archived],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_message VALUES(?1,?2,?3,1,1700000000002,?4)",
+            params![
+                format!("msg_{id}"),
+                id,
+                if id == "ses_empty" { "idle" } else { "user" },
+                r#"{"text":"你好 👋"}"#
+            ],
+        )
+        .unwrap();
+    }
+    // seq is the conversation order, even when timestamps or IDs disagree.
+    conn.execute_batch(
+        r#"INSERT INTO session_message VALUES
+            ('msg_inline','ses_v2','assistant',2,1700000000000,
+             '{"model":{"id":"example"},"content":[{"type":"text","text":"内联回复"}]}'),
+            ('msg_split','ses_v2','assistant',3,1700000000001,'{"content":[]}');
+           INSERT INTO session_part VALUES
+            ('msg_split','ses_v2',1,'{"type":"text","text":"分段回复"}'),
+            ('msg_split','ses_child',0,'{"type":"text","text":"other session"}'),
+            ('msg_split','ses_v2',0,'{"type":"tool","id":"call_1","name":"read",
+              "state":{"input":{"path":"note.md"},"content":[{"type":"text","text":"工具结果"}]}}');"#,
+    ).unwrap();
+    drop(conn);
+
+    let found = discover_opencode(&workspace);
+    assert_eq!(
+        found
+            .iter()
+            .map(|file| file.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ses_v2"]
+    );
+    let path = &found[0].file_path;
+    let parsed = parse_session_file("opencode", path, &Default::default()).unwrap();
+    assert_eq!(
+        parsed
+            .messages
+            .iter()
+            .map(|message| (message.role.as_str(), message.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("user", "你好 👋"),
+            ("assistant", "内联回复"),
+            ("tool", "read"),
+            ("assistant", "分段回复")
+        ],
+    );
+    assert_eq!(parsed.messages[1].model.as_deref(), Some("example"));
+    assert_eq!(parsed.messages[2].tool_call_id.as_deref(), Some("call_1"));
+    assert_eq!(
+        parsed.messages[2].result,
+        Some(serde_json::json!("工具结果"))
+    );
+    let exported = export_opencode_session(path, &Default::default()).unwrap();
+    assert_eq!(exported.len(), 4);
+
+    let app_path = home.join("app.db");
+    let app = crate::db::Db::open_at(&app_path).unwrap();
+    app.0
+        .lock()
+        .execute(
+            "INSERT INTO workspaces(id, path, name) VALUES('w1', ?1, 'ws')",
+            [ws],
+        )
+        .unwrap();
+    crate::history::scanner::scan_with(&app, || {}).unwrap();
+    drop(app);
+    let app = crate::db::Db::open_at(&app_path).unwrap();
+    let page = crate::history::reader::load_session_page_blocking(
+        &app, "opencode", "ses_v2", None, None, false,
+    )
+    .unwrap();
+    assert_eq!(page.messages.first().unwrap().text, "你好 👋");
+    assert_eq!(page.messages.last().unwrap().text, "分段回复");
+    drop(app);
+
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT, time_updated INTEGER);
+         CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+         CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);",
+    ).unwrap();
+    for id in ["ses_v1", "ses_v2", "ses_archived"] {
+        conn.execute("INSERT INTO session VALUES(?1,?2,10)", params![id, ws])
+            .unwrap();
+        let message_id = format!("legacy_{id}");
+        conn.execute(
+            "INSERT INTO message VALUES(?1,?2,1,'{\"role\":\"user\"}')",
+            params![message_id, id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO part VALUES(?1,?1,1,'{\"type\":\"text\",\"text\":\"v1 history\"}')",
+            [message_id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    let found = discover_opencode(&workspace);
+    assert_eq!(
+        found
+            .iter()
+            .map(|file| file.session_id.as_str())
+            .collect::<Vec<_>>(),
+        ["ses_v1", "ses_v2"]
+    );
+    let legacy = parse_session_file("opencode", &found[0].file_path, &Default::default()).unwrap();
+    assert_eq!(legacy.messages[0].text, "v1 history");
+    let migrated =
+        parse_session_file("opencode", &found[1].file_path, &Default::default()).unwrap();
+    assert_eq!(migrated.messages[0].text, "你好 👋");
+    let visible = opencode_db_visible_sessions(
+        &db,
+        &["ses_v1".into(), "ses_v2".into(), "ses_archived".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        visible,
+        ["ses_v1".into(), "ses_v2".into()].into_iter().collect()
+    );
+
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn opencode_v2_other_workspaces_do_not_consume_the_entire_scan_budget() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let conn = rusqlite::Connection::open(scratch.path("opencode.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT,
+            time_archived INTEGER, time_updated INTEGER);
+         CREATE TABLE session_message(session_id TEXT PRIMARY KEY, type TEXT);
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+         INSERT INTO session_v2 SELECT 'ses_'||i, '/other', NULL, NULL, i FROM n;",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_v2 VALUES('ses_target',?1,NULL,NULL,0)",
+        [scratch.0.to_str().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session_message SELECT id,'user' FROM session_v2",
+        [],
+    )
+    .unwrap();
+    let mut found = Vec::new();
+    discover_opencode_db(&scratch.0, &scratch.0, &mut Default::default(), &mut found);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].session_id, "ses_target");
+}
