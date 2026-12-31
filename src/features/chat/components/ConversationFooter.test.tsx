@@ -134,7 +134,7 @@ describe("ConversationFooter 自动压缩续接", () => {
     await act(async () => {
       root.render(<ConversationFooter {...footerProps()} />);
     });
-    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { trigger: "threshold" });
+    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { source: TAB_A, trigger: "threshold" });
 
     // The user closes session A's tab while /compact is still running; the
     // store falls back to tab B as the active conversation.
@@ -167,7 +167,7 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
     const click = statusBarProps.current?.onCompactContext as () => void;
     act(() => { click(); click(); });
     await act(async () => pending.resolve());
-    expect(compact).toHaveBeenCalledExactlyOnceWith(KEY_B, { trigger: "manual" });
+    expect(compact).toHaveBeenCalledExactlyOnceWith(KEY_B, { source: TAB_B, trigger: "manual" });
   });
 
   it("A 压缩进行中切到 B：B 的压缩按钮可用，切回 A 仍显示压缩中", async () => {
@@ -181,7 +181,7 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
     await act(async () => {
       root.render(<ConversationFooter {...footerProps()} />);
     });
-    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { trigger: "threshold" });
+    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { source: TAB_A, trigger: "threshold" });
     expect(statusBarProps.current?.compacting).toBe(true);
     expect(statusBarProps.current?.canCompact).toBe(false);
 
@@ -195,7 +195,7 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
     await act(async () => {
       (statusBarProps.current?.onCompactContext as () => void)();
     });
-    expect(compactSpy).toHaveBeenCalledWith(KEY_B, { trigger: "manual" });
+    expect(compactSpy).toHaveBeenCalledWith(KEY_B, { source: TAB_B, trigger: "manual" });
 
     // Back on A: its run is still in flight.
     await act(async () => {
@@ -225,12 +225,12 @@ describe("ConversationFooter 压缩状态按会话隔离", () => {
     await act(async () => {
       root.render(<ConversationFooter {...footerProps()} />);
     });
-    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { trigger: "threshold" });
+    expect(compactSpy).toHaveBeenCalledWith(KEY_A, { source: TAB_A, trigger: "threshold" });
 
     await act(async () => {
       root.render(<ConversationFooter {...footerProps()} active={TAB_B} />);
     });
-    expect(compactSpy).toHaveBeenCalledWith(KEY_B, { trigger: "threshold" });
+    expect(compactSpy).toHaveBeenCalledWith(KEY_B, { source: TAB_B, trigger: "threshold" });
 
     await act(async () => {
       deferredA.resolve();

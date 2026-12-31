@@ -330,6 +330,7 @@ function AgentBadge({
  *  CLI transcript owns it), but the bubble strips it and carries the agent
  *  identity as a small badge above, mirroring the meta row's caption type. */
 function UserMessageRow({ message, workspacePath }: { message: Message; workspacePath: string }) {
+  const { t } = useTranslation();
   const stripped = useMemo(() => stripAgentBlock(message.text), [message.text]);
   const renderedText = useMemo(() => {
     const root = workspacePath;
@@ -375,6 +376,9 @@ function UserMessageRow({ message, workspacePath }: { message: Message; workspac
           转录本里含 sendPrompt 追加的 agent 区块。两者**故意不同源，不要"统一"**：
           改成原文复制会让用户把 agent 区块一起复制走，改成 strip 文本做锚点则后端
           定位不到该轮。用户气泡只有复制（hover 出现），没有分叉入口。 */}
+      {message.steerUncertain && (
+        <span role="status" className="max-w-full text-caption-1-medium text-text-secondary">{t("chat.steerUncertain")}</span>
+      )}
       <UserCopyActions text={stripped.text} />
     </div>
   );

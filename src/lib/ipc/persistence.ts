@@ -3,7 +3,7 @@ import { invoke } from "../transport";
 // Async Tauri commands can start out of call order. Preserve the caller's
 // order for writes that could overwrite a newer choice and permission reads
 // that must observe a pending write. Independent resources run in parallel.
-const persistenceTails = new Map<string, Promise<unknown>>();
+export const persistenceTails = new Map<string, Promise<unknown>>();
 
 export function invokePersisted<T>(
   key: string,

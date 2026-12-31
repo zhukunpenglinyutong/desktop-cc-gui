@@ -5,6 +5,7 @@ import type { CSSProperties, ReactNode, RefObject } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import Check from "lucide-react/dist/esm/icons/check";
+import InfinityIcon from "lucide-react/dist/esm/icons/infinity";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import Search from "lucide-react/dist/esm/icons/search";
 import X from "lucide-react/dist/esm/icons/x";
@@ -23,7 +24,13 @@ import {
   orderModelGroups,
   type ModelGroup,
 } from "./model-list";
-import { EFFORT_LABEL_KEYS, supportsEffort, type EffortLevel } from "./effort-levels";
+import {
+  EFFORT_LABEL_KEYS,
+  persistentAvailability,
+  supportsEffort,
+  type EffortLevel,
+  type PersistentAvailability,
+} from "./effort-levels";
 import { EffortSlider } from "./effort-slider";
 import { useLockedMinWidth } from "./use-locked-min-width";
 import type { MenuOption, ModelOption } from "./cli-menu";
@@ -266,17 +273,22 @@ function ModelRow({
 }
 
 /** The flyout's effort section: label with a keyed blur-in value, the
- *  faster/smarter captions, and the five-stop slider. */
+ *  faster/smarter captions, and the effort slider. */
 function FlyoutEffortSection({
   effort,
   onChange,
   header,
+  persistentStatus,
 }: {
   effort: EffortLevel;
   onChange: (level: EffortLevel) => void;
   header?: ReactNode;
+  persistentStatus: PersistentAvailability;
 }) {
   const { t } = useTranslation();
+  const hintId = useId();
+  const persistent = effort === "persistent";
+  const unavailable = persistentStatus === "unavailable";
   return (
     <div className="flex w-full flex-col">
       {header ?? <span className="pl-2 text-body-medium text-text-secondary">
@@ -300,9 +312,33 @@ function FlyoutEffortSection({
           {t("chat.effortSmarter")}
         </span>
       </div>
-      <div className="w-full px-2 pb-2">
+      <div className="flex w-full items-center gap-2 px-2 pb-2">
         <EffortSlider value={effort} onChange={onChange} />
+        {(persistentStatus !== "hidden" || persistent) && (
+          <button
+            type="button"
+            title={t("chat.effortPersistent")}
+            aria-label={t("chat.effortPersistent")}
+            aria-pressed={persistent}
+            aria-describedby={unavailable ? hintId : undefined}
+            disabled={unavailable && !persistent}
+            className={cx(
+              "flex size-8 shrink-0 items-center justify-center rounded-lg outline-none transition-colors focus-visible:ring-2 focus-visible:ring-border-focus-ring",
+              persistent
+                ? "bg-background-tertiary-hover text-text-primary"
+                : "bg-background-secondary-default text-text-tertiary enabled:hover:text-text-primary disabled:cursor-not-allowed disabled:opacity-60",
+            )}
+            onClick={() => onChange(persistent ? "medium" : "persistent")}
+          >
+            <InfinityIcon className="size-4" aria-hidden />
+          </button>
+        )}
       </div>
+      {unavailable && (
+        <p id={hintId} className="w-0 min-w-full px-2 pb-2 text-body-2-regular text-text-secondary">
+          {t("chat.effortPersistentCatalogHint")}
+        </p>
+      )}
     </div>
   );
 }
@@ -503,6 +539,7 @@ function ModelSearchField({
 function EffortFooter({
   engineId,
   selectedModelId,
+  persistentStatus,
   effort,
   onEffortChange,
   ompServiceTier,
@@ -512,6 +549,7 @@ function EffortFooter({
 }: {
   engineId: string;
   selectedModelId: string;
+  persistentStatus: PersistentAvailability;
   effort: EffortLevel;
   onEffortChange: (engine: string, level: EffortLevel) => void;
   ompServiceTier: OmpServiceTier;
@@ -541,6 +579,7 @@ function EffortFooter({
       <FlyoutEffortSection
         header={header}
         effort={effort}
+        persistentStatus={persistentStatus}
         onChange={(level) => onEffortChange(engineId, level)}
       />
     </>
@@ -548,6 +587,7 @@ function EffortFooter({
 }
 
 interface EngineModelPanelProps {
+  isCurrentEngine?: boolean;
   option: MenuOption;
   models: ModelOption[];
   selectedModelId: string;
@@ -579,6 +619,7 @@ interface EngineModelPanelProps {
  */
 export function EngineModelPanel({
   option,
+  isCurrentEngine = true,
   models,
   selectedModelId,
   query,
@@ -598,6 +639,7 @@ export function EngineModelPanel({
   loading,
 }: EngineModelPanelProps) {
   const { t } = useTranslation();
+  const selectedModel = models.find((model) => model.id === selectedModelId);
   const { groups, empty } = useOrderedModelGroups(
     models,
     query,
@@ -648,6 +690,9 @@ export function EngineModelPanel({
         <EffortFooter
           engineId={option.id}
           selectedModelId={selectedModelId}
+          persistentStatus={isCurrentEngine
+            ? persistentAvailability(option.id, selectedModelId, selectedModel?.supportsPersistent)
+            : "hidden"}
           effort={effort}
           onEffortChange={onEffortChange}
           ompServiceTier={ompServiceTier}

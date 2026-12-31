@@ -13,11 +13,7 @@ pub(super) async fn minimax_catalog(bin: &str) -> EngineCatalog {
     {
         let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(models) = cached.as_ref() {
-            return EngineCatalog {
-                models: models.clone(),
-                authoritative: true,
-                remote: false,
-            };
+            return EngineCatalog::authoritative(models.clone());
         }
     }
     if let Ok(rows) = crate::engine::minimax_acp::probe_models(bin).await {
@@ -35,15 +31,12 @@ pub(super) async fn minimax_catalog(bin: &str) -> EngineCatalog {
             if let Ok(mut cached) = CACHE.lock() {
                 *cached = Some(models.clone());
             }
-            return EngineCatalog {
-                models,
-                authoritative: true,
-                remote: false,
-            };
+            return EngineCatalog::authoritative(models);
         }
     }
     EngineCatalog {
         models: fallback_catalog(),
+        supported_reasoning_efforts: Default::default(),
         authoritative: false,
         remote: false,
     }

@@ -57,13 +57,7 @@ impl TurnCore {
             state.followup_deadline = None;
             state.followup_rx = None;
             self.registry.close_followup_input(&self.run_id);
-            state.push(
-                &self.sink,
-                &self.run_id,
-                &self.engine_id,
-                "turn_resumed",
-                Value::Null,
-            );
+            state.push(self, "turn_resumed", Value::Null);
             self.sink.flush();
             self.registry.clear_awaiting_followup(&self.run_id);
         }
@@ -109,23 +103,11 @@ impl TurnCore {
         match event {
             EngineEvent::Delta(text) => {
                 state.gen_begin(false);
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "delta",
-                    Value::String(text),
-                )
+                state.push(self, "delta", Value::String(text))
             }
             EngineEvent::Thinking(text) => {
                 state.gen_begin(false);
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "thinking",
-                    Value::String(text),
-                )
+                state.push(self, "thinking", Value::String(text))
             }
             // Activity-panel markers only (recorded above).
             EngineEvent::Block { .. } | EngineEvent::ToolSettled { .. } => {}
@@ -142,14 +124,7 @@ impl TurnCore {
             EngineEvent::SessionId(id) => self.adopt_session_id(state, &id, true),
             EngineEvent::Usage(usage) => {
                 let gen_ms = state.take_gen_ms();
-                state.push_with_gen_ms(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "usage",
-                    usage,
-                    gen_ms,
-                )
+                state.push_with_gen_ms(self, "usage", usage, gen_ms)
             }
             _ => unreachable!("dispatch routes only output_event variants here"),
         }
@@ -215,13 +190,7 @@ impl TurnCore {
         if patch {
             payload["patch"] = Value::Bool(true);
         }
-        state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
-            "message",
-            payload,
-        )
+        state.push(self, "message", payload)
     }
 
     fn status_event(&self, state: &mut TurnState, event: EngineEvent) {
@@ -230,13 +199,7 @@ impl TurnCore {
                 state.gen_end();
                 state.saw_error = true;
                 crate::mcp::mark_run_ended(&self.run_id);
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "error",
-                    Value::String(error),
-                );
+                state.push(self, "error", Value::String(error));
                 if self.followup.is_some() {
                     state.followup_rx = None;
                     if state.awaiting_followup {
@@ -269,9 +232,7 @@ impl TurnCore {
                 // event (or turn settle) clears it.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "compaction",
                     serde_json::json!({ "active": active, "reason": reason }),
                 );
@@ -280,13 +241,7 @@ impl TurnCore {
                 // Not terminal: no saw_error — EOF settle still decides the
                 // turn's fate if the CLI gives up after this notice.
                 state.gen_end();
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "warn",
-                    Value::String(error),
-                );
+                state.push(self, "warn", Value::String(error));
             }
             EngineEvent::Retry {
                 attempt,
@@ -299,9 +254,7 @@ impl TurnCore {
                 // the next content event.
                 state.gen_end();
                 state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
+                    self,
                     "retry",
                     serde_json::json!({ "attempt": attempt, "max": max, "message": message }),
                 );
@@ -356,22 +309,10 @@ impl TurnCore {
     fn metadata_event(&self, state: &mut TurnState, event: EngineEvent, keep_stdin: bool) {
         match event {
             EngineEvent::Model(model) => {
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "model",
-                    Value::String(model),
-                );
+                state.push(self, "model", Value::String(model));
             }
             EngineEvent::Effort(effort) => {
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "effort",
-                    Value::String(effort),
-                );
+                state.push(self, "effort", Value::String(effort));
             }
             EngineEvent::Launch {
                 model,
@@ -386,16 +327,10 @@ impl TurnCore {
                 if reports_served {
                     payload["reportsServed"] = Value::Bool(true);
                 }
-                state.push(&self.sink, &self.run_id, &self.engine_id, "launch", payload);
+                state.push(self, "launch", payload);
             }
             EngineEvent::Served { model, effort } => {
-                state.push(
-                    &self.sink,
-                    &self.run_id,
-                    &self.engine_id,
-                    "served",
-                    selection_payload(model, effort),
-                );
+                state.push(self, "served", selection_payload(model, effort));
             }
             EngineEvent::McpServers { servers, tools } => {
                 // Not a chat event: the MCP settings page reads this snapshot
@@ -476,9 +411,7 @@ impl TurnCore {
             }
         }
         state.push_with_gen_ms(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "done",
             if state.awaiting_followup {
                 serde_json::json!({ "usage": usage, "awaitingFollowup":true })

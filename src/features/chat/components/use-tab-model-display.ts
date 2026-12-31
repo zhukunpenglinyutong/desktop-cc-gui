@@ -8,6 +8,7 @@ import { memoizeMessageHistory } from "./memoize-message-history";
  *  one of the picker's stops (a hand-edited settings file, an engine that
  *  reports its own vocabulary) is ignored instead of shown as a level. */
 function asEffortLevel(value: string | null | undefined): EffortLevel | undefined {
+  if (value === "persistent") return value;
   return value && (EFFORT_LEVELS as readonly string[]).includes(value)
     ? (value as EffortLevel)
     : undefined;
@@ -52,7 +53,7 @@ export function useTabModelDisplay({
     return session?.activeModel || historyModel(session?.messages) || tabModel || models[activeEngine];
   });
   const sessionActiveEffort = useChatStore((s) =>
-    sessionKey ? (s.bySession[sessionKey]?.activeEffort ?? null) : null,
+    sessionKey ? (s.bySession[sessionKey]?.nextEffort ?? s.bySession[sessionKey]?.activeEffort ?? null) : null,
   );
   const historyEffort = useMemo(() => memoizeMessageHistory((messages) => {
     for (let i = messages.length - 1; i >= 0; i--) {

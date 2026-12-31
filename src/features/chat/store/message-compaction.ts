@@ -58,11 +58,11 @@ export function createCompactContext(deps: MessagingDeps, sendPrompt: SendPrompt
     const targetKey = resolveKey(key, active);
     if (!targetKey) return;
     if (streamingByKey[targetKey]) return;
-    const targetTab =
-      openTabs.find(
-        (t) =>
-          sessionKey(t.engine, t.sessionId, t.workspacePath) === targetKey,
-      ) ?? (active && resolveKey(undefined, active) === targetKey ? active : null);
+    const source = options?.source ?? active;
+    const targetTab = source && resolveKey(undefined, source) === targetKey
+      ? openTabs.find(tab => tab.workspacePath === source.workspacePath &&
+          resolveKey(undefined, tab) === targetKey && tab.permission === source.permission)
+      : openTabs.find(tab => resolveKey(undefined, tab) === targetKey);
     if (!targetTab) return;
 
     // The tail status strip swaps its label for the whole run. `automatic`

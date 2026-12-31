@@ -6,6 +6,7 @@ import { prunePrompts } from "@/features/prompts/prompt-store";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
+import { forgetCodexPermissions } from "./permissions";
 import { persistSettings, queueSettingsEdit } from "@/features/settings/settings-write";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
@@ -21,6 +22,7 @@ export interface WorkspaceDeps {
   set: StoreSet;
   get: StoreGet;
   activateTab: (tab: ActiveSession | null) => void;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
   forgetClosedTabs: (keys: Set<string>) => void;
 }
 
@@ -210,7 +212,9 @@ function dropWorkspaceSessions(
   set({ openTabs });
   const active = get().active;
   if (active && active.workspacePath === removedPath) {
-    activateTab(openTabs[0] ?? null);
+    const next = openTabs[0] ?? null;
+    persistTabs(openTabs, next);
+    activateTab(next);
   } else {
     persistTabs(openTabs, active);
   }
@@ -222,14 +226,16 @@ function removeWorkspaceAction(deps: WorkspaceDeps): ChatStore["removeWorkspace"
     try {
       const removedPath = get().workspaces.find((w) => w.id === id)?.path;
       await ipc.removeWorkspace(id);
-      await get().refreshWorkspaces();
       set({ actionError: null });
-      if (!removedPath) return;
+      if (!removedPath) return await get().refreshWorkspaces();
+      deps.cancelPreparing(tab => tab.workspacePath === removedPath);
+      forgetCodexPermissions({ workspacePath: removedPath });
       // The composer's per-root picker caches die with the workspace.
       pruneMentionIndex(removedPath);
       pruneSlashCommands(removedPath);
       prunePrompts(removedPath);
       dropWorkspaceSessions(deps, removedPath);
+      await get().refreshWorkspaces();
     } catch (error) {
       set({ actionError: errorText(error) });
     }

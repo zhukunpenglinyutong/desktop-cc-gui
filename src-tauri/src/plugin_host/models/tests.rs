@@ -131,6 +131,7 @@ fn one_failed_engine_is_redacted_and_does_not_erase_the_next_catalog() {
     let next = catalog_or_error(
         "next",
         Ok(crate::engine::models::EngineCatalog {
+            supported_reasoning_efforts: Default::default(),
             models: vec![configured_model("example".into(), String::new())],
             authoritative: true,
             remote: false,

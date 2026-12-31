@@ -9,6 +9,7 @@ use host::send_host_stream;
 pub(super) use staging::LaunchArtifacts;
 
 struct ChatRun<'a> {
+    input: super::ChatInput,
     state: &'a crate::AppState,
     sink: Arc<event_sink::EventSink>,
     engine: String,
@@ -71,6 +72,7 @@ pub(super) async fn send_message_inner_with_sink(
     memory_bot: Option<String>,
     allowed_tools: Option<Vec<String>>,
     no_tools: bool,
+    input: super::ChatInput,
 ) -> Result<SendResult, String> {
     let run_id = run_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if run_id.is_empty()
@@ -108,6 +110,7 @@ pub(super) async fn send_message_inner_with_sink(
         killed: Arc::clone(&killed),
     };
     let run = ChatRun {
+        input,
         state,
         sink,
         engine,

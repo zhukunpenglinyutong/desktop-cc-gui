@@ -55,6 +55,7 @@ pub(super) fn send_host_stream(
     let opencode_server = run.state.opencode_server.clone();
     let daemon = Arc::clone(&run.state.omp_daemon);
     let engine = run.engine;
+    let input = run.input;
     let killed = run.killed;
     let task = tokio::spawn(async move {
         pending.handoff();
@@ -92,6 +93,7 @@ pub(super) fn send_host_stream(
             ("codex", _) => {
                 codex_app::run_app_server_turn(
                     core,
+                    input,
                     launch.req,
                     artifacts.handoff(launch.built),
                     killed,

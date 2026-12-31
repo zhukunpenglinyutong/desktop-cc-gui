@@ -3,12 +3,14 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { performanceRecorder } from "./performance-diagnostics";
 
 export interface EngineEventPayload {
+  workspacePath?: string;
   runId: string;
   sessionId: string | null;
   engine: string;
   seq: number;
   kind:
     | "delta"
+    | "codex_steer_ready"
     | "thinking"
     | "message"
     | "session"

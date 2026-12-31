@@ -1,5 +1,5 @@
 import { migrateAutoCompactSettings } from "../auto-compact-context";
-import { rememberSelection } from "./selection-persistence";
+import { rememberDraftSelection } from "./session-adoption";
 import { persistTabs, sessionKey } from "./persistence";
 import {
   moveSessionFlag,
@@ -50,6 +50,10 @@ function bindAcknowledgement(
     const ownerKey = runRouting.get(hookRunId);
     if (ownerKey && get().bySession[ownerKey]?.computerUseRunId === hookRunId) {
       patchSession(set, ownerKey, { computerUseRunId: result.runId });
+    }
+    const owner = ownerKey && get().bySession[ownerKey]?.codexSteer;
+    if (ownerKey && owner && owner.runId === hookRunId) {
+      patchSession(set, ownerKey, { codexSteer: { ...owner, runId: result.runId } });
     }
     runRouting.delete(hookRunId);
     untrackRun(hookRunId);
@@ -140,7 +144,7 @@ function adoptNativeSession(
 ) {
   const { context: { get, set, events }, tab, engine, key, model, effort, provider } = turn;
   // Preassigned native id (grok): adopt immediately.
-  migrateSelectedBot(tab.workspacePath, sessionId);
+  if (!turn.pluginNew) migrateSelectedBot(tab.workspacePath, sessionId);
   const newKey = sessionKey(
     engine,
     sessionId,
@@ -148,26 +152,28 @@ function adoptNativeSession(
   );
   // The session event can arrive after the pending key has been reused.
   // Transfer these settings when the tab first adopts the native id.
-  migrateAutoCompactSettings(key, newKey);
-  adoptNativeContributions(set, engine, tab.workspacePath, sessionId);
-  rememberSelection(engine, sessionId, { model, effort, provider });
+  if (!turn.pluginNew) migrateAutoCompactSettings(key, newKey);
+  adoptNativeContributions(set, engine, tab.workspacePath, sessionId, turn.pluginNew ? key : null);
+  const native = { engine, sessionId, workspacePath: tab.workspacePath };
+  const selectedProvider = rememberDraftSelection(get(), key, native, { model, effort, provider });
   // The pending key might already belong to another tab after eviction.
   if (!evictedPending) migratePendingStream(key, newKey);
   if (!settled) void events.reapOrphanedRuns(set, routeRun(runId, newKey));
   // Whether this set is the one that hands the active tab its native
   // id: when the session event beat this response, onSession already
   // adopted it and announced the activation.
-  const activeWasPending = matchesPendingTab(get().active, engine, tab.workspacePath);
-  const native = { engine, sessionId, workspacePath: tab.workspacePath };
+  const activeWasPending = !turn.pluginNew && matchesPendingTab(get().active, engine, tab.workspacePath);
   set((s) => {
     const bySession = { ...s.bySession };
     if (bySession[key]) {
-      bySession[newKey] = bySession[key];
+      bySession[newKey] = {
+        ...bySession[key], activeProvider: selectedProvider, closedDraft: undefined,
+      };
       if (newKey !== key) delete bySession[key];
     }
-    const openTabs = adoptPendingTabs(s.openTabs, native, "acknowledgement");
+    const openTabs = turn.pluginNew ? s.openTabs : adoptPendingTabs(s.openTabs, native, "acknowledgement");
     // A background queue drain must leave the user's active tab untouched.
-    const active = matchesPendingTab(s.active, engine, tab.workspacePath)
+    const active = !turn.pluginNew && matchesPendingTab(s.active, engine, tab.workspacePath)
       ? adoptPendingTab(s.active, native, "acknowledgement")
       : s.active;
     const drafts = migrateSessionDraft(s.drafts, key, newKey);
@@ -260,8 +266,7 @@ export function acceptLaunch(
     result.sessionId && !tab.sessionId
       ? sessionKey(engine, result.sessionId, tab.workspacePath)
       : key);
-  if (pendingSend.cancelled || get().bySession[liveKey]?.interrupted) {
-    return retireCancelledRun(turn, result.runId, liveKey);
-  }
-  return pendingSends.get(key) === pendingSend;
+  if (pendingSend.cancelled) return retireCancelledRun(turn, result.runId, liveKey);
+  // A failed stop pauses the queue. The live run still owns its route until it ends.
+  return !get().bySession[liveKey]?.interrupted && pendingSends.get(key) === pendingSend;
 }

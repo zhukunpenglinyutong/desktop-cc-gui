@@ -129,7 +129,7 @@ function PaneHeader({ pane, focused }: { pane: PaneNode; focused: boolean }) {
     if (!session) return "";
     if (!session.sessionId) return t("chat.newChat");
     const meta = sessions.find(
-      (item) => item.engine === session.engine && item.sessionId === session.sessionId,
+      (item) => item.engine === session.engine && item.sessionId === session.sessionId && item.workspacePath === session.workspacePath,
     );
     return meta ? sessionTitle(meta, t("chat.untitledSession")) : t("chat.newChat");
   }, [session, sessions, t]);
@@ -248,6 +248,9 @@ const SplitPaneView = memo(function SplitPaneView({
     <div
       data-split-pane={pane.id}
       onPointerDownCapture={handlePointerDownCapture}
+      onFocusCapture={event => {
+        if (!focused && !event.target.closest("[data-pane-action]")) focusPane(pane.id);
+      }}
       style={rectStyle(rect)}
       className={cx(
         "absolute flex min-h-0 min-w-0 flex-col overflow-hidden bg-background-primary-default",

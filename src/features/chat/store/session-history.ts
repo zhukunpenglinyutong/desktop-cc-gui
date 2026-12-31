@@ -1,3 +1,5 @@
+import { hasUnsentInput } from "./session-utils";
+import { restoreCodexPermission } from "./permissions";
 import { dropComposerState } from "./attachments";
 import { historyRoute, matchesHistorySource, sourceConflict } from "./session-utils";
 import { joinCodexPatches } from "../codex-patches";
@@ -34,28 +36,12 @@ import type { SessionDeps } from "./sessions";
 import { markTranscriptRows } from "./subagent-status-rows";
 import { windowsAgyWorkspace } from "./session-catalog";
 import type { SubagentStatusRefresh } from "./subagent-status-refresh";
+import { appendAfterHistory, pendingControl } from "./message-order";
 
 export function omitKey(rec: Record<string, boolean>, key: string) {
   const next = { ...rec };
   delete next[key];
   return next;
-}
-
-function pendingControl(row: Message): boolean {
-  return row.question?.status === "pending" || (row.grant?.status === "pending" && !!row.path);
-}
-
-/** Keep the original callback identity even when history occupies its seq. */
-function appendAfterHistory(history: Message[], rows: Message[]): Message[] {
-  if (!rows.length) return history;
-  let seq = history.at(-1)?.seq ?? 0;
-  return [...history, ...rows.map((row) => {
-    seq = Math.max(seq + 1, row.seq);
-    if (seq === row.seq) return row;
-    return pendingControl(row)
-      ? { ...row, seq, actionSeq: row.actionSeq ?? row.seq }
-      : { ...row, seq };
-  })];
 }
 
 function matchesTranscriptRow(saved: Message, incoming: Message): boolean {
@@ -191,7 +177,7 @@ function activateSession(
       ? stripLegacy
         ? { ...stored, effort: undefined, provider: undefined }
         : stored
-      : { engine, sessionId, workspacePath };
+      : restoreCodexPermission({ engine, sessionId, workspacePath });
     const openTabs = !stored
       ? [...s.openTabs, tab]
       : stripLegacy
@@ -327,6 +313,16 @@ export class SessionHistory {
     const source = rows[0] ?? historyRoute(state, engine, sessionId, workspacePath);
     const cached = state.bySession[key];
     const previous = cached?.historySource;
+    // A restored layout may contain two open, unindexed local tabs with the same native ID.
+    // Focus the exact tab without loading a history file by the ambiguous ID.
+    if (!source && !state.sessions.some(sameId) && !state.hiddenRemoteSessions?.some(sameId) &&
+        !previous?.remote && (!previous || previous.workspacePath === workspacePath) &&
+        (previous || (!cached?.messages.length && !cached?.streaming && !hasUnsentInput(state, key))) &&
+        state.openTabs.some(tab => sameId(tab) && tab.workspacePath === workspacePath) &&
+        state.openTabs.some(tab => sameId(tab) && tab.workspacePath !== workspacePath)) {
+      activateSession(this.deps, key, engine, sessionId, workspacePath);
+      return;
+    }
     if (rows.length > 1 || (!source && (previous?.remote || (previous && previous.workspacePath !== workspacePath) ||
         state.sessions.some(sameId) || state.openTabs.some(tab => sameId(tab) && tab.workspacePath !== workspacePath)))) {
       set({ actionError: i18n.t("chat.exportMarkdown.sourceError") });

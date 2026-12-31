@@ -1,3 +1,5 @@
+import { rememberCodexPermission } from "./permissions";
+import { rememberSelection, type LaunchSelection } from "./selection-persistence";
 import { dedupeTabs, type ActiveSession } from "./persistence";
 import type { ChatStore } from "./types";
 
@@ -54,4 +56,24 @@ export function migrateSessionDraft(
     delete next[fromKey];
   }
   return next;
+}
+
+export function rememberDraftSelection(
+  state: ChatStore,
+  key: string,
+  native: NativeSession,
+  selection: LaunchSelection,
+) {
+  const { engine, sessionId, workspacePath } = native;
+  const pending = state.bySession[key];
+  const draft = key.startsWith("plugin:") ? undefined :
+    state.openTabs.find(tab => matchesPendingTab(tab, engine, workspacePath)) ?? pending?.closedDraft;
+  if (draft?.permission) rememberCodexPermission({ ...native, permission: draft.permission });
+  const provider = draft?.provider ?? pending?.activeProvider ?? selection.provider;
+  rememberSelection(engine, sessionId, {
+    model: selection.model,
+    effort: pending?.nextEffort ?? selection.effort,
+    provider,
+  });
+  return provider;
 }

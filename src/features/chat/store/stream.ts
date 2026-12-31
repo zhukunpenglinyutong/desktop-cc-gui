@@ -1,3 +1,4 @@
+import type { ActiveSession } from "./persistence";
 import { joinCodexPatches } from "../codex-patches";
 import { carryPendingInteractions } from "../pending-interactions";
 import type { CodexForkChannel, Message } from "@/lib/ipc";
@@ -13,8 +14,14 @@ export { sameToolValue, type ToolMessageInput } from "./tool-patches";
  */
 
 export interface QueuedMessage {
+  source?: { engine: string; workspacePath: string; permission: string; provider?: string | null; revision?: string | null };
+  manualOnly?: boolean;
+  blocked?: boolean;
   id: string;
   text: string;
+  /** An unsaved edit holds its place when the previous reply ends. */
+  editText?: string;
+  waitingForEdit?: boolean;
   images: string[];
   queuedAt: number;
   /** Computer-use send: the flag rides the queue so the drained turn still
@@ -26,6 +33,20 @@ export interface QueuedMessage {
  *  which paints newest-first: "up" moves the row toward the top (= later in
  *  send order), "down" toward the composer (= sooner). */
 export type QueueMoveDirection = "up" | "down";
+
+/** Startup supplements may only join their original turn. */
+export function holdWaitingInput(session: SessionState | undefined, runId?: string) {
+  if (runId && session?.codexSteer?.runId !== runId) return {};
+  const waiting = session?.codexSteer?.waiting;
+  if (!waiting?.length || !session) {
+    return runId && !session?.codexSteer?.turnId ? { codexSteer: undefined } : {};
+  }
+  const ids = new Set(waiting.map(item => item.id));
+  return {
+    queue: session.queue.map(item => ids.has(item.id) ? { ...item, manualOnly: true } : item),
+    codexSteer: undefined,
+  };
+}
 
 export interface SessionState {
   /** The session key alone cannot distinguish identical IDs from different workspaces. */
@@ -54,6 +75,19 @@ export interface SessionState {
    * even if a queued send took over before the recovery microtask ran. */
   recoverEarlyHistory?: boolean;
   streaming: boolean;
+  pendingSteers?: readonly string[];
+  /** Only the originating desktop can append to a confirmed Persistent turn. */
+  codexSteer?: {
+    runId: string;
+    turnId?: string;
+    revision?: string | null;
+    /** Untouched composer submissions from this launch. */
+    waiting?: readonly QueuedMessage[];
+    workspacePath: string;
+    permission: string;
+    model: string | null;
+    provider: string | null;
+  };
   /** Local identity of an observed turn (no optimistic user row on this client). */
   observedTurn?: number;
   /** Epoch ms when the current streaming turn began; drives the tail
@@ -72,7 +106,11 @@ export interface SessionState {
    *  start a turn with it even when it is the only name a session has left
    *  (see resolveLaunchModel, #1554). */
   reportedModel?: string | null;
+  /** Keep the selections with a pending first turn or its restored composer. */
+  closedDraft?: Omit<ActiveSession, "engine" | "sessionId" | "workspacePath">;
   activeEffort?: string | null;
+  /** A choice made while the current turn was running, consumed by the next send. */
+  nextEffort?: string;
   /** In-app channel this session runs; spawn injects its env. */
   activeProvider?: string | null;
   /** Local request order handles reversed ACKs. Commit order guards older scans. */
@@ -119,6 +157,9 @@ export interface SessionState {
     | null;
   /** Messages typed while a turn streams; sent FIFO when the turn ends. */
   queue: QueuedMessage[];
+  failedQueue?: QueuedMessage[];
+  retryComposer?: boolean;
+  recoveredInput?: Pick<QueuedMessage, "source" | "text" | "images" | "computerUse">;
   /** Set by interrupt(): the next "done" settles the turn but must not
    * auto-drain the queue — pressing stop is not "go on to the next". */
   interrupted: boolean;
@@ -210,11 +251,12 @@ export function resolveLaunchModel(
  * level recorded by another client. */
 export function resolveSessionEffort(
   tab: { engine: string; sessionId?: string | null; effort?: string | null } | null | undefined,
-  session: Pick<SessionState, "activeEffort" | "messages"> | undefined,
+  session: Pick<SessionState, "activeEffort" | "nextEffort" | "messages"> | undefined,
   engineDefault?: string,
 ): string | undefined {
   if (!tab) return engineDefault;
   if (tab.sessionId === null && tab.effort) return tab.effort;
+  if (session?.nextEffort) return session.nextEffort;
   if (session?.activeEffort) return session.activeEffort;
   const messages = session?.messages;
   if (messages) {
@@ -355,6 +397,12 @@ export function trackUnackedSend(key: string, runId: string): () => void {
   };
 }
 
+export function preparingRun(key: string) {
+  for (const send of unackedSends) {
+    if (send.key === key && !runRouting.has(send.runId) && !settledRuns.has(send.runId)) return send.runId;
+  }
+}
+
 /** True while a send to this session still waits for its acknowledgment. */
 export function hasUnackedSend(key: string): boolean {
   for (const send of unackedSends) {
@@ -488,6 +536,7 @@ export function applyStreamParts(
   model: string | null,
   effort: string | null = null,
   observedTurn?: number,
+  pendingSteers?: readonly string[],
 ): Message[] {
   const base = observedTurn != null && parts.some(part => part.text)
     ? resumeAfterCompaction(messages, observedTurn)
@@ -500,6 +549,9 @@ export function applyStreamParts(
     // stop at the first settled row — everything before it is history.
     let target = -1;
     for (let i = out.length - 1; i >= 0; i--) {
+      // An unacknowledged addition cannot split a live Markdown segment.
+      const steerId = out[i].steerId;
+      if (steerId && pendingSteers?.includes(steerId)) continue;
       if (out[i].live && out[i].observedTurn === observedTurn) {
         if (out[i].role === role) {
           target = i;
@@ -545,7 +597,7 @@ export function applyPendingStream(
   if (!pending) return session.messages;
   return applyStreamParts(
     session.messages, pending.parts, pending.model ?? fallbackModel,
-    pending.effort ?? fallbackEffort, session.observedTurn,
+    pending.effort ?? fallbackEffort, session.observedTurn, session.pendingSteers,
   );
 }
 

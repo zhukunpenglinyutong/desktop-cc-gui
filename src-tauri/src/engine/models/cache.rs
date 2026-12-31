@@ -85,7 +85,9 @@ impl ProbeState {
                 format!("{engine} catalog invalidated during probe")
             });
         }
-        if engine == "dsh" && !matches!(&probed, Ok(result) if result.ttl.is_some()) {
+        if matches!(engine, "dsh" | "codex")
+            && !matches!(&probed, Ok(result) if result.ttl.is_some())
+        {
             self.cached = None;
         }
         self.finished = Some(FinishedProbe {

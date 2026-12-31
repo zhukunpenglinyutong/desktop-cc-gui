@@ -1,4 +1,4 @@
-import { rememberSelection } from "./selection-persistence";
+import { rememberDraftSelection } from "./session-adoption";
 import type { SessionMeta } from "@/lib/ipc";
 import { invalidateSlashCommandCatalog } from "@/components/application/ai-chat/slash-commands";
 import { movePendingPlanReviews } from "./plan-review";
@@ -98,6 +98,7 @@ function resolveAnnouncement(
   // active tab. A first message sent on a background tab must not adopt the
   // foreground tab's workspace (the session would be orphaned there).
   const state = deps.get();
+  const detached = key.startsWith("plugin:");
   const owner = state.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
@@ -112,20 +113,20 @@ function resolveAnnouncement(
     state.active?.workspacePath ||
     "";
   const newKey = sessionKey(event.engine, nativeId, workspacePath);
-  const pendingKey = sessionKey(event.engine, null, workspacePath);
+  const pendingKey = detached ? key : sessionKey(event.engine, null, workspacePath);
   // A resumed engine can announce the same id on every turn. Only the
   // actual pending route owns the draft, composer, bot and compact settings.
   const ownsPending = pendingKey !== newKey && runRouting.get(event.runId) === pendingKey;
   const fromKey = ownsPending ? pendingKey : key;
-  const activeAdoptsPending = ownsPending && matchesPendingTab(state.active, event.engine, workspacePath);
+  const activeAdoptsPending = !detached && ownsPending && matchesPendingTab(state.active, event.engine, workspacePath);
   const native: NativeSession = { engine: event.engine, sessionId: nativeId, workspacePath };
-  return { native, newKey, fromKey, ownsPending, activeAdoptsPending, workspace: lifecycle?.workspace };
+  return { native, newKey, fromKey, detached, ownsPending, activeAdoptsPending, workspace: lifecycle?.workspace };
 }
 
 type Announcement = ReturnType<typeof resolveAnnouncement>;
 
 function migrateTranscript(
-  { native, fromKey, newKey, ownsPending }: Announcement,
+  { native, fromKey, newKey, ownsPending, detached }: Announcement,
   deps: EngineEventDeps,
 ) {
   const { engine, sessionId: nativeId, workspacePath } = native;
@@ -142,6 +143,7 @@ function migrateTranscript(
         engine,
         workspacePath,
         nativeId,
+        detached ? fromKey : null,
       );
       return next ? { sessionContributions: next } : {};
     });
@@ -166,6 +168,7 @@ function migrateTranscript(
       [newKey]: {
         ...cur,
         ...prev,
+        closedDraft: undefined,
         messages,
         usage: cur?.usage ?? prev.usage,
         turnUsage: cur?.turnUsage ?? prev.turnUsage,
@@ -186,7 +189,7 @@ function migrateTranscript(
     const attachments = moveComposerState(s, fromKey, newKey);
     const streamingByKey = moveSessionFlag(s.streamingByKey, fromKey, newKey);
     const retryingByKey = moveSessionFlag(s.retryingByKey, fromKey, newKey);
-    const activeNext = ownsPending && matchesPendingTab(s.active, engine, workspacePath)
+    const activeNext = !detached && ownsPending && matchesPendingTab(s.active, engine, workspacePath)
       ? adoptPendingTab(s.active, native, "event")
       : s.active;
     return {
@@ -221,7 +224,7 @@ function adoptSessionTabs(
 }
 
 function publishSession(
-  { native, newKey, fromKey, ownsPending, workspace: knownWorkspace }: Announcement,
+  { native, newKey, fromKey, ownsPending, detached, workspace: knownWorkspace }: Announcement,
   deps: EngineEventDeps,
 ) {
   const { engine, sessionId: nativeId, workspacePath } = native;
@@ -243,7 +246,7 @@ function publishSession(
       occurredAt: new Date().toISOString(),
     });
   }
-  if (ownsPending) {
+  if (ownsPending && !detached) {
     migrateSelectedBot(workspacePath, nativeId);
     migrateAutoCompactSettings(fromKey, newKey);
   }
@@ -278,11 +281,18 @@ export function onSession(
   const announcement = resolveAnnouncement(event, key, deps, nativeId);
   const lifecycle = runLifecycles.get(event.runId);
   if (announcement.ownsPending && lifecycle?.initialSelection) {
-    rememberSelection(event.engine, nativeId, lifecycle.initialSelection);
+    const { fromKey, native } = announcement;
+    const provider = rememberDraftSelection(deps.get(), fromKey, native, lifecycle.initialSelection);
+    if (provider && deps.get().bySession[fromKey]?.activeProvider !== provider) {
+      deps.set(s => {
+        const current = s.bySession[fromKey];
+        return current ? { bySession: { ...s.bySession, [fromKey]: { ...current, activeProvider: provider } } } : {};
+      });
+    }
     lifecycle.initialSelection = undefined;
   }
   void reapOrphanedRuns(deps.set, routeRun(event.runId, announcement.newKey));
   if (announcement.fromKey !== announcement.newKey) migrateTranscript(announcement, deps);
-  if (announcement.ownsPending) adoptSessionTabs(announcement, deps);
+  if (announcement.ownsPending && !announcement.detached) adoptSessionTabs(announcement, deps);
   publishSession(announcement, deps);
 }

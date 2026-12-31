@@ -13,6 +13,7 @@ import { listenSessionsChanged } from "@/lib/events";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { sessionTitle } from "@/lib/session-title";
 import { deleteSessionHistory, sameSessionTarget } from "@/features/chat/store/session-deletion";
+import { forgetCodexPermissions } from "@/features/chat/store/permissions";
 import { useChatStore } from "@/features/chat/store";
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 
@@ -128,6 +129,7 @@ function useArchiveActions({ sessions, refresh, setError, latestRead }: ReturnTy
         throw new Error(t("chat.sessionDeleteTargetChanged"));
       }
       await deleteSessionHistory(session, t);
+      if (session.engine === "codex") forgetCodexPermissions({ sessionId: session.sessionId });
       // Local deletion clears its archive marker transactionally. Only
       // restore a remote marker once the remote operation succeeded.
       if (session.remote) await ipc.restoreSession(session.engine, session.sessionId);

@@ -168,8 +168,9 @@ export function migrateSessionContributions(
   engine: string,
   workspacePath: string,
   sessionId: string,
+  pendingId: string | null = null,
 ): SessionContributions | null {
-  const from = sessionContributionScope(engine, null, workspacePath);
+  const from = sessionContributionScope(engine, pendingId, workspacePath);
   const pending = all[from];
   if (!pending) return null;
   const to = sessionContributionScope(engine, sessionId, workspacePath);

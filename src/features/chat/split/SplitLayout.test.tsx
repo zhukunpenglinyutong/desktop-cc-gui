@@ -12,7 +12,7 @@ import { listPanes, makeBranch, makePane } from "./tree";
 // （格子、标题栏、分隔条、落点），对话本身在浏览器 fixture 与真实应用里验。
 vi.mock("../components/ChatConversation", () => ({
   ChatConversation: ({ active }: { active: ActiveSession | null }) => (
-    <div data-testid="conversation">{active?.sessionId ?? "none"}</div>
+    <div tabIndex={0} data-testid="conversation">{active?.sessionId ?? "none"}</div>
   ),
 }));
 
@@ -94,6 +94,15 @@ function setTwoPanes() {
 }
 
 describe("SplitLayout", () => {
+  it("activates the session when keyboard focus moves into another pane", async () => {
+    const { right } = setTwoPanes();
+    await render();
+    const conversations = node.querySelectorAll<HTMLElement>('[data-testid="conversation"]');
+    await act(async () => conversations[1].focus());
+    expect(useSplitStore.getState().focusedPaneId).toBe(right.id);
+    expect(focusTab).toHaveBeenCalledWith("claude", "b", "/repo");
+  });
+
   it("renders the solo conversation without a pane header", async () => {
     await render();
     expect(paneElements()).toHaveLength(1);

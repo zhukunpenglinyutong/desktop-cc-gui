@@ -19,9 +19,7 @@ impl TurnCore {
         // the turn continues — the UI offers the grant alongside.
         state.gen_end();
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "permission_denied",
             serde_json::json!({
                 "tool": tool,
@@ -58,9 +56,7 @@ impl TurnCore {
             }
         }
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "question",
             serde_json::json!({
                 "requestId": request_id,
@@ -79,9 +75,7 @@ impl TurnCore {
     ) {
         // 草稿只是预览:不落盘为可审批版本,UI 不得据此激活批准。
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "plan_draft",
             serde_json::json!({
                 "planId": plan_id,
@@ -143,13 +137,7 @@ impl TurnCore {
         }
         let payload = serde_json::to_value(&record)
             .unwrap_or_else(|_| serde_json::json!({ "planId": record.plan_id }));
-        state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
-            "plan_review",
-            payload,
-        );
+        state.push(self, "plan_review", payload);
     }
 
     pub(super) fn plan_settled(
@@ -175,9 +163,7 @@ impl TurnCore {
         status: String,
     ) {
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "plan_review_settled",
             serde_json::json!({
                 "planId": plan_id,
@@ -213,9 +199,7 @@ impl TurnCore {
     pub(super) fn push_question_settled(&self, state: &mut TurnState, request_id: &str) {
         state.permission_deadlines.remove(request_id);
         state.push(
-            &self.sink,
-            &self.run_id,
-            &self.engine_id,
+            self,
             "question_settled",
             serde_json::json!({ "requestId": request_id }),
         );

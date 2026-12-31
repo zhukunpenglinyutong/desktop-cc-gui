@@ -1,3 +1,6 @@
+import { CLI_DISPLAY_NAMES } from "@/components/foundations/icons/engine-brands";
+import type { ComposerPermission } from "@/components/application/ai-chat/permission-menu";
+import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
@@ -10,6 +13,8 @@ import {
   type QueueMoveDirection,
 } from "../store";
 import type { SessionState } from "../store/stream";
+import { tabPermission } from "../store/permissions";
+import { supportsPersistent } from "../persistent";
 
 import { SendFollowContext, type PrepareFollow } from "./send-follow";
 import { MessageTimeline } from "./MessageTimeline";
@@ -276,7 +281,7 @@ function useSessionFields(key: string) {
   return { streaming, sessionError, dismissSessionError, queue, sessionUsage, hasSession, draft, sendShortcut };
 }
 
-function useTimelineActions(key: string, prepareFollow: () => ReturnType<PrepareFollow>) {
+function useTimelineActions(key: string, active: ActiveSession | null, prepareFollow: () => ReturnType<PrepareFollow>) {
   const { loadEarlier, removeQueued, moveQueued, sendQueuedNow, clearQueue } = useChatStore(
     useShallow((s) => ({
       loadEarlier: s.loadEarlier,
@@ -293,32 +298,32 @@ function useTimelineActions(key: string, prepareFollow: () => ReturnType<Prepare
 
   // 队列操作都按本栏的会话 key 发出：分屏后每格管自己的队列。
   const handleRemoveQueued = useCallback(
-    (id: string) => removeQueued(id, key),
-    [removeQueued, key],
+    (id: string) => removeQueued(id, key, active ?? undefined),
+    [removeQueued, active, key],
   );
   const handleMoveQueued = useCallback(
-    (id: string, direction: QueueMoveDirection) => moveQueued(id, direction, key),
-    [moveQueued, key],
+    (id: string, direction: QueueMoveDirection) => moveQueued(id, direction, key, active ?? undefined),
+    [moveQueued, active, key],
   );
   const handleSendQueuedNow = useCallback(
     async (id: string) => {
       const resume = prepareFollow();
-      if (await sendQueuedNow(id, key)) resume?.();
+      if (await sendQueuedNow(id, key, active ?? undefined)) resume?.();
     },
-    [sendQueuedNow, key, prepareFollow],
+    [sendQueuedNow, active, key, prepareFollow],
   );
   const handleClearQueue = useCallback(
-    () => clearQueue(key),
-    [clearQueue, key],
+    () => clearQueue(key, active ?? undefined),
+    [clearQueue, active, key],
   );
   return { handleLoadEarlier, handleRemoveQueued, handleMoveQueued, handleSendQueuedNow, handleClearQueue };
 }
 
-function useEngineSettings() {
+function useEngineSettings(active: ActiveSession | null) {
   // Subscribe only to engine choices and their stable actions. Changes to
   // unrelated session content must not invalidate the model controls.
   return useChatStore(useShallow((s) => ({
-    activeEngine: s.activeEngine,
+    pickedEngine: active && s.active !== active ? active.engine : s.activeEngine,
     efforts: s.efforts,
     models: s.models,
     providers: s.providers,
@@ -339,10 +344,25 @@ function useEngineSettings() {
 
 function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], key: string, sessionUsage: unknown) {
   const {
-    activeEngine, efforts, models, providers, ompServiceTier, codexServiceTier,
-    setActiveEngine, setEffort, setOmpServiceTier, setCodexServiceTier, setModel, setProvider,
-    pinModels, permission, setPermission,
-  } = useEngineSettings();
+    pickedEngine, efforts, models, providers, ompServiceTier, codexServiceTier,
+    setActiveEngine, setEffort: updateEffort, setOmpServiceTier, setCodexServiceTier, setModel: updateModel, setProvider,
+    pinModels, permission: defaultPermission, setPermission: updatePermission,
+  } = useEngineSettings(active);
+  const activeEngine = active?.engine ?? pickedEngine;
+  const permission = tabPermission(activeEngine, active, defaultPermission);
+  const setPermission = useCallback(
+    (mode: ComposerPermission) => updatePermission(mode, active ?? undefined),
+    [active, updatePermission],
+  );
+  const setEffort = useCallback(
+    (engine: string, level: EffortLevel) => updateEffort(engine, level, active ?? undefined),
+    [active, updateEffort],
+  );
+  const setModel = useCallback(
+    (engine: string, model: string, supportsPersistent: boolean) =>
+      updateModel(engine, model, active ?? undefined, supportsPersistent),
+    [active, updateModel],
+  );
   const { displayModels, displayEfforts, displayProviders, contextModel } = useTabModelDisplay({
     active,
     activeEngine,
@@ -359,6 +379,16 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     refresh: refreshModels,
     pendingEngines,
   } = useEngineModels(engines, models, pinModels, displayProviders, active?.workspacePath);
+  const codexCatalog = catalogs.codex;
+  useEffect(() => {
+    if (!active?.sessionId || active.engine === "codex" || !codexCatalog) return;
+    const pending = useChatStore.getState().nextChatModel;
+    if (pending?.engine !== "codex" || !pending.supportsPersistent ||
+        pending.sourceKey !== key || pending.workspacePath !== active.workspacePath) return;
+    if (!codexCatalog.authoritative || !supportsPersistent(codexCatalog.supportedReasoningEfforts, pending.model)) {
+      void updateModel("codex", pending.model, active, false);
+    }
+  }, [active, key, codexCatalog, updateModel]);
   const loadingEngines = useMemo(
     () => Object.keys(pendingEngines),
     [pendingEngines],
@@ -394,7 +424,7 @@ function useEngineControls(active: ActiveSession | null, engines: EngineInfo[], 
     [uiHooks, active?.workspacePath],
   );
   return {
-    supportsImages, contextMax,
+    supportsImages, contextMax, pickedEngine,
     menu: {
       engines,
       engineInfo,
@@ -437,14 +467,14 @@ function useConversation(
     : "";
   const session = useSessionFields(key);
   const { streaming, dismissSessionError, sessionUsage } = session;
-  const actions = useTimelineActions(key, prepareFollow);
+  const actions = useTimelineActions(key, active, prepareFollow);
   const branch = useBranchSwitcher(active);
-  const { contextMax, supportsImages, menu } = useEngineControls(active, engines, key, sessionUsage);
+  const { contextMax, supportsImages, menu, pickedEngine } = useEngineControls(active, engines, key, sessionUsage);
   // Session-scoped, exactly like the draft below: this component instance
   // outlives tab switches (SplitLayout swaps `active` on the same instance),
   // so attachments cannot live in its local state. With no tab open `key` is
   // the unbound "" — pasted pictures wait there for the first new chat.
-  const attachments = useComposerImages(key);
+  const attachments = useComposerImages(key, active?.workspacePath);
   const { images, clearImages, importImageFiles } = attachments;
   const handleDismissSessionError = useCallback(
     () => dismissSessionError(key),
@@ -466,7 +496,7 @@ function useConversation(
   });
 
   return {
-    key, session, actions, branch, attachments, composer, menus, codexChannels: menu.channelsByEngine.codex,
+    key, session, actions, branch, attachments, composer, menus, menu, pickedEngine,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   };
 }
@@ -490,10 +520,11 @@ export const ChatConversation = memo(function ChatConversation({
 }) {
   const { t, i18n } = useTranslation();
   const {
-    key, session, actions, branch, attachments, composer, menus, codexChannels,
+    key, session, actions, branch, attachments, composer, menus, menu, pickedEngine,
     sendFollow, conversationMode, planReviewGate, contextMax, supportsImages, handleDismissSessionError,
   } = useConversation(active, engines, composerInputRef);
   const { streaming, sessionError, queue, sessionUsage, hasSession, draft, sendShortcut } = session;
+  const { activeEngine, setActiveEngine } = menu;
   const { images, pasteImages } = attachments;
   const { addMenu, cliMenu, permissionMenu, noEnabledEngines } = menus;
 
@@ -518,7 +549,7 @@ export const ChatConversation = memo(function ChatConversation({
           active={active}
           hasSession={hasSession}
           sessionError={sessionError}
-          codexChannels={codexChannels}
+          codexChannels={menu.channelsByEngine.codex}
           sessionKey={key}
           onDismissError={handleDismissSessionError}
           onLoadEarlier={actions.handleLoadEarlier}
@@ -549,8 +580,21 @@ export const ChatConversation = memo(function ChatConversation({
         noEnabledEngines={noEnabledEngines}
         composerInputRef={composerInputRef}
         addMenu={addMenu}
-        cliMenu={<>{cliMenu}<ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} /></>}
-        permissionMenu={permissionMenu}
+        cliMenu={<>
+          {cliMenu}
+          {pickedEngine !== activeEngine && (
+            <button
+              type="button"
+              className="truncate text-body-2-regular text-text-secondary"
+              onClick={() => setActiveEngine(activeEngine)}
+              title={t("chat.cancelNextEngine")}
+            >
+              /new · {CLI_DISPLAY_NAMES[pickedEngine] ?? pickedEngine}
+            </button>
+          )}
+          <ConversationModePicker disabled={!active || streaming || queue.length > 0 || planReviewGate} onSelect={conversationMode.onSelect} />
+        </>}
+        permissionMenu={!active && activeEngine === "codex" ? null : permissionMenu}
         supportsImages={supportsImages}
         onPasteImages={pasteImages}
         onPastePaths={active ? composer.handleDroppedPaths : undefined}

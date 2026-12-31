@@ -235,6 +235,25 @@ describe("Codex patch history", () => {
     expect(deriveEditedFiles([live], "/work")).toEqual([]);
   });
 
+  it.each(["history", "incoming"])("joins a patch receipt across a steer in %s", (source) => {
+    const prompt = { role: "user", text: "edit", seq: 0, ts: null };
+    const steer = { ...prompt, text: "include tests", seq: 2, steerId: "more" };
+    const child = {
+      ...patch, seq: 3, toolCallId: "codex:file:call_a:0",
+      result: { status: "completed", details: { path: "a.md" } },
+    };
+    const history = source === "history" ? [prompt, patch, steer] : [prompt, patch];
+    const incoming = source === "incoming" ? [steer, child] : [child];
+    const joined = joinCodexPatches(history, incoming);
+
+    expect(joined?.messages[1]).toMatchObject({
+      ...patch,
+      result: { details: { perFileResults: [{ toolCallId: child.toolCallId, status: "completed", path: "a.md" }] } },
+    });
+    expect(joined?.messages.slice(2)).toEqual(source === "history" ? [steer] : []);
+    expect(joined?.remaining).toEqual(source === "incoming" ? [steer] : []);
+  });
+
   it("does not fold an ambiguous or different turn's live edit into a history row", () => {
     const first = { role: "user", text: "first", seq: 0, ts: null };
     const next = { ...first, text: "next" };

@@ -6,7 +6,7 @@ import { getSelectedBot } from "@/features/bots/selected-bot";
 import { noteSessionEnded, noteTurnCompleted, reviewSchedule, reviewTranscript, type ReviewContext } from "@/features/bots/memory-review";
 import { ENGINE_PREF_KEY, persistTabs, sessionKey } from "./store/persistence";
 import { patchSession, resolveLaunchModel } from "./store/stream";
-import { readPermissionPref } from "./store/permissions";
+import { readPermissionPref, queuePermissions, watchCodexPermissions } from "./store/permissions";
 import { createTabActions } from "./store/tabs";
 import { createMessagingActions } from "./store/messaging";
 import { createSessionActions } from "./store/sessions";
@@ -176,18 +176,24 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions
   } = createTabActions({ set, get, sessionEnded });
   eventTeardowns.push(api.subscribe(onClosedTabChange));
-  const { drainQueue, markUnseenIfBackground, ...messagingActions } =
+  const { drainQueue, markUnseenIfBackground, onQueueSelection, ...messagingActions } =
     createMessagingActions({
       set,
+      queuePermissions,
+      hasPendingInput: session => !!session.pendingSteers?.length,
+      reservedInputs: session => session.streaming ? session.codexSteer?.waiting : undefined,
       get,
       loadHistoryPage,
       subscribe: (listener) => useChatStore.subscribe(listener),
     });
+  const { onPermissionTransition, cancelPreparing, ...messages } = messagingActions;
+  eventTeardowns.push(watchCodexPermissions(set, onPermissionTransition));
   const sessionActions = createSessionActions({
     set,
     get,
     loadHistoryPage,
     eventTeardowns,
+    cancelPreparing,
     activateTab,
     removeTab,
     forgetClosedTab,
@@ -199,6 +205,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     set,
     get,
     activateTab,
+    cancelPreparing,
     forgetClosedTabs,
   });
   const preferenceActions = createPreferenceActions({
@@ -207,6 +214,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     stampActiveTab,
   });
   const composerActions = createComposerActions({ set });
+  eventTeardowns.push(api.subscribe(onQueueSelection));
 
   return {
     ...initialChatState(set),
@@ -215,7 +223,7 @@ export const useChatStore = create<ChatStore>((set, get, api) => {
     ...tabActions,
     ...preferenceActions,
     ...composerActions,
-    ...messagingActions,
+    ...messages,
   };
 });
 
@@ -258,7 +266,9 @@ export function setPluginSessionEffort(
   if (!state.bySession[key]) {
     throw new Error(`sessions.setEffort: unknown session ${key}`);
   }
-  patchSession(useChatStore.setState, key, { activeEffort: trimmed });
+  patchSession(useChatStore.setState, key, engine === "codex" && state.bySession[key].streaming
+    ? { nextEffort: trimmed }
+    : { activeEffort: trimmed, nextEffort: undefined });
   void ipc.rememberSessionEffort?.(engine, sessionId, trimmed)?.catch(() => {});
   const clearStamp = <T extends { engine: string; sessionId: string | null; workspacePath: string; effort?: string }>(
     t: T,

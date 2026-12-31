@@ -32,7 +32,7 @@ interface MenuOptions {
   permission: ComposerPermission;
   setActiveEngine: (engine: string) => void;
   setPermission: (permission: ComposerPermission) => void;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, supportsPersistent: boolean) => Promise<void>;
   setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
   setProvider: (engine: string, providerId: string) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
@@ -71,8 +71,16 @@ function useEngineMenu(options: MenuOptions) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const handleModelChange = useCallback(
-    (engine: string, m: string) => void setModel(engine, m),
-    [setModel],
+    (engine: string, model: string) => {
+      const supportsPersistent = !!modelsByEngine[engine]?.some(
+        option => option.id === model && option.supportsPersistent,
+      );
+      if (displayEfforts[engine] === "persistent" && !supportsPersistent) {
+        void setEffort(engine, "medium");
+      }
+      void setModel(engine, model, supportsPersistent);
+    },
+    [displayEfforts, modelsByEngine, setEffort, setModel],
   );
   const handleEffortChange = useCallback(
     (engine: string, level: EffortLevel) => void setEffort(engine, level),

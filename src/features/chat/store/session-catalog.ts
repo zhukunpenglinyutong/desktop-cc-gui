@@ -1,3 +1,4 @@
+import { restoreCodexPermission } from "./permissions";
 import { normalizeOmpServiceTier } from "@/lib/omp-service-tier";
 import { ipc, type EngineInfo, type SessionMeta, type Workspace } from "@/lib/ipc";
 import type { EffortLevel } from "@/components/application/ai-chat/cli-menu";
@@ -155,7 +156,7 @@ function restoreTabs(
   allSessions: SessionMeta[],
 ) {
   // Restore persisted tabs; drop ones whose workspace/session is gone.
-  const savedTabs = readPersistedTabs();
+  const savedTabs = readPersistedTabs().map(restoreCodexPermission);
   const syncedTabs = savedTabs.map((tab) => syncWindowsAgyTab(tab, sessions));
   const restoredTabs = dedupeTabs(syncedTabs).filter(
     (t) =>
@@ -168,18 +169,9 @@ function restoreTabs(
   set({ openTabs: restoredTabs });
   const savedActive = readPersistedActive();
   const persistedActive = savedActive && syncWindowsAgyTab(savedActive, sessions);
-  const activeTab =
-    persistedActive &&
-    restoredTabs.some((t) =>
-      sameTab(
-        t,
-        persistedActive.engine,
-        persistedActive.sessionId,
-        persistedActive.workspacePath,
-      ),
-    )
-      ? persistedActive
-      : (restoredTabs[0] ?? null);
+  const activeTab = (persistedActive && restoredTabs.find((tab) =>
+    sameTab(tab, persistedActive.engine, persistedActive.sessionId, persistedActive.workspacePath),
+  )) ?? restoredTabs[0] ?? null;
   if (syncedTabs.some((tab, index) => tab !== savedTabs[index])) {
     persistTabs(restoredTabs, activeTab);
   }
@@ -245,7 +237,17 @@ function applyPendingPlans(
   });
 }
 
+function effortSnapshot(state: ChatStore) {
+  const startedWith = state.bySession;
+  // A list read that overlaps a local write can still return the previous effort.
+  const pendingEfforts = new Set(Object.keys(startedWith).filter(key =>
+    key.startsWith("codex/") && ipc.isSessionEffortPending?.("codex", key.slice("codex/".length)),
+  ));
+  return { startedWith, pendingEfforts };
+}
+
 function reconcileSessions(
+  { startedWith, pendingEfforts }: ReturnType<typeof effortSnapshot>,
   s: ChatStore,
   request: number,
   merged: SessionMeta[],
@@ -275,6 +277,11 @@ function reconcileSessions(
     const provider = (current.providerChoice?.committed ?? 0) > request
       ? current.activeProvider : meta.provider;
     if (provider !== meta.provider) merged[index] = { ...meta, provider };
+    const initial = startedWith[key];
+    const keepEffort = meta.engine === "codex" && (
+      pendingEfforts.has(key) || current.streaming || initial?.streaming ||
+      initial?.activeEffort !== current.activeEffort || initial?.nextEffort !== current.nextEffort
+    );
     bySession[key] = {
       ...current,
       historySource,
@@ -289,7 +296,11 @@ function reconcileSessions(
         current.streaming && current.requestedModel
           ? current.requestedModel
           : meta.model ?? current.requestedModel,
-      activeEffort: meta.effort ?? current.activeEffort,
+      activeEffort: keepEffort ? current.activeEffort : meta.effort ?? current.activeEffort,
+      nextEffort: meta.engine !== "codex" || !meta.effort || pendingEfforts.has(key) ? current.nextEffort
+        : current.streaming && initial?.streaming && initial.nextEffort === current.nextEffort &&
+          initial.activeEffort === current.activeEffort
+          ? meta.effort : keepEffort ? current.nextEffort : undefined,
       activeProvider: provider ?? current.activeProvider,
     };
   }
@@ -412,18 +423,20 @@ export class SessionCatalog {
 
   readonly refreshSessions: ChatStore["refreshSessions"] = async () => {
     const request = nextCatalogRevision();
+    const efforts = effortSnapshot(this.deps.get());
     const [sessions, external, archivedSessions] = await Promise.all([
       ipc.listSessions().catch(() => null),
       listExternalSessionMetas(),
       ipc.listArchivedSessions().catch(() => null),
     ]);
     if (!sessions || !archivedSessions || request < this.appliedList) return;
-    this.applyList(request, sessions, external, archivedSessions);
+    this.applyList(efforts, request, sessions, external, archivedSessions);
   };
 
   // A successful engine refresh can supersede an in-flight session refresh.
   // Whoever accepts the catalog must retire archived tabs and their state too.
   private applyList(
+    efforts: ReturnType<typeof effortSnapshot>,
     request: number,
     sessions: SessionMeta[],
     external: SessionMeta[],
@@ -441,6 +454,7 @@ export class SessionCatalog {
     );
     for (const session of archivedSessions) {
       const key = sessionKey(session.engine, session.sessionId, session.workspacePath);
+      this.deps.cancelPreparing(t => t.engine === session.engine && t.sessionId === session.sessionId);
       cancelRefreshCheck(key);
       if (!get().archivedSessionKeys[key]) forgetClosedTab(key);
       clearScopedContributions(set, session.engine, session.sessionId, session.workspacePath);
@@ -450,7 +464,7 @@ export class SessionCatalog {
       if (tab) dispatchSessionClosed(sessionLifecycleBase(get, tab));
     }
     const { activeArchived, ...next } = reconcileSessions(
-      get(), request, merged, archivedSessionKeys, engineUpdate?.engines,
+      efforts, get(), request, merged, archivedSessionKeys, engineUpdate?.engines,
     );
     if (!this.restoring) persistTabs(next.openTabs, next.active);
     set({ ...engineUpdate, ...next });
@@ -462,6 +476,7 @@ export class SessionCatalog {
   readonly refreshEngines: ChatStore["refreshEngines"] = async () => {
     const { set, get } = this.deps;
     const request = nextCatalogRevision();
+    const efforts = effortSnapshot(get());
     const [engines, sessions, external, archivedSessions, config] = await Promise.all([
       ipc.listEngines().catch(() => null),
       ipc.listSessions().catch(() => null),
@@ -474,7 +489,7 @@ export class SessionCatalog {
     const useList = request >= this.appliedList && sessions && archivedSessions;
     const previousEngines = get().engines;
     const update = { engines, ...(config ? { providers: engineCurrents(config) } : {}) };
-    if (useList) this.applyList(request, sessions, external, archivedSessions, update);
+    if (useList) this.applyList(efforts, request, sessions, external, archivedSessions, update);
     else set(update);
     ensureUsableEngine(get, engines);
     // A newer list may have been filtered using the previous engine set.

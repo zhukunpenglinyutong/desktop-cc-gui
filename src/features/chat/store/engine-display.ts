@@ -5,6 +5,7 @@ import {
   bufferStreamPart,
   drainPending,
   patchSession,
+  holdWaitingInput,
   retryingKeys,
   resolveSessionEffort,
   resolveSessionModel,
@@ -44,7 +45,9 @@ export function stampedEffort(
   const tab = s.openTabs.find(
     (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
   );
-  return resolveSessionEffort(tab, s.bySession[key], s.efforts[engine]) || null;
+  const session = s.bySession[key];
+  if (session?.streaming && session.nextEffort) return session.activeEffort ?? null;
+  return resolveSessionEffort(tab, session, s.efforts[engine]) || null;
 }
 
 /** Apply an engine-reported model to the display (activeModel + live row). */
@@ -179,6 +182,8 @@ export function onServed(
         ...s.bySession,
         [key]: {
           ...cur,
+          ...(cur.codexSteer?.runId === event.runId && effort && effort !== "persistent" &&
+            { ...holdWaitingInput(cur), codexSteer: undefined }),
           responseCheck: {
             ...prev,
             served: {

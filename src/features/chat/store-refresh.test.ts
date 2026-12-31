@@ -76,7 +76,7 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     async (action) => {
       const enabled = { id: "omp", available: true, enabled: true, supportsImages: true, permissions: [] };
       const engines = [enabled, { ...enabled, id: "codex", enabled: false }];
-      const hidden = { engine: "codex", sessionId: "disabled", workspacePath: WS };
+      const hidden = { engine: "codex", permission: "auto" as const, sessionId: "disabled", workspacePath: WS };
       const active = { engine: "omp", sessionId: "visible", workspacePath: WS };
       const removed = { ...active, sessionId: "removed" };
       const saved = [hidden, active, removed];
@@ -114,7 +114,7 @@ describe("refreshSessions and the not-yet-scanned session", () => {
   it.each(["refreshSessions", "refreshEngines"] as const)(
     "restores plugin tabs using the newer %s even if the startup source returns last",
     async (action) => {
-      const tab = { engine: "codex", sessionId: "remote", workspacePath: WS };
+      const tab = { engine: "codex", permission: "auto" as const, sessionId: "remote", workspacePath: WS };
       const fresh = { ...meta(tab.sessionId), ...tab, remote: true, remotePath: "/remote/new" };
       persistTabs([tab], tab);
       vi.mocked(ipc.listWorkspaces).mockResolvedValueOnce([
@@ -186,7 +186,7 @@ describe("refreshSessions and the not-yet-scanned session", () => {
   );
 
   it("includes a source registered after an early refresh while workspaces are pending", async () => {
-    const tab = { engine: "codex", sessionId: "late-source", workspacePath: WS };
+    const tab = { engine: "codex", permission: "auto" as const, sessionId: "late-source", workspacePath: WS };
     const fresh = { ...meta(tab.sessionId), ...tab, remote: true, remotePath: "/remote/late" };
     persistTabs([tab], tab);
     const workspaces = Promise.withResolvers<Awaited<ReturnType<typeof ipc.listWorkspaces>>>();
@@ -211,7 +211,7 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     "%s retains disabled remote tabs without opening local history",
     async (action) => {
       const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
-      const remote = { engine: "codex", sessionId: "remote", workspacePath: WS };
+      const remote = { engine: "codex", permission: "auto" as const, sessionId: "remote", workspacePath: WS };
       const enabled = { id: first.engine, available: true, enabled: true, supportsImages: true, permissions: [] };
       const engines = [enabled, { ...enabled, id: remote.engine, enabled: false }];
       const workspaces = [{ id: "ws", name: "ws", path: WS, lastOpenedAt: null, sortOrder: null, groupId: null }];
@@ -736,7 +736,7 @@ describe("refreshSessions and the not-yet-scanned session", () => {
     "activates and loads the untouched successor once when %s archives the active tab",
     async (action) => {
       const first = { engine: "claude", sessionId: "archived", workspacePath: WS };
-      const second = { engine: "codex", sessionId: "successor", workspacePath: WS };
+      const second = { engine: "codex", permission: "auto" as const, sessionId: "successor", workspacePath: WS };
       const next = { ...meta(second.sessionId), ...second, provider: "native", model: "next-model" };
       useChatStore.setState({
         openTabs: [first, second], active: first, activeEngine: first.engine,

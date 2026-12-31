@@ -81,6 +81,7 @@ async fn manual_run(mode: &str) {
     };
     let task = tokio::spawn(run_app_server_turn(
         core,
+        crate::engine::ChatInput::Desktop,
         req,
         built,
         entry.killed.clone(),

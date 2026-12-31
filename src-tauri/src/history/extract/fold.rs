@@ -148,6 +148,7 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
     let mut messages = Vec::<Message>::new();
     let mut seq = 0i64;
     let mut last_user_ts: Option<i64> = None;
+    let mut last_user_scope = 0;
     let mut usage_target: Option<(usize, usize)> = None; // (request scope, message index)
     let mut compact_command = None;
     // tool call id -> index in `messages`. Results arrive in completion order,
@@ -177,7 +178,8 @@ pub(super) fn fold_rows(rows: Vec<LineRow>) -> ParsedSession {
         {
             continue;
         }
-        if row.role == "user" {
+        if row.role == "user" && (row.request_scope == 0 || row.request_scope != last_user_scope) {
+            last_user_scope = row.request_scope;
             last_user_ts = row.ts.as_deref().and_then(crate::history::parse_ts_ms_str);
         }
         let duration_ms = row

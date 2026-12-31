@@ -40,6 +40,7 @@ pub(crate) async fn plugin_agent_send(
         None,
         allowed_tools,
         false,
+        super::ChatInput::Private,
     )
     .await
 }
@@ -103,6 +104,7 @@ pub(crate) async fn mission_agent_send(
         None,
         allowed_tools,
         false,
+        super::ChatInput::Private,
     )
     .await
 }
@@ -141,6 +143,7 @@ pub(crate) async fn translate_text_send(
         None,
         None,
         true,
+        super::ChatInput::Private,
     )
     .await
 }

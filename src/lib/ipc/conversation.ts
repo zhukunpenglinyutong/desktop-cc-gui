@@ -72,6 +72,9 @@ export const AGENT_STATUS_ROLE = "__agent_status__";
 
 export interface Message {
   seq: number;
+  /** Supplemental user input within the current Codex turn. */
+  steerId?: string;
+  steerUncertain?: boolean;
   /** On a confirmed compaction summary, the command's seq in this transcript. */
   compactCommandSeq?: number;
   role: string; // "user" | "assistant" | "tool" | "thinking" | internal tags
@@ -112,6 +115,9 @@ export interface Message {
   durationMs?: number | null;
   /** True while the row belongs to the in-flight stream and may still grow. */
   live?: boolean;
+  /** Runtime identity shared by copies of a local prompt. Its source and
+   * computer-use permission stay in the sending client's weak collections. */
+  localPrompt?: { readonly requestId: string };
   /** Runtime-only grouping for output received without a local prompt.
    *  Retained when history loading renumbers a live row. */
   observedTurn?: number;
@@ -286,6 +292,7 @@ export interface EngineModel {
 /** An engine's model catalog plus how much trust the list deserves. */
 export interface EngineCatalog {
   models: EngineModel[];
+  supportedReasoningEfforts?: Record<string, string[]>;
   /**
    * True when `models` is exactly what the CLI's model flag resolves
    * (config/registry/binary-derived): a stored pick outside it cannot

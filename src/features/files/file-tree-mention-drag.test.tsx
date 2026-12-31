@@ -11,6 +11,12 @@ import { useChatStore } from "@/features/chat/store";
 import { TreeRow, type VisibleNode } from "./FileTreeRow";
 import { useFilesStore } from "./store";
 
+// Importing the store subscribes to settings and engine events in every window.
+vi.mock("@/lib/transport", async (importOriginal) => ({
+  ...await importOriginal<typeof import("@/lib/transport")>(),
+  listen: vi.fn(async () => () => {}),
+}));
+
 const a = { engine: "claude", workspacePath: "/ws", sessionId: "a" };
 const b = { ...a, sessionId: "b" };
 const file: VisibleNode = {

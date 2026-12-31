@@ -110,6 +110,9 @@ pub struct EngineModel {
 #[serde(rename_all = "camelCase")]
 pub struct EngineCatalog {
     pub models: Vec<EngineModel>,
+    /// Efforts advertised by the CLI, keyed by model selector.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub supported_reasoning_efforts: std::collections::BTreeMap<String, Vec<String>>,
     /// True when `models` is exactly what the CLI's model flag resolves
     /// (config/registry/binary-derived). A stored pick outside it cannot
     /// run, so the frontend resets it to the leading entry.
@@ -125,6 +128,7 @@ impl EngineCatalog {
     fn authoritative(models: Vec<EngineModel>) -> Self {
         Self {
             models,
+            supported_reasoning_efforts: Default::default(),
             authoritative: true,
             remote: false,
         }
@@ -134,9 +138,8 @@ impl EngineCatalog {
     /// suppresses the frontend's local-config fallback.
     fn authoritative_remote(models: Vec<EngineModel>) -> Self {
         Self {
-            models,
-            authoritative: true,
             remote: true,
+            ..Self::authoritative(models)
         }
     }
 }
@@ -167,7 +170,11 @@ pub async fn list_engine_models(
         .as_deref()
         .and_then(|ws| crate::engine::wsl_transport::transport_for_workspace(&state.db, ws))
     {
-        return Ok(remote_catalog(&engine, &transport).await);
+        let catalog = remote_catalog(&engine, &transport).await;
+        if engine == "codex" && force.unwrap_or(false) && !catalog.authoritative {
+            return Err("Codex model discovery failed in WSL".into());
+        }
+        return Ok(catalog);
     }
     // Settings read + binary resolution touch the filesystem: keep them off
     // the async worker.
@@ -183,7 +190,7 @@ pub async fn list_engine_models(
         .map_err(|e| format!("engine bin lookup failed: {e}"))?
     };
     resolve_local_catalog_with(&engine, &cache_key, force.unwrap_or(false), |last_good| {
-        probe_local_catalog(&engine, &bin_key, last_good)
+        probe_local_catalog(&engine, &bin_key, last_good, force.unwrap_or(false))
     })
     .await
 }
@@ -209,6 +216,7 @@ async fn probe_local_catalog(
     engine: &str,
     bin: &str,
     last_good: Option<EngineCatalog>,
+    force: bool,
 ) -> Result<ProbedCatalog, String> {
     // Non-pi engines cache only an authoritative/probed result for the base
     // TTL; a fallback catalog is returned uncached so the next call retries.
@@ -222,7 +230,7 @@ async fn probe_local_catalog(
         cached((catalog, cacheable))
     };
     Ok(match engine {
-        "codex" => cached(codex_catalog(bin).await),
+        "codex" => cached(codex_catalog(bin, force).await?),
         "kimi" => cached(kimi_catalog().await),
         "grok" => cached((grok_catalog(), true)),
         "claude" => cached((claude_catalog(), true)),
@@ -276,28 +284,38 @@ async fn qoder_catalog(engine: &'static str) -> Result<EngineCatalog, String> {
     qoder::qoder_catalog(engine, &bin).await
 }
 
-async fn codex_catalog(bin: &str) -> (EngineCatalog, bool) {
-    if let Ok(mut models) = codex::run_codex_debug_models(bin).await {
-        if !models.is_empty() {
+async fn codex_catalog(bin: &str, force: bool) -> Result<(EngineCatalog, bool), String> {
+    let result = codex::run_codex_debug_models(bin).await;
+    resolve_codex_probe(result, force)
+}
+
+fn resolve_codex_probe(
+    result: Result<EngineCatalog, String>,
+    force: bool,
+) -> Result<(EngineCatalog, bool), String> {
+    match result {
+        Ok(mut catalog) if !catalog.models.is_empty() => {
             let configured = codex::codex_config_model();
             // The explicit CLI setting overrides its catalog default (e.g.
             // a configured 1M window). max_context_window alone is capability,
             // not the window this request actually uses.
             if let Some(window) = configured.as_ref().and_then(|model| model.context_window) {
-                for model in &mut models {
+                for model in &mut catalog.models {
                     model.context_window = Some(window);
                 }
             }
-            return (
-                EngineCatalog::authoritative(with_default_first(models, configured)),
-                true,
-            );
+            catalog.models = with_default_first(catalog.models, configured);
+            Ok((catalog, true))
+        }
+        Err(error) if force => Err(error),
+        Ok(_) if force => Err("Codex returned no selectable models".into()),
+        _ => {
+            let mut fallback =
+                EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect());
+            fallback.authoritative = false;
+            Ok((fallback, false))
         }
     }
-    (
-        EngineCatalog::authoritative(codex::codex_config_model().into_iter().collect()),
-        false,
-    )
 }
 
 async fn kimi_catalog() -> (EngineCatalog, bool) {

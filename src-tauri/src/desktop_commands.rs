@@ -107,6 +107,7 @@ pub(super) const HANDLER: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::ge
     plugins::market::plugin_check_updates,
     // engine
     engine::send_message,
+    engine::steer_codex_turn,
     engine::interrupt_session,
     engine::prewarm_omp_session,
     engine::close_omp_session,

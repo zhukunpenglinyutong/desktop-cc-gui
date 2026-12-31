@@ -60,6 +60,7 @@ export function adoptNativeContributions(
   engine: string,
   workspacePath: string,
   sessionId: string,
+  pendingId: string | null = null,
 ) {
   set((s) => {
     const next = migrateSessionContributions(
@@ -67,6 +68,7 @@ export function adoptNativeContributions(
       engine,
       workspacePath,
       sessionId,
+      pendingId,
     );
     return next ? { sessionContributions: next } : {};
   });

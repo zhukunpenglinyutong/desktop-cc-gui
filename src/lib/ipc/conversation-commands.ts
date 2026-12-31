@@ -1,3 +1,4 @@
+import { persistenceTails } from "./persistence";
 import { invoke, isWeb } from "../transport";
 import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
@@ -56,6 +57,16 @@ export const conversationCommands = {
     invoke<void>("close_omp_session", { sessionId }),
   closeIdleCodeBuddy: (sessionId: string) =>
     invoke<void>("close_idle_codebuddy", { sessionId }),
+  steerCodexTurn: (request: {
+    runId: string;
+    sessionId: string;
+    turnId: string;
+    workspacePath: string;
+    permission: string;
+    prompt: string;
+    imagePaths: string[];
+  }) => invoke<"accepted" | "unavailable" | "rejected" | "uncertain">("steer_codex_turn", { request }),
+
   interruptSession: (sessionId: string) =>
     invoke<boolean>("interrupt_session", { sessionId }),
   /** Which of these run ids the host still runs: the orphan sweep asks
@@ -275,6 +286,8 @@ export const conversationCommands = {
    * this is what survives a restart or another client. */
   rememberSessionModel: (engine: string, sessionId: string, model: string) =>
     invoke<void>("remember_session_model", { engine, sessionId, model }),
+  isSessionEffortPending: (engine: string, sessionId: string) =>
+    persistenceTails.has(`session-effort:${engine}\0${sessionId}`),
   /** Remember the reasoning level a session ran, so reopening it — here, in
    *  another window, or on the phone — keeps that level. */
   rememberSessionEffort: (engine: string, sessionId: string, effort: string) =>

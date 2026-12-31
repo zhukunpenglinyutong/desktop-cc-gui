@@ -3,9 +3,23 @@ import { describe, expect, it } from "vitest";
 import { zh } from "@/i18n/zh";
 import { AGENT_STATUS_ROLE, type Message } from "@/lib/ipc";
 import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
+import { resolveForkAnchors } from "./timeline-fork-anchors";
 import { answeredRunSeqs, buildRows, collectToolKeys, createTimelineRowsBuilder, rowKey } from "./timeline-rows";
 
 describe("incremental timeline rows", () => {
+  it("keeps supplemental user input inside the original reply", () => {
+    const first: Message = { seq: 1, role: "user", text: "original", ts: null };
+    const middle: Message = { seq: 2, role: "assistant", text: "partial", ts: null };
+    const step: Message = { seq: 3, role: "thinking", text: "checking", ts: null };
+    const extra: Message = { seq: 4, role: "user", text: "additional", ts: null, steerId: "supplement" };
+    const final: Message = { seq: 5, role: "assistant", text: "final", ts: null };
+    const messages = [first, middle, step, extra, final];
+    const rows = buildRows(messages);
+    expect(rows.filter(row => row.kind === "msg" && row.turnFinal)).toMatchObject([{ message: final }]);
+    expect(answeredRunSeqs(messages).has(step.seq)).toBe(true);
+    expect(resolveForkAnchors(messages).get(final)?.text).toBe("original");
+  });
+
   const prompt: Message = { seq: 1, role: "user", text: "继续", ts: null };
   const answer: Message = { seq: 2, role: "assistant", text: "回答", ts: null };
   const tool: Message = { seq: 3, role: "tool", text: "Read", ts: null };

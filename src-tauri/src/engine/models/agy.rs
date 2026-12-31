@@ -23,6 +23,7 @@ pub(super) async fn agy_catalog(bin: &str) -> super::EngineCatalog {
     // Not authoritative: the account may serve more (Gemini 4), so a stored
     // pick outside this list must survive instead of being reset to row one.
     super::EngineCatalog {
+        supported_reasoning_efforts: Default::default(),
         models: fallback_models(),
         authoritative: false,
         remote: false,

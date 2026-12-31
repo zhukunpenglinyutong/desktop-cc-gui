@@ -29,6 +29,8 @@ export type PlanReviewRespondResult =
 
 /** Per-send options carried from the composer to the spawn request. */
 export interface SendOptions {
+  /** Explicit submit of a restored prompt, even after its banner was dismissed. */
+  retryInput?: boolean;
   /** 电脑操控: mount the app's computer-use driver (screenshot/input MCP
    *  server + virtual pointer overlay) for this turn. Engines that cannot
    *  mount it are refused before the send (see computer-use.ts). */
@@ -37,6 +39,8 @@ export interface SendOptions {
    *  compact RPC 命令。用户自定义的同名目录命令不带这个标记，仍按普通
    *  提示词发给 CLI。 */
   nativeCompact?: boolean;
+  /** Automatic continuation remains valid only while its original pane and permissions survive. */
+  canResume?: () => boolean;
   /** 内部：宿主能力（插件 session-run bridge）用它在 spawn 成功后拿到
    *  runId / 原生 sessionId，好把轮次回执给发起方。聊天发送不传。 */
   onStarted?: (info: { runId: string; sessionId: string | null }) => void;
@@ -55,9 +59,8 @@ export interface ChatStore {
   /** Open conversation tabs, in display order. Persisted in localStorage. */
   openTabs: ActiveSession[];
   activeEngine: string;
-  /** Composer permission mode ("auto" | "manual" | "plan" | "bypass"),
-   * persisted in localStorage; engines resolve unsupported modes to their
-   * first supported one at send time (and the picker greys them out). */
+  nextChatModel?: { sourceKey: string; workspacePath: string; engine: string; model: string; supportsPersistent?: boolean };
+  /** Shared preference for engines other than Codex. */
   permission: ComposerPermission;
   /** Per-engine reasoning effort ("low" | … | "ultra"), persisted in app settings. */
   efforts: Record<string, EffortLevel>;
@@ -208,11 +211,11 @@ export interface ChatStore {
   setWorkspaceDefaultEngine: (workspaceId: string, engine: string) => Promise<void>;
   startNewChat: (workspacePath: string, engineOverride?: string, onOpened?: () => void) => void;
   setActiveEngine: (engine: string) => void;
-  setPermission: (permission: ComposerPermission) => void;
-  setEffort: (engine: string, effort: EffortLevel) => Promise<void>;
+  setPermission: (permission: ComposerPermission, target?: ActiveSession) => void;
+  setEffort: (engine: string, effort: EffortLevel, target?: ActiveSession) => Promise<void>;
   setOmpServiceTier: (tier: OmpServiceTier) => Promise<void>;
   setCodexServiceTier: (tier: OmpServiceTier) => Promise<void>;
-  setModel: (engine: string, model: string) => Promise<void>;
+  setModel: (engine: string, model: string, target?: ActiveSession, supportsPersistent?: boolean) => Promise<void>;
   /** Session-scoped channel. An existing conversation keeps the pick; only a
    *  pending new-chat tab also updates the engine default for the next chat. */
   setProvider: (engine: string, providerId: string) => Promise<void>;
@@ -309,23 +312,25 @@ export interface ChatStore {
   /** Re-send the session's last user message (grant card's one-click retry
    * after a directory grant takes effect on the next launch). */
   resendLastUser: (key: string) => Promise<boolean>;
+  /** Return false when this input needs a separate turn. */
+  trySteer: (text: string, images: string[], target: ActiveSession) => boolean;
   /** Enqueue a message while a turn streams (default: the active session). */
   queueMessage: (
     text: string,
     images: string[],
-    options?: SendOptions,
+    options?: SendOptions & { steerOnReady?: boolean },
     target?: ActiveSession | null,
   ) => void;
   /** Drop a queued message (default: the active session). */
-  removeQueued: (id: string, key?: string) => void;
+  removeQueued: (id: string, key?: string, pane?: ActiveSession) => void;
   /** Move a queued message one row up or down in the queue card; directions
    *  are screen-relative, see `QueueMoveDirection`. */
-  moveQueued: (id: string, direction: QueueMoveDirection, key?: string) => void;
+  moveQueued: (id: string, direction: QueueMoveDirection, key?: string, pane?: ActiveSession) => void;
   /** Send one queued message now: it takes the head of the queue, and a
    *  running turn is stopped so the send is not left behind it. */
-  sendQueuedNow: (id: string, key?: string) => Promise<boolean>;
+  sendQueuedNow: (id: string, key?: string, pane?: ActiveSession) => Promise<boolean>;
   /** Drop every queued message from a session (default: the active one). */
-  clearQueue: (key?: string) => void;
+  clearQueue: (key?: string, pane?: ActiveSession) => void;
   /** Stop the running turn (default: the active session). */
   interrupt: (target?: ActiveSession | null, runId?: string) => Promise<void>;
   archiveSession: (session: SessionMeta) => Promise<void>;
@@ -345,7 +350,7 @@ export interface ChatStore {
    *  auto-compaction threshold ("threshold"). */
   compactContext: (
     key?: string,
-    options?: { trigger?: "manual" | "threshold" },
+    options?: { trigger?: "manual" | "threshold"; source?: ActiveSession },
   ) => Promise<void>;
   /** Re-fetch the latest token usage from session history for the current session. */
   refreshSessionUsage: (key?: string) => Promise<void>;

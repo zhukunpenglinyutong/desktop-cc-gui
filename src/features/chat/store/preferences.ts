@@ -1,3 +1,4 @@
+import { resolveAttachmentKey } from "./attachments";
 import { ipc } from "@/lib/ipc";
 import { errorText } from "@/lib/errors";
 import { writeStored } from "@/lib/storage";
@@ -6,7 +7,7 @@ import {
   sessionKey,
   type ActiveSession,
 } from "./persistence";
-import { patchSession } from "./stream";
+import { patchSession, resolveLaunchModel } from "./stream";
 import { nextCatalogRevision } from "./selection-persistence";
 import { notifyCliConfigChanged } from "@/features/settings/providers";
 import { persistSettings, updateSettings } from "@/features/settings/settings-write";
@@ -22,19 +23,40 @@ import type { StoreGet, StoreSet } from "./context";
 export interface PreferenceDeps {
   set: StoreSet;
   get: StoreGet;
-  stampActiveTab: (patch: Partial<ActiveSession>) => void;
+  stampActiveTab: (patch: Partial<ActiveSession>, target?: ActiveSession) => void;
 }
 
 type SelectionActions = Pick<ChatStore, "setEffort" | "setModel" | "setProvider" | "pinModels">;
 
 function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): SelectionActions {
+  const pendingProviders = new Map<string, number>();
   return {
-    setEffort: async (engine, effort) => {
-      const active = get().active;
-      if (active?.engine === engine && active.sessionId) {
+    setEffort: async (engine, effort, active = get().active ?? undefined) => {
+      if (effort === "persistent" && (engine !== "codex" || active?.engine !== engine)) return;
+      if (active?.engine === engine && (engine === "codex" || active.sessionId)) {
         const key = sessionKey(engine, active.sessionId, active.workspacePath);
-        patchSession(set, key, { activeEffort: effort });
-        void ipc.rememberSessionEffort(engine, active.sessionId, effort).catch(() => {});
+        const session = get().bySession[key];
+        // A later default-model change in another draft must not invalidate this choice.
+        const model = effort === "persistent"
+          ? resolveLaunchModel(active, session, get().models[engine])
+          : undefined;
+        if (!active.sessionId || model) {
+          stampActiveTab({
+            ...(model ? { model } : {}),
+            ...(!active.sessionId ? { effort } : {}),
+          }, active);
+        }
+        if (engine === "codex" && session?.streaming) patchSession(set, key, { nextEffort: effort });
+        else if (active.sessionId || session?.nextEffort) {
+          patchSession(set, key, { activeEffort: effort, nextEffort: undefined });
+        }
+        if (active.sessionId) {
+          if (model && engine === "codex") {
+            patchSession(set, key, { requestedModel: model });
+            void ipc.rememberSessionModel(engine, active.sessionId, model).catch(() => {});
+          }
+          void ipc.rememberSessionEffort(engine, active.sessionId, effort).catch(() => {});
+        }
         return;
       }
       set({ efforts: { ...get().efforts, [engine]: effort } });
@@ -43,20 +65,18 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
         defaultEfforts: { ...settings.defaultEfforts, [engine]: effort },
       }));
     },
-    setModel: async (engine, model) => {
-      const active = get().active;
-      // Stamp the tab synchronously, before persisting settings can yield
-      // to a workspace switch and stamp the newly focused conversation.
-      if (active?.engine === engine) {
-        // Empty = "CLI default": clear the tab override so the session falls
-        // back to its own history/model default again.
-        stampActiveTab({ model: model || undefined });
+    setModel: async (engine, model, active = get().active ?? undefined, supportsPersistent) => {
+      if (active && engine !== active.engine) {
+        const sourceKey = sessionKey(active.engine, active.sessionId, active.workspacePath);
+        set({ nextChatModel: model ? { sourceKey, workspacePath: active.workspacePath, engine, model, supportsPersistent } : undefined });
+        if (active.sessionId) return;
       }
       // Model choice is a property of the CONVERSATION: picking one inside a
       // session must not rewrite the engine-wide default, or a second session
       // of the same CLI would silently switch models with it. Only a pending
       // "new chat" tab (no session yet) edits the default — that tab is where
       // the next conversation's starting choice is made.
+      if (active?.engine === engine) stampActiveTab({ model: model || undefined }, active);
       if (!active || active.sessionId === null) {
         const models = { ...get().models };
         if (model) models[engine] = model;
@@ -86,10 +106,26 @@ function createSelectionActions({ set, get, stampActiveTab }: PreferenceDeps): S
           });
           if (get().active === active) stampActiveTab({ provider: undefined });
         } else {
+          const requested = nextCatalogRevision();
+          const since = get().composerAttachmentMoves?.seq ?? 0;
+          const draft = active?.engine === engine && !active.sessionId
+            ? sessionKey(engine, null, active.workspacePath) : null;
+          pendingProviders.set(engine, requested);
           await ipc.setCurrentProvider(engine, providerId);
+          if (pendingProviders.get(engine) !== requested) return;
           set({ providers: { ...get().providers, [engine]: providerId } });
-          if (get().active === active && active?.engine === engine) {
-            stampActiveTab({ provider: providerId || undefined });
+          const owner = draft && resolveAttachmentKey(get().composerAttachmentMoves, draft, since);
+          if (active && owner && owner === draft) {
+            stampActiveTab({ provider: providerId || undefined }, active);
+          } else if (owner?.startsWith(engine + "/") && !get().archivedSessionKeys[owner] &&
+              (get().bySession[owner]?.providerChoice?.requested ?? 0) < requested) {
+            const id = owner.slice(engine.length + 1);
+            await ipc.rememberSessionProvider(engine, id, providerId);
+            if (pendingProviders.get(engine) !== requested || !get().bySession[owner] || get().archivedSessionKeys[owner] ||
+                (get().bySession[owner]?.providerChoice?.requested ?? 0) > requested) return;
+            patchSession(set, owner, {
+              activeProvider: providerId, providerChoice: { requested, committed: nextCatalogRevision() },
+            });
           }
           notifyCliConfigChanged();
         }
@@ -137,11 +173,16 @@ export function createPreferenceActions(
   | "setAlwaysShowReplyDetails"
   | "setWideLayout"
 > {
-  const { set } = deps;
+  const { set, get, stampActiveTab } = deps;
 
   return {
     ...createSelectionActions(deps),
-    setPermission: (permission) => {
+    setPermission: (permission, target = get().active ?? undefined) => {
+      if (!target && get().activeEngine === "codex") return;
+      if (target?.engine === "codex") {
+        stampActiveTab({ permission }, target);
+        return;
+      }
       writeStored(PERMISSION_PREF_KEY, permission);
       set({ permission });
     },

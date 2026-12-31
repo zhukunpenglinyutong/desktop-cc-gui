@@ -95,7 +95,7 @@ pub(crate) struct FollowupRequest {
 #[derive(Default)]
 pub struct ProcessRegistry(
     pub Mutex<HashMap<String, ChildEntry>>,
-    Mutex<HashMap<(String, String), oneshot::Sender<Result<Value, String>>>>,
+    replies::RpcState,
     /// native session id -> settled-but-parked run waiting for a background
     /// task's self-started follow-up turn.
     Mutex<HashMap<String, ParkedTurn>>,

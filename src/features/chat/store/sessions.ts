@@ -1,3 +1,4 @@
+import { forgetCodexPermissions } from "./permissions";
 import { ipc } from "@/lib/ipc";
 import { listenEngineEvents, listenSessionsChanged, listenComputerUseEscape } from "@/lib/events";
 import { errorText } from "@/lib/errors";
@@ -26,6 +27,7 @@ export interface SessionDeps {
   loadHistoryPage: LoadHistoryPage;
   /** Module-scope unlisteners (store.ts) init pushes into; HMR dispose runs them. */
   eventTeardowns: Array<() => void>;
+  cancelPreparing: (matches: (tab: ActiveSession) => boolean) => void;
   activateTab: (tab: ActiveSession | null) => void;
   removeTab: (
     engine: string,
@@ -81,7 +83,7 @@ function subscribeSessionEvents(
       listenComputerUseEscape(() => {
         // Esc stops all local computer-use runs and no unrelated chat.
         for (const id of computerUseRuns(get())) {
-          if (stoppingRuns.has(id) || interruptingRunTerminals.has(id)) continue;
+          if (stoppingRuns.has(id)) continue;
           void get().interrupt(null, id).catch((error) => {
             set({ actionError: errorText(error) });
           });
@@ -220,7 +222,7 @@ function createForkSession({ set, get }: SessionDeps): ChatStore["forkSession"] 
   };
 }
 
-function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatStore["archiveSession"] {
+function createArchiveSession({ cancelPreparing, set, get, forgetClosedTab }: SessionDeps): ChatStore["archiveSession"] {
   return async (session) => {
     const { engine, sessionId, workspacePath } = session;
     const key = sessionKey(engine, sessionId, workspacePath);
@@ -234,6 +236,7 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
     }
     try {
       await ipc.archiveSession(session);
+      cancelPreparing(t => t.engine === engine && t.sessionId === sessionId);
       cancelRefreshCheck(key);
     } catch (error) {
       set({ actionError: errorText(error) });
@@ -266,7 +269,7 @@ function createArchiveSession({ set, get, forgetClosedTab }: SessionDeps): ChatS
   };
 }
 
-function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDeps): ChatStore["deleteSession"] {
+function createDeleteSession({ cancelPreparing, set, get, forgetClosedTab, removeTab }: SessionDeps): ChatStore["deleteSession"] {
   return async (engine, sessionId, confirmed) => {
     const candidates = get().sessions.filter((x) => x.engine === engine && x.sessionId === sessionId);
     const meta = candidates[0];
@@ -284,9 +287,12 @@ function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDe
     set({ actionError: null });
     const key = sessionKey(engine, sessionId, "");
     cancelRefreshCheck(key);
-    const tab = get().openTabs.find(
-      (t) => t.engine === engine && t.sessionId === sessionId,
-    );
+    cancelPreparing(t => t.engine === engine && t.sessionId === sessionId);
+    const { openTabs, active } = get();
+    const tab = active?.engine === engine && active.sessionId === sessionId
+      ? active
+      : openTabs.find(t => t.engine === engine && t.sessionId === sessionId);
+    if (engine === "codex") forgetCodexPermissions({ sessionId });
     // The session is gone: its remembered contributions go with it.
     clearScopedContributions(set, engine, sessionId, "");
     set((s) => {
@@ -303,6 +309,9 @@ function createDeleteSession({ set, get, forgetClosedTab, removeTab }: SessionDe
       delete streamingByKey[key];
       delete retryingByKey[key];
       return {
+        // Remove the other views before selecting a neighbor for the deleted tab.
+        openTabs: s.openTabs.filter(t => t.engine !== engine || t.sessionId !== sessionId ||
+          t.workspacePath === tab?.workspacePath),
         sessions: s.sessions.filter(
           (x) => !(x.engine === engine && x.sessionId === sessionId),
         ),

@@ -54,6 +54,7 @@ mod plan;
 mod pump;
 mod questions;
 mod rename;
+pub(super) mod steering;
 
 pub(crate) use decision::run_plan_decision;
 pub(super) use questions::{answer_frame, async_answer_request, next_async_question_rpc_id};
@@ -142,6 +143,8 @@ struct TurnView {
     /// answers. Sub-agents the turn spawns are threads of their own on the
     /// same app-server; see [`notifications::is_foreign_thread`].
     thread_id: Option<String>,
+    desktop: bool,
+    persistent: bool,
     /// Present only after the server confirms the manual chat policy.
     approvals: Option<approvals::Approvals>,
     /// Agent thread ids that already have a sub-agent row this turn, so a
@@ -245,6 +248,7 @@ fn spawn_app_server(command: &mut Command, workspace: &Path) -> Result<SpawnedCo
 /// reports either the engine's error or its own Done.
 pub(super) async fn run_app_server_turn(
     core: TurnCore,
+    input: super::ChatInput,
     req: SendRequest,
     built: BuiltCommand,
     killed: Arc<AtomicBool>,
@@ -252,6 +256,7 @@ pub(super) async fn run_app_server_turn(
 ) {
     let mut state = TurnState::new(req.session_id.clone());
     let mut view = TurnView::default();
+    view.desktop = matches!(input, super::ChatInput::Desktop);
     view.plan_mode = req.permission.as_deref() == Some("plan");
     view.workspace = req.workspace.to_string_lossy().into_owned();
     let preassigned_session_id = req.session_id.clone();
@@ -422,6 +427,11 @@ async fn handshake_and_turn(
     .await?
     else {
         return Ok(());
+    };
+    let _steering = if view.desktop && view.persistent && decision.is_none() {
+        steering::open(core, state, req, &started, server, killed)
+    } else {
+        None
     };
     pump_turn_to_end(server, core, state, view, &started, killed).await
 }

@@ -61,6 +61,7 @@ async fn plugin_codex_interrupt_during_handshake_waits_for_process_exit() {
     let sink = core.sink.clone();
     let task = tokio::spawn(run_app_server_turn(
         core,
+        crate::engine::ChatInput::Desktop,
         request,
         built,
         killed,

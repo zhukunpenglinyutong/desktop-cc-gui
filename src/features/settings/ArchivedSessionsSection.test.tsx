@@ -1,3 +1,4 @@
+import { rememberCodexPermission, restoreCodexPermission, forgetCodexPermissions } from "@/features/chat/store/permissions";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -229,4 +230,22 @@ it("rechecks after a failed pending archive read before accepting the user's ret
   expect(ipc.listArchivedSessions).toHaveBeenCalledTimes(3);
   await act(async () => retry.resolve([local]));
   expect(ipc.deleteSession).toHaveBeenCalledWith(local.engine, local.sessionId);
+});
+
+it.each(["local", "remote", "failed"])("retains archived permissions until deletion succeeds (%s)", async mode => {
+  const session = mode === "remote" ? remote : local;
+  vi.mocked(ipc.listArchivedSessions).mockResolvedValueOnce([session]);
+  if (mode === "failed") vi.mocked(ipc.deleteSession).mockRejectedValueOnce(new Error("offline"));
+  const { engine, sessionId, workspacePath } = session;
+  const tab = { engine, sessionId, workspacePath };
+  rememberCodexPermission({ ...tab, permission: "bypass" });
+  try {
+    await render();
+    await click("common.delete");
+    await click("confirm");
+    expect(mode === "remote" ? ipc.deleteRemoteSession : ipc.deleteSession).toHaveBeenCalledTimes(1);
+    expect(restoreCodexPermission(tab).permission).toBe(mode === "failed" ? "bypass" : undefined);
+  } finally {
+    forgetCodexPermissions({ sessionId: session.sessionId });
+  }
 });

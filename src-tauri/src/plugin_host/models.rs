@@ -184,6 +184,7 @@ fn catalog_or_error(
                 message: "model catalog unavailable",
             });
             crate::engine::models::EngineCatalog {
+                supported_reasoning_efforts: Default::default(),
                 models: Vec::new(),
                 authoritative: false,
                 remote: false,
