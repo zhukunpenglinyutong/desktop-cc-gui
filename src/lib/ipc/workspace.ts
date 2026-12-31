@@ -307,7 +307,17 @@ export interface BranchInfo {
 }
 /** Native host and resolved shell behind a terminal PTY. Web-access clients
  * must use this rather than their browser platform when quoting input. */
+export type TerminalPurpose = "interactive" | "legacyCmd" | "installer";
+
+export interface OpenedTerminal {
+  /** Stable id for the actual PTY instance, distinct from a reusable tab id. */
+  instanceId: string;
+  host: TerminalHostInfo | null;
+}
+
 export interface TerminalHostInfo {
   platform: string;
   shellPath: string;
+  authExecutable?: string;
+  authInterpreter?: string;
 }

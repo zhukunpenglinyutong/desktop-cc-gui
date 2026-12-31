@@ -1383,7 +1383,120 @@ export function settingsMessages(text: Localize) {
     cliVersionLabel: "v{{version}}",
     cliVersionUpToDate: text("已是最新", "Up to date", "최신 버전"),
     cliUpdateTo: text("更新至 {{version}}", "Update to {{version}}", "{{version}}(으)로 업데이트"),
-    cliUpdateTitle: text("CLI 一键安装", "One-Click CLI Install", "원클릭 CLI 설치"),
+    cliUpdateManual: text("手动更新", "Update manually", "수동 업데이트"),
+    cliInstallManual: text("手动安装", "Install manually", "수동 설치"),
+    cliInstallManualHint: text(
+      "请按官方文档手动安装，然后刷新版本信息。",
+      "Follow the official installation instructions, then refresh the version.",
+      "공식 문서에 따라 직접 설치한 후 버전 정보를 새로 고치세요.",
+    ),
+    cliUpdateStopIdle: text(
+      "确认后，CC GUI 将停止由它启动的空闲 OpenCode 服务。Windows 在安装前停止，macOS 和 Linux 在更新验证成功后停止。",
+      "CC GUI will stop its idle OpenCode service before installation on Windows or after successful verification on macOS and Linux.",
+      "CC GUI가 직접 시작한 유휴 OpenCode 서비스를 Windows에서는 설치 전에, macOS와 Linux에서는 업데이트 검증 성공 후에 중지합니다.",
+    ),
+    cliUpdateOmpService: text(
+      "安装后，新请求将使用新的 OMP 服务。旧服务会等正在进行的对话结束后再退出。",
+      "After installation, new requests use a new OMP service. The previous service stops once its active conversations finish.",
+      "설치 후 새 요청은 새 OMP 서비스를 사용합니다. 기존 서비스는 진행 중인 대화가 끝나면 종료됩니다.",
+    ),
+    cliUpdateSelectedPath: text("可执行文件", "Executable", "실행 파일"),
+    cliUpdateTarget: text("目标版本 {{version}}", "Target version {{version}}", "목표 버전 {{version}}"),
+    cliUpdateLaunching: text("正在打开安装终端…", "Opening the installation terminal…", "설치 터미널 여는 중…"),
+    cliUpdateErrors: {
+      OPENCODE_BUSY: text(
+        "OpenCode 正在启动、处理请求或等待回答，也可能尚未确认任务已结束。请在服务空闲后重试。",
+        "OpenCode is starting, working, waiting for an answer, or has not confirmed that a task ended. Try again when the service is idle.",
+        "OpenCode가 시작 중이거나 요청을 처리 중이거나 답변을 기다리고 있습니다. 작업 종료가 확인되지 않은 경우도 있습니다. 서비스가 유휴 상태가 되면 다시 시도하세요.",
+      ),
+      OPENCODE_RESTART_REQUIRED: text(
+        "无法安全切换到选定的 OpenCode 程序。请在当前任务结束后重启 CC GUI。",
+        "CC GUI cannot safely switch to the selected OpenCode executable. Restart CC GUI after the current task finishes.",
+        "선택한 OpenCode 실행 파일로 안전하게 전환할 수 없습니다. 현재 작업이 끝나면 CC GUI를 다시 시작하세요.",
+      ),
+      OPENCODE_UPDATING: text(
+        "OpenCode 正在更新，请稍后重试。",
+        "OpenCode is updating. Try again later.",
+        "OpenCode를 업데이트하고 있습니다. 잠시 후 다시 시도하세요.",
+      ),
+      OPENCODE_STOP_FAILED: text(
+        "无法确认 OpenCode 服务已退出，已取消更新。",
+        "The update was canceled because CC GUI could not confirm that the OpenCode service stopped.",
+        "OpenCode 서비스의 종료를 확인할 수 없어 업데이트를 취소했습니다.",
+      ),
+      OPENCODE_RETIRE_FAILED: text(
+        "更新已验证，但无法确认旧的 OpenCode 服务已退出。请在下次对话前重启 CC GUI。",
+        "The update was verified, but CC GUI could not confirm that the old OpenCode service stopped. Restart CC GUI before your next conversation.",
+        "업데이트는 확인되었지만 기존 OpenCode 서비스의 종료를 확인할 수 없습니다. 다음 대화 전에 CC GUI를 다시 시작하세요.",
+      ),
+      CLI_INVALID_NPM_PREFIX: text(
+        "npm 全局安装目录无效或不受支持。请检查 npm prefix -g 的输出或手动安装。",
+        "The npm global installation directory is invalid or unsupported. Check npm prefix -g or install manually.",
+        "npm 전역 설치 디렉터리가 올바르지 않거나 지원되지 않습니다. npm prefix -g 결과를 확인하거나 수동으로 설치하세요.",
+      ),
+      OPENCODE_RESTORE_FAILED: text(
+        "更新失败，且未能恢复 OpenCode 服务，请重新启动服务。",
+        "The update failed and the OpenCode service could not be restored. Restart the service.",
+        "업데이트에 실패했으며 OpenCode 서비스를 복구하지 못했습니다. 서비스를 다시 시작하세요.",
+      ),
+      CLI_MANUAL_UPDATE: text(
+        "当前程序不支持原地更新，请使用原安装渠道手动更新。",
+        "This executable cannot be updated in place. Update it manually using the original installation method.",
+        "이 실행 파일은 현재 위치에서 업데이트할 수 없습니다. 처음 설치한 방법으로 직접 업데이트하세요.",
+      ),
+      CLI_PLAN_CHANGED: text(
+        "安装路径或更新计划已变化，请重新确认。",
+        "The installation path or update plan changed. Review and confirm the new plan.",
+        "설치 경로나 업데이트 계획이 변경되었습니다. 새 계획을 확인하고 다시 승인하세요.",
+      ),
+      CLI_NATIVE_VERSION_UNAVAILABLE: text(
+        "无法验证官方安装程序的目标版本，尚未开始安装。可复制下方命令手动安装，然后刷新版本信息。",
+        "The target version of the official installer could not be verified. Installation has not started. Copy the command below to install manually, then refresh the version.",
+        "공식 설치 프로그램의 대상 버전을 확인할 수 없어 설치를 시작하지 않았습니다. 아래 명령을 복사해 직접 설치한 후 버전 정보를 새로 고치세요.",
+      ),
+      CLI_PATH_CONFLICT: text(
+        "不同 CLI 的程序路径有冲突。请在「设置 → CLI 管理」中检查自定义路径，避免同名程序互相覆盖，然后重新打开终端。",
+        "CLI paths conflict. Check custom paths in Settings → CLI Management for commands with the same name, then reopen the terminal.",
+        "CLI 실행 경로가 충돌합니다. 설정 → CLI 관리에서 같은 이름의 명령을 가리키는 사용자 지정 경로를 확인한 후 터미널을 다시 여세요.",
+      ),
+      CLI_PATH_MISMATCH: text(
+        "更新后实际使用的程序与预期不一致，请检查可执行文件路径。",
+        "A different executable is in use after the update. Check the executable path.",
+        "업데이트 후 다른 실행 파일이 사용되고 있습니다. 실행 파일 경로를 확인하세요.",
+      ),
+      CLI_VERSION_MISMATCH: text(
+        "更新未生效，当前版本未达到目标版本。",
+        "The update did not take effect. The installed version is below the target version.",
+        "업데이트가 적용되지 않았습니다. 현재 버전이 목표 버전보다 낮습니다.",
+      ),
+      CLI_VERIFY_FAILED: text(
+        "无法验证更新结果，请检查安装路径和版本。",
+        "Could not verify the update. Check the installation path and version.",
+        "업데이트 결과를 확인할 수 없습니다. 설치 경로와 버전을 확인하세요.",
+      ),
+      CLI_INSTALL_FAILED: text(
+        "安装脚本执行失败，请查看终端输出。",
+        "The installer failed. Check the terminal output.",
+        "설치 스크립트 실행에 실패했습니다. 터미널 출력을 확인하세요.",
+      ),
+      CLI_INSTALL_CANCELLED: text("安装已取消。", "Installation canceled.", "설치가 취소되었습니다."),
+      CLI_TERMINAL_EXITED: text(
+        "安装终端已退出，无法确认安装结果。",
+        "The installation terminal exited before the result could be verified.",
+        "설치 터미널이 종료되어 설치 결과를 확인할 수 없습니다.",
+      ),
+      CLI_INSTALL_TIMEOUT: text(
+        "安装超时，请检查终端输出后重试。",
+        "Installation timed out. Check the terminal output and try again.",
+        "설치 시간이 초과되었습니다. 터미널 출력을 확인한 후 다시 시도하세요.",
+      ),
+      TERMINAL_SPAWN_FAILED: text(
+        "无法启动可用的终端，请检查终端设置。",
+        "Could not start a terminal. Check your terminal settings.",
+        "사용 가능한 터미널을 시작할 수 없습니다. 터미널 설정을 확인하세요.",
+      ),
+    },
+    cliUpdateTitle: text("CLI 安装与更新", "CLI installation and updates", "CLI 설치 및 업데이트"),
     cliUpdateDialogDesc: text(
       "确认执行计划后开始安装，并查看实时日志。",
       "Confirm the execution plan to start the install and watch the live log.",
@@ -1401,7 +1514,7 @@ export function settingsMessages(text: Localize) {
     cliUpdateWaitingOutput: text("等待输出…", "Waiting for output…", "출력 대기 중…"),
     cliUpdateConfirm: text("确认执行", "Confirm & Run", "확인 후 실행"),
     cliUpdateRunning: text("正在执行…", "Running…", "실행 중…"),
-    cliUpdateSucceeded: text("执行成功", "Install finished", "설치 완료"),
+    cliUpdateSucceeded: text("已验证安装路径和版本。", "Installation path and version verified.", "설치 경로와 버전을 확인했습니다."),
     cliUpdateTerminalCommand: text("将在内置终端中执行", "Will run in the built-in terminal", "내장 터미널에서 실행됨"),
     cliUpdateTerminalHint: text(
       "官方安装脚本会在当前工作区的内置终端里运行，可以看到完整输出，也可以按 Ctrl+C 取消。",
@@ -1421,9 +1534,9 @@ export function settingsMessages(text: Localize) {
       "먼저 작업공간을 여세요. 공식 설치 스크립트는 해당 작업공간의 내장 터미널에서 실행됩니다",
     ),
     cliUpdateTerminalUnavailable: text(
-      "无法打开内置终端，可以复制下方的手动命令自行执行",
-      "Could not open the built-in terminal; copy the manual command below and run it yourself",
-      "내장 터미널을 열 수 없습니다. 아래 수동 명령을 복사해 직접 실행할 수 있습니다",
+      "无法打开内置终端。请检查终端设置，或按官方文档手动安装。",
+      "Could not open the terminal. Check your terminal settings or follow the official manual installation instructions.",
+      "내장 터미널을 열 수 없습니다. 터미널 설정을 확인하거나 공식 문서에 따라 직접 설치하세요.",
     ),
     cliUpdateTerminalFailed: text(
       "安装脚本执行失败，请查看内置终端里的输出",
@@ -1677,7 +1790,11 @@ export function settingsMessages(text: Localize) {
       "Open a project first: the login runs in a workspace terminal",
       "먼저 작업공간을 여세요. 로그인은 내장 터미널에서 실행됩니다",
     ),
-    codebuddyLoginFailed: text("无法打开登录终端", "Could not open the login terminal", "로그인 터미널을 열지 못했습니다"),
+    codebuddyLoginFailed: text(
+      "未能启动 CodeBuddy 登录。请查看内置终端输出并检查 CLI 路径。",
+      "Could not start CodeBuddy sign-in. Check the built-in terminal output and the CLI path.",
+      "CodeBuddy 로그인을 시작하지 못했습니다. 내장 터미널 출력과 CLI 경로를 확인하세요.",
+    ),
     piAuthOauthTitle: text("订阅授权", "Subscription Authorization", "구독 인증"),
     piAuthOauthHint: text(
       "OAuth 登录，token 自动刷新，由 CLI 自身存储",
@@ -1700,14 +1817,14 @@ export function settingsMessages(text: Localize) {
       "Pi에서 {{name}} 로그아웃할까요? CLI에서 계정을 선택하세요. 완료 후 이 페이지를 다시 열어 인증 상태를 확인하세요.",
     ),
     piAuthLogoutNoWorkspace: text(
-      "请先打开一个项目，登出需要在内置终端中完成",
-      "Open a project first; sign-out runs in the built-in terminal",
-      "먼저 프로젝트를 여세요. 로그아웃은 내장 터미널에서 실행됩니다",
+      "未能启动登出。请先打开一个项目，若已打开，请查看内置终端输出。",
+      "Could not start sign-out. Open a project first. If one is already open, check the built-in terminal output.",
+      "로그아웃을 시작하지 못했습니다. 먼저 프로젝트를 여세요. 이미 열려 있다면 내장 터미널 출력을 확인하세요.",
     ),
     piAuthLoginNoWorkspace: text(
-      "请先打开一个项目，OAuth 登录需要在内置终端中完成",
-      "Open a project first — OAuth sign-in runs in the built-in terminal",
-      "먼저 프로젝트를 여세요 — OAuth 로그인은 내장 터미널에서 실행됩니다",
+      "未能启动 OAuth 登录。请先打开一个项目，若已打开，请查看内置终端输出。",
+      "Could not start OAuth sign-in. Open a project first. If one is already open, check the built-in terminal output.",
+      "OAuth 로그인을 시작하지 못했습니다. 먼저 프로젝트를 여세요. 이미 열려 있다면 내장 터미널 출력을 확인하세요.",
     ),
     piAuthOauthDescClaude: text("Claude Pro / Max 订阅", "Claude Pro / Max subscription", "Claude Pro / Max 구독"),
     piAuthOauthDescCodex: text("ChatGPT Plus / Pro 订阅", "ChatGPT Plus / Pro subscription", "ChatGPT Plus / Pro 구독"),

@@ -119,6 +119,16 @@ impl OmpDaemonClient {
         self.draining.load(Ordering::SeqCst)
     }
 
+    pub(super) fn drained(&self) -> bool {
+        self.is_draining() && self.active_turn_count() == 0 && !self.has_any_settling()
+    }
+
+    pub(super) fn shutdown_if_drained(&self) {
+        if self.drained() {
+            self.shutdown_sync();
+        }
+    }
+
     pub(super) fn active_turn_count(&self) -> usize {
         self.active_turn_count.load(Ordering::SeqCst)
     }
@@ -209,6 +219,7 @@ impl OmpDaemonClient {
             client.restamp_after_cancel(&session_id, &workspace).await;
             lock_unpoisoned(&client.settling).remove(&session_id);
             client.touch();
+            client.shutdown_if_drained();
         });
     }
 
@@ -228,6 +239,7 @@ impl OmpDaemonClient {
             client.restamp_after_cancel(&session_id, &workspace).await;
             lock_unpoisoned(&client.settling).remove(&session_id);
             client.touch();
+            client.shutdown_if_drained();
         });
     }
 

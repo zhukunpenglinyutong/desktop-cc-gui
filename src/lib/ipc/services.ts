@@ -107,7 +107,9 @@ export interface DshHostStatus {
 /** Managed-CLI local version + npm registry latest (`cli_version_status`). */
 export interface CliVersionStatus {
   engine: string;
-  /** Local Codex executable selected for this probe. */
+  /** Native host OS. Older hosts may omit it. */
+  platform?: string;
+  /** Local CLI executable selected for this probe. */
   executablePath?: string | null;
   bundled?: boolean;
   probeError?: "notFound" | "launchFailed" | "versionFailed" | null;
@@ -115,21 +117,37 @@ export interface CliVersionStatus {
   localVersion: string | null;
   latestVersion: string | null;
   updateAvailable: boolean;
-  /** How install/update acts: "npm" | "native"; null = no action (grok). */
-  updateKind: "npm" | "native" | null;
+  /** How install/update acts: npm, supported native installer, manual guidance, or none. */
+  updateKind: UpdateKind | null;
 }
-/** Confirm-dialog execution plan for a one-click install/update. */
-export interface CliUpdatePlan {
-  engine: string;
+export interface InstallTab {
+  id: string;
+  instanceId: string;
+}
+
+export type UpdateKind = "npm" | "native" | "manual" | "none";
+
+export interface ExpectedUpdate {
+  kind: UpdateKind;
   action: "install" | "update";
-  /** "npm" | "native" | "none". */
-  kind: string;
-  /** Exact argv that will execute. */
+  selectedPath: string | null;
+  targetVersion: string | null;
+  willStopIdle: boolean;
   command: string[];
+}
+
+export interface UpdateResult {
+  ok: true;
+  version: string;
+  executablePath: string;
+}
+
+/** Confirm-dialog execution plan for a one-click install/update. */
+export interface CliUpdatePlan extends ExpectedUpdate {
+  engine: string;
   /** Copy-paste fallback for a manual run. */
   manualCommand: string;
-  /** Official installer scripts run in the built-in terminal: the exact line
-   *  to type there (completion marker included). Null for in-app npm runs. */
+  /** Preview only. The backend binds its own argv to the reserved installer PTY. */
   terminalCommand: string | null;
   canRun: boolean;
   blockers: string[];

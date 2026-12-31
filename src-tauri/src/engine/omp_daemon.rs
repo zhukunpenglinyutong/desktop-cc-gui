@@ -300,9 +300,29 @@ pub(crate) struct OmpDaemonClient {
     last_activity: Mutex<std::time::Instant>,
 }
 
-/// RAII guard for one active turn on an [`OmpDaemonClient`]: always clears its
-/// `active_turns` route, decrements `active_turn_count`, and shuts down a
-/// draining daemon as soon as its last turn finishes.
+/// Pin the daemon while still under the holder lock (or before publishing a
+/// new one). Session setup and final question cleanup also need a live client,
+/// even though there is no active prompt route during those phases.
+struct DaemonLease {
+    client: Arc<OmpDaemonClient>,
+}
+
+impl DaemonLease {
+    fn new(client: &Arc<OmpDaemonClient>) -> Self {
+        client.active_turn_count.fetch_add(1, Ordering::SeqCst);
+        Self { client: Arc::clone(client) }
+    }
+}
+
+impl Drop for DaemonLease {
+    fn drop(&mut self) {
+        self.client.touch();
+        self.client.active_turn_count.fetch_sub(1, Ordering::SeqCst);
+        self.client.shutdown_if_drained();
+    }
+}
+
+/// Only the prompt loop owns the session's answer route.
 struct ActiveTurnGuard {
     client: Arc<OmpDaemonClient>,
     session_id: String,
@@ -310,15 +330,6 @@ struct ActiveTurnGuard {
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        self.client.touch();
         lock_unpoisoned(&self.client.active_turns).remove(&self.session_id);
-        let remaining = self
-            .client
-            .active_turn_count
-            .fetch_sub(1, Ordering::SeqCst)
-            .saturating_sub(1);
-        if remaining == 0 && self.client.is_draining() {
-            self.client.shutdown_sync();
-        }
     }
 }

@@ -317,12 +317,16 @@ export function onError(
   // behind it are the user's next step, and parking them here left the queue
   // stuck until it was sent or cleared by hand. A stop is still the user's
   // own call: that queue stays parked.
-  // A provider mismatch blocks the entire thread. Keep queued input here
-  // until the user restores the old channel or chooses what to send next.
+  // A provider mismatch or a pending OpenCode restart blocks the whole
+  // thread. Sending the next queued message would fail for the same reason.
   if (!providerError && !prev.interrupted && !continuing && !prev.deliveryUncertain && !uncertain &&
-      rawError !== "CCGUI_OPENCODE_SESSION_BUSY") deps.drainQueue(key);
+      rawError !== "CCGUI_OPENCODE_SESSION_BUSY" && !requiresOpenCodeRestart(rawError)) deps.drainQueue(key);
   scheduleIncompleteHistoryReload(key, deps);
   deps.refreshSubagentStatus?.(key);
+}
+
+function requiresOpenCodeRestart(message: string): boolean {
+  return message === "OPENCODE_RESTART_REQUIRED" || message.startsWith("OPENCODE_RESTART_REQUIRED:");
 }
 
 function localizedEngineError(message: string): string {
@@ -337,6 +341,7 @@ function localizedEngineError(message: string): string {
   if (message === "CCGUI_FOLLOWUP_CHANGED") return i18n.t("chat.followupChanged");
   if (message === "CCGUI_OPENCODE_STOP_UNCONFIRMED") return i18n.t("chat.opencodeStopUnconfirmed");
   if (message === "CCGUI_OPENCODE_SESSION_BUSY") return i18n.t("chat.opencodeSessionBusy");
+  if (requiresOpenCodeRestart(message)) return i18n.t("settings.cliUpdateErrors.OPENCODE_RESTART_REQUIRED");
   const lostReceipt = "CCGUI_OPENCODE_RECEIPT_LOST: ";
   if (message.startsWith(lostReceipt)) {
     return i18n.t("chat.opencodeReceiptLost", { detail: message.slice(lostReceipt.length) });

@@ -3,10 +3,7 @@ use super::*;
 impl OmpDaemonState {
     /// Return the live daemon matching `spec`, spawning or gracefully rotating
     /// when none is alive or the launch fingerprint drifted.
-    pub(crate) async fn ensure_daemon(
-        &self,
-        spec: &OmpDaemonSpec,
-    ) -> Result<Arc<OmpDaemonClient>, String> {
+    pub(super) async fn ensure_daemon(&self, spec: &OmpDaemonSpec) -> Result<DaemonLease, String> {
         if let Some(client) = self.matching_live_client(spec) {
             return Ok(client);
         }
@@ -15,40 +12,45 @@ impl OmpDaemonState {
             return Ok(client);
         }
 
-        // Retire the mismatched or dead previous daemon before spawning: a
-        // daemon still running turns keeps serving them (and their parked
-        // questions) from `draining` and exits when its last turn settles.
-        // Drained daemons that already finished are reaped here.
-        let (retired, idle_draining) = {
+        self.retire_current();
+        let client = OmpDaemonClient::spawn_and_initialize(spec.clone()).await?;
+        let lease = DaemonLease::new(&client);
+        lock_unpoisoned(&self.holder).current = Some(client);
+        Ok(lease)
+    }
+
+    /// A binary replacement leaves the launch fingerprint unchanged. Wait
+    /// for any cold start to publish before detaching the old generation.
+    pub(crate) async fn retire_after_update(&self) {
+        let _guard = self.ensure.lock().await;
+        self.retire_current();
+    }
+
+    /// Called under ensure. Move the old daemon atomically, so a reply can
+    /// always find the daemon that issued its question, even during rotation.
+    fn retire_current(&self) {
+        let idle_draining = {
             let mut holder = lock_unpoisoned(&self.holder);
+            if let Some(old) = holder.current.take() {
+                old.mark_draining();
+                holder.draining.push(old);
+            }
             let mut idle = Vec::new();
             holder.draining.retain(|client| {
                 if !client.is_alive() {
                     return false;
                 }
-                if client.active_turn_count() == 0 {
+                if client.drained() {
                     idle.push(Arc::clone(client));
                     return false;
                 }
                 true
             });
-            (holder.current.take(), idle)
+            idle
         };
         for client in idle_draining {
             client.shutdown_sync();
         }
-        if let Some(old) = retired {
-            old.mark_draining();
-            if old.active_turn_count() == 0 {
-                old.shutdown_sync();
-            } else if old.is_alive() {
-                lock_unpoisoned(&self.holder).draining.push(old);
-            }
-        }
-
-        let client = OmpDaemonClient::spawn_and_initialize(spec.clone()).await?;
-        lock_unpoisoned(&self.holder).current = Some(Arc::clone(&client));
-        Ok(client)
     }
 
     /// True while the current daemon is alive and running at least one turn.
@@ -92,10 +94,10 @@ impl OmpDaemonState {
         Ok(())
     }
 
-    fn matching_live_client(&self, spec: &OmpDaemonSpec) -> Option<Arc<OmpDaemonClient>> {
+    pub(super) fn matching_live_client(&self, spec: &OmpDaemonSpec) -> Option<DaemonLease> {
         let holder = lock_unpoisoned(&self.holder);
         let client = holder.current.as_ref()?;
-        (client.spec == *spec && client.claim()).then(|| Arc::clone(client))
+        (client.spec == *spec && client.claim()).then(|| DaemonLease::new(client))
     }
 
     /// Write a JSON-RPC reply for a parked elicitation or permission ask to
@@ -362,7 +364,8 @@ impl OmpDaemonState {
         if self.matching_live_client(spec).is_none() && self.current_is_busy() {
             return Ok(());
         }
-        let client = self.ensure_daemon(spec).await?;
+        let lease = self.ensure_daemon(spec).await?;
+        let client = &lease.client;
         let Some(ticket) = ticket else {
             return Ok(());
         };
@@ -374,7 +377,7 @@ impl OmpDaemonState {
         if client.has_active_turn(sid) {
             return Ok(());
         }
-        if self.release_session_elsewhere(sid, &client).await.is_err() {
+        if self.release_session_elsewhere(sid, client).await.is_err() {
             return Ok(());
         }
         // Pair with close_idle_session: either close invalidated our ticket

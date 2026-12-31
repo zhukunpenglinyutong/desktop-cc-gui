@@ -1,5 +1,55 @@
 use super::*;
 
+#[tokio::test]
+async fn cancel_during_submit_keeps_unknown_turn_guarded() {
+    let mut run = ManagedTurn::start(ApiFlavor::V1, json!({"mode":"pending"})).await;
+    run.turn.abort();
+    assert!((&mut run.turn).await.unwrap_err().is_cancelled());
+    assert!(run.registry.get("managed").is_none());
+    assert!(run.registry.get("ses_mock1").is_none());
+    run.assert_blocked().await;
+    assert_eq!(stats(&run.handle).await["aborts"], 0);
+    run.recover().await;
+}
+
+#[tokio::test]
+async fn failed_abort_keeps_update_blocked() {
+    for (api, abort) in [
+        (ApiFlavor::V1, "refuse"),
+        (ApiFlavor::V1, "timeout"),
+        (ApiFlavor::V1, "disconnect"),
+        (ApiFlavor::V2, "refuse"),
+    ] {
+        let mut run = ManagedTurn::start(api, json!({"abort":abort})).await;
+        assert!(run.registry.kill("managed"));
+        run.finish().await;
+        assert!(events(&run.emitter)
+            .iter()
+            .any(|(k, v)| k == "error" && v == "CCGUI_OPENCODE_STOP_UNCONFIRMED"));
+        run.assert_blocked().await;
+        assert_eq!(stats(&run.handle).await["aborts"], 1);
+        run.recover().await;
+    }
+}
+
+#[tokio::test]
+async fn confirmed_abort_or_rejection_needs_no_reconciliation() {
+    for (api, mode) in [
+        (ApiFlavor::V1, "reject"),
+        (ApiFlavor::V1, "idle"),
+        (ApiFlavor::V1, "lost"),
+        (ApiFlavor::V2, "lost"),
+    ] {
+        let mut run = ManagedTurn::start(api, json!({"mode":mode})).await;
+        run.finish().await;
+        assert_eq!(run.state.update_requires_stop(run.bin.selected()), Ok(true));
+        let report = stats(&run.handle).await;
+        assert_eq!(report["checks"], 0);
+        assert_eq!(report["aborts"], u32::from(mode == "lost"));
+        run.state.kill_spawned();
+    }
+}
+
 // Leave the prompt socket unanswered after receiving the complete request.
 // The server can already be executing it, so Stop must reach a second socket.
 async fn delayed_receipt(stop: bool) {
@@ -8,11 +58,13 @@ async fn delayed_receipt(stop: bool) {
     let (core, req, emitter) = fixture(id);
     let registry = Arc::clone(&core.registry);
     let killed = Arc::clone(&registry.get(id).unwrap().killed);
+    let server = Arc::new(OpencodeServerState::default());
     let turn = tokio::spawn(run_server_turn_with_probe_port(
         core,
         req,
         "ccgui-no-real-opencode-test-binary".into(),
-        Arc::new(OpencodeServerState::default()),
+        server.clone(),
+        server.try_begin_turn().unwrap(),
         killed,
         4_000_000_201,
         port,
@@ -91,8 +143,10 @@ async fn v2_lost_receipt_interrupts_only_the_owning_run() {
         .unwrap();
         let task = tokio::spawn(async move {
             let mut state = TurnState::new(Some("ses_2".into()));
+            let mut view = TurnView::default();
+            let lifecycle = OpencodeServerState::default();
             let result = super::super::submission::prompt(
-                &core, &mut state, &server, "/tmp", "ses_2", &req, &killed,
+                &core, &mut state, &mut view, &lifecycle, &server, "/tmp", "ses_2", &req, &killed,
             )
             .await;
             core.sink.flush();
@@ -143,11 +197,13 @@ async fn rejected_resend_cannot_broadcast_a_terminal_for_another_clients_session
     owner.pid += 1;
     registry.insert_alias("ses_busy".into(), owner);
     req.session_id = Some("ses_busy".into());
+    let server = Arc::new(OpencodeServerState::default());
     run_server_turn_with_probe_port(
         core,
         req,
         "ccgui-no-real-opencode-test-binary".into(),
-        Arc::new(OpencodeServerState::default()),
+        server.clone(),
+        server.try_begin_turn().unwrap(),
         launch.killed,
         launch.pid,
         0,

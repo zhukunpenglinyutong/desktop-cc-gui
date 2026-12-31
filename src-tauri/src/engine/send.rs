@@ -12,6 +12,7 @@ struct ChatRun<'a> {
     state: &'a crate::AppState,
     sink: Arc<event_sink::EventSink>,
     engine: String,
+    opencode_lease: &'a mut Option<opencode_server::TurnLease>,
     run_id: String,
     killed: Arc<AtomicBool>,
     reader_abort: Arc<std::sync::OnceLock<tokio::task::AbortHandle>>,
@@ -93,6 +94,11 @@ pub(super) async fn send_message_inner_with_sink(
         .as_deref()
         .filter(|_| claude_chat)
         .and_then(|id| state.processes.awaiting_followup(id));
+    // Cover the pid-0 reservation and blocking launch preparation too. On an
+    // early error keep the lease here until the reservation has been removed.
+    let mut opencode_lease = (engine == "opencode")
+        .then(|| state.opencode_server.try_begin_turn())
+        .transpose()?;
     let (killed, reader_abort) = reserve_chat_run(
         &state.processes,
         &engine,
@@ -109,6 +115,7 @@ pub(super) async fn send_message_inner_with_sink(
     };
     let run = ChatRun {
         state,
+        opencode_lease: &mut opencode_lease,
         sink,
         engine,
         run_id,

@@ -9,6 +9,10 @@ fn desktop_root(local: &Path) -> PathBuf {
 
 fn in_desktop(path: &Path, root: &Path) -> bool {
     // Windows PATH entries can mix both separators and letter cases.
+    #[cfg(windows)]
+    let normalized = super::strip_verbatim(path.to_owned());
+    #[cfg(windows)]
+    let path = normalized.as_path();
     let mut parts = path.components();
     root.components().all(|expected| {
         parts
@@ -128,6 +132,11 @@ mod tests {
 
     #[test]
     fn desktop_path_comparison_respects_windows_case_and_directory_boundaries() {
+        #[cfg(windows)]
+        assert!(in_desktop(
+            Path::new(r"\\?\C:\Local\OPENAI\Codex\bin\abc"),
+            Path::new(r"C:\Local\OpenAI\Codex\bin")
+        ));
         let root = desktop_root(Path::new("Local"));
         assert!(in_desktop(
             Path::new("local/OPENAI/Codex/bin/d4f3af0af09861c7/codex.exe"),

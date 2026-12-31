@@ -1,49 +1,49 @@
-/**
- * Official CLI installer scripts (claude / codex native channel) run in the
- * built-in terminal: the dialog types the backend-planned line (`plan.
- * terminalCommand`) into a fresh tab of the active workspace's dock, where
- * the user watches the output and can Ctrl+C. The app no longer runs them as
- * a hidden PowerShell child — a download-and-execute pattern endpoint
- * security flags. npm installs keep streaming inside the dialog.
- */
-import { ipc } from "@/lib/ipc";
+import type { InstallTab } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
-import { ensureTerminalOutputListener, hasTerminalSession } from "@/features/terminal/sessions";
+import { getOpenedTerminal, openTerminalSession } from "@/features/terminal/sessions";
 import { useTerminalStore } from "@/features/terminal/store";
-import { ENTER, openDedicatedTerminalTab, settleTerminalBacklog, waitForSession } from "./terminalLogin";
 
 export type CliTerminalLaunch =
-  | { ok: true; terminalId: string }
-  /** The terminal dock belongs to a workspace; none is active. */
-  | { ok: false; reason: "no-workspace" }
-  /** The tab opened but its PTY never became usable, or the write failed. */
-  | { ok: false; reason: "terminal-unavailable" };
+  | { ok: true; tab: InstallTab; release: () => void }
+  | { ok: false; reason: "no-workspace" | "terminal-unavailable" };
 
-/** Open one dedicated terminal tab and type the planned install line. Any
- * failure closes only the tab this launch created. */
-export async function launchCliInstallInTerminal(line: string): Promise<CliTerminalLaunch> {
-  const workspacePath = useChatStore.getState().active?.workspacePath;
-  if (!workspacePath) return { ok: false, reason: "no-workspace" };
+/** Reserve a dedicated PTY without starting a shell. Settings may be open
+ * before the dock mounts. The dock shares this open and replays its output. */
+export async function launchCliInstallInTerminal(): Promise<CliTerminalLaunch> {
+  const workspace = useChatStore.getState().active?.workspacePath;
+  if (!workspace) return { ok: false, reason: "no-workspace" };
 
-  const id = openDedicatedTerminalTab(workspacePath);
-  if (!id) return { ok: false, reason: "terminal-unavailable" };
-  const unavailable = (): CliTerminalLaunch => {
-    useTerminalStore.getState().closeTab(workspacePath, id);
-    return { ok: false, reason: "terminal-unavailable" };
+  const store = useTerminalStore.getState();
+  // Creating the tab first prevents toggle from adding an interactive shell.
+  const id = store.newTab(workspace, "installer");
+  if (!store.open) store.toggle(workspace);
+  const close = () => {
+    const current = useTerminalStore.getState();
+    if (current.tabsByWorkspace[workspace]?.some((tab) => tab.id === id)) {
+      current.closeTab(workspace, id);
+    }
   };
 
-  if (!(await waitForSession(id))) return unavailable();
-  ensureTerminalOutputListener();
-  // Let the shell prompt draw first, so the line is not typed into a
-  // half-initialized shell.
-  await settleTerminalBacklog(id);
-  if (!hasTerminalSession(id)) return unavailable();
   try {
-    await ipc.terminalWrite(id, `${line}${ENTER}`);
-  } catch {
-    return unavailable();
+    const opened = await openTerminalSession({
+      id, cwd: workspace, cols: 100, rows: 30, purpose: "installer",
+    });
+    if (!opened || opened.host !== null) {
+      close();
+      return { ok: false, reason: "terminal-unavailable" };
+    }
+    const tab = { id, instanceId: opened.instanceId };
+    return {
+      ok: true,
+      tab,
+      // Drop an unbound reservation after cancellation or failed validation.
+      // A finished PTY stays in the dock for inspection.
+      release: () => {
+        if (getOpenedTerminal(id)?.instanceId === tab.instanceId) close();
+      },
+    };
+  } catch (error) {
+    close();
+    throw error;
   }
-  return { ok: true, terminalId: id };
 }
-
-export { terminalInstallOutcome, type TerminalInstallOutcome } from "./cliInstallMarker";

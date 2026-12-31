@@ -33,7 +33,7 @@ import { isWeb, pickDirectory, pickFile } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { Badge, ChannelAvatar, ROW } from "./CliChannelRow";
 import { notifyCliConfigChanged, PSEUDO_LOCAL, type EngineId } from "./providers";
-import { refreshCodexPath, useCachedCliStatus } from "./useCliVersionStatus";
+import { refreshCliPath, useCachedCliStatus } from "./useCliVersionStatus";
 import type { CliConfigState } from "./useCliConfig";
 import { persistSettings, readEditorSettings } from "./settings-write";
 import { cliCardLayout } from "./settings-catalog";
@@ -208,7 +208,7 @@ function EditorDialog({
     setSaving(true);
     try {
       const failed = await save(edit);
-      if (failed) return setError(failed);
+      if (failed !== null) return setError(failed);
       afterSave();
       onClose();
     } finally {
@@ -261,7 +261,7 @@ function PathRow({ engine, field, editor }: {
   const placeholder = t(home ? "settings.cliCustomHomeUnset" : "settings.cliCustomPathUnset");
 
   // An auto-detected executable is display-only and never seeds the draft.
-  const path = home ? current : status?.executablePath ?? current;
+  const path = home || isWeb ? current : status?.executablePath ?? current;
   const display = !home && status?.bundled && path
     ? t("settings.cliDesktopPath", { path })
     : path ?? placeholder;
@@ -284,6 +284,7 @@ function PathRow({ engine, field, editor }: {
       </RowShell>
       {open && (
         <PathDialog
+          engine={engine}
           field={field}
           label={label}
           description={description}
@@ -297,7 +298,8 @@ function PathRow({ engine, field, editor }: {
   );
 }
 
-function PathDialog({ field, label, description, placeholder, current, save, onClose }: EditorProps & {
+function PathDialog({ engine, field, label, description, placeholder, current, save, onClose }: EditorProps & {
+  engine: EngineId;
   field: PathField;
   label: string;
   description: string;
@@ -325,11 +327,8 @@ function PathDialog({ field, label, description, placeholder, current, save, onC
       change={path && path !== current ? () => ({ [field]: path }) : null}
       clear={current ? () => ({ [field]: null }) : undefined}
       afterSave={() => {
-        // update_app_settings already starts a scan on codexHome changes.
-        if (field === "codexBin" || home) {
-          notifyCliConfigChanged();
-          if (!isWeb) void refreshCodexPath();
-        }
+        if (!isWeb) void refreshCliPath(engine);
+        notifyCliConfigChanged();
       }}
     >
       <div className="mt-5 flex items-end gap-2">

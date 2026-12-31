@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
 import { listenCliUpdateProgress, type CliUpdateProgress } from "@/lib/events";
 import { ipc, type CliUpdatePlan } from "@/lib/ipc";
-import { launchCliInstallInTerminal } from "./cliInstallTerminal";
+import { launchCliInstallInTerminal, type CliTerminalLaunch } from "./cliInstallTerminal";
 import type { EngineId } from "./providers";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
@@ -15,10 +15,8 @@ import { useCliVersionStatus } from "./useCliVersionStatus";
  * version store's update (which keeps the header pill on 更新中… and
  * re-probes the version afterwards).
  *
- * Official installer scripts (`plan.terminalCommand`) take the other
- * branch: ready → terminal. The line is typed into the built-in terminal and
- * the version store follows that tab to completion, so the dialog may close
- * while the installer keeps running where the user can see it.
+ * Native installers use a dedicated PTY for output. The same backend
+ * invocation verifies both channels even if the dialog is dismissed.
  *
  * The listener only exists while a run is active — idle settings pages
  * pay nothing.
@@ -28,7 +26,7 @@ export type CliUpdateFlowStatus =
   | "idle"
   | "planning"
   | "ready"
-  /** Opening the terminal tab (up to ~7s): the confirm button stays off. */
+  /** Reserving the installer PTY: the confirm button stays off. */
   | "launching"
   | "running"
   | "terminal"
@@ -107,22 +105,14 @@ function useUpdateLogs(
 
 type FlowCallbacks = { onSuccess?: () => void; onError?: (message: string) => void };
 
-async function launchTerminal(
-  command: string,
-  watchTerminal: (terminalId: string) => void,
-): Promise<Partial<CliUpdateFlowState>> {
-  const launch = await launchCliInstallInTerminal(command);
-  // The terminal belongs to the user even if its dialog closed meanwhile.
-  if (!launch.ok) return { status: "error", notice: launch.reason };
-  watchTerminal(launch.terminalId);
-  return { status: "terminal" };
-}
-
 export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): CliUpdateFlow {
-  const { update, watchTerminal } = useCliVersionStatus(engine);
+  const { update, updating, refresh } = useCliVersionStatus(engine);
   const [state, setState] = useState<CliUpdateFlowState>(IDLE);
   const callbacksRef = useRef(callbacks);
+  // The ref invalidates async completions synchronously. Each rendered set
+  // of handlers also owns a generation, even if a retry returns the same plan.
   const generationRef = useRef(0);
+  const [viewGeneration, setViewGeneration] = useState(0);
   const planRef = useRef<CliUpdatePlan | null>(null);
   const active = useRef<{ status: "running" | "launching" } | null>(null);
   useUpdateLogs(state.status === "running", setState);
@@ -131,6 +121,7 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
   });
 
   useLayoutEffect(() => {
+    setViewGeneration(generationRef.current);
     setState(IDLE);
     return () => {
       generationRef.current++;
@@ -140,8 +131,9 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
   }, [engine]);
 
   const begin = useCallback(async () => {
-    if (active.current?.status === "running") return;
+    if (viewGeneration !== generationRef.current || updating || active.current) return;
     const generation = ++generationRef.current;
+    setViewGeneration(generation);
     planRef.current = null;
     setState({ ...IDLE, status: "planning" });
     try {
@@ -152,52 +144,76 @@ export function useCliUpdateFlow(engine: EngineId, callbacks?: FlowCallbacks): C
     } catch (e) {
       if (generation !== generationRef.current) return;
       const message = e instanceof Error ? e.message : String(e);
+      if (message === "CLI_PLAN_CHANGED") refresh();
       setState({ ...IDLE, status: "error", error: message });
       callbacksRef.current?.onError?.(message);
     }
-  }, [engine]);
+  }, [engine, refresh, updating, viewGeneration]);
 
   const confirm = useCallback(async () => {
     const plan = state.plan;
-    if (!plan || plan !== planRef.current || active.current || !plan.canRun) return;
-    if (state.status !== "ready" && state.status !== "error") return;
-    const generation = generationRef.current;
-    const command = plan.terminalCommand;
-    const run = { status: command ? "launching" as const : "running" as const };
+    if (viewGeneration !== generationRef.current || state.status !== "ready" ||
+        !plan?.canRun || plan !== planRef.current || plan.engine !== engine ||
+        (plan.kind !== "npm" && plan.kind !== "native") || updating || active.current) return;
+
+    const run = { status: plan.kind === "native" ? "launching" as const : "running" as const };
     active.current = run;
+    planRef.current = null;
+    const generation = generationRef.current;
+    const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const { kind, action, selectedPath, targetVersion, willStopIdle, command } = plan;
+    const expected = { kind, action, selectedPath, targetVersion, willStopIdle, command };
+    let launch: CliTerminalLaunch | undefined;
+    let submitted = false;
     try {
-      if (command) {
-        setState((cur) => ({ ...cur, status: "launching", error: null, notice: null }));
-        const result = await launchTerminal(command, watchTerminal);
-        if (generation !== generationRef.current) return;
-        setState((cur) => ({ ...cur, ...result }));
-        if (result.status === "error") return;
-      } else {
-        const runId = `${engine}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        setState((cur) => ({ ...cur, status: "running", runId, logs: [], error: null, notice: null }));
-        await update(runId);
-        if (generation !== generationRef.current) return;
-        setState((cur) => ({ ...cur, status: "done" }));
+      if (kind === "native") {
+        setState((cur) => ({ ...cur, status: "launching" }));
+        launch = await launchCliInstallInTerminal();
+        if (generation !== generationRef.current) {
+          if (launch.ok) launch.release();
+          return;
+        }
+        if (!launch.ok) {
+          const notice = launch.reason;
+          setState((cur) => ({ ...cur, status: "error", notice }));
+          refresh();
+          return;
+        }
       }
-      if (generation === generationRef.current) planRef.current = null;
+
+      setState((cur) => ({ ...cur, status: launch ? "terminal" : "running", runId, logs: [] }));
+      submitted = true;
+      await update(runId, expected, launch?.ok ? launch.tab : undefined);
     } catch (e) {
-      if (generation !== generationRef.current) return;
       const message = e instanceof Error ? e.message : String(e);
-      setState((cur) => ({ ...cur, status: "error", error: message }));
+      // Only explicit preflight rejections prove the reservation is unused.
+      // Verification and transport errors can follow an actual installer run.
+      if (launch?.ok && ["CLI_PLAN_CHANGED", "CLI_MANUAL_UPDATE", "CLI_NATIVE_VERSION_UNAVAILABLE",
+        "CLI_PATH_CONFLICT"].includes(message)) {
+        launch.release();
+      }
+      if (generation !== generationRef.current) return;
+      if (!submitted) refresh();
+      setState((cur) => ({
+        ...(message === "CLI_PLAN_CHANGED" ? IDLE : cur), status: "error", error: message,
+      }));
       callbacksRef.current?.onError?.(message);
       return;
     } finally {
       if (active.current === run) active.current = null;
     }
-    if (!command) callbacksRef.current?.onSuccess?.();
-  }, [engine, update, watchTerminal, state.plan, state.status]);
+    if (generation !== generationRef.current) return;
+    setState((cur) => ({ ...cur, status: "done" }));
+    callbacksRef.current?.onSuccess?.();
+  }, [engine, refresh, state.plan, state.status, update, updating, viewGeneration]);
 
   const close = useCallback(() => {
-    if (active.current?.status === "running") return;
-    generationRef.current++;
+    if (viewGeneration !== generationRef.current || active.current?.status === "running") return;
+    setViewGeneration(++generationRef.current);
     planRef.current = null;
+    active.current = null;
     setState(IDLE);
-  }, []);
+  }, [viewGeneration]);
 
   return { state, begin, confirm, close };
 }

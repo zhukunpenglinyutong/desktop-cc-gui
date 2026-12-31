@@ -10,7 +10,7 @@ import type { CliVersionStatus } from "@/lib/ipc";
 import { openExternal } from "@/lib/platform";
 import { cx } from "@/utils/cx";
 import { ENGINE_DOCS_URLS, type EngineId } from "./providers";
-import { CliUpdateDialog } from "./CliUpdateDialog";
+import { CliUpdateDialog, cliUpdateErrorText } from "./CliUpdateDialog";
 import { useCliUpdateFlow } from "./useCliUpdateFlow";
 import { useCliVersionStatus } from "./useCliVersionStatus";
 
@@ -23,8 +23,7 @@ import { useCliVersionStatus } from "./useCliVersionStatus";
  * small-button 32px height.
  *
  * Version data comes from the shared session store (useCliVersionStatus) —
- * probes run on mount and the refresh button only, so opening settings never
- * blocks on `npm view`.
+ * consumers share a probe on mount and after explicit path and version changes.
  */
 export function CliHeaderActions({ engine }: { engine: EngineId }) {
   const { t } = useTranslation();
@@ -33,9 +32,10 @@ export function CliHeaderActions({ engine }: { engine: EngineId }) {
   // Store-driven: the probe also runs on mount, and the button should read as
   // busy whenever one is in flight, whoever started it.
   const refreshFeedback = useRunningFeedback(loading || updating);
+  const errorText = error && cliUpdateErrorText(t, error);
 
   return (
-    <div className="flex min-w-0 shrink-0 items-center gap-2" title={error ?? undefined}>
+    <div className="flex min-w-0 shrink-0 items-center gap-2" title={errorText ?? undefined}>
       <Button
         iconOnly
         size="small"
@@ -68,6 +68,11 @@ export function CliHeaderActions({ engine }: { engine: EngineId }) {
           onBegin={() => void updateFlow.begin()}
         />
       </span>
+      {errorText && updateFlow.state.status === "idle" && (
+        <span role="alert" className="max-w-56 whitespace-pre-line break-words text-caption-1-medium text-text-error-primary">
+          {errorText}
+        </span>
+      )}
       <CliUpdateDialog engine={engine} flow={updateFlow} />
     </div>
   );
@@ -114,7 +119,9 @@ function VersionStatusLabel({
   return (
     <>
       <VersionStatusIcon status={status} />
-      {t("settings.cliVersionLabel", { version: status.localVersion })}
+      {/^\d/.test(status.localVersion)
+        ? t("settings.cliVersionLabel", { version: status.localVersion })
+        : status.localVersion}
     </>
   );
 }
@@ -125,7 +132,7 @@ function VersionStatusIcon({ status }: { status: CliVersionStatus }) {
   if (status.updateAvailable) {
     return <ArrowUp className="size-3.5 text-text-warning-primary" aria-hidden />;
   }
-  if (status.latestVersion) {
+  if (status.localVersion && status.latestVersion && !needsManualGuidance(status)) {
     return (
       <Check
         className="size-3.5 text-state-success-text"
@@ -134,6 +141,18 @@ function VersionStatusIcon({ status }: { status: CliVersionStatus }) {
     );
   }
   return null;
+}
+
+/** An available update without an automatic channel still needs a route to
+ * the plan. A bundled CLI's lifecycle belongs to the desktop app. */
+function needsManualGuidance(status: CliVersionStatus): boolean {
+  const kind = status.updateKind;
+  // Native status still names its channel if the official version lookup
+  // fails. The plan supplies the official manual command for that case.
+  if (kind === "native" && !status.latestVersion && (!status.probeError || status.probeError === "notFound")) {
+    return true;
+  }
+  return kind === "manual" || ((kind === null || kind === "none") && status.updateAvailable);
 }
 
 /** Right pill segment: the install/update CTA naming the target version. */
@@ -148,11 +167,11 @@ function LifecycleButton({
   updating: boolean;
   onBegin: () => void;
 }) {
-  // No lifecycle action when the engine has no install channel (grok), and
-  // no segment while the status is still unknown or nothing needs doing.
-  if (status === null || status.updateKind === null) return null;
-  if (status.probeError && status.probeError !== "notFound") return null;
-  if (status.installed && !status.updateAvailable) return null;
+  if (!status || status.bundled) return null;
+  const manual = needsManualGuidance(status);
+  if (!manual && (!status.updateKind || status.updateKind === "none")) return null;
+  if (!manual && status.probeError && status.probeError !== "notFound") return null;
+  if (!manual && status.installed && !status.updateAvailable) return null;
   return (
     <button
       type="button"
@@ -172,6 +191,9 @@ function LifecycleButton({
 function LifecycleContent({ status, updating }: { status: CliVersionStatus; updating: boolean }) {
   const { t } = useTranslation();
   if (updating) return <>{t("settings.cliUpdating")}</>;
+  if (needsManualGuidance(status)) {
+    return <>{t(status.installed ? "settings.cliUpdateManual" : "settings.cliInstallManual")}</>;
+  }
   return (
     <>
       {status.installed ? (

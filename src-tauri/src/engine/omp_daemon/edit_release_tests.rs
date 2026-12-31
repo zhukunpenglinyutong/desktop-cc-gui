@@ -526,7 +526,51 @@ fn assert_answer(events: &[Value], sid: &str, run: &str, id: &str) {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)]
+async fn update_retires_an_idle_daemon_and_drains_setup_even_with_the_same_spec() {
+    let root = std::env::temp_dir().join(format!("ccgui-omp-update-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let _env = AgentEnvGuard::set(&root.join("agent"));
+    let spec = fixture_spec(write_fake_acp_bin(&root), &root.join("session.jsonl"), &root.join("rpc.log"));
+    let daemon = OmpDaemonState::default();
+    let setup = daemon.ensure_daemon(&spec).await.unwrap();
+    let old = Arc::clone(&setup.client);
+    let startup = daemon.ensure.lock().await;
+    let retire = daemon.retire_after_update();
+    tokio::pin!(retire);
+    tokio::select! {
+        biased;
+        _ = &mut retire => panic!("retirement raced startup"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(startup);
+    retire.await;
+    assert!(old.is_alive() && old.is_draining());
+    assert!(daemon.matching_live_client(&spec).is_none());
+    let next = daemon.ensure_daemon(&spec).await.unwrap();
+    assert_ne!(old.daemon_id, next.client.daemon_id);
+    drop(setup);
+    assert!(!old.is_alive());
+    let idle = Arc::clone(&next.client);
+    drop(next);
+    assert!(idle.is_alive());
+    daemon.retire_after_update().await;
+    assert!(!idle.is_alive());
+    assert!(daemon.live_clients().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn two_clients_answer_one_omp_request_only_once() {
+    answer_one_omp_request(false).await;
+}
+
+#[tokio::test]
+async fn update_preserves_parked_omp_replies_until_the_last_turn_settles() {
+    answer_one_omp_request(true).await;
+}
+
+#[allow(clippy::await_holding_lock)]
+async fn answer_one_omp_request(rotate: bool) {
     let root = std::env::temp_dir().join(format!("ccgui-omp-answer-{}", uuid::Uuid::new_v4()));
     let workspace = root.join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -585,6 +629,11 @@ async fn two_clients_answer_one_omp_request_only_once() {
     })
     .await
     .expect("permission request");
+    let old = daemon.live_clients().pop().unwrap();
+    if rotate {
+        daemon.retire_after_update().await;
+        assert!(old.is_draining() && old.is_alive());
+    }
     let ctx = &input["ompAcpPermission"];
     let frame = permission_answer_frame(ctx, Some(&json!({ "": "Allow" }))).unwrap();
     let (a, b) = tokio::join!(
@@ -596,6 +645,7 @@ async fn two_clients_answer_one_omp_request_only_once() {
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(old.is_alive(), !rotate);
     assert_eq!(
         std::fs::read_to_string(log)
             .unwrap()

@@ -184,7 +184,7 @@ async fn status_snapshot(host_state: &DshHostState, settings: &AppSettings) -> D
     let cfg = HostConfig::from(settings);
     let bin = dsh_bin(settings);
     let (cli, probe) = tokio::join!(
-        crate::cli_lifecycle::probe_local_version(&bin),
+        crate::cli_lifecycle::probe_local_version("dsh", &bin),
         probe_describe(&cfg.origin)
     );
     let running = probe.is_live();

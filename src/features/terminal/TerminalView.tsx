@@ -3,21 +3,20 @@ import type { IDisposable, Terminal } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import { useTranslation } from "react-i18next";
 import { isMacPlatform } from "@/features/shortcuts/shortcuts";
-import { ipc } from "@/lib/ipc";
+import { ipc, type TerminalPurpose } from "@/lib/ipc";
 import { loadXterm, type XtermModules } from "./xterm-loader";
 import { terminalFontFamily, terminalFontSize, terminalTheme } from "./appearance";
 import { FONT_CHANGE_EVENT } from "@/features/settings/font";
 import { TYPOGRAPHY_CHANGE_EVENT } from "@/features/settings/interface-typography";
 import { createPathLinkProvider } from "./links";
 import { attachInputBridge } from "./input-bridge";
-import { createInputQueue } from "./input-queue";
 import { TerminalContextMenu, type TerminalMenuState } from "./TerminalContextMenu";
 import {
-  ensureTerminalOutputListener,
+  getOpenedTerminal,
   hasTerminalSession,
-  markTerminalClosed,
   hasTerminalTab,
-  openTerminalTab,
+  openTerminalSession,
+  sendTerminalInput,
   setTerminalWriter,
   terminalBacklog,
 } from "./sessions";
@@ -186,36 +185,36 @@ function connectTerminal(
   id: string,
   cwd: string,
   layout: ReturnType<typeof terminalLayout>,
+  purpose: TerminalPurpose,
   onError: (message: string | null) => void,
 ): IDisposable {
   let disposed = false;
-  const open = async () => {
-    try {
-      const opened = await openTerminalTab({ id, cwd, cols: term.cols, rows: term.rows });
-      if (!opened || disposed) return;
-      // Font loading may have refitted while PTY spawn was pending.
+  const openSession = async () => {
+    if (!hasTerminalTab(id)) return;
+    const opened = await openTerminalSession({ id, cwd, cols: term.cols, rows: term.rows, purpose });
+    if (!disposed && opened && getOpenedTerminal(id) === opened) {
       layout.schedulePtyResize();
       onError(null);
-    } catch (error) {
-      if (!disposed) onError(String(error));
     }
+    return opened;
   };
-
-  // An input burst belongs to its tab, not the current visibility of the
-  // dock. A removed tab cannot send another chunk or respawn a dead shell.
-  const inputQueue = createInputQueue({
-    write: async (data) => {
-      if (hasTerminalTab(id)) await ipc.terminalWrite(id, data);
-    },
-    reopen: () => {
-      markTerminalClosed(id);
-      return open();
-    },
-    isSessionGone: (error) =>
-      hasTerminalTab(id) && String(error).includes("Terminal session not found"),
+  const initialOpen = openSession();
+  void initialOpen.catch((error: unknown) => {
+    if (!disposed) onError(String(error));
   });
-  const input = attachInputBridge(term, inputQueue.send);
-  void open();
+
+  // Capture the instance synchronously when available. The session owns the
+  // drain, so hiding or remounting xterm never installs another write queue.
+  const input = attachInputBridge(term, async (data) => {
+    if (disposed || (purpose === "installer" && !data.includes("\x03"))) return;
+    try {
+      const opened = getOpenedTerminal(id) ?? await (purpose === "installer" ? initialOpen : openSession());
+      if (opened && getOpenedTerminal(id) === opened) void sendTerminalInput(id, opened.instanceId, data);
+    } catch (e) {
+      if (!disposed) onError(String(e));
+    }
+  });
+
   return {
     dispose() {
       disposed = true;
@@ -249,7 +248,6 @@ function useXterm(setError: (message: string) => void) {
   // so this resolves immediately for every tab after the first.
   useEffect(() => {
     let cancelled = false;
-    ensureTerminalOutputListener();
     void loadXterm()
       .then((modules) => {
         if (!cancelled) setXterm(modules);
@@ -272,7 +270,13 @@ function useXterm(setError: (message: string) => void) {
  * Memoized: the dock re-renders per animation frame during height drags, and
  * an xterm re-render per frame would jank the drag.
  */
-export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string; cwd: string }) {
+export const TerminalView = memo(function TerminalView({
+  id, cwd, purpose = "interactive",
+}: {
+  id: string;
+  cwd: string;
+  purpose?: TerminalPurpose;
+}) {
   const { t } = useTranslation();
   const hostRef = useRef<HTMLDivElement>(null);
   const [error, setError] = useState<string | null>(null);
@@ -302,12 +306,15 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
 
       const backlog = terminalBacklog(id);
       if (backlog) term.write(backlog);
-      setTerminalWriter(id, (data) => term.write(data));
-      resources.push({ dispose: () => setTerminalWriter(id, null) });
       const layout = terminalLayout(term, fit, id);
       resources.push(layout);
+      setTerminalWriter(id, (data) => term.write(data), (message) => {
+        if (message === null) layout.schedulePtyResize();
+        setError(message);
+      });
+      resources.push({ dispose: () => setTerminalWriter(id, null) });
       layout.refit();
-      resources.push(connectTerminal(term, id, cwd, layout, setError));
+      resources.push(connectTerminal(term, id, cwd, layout, purpose, setError));
       resources.push(watchFonts(term, layout.refit));
       resources.push(observeTerminal(host, term, layout.refit));
 
@@ -329,7 +336,7 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
     }
 
     return dispose;
-  }, [xterm, id, cwd]);
+  }, [xterm, id, cwd, purpose]);
 
   return (
     <div
@@ -349,7 +356,11 @@ export const TerminalView = memo(function TerminalView({ id, cwd }: { id: string
       )}
       {error && (
         <div className="absolute inset-x-0 top-0 z-10 border-b border-separator-border bg-background-quaternary-error px-3 py-1.5 text-caption-1-medium text-text-error-primary">
-          {t("terminal.failed", { message: error })}
+          {t("terminal.failed", {
+            message: /^(Error: )?CLI_PATH_CONFLICT$/.test(error)
+              ? t("settings.cliUpdateErrors.CLI_PATH_CONFLICT")
+              : error,
+          })}
         </div>
       )}
     </div>

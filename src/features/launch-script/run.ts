@@ -1,12 +1,12 @@
-import { ipc } from "@/lib/ipc";
 import { readStoredJson, writeStored } from "@/lib/storage";
-import { useTerminalStore } from "@/features/terminal/store";
+import { useTerminalStore, type TerminalTab } from "@/features/terminal/store";
+import type { LaunchScriptEntry } from "./launch-script";
 import {
-  ensureTerminalOutputListener,
-  hasTerminalSession,
-  markTerminalClosed,
+  getOpenedTerminal,
   hasTerminalTab,
-  openTerminalTab,
+  openTerminalSession,
+  restartTerminalSession,
+  submitTerminalScript,
 } from "@/features/terminal/sessions";
 
 /**
@@ -15,28 +15,20 @@ import {
  * the PTY (close + reopen) so a dead shell or a still-running process from
  * the previous run never eats the command.
  */
+const launching = new WeakSet<TerminalTab>();
 
-const tabKeyFor = (workspacePath: string) => `ccgui-next.launchTerminal.${workspacePath}`;
-
-function readLaunchTabId(workspacePath: string): string | null {
-  return readStoredJson(tabKeyFor(workspacePath), (value) =>
-    typeof value === "string" ? value : null,
-  );
-}
-
-/** Reuse the persisted launch tab when it still exists; otherwise create one. */
-function ensureLaunchTab(workspacePath: string): string {
+/** Each shell purpose needs its own tab so a remount opens the right PTY. */
+function ensureLaunchTab(workspacePath: string, purpose: "interactive" | "legacyCmd"): string {
   const store = useTerminalStore.getState();
-  const saved = readLaunchTabId(workspacePath);
+  const key = `ccgui-next.launchTerminal.${purpose}.${workspacePath}`;
+  const saved = readStoredJson(key, (value) => typeof value === "string" ? value : null);
   let id: string;
-  if (saved && (store.tabsByWorkspace[workspacePath] ?? []).some((tab) => tab.id === saved)) {
+  if (saved && store.tabsByWorkspace[workspacePath]?.some((tab) => tab.id === saved && tab.purpose === purpose)) {
     store.selectTab(workspacePath, saved);
     id = saved;
   } else {
-    // newTab marks the created tab active, so it is recoverable right after.
-    store.newTab(workspacePath);
-    id = useTerminalStore.getState().activeByWorkspace[workspacePath];
-    writeStored(tabKeyFor(workspacePath), JSON.stringify(id));
+    id = store.newTab(workspacePath, purpose);
+    writeStored(key, JSON.stringify(id));
   }
   // The dock is the script's output surface; toggle only ever *opens* here.
   if (!useTerminalStore.getState().open) {
@@ -45,21 +37,33 @@ function ensureLaunchTab(workspacePath: string): string {
   return id;
 }
 
-export async function runLaunchScript(workspacePath: string, script: string): Promise<void> {
-  // Buffer output even when no terminal view has mounted yet this session.
-  ensureTerminalOutputListener();
-  const id = ensureLaunchTab(workspacePath);
-  if (hasTerminalSession(id)) {
-    markTerminalClosed(id);
-    await ipc.terminalClose(id).catch(() => {});
+export async function runLaunchScript(workspacePath: string, entry: LaunchScriptEntry): Promise<void> {
+  const purpose = entry.shell === "default" ? "interactive" : "legacyCmd";
+  const id = ensureLaunchTab(workspacePath, purpose);
+  const tabs = () => useTerminalStore.getState().tabsByWorkspace[workspacePath];
+  const tab = tabs()?.find((t) => t.id === id);
+  if (!tab || launching.has(tab)) return;
+  const current = () => hasTerminalTab(id) && tabs()?.includes(tab);
+  if (!current()) return;
+  launching.add(tab);
+  try {
+    // The mounted view refits this placeholder size. Keep the shell purpose
+    // and script syntax unchanged across machines and repeated runs.
+    const args = { id, cwd: workspacePath, cols: 120, rows: 30, purpose } as const;
+    const previous = getOpenedTerminal(id);
+    const opened = await (previous
+      ? restartTerminalSession(args, previous.instanceId)
+      : openTerminalSession(args));
+    if (!current()) return;
+    if (!opened) throw new Error("TERMINAL_SPAWN_FAILED");
+    if (getOpenedTerminal(id) !== opened) return;
+    // xterm sends Enter as CR across desktop PTYs.
+    const terminalInput = entry.script.replace(/\r\n|\r|\n/g, "\r").replace(/\r+$/, "");
+    await submitTerminalScript(id, opened, terminalInput + "\r");
+  } catch (error) {
+    // A removed tab must not reopen the editor on a late close/write error.
+    if (current()) throw error;
+  } finally {
+    launching.delete(tab);
   }
-  // terminal_open is idempotent per id, and TerminalView reopens with the
-  // real cols/rows on mount and refits the PTY, so this placeholder size is
-  // transient when the dock is visible.
-  const opened = await openTerminalTab({ id, cwd: workspacePath, cols: 120, rows: 30 });
-  if (!opened || !hasTerminalTab(id)) return;
-  // xterm sends Enter as CR across desktop PTYs. Normalize saved line endings
-  // so each command is submitted consistently on every supported platform.
-  const terminalInput = script.replace(/\r\n|\r|\n/g, "\r").replace(/\r+$/, "");
-  await ipc.terminalWrite(id, `${terminalInput}\r`);
 }

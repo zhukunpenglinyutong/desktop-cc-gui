@@ -133,14 +133,24 @@ type LaunchEditor = ReturnType<typeof useLaunchEditor>;
 function LaunchButtons({ workspacePath, editor }: { workspacePath: string; editor: LaunchEditor }) {
   const { t } = useTranslation();
   const { entries, openEditor, intent, setError } = editor;
-  const runEntry = (entry: LaunchScriptEntry, index: number) => {
+  const [launching, setLaunching] = useState(false);
+  const runEntry = async (entry: LaunchScriptEntry, index: number) => {
     const request = ++intent.current;
     setError(null);
-    void runLaunchScript(workspacePath, entry.script).catch((error: unknown) => {
+    setLaunching(true);
+    try {
+      await runLaunchScript(workspacePath, entry);
+    } catch (error) {
       // A newer run or a user-opened draft owns the editor by now.
       if (intent.current !== request) return;
-      openEditor(index, t("launchScript.runFailed", { message: String(error) }));
-    });
+      const detail = error instanceof Error ? error.message : String(error);
+      const message = detail === "TERMINAL_SPAWN_FAILED" || detail === "CLI_PATH_CONFLICT"
+        ? t(`settings.cliUpdateErrors.${detail}`)
+        : detail;
+      openEditor(index, t("launchScript.runFailed", { message }));
+    } finally {
+      setLaunching(false);
+    }
   };
 
   const primary = entries[0] ?? null;
@@ -152,6 +162,7 @@ function LaunchButtons({ workspacePath, editor }: { workspacePath: string; edito
         type="button"
         title={primary ? `${primary.label || primaryLabel}: ${primary.script}` : primaryLabel}
         aria-label={primaryLabel}
+        disabled={launching}
         onClick={() => (primary ? runEntry(primary, 0) : openEditor(null))}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -170,6 +181,7 @@ function LaunchButtons({ workspacePath, editor }: { workspacePath: string; edito
           type="button"
           title={entry.script}
           aria-label={entry.label || entry.script}
+          disabled={launching}
           onClick={() => runEntry(entry, index + 1)}
           onContextMenu={(event) => {
             event.preventDefault();
@@ -216,7 +228,7 @@ function LaunchEditorDialog({ editor }: { editor: LaunchEditor }) {
           value={draftScript}
           onChange={setDraftScript}
         />
-        {error && <p className="text-caption-1-medium text-text-error-primary">{error}</p>}
+        {error && <p role="alert" className="text-caption-1-medium text-text-error-primary">{error}</p>}
         <div className="flex justify-end gap-2">
           <Button variant="secondary" size="small" onClick={closeDialog}>
             {t("common.cancel")}

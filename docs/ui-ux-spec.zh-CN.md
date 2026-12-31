@@ -34,7 +34,7 @@
 ## 2. 设计基础
 
 - **Pi / OMP 订阅登出**：设置页仅在 OAuth 状态为已授权时显示登出入口。OMP 的「登出」经确认后在新终端执行对应供应商命令；Pi 的「前往登出」经确认后打开 CLI 的 `/logout` 选择器，不替用户选账号。终端命令发出不等于登出成功；回到已启用引擎的认证页时，以页面本来就会读取的授权快照核对该供应商的全部别名。只在确认都已登出后通知配置订阅方一次。不在定时器、窗口聚焦或离页后读取凭据。实现：`PiFamilyOauthSection.tsx`、`PiFamilyAuthSection.tsx`、`piFamilyLogin.ts`。
-- **CodeBuddy 终端登录只报真实已交付**：设置 → CLI 管理 → CodeBuddy 的「终端登录」要求当前有活动工作区，不回退到侧栏首个工作区；每次只创建一个专用终端页签。启动命令与 `/login` 两次写入都需成功，且后者只在 CLI readiness 输出到达后发送；等待有界，PTY 消失、超时或写入失败都关闭本次新建的页签并在设置页显示失败，不把命令未交付当作成功。账号区不显示登录状态、不探测系统凭据存储（不运行 `cmdkey /list`、`security find-generic-password`、`secret-tool search`；1.2.0 曾因隐藏窗口反复枚举凭据被终端安全软件判为凭据窃取），只给中性说明「登录状态由 CLI 自行管理」与「终端登录」按钮，引擎禁用与否都不触发任何探测（回归：`CodeBuddyAuthSection.test.tsx`、`engine::codebuddy` 的 `never_spawns_credential_store_tools`）。自定义 CLI 路径按原生宿主平台及实际终端 shell 转义，Web 访问端不得按浏览器系统猜测。实现：`codebuddyLogin.ts`、`terminalLogin.ts`、`CodeBuddyAuthSection.tsx`。
+- **CodeBuddy 终端登录**　仅在当前活动工作区新建一个专用页签。启动命令与 `/login` 两次写入都成功后才切到终端。失败时设置页提示检查终端输出与 CLI 路径，保留有输出的页签供排查。账号区只说明「登录状态由 CLI 自行管理」，不展示登录状态。无论引擎是否启用，均不探测系统凭据存储（不运行 `cmdkey /list`、`security find-generic-password`、`secret-tool search`，1.2.0 曾因隐藏窗口反复枚举凭据被安全软件告警）。自定义路径按原生宿主平台及实际终端 shell 转义，Web 端不按浏览器系统猜测。见 `codebuddyLogin.ts`、`terminalLogin.ts`、`CodeBuddyAuthSection.test.tsx` 和 `engine::codebuddy` 的 `never_spawns_credential_store_tools`。
 
 - **主题三档与「跟随系统」**：设置 → 通用 → 外观的主题为 `system` / `light` / `dark`（`AppSettings.theme`，默认 `system`）。设置值原样送到原生层：`system` 不钉窗口主题（Rust `preferred_window_theme` 返回 `None`，tao 继续跟随系统），只有显式浅/深色才钉住。首帧前只按 localStorage 缓存（`boardui:theme`，记录已绘制的浅/深）绘制 `.dark`，不调用 `set_window_theme`——在 Windows 上被钉过的窗口会让 tao 忽略后续系统切换（`update_theme` 在 `preferred_theme` 为 `Some` 时直接返回），WebView2 的 `prefers-color-scheme` 随之冻结，「跟随系统」就会恒为深色且重启也不恢复。运行中系统深浅切换由 `bindSystemThemeSync` 读回设置后重绘；显式浅/深色不受系统切换影响。实现：`theme.ts`、`bootstrap.tsx`、`GeneralSection.tsx`、`src-tauri/src/settings.rs`；回归：`theme.test.ts`、Rust `settings::tests::system_theme_never_pins_the_native_window`。
 
@@ -99,9 +99,14 @@
 - **归档会话的永久删除**　列表更新后，被其他窗口恢复的会话或文件位置已经变更的会话会撤销原删除确认。无关会话的变化不打断用户确认。见 `ArchivedSessionsSection.test.tsx`。
 - **会话标题** 侧栏、搜索、页签、分屏、进行中监控、通知和归档优先显示自定义标题，再用会话标题。已收录的会话没有有效标题时显示「未命名会话」，不截取 ID 代替标题。回归见 `use-chat-sidebar.test.tsx`、`session-search-palette.test.tsx` 和 `history::scanner`。
 
-- **终端收起与关闭**　收起面板或切换页签时保留终端进程和输出，重新显示时回放一次。每个页签最多保留 200,000 个 UTF-16 码元，截断时不拆开代理对。关闭页签或移除工作区后，迟到的输出、排队输入与尚未发送的启动脚本作废。正在启动的终端若随后才打开，立即关闭。单击拖动条不改变高度。只有开始拖动的触点能调整高度或结束本次拖动，拖动中收起面板会取消待执行的调整。连续按相同的键要逐次送达，输入法对同一次输入的回声只送达一次。
+- **终端收起与关闭**　收起面板或切换页签时保留终端进程、输出和该实例排队的输入，包含尚未送达的回车。重新显示时回放一次。每个页签最多保留 200,000 个 UTF-16 码元，截断时不拆开代理对。进程退出时先显示最后一批输出，再处理一次终止事件，忽略后续数据。关闭页签或移除工作区后，迟到的输出、排队输入与尚未发送的启动脚本作废。正在启动的终端若随后才打开，立即关闭。单击拖动条不改变高度。只有开始拖动的触点能调整高度或结束本次拖动，拖动中收起面板会取消待执行的调整。连续按相同的键要逐次送达，输入法对同一次输入的回声只送达一次。
 - **启动脚本编辑与异常**　打开编辑器时重读当前工作区的脚本列表，保存保留其余项，取消不写入。终端启动或写入失败时，在编辑器显示错误。之后若用户已开始编辑或重新运行，旧失败不覆盖新草稿。见 `LaunchScriptActions.tsx` 和同名测试。
-- **启动脚本点击后直接提交到终端**：右上角启动脚本按钮重新打开专用 PTY 并发送保存的脚本；每行换行转换为终端 Enter 使用的 CR，末尾追加一次 CR，不能只把命令留在提示符上等待用户再按回车。实现：`src/features/launch-script/run.ts`；回归：`LaunchScriptActions.test.tsx`。
+- **Windows 终端选择** 优先使用用户显式配置且可以启动的 shell。自动选择时按顺序尝试可信绝对路径下的 PowerShell 7（`pwsh.exe`）、Windows PowerShell 5.1（`powershell.exe`）和系统 `cmd.exe`。无法启动时显示终端设置指引。Web 访问端与桌面端都按具体页签的实际 shell 处理命令，不能根据浏览器系统或启动前的候选路径猜测。
+- **Windows CLI 查找与输入** 后端优先采用有效的显式程序路径，Codex 还会检查配置的 home 和安装目录。新终端优先加入同名程序的配置目录，改名的程序须用绝对路径调用。常规查找按用户 PATH、系统 PATH、已知安装目录、继承的 PATH 排序。已安装的官方原生程序优先于对应的旧脚本入口。cmd 和 Git Bash 遇到 `.ps1` 登录入口时用可信 PowerShell 绝对路径运行。排队输入和登录失败清理都只作用于原 PTY，替换实例后丢弃旧输入。
+- **多引擎路径冲突**　新终端按命令兼顾各引擎选定的程序，避免一个目录中的旧版 CLI 覆盖另一引擎的选择。若目录优先级互相矛盾，停止打开终端，提示到「设置 → CLI 管理」检查路径后重新打开。版本探测、npm 查询和安装与启动使用一致的搜索路径，包括脚本所需的解释器。
+- **Windows 脚本入口**　PowerShell 优先查找 `.ps1`，Git Bash 优先查找无扩展名的脚本。仅当 npm 包清单和脚本实际调用的文件都能证明它们属于同一安装时，允许这些入口与所选 `.cmd` 互换。Git Bash 下登录和复制 npm 命令遇到批处理文件时，使用可信 PowerShell 绝对路径转交命令，保留带空格、单引号的路径和退出码。
+- **终端登录与退出**　Pi 和 CodeBuddy 只识别本次启动后原 PTY 中的程序界面。忽略 shell 原有输出、命令回显和颜色控制序列。识别 Pi 的版本及命令提示或 CodeBuddy 的输入界面及快捷键提示后，才单独提交 `/login`。Pi 的 `/logout` 同样等待就绪，由用户在 CLI 中选择账号。执行策略拒绝、缺少解释器、返回 shell、界面无法确认、等待超过 15 秒、写入失败或实例变化时停止后续输入。设置页提示失败，保留原页签中的诊断信息，不关闭或写入替换实例。OMP 的 `auth-broker` 操作只提交一次，不轮询登出状态。登录和退出使用后端解析的绝对路径，程序和参数分别引用。PowerShell 用 `&` 调用单引号包裹的程序，cmd、POSIX shell 和 fish 各按自身规则转义。拒绝控制字符。见 `terminalLogin.ts`、`piFamilyLogin.ts` 和 `codebuddyLogin.ts`。
+- **启动脚本** 点击运行时重启专用 PTY，在发起关闭前作废旧输入队列。旧写入失败的迟到回执不得触发重发。逐行将换行转为 Enter 使用的 CR，末尾只提交一次 CR。新脚本使用当前终端设置。旧记录保留 `legacyCmd` 用途，Windows 未指定 shell 时优先使用 cmd，编辑或新增其他脚本也保留原记录的用途。重启失败时不向旧进程写入，编辑框保留脚本并显示失败原因。实现见 `src/features/launch-script/run.ts`，回归见 `LaunchScriptActions.test.tsx`。
 
 - **重复点击压缩只触发一次**　同一会话在压缩完成前忽略重复请求，即使按钮还没显示忙碌状态。切到另一会话后仍可单独压缩。切回原会话不会因相同使用量再触发自动压缩。关闭原会话后，不往其他会话发送续接消息。回归见 `ConversationFooter.test.tsx`。
 - **上滑查看历史后发送消息** 输入框发送、队列立即发送或授权卡重发得到成功回执后，发起操作的对话栏回到最新消息，目录同步更新。消息入队时立即跟随，即使队列挤小了可见区域也保持贴底。空输入、本地操作、拒绝、取消和后台自动出队不触发跳转。另一台设备发起的轮次、后台任务自行续答、阈值压缩和隐藏续接也要保留阅读位置。空白会话上滚后首次成功发送仍会跟随。
@@ -131,7 +136,11 @@
 - **使用统计可关闭，且不在页面里运行第三方脚本**：「设置 → 关于 → 使用统计」开关（`AnalyticsSetting.tsx`，仅桌面端显示，默认开启，存 `AppSettings.analyticsEnabled`，只经 `analytics_enabled_get/set` 读写，整对象保存时缺省该字段会保留原值）。每次启动由后端（`baidu_tongji.rs`）向百度统计发一次 hm.gif 访问记录，内容只有版本、系统、界面语言、屏幕尺寸与随机访客 ID，不带页面地址与任何令牌；主窗口与 Web 端都不加载 `hm.js`，CSP 不放行百度域名。保存失败时开关回到原状态并提示 `settings.analyticsSaveFailed`。
 - **电脑操控权限状态**　进入权限页只查询授权状态。用户点击按钮后才打开系统权限面板，离开页面后不再因旧请求返回而重新查询。
 - **电脑操控与外网访问设置只在桌面端可用**：Web 访问端输入 `/ccgui-cua`（带不带内容都一样）在会话错误条显示 `chat.cuaDesktopOnly`，不当普通消息发出；后端 dispatch 也强制关闭电脑操控。Web 端的外网访问面板只显示 `settings.webWanDesktopOnly`：中继启停、无人值守、部署与设备批准都会被后端以 `desktop-only:` 拒绝，远端调 `update_app_settings` 时远程访问与统计相关字段保留桌面端现值；设备撤销仍可在 Web 端操作（只会收紧访问）。Web 端令牌从地址栏读到后移入当前标签页的 sessionStorage 并用 `history.replaceState` 清掉。
-- **CLI 官方安装脚本在可见终端里运行**：npm 渠道仍在对话框内运行并流式显示输出；claude / codex 的官方安装脚本不由应用隐藏执行，确认后在当前工作区的内置终端新开页签输入后端给出的命令（`plan.terminalCommand`，按终端 shell 生成，末尾带 `__CCGUI_CLI_DONE__<退出码>` 标记），对话框显示「在终端中运行」/「已开始，前往终端」，可关闭。版本处显示「更新中…」直到出现完成标记、页签关闭或超过 30 分钟，然后重新检测版本，退出码非 0 显示错误。没有活动工作区时提示先打开工作区，终端打不开时引导复制手动命令。不使用 `-ExecutionPolicy Bypass`，不隐藏窗口。终端在工作区目录里打开，而 cmd 会先在当前目录找程序：Windows 下 cmd / Git Bash / fish 一律用 PowerShell 的绝对路径（`%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`），不写裸名 `powershell`；非 Windows 用 `bash -c 'set -o pipefail; curl … | bash'`，下载失败不会被当成成功，也不改用户 shell 的选项。打开终端期间（`launching`，最长约 7 秒）按钮保持禁用，连点不会开出第二个页签；这期间关闭对话框，结果回来时不会再弹出，安装仍在终端里跟踪到完成。
+- **CLI 更新确认与手动安装** 确认前显示渠道、平台、命令，以及计划中提供的程序路径和目标版本。计划标明 `willStopIdle` 时，明确提示将停止 CC GUI 启动的空闲 OpenCode 服务。Windows 在安装前停止，安装失败时尝试恢复。macOS 和 Linux 在验证成功后才停止旧服务，失败时保留原连接。启动、生成和等待用户回答期间提示稍后重试。重试重新获取计划，路径或计划变化后必须重新确认。只有能确认 npm 包归属和安装位置时才允许按原位置更新。原生 OMP 或安装来源不明且无法原地更新时，保留「手动更新」入口，提示使用原安装渠道。手动安装提示用户按官方文档安装后刷新版本，计划提供手动命令时原样展示。手动方案不提供自动执行按钮。桌面端自带的 Codex 由桌面端更新。
+- **安装目录与服务切换** npm 预览使用按 shell 转义的复制命令。安装目录无效时阻止执行并提示检查 `npm prefix -g`。OMP 更新前说明旧服务会等进行中的对话结束再退出。OpenCode 已验证更新但旧服务退出未确认时，提示重启 CC GUI，不再提供重复安装按钮。未收到安装请求的专用页签在 7 分钟后释放 PTY。
+- **CLI 版本显示与安装来源**　版本探测只接受成功退出的单行结果，去除颜色控制序列。仅在标准输出为空时接受可核对引擎的标准错误版本行。页头只给数字开头的版本补 `v`，保留 CLI 自带的名称和版本前缀。Windows 首次安装前若发现同名启动文件，停止执行并要求重新确认。链接到其他包管理器的依赖不通过 npm 原地覆盖。MiniMax、Qoder（含国内版）、Grok、CodeBuddy、Antigravity 仅检测本地版本。
+- **可见安装终端** npm 的输出在对话框内实时显示。官方安装脚本经确认后在当前工作区的专用终端页签运行，允许前往终端查看输出。没有活动工作区时提示先打开工作区，启动失败时引导检查终端设置或手动安装。Windows 安装程序按可信绝对路径选择 PowerShell 7 或 Windows PowerShell 5.1，不从工作区按裸名查找，不使用 `-ExecutionPolicy Bypass`。仅在需要的安装进程内启用 TLS 1.2，保留既有协议，不改变用户交互终端或系统的 TLS 设置。
+- **安装结果反馈** 打开页签、开始执行和验证成功分别显示。以实际进程结果和重新探测的程序路径、版本判断是否成功，不根据终端中打印的文本判定成功。取消、终端提前退出、超时、执行失败和验证失败要分别提示。安装期间不发起重复探测，每次尝试结束后重新检测路径和版本，刷新结果不能抹掉安装失败原因。OpenCode 恢复也失败时，在原错误下一行保留恢复失败说明。回归见 `CliUpdateDialog.test.tsx`、`CliHeaderActions.test.tsx`。
 - **DSH 只在明确可用时自动启动，从不结束别人的进程**：自动启动需要开关开启、CLI 管理里 dsh 已启用、dsh 已安装，任一不满足就完全不探测端口。端口被其他程序占用（含返回 401）时只提示「端口 X 已被其他程序占用」，不结束任何进程；「停止」只结束 CC GUI 自己启动的 `dsh web`。
 - **DSH 连接输入**　编辑主机或端口时，组字期间的回车留给输入法。普通回车移出焦点，由失焦事件提交一次。
 - **DSH 模型目录**。宿主启动或切换地址后清除旧目录，仅为已启用的 DSH 重查一次。打开设置重查同一宿主或手动刷新失败时保留原列表，手动刷新失败还在按钮旁提示错误。本地分屏共享查询结果，远程目录按工作区隔离。刷新发起后，旧结果不能改写默认模型。首次自动保存等待渠道配置读取成功。渠道中的模型名可以包含斜杠，按完整模型名或完整选择器唯一匹配，有歧义时由用户选择。部分供应商失败时仍可选用能明确归属的模型。空目录或不完整目录不改写已保存的选择，宿主默认值只在目录内置顶。
@@ -139,7 +148,10 @@
 - **禁用引擎时暂停认证和主机探测**　禁用遮罩下不挂载 Pi、OMP、CodeBuddy 的认证区和 DSH 的主机区。Pi、OMP 的认证区只在打开页面或本区写入成功后读取凭据，窗口重新获得焦点时不读取。关闭或切换页面后，旧写入完成不得重新读凭据，旧请求不得覆盖当前引擎的结果。
 - **Pi 和 OMP 供应商编辑**　搜索或折叠隐藏密钥行时清除密钥草稿和明文显示状态。Pi 同一供应商已通过 OAuth 登录时，写入或删除 API Key 会被拒绝。保留订阅和错误原文，用户须先在 Pi 终端通过 `/logout` 登出对应账号。OMP 单独存储这两类凭据。官方配置的「编辑」在首次读取完成后再打开文件，后续刷新不重置正在输入的草稿。模型文件保存后须重新读取成功才允许再编辑。读取失败时保留错误提示，重新进入该页可重试。官方配置同时展示多个文件时，只写入已修改或首次创建的文件，避免误覆盖 CLI 更新的登录状态。见 `PiFamilyAuthSection.test.tsx`。
 - **CLI 配置写入**　路径、配置目录和自定义模型只有在设置读取成功后才可编辑，读取失败在对应行提示。自定义模型保存时以最新设置为准，读取失败不写入。渠道保存失败时在原弹窗保留草稿和错误供重试，重复提交只写入一次。旧弹窗的结果不得关闭新弹窗或把上一次的错误带到新草稿。更换预设、地址或密钥后忽略旧模型请求的结果。缺失的官方 JSON 文件以空对象起草，缺失的 TOML 文件保持空白。
-- **CLI 更新确认**　关闭或重新请求更新计划后，迟到的旧计划不得再次打开弹窗或触发安装。同一计划连续确认只启动一次，进度区只保留当前任务最近 200 行输出。见 `useCliUpdateFlow.test.tsx`。
+- **CLI 路径保存**　桌面端保存或清空引擎的可执行文件路径、Codex 配置目录后，立即撤下旧的检测路径与版本，按新设置重新探测。清空后显示自动检测结果。旧请求不得覆盖新结果，其他引擎的状态不变。取消、保存失败、窗口聚焦和 Web 端保存均不触发桌面探测。见 `CliEngineSettingsCard.test.tsx`。
+- **CLI 更新确认**　关闭、切换引擎或重新请求计划后，旧回调不得打开弹窗或触发安装。同一计划连续确认只启动一次，进度区只保留当前任务最近 200 行输出。确认前若同一安装已达到或超过目标版本，停止执行并刷新路径与版本，提示计划已变化。重试需获取新计划并重新确认。只释放确定未使用的安装终端。见 `useCliUpdateFlow.test.tsx`。
+- **原生安装与预发布版本**　Claude 和 Codex 原生安装独立获取版本。无法验证目标时，即使未找到程序，也提供手动入口。弹窗说明尚未开始安装，显示可选中复制的官方命令，只提供关闭按钮。DSH 等引擎的版本比较按语义化版本规则处理预发布标识，例如 `rc.2` 高于 `rc.1`，低于同版本正式版。
+- **OpenCode 服务与更新**　事件流中断、任务结果未知或中止未确认时继续保护正在进行的请求。无法确认空闲时提示稍后重试，保留服务。托管服务按所选程序路径复用，无法安全切换时提示任务结束后重启 CC GUI，聊天页暂停发送队列中的后续消息。用户自行启动的服务不受影响，错误提示不展示连接信息。
 - **编辑 CLI 官方配置**　仅桌面端已启用的引擎提供此入口。每次打开先列出实际文件路径，经用户确认后再读取。取消不读取文件。只保存改过的草稿，不能用空白模板覆盖期间新建的登录文件。若待写文件已被其他程序更改，提示冲突并保留草稿。
 - **读取本机 CLI 登录凭据前先征得同意**：插件经 `limits.read` 查询订阅限额时，宿主在读取任何凭据（Claude Code 的 macOS 钥匙串条目或 `.credentials.json`、Codex 的 `auth.json`）之前，由后端 `usage_limits::consent::require` 拒绝（`CredentialConsentRequired: ` 前缀），前端 `withCredentialConsent`（`src/lib/credential-consent.ts`）把它变成一次桌面确认框（`CredentialConsentDialogHost`）：逐项列出本机实际路径 / 钥匙串服务名与唯一发送目标（`api.anthropic.com` / `chatgpt.com`），说明插件拿不到凭据、不会修改或刷新；弹出时不聚焦「允许」（`ConfirmDialog` 的 `initialFocus="none"`：它由插件后台查询触发，可能正赶上用户在输入框里打字，误按回车不能等于授权）；并发查询只问一次，拒绝后本次运行不再弹出（插件轮询不能变成弹窗循环），同意写入 `<app home>/cli-credential-consent.json` 后重试原查询。插件详情页 `limits.read` 权限下显示当前状态：「允许」走同一确认框（先看清读取位置再授权），「撤销」立即生效并在本次运行内不再询问。Web 访问端没有同意路由，不弹框、原错误透传（同目录授权）。
 - **插件会话模式**：获得 `ui:conversation-mode` 授权后，在 CLI 选择器旁提供入口，不伪装成 CLI 或权限选项；普通轮次或发送队列未结束时禁止切入。模式替换当前聊天内容区与输入框，保留原普通对话。运行、取消待确认及恢复待核对期间禁止通过宿主「返回普通对话」绕过插件的退出锁。
@@ -557,7 +569,7 @@ Windows 桌面端在「发送系统通知」下提供「通知提示音」开关
 | 文件树刷新 | `src/features/files/FileTreeRow.tsx` | `useRunningFeedback(filesStore.refreshing)` | 入口在工作区根行（合成根节点），随该行悬停出现（同该行「添加到聊天」加号）；刷新可能由别处触发，故走状态驱动 |
 | 插件市场索引 | `src/features/plugins/hub/PluginMarketView.tsx` | `useActionFeedback` | 图标按钮位于筛选工具条（分类 chips + 排序 + 搜索）右侧；`isFailure` 读 `marketplaceStore.error`。一次刷新同时重读索引与 `featured.json`（精选是软依赖：拉不到只清空轮播，不写 `error`） |
 | 插件重新加载 | `src/features/plugins/hub/PluginInstalledRow.tsx` | `useActionFeedback` | 成功后该行转为健康态、按钮消失 |
-| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载时的自动探测同样转圈 → 对号。Codex 手动刷新会重查搜索目录并同步引擎列表，旧探测结果不得覆盖新路径 |
+| CLI 版本信息 | `src/features/settings/CliHeaderActions.tsx`、`CliEngineSettingsCard.tsx` | `useRunningFeedback(loading \|\| updating)` | 挂载、手动刷新、桌面端保存或清空 CLI 路径及 Codex 配置目录、安装尝试结束时共用页头反馈。各引擎手动刷新及安装尝试结束后重查搜索目录并同步引擎列表。旧探测结果不得覆盖新路径 |
 | 刷新用量 | `src/components/application/agent-limits/agent-limits-card.tsx` | `useRunningFeedback(refreshing)` | 带文字标签的卡片按钮，图标区放反馈 |
 | 模型目录 | `src/components/application/ai-chat/engine-model-panel.tsx` | `useActionFeedback` | — |
 | 浏览器刷新 | `src/features/browser/BrowserPane.tsx` | `useActionFeedback` | webview 无加载完成事件，对号 = 指令已下发 |

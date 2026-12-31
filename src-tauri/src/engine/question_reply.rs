@@ -73,6 +73,11 @@ pub(super) async fn answer_question(
             .await?;
         request_id
     } else if let Some(opencode) = input.get("opencode") {
+        // A reply can still be in flight when the SSE stream settles.
+        let _reply = state.opencode_server.try_begin_turn()?;
+        if !entry.questions.lock().map_err(|_| "question state is poisoned")?.contains_key(&request_id) {
+            return Err("question is no longer pending".into());
+        }
         opencode_reply(opencode, &request_id, answers.as_ref()).await?
     } else if let Some(dsh) = input.get("dsh") {
         dsh_reply(dsh, answers.as_ref()).await?;

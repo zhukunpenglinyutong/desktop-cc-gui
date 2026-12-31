@@ -178,6 +178,7 @@ function OpenDock({ workspacePath }: DockProps) {
   const activeId = useTerminalStore((s) => s.activeByWorkspace[workspacePath]);
   const newTab = useTerminalStore((s) => s.newTab);
   const { dragging, onResizeStart } = useHeightDrag(height);
+  const active = tabs?.find((tab) => tab.id === activeId);
   // Tabs live in memory only: if the panel is open for a workspace with no
   // tabs yet (e.g. another workspace was just removed), create the shell.
   useEffect(() => {
@@ -214,7 +215,9 @@ function OpenDock({ workspacePath }: DockProps) {
 
       <TerminalTabs workspacePath={workspacePath} />
 
-      {activeId && <TerminalView key={activeId} id={activeId} cwd={workspacePath} />}
+      {active && (
+        <TerminalView key={active.id} id={active.id} cwd={workspacePath} purpose={active.purpose} />
+      )}
     </section>
   );
 }

@@ -49,6 +49,7 @@ pub(super) fn send_host_stream(
 ) -> Result<SendResult, String> {
     let session_id = launch.req.session_id.clone();
     let pending = PendingHost::register(&run, session_id.as_deref())?;
+    let opencode_lease = run.opencode_lease.take();
     let pid = pending.pid;
     let core = run.core(None);
     let dsh_host = run.state.dsh_host.clone();
@@ -68,6 +69,7 @@ pub(super) fn send_host_stream(
                     launch.req,
                     launch.bin,
                     opencode_server,
+                    opencode_lease.expect("OpenCode turn reserved before launch"),
                     killed,
                     pid,
                 )

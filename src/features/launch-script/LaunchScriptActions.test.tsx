@@ -3,7 +3,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  terminalOpen: vi.fn().mockResolvedValue(undefined),
+  terminalOpen: vi.fn().mockResolvedValue({
+    instanceId: "opened-1", host: { platform: "windows", shellPath: "cmd.exe" },
+  }),
   terminalWrite: vi.fn().mockResolvedValue(undefined),
   terminalClose: vi.fn().mockResolvedValue(undefined),
   terminalResize: vi.fn().mockResolvedValue(undefined),
@@ -13,19 +15,21 @@ vi.mock("@/lib/events", () => ({
   listenTerminalOutput: vi.fn().mockResolvedValue(() => {}),
 }));
 
-import "@/lib/i18n";
+import i18n from "@/lib/i18n";
 import {
   LAUNCH_SCRIPT_ACTION_ID,
   LAUNCH_SCRIPT_PIN_MIGRATION_KEY,
   writePinnedIds,
 } from "@/features/open-app/open-app";
 import { LaunchScriptActions } from "./LaunchScriptActions";
+import { runLaunchScript } from "./run";
 import {
   readLaunchScripts,
   requestLaunchScriptEditor,
   writeLaunchScripts,
 } from "./launch-script";
 import { useTerminalStore } from "@/features/terminal/store";
+import { getOpenedTerminal, sendTerminalInput } from "@/features/terminal/sessions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -127,7 +131,7 @@ describe("LaunchScriptActions", () => {
     expect(theTextarea().value).toBe(entries[0].script);
     expect(document.body.textContent).toContain("write denied");
     await act(async () => buttonByText("取消")!.click());
-    expect(readLaunchScripts(WORKSPACE)).toEqual(entries);
+    expect(readLaunchScripts(WORKSPACE)).toEqual([{ ...entries[0], shell: "legacyCmd" }]);
   });
 
   it("does not reset a newer draft when an older run reports a late failure", async () => {
@@ -154,19 +158,22 @@ describe("LaunchScriptActions", () => {
     expect(theTextarea().value).toBe(entries[0].script);
     await act(async () => typeInto(theTextarea(), "npm start"));
     await act(async () => buttonByText("保存")!.click());
-    expect(readLaunchScripts(WORKSPACE)).toEqual([{ ...entries[0], script: "npm start" }, entries[1]]);
+    expect(readLaunchScripts(WORKSPACE)).toEqual([
+      { ...entries[0], script: "npm start", shell: "legacyCmd" },
+      { ...entries[1], shell: "legacyCmd" },
+    ]);
     expect(mocks.terminalOpen).not.toHaveBeenCalled();
   });
 
   it("does not send a startup command when its tab closed during terminal open", async () => {
-    const pending = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<{ instanceId: string; host: null }>();
     mocks.terminalOpen.mockReturnValueOnce(pending.promise);
     writeLaunchScripts(WORKSPACE, [{ id: "fixture", label: "", script: "fixture" }]);
     await render();
     await act(async () => buttonByLabel("运行启动脚本")!.click());
     const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
     act(() => useTerminalStore.getState().closeTab(WORKSPACE, id));
-    await act(async () => pending.resolve());
+    await act(async () => pending.resolve({ instanceId: "late", host: null }));
     expect(mocks.terminalWrite).not.toHaveBeenCalled();
     expect(mocks.terminalClose).toHaveBeenLastCalledWith(id);
   });
@@ -182,7 +189,8 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(1);
     const openArgs = mocks.terminalOpen.mock.calls[0][0];
     expect(openArgs.cwd).toBe(WORKSPACE);
-    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r");
+    expect(openArgs.purpose).toBe("legacyCmd");
+    expect(mocks.terminalWrite).toHaveBeenCalledWith(openArgs.id, "npm run dev\r", "opened-1");
     // Dock opened with the launch tab active.
     const state = useTerminalStore.getState();
     expect(state.open).toBe(true);
@@ -195,7 +203,125 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalClose).toHaveBeenCalledWith(openArgs.id);
     expect(mocks.terminalOpen).toHaveBeenCalledTimes(2);
     expect(mocks.terminalOpen.mock.calls[1][0].id).toBe(openArgs.id);
+    expect(mocks.terminalOpen.mock.calls[1][0].purpose).toBe("legacyCmd");
     expect(useTerminalStore.getState().tabsByWorkspace[WORKSPACE]).toHaveLength(1);
+  });
+
+  it("retains cmd semantics for old scripts when saving a new default-shell entry", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    await render();
+    await act(async () => rightClick(buttonByLabel("运行启动脚本")!));
+    await act(async () => buttonByText("新建")!.click());
+    await act(async () => {
+      typeInto(document.querySelectorAll("input")[1], "New");
+      typeInto(document.querySelectorAll("textarea")[1], "echo $PWD");
+    });
+    await act(async () => buttonByText("创建")!.click());
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(mocks.terminalOpen.mock.calls[0][0].purpose).toBe("legacyCmd");
+    expect(mocks.terminalWrite.mock.calls[0][1]).toBe("echo %CD%\r");
+    await act(async () => buttonByLabel("New")!.click());
+    expect(mocks.terminalOpen.mock.calls[1][0].purpose).toBe("interactive");
+    expect(useTerminalStore.getState().tabsByWorkspace[WORKSPACE].map((tab) => tab.purpose))
+      .toEqual(["legacyCmd", "interactive"]);
+    expect(mocks.terminalWrite.mock.calls[1][1]).toBe("echo $PWD\r");
+  });
+
+  it("keeps the localized spawn failure visible when opening the editor", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    mocks.terminalOpen.mockRejectedValueOnce(new Error("TERMINAL_SPAWN_FAILED"));
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(theTextarea().value).toBe("echo %CD%");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      "无法启动可用的终端，请检查终端设置。",
+    );
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
+  it("translates a CLI path conflict in the launch editor", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    mocks.terminalOpen.mockRejectedValueOnce("CLI_PATH_CONFLICT");
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+      i18n.t("settings.cliUpdateErrors.CLI_PATH_CONFLICT"),
+    );
+    expect(mocks.terminalWrite).not.toHaveBeenCalled();
+  });
+
+  it("does not write into a stale PTY when restart fails", async () => {
+    writeLaunchScripts(WORKSPACE, [{ id: "old", label: "", script: "echo %CD%" }]);
+    await render();
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    mocks.terminalClose.mockRejectedValueOnce(new Error("close failed"));
+    await act(async () => buttonByLabel("运行启动脚本")!.click());
+    expect(mocks.terminalOpen).toHaveBeenCalledTimes(1);
+    expect(mocks.terminalWrite).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("close failed");
+  });
+
+  it("discards the blocked queue even when close fails and allows a clean explicit retry", async () => {
+    const entry = { id: "launch", label: "", script: "echo %CD%" };
+    await runLaunchScript(WORKSPACE, entry);
+    const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
+    const first = Promise.withResolvers<void>();
+    mocks.terminalWrite.mockClear().mockReturnValueOnce(first.promise);
+    const drain = sendTerminalInput(id, "opened-1", "first");
+    void sendTerminalInput(id, "opened-1", "queued");
+    mocks.terminalClose.mockRejectedValueOnce(new Error("close failed"));
+    await expect(runLaunchScript(WORKSPACE, entry)).rejects.toThrow("close failed");
+    first.reject(new Error("Terminal session not found"));
+    await drain;
+    expect(mocks.terminalWrite.mock.calls).toEqual([[id, "first", "opened-1"]]);
+    expect(mocks.terminalOpen).toHaveBeenCalledOnce();
+    mocks.terminalOpen.mockResolvedValueOnce({ instanceId: "B", host: null });
+    await runLaunchScript(WORKSPACE, entry);
+    expect(mocks.terminalClose).toHaveBeenCalledTimes(2);
+    expect(mocks.terminalWrite.mock.calls).toEqual([
+      [id, "first", "opened-1"], [id, "echo %CD%\r", "B"],
+    ]);
+  });
+
+  it.each(["tab", "workspace"])("never reopens after %s removal during restart", async (removal) => {
+    const entry = { id: "launch", label: "", script: "launch" };
+    await runLaunchScript(WORKSPACE, entry);
+    const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
+    const closing = Promise.withResolvers<void>();
+    mocks.terminalClose.mockReturnValueOnce(closing.promise);
+    const run = runLaunchScript(WORKSPACE, entry);
+    if (removal === "tab") {
+      useTerminalStore.getState().closeTab(WORKSPACE, id);
+      closing.resolve();
+    } else {
+      useTerminalStore.getState().removeWorkspace(WORKSPACE);
+      closing.reject(new Error("late close failure"));
+    }
+    await run;
+    expect(mocks.terminalOpen).toHaveBeenCalledOnce();
+    expect(mocks.terminalWrite).toHaveBeenCalledOnce();
+    expect(getOpenedTerminal(id)).toBeUndefined();
+  });
+
+  it("submits only one script across simultaneous restarts and preserves legacy CR handling", async () => {
+    const entry = { id: "launch", label: "", script: "launch" };
+    await runLaunchScript(WORKSPACE, entry);
+    const id = useTerminalStore.getState().activeByWorkspace[WORKSPACE];
+    const closing = Promise.withResolvers<void>();
+    mocks.terminalClose.mockReturnValueOnce(closing.promise);
+    mocks.terminalOpen.mockResolvedValueOnce({ instanceId: "B", host: null });
+    mocks.terminalWrite.mockClear();
+    const first = runLaunchScript(WORKSPACE, { ...entry, script: "one\rtwo\r\nthree\nfour\r\n\r" });
+    const second = runLaunchScript(WORKSPACE, { ...entry, script: "duplicate" });
+    closing.resolve();
+    await Promise.all([first, second]);
+    expect(mocks.terminalClose).toHaveBeenCalledExactlyOnceWith(id);
+    expect(mocks.terminalOpen).toHaveBeenCalledTimes(2);
+    expect(mocks.terminalOpen).toHaveBeenLastCalledWith(expect.objectContaining({ id, purpose: "legacyCmd" }));
+    expect(mocks.terminalWrite).toHaveBeenCalledExactlyOnceWith(id, "one\rtwo\rthree\rfour\r", "B");
   });
 
   it("submits every line of a multiline script to the terminal", async () => {
@@ -212,6 +338,7 @@ describe("LaunchScriptActions", () => {
     expect(mocks.terminalWrite).toHaveBeenCalledWith(
       openArgs.id,
       "echo first\recho second\r",
+      "opened-1",
     );
   });
 

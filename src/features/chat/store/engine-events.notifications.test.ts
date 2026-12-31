@@ -201,6 +201,21 @@ describe("engine-events notifications", () => {
     expect(deps.drainQueue).not.toHaveBeenCalled();
   });
 
+  it.each(["OPENCODE_RESTART_REQUIRED", "OPENCODE_RESTART_REQUIRED: legacy detail"])(
+    "localizes %s and keeps queued messages until OpenCode can switch installations", (data) => {
+      const { state, deps } = createDeps();
+      state.bySession[KEY].queue = [{ id: "next", text: "later", images: [], queuedAt: 1 }];
+      handleEngineEvents([{
+        runId: "r-1", sessionId: "s-1", engine: "opencode", seq: 2, kind: "error", data,
+      }], deps);
+      const message = i18n.t("settings.cliUpdateErrors.OPENCODE_RESTART_REQUIRED");
+      expect(state.bySession[KEY]).toMatchObject({ streaming: false, error: message });
+      expect(notifications.notifyTurnError).toHaveBeenCalledWith(KEY, message);
+      expect(state.bySession[KEY].queue.map(item => item.id)).toEqual(["next"]);
+      expect(deps.drainQueue).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["CCGUI_CODEX_PROVIDER_CHECK_FAILED", false, "Codex"],
     ["CCGUI_CODEX_PROVIDER_MISSING:custom", false, "custom"],

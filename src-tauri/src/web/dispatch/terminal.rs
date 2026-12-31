@@ -24,9 +24,18 @@ struct GetProgramIconArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct HostArgs {
+    id: Option<String>,
+    auth_engine: Option<String>,
+    instance_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct TerminalOpenArgs {
     id: String,
     cwd: String,
+    purpose: Option<crate::terminal::TerminalPurpose>,
     cols: u16,
     rows: u16,
 }
@@ -36,6 +45,7 @@ struct TerminalOpenArgs {
 struct TerminalWriteArgs {
     id: String,
     data: String,
+    instance_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,11 +69,12 @@ routes! {
     reveal_in_file_manager(a: PathArgs) =>
         ser(crate::open_app::reveal_in_file_manager(a.path).await),
     // terminal
-    terminal_host_info => ser(Ok(crate::terminal::terminal_host_info())),
+    terminal_host_info(a: HostArgs) =>
+        ser(crate::terminal::terminal_host_info(a.id, a.auth_engine, a.instance_id, app.state()).await),
     terminal_open(a: TerminalOpenArgs) =>
-        ser(crate::terminal::terminal_open(a.id, a.cwd, a.cols, a.rows, app.state()).await),
+        ser(crate::terminal::terminal_open(a.id, a.cwd, a.cols, a.rows, a.purpose, app.state()).await),
     terminal_write(a: TerminalWriteArgs) =>
-        ser(crate::terminal::terminal_write(a.id, a.data, app.state()).await),
+        ser(crate::terminal::terminal_write(a.id, a.data, a.instance_id, app.state()).await),
     terminal_resize(a: TerminalResizeArgs) =>
         ser(crate::terminal::terminal_resize(a.id, a.cols, a.rows, app.state()).await),
     terminal_close(a: IdArgs) => ser(crate::terminal::terminal_close(a.id, app.state()).await),

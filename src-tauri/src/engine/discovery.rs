@@ -73,7 +73,7 @@ fn fallback_home() -> PathBuf {
     }
     dirs::home_dir().unwrap_or_default()
 }
-fn codex_bin_from_home(settings: &crate::settings::AppSettings) -> Option<String> {
+pub(super) fn codex_bin_from_home(settings: &crate::settings::AppSettings) -> Option<String> {
     let home = settings.codex_home.as_deref()?.trim();
     if home.is_empty() {
         return None;

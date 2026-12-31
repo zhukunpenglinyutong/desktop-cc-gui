@@ -3,7 +3,7 @@ import { afterSettingsWrite } from "./configuration-commands";
 import { invoke } from "../transport";
 import type {
   AppMetrics, RelayInfo, RelayDeployResult, WebDevice, LanIpEntry, WebAccessInfo, McpServerPluginTool,
-  McpServerInfo, DshHostStatus, CliVersionStatus, CliUpdatePlan,
+  McpServerInfo, DshHostStatus, CliVersionStatus, CliUpdatePlan, ExpectedUpdate, InstallTab, UpdateResult,
 } from "./services";
 
 export const metricsCommands = {
@@ -70,6 +70,6 @@ export const servicesCommands = {
     invoke<CliVersionStatus>("cli_version_status", { engine, refreshPaths }),
   cliUpdatePlan: (engine: string) =>
     invoke<CliUpdatePlan>("cli_update_plan", { engine }),
-  cliUpdate: (engine: string, runId: string) =>
-    invoke<{ ok: boolean; version: string | null }>("cli_update", { engine, runId }),
+  cliUpdate: (engine: string, runId: string, expected: ExpectedUpdate, terminal?: InstallTab) =>
+    invoke<UpdateResult>("cli_update", { engine, runId, expected, terminal: terminal ?? null }),
 };

@@ -128,7 +128,10 @@ export function listenPluginInstallProgress(
 }
 export interface TerminalOutputPayload {
   id: string;
+  instanceId: string;
   data: string;
+  /** Final chunk, ordered after every output chunk of this PTY. */
+  terminated: boolean;
 }
 
 /** Batched PTY output: arrays of chunks flushed at 32ms / 64KB by the sink. */

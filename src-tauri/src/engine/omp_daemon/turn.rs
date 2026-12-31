@@ -22,7 +22,7 @@ pub(crate) async fn run_daemon_turn(
         killed: &killed,
         state: TurnState::new(req.session_id.clone()),
         view: TurnView::default(),
-        client: None,
+        lease: None,
         open_requests: Vec::new(),
         session_ready: false,
     };
@@ -36,7 +36,7 @@ struct DaemonTurn<'a> {
     killed: &'a AtomicBool,
     state: TurnState,
     view: TurnView,
-    client: Option<Arc<OmpDaemonClient>>,
+    lease: Option<DaemonLease>,
     // Parked question cards still open in OMP: request id + the reply that
     // releases OMP if the turn ends before the user answers.
     open_requests: Vec<(String, Value)>,
@@ -51,10 +51,10 @@ impl DaemonTurn<'_> {
         spec: &OmpDaemonSpec,
         daemon_state: &Arc<OmpDaemonState>,
     ) -> Result<(), String> {
-        let Some(client) = start_daemon(spec, daemon_state, self.killed).await? else {
+        let Some(lease) = start_daemon(spec, daemon_state, self.killed).await? else {
             return Ok(());
         };
-        self.client = Some(Arc::clone(&client));
+        let client = Arc::clone(&self.lease.insert(lease).client);
         if self.killed.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -94,12 +94,12 @@ impl DaemonTurn<'_> {
                 // leaf). Hard-kill the daemon when idle so it exits without writing
                 // the file, then spawn a fresh daemon to resume from disk.
                 let client = if client.is_session_externally_modified(existing) {
+                    self.lease.take();
                     daemon_state
                         .kill_idle_daemon_for_external_edit(&client)
                         .await?;
                     let fresh = daemon_state.ensure_daemon(spec).await?;
-                    self.client = Some(Arc::clone(&fresh));
-                    fresh
+                    Arc::clone(&self.lease.insert(fresh).client)
                 } else {
                     client
                 };
@@ -198,7 +198,6 @@ impl DaemonTurn<'_> {
         let blocks = prompt_blocks(prompt_text, &req.images, &req.workspace)?;
 
         let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-        client.active_turn_count.fetch_add(1, Ordering::SeqCst);
         lock_unpoisoned(&client.active_turns).insert(session_id.clone(), event_tx);
         let _turn_guard = ActiveTurnGuard {
             client: Arc::clone(&client),
@@ -387,7 +386,7 @@ impl DaemonTurn<'_> {
             killed,
             mut state,
             view,
-            client: daemon_client,
+            lease,
             open_requests,
             session_ready,
         } = self;
@@ -395,7 +394,8 @@ impl DaemonTurn<'_> {
         // long-lived OMP session never stays blocked after Stop or error.
 
         let still_pending_ids = settle_pending_cards(core, &mut state, virtual_pid);
-        if let Some(client) = &daemon_client {
+        let daemon_client = lease.as_ref().map(|lease| &lease.client);
+        if let Some(client) = daemon_client {
             for (req_id, release) in open_requests {
                 if still_pending_ids.contains(&req_id) {
                     let _ = client.write_frame(&release).await;
@@ -413,7 +413,7 @@ impl DaemonTurn<'_> {
 
         if let Err(error) = result {
             if !killed.load(Ordering::SeqCst) {
-                let message = match &daemon_client {
+                let message = match daemon_client {
                     Some(client) => terminal_message(error, &client.stderr_buf),
                     None => error,
                 };
@@ -439,7 +439,7 @@ async fn start_daemon(
     spec: &OmpDaemonSpec,
     daemon_state: &Arc<OmpDaemonState>,
     killed: &AtomicBool,
-) -> Result<Option<Arc<OmpDaemonClient>>, String> {
+) -> Result<Option<DaemonLease>, String> {
     if killed.load(Ordering::SeqCst) {
         return Ok(None);
     }
