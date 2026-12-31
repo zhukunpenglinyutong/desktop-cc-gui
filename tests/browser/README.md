@@ -426,12 +426,13 @@ end in a fixed "new" row that jumps to Settings. Generated avatars animate in
 the 16px rows (the popover mounts above the viewport in this fixture, so pin
 it into view before sampling a canvas twice). No app, no backend.
 
-Open `/tests/browser/delete-confirm-popover.html` to check the session-delete
-confirmation: right-clicking the thread row and picking 删除 must open a
-pointer-anchored popover (not the centered modal) next to the click point
-with 确认 focused; Escape and outside press cancel without deleting, 确认
-fires the store's deleteSession once. Real AiChatSidebar, ThreadContextMenu
-and ChatPageDialogs; only deleteSession is stubbed. No app, no backend.
+Open `/tests/browser/delete-confirm-popover.html` at desktop and narrow widths.
+Right-clicking a different session and choosing 删除会话 highlights that row
+without switching sessions. The popover names the target and appears beside
+the row or above or below it on narrow screens. Escape, outside presses and
+sidebar scrolling cancel. The focused 删除 button calls deleteSession once for the target.
+The fixture uses the real sidebar, useChatSidebar, menu and dialogs with
+a stubbed deleteSession. No app or backend is needed.
 
 Open `/tests/browser/side-panel-overlay.html` to check the right-hand file
 panel on a narrow remote viewport, where it used to spill past the screen and

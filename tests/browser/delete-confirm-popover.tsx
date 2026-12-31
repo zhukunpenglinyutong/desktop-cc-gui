@@ -1,12 +1,5 @@
-// Open /tests/browser/delete-confirm-popover.html with the Vite dev server
-// running. Verifies the session-delete confirmation is a pointer-anchored
-// popover instead of the centered modal: right-click the thread row, pick
-// 删除 in the real context menu, and the [role="alertdialog"] panel must
-// open next to the click point (not screen center) with 确认 focused;
-// Escape and outside press cancel without deleting, 确认 calls the store's
-// deleteSession. Uses the real AiChatSidebar, ThreadContextMenu,
-// ChatPageDialogs and pointer-anchor; only the store's deleteSession is
-// stubbed (it would invoke Tauri IPC). No app, no backend.
+// 在 Vite 下打开 /tests/browser/delete-confirm-popover.html。走真实的侧栏、
+// 右键菜单和确认框，仅替换会执行删除的 store 动作。
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
@@ -27,73 +20,80 @@ const session = {
   filePath: "/ws/a/abc-123.jsonl",
   fileSize: 1,
   fileMtimeMs: 1,
-  title: "整理发布脚本",
+  title: "旧标题",
   preview: "",
   createdAt: null,
   updatedAt: Date.now(),
   messageCount: 1,
   pinned: false,
-  customTitle: null,
+  customTitle: "整理发布脚本",
 };
 
 const deleted: string[] = [];
 
-/** Realistic press: pointerdown (records the anchor) then click. */
-function press(el: Element, x?: number, y?: number) {
+function press(el: HTMLElement) {
   const rect = el.getBoundingClientRect();
-  const cx = x ?? rect.left + rect.width / 2;
-  const cy = y ?? rect.top + rect.height / 2;
-  el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: cx, clientY: cy }));
-  el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: cx, clientY: cy }));
-  (el as HTMLElement).click();
+  const coords = { bubbles: true, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2 };
+  el.dispatchEvent(new PointerEvent("pointerdown", coords));
+  el.dispatchEvent(new PointerEvent("pointerup", coords));
+  el.click();
+}
+
+async function openDelete(button: HTMLElement, deleteLabel: string) {
+  const rect = button.getBoundingClientRect();
+  const coords = { bubbles: true, button: 2, clientX: rect.left + 60, clientY: rect.top + rect.height / 2 };
+  button.dispatchEvent(new PointerEvent("pointerdown", coords));
+  button.dispatchEvent(new MouseEvent("contextmenu", coords));
+  await sleep(100);
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((el) => el.textContent === deleteLabel) ?? fail("delete menu item missing");
+  press(item);
+  await sleep(100);
+  return document.querySelector<HTMLElement>('[role="alertdialog"]') ?? fail("confirm popover missing");
+}
+
+function checkPosition(row: DOMRect, panel: DOMRect) {
+  const { innerWidth, innerHeight } = window;
+  if (panel.left < 0 || panel.top < 0 || panel.right > innerWidth || panel.bottom > innerHeight) {
+    fail("popover outside viewport");
+  }
+  if (row.right + panel.width + 16 <= innerWidth) {
+    if (panel.left < row.right || panel.left - row.right > 12 || panel.top > row.top + 1 || panel.bottom < row.bottom) {
+      fail(`popover detached from row: row=${JSON.stringify(row)} panel=${JSON.stringify(panel)}`);
+    }
+  } else if (Math.min(Math.abs(panel.top - row.bottom), Math.abs(row.top - panel.bottom)) > 12) {
+    fail("narrow viewport: popover must sit below or above the row");
+  }
 }
 
 async function main() {
   const { default: i18n } = await import("../../src/lib/i18n");
-  const { AiChatSidebar } = await import(
-    "../../src/components/application/ai-chat/ai-chat-sidebar"
-  );
-  const { ChatPageDialogs } = await import(
-    "../../src/features/chat/ChatPageDialogs"
-  );
-  const { recentPointerAnchor } = await import("../../src/lib/pointer-anchor");
+  const { AiChatSidebar } = await import("../../src/components/application/ai-chat/ai-chat-sidebar");
+  const { ChatPageDialogs } = await import("../../src/features/chat/ChatPageDialogs");
+  const { useChatSidebar } = await import("../../src/features/chat/use-chat-sidebar");
   const { useChatStore } = await import("../../src/features/chat/store");
-
-  // Stub the destructive store action; every other store field stays default.
+  const active = { ...session, sessionId: "other", customTitle: "正在查看的会话", filePath: "/ws/a/other.jsonl" };
+  const sessionById = new Map([session, active].map((s) => [`${s.engine}/${s.sessionId}`, s]));
   useChatStore.setState({
-    deleteSession: async (engine: string, sessionId: string) => {
+    sessions: [session, active],
+    workspaces: [{ id: "a", path: "/ws/a", name: "a", sortOrder: 0, lastOpenedAt: null, groupId: null }],
+    deleteSession: async (engine, sessionId) => {
       deleted.push(`${engine}/${sessionId}`);
     },
   });
 
-  const t = (key: string) => i18n.t(key) as string;
-
   function Fixture() {
     const [dialog, setDialog] = useState<ChatPageDialog | null>(null);
+    const sidebar = useChatSidebar({
+      sessionById, setDialog, collapseSidebarOnMobile: () => {}, composerInputRef: { current: null },
+    });
     return (
       <>
         <AiChatSidebar
-          repos={[
-            {
-              id: "a",
-              label: "a",
-              defaultOpen: true,
-              threads: [
-                {
-                  id: "claude/abc-123",
-                  label: "整理发布脚本",
-                  engine: "claude",
-                  time: "1分钟",
-                },
-              ],
-            },
-          ]}
-          onThreadAction={(id, action) => {
-            // Same wiring as use-chat-sidebar.handleThreadAction.
-            if (id === "claude/abc-123" && action === "delete") {
-              setDialog({ kind: "delete", session, anchor: recentPointerAnchor() ?? undefined });
-            }
-          }}
+          repos={sidebar.repos}
+          activeThreadId="claude/other"
+          onThreadAction={sidebar.handleThreadAction}
+          onCopyThreadId={sidebar.handleCopyThreadId}
         />
         <ChatPageDialogs dialog={dialog} onClose={() => setDialog(null)} />
       </>
@@ -101,107 +101,54 @@ async function main() {
   }
 
   createRoot(document.getElementById("fixture")!).render(<Fixture />);
-  await sleep(300);
-
-  const threadRow = [...document.querySelectorAll<HTMLElement>("button")]
-    .find((el) => el.textContent?.includes("整理发布脚本")) ?? fail("thread row missing");
-  const rowRect = threadRow.getBoundingClientRect();
-
-  // Right-click the row → the real thread context menu opens at the pointer.
-  const menuX = rowRect.left + 60;
-  const menuY = rowRect.top + rowRect.height / 2;
-  threadRow.dispatchEvent(
-    new PointerEvent("pointerdown", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
-  threadRow.dispatchEvent(
-    new MouseEvent("contextmenu", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
-  await sleep(100);
-
-  const menu = document.querySelector('[role="menu"]') ?? fail("context menu missing");
-  const deleteItem = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) =>
-    el.textContent?.includes(t("chat.deleteSession")),
-  ) ?? fail("delete menu item missing");
-  // Captured before the press: clicking unmounts the menu, which zeroes the
-  // item's rect.
-  const itemRect = deleteItem.getBoundingClientRect();
-  press(deleteItem);
-  await sleep(100);
-
-  // The popover (not the modal) must surface near the delete click.
-  const popover = document.querySelector('[role="alertdialog"]') ?? fail("confirm popover missing");
-  if (document.querySelector('[role="dialog"]')) fail("centered modal rendered instead of popover");
+  await sleep(350);
+  const button = [...document.querySelectorAll("button")]
+    .find((el) => el.textContent?.includes(session.customTitle)) ?? fail("thread row missing");
+  const row = button.parentElement!;
+  const originalFill = getComputedStyle(button).backgroundColor;
+  const open = () => openDelete(button, i18n.t("chat.deleteSession"));
+  const popover = await open();
+  const rowRect = row.getBoundingClientRect();
   const popRect = popover.getBoundingClientRect();
-  if (Math.abs(popRect.left - itemRect.left) > 160 || Math.abs(popRect.top - itemRect.top) > 160)
-    fail(
-      `popover not anchored to click: popover=(${popRect.left},${popRect.top}) click=(${itemRect.left},${itemRect.top})`,
-    );
-  const centerDx = Math.abs(popRect.left + popRect.width / 2 - window.innerWidth / 2);
-  const centerDy = Math.abs(popRect.top + popRect.height / 2 - window.innerHeight / 2);
-  if (centerDx < 60 && centerDy < 60) fail("popover sits at screen center — modal placement");
-  if (!popover.textContent?.includes(t("chat.confirmDeleteSession"))) fail("message missing");
+  checkPosition(rowRect, popRect);
+  if (!popover.textContent?.includes(session.customTitle) || popover.textContent.includes(active.customTitle)) {
+    fail("confirmation must name the right-clicked session");
+  }
+  if (!popover.textContent?.includes("子代理")) fail("Claude deletion warning missing");
+  const description = document.getElementById(popover.getAttribute("aria-describedby") ?? "");
+  if (!description?.textContent?.includes("子代理")) fail("missing accessible deletion warning");
+  if (getComputedStyle(button).backgroundColor === originalFill) fail("target row not highlighted");
+  if (document.querySelector('[aria-current="page"]')?.textContent !== active.customTitle) fail("active row changed");
+  const confirm = [...popover.querySelectorAll("button")].find((b) => b.textContent === i18n.t("common.delete"));
+  if (!confirm || document.activeElement !== confirm) fail("delete button not focused");
 
-  const confirm = [...popover.querySelectorAll("button")].find((b) =>
-    b.textContent?.includes(t("common.confirm")),
-  ) ?? fail("confirm button missing");
-  if (document.activeElement !== confirm) fail("confirm button not focused");
-
-  // Escape cancels without deleting.
   window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-  await sleep(100);
-  if (document.querySelector('[role="alertdialog"]')) fail("Escape did not close the popover");
-  if (deleted.length !== 0) fail("Escape cancelled yet deleteSession fired");
+  await sleep(200);
+  if (document.querySelector('[role="alertdialog"]') || deleted.length) fail("Escape did not cancel");
+  if (getComputedStyle(button).backgroundColor !== originalFill) fail("highlight remained after cancellation");
 
-  // Re-open, then an outside press cancels.
-  threadRow.dispatchEvent(
-    new PointerEvent("pointerdown", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
-  threadRow.dispatchEvent(
-    new MouseEvent("contextmenu", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
-  await sleep(100);
-  const deleteItem2 = [...(document.querySelector('[role="menu"]')?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])]
-    .find((el) => el.textContent?.includes(t("chat.deleteSession"))) ?? fail("delete item missing (2nd)");
-  press(deleteItem2);
-  await sleep(100);
+  await open();
   document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: 5, clientY: 5 }));
   await sleep(100);
-  if (document.querySelector('[role="alertdialog"]')) fail("outside press did not close the popover");
-  if (deleted.length !== 0) fail("outside press cancelled yet deleteSession fired");
+  if (document.querySelector('[role="alertdialog"]') || deleted.length) fail("outside press did not cancel");
 
-  // Re-open and confirm: the store action fires with the session id.
-  threadRow.dispatchEvent(
-    new PointerEvent("pointerdown", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
-  threadRow.dispatchEvent(
-    new MouseEvent("contextmenu", { bubbles: true, clientX: menuX, clientY: menuY }),
-  );
+  await open();
+  row.closest('[role="tabpanel"]')!.dispatchEvent(new Event("scroll"));
   await sleep(100);
-  const deleteItem3 = [...(document.querySelector('[role="menu"]')?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [])]
-    .find((el) => el.textContent?.includes(t("chat.deleteSession"))) ?? fail("delete item missing (3rd)");
-  press(deleteItem3);
-  await sleep(100);
-  const confirm3 = document.querySelector('[role="alertdialog"]')
-    ? [...document.querySelectorAll('[role="alertdialog"] button')].find((b) =>
-        b.textContent?.includes(t("common.confirm")),
-      )
-    : null;
-  if (!confirm3) fail("confirm button missing (3rd open)");
-  press(confirm3);
+  if (document.querySelector('[role="alertdialog"]') || deleted.length) fail("sidebar scroll did not cancel");
+
+  const reopened = await open();
+  press([...reopened.querySelectorAll("button")].find((b) => b.textContent === i18n.t("common.delete"))
+    ?? fail("delete button missing"));
   await sleep(100);
   if (deleted.join() !== "claude/abc-123") fail(`deleteSession calls: ${deleted.join()}`);
   if (document.querySelector('[role="alertdialog"]')) fail("popover stayed open after confirm");
 
   document.getElementById("result")!.textContent = JSON.stringify({
-    status: "PASS",
-    anchor: { popover: [popRect.left, popRect.top], click: [itemRect.left, itemRect.top] },
-    deleted,
+    status: "PASS", row: [rowRect.right, rowRect.top], panel: [popRect.left, popRect.top], deleted,
   });
 }
 
 main().catch((error) => {
-  document.getElementById("result")!.textContent = JSON.stringify({
-    status: "FAIL",
-    error: String(error),
-  });
+  document.getElementById("result")!.textContent = JSON.stringify({ status: "FAIL", error: String(error) });
 });

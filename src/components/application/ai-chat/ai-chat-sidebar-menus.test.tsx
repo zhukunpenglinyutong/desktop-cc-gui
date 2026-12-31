@@ -103,6 +103,10 @@ it("keeps hover actions to pin / rename / delete (archive is context-menu only)"
   );
   expect(actionLabels).toEqual(["chat.pin", "chat.renameSession", "chat.deleteSession"]);
 
+  const row = threadRow("悬浮操作");
+  await act(async () => row.querySelector<HTMLButtonElement>('[aria-label="chat.deleteSession"]')!.click());
+  expect(onThreadAction).toHaveBeenCalledWith("claude/hover-1", "delete", row);
+
   await rightClick(threadRow("悬浮操作"));
   const menu = openMenu();
   await act(async () => menuItem(menu, "chat.archiveSession").click());
@@ -186,10 +190,33 @@ it("opens the thread context menu on right-click and dispatches its entries", as
   await act(async () => menuItem(menu, "chat.archiveSession").click());
   expect(onThreadAction).toHaveBeenCalledWith("claude/12345678-abcd-4000-9000-123456789abc", "archive");
 
-  await rightClick(threadRow("整理发布脚本"));
+  const targetRow = threadRow("整理发布脚本");
+  await rightClick(targetRow);
   menu = openMenu();
   await act(async () => menuItem(menu, "chat.deleteSession").click());
-  expect(onThreadAction).toHaveBeenCalledWith("claude/12345678-abcd-4000-9000-123456789abc", "delete");
+  expect(onThreadAction).toHaveBeenCalledWith(thread.id, "delete", targetRow);
+});
+
+it("打开菜单后会话来源改变时，不向旧行发起删除确认", async () => {
+  const onThreadAction = vi.fn();
+  const session = {
+    engine: "codex", sessionId: "reused", workspacePath: "/ws", filePath: "/ws/first.jsonl",
+    title: "同名会话", customTitle: null, fileSize: 1, fileMtimeMs: 1, preview: "",
+    createdAt: null, updatedAt: null, messageCount: 1, pinned: false,
+  };
+  useChatStore.setState({ sessions: [session] });
+  const thread = { id: "codex/reused", label: session.title, time: "刚刚" };
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={[{ id: "a", label: "a", defaultOpen: true, threads: [thread] }]}
+      onThreadAction={onThreadAction}
+    />,
+  ));
+  await rightClick(threadRow(session.title));
+  await act(async () => useChatStore.setState({ sessions: [{ ...session, filePath: "/ws/other.jsonl" }] }));
+  await act(async () => menuItem(openMenu(), "chat.deleteSession").click());
+  expect(onThreadAction).not.toHaveBeenCalled();
+  expect(useChatStore.getState().actionError).toBe("chat.exportMarkdown.sourceError");
 });
 
 it("「打开文件路径」只在桌面端出现：web 访问会在宿主机上开文件管理器", async () => {
@@ -345,7 +372,7 @@ it("draft 新对话右键只提供删除,不暴露重命名/复制 ID/插件项"
       "chat.deleteSession",
     ]);
     await act(async () => menuItem(menu, "chat.deleteSession").click());
-    expect(onThreadAction).toHaveBeenCalledWith("new:codex:/ws/a", "delete");
+    expect(onThreadAction).toHaveBeenCalledWith("new:codex:/ws/a", "delete", threadRow("新对话"));
     expect(onCopyThreadId).not.toHaveBeenCalled();
   } finally {
     dispose();

@@ -22,7 +22,7 @@ import {
   ThreadContextMenu,
   type ThreadMenuState,
 } from "@/components/application/ai-chat/thread-context-menu";
-import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { useChatStore } from "@/features/chat/store";
 import { persistSettings, readEditorSettings } from "@/features/settings/settings-write";
@@ -402,7 +402,7 @@ export function SidebarContextMenus({
   /** worktree 子行菜单「删除 Worktree…」。 */
   onDeleteWorktree?: (workspaceId: string) => void;
   onCreateGroup?: () => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onCopyThreadId?: (id: string) => void;
 }) {
   return (

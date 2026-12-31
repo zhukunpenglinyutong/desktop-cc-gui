@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Dialog, Modal, ModalOverlay } from "react-aria-components";
 import { createPortal } from "react-dom";
@@ -152,7 +152,7 @@ export function PromptDialog({
 }
 
 interface ConfirmDialogProps {
-  message: string;
+  message: ReactNode;
   danger?: boolean;
   /** Override for the confirm button's label when the action needs to be
    *  spelled out (e.g. 一并归档). */
@@ -199,21 +199,38 @@ export function ConfirmDialog({
     </ModalShell>
   );
 }
+
 interface ConfirmPopoverProps extends ConfirmDialogProps {
-  /** Pointer position the popover opens next to. */
-  anchor: { x: number; y: number };
+  anchor: HTMLElement;
 }
 
-/** Pointer-anchored ConfirmDialog variant for destructive row actions
- * (session delete): the confirmation surfaces next to the cursor instead of
- * at screen center, so the mouse barely travels. Non-modal — no backdrop;
- * positioning and dismissal (Escape, outside press, blur/resize) mirror the
- * ContextMenu contract. */
-export function ConfirmPopover({ message, danger = false, anchor, onConfirm, onCancel }: ConfirmPopoverProps) {
+const POPOVER_GAP = 8;
+
+/** 优先贴在行右侧。窄窗口改放行下方或上方，留出目标行供核对。 */
+function confirmPosition(row: DOMRect, panel: DOMRect) {
+  const gap = POPOVER_GAP;
+  const maxX = window.innerWidth - panel.width - gap;
+  const maxY = window.innerHeight - panel.height - gap;
+  const beside = row.right + gap <= maxX;
+  const below = row.bottom + gap <= maxY || window.innerHeight - row.bottom >= row.top;
+  const x = beside ? row.right + gap : row.left;
+  const y = beside ? row.top : below ? row.bottom + gap : row.top - panel.height - gap;
+  return {
+    left: Math.max(gap, Math.min(x, maxX)),
+    top: Math.max(gap, Math.min(y, maxY)),
+  };
+}
+
+/** 跟随操作来源行的非模态确认框。 */
+export function ConfirmPopover({
+  message, danger = false, anchor, confirmLabel, children, onConfirm, onCancel,
+}: ConfirmPopoverProps) {
   const { t } = useTranslation();
   useBrowserOcclusion(true);
+  const titleId = useId();
+  const descriptionId = useId();
   const popoverRef = useRef<HTMLDialogElement>(null);
-  const [pos, setPos] = useState(anchor);
+  const [pos, setPos] = useState({ left: 0, top: 0 });
   // Latest-handler ref so the global dismissal listeners below subscribe
   // once yet always invoke the current onCancel.
   const onCancelRef = useRef(onCancel);
@@ -221,16 +238,11 @@ export function ConfirmPopover({ message, danger = false, anchor, onConfirm, onC
     onCancelRef.current = onCancel;
   });
 
-  // Clamp into the viewport once the popover's real size is known; the small
-  // offset keeps the cursor from covering the panel edge.
   useLayoutEffect(() => {
     const el = popoverRef.current;
     if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const x = Math.max(8, Math.min(anchor.x + 4, window.innerWidth - rect.width - 8));
-    const y = Math.max(8, Math.min(anchor.y + 8, window.innerHeight - rect.height - 8));
-    setPos({ x, y });
-  }, [anchor]);
+    setPos(confirmPosition(anchor.getBoundingClientRect(), el.getBoundingClientRect()));
+  }, [anchor, message]);
 
   useLayoutEffect(() => {
     const close = () => onCancelRef.current();
@@ -243,36 +255,46 @@ export function ConfirmPopover({ message, danger = false, anchor, onConfirm, onC
     const onPointerDown = (e: PointerEvent) => {
       if (!popoverRef.current?.contains(e.target as Node)) close();
     };
+    // 列表滚动后旧位置可能指向另一行。弹框内滚动长标题不受影响。
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && e.target.contains(anchor)) close();
+    };
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("blur", close);
     window.addEventListener("resize", close);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("blur", close);
       window.removeEventListener("resize", close);
     };
-  }, []);
+  }, [anchor]);
 
   return createPortal(
     <dialog
       open
       ref={popoverRef}
       role="alertdialog"
-      aria-label={message}
-      className="fixed z-120 m-0 w-72 rounded-2lg border border-border-button-default bg-background-primary-default p-3 shadow-xl"
-      style={{ left: pos.x, top: pos.y }}
+      aria-labelledby={titleId}
+      aria-describedby={children ? descriptionId : undefined}
+      className="fixed z-120 m-0 flex max-h-[calc(100vh-16px)] w-72 max-w-[calc(100vw-16px)] flex-col rounded-2lg border border-border-button-default bg-background-primary-default p-3 shadow-xl"
+      style={pos}
       onContextMenu={(e) => e.preventDefault()}
     >
-      <p className="text-body-medium text-text-primary">{message}</p>
-      <div className="mt-3 flex justify-end gap-2">
+      <div className="min-h-0 overflow-y-auto">
+        <p id={titleId} className="text-body-medium text-text-primary">{message}</p>
+        {children && <div id={descriptionId}>{children}</div>}
+      </div>
+      <div className="mt-3 flex shrink-0 justify-end gap-2">
         <Button variant="secondary" size="small" onClick={onCancel}>
           {t("common.cancel")}
         </Button>
         {/* Same focus contract as the modal: Enter confirms. */}
         <Button variant={danger ? "danger" : "primary"} size="small" autoFocus onClick={onConfirm}>
-          {t("common.confirm")}
+          {confirmLabel ?? t("common.confirm")}
         </Button>
       </div>
     </dialog>,

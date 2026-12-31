@@ -10,7 +10,7 @@ import Pin from "lucide-react/dist/esm/icons/pin";
 import Trash2 from "lucide-react/dist/esm/icons/trash-2";
 import { EngineIcon } from "@/components/foundations/icons/engine-icon";
 import { paginateThreads } from "@/components/application/ai-chat/repo-pagination";
-import type { AiChatThread, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatThread, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { useRelativeTime } from "@/features/chat/use-relative-time";
 import { useDragSource } from "@/features/chat/split/drag";
 import { sessionFromThreadId } from "@/features/chat/split/store";
@@ -22,14 +22,16 @@ import { ThreadStatusDot } from "./repo-status";
 /** Row-hover actions (pin / rename / delete). Drafts only offer delete. */
 function ThreadHoverActions({
   id,
+  rowRef,
   pinned,
   isDraft,
   onAction,
 }: {
   id: string;
+  rowRef: React.RefObject<HTMLDivElement>;
   pinned: boolean;
   isDraft: boolean;
-  onAction?: (id: string, action: ThreadAction) => void;
+  onAction?: ThreadActionHandler;
 }) {
   const { t } = useTranslation();
   if (!onAction) return null;
@@ -67,7 +69,7 @@ function ThreadHoverActions({
         aria-label={t("chat.deleteSession")}
         onClick={(event) => {
           event.stopPropagation();
-          onAction(id, "delete");
+          onAction(id, "delete", rowRef.current ?? undefined);
         }}
         className={iconClass}
       >
@@ -103,13 +105,14 @@ function ThreadItem({
   filteredOut?: boolean;
   tabIndex?: number;
   onSelect?: (id: string) => void;
-  onAction?: (id: string, action: ThreadAction) => void;
+  onAction?: ThreadActionHandler;
   /** Right-click anywhere on the row: opens the thread context menu. */
   onContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
 }) {
   // 拖到中心区 = 分屏（边=切分到那一侧，中心=替换/互换）：会话在按下时才查，
   // 免得每一行都订阅整个会话列表。
   const { t } = useTranslation();
+  const rowRef = useRef<HTMLDivElement>(null);
   const { sortBy } = useSessionEngineFilterView();
   const byCreation = sortBy === "createdAt";
   const time = useRelativeTime(byCreation ? createdAt ?? null : timestamp, byCreation ? "calendar" : "relative");
@@ -132,6 +135,7 @@ function ThreadItem({
   );
   return (
     <div
+      ref={rowRef}
       onContextMenu={
         id && onContextMenu ? (event) => onContextMenu(event, id) : undefined
       }
@@ -150,6 +154,7 @@ function ThreadItem({
         onClick={() => id && onSelect?.(id)}
         className={cx(
           "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-2lg py-[5px] text-left transition-colors duration-150 ease",
+          "group-data-[confirming-delete]:bg-background-tertiary-error",
           isSelected ? "bg-background-secondary-hover" : "hover:bg-background-secondary-hover",
         )}
       >
@@ -178,7 +183,7 @@ function ThreadItem({
         </span>
       </button>
       {id && (
-        <ThreadHoverActions id={id} pinned={pinned} isDraft={isDraft} onAction={onAction} />
+        <ThreadHoverActions id={id} rowRef={rowRef} pinned={pinned} isDraft={isDraft} onAction={onAction} />
       )}
       {time ? (
         <span className="inline-flex shrink-0 items-center justify-center rounded-sm bg-background-tertiary-default px-1 py-px text-caption-2-medium whitespace-nowrap text-text-secondary group-hover:hidden">
@@ -241,7 +246,7 @@ export function RepoThreadList({
   threadLimit?: number;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
   /** Rendered after the thread rows inside the same collapse animation (the
    *  parent repo's WORKTREES group), so it folds away with the threads. */
@@ -343,7 +348,7 @@ interface PagedThreadListProps {
   threadLimit?: number;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
 }
 

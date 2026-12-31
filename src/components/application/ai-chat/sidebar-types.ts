@@ -1,4 +1,6 @@
 export type ThreadAction = "pin" | "rename" | "copyPath" | "copyClaudeResume" | "reveal" | "edit" | "exportMarkdown" | "refresh" | "archive" | "delete";
+/** 删除确认需要原会话行。菜单项在点击后会卸载，不能用它来定位。 */
+export type ThreadActionHandler = (id: string, action: ThreadAction, rowElement?: HTMLElement) => void;
 
 export interface AiChatThread {
   id?: string;

@@ -19,7 +19,7 @@ import {
   type SessionMenuTarget,
 } from "@ccgui/plugin-sdk";
 import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
-import type { ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { openSessionBeside, sessionFromThreadId } from "@/features/chat/split/store";
 import { claudeResumeCommand } from "@/features/chat/claude-resume-command";
 import { useChatStore } from "@/features/chat/store";
@@ -33,6 +33,7 @@ export interface ThreadMenuState {
   y: number;
   threadId: string;
   source?: SessionMeta;
+  rowElement?: HTMLElement;
 }
 
 type MenuEntry = ContextMenuEntry | "separator";
@@ -61,6 +62,7 @@ function parseThreadTarget(threadId: string): SessionMenuTarget | null {
 /** Host session actions in one group; destructive deletion stays separate. */
 function buildHostSections({
   threadId,
+  rowElement,
   isDraft,
   compressed,
   t,
@@ -68,10 +70,11 @@ function buildHostSections({
   onCopyId,
 }: {
   threadId: string;
+  rowElement?: HTMLElement;
   isDraft: boolean;
   compressed: boolean;
   t: TFunction;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onCopyId?: (id: string) => void;
 }): MenuEntry[][] {
   const actions: MenuEntry[] = [];
@@ -154,7 +157,7 @@ function buildHostSections({
           label: t("chat.deleteSession"),
           icon: <Trash2 className="size-4" aria-hidden />,
           danger: true,
-          onSelect: () => onThreadAction(threadId, "delete"),
+          onSelect: () => onThreadAction(threadId, "delete", rowElement),
         },
       ]
     : [];
@@ -215,7 +218,7 @@ export function ThreadContextMenu({
 }: {
   menu: ThreadMenuState;
   onClose: () => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onCopyId?: (id: string) => void;
 }) {
   const { t } = useTranslation();
@@ -227,6 +230,7 @@ export function ThreadContextMenu({
   const hostSections = buildHostSections({
     compressed,
     threadId: menu.threadId,
+    rowElement: menu.rowElement,
     isDraft,
     t,
     onThreadAction,
