@@ -1,21 +1,13 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { isWeb, listen } from "./transport";
+import { subscribeTauriEvent } from "@/hooks/use-tauri-event";
+import i18n from "./i18n";
+import { IS_MAC } from "./platform";
+import { invoke, isWeb, listen } from "./transport";
 
-/**
- * App-close confirmation ("二次确认"). The window close button used to kill
- * the app instantly — one misclick on the X ended every running session and
- * terminal. Here the CloseRequested event is intercepted, a ConfirmDialog
- * (CloseConfirmDialogHost in components/dialogs.tsx) is raised, and only an
- * explicit confirm destroys the window.
- *
- * macOS Cmd+Q / `osascript … quit` never fire CloseRequested: the backend's
- * quit guard (src-tauri/src/quit_guard.rs) cancels those system quits while a
- * run is live and re-raises the same dialog through `app://exit-requested`.
- * The event name is pinned against the Rust constant by close-confirm.test.ts.
- *
- * Store shape mirrors lib/grant.ts: a stable boolean snapshot for
- * useSyncExternalStore, with subscribe/current/answer-style accessors.
- */
+/** The native host keeps the main window alive on close. Only an explicit
+ * quit request (tray, command palette, or guarded macOS quit) asks the user
+ * to end their sessions. The event name matches src-tauri/src/quit_guard.rs. */
+const EXIT_REQUESTED_EVENT = "app://exit-requested";
 
 let pending = false;
 const listeners = new Set<() => void>();
@@ -38,35 +30,54 @@ export function closeConfirmPending(): boolean {
   return pending;
 }
 
+export function requestAppClose(): void {
+  if (!isWeb) setPending(true);
+}
+
 export function cancelAppClose(): void {
   setPending(false);
 }
 
-/**
- * User confirmed: destroy the window. `destroy()` skips CloseRequested, so
- * the guard below never re-fires and no bypass flag is needed; the backend's
- * Destroyed handler (lib.rs) still runs and reaps engine/terminal processes.
- */
+/** destroy() bypasses CloseRequested and runs native process/terminal cleanup. */
 export function confirmAppClose(): void {
+  if (!pending) return;
   setPending(false);
-  void getCurrentWindow().destroy();
+  void getCurrentWindow().destroy().catch((error) => {
+    console.error("[window] failed to quit", error);
+  });
 }
 
-/** The macOS quit guard cancelled a Cmd+Q / AppleScript quit because runs
- *  were in flight; ask through the same dialog as the window X. */
-const EXIT_REQUESTED_EVENT = "app://exit-requested";
+function syncTrayMenu(): void {
+  void invoke<void>("configure_main_tray", {
+    showLabel: i18n.t("common.showMainWindow"),
+    quitLabel: i18n.t("common.quitApp"),
+  }).catch((error) => {
+    console.warn("[window] could not configure tray menu", error);
+  });
+}
 
 let installed = false;
 
-/** Intercept the main window's close button and the backend's cancelled-quit
- *  signal. Idempotent; no-op in the web-access browser bridge, where closing
- *  a tab needs no confirmation. */
-export function installCloseConfirm(): void {
+export function installCloseConfirm(): (() => void) | undefined {
   if (installed || isWeb) return;
   installed = true;
-  void getCurrentWindow().onCloseRequested((event) => {
-    event.preventDefault();
-    setPending(true);
-  });
-  void listen(EXIT_REQUESTED_EVENT, () => setPending(true));
+  const stopClose = subscribeTauriEvent(() =>
+    getCurrentWindow().onCloseRequested((event) => {
+      // Tauri's JS handler otherwise calls destroy() even if Rust vetoed
+      // closing. Never leave a stale quit prompt behind on the next reopen.
+      event.preventDefault();
+      cancelAppClose();
+    }),
+  );
+  const stopQuit = subscribeTauriEvent(() => listen(EXIT_REQUESTED_EVENT, requestAppClose));
+  if (!IS_MAC) {
+    syncTrayMenu();
+    i18n.on("languageChanged", syncTrayMenu);
+  }
+  return () => {
+    installed = false;
+    stopClose();
+    stopQuit();
+    i18n.off("languageChanged", syncTrayMenu);
+  };
 }

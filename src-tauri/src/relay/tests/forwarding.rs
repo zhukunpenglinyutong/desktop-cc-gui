@@ -46,7 +46,7 @@ async fn drain_stream(frames: &mut mpsc::Receiver<OutFrame>, id: u64) -> (Option
             .expect("the stream ended without closing")
         {
             OutFrame::Text(text) => text,
-            OutFrame::Ping => continue,
+            OutFrame::Ping(_) => continue,
         };
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["id"], id, "every frame carries its stream id");
@@ -172,7 +172,7 @@ async fn socket_frames_keep_text_and_binary_apart() {
             .expect("the socket closed before both echoes")
         {
             OutFrame::Text(text) => text,
-            OutFrame::Ping => continue,
+            OutFrame::Ping(_) => continue,
         };
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         if value["t"] == "data" {

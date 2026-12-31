@@ -1,5 +1,16 @@
 use super::*;
 
+async fn strict_removal_status(
+    repo: String,
+    target: String,
+) -> Result<super::removal::RemovalStatus, String> {
+    let RemovalReview::Complete(status) = git_worktree_removal_status(repo, target, None).await?
+    else {
+        panic!("legacy callers must never receive a partial status");
+    };
+    Ok(status)
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {

@@ -273,9 +273,7 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-/* Sidebar session status dots use the --color-status-* tokens in theme.css.
- * Streaming breathes in blue, requests awaiting input glow in amber, and
- * unseen activity has a solid green dot. */
+/* Sidebar session status dots use the --color-status-* tokens in theme.css. */
 .sidebar-thread-status {
   width: 6px;
   height: 6px;
@@ -291,9 +289,15 @@ input[type="search"]::-webkit-search-cancel-button {
 .sidebar-thread-status-retrying {
   animation: none;
 }
+/* The monitor groups all live sessions together. Keep its dots small and
+ * still, with the request type spelled out next to the session title. */
+.sidebar-thread-status-monitor {
+  width: 5px;
+  height: 5px;
+  background: var(--color-status-streaming);
+}
 .sidebar-thread-status-awaiting {
   background: var(--color-status-awaiting);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-status-awaiting) 16%, transparent);
 }
 .sidebar-thread-status-unseen {
   background: var(--color-status-unseen);

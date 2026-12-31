@@ -85,7 +85,7 @@ function useSearchShortcut(
       // 对话面可能只是保活挂载（文件/浏览器等中心面在视）。不可见时让位，
       // 否则 ⌘F 会在看不到的对话里开关搜索（Markdown 预览的搜索同时点亮）。
       const el = scrollRef.current;
-      if (!el || getComputedStyle(el).visibility === "hidden") return;
+      if (!el || el.closest('[data-file-focus="editor"]') || getComputedStyle(el).visibility === "hidden") return;
       if (focusFrame) {
         cancelAnimationFrame(focusFrame);
         focusFrame = 0;
@@ -146,10 +146,20 @@ function useSearchMatches(rows: TimelineRow[], {
   const processMatch = useMemo(() => {
     if (currentSearchRow === null) return undefined;
     const row = rows[currentSearchRow];
-    if (row.kind === "curtain" && row.summary) return { first: 0, last: 0, start: 0, end: row.summary.text.length };
+    const match = searchMatches[safeCursor];
+    if (row.kind === "curtain" && row.summary) {
+      return { first: 0, last: 0, start: match.start, end: match.end, occurrence: currentRowOccurrence };
+    }
     if (row.kind !== "process") return undefined;
-    return processMatchRange(row.items, searchMatches[safeCursor]);
-  }, [currentSearchRow, rows, safeCursor, searchMatches]);
+    const range = processMatchRange(row.items, match);
+    if (!range) return undefined;
+    const itemStart = match.start - range.start;
+    let occurrence = 0;
+    for (let i = safeCursor - 1; i >= safeCursor - currentRowOccurrence && searchMatches[i].start >= itemStart; i--) {
+      occurrence++;
+    }
+    return { ...range, occurrence };
+  }, [currentSearchRow, currentRowOccurrence, rows, safeCursor, searchMatches]);
   const currentSearchItem = processMatch?.first;
   const processSearchTarget = useMemo<ProcessSearchTarget | undefined>(
     () => !navigateSearch || currentSearchItem === undefined ? undefined : {

@@ -1,0 +1,67 @@
+[
+  {
+    "name": "consecutive",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>\n<oai-mem-citation><citation_entries>C:\\my notes\\HISTORY.md:1-2|note=[参考]</citation_entries></oai-mem-citation>",
+    "visible": "Answer\n\n"
+  },
+  {
+    "name": "ordered fence",
+    "raw": "1. ~~~xml\n   <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>",
+    "visible": "1. ~~~xml\n   <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "ordered fence with real source",
+    "raw": "1. ~~~xml\n   <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>\n   ~~~\n\nAnswer\n\n<oai-mem-citation><citation_entries>C:\\my notes\\HISTORY.md:1-2|note=[参考]</citation_entries></oai-mem-citation>",
+    "visible": "1. ~~~xml\n   <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>\n   ~~~\n\nAnswer\n\n"
+  },
+  {
+    "name": "different fence width",
+    "raw": "- ````xml\n  ```\n  <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>",
+    "visible": "- ````xml\n  ```\n  <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "unfinished span",
+    "raw": "inline `xml\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>",
+    "visible": "inline `xml\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "indented source",
+    "raw": "Answer\n\n    <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>",
+    "visible": "Answer\n\n    <oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "trailing words",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]原样保留</citation_entries></oai-mem-citation>",
+    "visible": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]原样保留</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "invalid extra line",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]\nordinary text</citation_entries></oai-mem-citation>",
+    "visible": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]\nordinary text</citation_entries></oai-mem-citation>"
+  },
+  {
+    "name": "empty lists",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries></citation_entries><thread_ids></thread_ids></oai-mem-citation>",
+    "visible": "Answer\n\n"
+  },
+  {
+    "name": "compact entries",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源] MEMORY.md: 2 - 4 |note=[来源]</citation_entries><thread_ids></thread_ids></oai-mem-citation>",
+    "visible": "Answer\n\n"
+  },
+  {
+    "name": "invalid paired source",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>ordinary text</citation_entries><thread_ids></thread_ids></oai-mem-citation>",
+    "visible": "Answer\n\n<oai-mem-citation><citation_entries>ordinary text</citation_entries><thread_ids></thread_ids></oai-mem-citation>"
+  },
+  {
+    "name": "partial second source",
+    "raw": "Answer\n\n<oai-mem-citation><citation_entries>C:\\my notes\\HISTORY.md:1-2|note=[参考]</citation_entries></oai-mem-citation>\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citatio",
+    "visible": "Answer\n\n<oai-mem-citation><citation_entries>C:\\my notes\\HISTORY.md:1-2|note=[参考]</citation_entries></oai-mem-citation>\n<oai-mem-citation><citation_entries>MEMORY.md: 2 - 4 |note=[来源]</citation_entries></oai-mem-citatio"
+  },
+  {
+    "name": "identifier only",
+    "raw": "Answer\n\n<oai-mem-citation><thread_ids>01a20b67-f1d9-73e1-9635-a2edbaba0eb5</thread_ids></oai-mem-citation>",
+    "visible": "Answer\n\n"
+  }
+]

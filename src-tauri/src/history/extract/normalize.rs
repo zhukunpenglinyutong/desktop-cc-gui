@@ -179,6 +179,14 @@ fn unfinished_frame(text: &str) -> Option<&str> {
 pub(super) struct SplitFrame {
     rows: Vec<(usize, LineRow)>,
     text: String,
+    prefix: usize,
+    closing: String,
+}
+
+enum Progress {
+    Pending,
+    Complete(usize),
+    Invalid,
 }
 
 impl SplitFrame {
@@ -193,6 +201,50 @@ impl SplitFrame {
             }
         }
         self.text.clear();
+        self.closing.clear();
+    }
+
+    // Limit the marker itself, even if the closing row contains a long answer.
+    // Only rescan the overlap where a split closing tag could start.
+    fn extend(&mut self, text: &str) -> Progress {
+        let prior = self.text.len();
+        let mut take = (MAX_RECORDED_FRAME_BYTES - prior).min(text.len());
+        while !text.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.text.push_str(&text[..take]);
+        if self.closing.is_empty() {
+            if let Some((header, _)) = self.text.split_once('>') {
+                let Some(nonce) = header
+                    .strip_prefix(INTERNAL_FRAME_OPEN)
+                    .filter(|n| valid_internal_nonce(n))
+                else {
+                    return Progress::Invalid;
+                };
+                self.closing = format!("</CCGUI_INTERNAL_{nonce}>");
+            } else if !INTERNAL_FRAME_OPEN.starts_with(&self.text)
+                && !self
+                    .text
+                    .strip_prefix(INTERNAL_FRAME_OPEN)
+                    .is_some_and(valid_internal_nonce)
+            {
+                return Progress::Invalid;
+            }
+        }
+        if !self.closing.is_empty() {
+            let mut start = prior.saturating_sub(self.closing.len() - 1);
+            while !self.text.is_char_boundary(start) {
+                start -= 1;
+            }
+            if let Some(at) = self.text[start..].find(&self.closing) {
+                return Progress::Complete(start + at + self.closing.len());
+            }
+        }
+        if take < text.len() || self.text.len() == MAX_RECORDED_FRAME_BYTES {
+            Progress::Invalid
+        } else {
+            Progress::Pending
+        }
     }
 
     pub(super) fn accept(
@@ -202,73 +254,117 @@ impl SplitFrame {
         hashes: &HashSet<String>,
         consume: &mut impl FnMut(usize, LineRow),
     ) {
-        if hashes.is_empty()
-            || row.role != "assistant"
-            || self
-                .rows
-                .first()
-                .is_some_and(|(_, first)| first.request_scope != row.request_scope)
-            || self.rows.len() >= 128
-            || self.text.len() + row.text.len() > MAX_RECORDED_FRAME_BYTES
-        {
-            self.flush(hashes, consume);
-        }
-        if !hashes.is_empty() && row.role == "assistant" && !self.rows.is_empty() {
-            let prior = self.text.len();
-            self.text.push_str(&row.text);
-            if let Some(end) = self.text.find('>') {
-                let opening = &self.text[..end];
-                if let Some(nonce) = opening
-                    .strip_prefix(INTERNAL_FRAME_OPEN)
-                    .filter(|s| valid_internal_nonce(s))
-                {
-                    let close = format!("</CCGUI_INTERNAL_{nonce}>");
-                    if let Some(at) = self.text.find(&close) {
-                        let limit = at + close.len();
-                        if hashes.contains(&internal_frame_hash(&self.text[..limit])) {
-                            let (first_line, mut first) = self.rows.remove(0);
-                            first.text.truncate(
-                                first.text.len()
-                                    - (prior
-                                        - self
-                                            .rows
-                                            .iter()
-                                            .map(|(_, r)| r.text.len())
-                                            .sum::<usize>()),
-                            );
-                            self.rows.clear();
-                            if first.has_content() {
-                                self.rows.push((first_line, first));
+        if let Some((_, first)) = self.rows.first() {
+            let same_request = first.request_scope == row.request_scope;
+            if same_request && row.role == "__usage__" {
+                // A usage receipt belongs to the preceding assistant output.
+                let last = &mut self.rows.last_mut().unwrap().1;
+                super::replace_usage(&mut last.usage, row.usage);
+                return;
+            }
+            if same_request && row.role == "assistant" && !row.text.is_empty() {
+                let prior = self.text.len();
+                match self.extend(&row.text) {
+                    Progress::Pending => {
+                        self.rows.push((line, row));
+                        return;
+                    }
+                    Progress::Complete(end)
+                        if hashes.contains(&internal_frame_hash(&self.text[..end])) =>
+                    {
+                        let (first_line, mut first) = self.rows.remove(0);
+                        first.text.truncate(self.prefix);
+                        for (_, middle) in self.rows.drain(..) {
+                            if middle.usage.is_some() {
+                                super::replace_usage(&mut first.usage, middle.usage);
                             }
-                            row.text.drain(..limit - prior);
                         }
-                        self.flush(hashes, consume);
+                        if first.has_content() {
+                            self.rows.push((first_line, first));
+                        } else if row.usage.is_none() {
+                            row.usage = first.usage;
+                        }
+                        row.text.drain(..end - prior);
                         if !row.has_content() {
+                            self.flush(hashes, consume);
                             return;
                         }
                     }
-                } else {
-                    self.flush(hashes, consume);
+                    _ => {}
                 }
             }
-            if !self.rows.is_empty() {
-                self.rows.push((line, row));
-                return;
-            }
+            self.flush(hashes, consume);
         }
         if !hashes.is_empty() && row.role == "assistant" {
-            if let Some(suffix) =
-                unfinished_frame(&row.text).filter(|s| s.len() <= MAX_RECORDED_FRAME_BYTES)
-            {
-                self.text.push_str(suffix);
-                self.rows.push((line, row));
-                return;
+            if let Some(suffix) = unfinished_frame(&row.text) {
+                if suffix.len() < MAX_RECORDED_FRAME_BYTES
+                    && matches!(self.extend(suffix), Progress::Pending)
+                {
+                    self.prefix = row.text.len() - suffix.len();
+                    self.rows.push((line, row));
+                    return;
+                }
+                self.flush(hashes, consume);
             }
         }
         if let Some(row) = normalize_extracted_row(row, hashes) {
             consume(line, row);
         }
     }
+}
+
+/// Stale indexes contain the original text, but no per-request metadata.
+/// Keep normal rows searchable and withhold each row of an exact accepted
+/// frame until the indexer can replace it with the visible parts.
+pub(in crate::history) fn stale_frame_rows(
+    rows: impl Iterator<Item = Result<(usize, String, String), String>>,
+    hashes: &HashSet<String>,
+) -> Result<Vec<usize>, String> {
+    let mut pending = SplitFrame::default();
+    let mut lengths = std::collections::HashMap::new();
+    let keep = |lengths: &mut std::collections::HashMap<usize, usize>, id, row: LineRow| {
+        if lengths.get(&id) == Some(&row.text.len()) {
+            lengths.remove(&id);
+        }
+    };
+    // An older index may have dropped part of a frame. A complete opening
+    // tag without its closing row cannot be verified until the file is read.
+    let finish = |pending: &mut SplitFrame,
+                  lengths: &mut std::collections::HashMap<usize, usize>| {
+        if pending.closing.is_empty() {
+            pending.flush(hashes, &mut |id, row| keep(lengths, id, row));
+        } else {
+            // The missing end does not make subsequent ordinary rows private.
+            let first = pending.rows.first().map(|(id, _)| *id);
+            pending.flush(hashes, &mut |id, row| {
+                if Some(id) != first {
+                    keep(lengths, id, row);
+                }
+            });
+        }
+    };
+    for item in rows {
+        let (id, role, text) = item?;
+        if !matches!(
+            role.as_str(),
+            "assistant" | "context_summary" | COMPACT_SUMMARY_ROLE
+        ) {
+            finish(&mut pending, &mut lengths);
+            continue;
+        }
+        if pending.rows.is_empty() && !text.contains('<') {
+            continue;
+        }
+        lengths.insert(id, text.len());
+        pending.accept(
+            id,
+            LineRow::new(&role, text, None),
+            hashes,
+            &mut |id, row| keep(&mut lengths, id, row),
+        );
+    }
+    finish(&mut pending, &mut lengths);
+    Ok(lengths.into_keys().collect())
 }
 
 #[test]
@@ -295,4 +391,59 @@ fn split_marker_preserves_surrounding_rows_at_every_character_boundary() {
             "{cut}"
         );
     }
+}
+
+#[test]
+fn recorded_frame_survives_many_fragment_boundaries_and_a_multibyte_tail() {
+    let frame = format!(
+        r#"<CCGUI_INTERNAL_test>{{"data":"{}"}}</CCGUI_INTERNAL_test>"#,
+        "文".repeat(300)
+    );
+    let hashes = HashSet::from([internal_frame_hash(&frame)]);
+    let mut pending = SplitFrame::default();
+    let mut visible = Vec::new();
+    let mut receive = |_, row: LineRow| visible.push(row.text);
+    let count = frame.chars().count();
+    for (line, ch) in frame.chars().enumerate() {
+        let mut text = ch.to_string();
+        if line == 0 {
+            text.insert_str(0, "before");
+        }
+        if line + 1 == count {
+            text.push_str(&"🙂".repeat(32_768));
+        }
+        pending.accept(
+            line,
+            LineRow::new("assistant", text, None),
+            &hashes,
+            &mut receive,
+        );
+    }
+    pending.flush(&hashes, &mut receive);
+    assert_eq!(visible, ["before".to_owned(), "🙂".repeat(32_768)]);
+}
+
+#[test]
+fn stale_frame_detects_plain_middle_rows_and_keeps_unaccepted_examples() {
+    let parts = [
+        r#"<CCGUI_INTERNAL_test>{"note":""#,
+        "middle",
+        r#""}</CCGUI_INTERNAL_test>"#,
+    ];
+    let hashes = HashSet::from([internal_frame_hash(&parts.concat())]);
+    let mut rows = Vec::new();
+    for payload in ["middle", "example"] {
+        for text in [parts[0], payload, parts[2]] {
+            rows.push(Ok((rows.len() + 1, "assistant".into(), text.to_owned())));
+        }
+    }
+    rows.push(Ok((
+        7,
+        "assistant".into(),
+        "<CCGUI_INTERNAL_missing>incomplete".into(),
+    )));
+    rows.push(Ok((8, "assistant".into(), "ordinary answer".into())));
+    let mut hidden = stale_frame_rows(rows.into_iter(), &hashes).unwrap();
+    hidden.sort_unstable();
+    assert_eq!(hidden, [1, 2, 3, 7]);
 }

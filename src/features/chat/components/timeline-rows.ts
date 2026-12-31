@@ -92,7 +92,7 @@ function getProcessItem(message: Message, text = message.text, citation?: Memory
   let item = processItemCache.get(message);
   if (!item || item.text !== text || item.citation !== citation) {
     item = {
-      type: isProcessRole(message.role) ? message.role : "commentary",
+      type: isCompactSummaryRow(message) ? "context_summary" : isProcessRole(message.role) ? message.role : "commentary",
       seq: message.seq,
       text,
       ...(citation ? { citation } : {}),
@@ -125,11 +125,34 @@ function getProcessRow(first: Message, items: ProcessItem[], identity: Message, 
   return row;
 }
 
-/** Fold runs of consecutive tool / thinking messages into single process
- * rows, preserving order — between two chat bubbles there is at most one
- * collapsed chip, never an alternating stack. Row objects are cached per
- * message reference, so rows unaffected by a flush keep their identity and
- * React.memo bails out on them. */
+/** Only automatic summaries surrounded by steps of the same request
+ * belong in its process panel. A page may start or end inside that request. */
+function includeProcessSummaries(messages: Message[], folded: Set<number>, hidden: (row: Message) => boolean) {
+  let previous: Message | undefined;
+  const pending: number[] = [];
+  for (let index = 0; index < messages.length; index++) {
+    const row = messages[index];
+    if (previous && isCompactSummaryRow(row) && row.compactCommandSeq == null &&
+        (row.observedTurn == null || row.observedTurn === previous.observedTurn)) {
+      pending.push(index);
+      continue;
+    }
+    if (isProcessRole(row.role) || folded.has(index)) {
+      if (previous && previous.observedTurn === row.observedTurn) {
+        for (const position of pending) folded.add(position);
+      }
+      previous = row;
+    } else if (previous && (startsUserTurn(row) || !hidden(row))) {
+      previous = undefined;
+    } else {
+      continue;
+    }
+    pending.length = 0;
+  }
+}
+
+/** Group consecutive steps within one request. Remote turns can change
+ * without a visible prompt. Unchanged messages keep their cached row objects. */
 export function buildRows(messages: Message[], options?: TimelineOptions): TimelineRow[] {
   const rows: TimelineRow[] = [];
   const visibleText = (message: Message) =>
@@ -138,9 +161,9 @@ export function buildRows(messages: Message[], options?: TimelineOptions): Timel
     memoryCitationOf(message, options?.engine, options?.streaming === true && message.live === true);
   const isHiddenRow = (message: Message) => message.role === AGENT_STATUS_ROLE ||
     (isPlaceholderMessage(message, visibleText(message)) && !citationOf(message)) || isResumeNudgeRow(message);
-  const commentary = options?.engine === "codex"
-    ? codexCommentaryIndices(messages, options.streaming === true)
-    : new Set<number>();
+  const codex = options?.engine === "codex";
+  const folded = codex ? codexCommentaryIndices(messages, options.streaming === true) : new Set<number>();
+  if (codex) includeProcessSummaries(messages, folded, isHiddenRow);
   let i = 0;
   while (i < messages.length) {
     const message = messages[i];
@@ -164,14 +187,17 @@ export function buildRows(messages: Message[], options?: TimelineOptions): Timel
       i++;
       continue;
     }
-    if (isProcessRole(message.role) || commentary.has(i)) {
+    if (isProcessRole(message.role) || folded.has(i)) {
       const first = message;
       let identity: Message | undefined;
       let lastSeq = first.seq;
       const items: ProcessItem[] = [];
       while (i < messages.length) {
         const step = messages[i];
-        if (isProcessRole(step.role) || commentary.has(i)) {
+        if (isProcessRole(step.role) || folded.has(i)) {
+          // An automatic summary can lack a turn ID. Its neighbours already
+          // established its ownership in includeProcessSummaries.
+          if (codex && step.observedTurn !== first.observedTurn && !isCompactSummaryRow(step)) break;
           if (!identity && isProcessRole(step.role)) identity = step;
           lastSeq = step.seq;
           items.push(getProcessItem(step, visibleText(step), citationOf(step)));
@@ -186,7 +212,7 @@ export function buildRows(messages: Message[], options?: TimelineOptions): Timel
       i++;
     }
   }
-  const endings = turnEndings(messages, commentary, options);
+  const endings = turnEndings(messages, folded, options);
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
     if (row.kind !== "msg" || !endings.has(row.message.seq)) continue;
@@ -276,7 +302,7 @@ export function createTimelineRowsBuilder() {
  *  Compaction summaries and supplemental input stay in the same turn.
  *  A new request starts at the original prompt (including the
  *  hidden resume nudge), because that is the row the fork anchors key on. */
-function turnEndings(messages: readonly Message[], commentary: Set<number>, options?: TimelineOptions) {
+function turnEndings(messages: readonly Message[], folded: Set<number>, options?: TimelineOptions) {
   const endings = new Map<number, Message | undefined>();
   let lastReply: Message | undefined;
   let stats: Message | undefined;
@@ -287,7 +313,7 @@ function turnEndings(messages: readonly Message[], commentary: Set<number>, opti
       stats = undefined;
       continue;
     }
-    if (message.role !== "assistant" || commentary.has(i)) continue;
+    if (message.role !== "assistant" || folded.has(i)) continue;
     if (lastReply && lastReply.observedTurn === message.observedTurn) continue;
     if (stats && stats.observedTurn !== message.observedTurn) stats = undefined;
     const text = displayMessageText(message, options?.engine, options?.streaming);

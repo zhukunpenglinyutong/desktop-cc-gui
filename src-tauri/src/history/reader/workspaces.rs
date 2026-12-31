@@ -116,6 +116,12 @@ pub(crate) fn add_workspace_inner(
     kind: Option<String>,
     parent_id: Option<String>,
 ) -> Result<Workspace, String> {
+    // Creation already holds this lease and calls attach_worktree directly.
+    // Local additions from the sidebar and plugins must serialize with removal too.
+    let local = std::path::Path::new(path.trim());
+    let _lease = (local.is_absolute() && !meta.as_ref().is_some_and(|m| m.get("wsl").is_some()))
+        .then(|| crate::git_worktree::registration_lease(local))
+        .transpose()?;
     let workspace = if let Some(parent) = parent_id {
         attach_worktree(db, path, meta, parent)?
     } else {
@@ -148,6 +154,7 @@ pub(crate) fn attach_worktree(
     }
     let branch = meta.as_ref().and_then(|m| m["worktree"]["branch"].as_str());
     crate::git_worktree::validate_linked_checkout(&parent, path, branch)?;
+    crate::git_worktree::ensure_unregistered(db, path)?;
     write_workspace(
         db,
         path,

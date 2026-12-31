@@ -14,7 +14,8 @@ const text = (turnId, text) => send({method:'item/completed',params:{
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id, method} = JSON.parse(line);
   if (method === 'initialize') return send({id,result:{}});
-  if (method === 'thread/resume') return send({id,result:{thread:{id:threadId}}});
+  if (method === 'config/read') return send({id,result:{config:{model_provider:null}}});
+  if (method === 'thread/resume') return send({id,result:{modelProvider:'openai',thread:{id:threadId}}});
   if (method === 'turn/start') {
     send({id,result:{turn:{id:'current'}}});
   } else if (method === 'thread/compact/start') {
@@ -109,7 +110,8 @@ const send = v => process.stdout.write(JSON.stringify(v) + '\n');
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id, method} = JSON.parse(line);
   if (method === 'initialize') return send({id,result:{}});
-  if (method === 'thread/resume') return send({id,result:{thread:{id:'thread-123'}}});
+  if (method === 'config/read') return send({id,result:{config:{model_provider:null}}});
+  if (method === 'thread/resume') return send({id,result:{modelProvider:'openai',thread:{id:'thread-123'}}});
   if (method !== 'turn/start') throw new Error(method);
   send({id:'answer-2',error:{code:400,message:'rejected answer'}});
   send({id:'answer-1',result:{turnId:'fast'}});
@@ -337,7 +339,8 @@ const threadId = 'thread-123';
 require('node:readline').createInterface({input:process.stdin}).on('line', line => {
   const {id, method} = JSON.parse(line);
   if (method === 'initialize') return send({id,result:{}});
-  if (method === 'thread/resume') return send({id,result:{thread:{id:threadId}}});
+  if (method === 'config/read') return send({id,result:{config:{model_provider:null}}});
+  if (method === 'thread/resume') return send({id,result:{modelProvider:'openai',thread:{id:threadId}}});
   if (method !== 'turn/start') throw new Error(method);
   send({method:'turn/started',params:{threadId,turn:{id:'current'}}});
   send({method:'turn/completed',params:{threadId,turn:{id:'old',status:'failed'}}});

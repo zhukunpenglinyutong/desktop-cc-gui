@@ -10,15 +10,17 @@ const THREAD_OPEN = "<thread_ids>";
 const THREAD_CLOSE = "</thread_ids>";
 const CLOSE = "</oai-mem-citation>";
 
-/** Whether a block starts outside Markdown code and at the beginning of a line. */
-function isPlainBlockStart(text: string, index: number): boolean {
-  const lineStart = text.lastIndexOf("\n", index - 1) + 1;
-  if (!/^ {0,3}$/.test(text.slice(lineStart, index))) return false;
-
+/** Scan Markdown once, including fences opened by a list item. */
+function citationStarts(text: string): number[] {
+  const starts: number[] = [];
   let fence: { char: string; length: number } | undefined;
   let inlineTicks = 0;
-  for (const line of text.slice(0, lineStart).split("\n")) {
-    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, ""));
+  let offset = 0;
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    const start = offset;
+    offset += raw.length + 1;
+    const match = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       if (match && match[1][0] === fence.char && match[1].length >= fence.length && !match[2].trim()) fence = undefined;
       continue;
@@ -28,7 +30,13 @@ function isPlainBlockStart(text: string, index: number): boolean {
       inlineTicks = 0;
       continue;
     }
+    const tag = line.indexOf("<");
+    if (!inlineTicks && tag >= 0 && tag <= 3 && /^ *$/.test(line.slice(0, tag))
+      && (line.startsWith(OPEN, tag) || (offset > text.length && OPEN.startsWith(line.slice(tag))))) {
+      starts.push(start + tag);
+    }
     if (!line.trim()) inlineTicks = 0;
+    if (!line.includes("`")) continue;
     for (let i = 0; i < line.length; i++) {
       if (line[i] === "\\") { i++; continue; }
       if (line[i] !== "`") continue;
@@ -40,7 +48,7 @@ function isPlainBlockStart(text: string, index: number): boolean {
       i = end - 1;
     }
   }
-  return !fence && inlineTicks === 0;
+  return starts;
 }
 
 type CitationStatus = "complete" | "partial" | "invalid";
@@ -48,14 +56,26 @@ export type MemoryCitation = { entries: string[]; rolloutIds: string[] };
 type MessageProjection = { visible: string; citation?: MemoryCitation };
 type CitationMessage = Pick<Message, "role" | "text" | "live" | "memoryCitation">;
 
-function validEntry(line: string): boolean {
-  const note = line.indexOf("|note=[");
-  if (note < 0 || line.indexOf("]", note + 7) < 0) return false;
-  const colon = line.lastIndexOf(":", note);
-  return colon > 0 && /^\d+\s*-\s*\d+$/.test(line.slice(colon + 1, note));
+/** A compact block can contain several space-separated source records. */
+function parseEntries(text: string): string[] | undefined {
+  const entries: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    let rest = line.trim();
+    while (rest) {
+      const note = rest.indexOf("|note=[");
+      if (note < 0) return undefined;
+      const colon = rest.lastIndexOf(":", note);
+      if (colon < 1 || !/^\s*\d+\s*-\s*\d+\s*$/.test(rest.slice(colon + 1, note))) return undefined;
+      const end = rest.indexOf("]", note + 7);
+      if (end < 0 || (end + 1 < rest.length && !/\s/.test(rest[end + 1]))) return undefined;
+      entries.push(rest.slice(0, end + 1));
+      rest = rest.slice(end + 1).trimStart();
+    }
+  }
+  return entries;
 }
 
-function citationStatus(text: string): CitationStatus {
+function parseCitation(text: string): MemoryCitation | "partial" | "invalid" {
   let rest = text;
   const take = (token: string): CitationStatus => {
     rest = rest.trimStart();
@@ -68,12 +88,14 @@ function citationStatus(text: string): CitationStatus {
   const first = take(OPEN);
   if (first !== "complete") return first;
   rest = rest.trimStart();
-  let entryText: string | undefined;
+  let entries: string[] | undefined;
+  let rolloutIds: string[] = [];
   if (rest.startsWith(ENTRY_OPEN)) {
     rest = rest.slice(ENTRY_OPEN.length);
     const end = rest.indexOf(ENTRY_CLOSE);
     if (end < 0) return [CLOSE, ROLLOUT_CLOSE, THREAD_CLOSE].some(tag => rest.includes(tag)) ? "invalid" : "partial";
-    entryText = rest.slice(0, end);
+    entries = parseEntries(rest.slice(0, end));
+    if (!entries) return "invalid";
     rest = rest.slice(end + ENTRY_CLOSE.length).trimStart();
   } else if (ENTRY_OPEN.startsWith(rest)) {
     return "partial";
@@ -83,69 +105,53 @@ function citationStatus(text: string): CitationStatus {
     rest = rest.slice(open.length);
     const end = rest.indexOf(close);
     if (end < 0) return rest.includes(CLOSE) ? "invalid" : "partial";
-    if (entryText === undefined && !rest.slice(0, end).trim()) return "invalid";
+    const ids = rest.slice(0, end).trim();
+    if ((!entries && !ids) || /[<>]/.test(ids)) return "invalid";
+    rolloutIds = ids.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
+      const values = line.split(/\s+/);
+      return values.every(value => /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value)) ? values : [line];
+    });
     rest = rest.slice(end + close.length);
   } else if (ROLLOUT_OPEN.startsWith(rest) || THREAD_OPEN.startsWith(rest)) {
     return "partial";
-  } else if (!entryText || !entryText.split(/\r?\n/).some(validEntry)) {
+  } else if (!entries?.length) {
     return "invalid";
   }
   const close = take(CLOSE);
   if (close !== "complete") return close;
-  return rest.trim() ? "invalid" : "complete";
+  return rest.trim() ? "invalid" : { entries: entries ?? [], rolloutIds };
 }
 
 const projectionCache = new WeakMap<object, { source: string; metadata?: CodexMemoryCitation; live: boolean; projection: MessageProjection }>();
 
-function readCitation(text: string): MemoryCitation {
-  const lines = (start: string, end: string) => {
-    const index = text.indexOf(start);
-    if (index < 0) return [];
-    const from = index + start.length;
-    const to = text.indexOf(end, from);
-    return text.slice(from, to).split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  };
-  const entries = lines(ENTRY_OPEN, ENTRY_CLOSE).flatMap((line) =>
-    line.replace(/\]\s+(?=\S[^|\r\n]*:\d+\s*-\s*\d+\|note=\[)/g, "]\n").split("\n"),
-  );
-  const ids = text.includes(ROLLOUT_OPEN) ? lines(ROLLOUT_OPEN, ROLLOUT_CLOSE) : lines(THREAD_OPEN, THREAD_CLOSE);
-  const rolloutIds = ids.flatMap((line) => {
-    const values = line.split(/\s+/);
-    return values.every((value) => /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(value))
-      ? values
-      : [line];
-  });
-  return { entries, rolloutIds };
-}
-
 function projectCodexText(text: string, live: boolean): MessageProjection {
-  const start = text.lastIndexOf(OPEN);
-  if (start >= 0 && isPlainBlockStart(text, start)) {
-    const suffix = text.slice(start);
-    const status = citationStatus(suffix);
-    if (status === "complete") {
-      let visible = text.slice(0, start);
-      const citation = readCitation(suffix);
-      while (visible.trimEnd().endsWith(CLOSE)) {
-        const prior = visible.lastIndexOf(OPEN);
-        if (prior < 0 || !isPlainBlockStart(visible, prior) || citationStatus(visible.slice(prior)) !== "complete") break;
-        const earlier = readCitation(visible.slice(prior));
-        citation.entries.unshift(...earlier.entries);
-        citation.rolloutIds.unshift(...earlier.rolloutIds);
-        visible = visible.slice(0, prior);
-      }
-      return { visible, citation };
+  if (!text.includes(OPEN) && (!live || !text.includes("<"))) return { visible: text };
+  const starts = citationStarts(text);
+  // A final "<" may belong to an unfinished inner tag.
+  if (live && starts.length > 1 && text.length - starts[starts.length - 1] < OPEN.length
+    && parseCitation(text.slice(starts[starts.length - 2])) === "partial") starts.pop();
+  const blocks: MemoryCitation[] = [];
+  let end = text.length;
+  for (let i = starts.length - 1; i >= 0; i--) {
+    const block = parseCitation(text.slice(starts[i], end));
+    if (block === "invalid") break;
+    if (block === "partial") {
+      if (!live || end !== text.length) break;
+    } else {
+      blocks.push(block);
     }
-    if (live && status === "partial") return { visible: text.slice(0, start) };
+    end = starts[i];
   }
-  if (live) {
-    for (let length = Math.min(OPEN.length - 1, text.length); length > 0; length--) {
-      if (!text.endsWith(OPEN.slice(0, length))) continue;
-      const index = text.length - length;
-      if (isPlainBlockStart(text, index)) return { visible: text.slice(0, index) };
-    }
-  }
-  return { visible: text };
+  const visible = text.slice(0, end);
+  if (!blocks.length) return { visible };
+  blocks.reverse();
+  return {
+    visible,
+    citation: {
+      entries: blocks.flatMap(block => block.entries),
+      rolloutIds: blocks.flatMap(block => block.rolloutIds),
+    },
+  };
 }
 
 function messageProjection(
@@ -186,4 +192,18 @@ export function memoryCitationOf(
 ): MemoryCitation | undefined {
   if (streaming && message.live === true && !message.memoryCitation) return undefined;
   return messageProjection(message, engine, streaming).citation;
+}
+
+/** Compare history footers and structured stream metadata using the same fields. */
+export function codexSourceOf(row: CitationMessage): CodexMemoryCitation | undefined {
+  if (row.memoryCitation) return row.memoryCitation;
+  const source = memoryCitationOf(row, "codex");
+  if (!source) return undefined;
+  const entries = source.entries.map(entry => {
+    const note = entry.indexOf("|note=[");
+    const colon = entry.lastIndexOf(":", note);
+    const [lineStart, lineEnd] = entry.slice(colon + 1, note).split("-").map(Number);
+    return { path: entry.slice(0, colon), lineStart, lineEnd, note: entry.slice(note + 7, -1) };
+  });
+  return { entries, threadIds: source.rolloutIds };
 }

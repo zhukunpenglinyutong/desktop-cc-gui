@@ -5,6 +5,7 @@ import { COMPACT_SUMMARY_ROLE } from "../internal-rows";
 import {
   findTimelineMatches,
   paintSearchHighlights,
+  processMatchRange,
   rowSearchText,
   scrollMatchIntoView,
 } from "./timeline-search";
@@ -94,6 +95,15 @@ describe("findTimelineMatches", () => {
 
     expect(findTimelineMatches(rows, "答复")).toHaveLength(1);
     expect(findTimelineMatches(rows, "MEMORY.md:302-302")).toHaveLength(1);
+  });
+
+  it("locates a short process step after a length-changing lowercase conversion", () => {
+    const rows = buildRows([msg(1, "thinking", "İ"), msg(2, "tool", "A"), msg(3, "thinking", "后续")]);
+    const [match] = findTimelineMatches(rows, "a");
+    expect(match).toEqual({ rowIndex: 0, start: 2, end: 3 });
+    const row = rows[match.rowIndex];
+    if (row.kind !== "process") throw new Error("Expected a process row");
+    expect(processMatchRange(row.items, match)).toEqual({ first: 1, last: 1, start: 0, end: 1 });
   });
 
   it("does not overlap occurrences", () => {

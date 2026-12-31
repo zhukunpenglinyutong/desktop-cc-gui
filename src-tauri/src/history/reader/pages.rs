@@ -384,17 +384,32 @@ fn subagent_history_row(message: &Message, delegation: bool) -> Message {
         row.text = message.text.clone();
         row.args = message.args.clone();
         row.todos = message.todos.clone();
-        // Status snapshots and result presence matter; the full output still
-        // lives in the paginated timeline and need not cross IPC twice.
-        row.result = message
-            .result
-            .as_ref()
-            .map(|result| match result.get("details") {
-                Some(details) => serde_json::json!({ "details": details }),
-                None => serde_json::Value::Bool(true),
-            });
+        row.result = message.result.as_ref().map(compact_agent_result);
     }
     row
+}
+
+/// Match resultFailed in edit-results.ts without copying tool output into
+/// every history page. A plain true still represents a settled result.
+fn compact_agent_result(result: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let mut summary = serde_json::Map::new();
+    if let Some(details) = result.get("details") {
+        summary.insert("details".into(), details.clone());
+    }
+    for (key, value) in [("isError", true), ("is_error", true), ("success", false)] {
+        if result.get(key).and_then(Value::as_bool) == Some(value) {
+            summary.insert(key.into(), Value::Bool(value));
+        }
+    }
+    if let Some(status @ ("failed" | "declined")) = result.get("status").and_then(Value::as_str) {
+        summary.insert("status".into(), Value::String(status.into()));
+    }
+    if summary.is_empty() {
+        Value::Bool(true)
+    } else {
+        Value::Object(summary)
+    }
 }
 
 /// Slice a cached parse into a page (shared by local and remote loaders).
@@ -529,6 +544,57 @@ pub(super) fn remote_session_page_blocking(
         force_reload,
     )?;
     Ok(page_from_cached(&cached, limit, before_seq))
+}
+
+/// Sync body of `load_all_session_messages` for a local transcript.
+pub(super) fn load_all_session_messages_blocking(
+    db: &crate::db::Db,
+    engine: &str,
+    session_id: &str,
+    workspace: &str,
+    expected_path: &str,
+) -> Result<Vec<Message>, String> {
+    let path = db
+        .read()
+        .query_row(
+            "SELECT file_path FROM sessions WHERE engine=?1 AND session_id=?2 AND workspace_path=?3",
+            rusqlite::params![engine, session_id, workspace],
+            |row| row.get::<_, String>(0).map(PathBuf::from),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .filter(|path| path.to_str() == Some(expected_path) && !expected_path.is_empty())
+        .ok_or_else(|| "export_source_mismatch".to_string())?;
+    let (accepted_frames, _) = db.accepted_internal_frames(engine, session_id)?;
+    if engine == "opencode" {
+        let actual = crate::history::split_opencode_db_path(&path)
+            .map(|(_, id)| id)
+            .or_else(|| path.file_stem()?.to_str().map(str::to_owned));
+        if actual.as_deref() != Some(session_id) {
+            return Err("export_source_mismatch".into());
+        }
+        let mut messages =
+            crate::history::extract::export_opencode_session(&path, &accepted_frames)?;
+        crate::history::images::externalize_messages(&mut messages);
+        return Ok(messages);
+    }
+    if engine == "agy" {
+        return Ok(crate::history::agy::read_agy_session(&path, &accepted_frames, true)?.messages);
+    }
+    crate::history::extract::export_line_messages(
+        engine,
+        &path,
+        &accepted_frames,
+        session_id,
+        |cwd| {
+            // The scanner maps Pi's canonical cwd back to a trusted workspace alias.
+            Ok(cwd == workspace
+                || (engine == "pi"
+                    && crate::workspace_extensions::trusted_pi_root(db, workspace, None)?
+                        .as_deref()
+                        == Some(Path::new(cwd))))
+        },
+    )
 }
 
 #[tauri::command]

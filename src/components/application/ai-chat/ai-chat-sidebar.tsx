@@ -1,15 +1,22 @@
 "use client";
 
 import type { ReactNode, Ref } from "react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isWeb } from "@/lib/platform";
+import { useWorktreeStore } from "@/features/worktree/store";
+import Archive from "lucide-react/dist/esm/icons/archive";
+import ArrowLeft from "lucide-react/dist/esm/icons/arrow-left";
+import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
+import ChevronsDownUp from "lucide-react/dist/esm/icons/chevrons-down-up";
+import Undo2 from "lucide-react/dist/esm/icons/undo-2";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import { WORKSPACE_DROP_TARGET_ATTR } from "./workspace-sortable-list";
 import {
   ARCHIVED_SECTION_ID,
   useCollapsedGroups,
   useExpandedWorkspaces,
+  useWorkspaceCollapseScroll,
   useSearchPalette,
   useWorkspaceMenu,
   useBlankMenu,
@@ -20,7 +27,7 @@ import { SidebarBrandRow, SidebarContextMenus, SidebarDragStrip, SidebarFooter, 
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
 import { SessionEngineFilterContext, useSessionEngineFilter } from "@/components/application/ai-chat/session-engine-filter";
 import { SessionEngineFilterMenu } from "@/components/application/ai-chat/session-engine-filter-menu";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadAction, WorkspaceGroupHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
 export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
@@ -33,56 +40,58 @@ export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/a
  * footer, context menus) lives in sidebar-chrome.tsx.
  */
 
-function WorkspaceSectionSwitcher({
-  count,
-  view,
-  onChange,
-  headerActions,
-  onAddWorkspace,
-}: {
-  count: number;
-  view: "workspaces" | "archived";
-  onChange: (view: "workspaces" | "archived") => void;
-  headerActions?: ReactNode;
+const buttonBase = "flex cursor-pointer items-center outline-none transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-border-focus-ring motion-reduce:transition-none";
+const toolbarButton = cx(
+  buttonBase, "size-7 justify-center rounded-full text-foreground-icon-secondary disabled:cursor-default disabled:opacity-40",
+  "enabled:hover:bg-background-tertiary-hover/55 enabled:hover:text-foreground-icon-primary",
+);
+const archiveButton = cx(
+  buttonBase, "min-w-0 gap-2 rounded-lg px-2 text-body-2-medium text-text-primary/80 hover:bg-background-secondary-hover hover:text-text-primary",
+);
+const dropHighlight = "data-[drop-hover=true]:bg-background-secondary-hover data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active";
+
+function WorkspaceToolbar({ tree, onToggleAll, onAddWorkspace }: {
+  tree: SidebarTree;
+  onToggleAll: () => void;
   onAddWorkspace?: () => void;
 }) {
   const { t } = useTranslation();
+  const { topLevelRepos, canRestore, canCollapse, engineFilter, updateFilter } = tree;
+  const label = t(canRestore ? "chat.restoreExpandedWorkspaces" : "chat.collapseAllWorkspaces");
+  const Icon = canRestore ? Undo2 : ChevronsDownUp;
   return (
-    <div className="mb-2 flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-1 border-b border-border-button-default/60 pb-2">
-      <div role="tablist" aria-label={t("chat.workspaces")} className="flex w-max max-w-full items-stretch gap-0.5 rounded-lg bg-background-primary-default p-0.5">
-        {([
-          { id: "workspaces", label: t("chat.workspaces") },
-          { id: "archived", label: t("chat.archivedWorkspaces", { count }) },
-        ] as const).map((item) => (
-          <button key={item.id} type="button" role="tab" id={`sidebar-${item.id}-tab`}
-            {...{ [WORKSPACE_DROP_TARGET_ATTR]: item.id === "archived" ? ARCHIVED_SECTION_ID : "" }}
-            aria-selected={view === item.id} aria-controls={`sidebar-${item.id}-panel`}
-            tabIndex={view === item.id ? 0 : -1} onClick={() => onChange(item.id)}
-            onKeyDown={(event) => {
-              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-              event.preventDefault();
-              const next = item.id === "workspaces" ? "archived" : "workspaces";
-              onChange(next);
-              document.getElementById(`sidebar-${next}-tab`)?.focus();
-            }}
-            className={cx("min-h-6 rounded-md px-1 text-caption-1-medium outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring data-[drop-hover=true]:ring-1 data-[drop-hover=true]:ring-border-button-active", view === item.id ? "bg-background-secondary-hover text-text-primary shadow-xs data-[drop-hover=true]:bg-background-secondary-hover" : "text-text-tertiary hover:text-text-secondary data-[drop-hover=true]:bg-background-secondary-hover")}
+    <div className="@container mb-2 shrink-0 border-b border-border-button-default/60 pb-2">
+      <div className="flex flex-wrap items-center justify-between gap-y-1 @max-[205px]:-mx-1">
+        <h2
+          id="sidebar-workspaces-heading"
+          {...{ [WORKSPACE_DROP_TARGET_ATTR]: "" }}
+          className={cx(
+            "flex min-h-7 items-center gap-1.5 rounded-lg pl-2 text-body-2-semibold text-text-primary/80",
+            "@max-[205px]:gap-1 @max-[205px]:pl-1 @max-[205px]:text-caption-1-semibold",
+            dropHighlight,
+          )}
+        >
+          {t("chat.workspaces")} <span className="text-caption-2-medium text-text-tertiary tabular-nums">{topLevelRepos.length}</span>
+        </h2>
+        <div className="ml-auto flex shrink-0 items-center gap-0.5 @max-[205px]:gap-0">
+          <button
+            type="button"
+            title={label}
+            aria-label={label}
+            aria-controls="sidebar-workspaces-panel"
+            disabled={!canRestore && !canCollapse}
+            onClick={onToggleAll}
+            className={cx(toolbarButton, canRestore && "text-button-ghost-foreground")}
           >
-            {item.label}
+            <Icon className="size-4" aria-hidden />
           </button>
-        ))}
-      </div>
-      {/* Keep the same header height in both views. Otherwise a wrapped
-          toolbar disappearing can clamp the hidden list's scrollTop. */}
-      <div
-        className={cx("ml-auto flex shrink-0 items-center gap-0.5 empty:hidden", view === "archived" && "invisible")}
-        {...(view === "archived" ? { inert: "" } : {})}
-      >
-        {headerActions}
-        {!isWeb && (
-          <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className="flex size-7 cursor-pointer items-center justify-center rounded-full text-foreground-icon-secondary transition-colors duration-150 hover:bg-background-tertiary-hover/55 hover:text-foreground-icon-primary">
-            <FolderPlus className="size-4" aria-hidden />
-          </button>
-        )}
+          <SessionEngineFilterMenu repos={topLevelRepos} filter={engineFilter} onChange={updateFilter} />
+          {!isWeb && (
+            <button type="button" aria-label={t("chat.addWorkspace")} title={t("chat.addWorkspaceHint")} onClick={onAddWorkspace} className={toolbarButton}>
+              <FolderPlus className="size-4" aria-hidden />
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -127,7 +136,8 @@ interface AiChatSidebarProps {
   /** Blank-area menu「新建分组」commit: returns a localized validation error
    *  (keeps the composer open), or null when the name was accepted. */
   onCreateGroup?: (name: string) => string | null;
-  /** 新建会话 nav entry: start a new chat in the current workspace. */
+  revealWorkspace?: { id: string } | null;
+  onGroupAction?: WorkspaceGroupHandler;
   onNewSession?: () => void;
   /** 新建浏览器 nav entry (desktop only): open a browser tab. */
   onNewBrowser?: () => void;
@@ -181,14 +191,9 @@ function useSidebarTree(options: AiChatSidebarProps) {
     () => (sections ? sections.flatMap((section) => section.repos) : repos),
     [sections, repos],
   );
-  // Worktree 子行也进展开集/搜索面板的数据源：跟着父行扁平化。
-  const allRepos = useMemo(
-    () => topLevelRepos.flatMap((repo) => [repo, ...(repo.worktrees ?? [])]),
-    [topLevelRepos],
-  );
-  // 引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
-  const { filter: engineFilter, setHidden, setGrouped } = useSessionEngineFilter();
-  const { isRepoExpanded, toggleRepoExpanded } = useExpandedWorkspaces(allRepos, activeThreadId);
+  // 排序和引擎筛选只作用于侧栏树（全局），⌘L 搜索面板与页签不受影响。
+  const { filter: engineFilter, updateFilter } = useSessionEngineFilter();
+  const expansion = useExpandedWorkspaces(topLevelRepos, activeThreadId);
   const { workspaceMenu, closeWorkspaceMenu, openWorkspaceMenu, openArchivedMenu } =
     useWorkspaceMenu(onWorkspaceAlias, onSetWorkspaceArchived, onSetWorkspacePinned);
   const { blankMenu, openBlankMenu, closeBlankMenu } = useBlankMenu();
@@ -198,8 +203,8 @@ function useSidebarTree(options: AiChatSidebarProps) {
   );
   const groups = useGroupActions(options);
   return {
-    repos, topLevelRepos, allRepos, engineFilter, setHidden, setGrouped,
-    isRepoExpanded, toggleRepoExpanded, workspaceMenu, closeWorkspaceMenu,
+    repos, topLevelRepos, engineFilter, updateFilter, ...expansion,
+    workspaceMenu, closeWorkspaceMenu,
     openWorkspaceMenu, openArchivedMenu, blankMenu, openBlankMenu, closeBlankMenu,
     threadMenu, openThreadMenu, closeThreadMenu, ...groups,
   };
@@ -214,71 +219,140 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
     onRemoveWorkspace, onNewWorktree, onCreateGroup,
   } = options;
   const {
-    repos, topLevelRepos, allRepos, engineFilter, setHidden, setGrouped,
+    repos, topLevelRepos, allRepos, engineFilter,
     isRepoExpanded, toggleRepoExpanded, openWorkspaceMenu, openArchivedMenu,
     openBlankMenu, openThreadMenu, creatingGroup, setCreatingGroup,
     handleCreateGroupCommit, collapsedGroups, toggleGroup, handleDropWorkspaceToSection,
   } = tree;
   const { t } = useTranslation();
   const [workspaceView, setWorkspaceView] = useState<"workspaces" | "archived">("workspaces");
+  // Reveal once per explicit destination, including re-focusing a pending
+  // draft. Do not undo a subsequent manual collapse on a catalog refresh.
+  const revealed = useRef<typeof options.revealWorkspace>(null);
+  const target = options.revealWorkspace;
+  useLayoutEffect(() => {
+    if (!target || target === revealed.current) return;
+    const parent = topLevelRepos.find(repo => repo.id === target.id || repo.worktrees?.some(w => w.id === target.id));
+    if (!parent) return;
+    revealed.current = target;
+    setWorkspaceView("workspaces");
+    const section = sections?.find(s => s.repos.includes(parent));
+    if (section?.id && collapsedGroups.has(section.id)) toggleGroup(section.id);
+    if (!isRepoExpanded(parent)) toggleRepoExpanded(parent);
+    const child = parent.worktrees?.find(w => w.id === target.id);
+    if (child && parent.id) {
+      const worktrees = useWorktreeStore.getState();
+      if (worktrees.collapsedGroups[parent.id]) worktrees.toggleGroupCollapsed(parent.id);
+      if (!isRepoExpanded(child)) toggleRepoExpanded(child);
+    }
+  }, [target, sections, topLevelRepos, collapsedGroups, toggleGroup, isRepoExpanded, toggleRepoExpanded]);
+
+  const archived = workspaceView === "archived";
+  const openArchive = useRef<HTMLButtonElement>(null);
+  const goBack = useRef<HTMLButtonElement>(null);
+  const focusAfterSwitch = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    focusAfterSwitch.current?.focus({ preventScroll: true });
+    focusAfterSwitch.current = null;
+  }, [workspaceView]);
+
+  const { list, handleToggleAll } = useWorkspaceCollapseScroll(tree, archived);
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <WorkspaceSectionSwitcher
-        count={archivedRepos.length}
-        view={workspaceView}
-        onChange={setWorkspaceView}
-        onAddWorkspace={onAddWorkspace}
-        headerActions={
-          <SessionEngineFilterMenu
-            repos={topLevelRepos}
-            filter={engineFilter}
-            onHiddenChange={setHidden}
-            onGroupedChange={setGrouped}
-          />
-        }
-      />
-      <div className="relative flex min-h-0 flex-1 flex-col">
+    <div className="relative min-h-0 flex-1">
+      {/* Each view owns its fixed chrome. Hiding the archive entry must not
+          resize the workspace scroller and clamp its position at the end. */}
+      <div
+        aria-hidden={archived}
+        {...(archived ? { inert: "" } : {})}
+        className={cx("absolute inset-0 flex flex-col", archived && "invisible pointer-events-none")}
+      >
+        <WorkspaceToolbar tree={tree} onToggleAll={handleToggleAll} onAddWorkspace={onAddWorkspace} />
+        {/* Browser scroll anchoring competes with explicit undo and can
+            follow the old row even after a wheel gesture cancelled it. */}
         <div
-          role="tabpanel" id="sidebar-workspaces-panel" aria-labelledby="sidebar-workspaces-tab"
-          aria-hidden={workspaceView !== "workspaces"}
-          style={{ visibility: workspaceView === "workspaces" ? "visible" : "hidden", pointerEvents: workspaceView === "workspaces" ? "auto" : "none" }}
-          className="absolute inset-0 flex min-h-0 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none pb-12"
+          id="sidebar-workspaces-panel" role="region" aria-labelledby="sidebar-workspaces-heading"
+          ref={list}
+          className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain scrollbar-none pb-12 [overflow-anchor:none]"
           onContextMenu={onCreateGroup ? openBlankMenu : undefined}
         >
-          <>
-            <SessionEngineFilterContext.Provider value={engineFilter}>
-              <WorkspaceSection
-                repos={repos}
-                sections={sections}
-                beforeTree={workspaceMonitor}
-                collapsedGroups={collapsedGroups}
-                isRepoExpanded={isRepoExpanded}
-                onToggleRepo={toggleRepoExpanded}
-                activeThreadId={activeThreadId}
-                onThreadSelect={onThreadSelect}
-                onThreadAction={onThreadAction}
-                onThreadContextMenu={openThreadMenu}
-                onRemoveWorkspace={onRemoveWorkspace}
-                onNewSessionInWorkspace={onNewSessionInWorkspace}
-                onNewWorktree={onNewWorktree}
-                onReorderWorkspaces={onReorderWorkspaces}
-                onToggleGroup={toggleGroup}
-                onRepoContextMenu={openWorkspaceMenu}
-                onDropWorkspaceToSection={handleDropWorkspaceToSection}
-                creatingGroup={creatingGroup}
-                onCreateGroup={onCreateGroup && handleCreateGroupCommit}
-                onCreateGroupCancel={() => setCreatingGroup(false)}
-              />
-            </SessionEngineFilterContext.Provider>
-            {allRepos.length === 0 && (
-              <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
-            )}
-          </>
+          <SessionEngineFilterContext.Provider value={engineFilter}>
+            <WorkspaceSection
+              repos={repos}
+              sections={sections}
+              beforeTree={workspaceMonitor}
+              collapsedGroups={collapsedGroups}
+              isRepoExpanded={isRepoExpanded}
+              onToggleRepo={toggleRepoExpanded}
+              activeThreadId={activeThreadId}
+              onThreadSelect={onThreadSelect}
+              onThreadAction={onThreadAction}
+              onThreadContextMenu={openThreadMenu}
+              onRemoveWorkspace={onRemoveWorkspace}
+              onNewSessionInWorkspace={onNewSessionInWorkspace}
+              onNewWorktree={onNewWorktree}
+              onReorderWorkspaces={onReorderWorkspaces}
+              onToggleGroup={toggleGroup}
+              onGroupAction={options.onGroupAction}
+              onStartGroup={onCreateGroup ? () => setCreatingGroup(true) : undefined}
+              onRepoContextMenu={openWorkspaceMenu}
+              onDropWorkspaceToSection={handleDropWorkspaceToSection}
+              creatingGroup={creatingGroup}
+              onCreateGroup={onCreateGroup && handleCreateGroupCommit}
+              onCreateGroupCancel={() => setCreatingGroup(false)}
+            />
+          </SessionEngineFilterContext.Provider>
+          {allRepos.length === 0 && !sections?.length && !creatingGroup && (
+            <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
+          )}
         </div>
-        <div role="tabpanel" id="sidebar-archived-panel" aria-labelledby="sidebar-archived-tab" aria-hidden={workspaceView !== "archived"} style={{ visibility: workspaceView === "archived" ? "visible" : "hidden", pointerEvents: workspaceView === "archived" ? "auto" : "none" }} className="absolute inset-0 flex min-h-0 flex-col overflow-y-auto overscroll-contain scrollbar-none pb-12">
+        <div className="-mb-1.5 shrink-0 border-t border-separator-border pt-1.5">
+          <button
+            id="sidebar-open-archive" type="button" ref={openArchive}
+            {...{ [WORKSPACE_DROP_TARGET_ATTR]: ARCHIVED_SECTION_ID }}
+            aria-label={t("chat.archivedWorkspaces", { count: archivedRepos.length })}
+            aria-controls="sidebar-archived-panel"
+            onClick={() => {
+              focusAfterSwitch.current = goBack.current;
+              setWorkspaceView("archived");
+            }}
+            className={cx(archiveButton, "min-h-9 w-full", dropHighlight)}
+          >
+            <Archive className="size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+            {t("chat.archived")} <span className="ml-auto text-caption-2-medium text-text-tertiary tabular-nums">{archivedRepos.length}</span>
+            <ChevronRight className="size-3.5 shrink-0 text-foreground-icon-secondary" aria-hidden />
+          </button>
+        </div>
+      </div>
+      <div
+        aria-hidden={!archived}
+        {...(!archived ? { inert: "" } : {})}
+        className={cx("absolute inset-0 flex flex-col", !archived && "invisible pointer-events-none")}
+      >
+        <div className="mb-2 shrink-0 border-b border-border-button-default/60 pb-2">
+          <button
+            id="sidebar-back-to-workspaces" type="button" ref={goBack}
+            aria-label={t("chat.backToWorkspaces")} title={t("chat.backToWorkspaces")}
+            aria-controls="sidebar-workspaces-panel"
+            onClick={() => {
+              focusAfterSwitch.current = openArchive.current;
+              setWorkspaceView("workspaces");
+            }}
+            className={cx(archiveButton, "min-h-7")}
+          >
+            <ArrowLeft className="size-4 shrink-0" aria-hidden />
+            {t("chat.archived")} <span className="text-caption-2-medium text-text-tertiary tabular-nums">{archivedRepos.length}</span>
+          </button>
+        </div>
+        <div
+          id="sidebar-archived-panel" role="region"
+          aria-label={t("chat.archivedWorkspaces", { count: archivedRepos.length })}
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain scrollbar-none pb-12"
+        >
           <ArchivedSection
             repos={archivedRepos}
             onRepoContextMenu={openArchivedMenu}
+            onSetWorkspaceArchived={options.onSetWorkspaceArchived}
           />
         </div>
       </div>
@@ -313,7 +387,7 @@ export const AiChatSidebar = memo(function AiChatSidebar(options: AiChatSidebarP
       )}
     >
       {!flat && <SidebarDragStrip onClose={onClose} onOpenSearch={openSearch} />}
-      <div className="flex min-h-0 w-full flex-1 flex-col gap-3 p-3">
+      <div className="flex min-h-0 w-full flex-1 flex-col gap-3 px-3 pt-3 pb-2">
         {flat && <SidebarBrandRow onOpenSearch={openSearch} />}
 
         <SidebarPrimaryNav

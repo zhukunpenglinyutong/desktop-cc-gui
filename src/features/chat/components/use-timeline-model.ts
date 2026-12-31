@@ -61,7 +61,6 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   // must still animate the first live tools.
   const [seenTools] = useState(() => new Set<string>(collectToolKeys(rows)));
   const [processChoices] = useState<ProcessExpansionChoices>(() => ({ groups: new Map(), tools: new Set() }));
-  const codex = scoped?.engine === "codex";
   const [primed, setPrimed] = useState(() => rows.length > 0);
   if (!primed && rows.length > 0) {
     for (const key of collectToolKeys(rows)) seenTools.add(key);
@@ -116,8 +115,9 @@ export function useTimelineModel(session: SessionState, streaming: boolean) {
   const count = rows.length + (streaming || session.compaction ? 1 : 0);
 
   return {
-    items, rows, currentRows, codex, processChoices, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
+    items, rows, currentRows, processChoices, forkAnchors, anchors, seenTools, lastProcessKey, processAnswered,
     turnLive, turnStartSeq, compactCommandSeq, count,
+    codex: scoped?.engine === "codex",
   };
 }
 
@@ -135,6 +135,9 @@ export function useTimelineVirtualizer(
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 160,
     overscan: 4,
+    // Measuring a row above the viewport can notify React while it attaches
+    // the row ref. Let that commit finish before rendering the new sizes.
+    useFlushSync: false,
     // Keep the visible row by key when an earlier history page arrives.
     anchorTo: "end",
     // End anchoring also pins row resizes within this distance. A negative

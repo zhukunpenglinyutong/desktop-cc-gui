@@ -44,7 +44,7 @@ fn system_memory_preserves_known_zero_swap_but_rejects_unknown_or_invalid_values
 fn ring_is_bounded_by_capacity_and_monotonic_age() {
     assert_eq!(RETENTION, Duration::from_secs(300));
     assert_eq!(SAMPLE_CAPACITY, 60);
-    let mut cache = Cache::new();
+    let mut cache = Cache::new(true);
     let now = Instant::now();
     for index in 0..150 {
         cache.push(
@@ -59,7 +59,7 @@ fn ring_is_bounded_by_capacity_and_monotonic_age() {
 
 #[test]
 fn report_expires_samples_at_five_minutes_without_another_collection() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     state.cache.lock().unwrap().push(
         Instant::now() - Duration::from_secs(301),
         Sample::unavailable("test"),
@@ -73,7 +73,7 @@ fn report_expires_samples_at_five_minutes_without_another_collection() {
 
 #[test]
 fn disabled_sampling_clears_cache_stays_idle_and_reenables_with_fresh_cpu_baseline() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     state
@@ -118,30 +118,35 @@ fn disabled_sampling_clears_cache_stays_idle_and_reenables_with_fresh_cpu_baseli
 }
 
 #[test]
-fn native_preference_defaults_true_and_survives_restart() {
+fn native_preference_defaults_off_and_survives_restart() {
     let directory = std::env::temp_dir().join(format!("ccgui-metrics-{}", uuid::Uuid::new_v4()));
     let path = directory.join("performance-diagnostics.json");
     {
         let state = MetricsState::load_from(path.clone()).unwrap();
-        assert!(state.report().unwrap().enabled);
-        assert!(!state.set_enabled(false, |_| {}).unwrap());
+        assert!(!state.report().unwrap().enabled);
+        assert_eq!(state.report().unwrap().status, "disabled");
+        assert!(state.lifecycle.lock().unwrap().worker.is_none());
+        assert!(!path.exists());
+        assert!(state.set_enabled(true, |_| {}).unwrap());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
+                .unwrap(),
+            serde_json::json!({"enabled": true})
+        );
     }
     {
         let state = MetricsState::load_from(path.clone()).unwrap();
+        assert!(state.enabled().unwrap());
+        assert!(state.lifecycle.lock().unwrap().worker.is_some());
+        assert!(!state.set_enabled(false, |_| {}).unwrap());
+    }
+    {
+        let state = MetricsState::load_from(path).unwrap();
         assert_eq!(state.report().unwrap().status, "disabled");
         assert!(!state.enabled().unwrap());
         assert!(state.lifecycle.lock().unwrap().worker.is_none());
         assert!(state.cached_app_metrics().is_err());
-        assert!(state.set_enabled(true, |_| {}).unwrap());
     }
-    let state = MetricsState::load_from(path.clone()).unwrap();
-    assert!(state.enabled().unwrap());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
-            .unwrap(),
-        serde_json::json!({"enabled": true})
-    );
-    drop(state);
     std::fs::remove_dir_all(directory).unwrap();
 }
 
@@ -149,7 +154,7 @@ fn native_preference_defaults_true_and_survives_restart() {
 fn failed_preference_write_does_not_change_state_or_emit() {
     let path = std::env::temp_dir().join(format!("ccgui-metrics-{}", uuid::Uuid::new_v4()));
     std::fs::write(&path, "not a directory").unwrap();
-    let mut state = MetricsState::empty();
+    let mut state = MetricsState::empty(true);
     state.preference_path = Some(path.join("preference.json"));
     assert!(state
         .set_enabled(false, |_| panic!("must not emit on failure"))
@@ -226,7 +231,7 @@ fn disable_joins_inflight_collection_and_drops_collector_before_notifying() {
             let _ = self.0.send(());
         }
     }
-    let state = Arc::new(MetricsState::empty());
+    let state = Arc::new(MetricsState::empty(true));
     let (started_sender, started_receiver) = mpsc::channel();
     let (release_sender, release_receiver) = mpsc::channel();
     let (dropped_sender, dropped_receiver) = mpsc::channel();
@@ -309,7 +314,7 @@ fn concurrent_toggles_keep_persistence_cache_and_notifications_in_order() {
 
 #[test]
 fn startup_cache_single_sampler_and_prompt_cleanup() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     assert!(state.cached_app_metrics().is_err());
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -343,7 +348,7 @@ fn startup_cache_single_sampler_and_prompt_cleanup() {
 
 #[test]
 fn cache_does_not_turn_unavailable_or_baseline_cpu_into_zero() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     let mut sample = Sample::unavailable("processRefreshFailed");
     sample.main_memory_bytes = Some(123);
     state.cache.lock().unwrap().push(Instant::now(), sample);
@@ -370,7 +375,7 @@ fn cache_does_not_turn_unavailable_or_baseline_cpu_into_zero() {
 
 #[test]
 fn background_sampling_progresses_without_any_ipc_polls_and_drop_joins() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     let (sender, receiver) = mpsc::channel();
@@ -392,7 +397,7 @@ fn background_sampling_progresses_without_any_ipc_polls_and_drop_joins() {
 
 #[test]
 fn collection_never_holds_the_cache_lock() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     let (started_sender, started_receiver) = mpsc::channel();
     let (release_sender, release_receiver) = mpsc::channel();
     state
@@ -415,7 +420,7 @@ fn collection_never_holds_the_cache_lock() {
 
 #[test]
 fn stale_cache_is_not_returned_as_live_metrics() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     state.cache.lock().unwrap().push(
         Instant::now() - Duration::from_secs(20),
         Sample::unavailable("test"),
@@ -426,7 +431,7 @@ fn stale_cache_is_not_returned_as_live_metrics() {
 
 #[test]
 fn sampler_panic_is_exported_as_unavailable_not_success() {
-    let state = MetricsState::empty();
+    let state = MetricsState::empty(true);
     state
         .start_sampler(Duration::from_secs(60), || panic!("test sampler failure"))
         .unwrap();
@@ -446,11 +451,14 @@ fn sampler_panic_is_exported_as_unavailable_not_success() {
 }
 
 #[test]
-fn new_starts_real_sampler_and_commands_only_read_its_cache() {
+fn real_sampler_starts_only_after_opt_in_and_commands_only_read_its_cache() {
+    let state = MetricsState::new();
+    assert!(!state.enabled().unwrap());
+    assert!(state.lifecycle.lock().unwrap().worker.is_none());
     if !sysinfo::IS_SUPPORTED_SYSTEM {
         return;
     }
-    let state = MetricsState::new();
+    assert!(state.set_enabled(true, |_| {}).unwrap());
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let report = state.report().unwrap();

@@ -60,12 +60,14 @@ async fn create_list_merged_remove_round_trip() {
     .unwrap();
     assert!(merged);
 
-    let result = git_worktree_remove(
+    let result = remove_worktree(
+        None,
         repo_dir.to_string_lossy().into_owned(),
         target.to_string_lossy().into_owned(),
         Some("feat-x".to_string()),
         true,
         None,
+        false,
     )
     .await
     .unwrap();

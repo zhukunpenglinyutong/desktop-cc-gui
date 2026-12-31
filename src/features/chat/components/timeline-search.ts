@@ -33,6 +33,7 @@ export interface TimelineMatch {
 interface ProcessMatchRange {
   first: number;
   last: number;
+  occurrence?: number;
   start: number;
   end: number;
 }
@@ -86,14 +87,26 @@ export function clearSearchHighlights(): void {
   CSS.highlights.delete(HIGHLIGHT_CURRENT);
 }
 
-/** A thought and a tool label each render a single plain text node. Only
- * visit the mounted page and never include controls between two items. */
-function processRanges(root: HTMLElement, rowIndex: number, match: ProcessMatchRange) {
+/** Offsets work for plain tool labels and thoughts. Markdown can change
+ * offsets, so locate the selected occurrence within its rendered body. */
+function processRanges(
+  root: HTMLElement, rowIndex: number, match: ProcessMatchRange, query: string, options?: TextSearchOptions,
+) {
   const ranges: Range[] = [];
   const nodes = root.querySelectorAll<HTMLElement>(`[data-index="${rowIndex}"] [data-process-text]`);
   for (const element of nodes) {
     const index = Number(element.dataset.processText);
     if (index < match.first || index > match.last) continue;
+    if (element.hasAttribute("data-process-markdown") && match.first === match.last) {
+      const found = findTextMatches(element, query, options)[match.occurrence ?? 0];
+      if (found) {
+        const range = new Range();
+        range.setStart(found.node, found.start);
+        range.setEnd(found.node, found.end);
+        ranges.push(range);
+      }
+      continue;
+    }
     const node = element.firstChild;
     if (!(node instanceof Text)) continue;
     const start = index === match.first ? match.start : 0;
@@ -135,11 +148,12 @@ export function paintSearchHighlights(
   const all: Range[] = [];
   const currentRowRanges: Range[] = [];
   const parts = processMatch && currentRowIndex !== null
-    ? processRanges(root, currentRowIndex, processMatch)
+    ? processRanges(root, currentRowIndex, processMatch, query, options)
     : undefined;
   for (const match of findTextMatches(root, query, options)) {
     const parent = match.node.parentElement;
-    if (parent?.closest("[data-process-row]") && !parent.hasAttribute("data-process-text")) continue;
+    if (parent?.closest("[data-memory-citation]")) continue;
+    if (parent?.closest("[data-process-row]") && !parent.closest("[data-process-text]")) continue;
     const rowIndex = Number(parent?.closest("[data-index]")?.getAttribute("data-index"));
     if (rowIndex === currentRowIndex && parts?.some((part) =>
       part.startContainer === match.node && part.startOffset === match.start && part.endOffset === match.end

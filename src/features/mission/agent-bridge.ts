@@ -1,6 +1,7 @@
 import { listenMissionAgentEvents, type EngineEventPayload } from "@/lib/events";
 import { ipc } from "@/lib/ipc";
 import { missionId } from "./ids";
+import { displayMessageText } from "@/features/chat/codex-memory-citation";
 
 /**
  * 任务工作台 ↔ 原生 agent 管线的桥（M3）。
@@ -147,7 +148,8 @@ export function runMissionAgentPrompt(
         case "message": {
           const data = event.data as { role?: string; text?: string } | null;
           if (data?.role === "assistant" && typeof data.text === "string") {
-            messageText = data.text;
+            const body = displayMessageText({ role: "assistant", text: data.text }, event.engine);
+            if (body.trim()) messageText = body;
           }
           break;
         }

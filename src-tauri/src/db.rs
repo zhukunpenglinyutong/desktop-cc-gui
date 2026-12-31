@@ -204,36 +204,50 @@ impl Db {
         Ok(out)
     }
 
-    /// Return the persistent registration identity for an exact workspace path.
-    pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
-        let conn = self.read();
-        let mut metadata = conn
+    /// Look up a registered workspace's identity without running any Git I/O.
+    /// The boolean marks remote workspaces (e.g. WSL paths) that must not be
+    /// probed on the local filesystem.
+    fn workspace_identity(
+        conn: &Connection,
+        path: &str,
+    ) -> Result<Option<(WorkspaceMetadata, bool)>, String> {
+        let row = conn
             .query_row(
-                "SELECT id, path, name FROM workspaces WHERE path=?1",
+                "SELECT id, path, name, meta FROM workspaces WHERE path=?1",
                 [path],
                 |row| {
-                    Ok(WorkspaceMetadata {
-                        id: row.get(0)?,
-                        path: row.get(1)?,
-                        name: row.get(2)?,
-                        git_branch: None,
-                        git_head: None,
-                        dirty: None,
-                    })
+                    let meta: Option<String> = row.get(3)?;
+                    Ok((
+                        WorkspaceMetadata {
+                            id: row.get(0)?,
+                            path: row.get(1)?,
+                            name: row.get(2)?,
+                            git_branch: None,
+                            git_head: None,
+                            dirty: None,
+                        },
+                        remote_workspace_meta(meta.as_deref()),
+                    ))
                 },
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        drop(conn);
+        Ok(row)
+    }
 
-        if let Some(metadata) = metadata.as_mut() {
-            if let Some(vcs) = crate::git::workspace_vcs_metadata(std::path::Path::new(&metadata.path)) {
-                metadata.git_branch = vcs.git_branch;
-                metadata.git_head = vcs.git_head;
-                metadata.dirty = Some(vcs.dirty);
+    /// Return the persistent registration identity for an exact workspace path.
+    pub fn workspace_metadata(&self, path: &str) -> Result<Option<WorkspaceMetadata>, String> {
+        let Some((mut metadata, is_remote)) = Self::workspace_identity(&self.read(), path)? else {
+            return Ok(None);
+        };
+        if !is_remote {
+            if let Some(vcs) =
+                crate::git::workspace_vcs_metadata(std::path::Path::new(&metadata.path))
+            {
+                apply_vcs_metadata(&mut metadata, vcs);
             }
         }
-        Ok(metadata)
+        Ok(Some(metadata))
     }
     /// Directories the user explicitly granted file access to on top of the
     /// registered workspaces (the on-demand grant flow, files::grant_root).
@@ -720,24 +734,110 @@ pub fn accepted_frame_set_signature(hashes: &HashSet<String>) -> String {
     }
     format!("{:x}", hasher.finalize())
 }
+fn apply_vcs_metadata(metadata: &mut WorkspaceMetadata, vcs: crate::git::WorkspaceVcsMetadata) {
+    metadata.git_branch = vcs.git_branch;
+    metadata.git_head = vcs.git_head;
+    metadata.dirty = Some(vcs.dirty);
+}
+
+const WORKSPACE_REGISTRATION_TIMEOUT: &str = "workspace metadata lookup timed out";
+
+/// Permission and registration are mandatory. Never return a cached identity
+/// after a timeout. A stalled disk read can outlive the caller, so each worker
+/// retains a permit until it actually finishes.
+async fn workspace_registration<F>(
+    db: std::sync::Arc<Db>,
+    plugin_id: String,
+    workspace_path: String,
+    access_check: F,
+    budget: std::time::Duration,
+) -> Result<(WorkspaceMetadata, bool), String>
+where
+    F: FnOnce(&str) -> Result<(bool, bool, Vec<String>), String> + Send + 'static,
+{
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let deadline = std::time::Instant::now() + budget;
+    tokio::time::timeout_at(deadline.into(), async move {
+        let permit = SLOTS.acquire().await.map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if std::time::Instant::now() >= deadline {
+                return Err(WORKSPACE_REGISTRATION_TIMEOUT.to_string());
+            }
+            let (enabled, quarantined, permissions) = access_check(&plugin_id)?;
+            if !enabled {
+                return Err(format!("{plugin_id}: plugin is disabled"));
+            }
+            if quarantined {
+                return Err(format!("{plugin_id}: plugin is quarantined"));
+            }
+            if !permissions
+                .iter()
+                .any(|permission| permission == "workspace.metadata.read")
+            {
+                return Err(format!(
+                    "{plugin_id}: missing workspace.metadata.read permission"
+                ));
+            }
+
+            let reader =
+                db.1.try_lock_until(deadline)
+                    .ok_or(WORKSPACE_REGISTRATION_TIMEOUT)?;
+            if std::time::Instant::now() >= deadline {
+                return Err(WORKSPACE_REGISTRATION_TIMEOUT.to_string());
+            }
+            let trimmed = workspace_path.trim();
+            Db::workspace_identity(&reader, trimmed)?
+                .ok_or_else(|| format!("workspace is not registered: {trimmed}"))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    })
+    .await
+    .map_err(|_| WORKSPACE_REGISTRATION_TIMEOUT.to_string())?
+}
+
+async fn workspace_metadata_async<F>(
+    db: std::sync::Arc<Db>,
+    plugin_id: String,
+    workspace_path: String,
+    access_check: F,
+) -> Result<WorkspaceMetadata, String>
+where
+    F: FnOnce(&str) -> Result<(bool, bool, Vec<String>), String> + Send + 'static,
+{
+    // Leave room for the 400 ms Git lookup and IPC within beforeTurn's 2 s limit.
+    let (mut metadata, is_remote) = workspace_registration(
+        db,
+        plugin_id,
+        workspace_path,
+        access_check,
+        std::time::Duration::from_secs(1),
+    )
+    .await?;
+
+    if !is_remote {
+        let path = std::path::PathBuf::from(&metadata.path);
+        if let Some(vcs) = crate::git::workspace_vcs_metadata_cached(path).await {
+            apply_vcs_metadata(&mut metadata, vcs);
+        }
+    }
+    Ok(metadata)
+}
+
 #[tauri::command]
-pub fn workspace_metadata(
+pub async fn workspace_metadata(
     db: tauri::State<'_, std::sync::Arc<Db>>,
     plugin_id: String,
     workspace_path: String,
 ) -> Result<WorkspaceMetadata, String> {
-    let (enabled, quarantined, permissions) = crate::plugins::plugin_access(&plugin_id)?;
-    if !enabled {
-        return Err(format!("{plugin_id}: plugin is disabled"));
-    }
-    if quarantined {
-        return Err(format!("{plugin_id}: plugin is quarantined"));
-    }
-    if !permissions.iter().any(|permission| permission == "workspace.metadata.read") {
-        return Err(format!("{plugin_id}: missing workspace.metadata.read permission"));
-    }
-    db.workspace_metadata(workspace_path.trim())?
-        .ok_or_else(|| format!("workspace is not registered: {}", workspace_path.trim()))
+    workspace_metadata_async(
+        std::sync::Arc::clone(db.inner()),
+        plugin_id,
+        workspace_path,
+        crate::plugins::plugin_access,
+    )
+    .await
 }
 
 #[cfg(any(windows, test))]

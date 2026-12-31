@@ -30,8 +30,10 @@ use std::sync::Arc;
 /// and filters accepted internal frames from summaries. v4 corrects Codex
 /// summary/answer pairing across turn boundaries. v5 restores Codex
 /// function/custom tool calls, whose rows the old extractor dropped.
+/// v6 filters citations. v7 recognizes fenced examples and filters recorded
+/// frames split across assistant rows, including on non-Codex engines.
 /// Old stamps stay valid for unaffected sessions (see PENDING_FROM).
-pub(super) const INDEX_VERSION: &str = "6";
+pub(super) const INDEX_VERSION: &str = "7";
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]

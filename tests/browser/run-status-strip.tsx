@@ -1,10 +1,10 @@
 // Open /tests/browser/run-status-strip.html with the Vite dev server running.
 // Visual fixture for the chat run-status strip: seeded chat/git stores, no
 // IPC, no saved conversation. Buttons replay a live turn and its settlement.
-import React, { useState } from "react";
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import "../../src/index.css";
-import "../../src/lib/i18n";
+import i18n from "../../src/lib/i18n";
 import { useChatStore } from "../../src/features/chat/store";
 import { useGitStore } from "../../src/features/git/store";
 import { RunStatusStrip } from "../../src/features/chat/components/RunStatusStrip";
@@ -59,6 +59,46 @@ const ASYNC_COMPLETION: Message = {
   result: { details: { jobs: [{ jobId: "RateLimiter", status: "completed" }] } },
 };
 
+const FILES = [
+  { path: "package.json", additions: 1, deletions: 1 },
+  { path: "src/types/ccgui-plugin.d.ts", additions: 2, deletions: 1 },
+  { path: "src/main.tsx", additions: 9, deletions: 5 },
+  { path: "src/lib/naming.ts", additions: 83, deletions: 41 },
+  { path: "src/lib/helper.ts", additions: 104, deletions: 30 },
+  { path: "src/features/plugins/runtime/events.test.ts", additions: 27, deletions: 0 },
+  { path: "scripts/test-helper-encoding.mjs", additions: 7, deletions: 1 },
+];
+const AGENTS = [
+  { name: "event_path", description: "追踪插件事件", task: "跟踪对话从收到回复到触发自动命名的过程。", durationMs: 28_000 },
+  { name: "titles", description: "修复标题生成逻辑", task: "保留手动设置的标题，忽略空回复。", durationMs: 72_000 },
+  { name: "helper_tests", description: "补充编码回归测试", task: "检查不同位置切开的 UTF-8 字节还原后是否保留原文。", durationMs: 54_000 },
+  { name: "review", description: "审查代码变更", task: "核对命名触发条件、事件订阅清理和测试覆盖。", durationMs: 36_000 },
+];
+const COMPACT: Message[] = [
+  msg(1, "user", "修复插件会话标题并补充回归测试"),
+  {
+    ...msg(2, "tool", "task · Dispatching 4 agents"),
+    args: { tasks: AGENTS.map(({ name, description, task }) => ({ name, description, task, agent: "gpt-6.3-astra" })) },
+  },
+  {
+    ...msg(3, "tool", "edit_file", "/ws/package.json"),
+    args: {
+      old_string: '  "test": "vitest run"',
+      new_string: '  "test": "node scripts/test-helper-encoding.mjs && vitest run"',
+    },
+    result: "ok",
+  },
+  // The remaining rows deliberately exercise Git fallback without edit payloads.
+  ...FILES.slice(1).map(({ path }, index) => msg(index + 4, "tool", "edit_file", WS + "/" + path)),
+  {
+    ...msg(10, AGENT_STATUS_ROLE, ""),
+    result: { details: { jobs: AGENTS.map(({ name, durationMs }) => ({ id: name, status: "completed", durationMs })) } },
+  },
+  msg(11, "assistant", "已修复会话标题生成逻辑，并补充编码回归测试。"),
+];
+
+void i18n.changeLanguage("zh");
+document.body.style.background = "var(--color-background-secondary-default)";
 try {
   // A collapsed strip from a previous visit would hide the pills this fixture
   // asserts on.
@@ -67,14 +107,15 @@ try {
   // storage unavailable: the strip defaults to open anyway
 }
 
-
-function seed(streaming: boolean, includeCompletion = false) {
+type Scenario = "turn" | "done" | "complete" | "compact";
+function seed(scenario: Scenario) {
   useChatStore.setState({
     bySession: {
       [KEY]: {
-        messages: includeCompletion ? [...TURN, ASYNC_COMPLETION] : TURN,
-        streaming,
+        messages: scenario === "complete" ? [...TURN, ASYNC_COMPLETION] : TURN,
+        streaming: scenario !== "done",
       } as never,
+      compact: { messages: COMPACT, streaming: false } as never,
     },
   });
 }
@@ -87,6 +128,7 @@ useGitStore.setState({
       unstaged: [
         { path: "src/features/auth/auth.ts", status: "M", additions: 64, deletions: 12 },
         { path: "src/lib/rate-limiter.ts", status: "M", additions: 38, deletions: 20 },
+        ...FILES.map(file => ({ ...file, status: "M" })),
       ],
       untracked: [],
     },
@@ -95,61 +137,102 @@ useGitStore.setState({
   refresh: async () => {},
 });
 
-seed(true);
+seed("turn");
 
 function Fixture() {
-  const [streaming, setStreaming] = useState(true);
+  const [scenario, setScenario] = useState<Scenario>("turn");
+  const controls = { turn: "进行中", done: "回合结束", complete: "后台任务完成", compact: "紧凑浮层" };
+  const border = "1px solid var(--color-separator-border)";
   return (
-    <div style={{ maxWidth: 768, margin: "40px auto", padding: "0 16px", fontFamily: "sans-serif" }}>
-      <div style={{ marginBottom: 16, display: "flex", gap: 8 }}>
-        <button data-fixture="turn" onClick={() => { seed(true); setStreaming(true); }}>▶ 进行中</button>
-        <button data-fixture="done" onClick={() => { seed(false); setStreaming(false); }}>✓ 回合结束</button>
-        <button data-fixture="complete" onClick={() => { seed(true, true); setStreaming(true); }}>✓ 后台任务完成</button>
-        <span style={{ color: "#a1a1aa", fontSize: 12, alignSelf: "center" }}>
-          点击 pill 展开面板；Esc 收起；右侧方块收起整条（localStorage 持久化）
-        </span>
+    <div style={{ maxWidth: 832, margin: "24px auto", padding: "0 16px", color: "var(--color-text-primary)" }}>
+      <div style={{ marginBottom: 16, display: "flex", flexWrap: "wrap", gap: 8, fontSize: 13 }}>
+        {(Object.keys(controls) as Scenario[]).map(key => (
+          <button
+            key={key}
+            data-fixture={key}
+            aria-pressed={scenario === key}
+            style={{ border, borderRadius: 6, padding: "4px 8px", cursor: "pointer",
+              background: scenario === key ? "var(--color-background-tertiary-default)" : undefined }}
+            onClick={() => { seed(key); setScenario(key); }}
+          >
+            {controls[key]}
+          </button>
+        ))}
+        <button data-fixture="theme" style={{ marginLeft: "auto", cursor: "pointer" }}
+          onClick={() => document.documentElement.classList.toggle("dark")}>
+          切换明暗
+        </button>
       </div>
-      <div style={{ background: "#fff", border: "1px solid #e4e4e7", borderRadius: 12, padding: 16 }}>
-        <div style={{ height: 240, color: "#a1a1aa", fontSize: 13 }}>
-          消息区（面板浮在其上方，不会把它顶下去）…
-        </div>
-        <RunStatusStrip sessionKey={KEY} engine="pi" workspacePath={WS} />
-        <div style={{ border: "1px solid #d4d4d8", borderRadius: 12, padding: "10px 12px", color: "#a1a1aa", fontSize: 13 }}>
+      <div style={{ background: "var(--color-background-primary-default)", border, borderRadius: 12, padding: 16 }}>
+        <div style={{ height: 380 }} />
+        <RunStatusStrip sessionKey={scenario === "compact" ? "compact" : KEY} engine="pi" workspacePath={WS} />
+        <div data-fixture="composer" style={{ border, marginTop: 8, borderRadius: 12, padding: "10px 12px", color: "var(--color-text-secondary)", fontSize: 13 }}>
           发消息给 Agent…
         </div>
       </div>
-      <pre id="result" style={{ marginTop: 16, fontSize: 12 }} />
+      <pre id="result" style={{ marginTop: 16, fontSize: 12, whiteSpace: "pre-wrap" }} />
     </div>
   );
 }
 
 createRoot(document.getElementById("fixture")!).render(<Fixture />);
 
-const sleep = (ms: number): Promise<void> => {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
-  return promise;
-};
 const checks: string[] = [];
-function check(ok: boolean, description: string) {
-  if (!ok) throw new Error(description);
+// Wait for the observed React commit, including the 250ms summary coalescing window.
+async function check(description: string, predicate: () => boolean) {
+  const deadline = performance.now() + 3000;
+  while (!predicate()) {
+    if (performance.now() > deadline) throw new Error(description);
+    await new Promise(requestAnimationFrame);
+  }
   checks.push(description);
 }
-const subagentPill = () => [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
-  .find((element) => element.textContent?.includes("子代理"));
+const tab = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+  .find(element => element.textContent?.includes(label));
+const panel = () => document.querySelector<HTMLElement>('[role="tabpanel"]');
+const escape = () => document.activeElement!.dispatchEvent(
+  new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+);
 async function run() {
-  await sleep(50);
-  check(subagentPill()?.textContent?.includes("1/2") ?? false,
-    "a settled and a running subagent start at 1/2");
+  await check("a settled and a running subagent start at 1/2",
+    () => !!tab("子代理")?.textContent?.includes("1/2"));
   document.querySelector<HTMLButtonElement>('[data-fixture="complete"]')!.click();
-  await sleep(50);
-  check(subagentPill()?.textContent?.includes("2/2") ?? false,
-    "the hidden completion settles the running subagent");
-  subagentPill()!.click();
-  await sleep(50);
-  const panel = document.querySelector('[data-testid="run-status-subagents"]')?.textContent ?? "";
-  check(panel.includes("已完成") && !panel.includes("运行中"),
-    "the detail panel reports both subagents as completed");
+  await check("the hidden completion settles the running subagent",
+    () => !!tab("子代理")?.textContent?.includes("2/2"));
+  tab("子代理")!.click();
+  await check("the detail panel reports both subagents as completed", () => {
+    const text = document.querySelector('[data-testid="run-status-subagents"]')?.textContent ?? "";
+    return text.includes("已完成") && !text.includes("运行中");
+  });
+
+  document.querySelector<HTMLButtonElement>('[data-fixture="compact"]')!.click();
+  await check("compact session shows 4/4 agents and +233 −79", () =>
+    !!tab("子代理")?.textContent?.includes("4/4") &&
+    document.querySelector('[data-testid="run-status-edit-additions"]')?.getAttribute("data-value") === "233" &&
+    document.querySelector('[data-testid="run-status-edit-deletions"]')?.getAttribute("data-value") === "79");
+  const composer = document.querySelector<HTMLElement>('[data-fixture="composer"]')!;
+  const top = composer.getBoundingClientRect().top;
+  const files = tab("文件变更")!;
+  files.focus({ preventScroll: true });
+  files.click();
+  await check("seven files float above the unmoved composer", () =>
+    panel()?.querySelectorAll("button[data-run-file]").length === 7 &&
+    panel()!.getBoundingClientRect().bottom <= top && composer.getBoundingClientRect().top === top);
+  const row = panel()!.querySelector<HTMLButtonElement>('button[data-run-file="package.json"]')!;
+  row.focus({ preventScroll: true });
+  row.click();
+  await check("file detail contains the session edit", () =>
+    !!document.querySelector('[data-testid="run-file-detail"]')?.textContent?.includes("test-helper-encoding.mjs"));
+  escape();
+  await check("Esc restores focus to the selected file", () =>
+    !document.querySelector('[data-testid="run-file-detail"]') &&
+    document.activeElement?.getAttribute("data-run-file") === "package.json");
+  escape();
+  await check("Esc closes the panel and focuses its tab", () => !panel() && document.activeElement === files);
+  files.click();
+  await check("file tab reopens the panel", () => !!panel());
+  composer.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+  await check("outside press dismisses the panel", () => !panel());
   document.getElementById("result")!.textContent =
     JSON.stringify({ status: "PASS", checks }, null, 2);
 }

@@ -175,18 +175,7 @@ fn matches_compaction_text(summary: &str, answer: &str) -> bool {
                 .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('\n'))
     };
     let answer = answer.trim_end();
-    if matches(answer) {
-        return true;
-    }
-    let Some((before_tag, _)) = answer
-        .strip_suffix("</oai-mem-citation>")
-        .and_then(|text| text.rsplit_once("<oai-mem-citation>"))
-    else {
-        return false;
-    };
-    before_tag.rsplit_once('\n').is_some_and(|(body, indent)| {
-        indent.len() <= 3 && indent.bytes().all(|byte| byte == b' ') && matches(body.trim_end())
-    })
+    matches(answer) || matches(super::super::visible_codex_answer(answer))
 }
 
 fn record_id(value: &Value) -> Option<String> {

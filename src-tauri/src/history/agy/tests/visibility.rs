@@ -230,8 +230,20 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             STEP_ASSISTANT,
             assistant("这是第二轮的中文回复内容，字数足够通过过滤。"),
         ),
+        payload(STEP_USER, vec![encode_string_field(2, "第三轮提问")]),
+        (
+            STEP_ASSISTANT,
+            assistant("这是第三轮的中文回复内容，字数足够通过过滤。"),
+        ),
     ];
-    let path = std::env::temp_dir().join(format!("ccgui-agy-{}.db", uuid::Uuid::new_v4()));
+    let scratch = crate::history::fixtures::Scratch::new();
+    let _guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
+    std::fs::write(
+        scratch.path("history.jsonl"),
+        r#"{"conversationId":"partial","display":"第二轮提问","timestamp":2}"#,
+    )
+    .unwrap();
+    let path = scratch.path("partial.db");
     {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
@@ -247,6 +259,11 @@ fn multi_turn_steps_parse_into_ordered_messages() {
         }
     }
     let parsed = parse_agy_session(&path, &HashSet::new());
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(
+        serde_json::to_value(&strict.messages).unwrap(),
+        serde_json::to_value(&parsed.messages).unwrap()
+    );
     std::fs::remove_file(&path).unwrap();
     let roles: Vec<(&str, &str)> = parsed
         .messages
@@ -260,6 +277,8 @@ fn multi_turn_steps_parse_into_ordered_messages() {
             ("assistant", "这是第一轮的中文回复内容，字数足够通过过滤。"),
             ("user", "第二轮提问"),
             ("assistant", "这是第二轮的中文回复内容，字数足够通过过滤。"),
+            ("user", "第三轮提问"),
+            ("assistant", "这是第三轮的中文回复内容，字数足够通过过滤。"),
         ]
     );
 }
@@ -323,4 +342,70 @@ fn image_only_prompt_survives_history_jsonl_trim() {
         .expect("user row");
     assert_eq!(user.text, "");
     assert_eq!(user.images, vec!["/tmp/a.png"]);
+}
+
+#[test]
+fn review_export_agy_partial_log_keeps_short_first_question_in_chat() {
+    let scratch = crate::history::fixtures::Scratch::new();
+    let _guard = HomeGuard::set_var("ANTIGRAVITY_HOME", &scratch.0);
+    std::fs::write(
+        scratch.path("history.jsonl"),
+        r#"{"conversationId":"partial","display":"你好","timestamp":1}"#,
+    )
+    .unwrap();
+    let path = scratch.path("partial.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TABLE steps(idx INTEGER, step_type INTEGER, step_payload BLOB);")
+        .unwrap();
+    for (index, (kind, field, text)) in [
+        (STEP_USER, 2, "你好"),
+        (
+            STEP_ASSISTANT,
+            1,
+            "这是第一轮的中文回复内容，字数足够通过过滤。",
+        ),
+        (STEP_USER, 2, "第二轮提问"),
+        (
+            STEP_ASSISTANT,
+            1,
+            "这是第二轮的中文回复内容，字数足够通过过滤。",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let inner = encode_string_field(field, text);
+        let mut blob = Vec::new();
+        write_varint(&mut blob, (20 << 3) | 2);
+        write_varint(&mut blob, inner.len() as u64);
+        blob.extend(inner);
+        db.execute(
+            "INSERT INTO steps VALUES(?1, ?2, ?3)",
+            rusqlite::params![index as i64, kind, blob],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let parsed = parse_agy_session(&path, &HashSet::new());
+    let prompts: Vec<_> = parsed
+        .messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(prompts, ["你好", "第二轮提问"]);
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(strict.messages.len(), 4);
+    assert_eq!(strict.messages[0].text, "你好");
+    assert_eq!(strict.messages[2].text, "第二轮提问");
+
+    // With a complete log the original prompt wins, including code indentation.
+    std::fs::write(
+        scratch.path("history.jsonl"),
+        r#"{"conversationId":"partial","display":"    你好\n    第二行","timestamp":1}
+{"conversationId":"partial","display":"第二轮提问","timestamp":2}"#,
+    )
+    .unwrap();
+    let strict = read_agy_session(&path, &HashSet::new(), true).unwrap();
+    assert_eq!(strict.messages[0].text, "    你好\n    第二行");
 }

@@ -216,9 +216,8 @@ export function PermissionMenu({
           )}
           aria-hidden
         />
-        {/* Icon-only below md (aria-label on the trigger carries the mode);
-            keeps the composer toolbar within narrow widths. */}
-        <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden">
+        {/* A split can narrow the toolbar even in a wide desktop window. */}
+        <span className="text-body-medium whitespace-nowrap text-text-secondary max-md:hidden @max-[390px]/toolbar:hidden">
           {t(`chat.${current.labelKey}`)}
         </span>
       </AriaButton>

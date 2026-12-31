@@ -58,32 +58,54 @@ struct RawHit {
     updated_at: Option<i64>,
 }
 
-/// Registration invalidates the stamp before the background indexer can
-/// replace the text. A failed read also leaves the old text in place. In
-/// either window, withhold marker-bearing rows from recorded sessions before
-/// ranking or creating snippets. Only the parser can verify the exact hashes.
-/// Successful v1/v2 stamps already filtered assistant text, but not summaries.
-const VISIBLE_INDEXED_ROW: &str = "(
-    m.role NOT IN ('__compact_summary__', 'context_summary', 'assistant')
-    OR NOT EXISTS (
-        SELECT 1 FROM accepted_internal_frames a
-        WHERE a.engine=m.engine AND a.session_id=m.session_id
-    )
-    OR EXISTS (
-        SELECT 1 FROM fts_state f
-        WHERE f.engine=m.engine AND f.session_id=m.session_id
-          AND (f.version=?1 OR (f.version IN ('3', '4', '5') AND m.engine!='codex') OR (m.role='assistant' AND f.version IN ('1', '2')))
-    )
-    OR instr(m.text, '<CCGUI_INTERNAL_')=0
-)";
+// Filter before ranking and snippet generation. The main query and the
+// stale-row check share a snapshot, so a registration cannot fall between them.
+const VISIBLE_INDEXED_ROW: &str = "m.id NOT IN (SELECT value FROM json_each(?1))";
+
+fn stale_frame_ids(conn: &rusqlite::Connection) -> Result<Vec<usize>, String> {
+    let mut sessions = conn
+        .prepare(
+            "SELECT DISTINCT a.engine, a.session_id FROM accepted_internal_frames a
+             LEFT JOIN fts_state f ON f.engine=a.engine AND f.session_id=a.session_id
+             WHERE f.version IS NOT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rows = sessions.query([INDEX_VERSION]).map_err(|e| e.to_string())?;
+    let mut hidden = Vec::new();
+    while let Some(session) = rows.next().map_err(|e| e.to_string())? {
+        let engine: String = session.get(0).map_err(|e| e.to_string())?;
+        let id: String = session.get(1).map_err(|e| e.to_string())?;
+        let (hashes, _) = crate::db::accepted_internal_frames_from(conn, &engine, &id)?;
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, role, CASE WHEN role IN ('assistant','context_summary','__compact_summary__')
+                     THEN text ELSE '' END FROM session_messages
+                 WHERE engine=?1 AND session_id=?2 ORDER BY seq",
+            )
+            .map_err(|e| e.to_string())?;
+        let messages = stmt
+            .query_map([&engine, &id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| e.to_string())?;
+        hidden.extend(crate::history::extract::stale_frame_rows(
+            messages.map(|r| r.map_err(|e| e.to_string())),
+            &hashes,
+        )?);
+    }
+    Ok(hidden)
+}
 
 fn query_hits(
     db: &crate::db::Db,
     sql: &str,
-    params: impl rusqlite::Params,
+    params: Vec<rusqlite::types::Value>,
 ) -> Result<Vec<RawHit>, String> {
-    let conn = db.read();
-    let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+    let mut conn = db.read();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let hidden = serde_json::to_string(&stale_frame_ids(&tx)?).map_err(|e| e.to_string())?;
+    let params = rusqlite::params_from_iter(std::iter::once(hidden.into()).chain(params));
+    let mut stmt = tx.prepare(sql).map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params, |r| {
             Ok(RawHit {
@@ -143,11 +165,10 @@ fn fts_search(
     query_hits(
         db,
         &sql,
-        rusqlite::params![
-            INDEX_VERSION,
-            fts_query(tokens),
-            limit as i64 + 1,
-            offset as i64
+        vec![
+            fts_query(tokens).into(),
+            (limit as i64 + 1).into(),
+            (offset as i64).into(),
         ],
     )
 }
@@ -216,13 +237,14 @@ fn like_search(
          ORDER BY s.updated_at DESC, m.engine, m.session_id
          LIMIT ?{take} OFFSET ?{skip}"
     );
-    let mut params: Vec<rusqlite::types::Value> = std::iter::once(INDEX_VERSION.to_owned())
-        .chain(tokens.iter().map(|t| like_pattern(t)))
+    let mut params: Vec<rusqlite::types::Value> = tokens
+        .iter()
+        .map(|t| like_pattern(t))
         .map(Into::into)
         .collect();
     params.push((limit as i64 + 1).into());
     params.push((offset as i64).into());
-    query_hits(db, &sql, rusqlite::params_from_iter(params))
+    query_hits(db, &sql, params)
 }
 
 /// Blocking search body (spawn_blocking in the command): FTS with bm25 +

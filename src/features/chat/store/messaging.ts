@@ -242,10 +242,10 @@ function settleInterruptedSession(set: StoreSet, key: string) {
 }
 
 function settleInterruptedRun({ get, set }: InterruptContext, key: string, runId: string) {
-  const session = get().bySession[key];
   // A confirmed replacement may retire the run before settling the session.
-  flushCapturedText(runId, key, session?.activeModel ?? null);
+  flushCapturedText(runId, key, get().bySession[key]?.activeModel ?? null);
   finishRunLifecycle(runId, "cancelled");
+  const session = get().bySession[key];
   if (session) patchSession(set, key, { settledRunIds: rememberSettledRun(session, runId) });
   runRouting.delete(runId);
   untrackRun(runId);

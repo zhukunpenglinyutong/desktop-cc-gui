@@ -4,11 +4,13 @@ use std::collections::HashSet;
 use std::io::BufRead;
 use std::path::Path;
 
+mod citations;
 mod claude;
 mod codebuddy;
 mod codex;
 mod codex_import;
 mod dsh;
+mod export;
 mod fold;
 mod grok;
 mod images;
@@ -20,10 +22,12 @@ mod pi;
 mod qoder;
 mod summary;
 
+pub(super) use citations::visible_codex_answer;
 use claude::extract_claude_line;
 use codebuddy::extract_codebuddy_line;
 use codex::extract_codex_line;
 use dsh::extract_dsh_line;
+pub(super) use export::export_line_messages;
 #[cfg(test)]
 use fold::collect_session;
 use fold::{fold_rows, try_collect_session};
@@ -34,7 +38,10 @@ use kimi::extract_kimi_line;
 use minimax::extract_minimax_line;
 use normalize::normalize_extracted_row;
 pub use normalize::{internal_frame_hash, recordable_internal_frame_hash};
-pub(super) use normalize::{strip_internal_prompt_tail, strip_recorded_internal_frames};
+pub(super) use normalize::{
+    stale_frame_rows, strip_internal_prompt_tail, strip_recorded_internal_frames,
+};
+pub(super) use opencode::export_opencode_session;
 use opencode::{parse_opencode_session, scan_opencode_summary};
 use pi::extract_pi_family_line;
 use qoder::extract_qoder_line;
@@ -234,28 +241,6 @@ fn replace_usage(previous: &mut Option<Value>, mut next: Option<Value>) {
             .or_insert_with(|| window.clone());
     }
     *previous = next;
-}
-
-pub(super) fn visible_codex_answer(mut text: &str) -> &str {
-    while let Some(body) = text.trim_end().strip_suffix("</oai-mem-citation>") {
-        let Some((prefix, metadata)) = body.rsplit_once("<oai-mem-citation>") else {
-            break;
-        };
-        let indent = prefix.rsplit('\n').next().unwrap_or("");
-        if indent.len() > 3
-            || !indent.trim().is_empty()
-            || !["citation_entries", "thread_ids", "rollout_ids"]
-                .iter()
-                .any(|tag| {
-                    metadata.contains(&format!("<{tag}>"))
-                        && metadata.contains(&format!("</{tag}>"))
-                })
-        {
-            break;
-        }
-        text = prefix.trim_end();
-    }
-    text
 }
 
 fn wrapped_tag_only(text: &str, tag: &str) -> bool {

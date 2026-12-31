@@ -1,6 +1,8 @@
 use super::super::index::pending_count;
 use super::*;
 
+mod codex_review;
+
 /// Issue #1618 review: an index built before pi compaction rows were
 /// parsed cannot contain their summary text, and the file stat never
 /// moves — so without a version bump the session would stay "indexed"

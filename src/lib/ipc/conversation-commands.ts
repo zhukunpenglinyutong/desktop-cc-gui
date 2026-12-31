@@ -1,8 +1,8 @@
-import { invoke } from "../transport";
+import { invoke, isWeb } from "../transport";
 import { withGrantRetry } from "../grant";
 import { invokePersisted } from "./persistence";
 import type {
-  SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
+  Message, SessionMeta, SessionPage, SessionFileDocument, EngineInfo, ComputerUsePermissionStatus,
   EngineCatalog, RunActivitySnapshot, SendResult, ForkPlan, CodexForkChannel,
 } from "./conversation";
 import type {
@@ -216,6 +216,25 @@ export const conversationCommands = {
       beforeSeq,
       forceReload,
     }),
+  /** Full parsed message list for exporting a session without timeline page
+   *  truncation; remote sessions pull the transcript once instead of per page. */
+  loadAllSessionMessages: (
+    engine: string,
+    sessionId: string,
+    workspacePath?: string,
+    remotePath?: string,
+    options?: { includeTools: boolean; includeThinking: boolean },
+    expectedFilePath?: string,
+    signal?: AbortSignal,
+  ) =>
+    invoke<Message[]>("load_all_session_messages", {
+      engine,
+      sessionId,
+      workspacePath: workspacePath ?? null,
+      remotePath: remotePath ?? null,
+      expectedFilePath,
+      ...(isWeb && { ...options, chunked: true, windowed: true }),
+    }, signal),
   deleteSession: (engine: string, sessionId: string) =>
     invoke<void>("delete_session", { engine, sessionId }),
   /** Remote (plugin-fed, e.g. WSL distro) session delete: no local db row

@@ -14,6 +14,7 @@ pub fn parse_worktree_porcelain(text: &str) -> Vec<WorktreeInfo> {
             }
             cur = Some(WorktreeInfo {
                 path: path.to_string(),
+                registered_paths: Vec::new(),
                 branch: None,
                 head: String::new(),
                 is_main: out.is_empty(),
@@ -57,14 +58,41 @@ pub(super) fn same_path(a: &str, b: &str) -> bool {
     }
 }
 
-/// Attaching never runs worktree add or checkout. Check both sides of the
-/// link so a stale entry, another repository or the main checkout cannot
-/// become a deletable child workspace.
-pub(crate) fn validate_linked_checkout(
-    parent: &str,
-    path: &str,
-    branch: Option<&str>,
+/// Canonicalize each local path once, without holding the database lock
+/// across filesystem operations. Never probe a remote workspace locally.
+pub(super) fn mark_registered(
+    db: &crate::db::Db,
+    entries: &mut [WorktreeInfo],
 ) -> Result<(), String> {
+    let mut aliases = std::collections::HashMap::<_, Vec<String>>::new();
+    for path in db.local_workspace_paths()? {
+        if let Ok(key) = std::fs::canonicalize(&path) {
+            aliases.entry(key).or_default().push(path);
+        }
+    }
+    for entry in entries {
+        if let Ok(key) = std::fs::canonicalize(&entry.path) {
+            if let Some(paths) = aliases.get(&key) {
+                entry.registered_paths = paths.clone();
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_unregistered(db: &crate::db::Db, path: &str) -> Result<(), String> {
+    let target = std::fs::canonicalize(path).map_err(|_| "WORKTREE_CHANGED")?;
+    for registered in db.local_workspace_paths()? {
+        if registered == path || std::fs::canonicalize(registered).is_ok_and(|p| p == target) {
+            return Err("WORKTREE_CHANGED".into());
+        }
+    }
+    Ok(())
+}
+
+/// The two-way association with the parent is independent of HEAD, the
+/// current branch and the state of the index.
+pub(super) fn open_linked_checkout(parent: &str, path: &str) -> Result<git2::Repository, String> {
     const CHANGED: &str = "WORKTREE_CHANGED";
     if !Path::new(path).is_absolute() {
         return Err(CHANGED.into());
@@ -80,6 +108,19 @@ pub(crate) fn validate_linked_checkout(
     }
     let linked = git2::Worktree::open_from_repository(&target).map_err(|_| CHANGED)?;
     linked.validate().map_err(|_| CHANGED)?;
+    if !same_path(&linked.path().to_string_lossy(), path) {
+        return Err(CHANGED.into());
+    }
+    Ok(target)
+}
+
+pub(crate) fn validate_linked_checkout(
+    parent: &str,
+    path: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    const CHANGED: &str = "WORKTREE_CHANGED";
+    let target = open_linked_checkout(parent, path)?;
     let head = target.head().map_err(|_| CHANGED)?;
     let current = if head.is_branch() {
         Some(
@@ -90,7 +131,7 @@ pub(crate) fn validate_linked_checkout(
     } else {
         None
     };
-    if current != branch || !same_path(&linked.path().to_string_lossy(), path) {
+    if current != branch {
         return Err(CHANGED.into());
     }
     Ok(())

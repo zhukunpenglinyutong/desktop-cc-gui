@@ -381,35 +381,30 @@ function countUnseenTools(
 
 /** Collapsed summary line: a lone thinking block is titled by the header
  * itself; mixed runs read "思考 N 次 工具调用 M 次". */
-function processSummaryLabel(
-  t: TFunction,
-  singleThinking: boolean,
-  thinkingCount: number,
-  toolCount: number,
-  hasProcessText: boolean,
-): string {
-  if (hasProcessText) {
-    let details = "";
-    if (thinkingCount > 0 && toolCount > 0) {
-      details = t("chat.processSummary", { thinking: thinkingCount, tools: toolCount });
-    } else if (thinkingCount > 0) {
-      details = t("chat.thinkingCount", { count: thinkingCount });
-    } else if (toolCount > 0) {
-      details = t("chat.toolCalls", { count: toolCount });
-    }
-    return details ? `${t("chat.processDetails")} · ${details}` : t("chat.processDetails");
+function processSummaryLabel(t: TFunction, items: ProcessItem[], singleThinking: boolean): string {
+  if (singleThinking) return t("chat.thinkingProcess");
+  let thinking = 0;
+  let tools = 0;
+  let summaries = 0;
+  for (const item of items) {
+    if (item.type === "thinking") thinking++;
+    else if (item.type === "tool") tools++;
+    else if (item.type === "context_summary") summaries++;
   }
-  return singleThinking
-    ? t("chat.thinkingProcess")
-    : thinkingCount > 0 && toolCount > 0
-    ? t("chat.processSummary", { thinking: thinkingCount, tools: toolCount })
-    : thinkingCount > 0
-      ? t("chat.thinkingCount", { count: thinkingCount })
-      : t("chat.toolCalls", { count: toolCount });
+  const parts: string[] = [];
+  if (items.length > thinking + tools) parts.push(t("chat.processDetails"));
+  if (thinking && tools) parts.push(t("chat.processSummary", { thinking, tools }));
+  else if (thinking) parts.push(t("chat.thinkingCount", { count: thinking }));
+  else if (tools) parts.push(t("chat.toolCalls", { count: tools }));
+  if (summaries) parts.push(t("chat.compactionCount", { count: summaries }));
+  return parts.join(" · ");
 }
 
 function useProcessPage(items: ProcessItem[], searchTarget?: ProcessSearchTarget, choices?: ProcessExpansionChoices) {
-  const [selectedPage, setSelectedPage] = useState<number | null>(() => searchTarget ? Math.floor(searchTarget.itemIndex / PROCESS_PAGE_SIZE) : null);
+  // Undefined restores the inspected tool. Null explicitly follows the newest page.
+  const [selectedPage, setSelectedPage] = useState<number | null | undefined>(() =>
+    searchTarget ? Math.floor(searchTarget.itemIndex / PROCESS_PAGE_SIZE) : undefined,
+  );
   const [handledSearch, setHandledSearch] = useState(searchTarget?.requestKey);
   if (handledSearch !== searchTarget?.requestKey) {
     setHandledSearch(searchTarget?.requestKey);
@@ -420,7 +415,7 @@ function useProcessPage(items: ProcessItem[], searchTarget?: ProcessSearchTarget
     items.some(item => item.seq === seq)) : undefined;
   const detail = inspected === undefined ? lastPage :
     Math.floor(items.findIndex(item => item.seq === inspected) / PROCESS_PAGE_SIZE);
-  const page = Math.min(selectedPage ?? detail, lastPage);
+  const page = Math.min(selectedPage === undefined ? detail : selectedPage ?? lastPage, lastPage);
   const start = page * PROCESS_PAGE_SIZE;
   const end = Math.min(start + PROCESS_PAGE_SIZE, items.length);
   const sections = useMemo(
@@ -466,7 +461,7 @@ function ProcessPagination({
       <button type="button" className={pageButtonClass} disabled={page === lastPage} onClick={() => setSelectedPage(page + 1 === lastPage ? null : page + 1)}>
         {t("chat.processNextPage")}
       </button>
-      <button type="button" className={pageButtonClass} disabled={selectedPage === null} onClick={() => setSelectedPage(null)}>
+      <button type="button" className={pageButtonClass} disabled={selectedPage === null || (selectedPage === undefined && page === lastPage)} onClick={() => setSelectedPage(null)}>
         {t("chat.processLatestPage")}
       </button>
     </nav>
@@ -491,11 +486,13 @@ export function ProcessTextSection({ text, title, live, itemIndex, workspacePath
           <span>{title}</span>
         </div>
       )}
-      <Suspense fallback={<div className="whitespace-pre-wrap break-words">{text}</div>}>
-        <ProcessMarkdown text={text} workspacePath={workspacePath} streaming={live} />
-      </Suspense>
+      <div data-process-text={itemIndex} data-process-markdown>
+        <Suspense fallback={<div className="whitespace-pre-wrap break-words">{text}</div>}>
+          <ProcessMarkdown text={text} workspacePath={workspacePath} streaming={live} />
+        </Suspense>
+      </div>
       {citation && <MemoryCitationDisclosure citation={citation} />}
-      <MessageCopyButton text={text} disabled={live} className="mt-1" />
+      {text.trim() && <MessageCopyButton text={text} disabled={live} className="mt-1" />}
     </div>
   );
 }
@@ -562,6 +559,10 @@ function ProcessDisclosureBody({
                 itemIndex={section.firstIndex}
               />
             )}
+          </div>
+        ) : section.type === "context_summary" && !section.text.trim() && !section.citation ? (
+          <div key={section.firstIndex} data-process-item-index={section.firstIndex} className="ml-2 text-body-regular text-text-tertiary">
+            {t("chat.compactedContext")}
           </div>
         ) : section.type !== "tools" ? (
           <ProcessTextSection
@@ -751,9 +752,6 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     manual,
   );
   const skipProcessAnimation = useSkipProcessAnimation(items, processId, seenTools);
-  const thinkingCount = items.filter((item) => item.type === "thinking").length;
-  const toolCount = items.filter((item) => item.type === "tool").length;
-  const hasProcessText = items.length > thinkingCount + toolCount;
   // A lone thinking block skips the "思考 1 次" summary: the header is the
   // "思考过程" title itself, and the expanded body drops the inner repeat.
   const singleThinking = items.length === 1 && items[0].type === "thinking";
@@ -768,7 +766,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     if (!singleThinking || !thinkingDefaultCollapsed) setManualExpanded(open);
   };
   function toggleGroup() {
-    if (choices) {
+    if (choices && !(singleThinking && thinkingDefaultCollapsed)) {
       for (const { seq } of items) {
         if (seq === undefined) continue;
         // A header click also controls the visibility of its expanded details after a merge.
@@ -779,7 +777,7 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
     }
     setManualExpansion(!expanded);
   }
-  const label = processSummaryLabel(t, singleThinking, thinkingCount, toolCount, hasProcessText);
+  const label = processSummaryLabel(t, items, singleThinking);
   // A folded row does not keep live thinking mounted (or revealing) behind
   // the clipped grid: expanding is the user's explicit request, and a fresh
   // mount publishes everything already received.
@@ -792,11 +790,11 @@ export const ProcessDisclosure = memo(function ProcessDisclosure({
         onClick={toggleGroup}
         className="flex w-full cursor-pointer flex-col text-left"
       >
-        <span className="flex items-center gap-1 py-0.5 text-body-regular text-text-secondary transition-colors hover:text-text-primary">
+        <span className="flex max-w-full items-center gap-1 py-0.5 text-body-regular text-text-secondary transition-colors hover:text-text-primary">
           {singleThinking && <Brain className="size-3.5" aria-hidden />}
-          {label}
+          <span className="min-w-0 break-words">{label}</span>
           <ChevronRight
-            className={cx("size-3.5 transition-transform duration-200", expanded && "rotate-90")}
+            className={cx("size-3.5 shrink-0 transition-transform duration-200", expanded && "rotate-90")}
             aria-hidden
           />
         </span>

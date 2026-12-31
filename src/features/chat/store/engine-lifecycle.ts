@@ -1,7 +1,7 @@
 import type { LaunchSelection } from "./selection-persistence";
 import { ipc, type Message } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
-import { sessionKey } from "./persistence";
+import { sessionForHistoryKey } from "./session-utils";
 import { runRouting, bufferStreamPart, type AssistantItem } from "./stream";
 import type { RegisteredInternalMessageCapture } from "@/features/plugins/runtime/hooks";
 import {
@@ -69,7 +69,7 @@ export function scheduleIncompleteHistoryReload(key: string, deps: EngineEventDe
     const state = deps.get();
     const session = state.bySession[key];
     if (!session?.recoverEarlyHistory || session.streaming || state.streamingByKey[key]) return;
-    const meta = state.sessions.find(s => sessionKey(s.engine, s.sessionId, s.workspacePath) === key);
+    const meta = sessionForHistoryKey(state, key);
     if (meta) void state.reloadSession(meta);
   });
 }
@@ -351,7 +351,8 @@ export function filterAssistantChunks(runId: string, text: string, assistant?: A
   if (text) {
     state.text += text;
     const last = state.sources.at(-1);
-    if (last && last.assistant?.itemKey === assistant?.itemKey && last.assistant?.phase === assistant?.phase) {
+    if (last && !last.assistant?.snapshot && !assistant?.snapshot &&
+        last.assistant?.itemKey === assistant?.itemKey && last.assistant?.phase === assistant?.phase) {
       last.end = state.text.length;
     } else {
       state.sources.push({ end: state.text.length, assistant });
@@ -362,7 +363,7 @@ export function filterAssistantChunks(runId: string, text: string, assistant?: A
   let sourceIndex = 0;
   // A tag can span messages. Only accepted tag bytes are hidden. Every
   // visible slice retains its original item, including a flushed partial tag.
-  const emit = (from: number, to: number) => {
+  const emit = (from: number, to: number, accepted = false) => {
     const offset = state.text.length - rest.length;
     let pos = offset + from;
     const limit = offset + to;
@@ -370,7 +371,11 @@ export function filterAssistantChunks(runId: string, text: string, assistant?: A
       while (state.sources[sourceIndex].end <= pos) sourceIndex++;
       const source = state.sources[sourceIndex];
       const end = Math.min(source.end, limit);
-      visible.push({ text: state.text.slice(pos, end), assistant: source.assistant });
+      // A captured item may consist entirely of hidden text yet still own
+      // a citation. Release that item in source order when its end is known.
+      if (!accepted || (end === source.end && source.assistant?.memoryCitation && !source.assistant.displayed)) {
+        visible.push({ text: accepted ? "" : state.text.slice(pos, end), assistant: source.assistant });
+      }
       pos = end;
     }
   };
@@ -415,6 +420,7 @@ export function filterAssistantChunks(runId: string, text: string, assistant?: A
     if (!acceptsCapture(selected.capture.capture, payload, bytes) || !isInternalMessageCaptureActive(selected.capture)) {
       emit(selected.index, frameEnd);
     } else {
+      emit(selected.index, frameEnd, true);
       const lifecycle = state.lifecycle;
       (lifecycle.acceptedFrames ??= []).push(frame);
       persistAcceptedFrames(lifecycle);

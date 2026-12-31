@@ -1,6 +1,8 @@
 import { newId } from "@/lib/id";
 import { sessionKey, type ActiveSession } from "./persistence";
-import { EMPTY_SESSION } from "./stream";
+import { EMPTY_SESSION, type QueuedMessage } from "./stream";
+import { composerSourceChanged, historyRoute } from "./session-utils";
+import i18n from "@/lib/i18n";
 import type { ChatStore } from "./types";
 import type { MessagingDeps } from "./messaging";
 import type { SendPrompt } from "./message-send";
@@ -22,29 +24,29 @@ export function resolveKey(key: string | undefined, active: ActiveSession | null
   return key ?? keyOfTarget(null, active);
 }
 
-export function createDrainQueue({ get, set }: MessagingDeps, sendPrompt: SendPrompt) {
-  /** After a turn ends, send the oldest queued message for that session. */
-  return function drainQueue(key: string, expectedId?: string) {
-    const s = get();
-    const session = s.bySession[key];
-    if (!session || session.streaming || session.queue.length === 0) return false;
-    // Stop awaits native IPC. A removal or reorder during that wait must
-    // never turn a specific "send now" click into a different send.
-    if (expectedId !== undefined && session.queue[0].id !== expectedId) return false;
-    const tab = s.openTabs.find(
-      (t) => sessionKey(t.engine, t.sessionId, t.workspacePath) === key,
-    );
+/** Validate before stopping a running turn and again after the stop awaits IPC.
+ * A queue belongs to the same source as its cached transcript. */
+function queueTab({ get, set }: MessagingDeps, key: string) {
+  const s = get();
+  const tab = s.openTabs.find(t => sessionKey(t.engine, t.sessionId, t.workspacePath) === key);
+  if (tab && composerSourceChanged(s, tab)) {
+    set({ actionError: i18n.t("chat.sessionUnsentSourceChanged") });
+    return;
+  }
+  return tab;
+}
+
+export function createDrainQueue(deps: MessagingDeps, sendPrompt: SendPrompt) {
+  return function drainQueue(key: string, selected?: QueuedMessage, index = 0) {
+    const session = deps.get().bySession[key];
+    if (!session || session.streaming) return false;
+    const item = session.queue[index];
+    // A removal or reorder during Stop must never turn a click into a different send.
+    if (!item || (selected && item !== selected)) return false;
+    const tab = queueTab(deps, key);
     if (!tab) return false;
-    const [head, ...rest] = session.queue;
-    set((prev) => ({
-      bySession: {
-        ...prev.bySession,
-        [key]: { ...(prev.bySession[key] ?? EMPTY_SESSION), queue: rest },
-      },
-    }));
-    return sendPrompt(tab, head.text, head.images, {
-      computerUse: head.computerUse,
-    });
+    // beginTurn removes this item only once it accepts the optimistic row.
+    return sendPrompt(tab, item.text, item.images, { computerUse: item.computerUse }, item);
   };
 }
 
@@ -132,6 +134,9 @@ export function createQueueActions(
             ...s.bySession,
             [key]: {
               ...prev,
+              historySource: prev.historySource ?? (session.sessionId
+                ? historyRoute(s, session.engine, session.sessionId, session.workspacePath)
+                : undefined),
               queue: [
                 ...prev.queue,
                 {
@@ -150,33 +155,17 @@ export function createQueueActions(
 
     ...createQueueEdits(deps),
 
-    /** Jump the queue with one message. An engine takes one prompt at a time,
-     *  so "now" means stopping the turn in flight; the row moves to the head
-     *  and the stop's own park is lifted, so the exit drain sends this message
-     *  instead of waiting the turn out. The rows behind it follow on the next
-     *  settle. */
+    /** Stop the running turn before sending the chosen item. Leave its
+     * original position intact if either the stop or send is refused. */
     sendQueuedNow: async (id, key) => {
       const targetKey = resolveKey(key, get().active);
       if (!targetKey) return false;
       const session = get().bySession[targetKey];
-      const item = session?.queue.find((entry) => entry.id === id);
-      if (!item || !session) return false;
-      const running = session.streaming;
-      set((s) => {
-        const prev = s.bySession[targetKey] ?? EMPTY_SESSION;
-        return {
-          bySession: {
-            ...s.bySession,
-            [targetKey]: {
-              ...prev,
-              queue: [item, ...prev.queue.filter((entry) => entry.id !== id)],
-              interrupted: false,
-            },
-          },
-        };
-      });
-      if (running) await interruptByKey(targetKey);
-      return drainQueue(targetKey, id);
+      if (!session) return false;
+      const index = session.queue.findIndex(entry => entry.id === id);
+      if (index < 0 || !queueTab(deps, targetKey)) return false;
+      if (session.streaming) await interruptByKey(targetKey);
+      return drainQueue(targetKey, session.queue[index], index);
     },
   };
 }

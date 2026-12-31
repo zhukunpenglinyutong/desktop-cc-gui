@@ -13,7 +13,7 @@ export function MemoryCitationDisclosure({ citation }: { citation: MemoryCitatio
   const reduceMotion = useReducedMotion() ?? false;
 
   return (
-    <div className="mt-2 text-text-secondary">
+    <div data-memory-citation className="mt-2 text-text-secondary">
       <button
         type="button"
         aria-expanded={open}
@@ -30,7 +30,7 @@ export function MemoryCitationDisclosure({ citation }: { citation: MemoryCitatio
           {citation.entries.length > 0 && (
             <ul className="flex flex-col gap-2">
               {citation.entries.map((entry, index) => {
-                const match = /^(.*:\d+-\d+)\|note=\[([\s\S]*)\]$/.exec(entry);
+                const match = /^(.*:\s*\d+\s*-\s*\d+)\s*\|note=\[([\s\S]*)\]$/.exec(entry);
                 return (
                   <li key={index} className="flex flex-col gap-0.5 break-all">
                     <span>{match?.[1] ?? entry}</span>

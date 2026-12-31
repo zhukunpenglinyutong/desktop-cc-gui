@@ -174,3 +174,39 @@ it("refuses a stale delete confirmation if a remote row was replaced by a local 
     useChatStore.setState({ sessions: original });
   }
 });
+
+it("确认后才删除分组，保留工作区和会话", async () => {
+  const groups = [{ id: "g", name: "线上服务器", sortOrder: 0 }];
+  const workspaces = useChatStore.getState().workspaces.map(w => w.id === "parent" ? { ...w, groupId: "g" } : w);
+  Object.assign(saved, { workspaceGroups: groups });
+  useChatStore.setState({ workspaceGroups: groups, workspaces });
+  const ungroup = vi.spyOn(ipc, "setWorkspaceGroup").mockResolvedValue(undefined);
+  const { sessions, openTabs } = useChatStore.getState();
+  const root = createRoot(document.createElement("div"));
+  const close = vi.fn();
+  const prompt = () => <ChatPageDialogs dialog={{ kind: "workspaceGroup", groupId: "g", action: "delete" }} onClose={close} />;
+  const click = (label: string) => act(async () => {
+    const button = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+      .find(b => b.textContent === label);
+    button!.click();
+  });
+  try {
+    await act(async () => root.render(prompt()));
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain(groups[0].name);
+    await click(i18n.t("common.cancel"));
+    expect(close).toHaveBeenCalledOnce();
+    expect(ungroup).not.toHaveBeenCalled();
+    expect(ipc.updateAppSettings).not.toHaveBeenCalled();
+    await act(async () => root.render(null));
+    await act(async () => root.render(prompt()));
+    await click(i18n.t("chat.deleteGroup"));
+    expect(ungroup).toHaveBeenCalledExactlyOnceWith("parent", null);
+    const current = useChatStore.getState();
+    expect(current.workspaceGroups).toEqual([]);
+    expect(current.workspaces).toEqual(workspaces.map(w => ({ ...w, groupId: null })));
+    expect(current.sessions).toBe(sessions);
+    expect(current.openTabs).toBe(openTabs);
+  } finally {
+    act(() => root.unmount());
+  }
+});

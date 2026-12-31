@@ -474,7 +474,7 @@ describe("Codex internal capture across assistant items", () => {
 
 describe("assistant message snapshots", () => {
   function snapshotDeps() {
-    const key = "claude/session-1";
+    const key = "claude/session-1" as const;
     const state = {
       bySession: {
         [key]: {
@@ -540,11 +540,13 @@ describe("assistant message snapshots", () => {
 
   it("keeps rejected and incomplete snapshot frames visible", async () => {
     await begin("run-1", "n-1");
-    const { state, deps } = snapshotDeps();
+    const { state, deps, key } = snapshotDeps();
     const rejected = "<CCGUI_INTERNAL_n-1>{bad}</CCGUI_INTERNAL_n-1>";
     const incomplete = '<CCGUI_INTERNAL_n-1>{"ok":';
 
-    handleEngineEvents([snapshot(rejected), snapshot(incomplete)], deps as never);
+    handleEngineEvents([snapshot(rejected), { ...snapshot(incomplete), seq: 2 }], deps as never);
+    expect(state.bySession[key].messages.at(-1)?.text).toBe(rejected);
+    handleEngineEvents([{ ...snapshot(""), seq: 3, kind: "done", data: { usage: null } }], deps as never);
 
     expect(state.bySession["claude/session-1"].messages.slice(1).map((row) => row.text))
       .toEqual([rejected, incomplete]);

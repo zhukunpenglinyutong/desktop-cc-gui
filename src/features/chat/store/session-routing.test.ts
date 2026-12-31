@@ -1,11 +1,13 @@
-import { WS, resetStore } from "@/features/chat/chat-store-test-fixture";
+import { WS, resetStore, engineDeps } from "@/features/chat/chat-store-test-fixture";
 import { beforeEach, expect, it, vi } from "vitest";
 import { ipc, type EngineInfo, type SessionMeta } from "@/lib/ipc";
 import { useChatStore } from "@/features/chat/store";
 import * as sessionSources from "@/features/plugins/runtime/session-source";
 import { EMPTY_SESSION, routeRun, runRouting } from "./stream";
-import { settleOrphanedRuns } from "./engine-events";
+import { scheduleIncompleteHistoryReload } from "./engine-lifecycle";
+import { handleEngineEvents, settleOrphanedRuns, upsertSessionMetaInto } from "./engine-events";
 import { listenComputerUseEscape, listenEngineEvents } from "@/lib/events";
+import { composerSourceChanged } from "./session-utils";
 
 vi.mock("@/lib/platform", async (original) => ({
   ...(await original<typeof import("@/lib/platform")>()),
@@ -81,6 +83,24 @@ it("never loads local history if a disabled remote tab's plugin misses one scan"
   } finally {
     source.mockRestore();
   }
+});
+
+it("binds hidden remote history before fetching and rejects stale pagination after a path change", async () => {
+  const route = { ...meta, remote: true, remotePath: "/A" };
+  set({ hiddenRemoteSessions: [route] });
+  vi.mocked(ipc.loadRemoteSessionPage).mockResolvedValueOnce({
+    messages: [{ role: "user", seq: 4, text: "A", ts: null }], nextBefore: 4, subagentHistory: [],
+  });
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  expect(get().bySession["codex/r1"].historySource).toMatchObject(route);
+  set({ sessions: [{ ...route, remotePath: "/B" }], hiddenRemoteSessions: [] });
+  await get().loadEarlier();
+  expect(ipc.loadRemoteSessionPage).toHaveBeenCalledTimes(1);
+  expect(get().actionError).toBeTruthy();
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  expect(ipc.loadRemoteSessionPage).toHaveBeenLastCalledWith(WS, "codex", "r1", "/B", 100, undefined);
+  expect(get().bySession["codex/r1"].messages).toEqual([]);
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
 });
 
 async function setupComputerUse() {
@@ -204,4 +224,257 @@ it("keeps only open, unreplaced remote routes and matches their workspace", asyn
   } finally {
     source.mockRestore();
   }
+});
+
+const shared = "codex/r1";
+const remote = { ...meta, remote: true, remotePath: "/remote/chat" };
+const other = { ...meta, workspacePath: "/other", filePath: "/local/chat" };
+const remotePage = {
+  messages: [{ role: "user", seq: 1, ts: null, text: "remote" }], nextBefore: null, subagentHistory: [],
+};
+
+it.each(["claude", "codex"])("binds a new %s session to its first remote transcript exactly once", async engine => {
+  const pending = { ...tab, engine, sessionId: null };
+  const row = { ...remote, engine };
+  const key = engine + "/r1";
+  set({ active: pending, activeEngine: engine, openTabs: [pending], engines: [] });
+  const source = vi.spyOn(sessionSources, "listExternalSessionMetas");
+  try {
+    const event = { runId: "new-" + engine, engine, sessionId: row.sessionId };
+    vi.mocked(ipc.sendMessage).mockResolvedValueOnce({ runId: event.runId, sessionId: null });
+    await get().send("first", []);
+    get().queueMessage("second", ["attachment.png"]);
+    handleEngineEvents([
+      { ...event, seq: 1, kind: "session", data: row.sessionId },
+      { ...event, seq: 2, kind: "done", data: {} },
+    ], { ...engineDeps(), upsertSessionMeta: candidate => upsertSessionMetaInto(set, candidate) });
+    get().setDraft(key, "draft");
+    const old = get().bySession[key];
+    source.mockResolvedValueOnce([row]);
+    await get().refreshSessions();
+    expect(composerSourceChanged(get(), get().active!)).toBe(false);
+    expect(get().bySession[key].messages).toBe(old.messages);
+    expect(await get().sendQueuedNow(old.queue[0].id, key)).toBe(true);
+    expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+    expect(get().bySession[key].queue).toEqual([]);
+    source.mockResolvedValueOnce([{ ...row, remotePath: "/different" }]);
+    await get().refreshSessions();
+    expect(composerSourceChanged(get(), get().active!)).toBe(true);
+    expect(get().drafts[key]).toBe("draft");
+    expect(get().bySession[key].historySource?.remotePath).toBe(row.remotePath);
+  } finally {
+    source.mockRestore();
+  }
+});
+
+it("binds the first scan even when it beats the launch acknowledgement", async () => {
+  const pending = { ...tab, sessionId: null };
+  set({ active: pending, openTabs: [pending] });
+  const launch = Promise.withResolvers<{ runId: string; sessionId: string }>();
+  vi.mocked(ipc.sendMessage).mockReturnValueOnce(launch.promise);
+  const sending = get().send("first", []);
+  await vi.waitFor(() => expect(ipc.sendMessage).toHaveBeenCalledOnce());
+  const source = vi.spyOn(sessionSources, "listExternalSessionMetas").mockResolvedValueOnce([remote]);
+  try {
+    await get().refreshSessions();
+    launch.resolve({ runId: "race", sessionId: tab.sessionId });
+    await sending;
+    expect(get().bySession[shared].historySource?.remotePath).toBe(remote.remotePath);
+    expect(composerSourceChanged(get(), tab)).toBe(false);
+  } finally {
+    source.mockRestore();
+  }
+});
+
+it.each(["other workspace", "new registration", "conflicting paths", "existing local"])(
+  "keeps the queue and draft on an unverified first remote route (%s)", async mode => {
+    const prior = mode === "existing local" ? { workspacePath: WS } : { workspacePath: WS, pendingWorkspaceId: "ws" };
+    set({ bySession: { [shared]: { ...EMPTY_SESSION, historySource: prior } } });
+    if (mode === "new registration") set({ workspaces: [{ ...get().workspaces[0], id: "replaced" }] });
+    get().setDraft(shared, "private draft");
+    get().queueMessage("private queue", []);
+    const queue = get().bySession[shared].queue;
+    const source = vi.spyOn(sessionSources, "listExternalSessionMetas");
+    try {
+      source.mockResolvedValueOnce([mode === "conflicting paths"
+        ? { ...remote, remotePath: undefined, remotePathConflict: true } : remote]);
+      vi.mocked(ipc.listSessions).mockResolvedValueOnce(mode === "other workspace" ? [other] : []);
+      await get().refreshSessions();
+      expect(composerSourceChanged(get(), tab)).toBe(true);
+      expect(await get().sendQueuedNow(queue[0].id, shared)).toBe(false);
+      expect(ipc.sendMessage).not.toHaveBeenCalled();
+      expect(get().drafts[shared]).toBe("private draft");
+      expect(get().bySession[shared].queue).toBe(queue);
+      expect(get().bySession[shared].historySource).toBe(prior);
+    } finally {
+      source.mockRestore();
+    }
+  },
+);
+
+it("follows only the local Codex rollout's compression changes, keeping the same messages and draft", async () => {
+  const filePath = "/history/rollout-r1.jsonl";
+  const plain = { ...meta, filePath };
+  const packed = { ...meta, filePath: filePath + ".zst" };
+  set({ sessions: [packed] });
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  await get().send("resume", []);
+  handleEngineEvents([{ ...tab, runId: "run-1", seq: 1, kind: "done", data: {} }], engineDeps());
+  get().setDraft(shared, "next");
+  const messages = get().bySession[shared].messages;
+  for (const row of [plain, packed, plain]) {
+    vi.mocked(ipc.listSessions).mockResolvedValueOnce([row]);
+    await get().refreshSessions();
+    expect(get().bySession[shared].historySource?.filePath).toBe(row.filePath);
+    expect(get().bySession[shared].messages).toBe(messages);
+    expect(composerSourceChanged(get(), tab)).toBe(false);
+  }
+  await get().send("next", []);
+  expect(ipc.sendMessage).toHaveBeenCalledTimes(2);
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([{ ...packed, filePath: "/other/rollout-r1.jsonl.zst" }]);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(true);
+  expect(get().bySession[shared].historySource?.filePath).toBe(filePath);
+});
+
+it("pins the first local scan of a placeholder and refuses later path rewrites", async () => {
+  set({ sessions: [meta], bySession: { [shared]: { ...EMPTY_SESSION, historySource: meta } } });
+  const original = { ...meta, filePath: "/first.jsonl" };
+  vi.mocked(ipc.listSessions).mockResolvedValueOnce([original])
+    .mockResolvedValueOnce([{ ...meta, filePath: "/other.jsonl" }]);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(false);
+  await get().refreshSessions();
+  expect(composerSourceChanged(get(), tab)).toBe(true);
+  expect(get().bySession[shared].historySource?.filePath).toBe(original.filePath);
+});
+
+it("claims a first remote refresh before activating it and keeps the forced response", async () => {
+  set({ active: null, openTabs: [], sessions: [remote] });
+  vi.mocked(ipc.loadRemoteSessionPage).mockResolvedValueOnce(remotePage);
+  await get().reloadSession(remote, {
+    onAccepted: () => void get().selectSession(tab.engine, tab.sessionId, WS),
+  });
+  expect(get().active).toEqual(tab);
+  expect(ipc.loadRemoteSessionPage).toHaveBeenCalledExactlyOnceWith(
+    WS, "codex", "r1", remote.remotePath, 100, null, true,
+  );
+  expect(get().bySession[shared].messages).toEqual(remotePage.messages);
+});
+
+it("recovers incomplete history using its original source rather than the first same-ID row", async () => {
+  set({ sessions: [other, remote], bySession: {
+    [shared]: { ...EMPTY_SESSION, historySource: remote, recoverEarlyHistory: true, historyEvicted: true },
+  } });
+  vi.mocked(ipc.loadRemoteSessionPage).mockResolvedValueOnce(remotePage);
+  scheduleIncompleteHistoryReload(shared, engineDeps());
+  await vi.waitFor(() => expect(get().bySession[shared].recoverEarlyHistory).toBeUndefined());
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+  expect(get().bySession[shared].historySource).toMatchObject(remote);
+  expect(get().bySession[shared].messages).toEqual(remotePage.messages);
+});
+
+it("does not adopt an unowned event for an ambiguous session ID", () => {
+  const cached = { ...EMPTY_SESSION, historySource: remote };
+  set({ sessions: [other, remote], bySession: { [shared]: cached } });
+  const event = { engine: tab.engine, sessionId: tab.sessionId, runId: "ambiguous-run" };
+  handleEngineEvents([
+    { ...event, seq: 1, kind: "message", data: { role: "assistant", text: "unowned" } },
+    { ...event, seq: 2, kind: "done", data: {} },
+  ], engineDeps());
+  expect(get().bySession[shared]).toBe(cached);
+  expect(runRouting.has(event.runId)).toBe(false);
+});
+
+it("leaves no closed tab selected if a busy neighbor cannot be activated", () => {
+  const active = { ...tab, sessionId: "other" };
+  set({
+    openTabs: [tab, active], active, sessions: [{ ...remote, remotePath: "/changed" }],
+    bySession: { [shared]: { ...EMPTY_SESSION, historySource: remote, streaming: true } },
+  });
+  get().closeTab(active.engine, active.sessionId, active.workspacePath);
+  expect(get().openTabs).toEqual([tab]);
+  expect(get().active).toBeNull();
+  expect(get().actionError).toBeTruthy();
+});
+
+it.each(["single", "reordered"])("keeps a %s queue intact if the source changed before sending", async mode => {
+  set({ sessions: [remote], bySession: { [shared]: { ...EMPTY_SESSION, historySource: remote } } });
+  if (mode === "reordered") get().queueMessage("first", []);
+  get().queueMessage("send me", ["photo.png"]);
+  const queue = get().bySession[shared].queue;
+  set({ sessions: [{ ...remote, remotePath: "/changed" }] });
+  expect(await get().sendQueuedNow(queue.at(-1)!.id, shared)).toBe(false);
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
+  expect(get().bySession[shared].queue).toEqual(queue);
+});
+
+it("does not recover an incomplete turn from a different workspace even if only that row remains", async () => {
+  const cached = { ...EMPTY_SESSION, historySource: meta, recoverEarlyHistory: true, historyEvicted: true };
+  set({ sessions: [other], bySession: { [shared]: cached } });
+  scheduleIncompleteHistoryReload(shared, engineDeps());
+  await Promise.resolve();
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+  expect(get().bySession[shared]).toBe(cached);
+});
+
+it.each(["refresh", "select"])("drops a late remote %s if the catalog retargets the path during the read", async mode => {
+  const pending = Promise.withResolvers<typeof remotePage>();
+  vi.mocked(ipc.loadRemoteSessionPage).mockReturnValueOnce(pending.promise);
+  set({ sessions: [remote], bySession: { [shared]: { ...EMPTY_SESSION, historySource: remote } } });
+  const read = mode === "refresh" ? get().reloadSession(remote)
+    : get().selectSession(remote.engine, remote.sessionId, remote.workspacePath);
+  set({ sessions: [{ ...remote, remotePath: "/changed" }] });
+  pending.resolve(remotePage);
+  await read;
+  expect(get().bySession[shared].loading).toBe(false);
+  expect(get().bySession[shared].messages).toEqual([]);
+  expect(get().actionError).toBeTruthy();
+});
+
+it.each(["draft", "image"])("retains ownership of an unsent %s after evicting the closed transcript", async kind => {
+  const large = { role: "assistant", text: "x".repeat(8_000_000), seq: 1, ts: null };
+  set({
+    sessions: [remote, other], composerAttachments: {}, drafts: {}, actionError: null,
+    bySession: { [shared]: { ...EMPTY_SESSION, historySource: remote, messages: [large] } },
+  });
+  if (kind === "draft") get().setDraft(shared, "private");
+  else get().setComposerAttachments(shared, { images: ["private.png"], error: null, previews: {} });
+  get().closeTab(tab.engine, tab.sessionId, WS);
+  expect(get().bySession[shared]).toMatchObject({ historyEvicted: true, messages: [], historySource: remote });
+  await get().selectSession(other.engine, other.sessionId, other.workspacePath);
+  expect(get().active).toBeNull();
+  expect(get().actionError).toBeTruthy();
+  expect(ipc.loadSessionPage).not.toHaveBeenCalled();
+  await get().selectSession(tab.engine, tab.sessionId, WS);
+  expect(get().active).toEqual(tab);
+  if (kind === "draft") expect(get().drafts[shared]).toBe("private");
+  else expect(get().composerAttachments[shared].images).toEqual(["private.png"]);
+  set({ composerAttachments: {} });
+});
+
+it.each(["manual", "automatic"])("preserves queued items and order when the source changes during %s drain", async mode => {
+  await get().init();
+  const emit = vi.mocked(listenEngineEvents).mock.calls.at(-1)![0];
+  const runId = "queue-" + mode;
+  routeRun(runId, shared);
+  set({
+    active: tab, openTabs: [tab], sessions: [remote], actionError: null,
+    bySession: { [shared]: { ...EMPTY_SESSION, streaming: true, historySource: remote } },
+    streamingByKey: { [shared]: true },
+  });
+  get().queueMessage("first", []);
+  get().queueMessage("second", ["photo.png"]);
+  const queue = get().bySession[shared].queue;
+  const stop = Promise.withResolvers<boolean>();
+  if (mode === "manual") vi.mocked(ipc.interruptSession).mockReturnValueOnce(stop.promise);
+  const sending = mode === "manual" ? get().sendQueuedNow(queue[1].id, shared) : undefined;
+  set({ sessions: [{ ...remote, remotePath: "/changed" }] });
+  emit([{ runId, engine: tab.engine, sessionId: tab.sessionId, seq: 1, kind: "done", data: { usage: null } }]);
+  stop.resolve(true);
+  if (sending) expect(await sending).toBe(false);
+  expect(get().bySession[shared].interrupted).toBe(mode === "manual");
+  expect(get().bySession[shared].queue).toEqual(queue);
+  expect(ipc.sendMessage).not.toHaveBeenCalled();
+  expect(get().actionError).toBeTruthy();
 });

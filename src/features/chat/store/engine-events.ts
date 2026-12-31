@@ -2,6 +2,7 @@ import { type SessionMeta } from "@/lib/ipc";
 import type { EngineEventPayload } from "@/lib/events";
 import { ownsComputerUse, releaseComputerUseIfIdle } from "./computer-use";
 import { sessionKey } from "./persistence";
+import { ambiguousEventSource } from "./session-utils";
 import {
   appendToolMessages,
   stoppingRuns,
@@ -18,6 +19,7 @@ import {
 } from "./stream";
 import type { ChatStore } from "../store";
 import {
+  captureBuffers,
   flushCapturedText,
   pendingRuns,
   bufferedEarlyEvents,
@@ -365,6 +367,7 @@ function resolveEventKey(event: ChatEngineEvent, deps: EngineEventDeps): string 
   if (key) touchRun(event.runId);
   if (!key && event.sessionId) {
     key = sessionKey(event.engine, event.sessionId, "");
+    if (ambiguousEventSource(state, key)) return;
   }
   if (!key) {
     if ([...pendingRuns.values()].some((lifecycle) => lifecycle.engine === event.engine)) {
@@ -486,7 +489,9 @@ export function handleEngineEvents(
     if (!toolBatch) return;
     const { event, key, tools } = toolBatch;
     toolBatch = undefined;
-    appendToolMessages(deps.set, key, tools, stampedModel(deps, event.engine, key));
+    const model = stampedModel(deps, event.engine, key);
+    if (tools.some(tool => !tool.patch)) flushCapturedText(event.runId, key, model);
+    appendToolMessages(deps.set, key, tools, model, !!captureBuffers.get(event.runId)?.text);
   };
   for (const event of events) {
     const data = event.kind === "message"
@@ -504,7 +509,6 @@ export function handleEngineEvents(
     const key = resolveEventKey(event, deps);
     if (!key) continue;
     if (isTool && data) {
-      if (!toolBatch) flushCapturedText(event.runId, key, stampedModel(deps, event.engine, key));
       if (retryingKeys.has(key)) clearRetry(key, deps);
       toolBatch ??= { event, key, tools: [] };
       toolBatch.tools.push({ ...data, patch: data.patch === true });

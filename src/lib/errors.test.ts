@@ -93,3 +93,11 @@ it.each([
   expect(partial).toContain(saved);
   expect(partial).toContain("database locked");
 });
+
+it.each(["zh", "en", "ko"])("localizes unsafe discard and partial Git commit errors in %s", async language => {
+  await i18n.changeLanguage(language);
+  expect(errorText("GIT_DISCARD_UNSAFE")).toBe(i18n.t("git.discardUnsafe"));
+  const message = errorText(new Error("GIT_COMMIT_INDEX_FAILED:123abc (access denied)"));
+  expect(message).not.toContain("GIT_COMMIT_INDEX_FAILED");
+  expect(message).toContain("123abc (access denied)");
+});

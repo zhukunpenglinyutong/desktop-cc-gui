@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { SessionTabItem } from "./SessionTab";
+import { createFileSplitDrop } from "@/features/files/file-split-drop";
+import { useFilesStore } from "@/features/files/store";
+import { FILE_TAB_PREFIX } from "../use-chat-tab-handlers";
 
 /** 纵向离开页签条多远才把这次拖拽交给分屏层：页签条自身高 40px，
  *  留出一段余量，横向排序的误触不会变成分屏。 */
@@ -50,6 +53,8 @@ export function useTabDragReorder(
   const dragStateRef = useRef<{
     key: string;
     tab: SessionTabItem;
+    pointerId: number;
+    fileDrop?: ReturnType<typeof createFileSplitDrop>;
     startX: number;
     startY: number;
     dragging: boolean;
@@ -72,9 +77,11 @@ export function useTabDragReorder(
       if ((e.target as HTMLElement).closest("button")) return;
       const element = e.currentTarget as HTMLElement;
       const strip = element.closest<HTMLElement>("[data-tab-strip]");
+      dragStateRef.current?.fileDrop?.clear();
       dragStateRef.current = {
         key: tab.key,
         tab,
+        pointerId: e.pointerId,
         startX: e.clientX,
         startY: e.clientY,
         dragging: false,
@@ -84,12 +91,14 @@ export function useTabDragReorder(
     };
   }
 
+  useEffect(() => () => dragStateRef.current?.fileDrop?.clear(), []);
+
   useEffect(() => {
     if (!onReorder && !onDragOut) return;
     const DRAG_THRESHOLD = 5;
     const onMove = (e: PointerEvent) => {
       const st = dragStateRef.current;
-      if (!st) return;
+      if (!st || st.pointerId !== e.pointerId) return;
       if (!st.dragging) {
         if (Math.abs(e.clientX - st.startX) + Math.abs(e.clientY - st.startY) < DRAG_THRESHOLD) {
           return;
@@ -97,6 +106,15 @@ export function useTabDragReorder(
         st.dragging = true;
       }
       if (st.handedOff) return;
+      if (st.fileDrop || (
+        st.key.startsWith(FILE_TAB_PREFIX) && st.stripBottom !== null &&
+        e.clientY > st.stripBottom + DRAG_OUT_PX && e.pointerType !== "touch"
+      )) {
+        st.fileDrop ??= createFileSplitDrop();
+        st.fileDrop.update(document.elementFromPoint(e.clientX, e.clientY), e.clientX);
+        setDropTarget(null);
+        return;
+      }
       // 纵向拖出页签条：交给分屏层（成功交接后本 hook 不再跟这次拖拽）。
       if (
         onDragOut &&
@@ -120,20 +138,50 @@ export function useTabDragReorder(
     };
     const onUp = (e: PointerEvent) => {
       const st = dragStateRef.current;
+      if (!st || st.pointerId !== e.pointerId) return;
       dragStateRef.current = null;
       setDropTarget(null);
+      if (st.fileDrop) {
+        const side = e.type === "pointerup" && st.fileDrop.update(document.elementFromPoint(e.clientX, e.clientY), e.clientX);
+        st.fileDrop.clear();
+        if (e.type === "pointerup") swallowClick();
+        if (side) useFilesStore.getState().activateFile(st.key.slice(FILE_TAB_PREFIX.length), side);
+        return;
+      }
       if (e.type === "pointercancel") return;
-      if (!st?.dragging) return;
+      if (!st.dragging) return;
       swallowClick();
       // 已交接给分屏层：排序不动，分屏层会在同一个 pointerup 上落位。
       if (st.handedOff) return;
       const target = targetAt(e.clientX, e.clientY, st.key);
       if (target) onReorder?.(st.key, target.key, target.before);
     };
+    const cancel = () => {
+      const st = dragStateRef.current;
+      if (!st?.fileDrop) return;
+      st.fileDrop.clear();
+      dragStateRef.current = null;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      const st = dragStateRef.current;
+      if (e.key === "Escape" && st?.fileDrop) {
+        e.preventDefault();
+        e.stopPropagation();
+        // Keep swallowing this drag through pointerup, even if it ends on
+        // the source tab and generates a click there.
+        st.fileDrop.clear();
+        st.fileDrop = undefined;
+        st.handedOff = true;
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("blur", cancel);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
     return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("blur", cancel);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);

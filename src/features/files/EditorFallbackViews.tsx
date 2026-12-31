@@ -3,16 +3,18 @@ import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/base/empty-state";
 import { ImageLightbox } from "@/components/base/image-lightbox";
 import { dataUrlBytes, imageMetaText } from "@/utils/image-meta";
+import { FilePaneControls } from "./FileEditorHeader";
 
 function EditorHeader({ name, meta }: { name: string; meta?: string }) {
   return (
-    <div className="flex h-10 shrink-0 items-center border-b border-border-button-default px-3">
+    <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1 border-b border-border-button-default px-3">
       <span className="truncate text-body-medium text-text-primary">{name}</span>
       {meta && (
         <span className="ml-3 shrink-0 whitespace-nowrap text-caption-1-medium text-text-tertiary">
           {meta}
         </span>
       )}
+      <div className="ml-auto"><FilePaneControls /></div>
     </div>
   );
 }

@@ -142,6 +142,6 @@ export function openPluginSession(
   }
   // The chat surface comes forward; other center surfaces in view (browser,
   // file, plugin tab/hub, workbench, diff) step aside.
-  dismissCenterSurfaces();
+  dismissCenterSurfaces("keepSplit");
   store.selectSession(engine, sessionId, workspacePath);
 }

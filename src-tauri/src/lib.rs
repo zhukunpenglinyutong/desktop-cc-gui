@@ -56,6 +56,8 @@ pub mod window_state;
 mod workspace_extensions;
 
 mod desktop_commands;
+#[cfg(any(windows, target_os = "linux", test))]
+mod tray;
 
 use std::sync::Arc;
 use tauri::Emitter;
@@ -402,6 +404,21 @@ fn create_main_window(app: &mut tauri::App) {
     let main_window = window_builder
         .build()
         .expect("failed to create main window");
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::WidgetExt;
+        // Tao restores windows with GTK show_all(). After the initial show,
+        // leave visibility of the webviews in this container to BrowserPane.
+        // Setting no_show_all on the individual views would also block Wry's
+        // own show_all() when the user switches back to a browser tab.
+        match main_window.default_vbox() {
+            Ok(container) if container.get_visible() => container.set_no_show_all(true),
+            Ok(container) => {
+                container.connect_show(|widget| widget.set_no_show_all(true));
+            }
+            Err(error) => eprintln!("[window] cannot preserve browser visibility: {error}"),
+        }
+    }
     if let Err(error) = window_state::apply_and_track(&main_window, &window_restore, saved_window) {
         eprintln!("[window] restore failed, showing default window: {error}");
         let _ = main_window.show();
@@ -423,13 +440,31 @@ fn create_main_window(app: &mut tauri::App) {
 }
 
 fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
-    if let tauri::WindowEvent::Destroyed = event {
-        // The pet is a secondary window.  It must not run the main
-        // window's process/terminal teardown, and the main window
-        // must destroy it before the app can exit.
-        if window.label() != "main" {
-            return;
+    if window.label() != "main" {
+        return;
+    }
+    // Keep the webview and its sessions alive, even before React mounts.
+    // Explicit quits use destroy(), which bypasses CloseRequested.
+    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        api.prevent_close();
+        #[cfg(any(windows, target_os = "linux"))]
+        let can_hide = tray::available(window.app_handle());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let can_hide = cfg!(target_os = "macos");
+        if can_hide {
+            match window.hide() {
+                Ok(()) => return,
+                Err(error) => eprintln!("[window] failed to hide main window: {error}"),
+            }
         }
+        // No usable tray (including during startup): keep a taskbar entry.
+        if let Err(error) = window.minimize() {
+            eprintln!("[window] failed to minimize main window: {error}");
+        }
+        return;
+    }
+    if let tauri::WindowEvent::Destroyed = event {
+        // The main window must destroy the secondary window before exit.
         if let Some(pet) = window.app_handle().get_webview_window("pet-overlay") {
             let _ = pet.destroy();
         }
@@ -447,6 +482,11 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 }
 
 fn on_app_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    // A visible pet or cursor overlay doesn't mean the main window is visible.
+    #[cfg(target_os = "macos")]
+    if matches!(event, tauri::RunEvent::Reopen { .. }) {
+        single_instance::show_main_window(app);
+    }
     if matches!(event, tauri::RunEvent::Exit) {
         // macOS 空闲时的 ⌘Q / 程序坞退出不经过窗口的 CloseRequested /
         // Destroyed（见 quit_guard.rs），只走到这里：兜底落盘最后一次窗口

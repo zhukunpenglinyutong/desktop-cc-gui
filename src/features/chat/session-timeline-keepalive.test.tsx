@@ -4,6 +4,7 @@ import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "@/lib/i18n";
+import { useFilesStore } from "@/features/files/store";
 import { ChatCenterPane } from "./ChatCenterPane";
 import { ChatConversation } from "./components/ChatConversation";
 import { useScopedSession } from "./split/session-scope";
@@ -98,12 +99,12 @@ describe("SessionTimeline keep-alive across tab switches", () => {
     );
   }
 
-  function renderCenter(chatVisible: boolean) {
+  function renderCenter(chatVisible: boolean, activeFilePath: string | null = null) {
     act(() => root.render(
       <ChatCenterPane
         active={useChatStore.getState().active} engines={[]} workspaces={[]}
         startNewChat={vi.fn()} composerInputRef={composerRef}
-        openFiles={[]} activeFilePath={null} browserTabs={[]} activeBrowserId={null}
+        openFiles={[]} activeFilePath={activeFilePath} browserTabs={[]} activeBrowserId={null}
         pluginTabs={[]} activePluginTabId={null} pluginHubOpen={false} pluginHubActive={false}
         missionOpen={false} missionActive={false} notesOpen notesActive={!chatVisible}
         diffView={null} diffStatus={undefined} closeDiff={vi.fn()}
@@ -249,6 +250,30 @@ describe("SessionTimeline keep-alive across tab switches", () => {
     render(t1);
     expect(timelineLifecycle.renders["s-1"]).toBe(1);
     expect(container.querySelector('[data-testid="timeline-s-1"]')?.textContent).toBe("chunk-10");
+  });
+
+  it("keeps the timeline visible beside the editor, pausing it only when covered", () => {
+    const path = "/tmp/ws/a.ts";
+    renderCenter(true);
+    const timeline = container.querySelector<HTMLElement>('[data-testid="timeline-s-1"]')!;
+    timeline.scrollTop = 136;
+    const previous = useFilesStore.getState().fileSplit;
+    try {
+      renderCenter(true, path);
+      expect(timeline.dataset.visible).toBe("false");
+      act(() => useFilesStore.setState({ fileSplit: { side: "right", focus: "editor" } }));
+      expect(timeline.dataset.visible).toBe("true");
+      act(() => useFilesStore.getState().focusFileSplit("chat"));
+      expect(timeline.dataset.visible).toBe("true");
+      renderCenter(false, path);
+      expect(timeline.dataset.visible).toBe("false");
+      renderCenter(true, path);
+      expect(timeline.dataset.visible).toBe("true");
+      expect(timeline.scrollTop).toBe(136);
+      expect(timelineLifecycle.unmounts).toEqual([]);
+    } finally {
+      act(() => useFilesStore.setState({ fileSplit: previous }));
+    }
   });
 
   it("pauses all panes behind another center surface without pausing an unfocused visible split", () => {

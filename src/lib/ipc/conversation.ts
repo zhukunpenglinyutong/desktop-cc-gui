@@ -25,6 +25,8 @@ export interface SessionMeta {
   remote?: boolean;
   /** Absolute path of the transcript inside the distro (remote rows only). */
   remotePath?: string;
+  /** Frontend only. Two plugin sources gave different paths for the same row. */
+  remotePathConflict?: true;
   /** In-app channel this session last ran. Spawn injects that channel's env;
    * native CLI files stay official. Absent until a send remembers one. */
   provider?: string | null;
@@ -88,6 +90,11 @@ export interface Message {
   path?: string | null;
   /** Full tool-call arguments; shown in the expandable tool-call panel. */
   args?: unknown;
+  /** Web export truncates tool payloads before transmission. */
+  argsOmitted?: number;
+  argsLang?: string;
+  resultOmitted?: number;
+  resultLang?: string;
   /** Tool execution result/output; shown in the tool panel. */
   result?: unknown;
   /** Engine call id, shared by live events and transcript rows when available.

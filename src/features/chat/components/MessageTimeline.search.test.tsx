@@ -78,6 +78,26 @@ describe("timeline search within bounded process history", () => {
     expect(container.querySelector(".prose-chat")?.textContent).toContain("开头新内容🙂新内容");
   });
 
+  it("leaves chat search unchanged while the split editor owns the shortcut", async () => {
+    await renderTimeline();
+    await click("工具调用 500 次");
+    container.dataset.fileFocus = "editor";
+    await act(async () => searchHarness.handlers.get("chatSearch")!());
+    expect(container.querySelector('[role="search"]')).toBeNull();
+
+    container.dataset.fileFocus = "chat";
+    await search("目标🙂");
+    await click(i18n.t("files.editorSearch.nextMatch"));
+    expect(container.textContent).toContain("工具 80 目标🙂");
+    expect(container.textContent).toContain("2/3");
+
+    container.dataset.fileFocus = "editor";
+    await act(async () => searchHarness.handlers.get("chatSearch")!());
+    expect(container.querySelector<HTMLInputElement>('[role="search"] input')?.value).toBe("目标🙂");
+    expect(container.textContent).toContain("2/3");
+    expect(container.textContent).toContain("工具 80 目标🙂");
+  });
+
   it("opens a manually collapsed group and navigates matches across its pages", async () => {
     await renderTimeline();
     await click("工具调用 500 次");

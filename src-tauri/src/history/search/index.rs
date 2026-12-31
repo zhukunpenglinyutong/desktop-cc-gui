@@ -22,14 +22,14 @@ const PENDING_FROM: &str = "
     LEFT JOIN fts_state f ON f.engine = s.engine AND f.session_id = s.session_id
     WHERE f.version IS NULL
        OR (f.version NOT IN (?1, ?2) AND CASE
-              WHEN f.version IN ('4', 'failed:4', '5', 'failed:5') THEN s.engine='codex'
-              WHEN f.version IN ('3', 'failed:3') THEN s.engine='codex'
+              WHEN EXISTS (
+                  SELECT 1 FROM accepted_internal_frames a
+                  WHERE a.engine=s.engine AND a.session_id=s.session_id
+              ) THEN 1
               WHEN f.version IN ('1', 'failed:1', '2', 'failed:2') THEN
                   s.engine IN ('pi', 'omp', 'codex')
-                  OR (s.engine='claude' AND EXISTS (
-                      SELECT 1 FROM accepted_internal_frames a
-                      WHERE a.engine=s.engine AND a.session_id=s.session_id
-                  ))
+              WHEN f.version IN ('3', 'failed:3', '4', 'failed:4', '5', 'failed:5', '6', 'failed:6')
+                  THEN s.engine='codex'
               ELSE 1 END)
        OR f.file_size != s.file_size
        OR f.file_mtime_ms != s.file_mtime_ms";
@@ -161,7 +161,9 @@ fn index_one(db: &crate::db::Db, row: &PendingSession) -> Result<bool, String> {
     // `message_count` is the scan's count, possibly written by an older
     // release. A count of zero must not veto a newly searchable compaction
     // summary (#1618). Other engines keep the cheap empty-session guard.
-    let parse_file = row.message_count > 0 || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
+    let parse_file = row.message_count > 0
+        || !accepted_frames.is_empty()
+        || matches!(row.engine.as_str(), "pi" | "omp" | "codex");
     let parsed = if parse_file {
         match crate::history::extract::parse_for_index(
             &row.engine,
