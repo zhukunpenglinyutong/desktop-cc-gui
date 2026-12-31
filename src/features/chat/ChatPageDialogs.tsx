@@ -1,3 +1,4 @@
+import { WorkspaceGroupDialog, type GroupDialog } from "./WorkspaceGroupDialog";
 import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
 import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
@@ -12,6 +13,7 @@ import { useChatStore } from "./store";
 
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
+  | GroupDialog
   | { kind: "rename"; session: SessionMeta }
   | { kind: "exportMarkdown"; session: SessionMeta }
   // anchor: pointer position of the delete click — the confirmation opens
@@ -92,6 +94,7 @@ export function ChatPageDialogs({
         <ExportSessionDialog onSavingChange={onSavingChange} session={dialog.session} onClose={onClose} />
       )}
       {dialog?.kind === "closeFile" && <DirtyFileDialog path={dialog.path} onClose={onClose} />}
+      {dialog?.kind === "workspaceGroup" && <WorkspaceGroupDialog dialog={dialog} onClose={onClose} />}
       {dialog?.kind === "workspaceAlias" && <AliasDialog workspaceId={dialog.workspaceId} onClose={onClose} />}
       {(dialog?.kind === "createWorktree" || dialog?.kind === "deleteWorktree") && (
         <WorktreeDialog dialog={dialog} onClose={onClose} />

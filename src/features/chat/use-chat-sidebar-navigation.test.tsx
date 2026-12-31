@@ -307,3 +307,97 @@ describe("sidebar refresh keeps the current view until the refresh is accepted",
     expect(useBrowserStore.getState().activeId).toBe("b1");
   });
 });
+
+describe("新建会话按工作区选择", () => {
+  const group = { id: "g", name: "线上服务器", sortOrder: 0 };
+  const ops = { ...WS, id: "ops", path: "/srv/ops", name: "运维", groupId: group.id };
+  beforeEach(async () => {
+    useChatStore.setState({
+      activeEngine: "codex", active: null, sessions: [], openTabs: [],
+      workspaces: [WS, ops], workspaceGroups: [group], archivedWorkspaces: [],
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root.render(<Harness />));
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    useChatStore.setState({ workspaceGroups: [], archivedWorkspaces: [], workspaceDefaultEngines: {}, unavailableNewChat: null });
+    useFilesStore.setState({ activeFilePath: null });
+  });
+
+  it("不沿用之前的工作区，取消不切换中心，确认才打开所选目录", async () => {
+    act(() => {
+      sidebar.handleNewSessionInWorkspace(WS.id);
+      useFilesStore.setState({ activeFilePath: "/ws/a/index.ts" });
+    });
+    const previous = useChatStore.getState().active;
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active).toBe(previous);
+    expect(sidebar.workspacePicker).toEqual({ groupId: null });
+    act(() => sidebar.closeWorkspacePicker());
+    expect(useFilesStore.getState().activeFilePath).toBe("/ws/a/index.ts");
+    expect(useChatStore.getState().openTabs).toHaveLength(1);
+    await act(async () => sidebar.handleNewSession());
+    act(() => sidebar.handleNewSessionInWorkspace(ops.id));
+    expect(sidebar.workspacePicker).toBeNull();
+    expect(useFilesStore.getState().activeFilePath).toBeNull();
+    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
+  });
+
+  it("分组右键只在组内选择，归档后单个可见项目直开", async () => {
+    act(() => useChatStore.setState({ workspaces: [ops, { ...WS, groupId: group.id }] }));
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    expect(sidebar.workspacePicker).toEqual({ groupId: group.id });
+    expect(useChatStore.getState().active).toBeNull();
+    act(() => useChatStore.setState({ archivedWorkspaces: [WS.id] }));
+    act(() => sidebar.handleNewSessionInWorkspace(WS.id));
+    expect(useChatStore.getState().active).toBeNull();
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
+  });
+
+  it("无分组的多个工作区仍需选择，单个可用工作区则直接新建", async () => {
+    act(() => useChatStore.setState({ workspaceGroups: [], workspaces: [WS, { ...ops, groupId: null }] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(sidebar.workspacePicker).toEqual({ groupId: null });
+    expect(useChatStore.getState().openTabs).toHaveLength(0);
+    act(() => {
+      sidebar.closeWorkspacePicker();
+      useChatStore.setState({ archivedWorkspaces: [ops.id] });
+    });
+    await act(async () => sidebar.handleNewSession());
+    expect(sidebar.workspacePicker).toBeNull();
+    expect(useChatStore.getState().active?.workspacePath).toBe(WS.path);
+  });
+
+  it("选择期间分组被删除，退出该分组的选择页并保留之前的会话", () => {
+    act(() => useChatStore.setState({ workspaces: [ops, { ...WS, groupId: group.id }] }));
+    act(() => sidebar.handleNewSessionInWorkspace(WS.id));
+    const previous = useChatStore.getState().active;
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    expect(sidebar.workspacePicker).toEqual({ groupId: group.id });
+    act(() => useChatStore.setState({ workspaceGroups: [] }));
+    expect(sidebar.workspacePicker).toBeNull();
+    expect(useChatStore.getState().active).toBe(previous);
+  });
+
+  it("有空分组时即使只剩一个工作区也不能默认回到它", async () => {
+    act(() => useChatStore.setState({ workspaces: [WS] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active).toBeNull();
+    expect(sidebar.workspacePicker).toEqual({ groupId: null });
+  });
+
+  it("默认引擎不可用时保留选择页，取消引擎选择也不建草稿", async () => {
+    act(() => useChatStore.setState({ workspaceDefaultEngines: { [ops.id]: "no-engine" } }));
+    await act(async () => sidebar.handleNewSession());
+    act(() => sidebar.handleNewSessionInWorkspace(ops.id));
+    expect(useChatStore.getState().unavailableNewChat?.workspacePath).toBe(ops.path);
+    act(() => useChatStore.getState().dismissUnavailableNewChat());
+    expect(sidebar.workspacePicker).not.toBeNull();
+    expect(useChatStore.getState().active).toBeNull();
+  });
+});

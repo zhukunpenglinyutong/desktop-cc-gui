@@ -5,6 +5,7 @@ import { useCallback, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import FolderOpen from "lucide-react/dist/esm/icons/folder-open";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
+import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
 import Menu from "lucide-react/dist/esm/icons/menu";
 import Pin from "lucide-react/dist/esm/icons/pin";
 import Plus from "lucide-react/dist/esm/icons/plus";
@@ -259,6 +260,7 @@ export function RepoItem({
   isDragging = false,
   dragHandleProps = null,
 }: RepoItemProps) {
+  const { t } = useTranslation();
   const dragDownPos = useRef<{ x: number; y: number } | null>(null);
   const expanded = open;
   const toggleOpen = useCallback(() => onToggleOpen?.(), [onToggleOpen]);
@@ -289,21 +291,33 @@ export function RepoItem({
         onThreadAction={onThreadAction}
         onThreadContextMenu={onThreadContextMenu}
         trailing={
-          isRepoExpanded && onToggleRepo ? (
-            <WorktreeGroup
-              parent={repo}
-              parentOpen={expanded}
-              activeThreadId={activeThreadId}
-              isRepoExpanded={isRepoExpanded}
-              onToggleRepo={onToggleRepo}
-              onThreadSelect={onThreadSelect}
-              onThreadAction={onThreadAction}
-              onThreadContextMenu={onThreadContextMenu}
-              onRepoContextMenu={onRepoContextMenu}
-              onNewWorktree={onNewWorktree}
-              onNewSession={onNewSession}
-            />
-          ) : undefined
+          <>
+            {repo.id && !repo.threads.length && onNewSession && (
+              <button
+                type="button"
+                className="ml-7 flex cursor-pointer items-center gap-1.5 self-start rounded-md px-1 py-1 text-caption-1-medium text-button-ghost-foreground hover:underline"
+                onClick={() => onNewSession(repo.id!)}
+              >
+                <MessageSquarePlus className="size-3.5" aria-hidden />
+                {t("chat.newSession")}
+              </button>
+            )}
+            {isRepoExpanded && onToggleRepo && (
+              <WorktreeGroup
+                parent={repo}
+                parentOpen={expanded}
+                activeThreadId={activeThreadId}
+                isRepoExpanded={isRepoExpanded}
+                onToggleRepo={onToggleRepo}
+                onThreadSelect={onThreadSelect}
+                onThreadAction={onThreadAction}
+                onThreadContextMenu={onThreadContextMenu}
+                onRepoContextMenu={onRepoContextMenu}
+                onNewWorktree={onNewWorktree}
+                onNewSession={onNewSession}
+              />
+            )}
+          </>
         }
       />
     </div>

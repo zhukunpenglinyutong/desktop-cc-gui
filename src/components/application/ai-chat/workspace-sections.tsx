@@ -3,12 +3,21 @@
 import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { isWeb } from "@/lib/platform";
+import FolderInput from "lucide-react/dist/esm/icons/folder-input";
+import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
+import Layers from "lucide-react/dist/esm/icons/layers";
+import MessageSquarePlus from "lucide-react/dist/esm/icons/message-square-plus";
+import Pencil from "lucide-react/dist/esm/icons/pencil";
+import Plus from "lucide-react/dist/esm/icons/plus";
+import Trash2 from "lucide-react/dist/esm/icons/trash-2";
+import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import ChevronRight from "lucide-react/dist/esm/icons/chevron-right";
 import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import { WORKSPACE_DROP_TARGET_ATTR, WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Input } from "@/components/base/input/input";
 import { RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadAction, WorkspaceGroupHandler, WorkspaceGroupAction } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
 /** Drop-target container chrome: the drag layer marks the hovered section
@@ -21,32 +30,62 @@ const dropTargetClasses = cx(
 /** Workspace group header (› name): click toggles the group's
  *  repo list; collapsed state is owned (and persisted) by the sidebar. */
 function GroupHeaderRow({
-  name,
+  section,
+  canMove,
+  onAction,
   collapsed,
   onToggle,
 }: {
-  name: string;
+  section: AiChatRepoSection;
+  canMove: boolean;
+  onAction?: WorkspaceGroupHandler;
   collapsed: boolean;
   onToggle: () => void;
 }) {
+  const { t } = useTranslation();
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const entries: ContextMenuEntry[] = [];
+  if (menu && onAction && section.id) {
+    const entry = (id: WorkspaceGroupAction, label: string, Icon: typeof Plus) =>
+      entries.push({ id, label, icon: <Icon className="size-4" />, danger: id === "delete",
+        onSelect: () => onAction(section.id!, id) });
+    if (!isWeb || section.repos.length) entry("newSession", t("chat.newSession"), MessageSquarePlus);
+    if (!isWeb) entry("add", t("chat.addWorkspace"), FolderPlus);
+    if (canMove) entry("move", t("chat.moveIntoGroup"), FolderInput);
+    entry("rename", t("settings.renameGroup"), Pencil);
+    entry("delete", t("chat.deleteGroup"), Trash2);
+  }
   return (
-    <button
-      type="button"
-      aria-expanded={!collapsed}
-      onClick={onToggle}
-      className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-2lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
-    >
-      <span className="min-w-0 flex-1 truncate text-left text-caption-1-medium text-text-tertiary">
-        {name}
-      </span>
-      <ChevronRight
-        className={cx(
-          "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-200 ease-out motion-reduce:transition-none",
-          !collapsed && "rotate-90",
-        )}
-        aria-hidden
-      />
-    </button>
+    <>
+      <button
+        type="button"
+        aria-expanded={!collapsed}
+        onClick={onToggle}
+        aria-haspopup={onAction ? "menu" : undefined}
+        onContextMenu={event => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (onAction) setMenu({ x: event.clientX, y: event.clientY });
+        }}
+        className="flex min-h-8 w-full cursor-pointer items-center gap-1 rounded-2lg px-1 transition-colors duration-150 ease hover:bg-background-secondary-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-focus-ring"
+      >
+        <Layers className="mr-1 size-4 shrink-0 text-foreground-icon-secondary" aria-hidden />
+        <span className="min-w-0 truncate text-left text-body-2-medium text-text-primary">
+          {section.name}
+        </span>
+        <span className="mr-auto ml-1 text-caption-2-regular text-text-tertiary">{section.repos.length}</span>
+        <ChevronRight
+          className={cx(
+            "size-3.5 shrink-0 text-foreground-icon-secondary transition-transform duration-200 ease-out motion-reduce:transition-none",
+            !collapsed && "rotate-90",
+          )}
+          aria-hidden
+        />
+      </button>
+      {menu && entries.length > 0 && (
+        <ContextMenu {...menu} ariaLabel={section.name} entries={entries} onClose={() => setMenu(null)} />
+      )}
+    </>
   );
 }
 
@@ -171,6 +210,8 @@ interface WorkspaceSectionProps {
   onNewWorktree?: (workspaceId: string) => void;
   onReorderWorkspaces?: (orderedIds: string[]) => void;
   onToggleGroup?: (groupId: string) => void;
+  onGroupAction?: WorkspaceGroupHandler;
+  onStartGroup?: () => void;
   /** Right-click on a repo header row (workspace context menu). */
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
   /** Drop of a workspace row onto a section container (group id, the
@@ -306,7 +347,9 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
             // members.
             <div key={section.id} {...{ [WORKSPACE_DROP_TARGET_ATTR]: section.id }} className={dropTargetClasses}>
               <GroupHeaderRow
-                name={section.name}
+                section={section}
+                canMove={sections!.some(other => other.id !== section.id && other.repos.some(r => !r.worktree))}
+                onAction={props.onGroupAction}
                 collapsed={collapsedGroups.has(section.id)}
                 onToggle={() => onToggleGroup?.(section.id!)}
               />
@@ -316,8 +359,20 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
                   Thread lists still fold shut inside the hidden rows. */}
               <SidebarDisclosure
                 expanded={!collapsedGroups.has(section.id)}
+                className="pl-3"
                 keepMounted
               >
+                {!section.repos.length && (
+                  <div className="my-1 flex flex-col items-start gap-1 border-l border-border-button-default py-1 pl-3 text-caption-1-regular text-text-tertiary">
+                    {t("chat.emptyGroup")}
+                    {!isWeb && props.onGroupAction && (
+                      <button type="button" className="flex cursor-pointer items-center gap-1.5 rounded-md py-1 text-button-ghost-foreground hover:underline"
+                        onClick={() => props.onGroupAction?.(section.id!, "add")}>
+                        <FolderPlus className="size-3.5" aria-hidden />{t("chat.addWorkspace")}
+                      </button>
+                    )}
+                  </div>
+                )}
                 <WorkspaceRows
                   repos={section.repos}
                   sectionId={section.id}
@@ -328,6 +383,12 @@ export function WorkspaceSection(props: WorkspaceSectionProps) {
             </div>
           ),
         )}
+      {!creatingGroup && props.onStartGroup && (
+        <button type="button" onClick={props.onStartGroup}
+          className="flex min-h-8 w-full cursor-pointer items-center gap-2 rounded-2lg px-1 text-caption-1-medium text-text-tertiary transition-colors duration-150 hover:bg-background-secondary-hover motion-reduce:transition-none">
+          <Plus className="size-4" aria-hidden />{t("chat.newGroup")}
+        </button>
+      )}
       {creatingGroup && onCreateGroup && (
         <GroupComposerRow
           placeholder={t("settings.newGroupPlaceholder")}

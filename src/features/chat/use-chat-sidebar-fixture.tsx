@@ -18,6 +18,7 @@ vi.mock("@/lib/ipc", async (importOriginal) => ({
     updateAppSettings: vi.fn(async () => {}),
     // 无工作区时 handleAddWorkspace 会走这条链路：登记目录 + 重读列表。
     addWorkspace: vi.fn(async () => {}),
+    setWorkspaceGroup: vi.fn(async () => {}),
     listWorkspaces: vi.fn(async () => []),
     setWorkspacePinned: vi.fn(async () => {}),
     revealInFileManager: vi.fn(async () => {}),
@@ -40,6 +41,7 @@ vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
   isWeb: false,
   pickDirectories: vi.fn(async () => []),
+  pickDirectory: vi.fn(async () => null),
 }));
 // 聚焦助手自带 rAF 重试窗口，单测里只关心语义。
 vi.mock("./focus-composer", () => ({ focusComposerWhenVisible: vi.fn() }));

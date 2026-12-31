@@ -1,3 +1,6 @@
+export type WorkspaceGroupAction = "newSession" | "add" | "move" | "rename" | "delete";
+export type WorkspaceGroupHandler = (groupId: string, action: WorkspaceGroupAction) => void;
+
 export type ThreadAction = "pin" | "rename" | "copyPath" | "copyClaudeResume" | "reveal" | "edit" | "exportMarkdown" | "refresh" | "archive" | "delete";
 
 export interface AiChatThread {

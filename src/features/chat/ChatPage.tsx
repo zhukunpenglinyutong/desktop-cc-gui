@@ -26,6 +26,7 @@ import { useChatSidebar } from "./use-chat-sidebar";
 import { ChatPageDialogs, type ChatPageDialog } from "./ChatPageDialogs";
 import { ChatPanelHeader } from "./ChatPanelHeader";
 import { PANEL_TOGGLE_CLASSES } from "./panel-toggle-classes";
+import { WorkspacePicker } from "./WorkspacePicker";
 import { ChatSidebarFrame } from "./ChatSidebarFrame";
 import { ChatSidePanel } from "./ChatSidePanel";
 import { ChatCenterPane } from "./ChatCenterPane";
@@ -148,6 +149,9 @@ function PageSidebar({ layout, sidebar, newBrowser }: ChatFrameProps) {
       archivedRepos={archivedRepos}
       onNewSessionInWorkspace={handleNewSessionInWorkspace}
       onNewSession={handleNewSession}
+      workspaceChoice={sidebar.workspacePicker ? "open" : sidebar.needsWorkspaceChoice ? "available" : undefined}
+      revealWorkspace={sidebar.revealWorkspace}
+      onGroupAction={sidebar.handleGroupAction}
       onNewBrowser={newBrowser}
       onOpenPlugins={handleOpenPlugins}
       onOpenMission={betaMissionWorkbench ? handleOpenMission : undefined}
@@ -213,12 +217,15 @@ function PageTabs({
     active && (conversationMode.mode || conversationMode.exitBlocked),
   );
   // Both panes may be visible. Export belongs to the selected session tab.
-  const isChatSurface = !inConversationMode && activeTabKey === activeSessionKey;
+  const isChatSurface = !sidebar.workspacePicker && !inConversationMode && activeTabKey === activeSessionKey;
   return (
     <SessionTabStrip
       tabs={tabItems}
-      activeKey={activeTabKey}
-      onSelect={handleTabSelect}
+      activeKey={sidebar.workspacePicker ? null : activeTabKey}
+      onSelect={key => {
+        sidebar.closeWorkspacePicker();
+        handleTabSelect(key);
+      }}
       onClose={handleTabClose}
       onCloseAll={handleTabCloseAll}
       onCloseInactive={handleTabCloseInactive}
@@ -296,29 +303,47 @@ function PageContent({ layout, tabs, sidebar, composerInputRef }: ContentProps) 
       ref={centerRowRef}
       className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
     >
-      <ChatCenterPane
-        chatTitle={tabs.tabItems.find((item) => item.key === chatKey)?.label}
-        active={active}
-        engines={engines}
-        workspaces={workspaces}
-        startNewChat={startNewChat}
-        composerInputRef={composerInputRef}
-        openFiles={openFiles}
-        activeFilePath={activeFilePath}
-        browserTabs={browserTabs}
-        activeBrowserId={activeBrowserId}
-        pluginTabs={pluginTabs}
-        activePluginTabId={activePluginTabId}
-        pluginHubOpen={pluginHubOpen}
-        pluginHubActive={pluginHubActive}
-        missionOpen={missionOpen}
-        missionActive={missionActive}
-        notesOpen={notesOpen}
-        notesActive={notesActive}
-        diffView={diffView}
-        diffStatus={diffStatus}
-        closeDiff={closeDiff}
-      />
+      {/* Keep editor, split panes and chat mounted while choosing a destination. */}
+      <div
+        className={cx("flex min-h-0 min-w-0", sidebar.workspacePicker ? "invisible absolute inset-0" : "relative flex-1")}
+        {...(sidebar.workspacePicker ? { inert: "" } : {})}
+      >
+        <ChatCenterPane
+          chatTitle={tabs.tabItems.find((item) => item.key === chatKey)?.label}
+          active={active}
+          engines={engines}
+          workspaces={workspaces}
+          startNewChat={startNewChat}
+          composerInputRef={composerInputRef}
+          openFiles={openFiles}
+          activeFilePath={activeFilePath}
+          browserTabs={browserTabs}
+          activeBrowserId={activeBrowserId}
+          pluginTabs={pluginTabs}
+          activePluginTabId={activePluginTabId}
+          pluginHubOpen={pluginHubOpen}
+          pluginHubActive={pluginHubActive}
+          missionOpen={missionOpen}
+          missionActive={missionActive}
+          notesOpen={notesOpen}
+          notesActive={notesActive}
+          diffView={diffView}
+          diffStatus={diffStatus}
+          closeDiff={closeDiff}
+        />
+      </div>
+      {sidebar.workspacePicker && (
+        <WorkspacePicker
+          key={sidebar.workspacePicker.createdGroupId ?? sidebar.workspacePicker.groupId ?? ""}
+          groupId={sidebar.workspacePicker.groupId}
+          createdGroupId={sidebar.workspacePicker.createdGroupId}
+          repos={sidebar.repos}
+          sections={sidebar.sections}
+          onSelect={sidebar.handleNewSessionInWorkspace}
+          onGroupAction={sidebar.handleGroupAction}
+          onClose={sidebar.closeWorkspacePicker}
+        />
+      )}
       <ChatSidePanel
         active={active}
         panelRef={panelRef}
@@ -399,6 +424,7 @@ export default function ChatPage() {
   const { collapseSidebarOnMobile, dragging } = layout;
   const sidebar = useChatSidebar({
     sessionById,
+    activeTabKey,
     collapseSidebarOnMobile,
     composerInputRef,
     setDialog,
@@ -411,9 +437,11 @@ export default function ChatPage() {
   // ⌘W: close the tab in view, same path as the tab strip's × (a dirty file
   // still routes through the save-confirm dialog — unsaved edits are never
   // dropped silently).
+  const { workspacePicker, closeWorkspacePicker } = sidebar;
   const closeActiveTab = useCallback(() => {
-    if (activeTabKey) handleTabClose(activeTabKey);
-  }, [activeTabKey, handleTabClose]);
+    if (workspacePicker) closeWorkspacePicker();
+    else if (activeTabKey) handleTabClose(activeTabKey);
+  }, [activeTabKey, handleTabClose, workspacePicker, closeWorkspacePicker]);
 
   useChatPageLifecycle(init, gitRefresh, active?.workspacePath);
   useChatShortcutHandlers(

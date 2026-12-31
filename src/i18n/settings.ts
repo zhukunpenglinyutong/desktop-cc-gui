@@ -803,9 +803,9 @@ export function settingsMessages(text: Localize) {
     groupNameRequired: text("分组名称不能为空", "Group name is required", "그룹 이름을 입력하세요"),
     groupNameDuplicate: text("分组名称已存在", "Group name already exists", "이미 존재하는 그룹 이름입니다"),
     deleteGroupConfirm: text(
-      "确定删除分组「{{name}}」吗？其中的项目将移至未分组",
-      "Delete group \"{{name}}\"? Its projects will move to Ungrouped",
-      "그룹 \"{{name}}\"을(를) 삭제할까요? 프로젝트는 미분류로 이동합니다",
+      "删除分组「{{name}}」？组内工作区将移至「未分组」，会话和本地文件都会保留。",
+      "Delete group \"{{name}}\"? Workspaces will move to Ungrouped. Sessions and local files will be kept.",
+      "그룹 \"{{name}}\"을(를) 삭제할까요? 작업공간은 미분류로 이동하며 세션과 로컬 파일은 유지됩니다.",
     ),
     dragGroup: text("拖拽调整顺序", "Drag to reorder", "드래그하여 순서 변경"),
     projects: text("项目", "Projects", "프로젝트"),

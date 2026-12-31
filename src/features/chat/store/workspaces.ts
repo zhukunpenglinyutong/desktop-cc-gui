@@ -6,7 +6,7 @@ import { prunePrompts } from "@/features/prompts/prompt-store";
 import { pruneMentionIndex } from "@/components/application/ai-chat/mention-files";
 import { pruneSlashCommands } from "@/components/application/ai-chat/slash-commands";
 import { parseDraftSessionKey, persistTabs, sessionKey, type ActiveSession } from "./persistence";
-import { persistSettings, queueSettingsEdit } from "@/features/settings/settings-write";
+import { persistSettings, queueSettingsEdit, updateSettings } from "@/features/settings/settings-write";
 import { dropComposerState } from "./attachments";
 import { withoutPendingPlanReviews } from "./plan-review";
 import type { ChatStore } from "./types";
@@ -33,7 +33,7 @@ function directoryActions({ get, set }: WorkspaceDeps): Pick<
       if (workspaces) set({ workspaces });
     },
 
-    addWorkspaces: async (paths) => {
+    addWorkspaces: async (paths, groupId) => {
       // 「添加工作区」支持一次多选多个目录：逐个 upsert，成功后只重读一次列表
       // （N 次 refreshWorkspaces 会让侧栏逐条闪出来）。单个目录失败不阻断其余
       // 目录——用户选的是 N 个，成功 N-1 个仍是进步；失败原因汇总进 actionError
@@ -45,9 +45,20 @@ function directoryActions({ get, set }: WorkspaceDeps): Pick<
       ];
       if (unique.length === 0) return [];
       const added: string[] = [];
+      const groupExists = () => get().workspaceGroups.some(g => g.id === groupId);
       const failures: string[] = [];
       for (const path of unique) {
         try {
+          if (groupId && !groupExists()) throw new Error(i18n.t("chat.groupUnavailable"));
+          const current = get();
+          const existing = current.workspaces.find(w => w.path === path);
+          if (existing && current.archivedWorkspaces.includes(existing.id)) {
+            throw new Error(i18n.t("chat.workspaceArchived", { path }));
+          }
+          // Adding a directory must not silently move an existing project's history.
+          if (groupId && existing && (existing.groupId !== groupId || existing.parentId)) {
+            throw new Error(i18n.t("chat.workspaceAlreadyAdded", { path }));
+          }
           await ipc.addWorkspace(path);
           added.push(path);
         } catch (error) {
@@ -55,8 +66,40 @@ function directoryActions({ get, set }: WorkspaceDeps): Pick<
         }
       }
       if (added.length > 0) await get().refreshWorkspaces();
+      // An upsert can return a provisional id. Use the registered row after
+      // the single list refresh and only start chats for confirmed assignments.
+      const ready: string[] = [];
+      for (const path of added) {
+        try {
+          const state = get();
+          const row = state.workspaces.find(w => w.path === path);
+          if (row && state.archivedWorkspaces.includes(row.id)) {
+            throw new Error(i18n.t("chat.workspaceArchived", { path }));
+          }
+          if (groupId) {
+            if (!groupExists()) throw new Error(i18n.t("chat.groupUnavailable"));
+            if (!row || row.parentId) throw new Error(i18n.t("chat.workspaceUnavailable"));
+            if (row.groupId && row.groupId !== groupId) throw new Error(i18n.t("chat.workspaceAlreadyAdded", { path }));
+            if (row.groupId !== groupId) {
+              try {
+                await state.assignWorkspaceGroup(row.id, groupId);
+              } catch (error) {
+                throw new Error(i18n.t("chat.workspaceGroupFailed", { path, message: errorText(error) }));
+              }
+            }
+            const live = get();
+            if (!groupExists() || live.archivedWorkspaces.includes(row.id) ||
+                !live.workspaces.some(w => w.id === row.id && w.groupId === groupId)) {
+              throw new Error(i18n.t("chat.workspaceUnavailable"));
+            }
+          }
+          ready.push(path);
+        } catch (error) {
+          failures.push(errorText(error));
+        }
+      }
       set({ actionError: failures.length > 0 ? failures.join("\n") : null });
-      return added;
+      return ready;
     },
 
     reorderWorkspaces: async (ids) => {
@@ -199,10 +242,10 @@ function groupNameActions({ get, set }: WorkspaceDeps): Pick<
   return {
     createWorkspaceGroup: async (name) => {
       const trimmed = name.trim();
-      if (!trimmed) throw new Error("Group name is required.");
+      if (!trimmed) throw new Error(i18n.t("settings.groupNameRequired"));
       const current = get().workspaceGroups;
       if (current.some((g) => g.name === trimmed)) {
-        throw new Error("Group name already exists.");
+        throw new Error(i18n.t("settings.groupNameDuplicate"));
       }
       const group: WorkspaceGroup = {
         id: newId(),
@@ -210,30 +253,28 @@ function groupNameActions({ get, set }: WorkspaceDeps): Pick<
         sortOrder:
           current.reduce((max, g) => Math.max(max, g.sortOrder ?? -1), -1) + 1,
       };
-      const workspaceGroups = [...current, group];
-      set({ workspaceGroups });
-      await persistSettings((settings) => ({
-        workspaceGroups: [...(settings.workspaceGroups ?? []), group],
-      }));
+      const saved = await updateSettings((settings) => {
+        const groups = settings.workspaceGroups ?? [];
+        if (groups.some(g => g.name === trimmed)) throw new Error(i18n.t("settings.groupNameDuplicate"));
+        return { workspaceGroups: [...groups, group] };
+      });
+      set({ workspaceGroups: saved.workspaceGroups ?? [] });
       return group;
     },
     renameWorkspaceGroup: async (id, name) => {
       const trimmed = name.trim();
-      if (!trimmed) throw new Error("Group name is required.");
+      if (!trimmed) throw new Error(i18n.t("settings.groupNameRequired"));
       const current = get().workspaceGroups;
       if (current.some((g) => g.id !== id && g.name === trimmed)) {
-        throw new Error("Group name already exists.");
+        throw new Error(i18n.t("settings.groupNameDuplicate"));
       }
-      set({
-        workspaceGroups: current.map((g) =>
-          g.id === id ? { ...g, name: trimmed } : g,
-        ),
+      const saved = await updateSettings((settings) => {
+        const groups = settings.workspaceGroups ?? [];
+        if (!groups.some(g => g.id === id)) throw new Error(i18n.t("chat.groupUnavailable"));
+        if (groups.some(g => g.id !== id && g.name === trimmed)) throw new Error(i18n.t("settings.groupNameDuplicate"));
+        return { workspaceGroups: groups.map(g => g.id === id ? { ...g, name: trimmed } : g) };
       });
-      await persistSettings((settings) => ({
-        workspaceGroups: (settings.workspaceGroups ?? []).map((g) =>
-          g.id === id ? { ...g, name: trimmed } : g,
-        ),
-      }));
+      set({ workspaceGroups: saved.workspaceGroups ?? [] });
       return true;
     },
   };
@@ -260,38 +301,35 @@ function groupLayoutActions({ get, set }: WorkspaceDeps): Pick<
       await persistSettings(() => ({ workspaceGroups }));
     },
     deleteWorkspaceGroup: async (id) => {
-      const affected = get().workspaces.filter((w) => w.groupId === id);
-      const workspaceGroups = get().workspaceGroups.filter((g) => g.id !== id);
-      set({
-        workspaceGroups,
-        workspaces: get().workspaces.map((w) =>
-          w.groupId === id ? { ...w, groupId: null } : w,
-        ),
-      });
-      await persistSettings((settings) => ({
-        workspaceGroups: (settings.workspaceGroups ?? []).filter(
-          (g) => g.id !== id,
-        ),
+      const saved = await updateSettings(settings => ({
+        workspaceGroups: (settings.workspaceGroups ?? []).filter(g => g.id !== id),
       }));
-      // Members of the deleted group fall back to ungrouped.
-      await Promise.all(
-        affected.map((w) => ipc.setWorkspaceGroup(w.id, null).catch(() => {})),
-      );
+      const affected = get().workspaces.filter(w => w.groupId === id);
+      set({
+        workspaceGroups: saved.workspaceGroups ?? [],
+        workspaces: get().workspaces.map(w => w.groupId === id ? { ...w, groupId: null } : w),
+      });
+      // Never remove a workspace or its sessions when deleting a group.
+      await Promise.all(affected.map(w => ipc.setWorkspaceGroup(w.id, null)));
     },
     assignWorkspaceGroup: async (workspaceId, groupId) => {
-      const valid =
-        groupId && get().workspaceGroups.some((g) => g.id === groupId);
-      const resolved = valid ? groupId : null;
+      if (groupId && !get().workspaceGroups.some(g => g.id === groupId)) {
+        throw new Error(i18n.t("chat.groupUnavailable"));
+      }
+      const previous = get().workspaces.find(w => w.id === workspaceId);
+      if (!previous) throw new Error(i18n.t("chat.workspaceUnavailable"));
       set({
         workspaces: get().workspaces.map((w) =>
-          w.id === workspaceId ? { ...w, groupId: resolved } : w,
+          w.id === workspaceId ? { ...w, groupId } : w,
         ),
       });
       try {
-        await ipc.setWorkspaceGroup(workspaceId, resolved);
+        await ipc.setWorkspaceGroup(workspaceId, groupId);
       } catch (error) {
-        // Roll back to the persisted truth.
-        await get().refreshWorkspaces();
+        set(s => ({
+          workspaces: s.workspaces.map(w => w.id === workspaceId && w.groupId === groupId
+            ? { ...w, groupId: previous.groupId } : w),
+        }));
         throw error;
       }
     },

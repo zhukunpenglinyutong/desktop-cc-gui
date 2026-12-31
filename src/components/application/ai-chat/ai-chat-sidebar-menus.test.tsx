@@ -3,6 +3,7 @@ import { act } from "react";
 import { expect, it, vi } from "vitest";
 import { sessionMenuRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
 import type { SessionMeta } from "@/lib/ipc";
+import { useWorktreeStore } from "@/features/worktree/store";
 import { useChatStore } from "@/features/chat/store";
 import { AiChatSidebar } from "./ai-chat-sidebar";
 
@@ -512,4 +513,68 @@ it("keeps the blank-area menu off rows that own a context menu", async () => {
       el.textContent?.includes("chat.newGroup"),
     ),
   ).toBe(false);
+});
+
+it("分组行只有折叠按钮，右键管理该组，不冒泡出空白菜单", async () => {
+  const onGroupAction = vi.fn();
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={[repo("a")]}
+      sections={[{ id: null, name: "", repos: [repo("a")] }, { id: "g", name: "线上服务器", repos: [] }]}
+      onCreateGroup={() => null}
+      onGroupAction={onGroupAction}
+    />,
+  ));
+  const header = rowFor("线上服务器");
+  expect(header.querySelector(".lucide-ellipsis")).toBeNull();
+  expect(header.parentElement?.querySelectorAll(":scope > button")).toHaveLength(1);
+  await act(async () => header.click());
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+  await rightClick(header);
+  expect(openMenu().textContent).not.toContain("chat.newGroup");
+  expect(openMenu().textContent).not.toContain("chat.addWorkspace"); // Web
+  await act(async () => menuItem(openMenu(), "chat.deleteGroup").click());
+  expect(onGroupAction).toHaveBeenCalledWith("g", "delete");
+  expect(header.getAttribute("aria-expanded")).toBe("false");
+});
+
+it("桌面端分组右键可添加工作区，空工作区的新会话直接指定该目录", async () => {
+  platform.isWeb = false;
+  const onGroupAction = vi.fn();
+  const onNewSessionInWorkspace = vi.fn();
+  const repos = [repo("运维脚本", true)];
+  await act(async () => root.render(
+    <AiChatSidebar
+      repos={repos}
+      sections={[{ id: "g", name: "线上服务器", repos }]}
+      onNewSessionInWorkspace={onNewSessionInWorkspace}
+      onGroupAction={onGroupAction}
+    />,
+  ));
+  await rightClick(rowFor("线上服务器"));
+  await act(async () => menuItem(openMenu(), "chat.addWorkspace").click());
+  expect(onGroupAction).toHaveBeenCalledExactlyOnceWith("g", "add");
+  const create = [...node.querySelectorAll("button")].find(b => b.textContent === "chat.newSession" && !b.closest("nav"));
+  await act(async () => create!.click());
+  expect(onNewSessionInWorkspace).toHaveBeenCalledExactlyOnceWith("运维脚本");
+});
+
+it("选中折叠分组内的 worktree 时展开每一层，用户再次收起后不反复展开", async () => {
+  localStorage.setItem("ccgui-next.sidebarCollapsedGroups:v1", '["g"]');
+  useWorktreeStore.setState({ collapsedGroups: { parent: true } });
+  const child = { ...repo("branch"), worktree: { branch: "branch" } };
+  const repos = [{ ...repo("parent"), worktrees: [child] }];
+  const target = { id: child.id! };
+  const show = () => act(async () => root.render(
+    <AiChatSidebar repos={repos} revealWorkspace={target}
+      sections={[{ id: "g", name: "线上服务器", repos }]} />,
+  ));
+  await show();
+  expect(rowFor("线上服务器").getAttribute("aria-expanded")).toBe("true");
+  expect(rowFor("parent").getAttribute("aria-expanded")).toBe("true");
+  expect(rowFor("branch").getAttribute("aria-expanded")).toBe("true");
+  expect(useWorktreeStore.getState().collapsedGroups.parent).toBeUndefined();
+  await act(async () => rowFor("线上服务器").click());
+  await show();
+  expect(rowFor("线上服务器").getAttribute("aria-expanded")).toBe("false");
 });

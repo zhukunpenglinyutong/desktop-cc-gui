@@ -2,6 +2,7 @@ import { memo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
 import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
+import type { WorkspaceGroupHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { sessionKey, useChatStore, type ActiveSession } from "./store";
@@ -33,6 +34,9 @@ interface ChatSidebarFrameProps {
   onDeleteWorktree: (workspaceId: string) => void;
   onNewSessionInWorkspace: (workspaceId: string) => void;
   onNewSession: () => void;
+  workspaceChoice?: "open" | "available";
+  revealWorkspace?: { id: string } | null;
+  onGroupAction?: WorkspaceGroupHandler;
   /** 新建浏览器 nav entry (desktop only; omitted in web-access mode). */
   onNewBrowser?: () => void;
   /** 插件入口（原生插件中心中心页签）。 */
@@ -93,7 +97,9 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
   const index = useChatStore((s) => sessionsByKey(s.sessions));
-  const activeThreadId = active ? sessionKey(active.engine, active.sessionId, active.workspacePath) : undefined;
+  const activeThreadId = active && sidebar.workspaceChoice !== "open"
+    ? sessionKey(active.engine, active.sessionId, active.workspacePath)
+    : undefined;
   return (
     <>
       <AiChatSidebar

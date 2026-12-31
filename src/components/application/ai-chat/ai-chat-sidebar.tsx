@@ -1,9 +1,10 @@
 "use client";
 
 import type { ReactNode, Ref } from "react";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isWeb } from "@/lib/platform";
+import { useWorktreeStore } from "@/features/worktree/store";
 import FolderPlus from "lucide-react/dist/esm/icons/folder-plus";
 import { WORKSPACE_DROP_TARGET_ATTR } from "./workspace-sortable-list";
 import {
@@ -20,7 +21,7 @@ import { SidebarBrandRow, SidebarContextMenus, SidebarDragStrip, SidebarFooter, 
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
 import { SessionEngineFilterContext, useSessionEngineFilter } from "@/components/application/ai-chat/session-engine-filter";
 import { SessionEngineFilterMenu } from "@/components/application/ai-chat/session-engine-filter-menu";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadAction, WorkspaceGroupHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
 export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
@@ -127,7 +128,9 @@ interface AiChatSidebarProps {
   /** Blank-area menu「新建分组」commit: returns a localized validation error
    *  (keeps the composer open), or null when the name was accepted. */
   onCreateGroup?: (name: string) => string | null;
-  /** 新建会话 nav entry: start a new chat in the current workspace. */
+  workspaceChoice?: "open" | "available";
+  revealWorkspace?: { id: string } | null;
+  onGroupAction?: WorkspaceGroupHandler;
   onNewSession?: () => void;
   /** 新建浏览器 nav entry (desktop only): open a browser tab. */
   onNewBrowser?: () => void;
@@ -221,6 +224,26 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
   } = tree;
   const { t } = useTranslation();
   const [workspaceView, setWorkspaceView] = useState<"workspaces" | "archived">("workspaces");
+  // Reveal once per explicit destination, including re-focusing a pending
+  // draft. Do not undo a subsequent manual collapse on a catalog refresh.
+  const revealed = useRef<typeof options.revealWorkspace>(null);
+  const target = options.revealWorkspace;
+  useLayoutEffect(() => {
+    if (!target || target === revealed.current) return;
+    const parent = topLevelRepos.find(repo => repo.id === target.id || repo.worktrees?.some(w => w.id === target.id));
+    if (!parent) return;
+    revealed.current = target;
+    setWorkspaceView("workspaces");
+    const section = sections?.find(s => s.repos.includes(parent));
+    if (section?.id && collapsedGroups.has(section.id)) toggleGroup(section.id);
+    if (!isRepoExpanded(parent)) toggleRepoExpanded(parent);
+    const child = parent.worktrees?.find(w => w.id === target.id);
+    if (child && parent.id) {
+      const worktrees = useWorktreeStore.getState();
+      if (worktrees.collapsedGroups[parent.id]) worktrees.toggleGroupCollapsed(parent.id);
+      if (!isRepoExpanded(child)) toggleRepoExpanded(child);
+    }
+  }, [target, sections, topLevelRepos, collapsedGroups, toggleGroup, isRepoExpanded, toggleRepoExpanded]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <WorkspaceSectionSwitcher
@@ -262,6 +285,8 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
                 onNewWorktree={onNewWorktree}
                 onReorderWorkspaces={onReorderWorkspaces}
                 onToggleGroup={toggleGroup}
+                onGroupAction={options.onGroupAction}
+                onStartGroup={onCreateGroup ? () => setCreatingGroup(true) : undefined}
                 onRepoContextMenu={openWorkspaceMenu}
                 onDropWorkspaceToSection={handleDropWorkspaceToSection}
                 creatingGroup={creatingGroup}
@@ -269,7 +294,7 @@ function WorkspacePanels({ options, tree }: { options: AiChatSidebarProps; tree:
                 onCreateGroupCancel={() => setCreatingGroup(false)}
               />
             </SessionEngineFilterContext.Provider>
-            {allRepos.length === 0 && (
+            {allRepos.length === 0 && !sections?.length && !creatingGroup && (
               <p className="px-2 text-body-regular text-text-tertiary">{t("chat.noSessions")}</p>
             )}
           </>
@@ -317,6 +342,7 @@ export const AiChatSidebar = memo(function AiChatSidebar(options: AiChatSidebarP
 
         <SidebarPrimaryNav
           onNewSession={onNewSession}
+          workspaceChoice={options.workspaceChoice}
           onNewBrowser={onNewBrowser}
           onOpenPlugins={onOpenPlugins}
           onOpenMission={onOpenMission}

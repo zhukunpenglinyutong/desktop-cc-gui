@@ -4,6 +4,8 @@ import { useChatStore } from "../store";
 
 const mocks = vi.hoisted(() => ({
   setWorkspaceGroup: vi.fn(),
+  addWorkspace: vi.fn(),
+  listWorkspaces: vi.fn(),
   getAppSettings: vi.fn(),
   updateAppSettings: vi.fn(),
 }));
@@ -38,6 +40,45 @@ describe("workspace groups and archive state", () => {
     await expect(store.renameWorkspaceGroup("a", " Beta ")).rejects.toThrow();
     expect(useChatStore.getState().workspaceGroups).toBe(groups);
     expect(mocks.updateAppSettings).not.toHaveBeenCalled();
+  });
+
+  it("fails visibly without changing groups or membership when settings cannot be saved", async () => {
+    const store = useChatStore.getState();
+    mocks.updateAppSettings.mockRejectedValue(new Error("failed to save"));
+    await expect(store.createWorkspaceGroup("Test")).rejects.toThrow("failed to save");
+    await expect(store.renameWorkspaceGroup("a", "Test")).rejects.toThrow("failed to save");
+    await expect(store.deleteWorkspaceGroup("a")).rejects.toThrow("failed to save");
+    expect(useChatStore.getState().workspaceGroups).toBe(groups);
+    expect(useChatStore.getState().workspaces).toBe(store.workspaces);
+    expect(mocks.setWorkspaceGroup).not.toHaveBeenCalled();
+  });
+
+  it("never assigns to a group deleted during directory registration", async () => {
+    const store = useChatStore.getState();
+    const registration = Promise.withResolvers<void>();
+    mocks.addWorkspace.mockReturnValueOnce(registration.promise);
+    mocks.listWorkspaces.mockResolvedValueOnce([workspace("new", null)]);
+    const adding = store.addWorkspaces(["/new"], "a");
+    await store.deleteWorkspaceGroup("a");
+    mocks.setWorkspaceGroup.mockClear();
+    registration.resolve();
+    expect(await adding).toEqual([]);
+    expect(mocks.setWorkspaceGroup).not.toHaveBeenCalled();
+    expect(useChatStore.getState().actionError).toBeTruthy();
+  });
+
+  it("skips archived directories, uses persisted ids and reports only successful additions", async () => {
+    useChatStore.setState({ workspaces: [workspace("other", null)] });
+    mocks.addWorkspace.mockResolvedValue(workspace("provisional", null));
+    mocks.listWorkspaces.mockResolvedValue([workspace("other", null), workspace("ok", null), workspace("bad", null)]);
+    mocks.setWorkspaceGroup.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("move failed"));
+    const added = await useChatStore.getState().addWorkspaces(["/other", "/ok", "/bad", "/ok"], "b");
+    expect(added).toEqual(["/ok"]);
+    expect(mocks.addWorkspace).toHaveBeenCalledTimes(2);
+    expect(mocks.listWorkspaces).toHaveBeenCalledTimes(1);
+    expect(mocks.setWorkspaceGroup).toHaveBeenCalledWith("ok", "b");
+    expect(useChatStore.getState().workspaces.map(w => w.groupId)).toEqual([null, "b", null]);
+    expect(useChatStore.getState().actionError).toContain("move failed");
   });
 
   it("ungroups only the deleted group's current members after reassignment", async () => {
