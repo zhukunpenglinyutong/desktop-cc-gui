@@ -1,6 +1,6 @@
 use super::{
     command_for_binary, images, parse_tool_args_value, safe_prompt_arg, tool_call_message,
-    tool_result_patch, BuiltCommand, Engine, EngineEvent, SendRequest,
+    tool_result_patch, BuiltCommand, Engine, EngineEvent, SendRequest, Transport,
 };
 use crate::engine::usage::attach_context_window;
 use serde_json::Value;
@@ -24,6 +24,49 @@ pub(super) fn creation_workspace(engine: &str, req: &SendRequest, remote: bool) 
 impl Engine for AgyEngine {
     fn id(&self) -> &'static str {
         "agy"
+    }
+
+    fn drives_own_transport(&self) -> bool {
+        true
+    }
+
+    fn transport_for(&self, wsl: bool) -> Transport {
+        if wsl {
+            Transport::Child
+        } else {
+            Transport::Own
+        }
+    }
+
+    fn host_command(&self, req: &SendRequest, bin: &str) -> Result<BuiltCommand, String> {
+        let mut cmd = command_for_binary(bin);
+        cmd.arg("acp");
+        cmd.arg("--stdio");
+        if self.resolve_permission(req.permission.as_deref()) == "bypass" {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        let mut seen_dirs = std::collections::HashSet::new();
+        let workspace = req.workspace.to_string_lossy();
+        if !workspace.is_empty() && seen_dirs.insert(workspace.to_string()) {
+            cmd.arg("--add-dir");
+            cmd.arg(req.workspace.as_os_str());
+        }
+        for dir in &req.additional_dirs {
+            let dir = dir.trim();
+            if dir.is_empty() || !seen_dirs.insert(dir.to_string()) {
+                continue;
+            }
+            cmd.arg("--add-dir");
+            cmd.arg(dir);
+        }
+        Ok(BuiltCommand {
+            command: cmd,
+            stdin_payload: None,
+            keep_stdin_open: true,
+            cleanup_files: Vec::new(),
+            mcp_restore: None,
+            preassigned_session_id: None,
+        })
     }
 
     fn supports_images(&self) -> bool {
@@ -513,5 +556,41 @@ mod tests {
             e,
             EngineEvent::Done { session_id: Some(id), .. } if id == "x"
         )));
+    }
+
+    #[test]
+    fn local_uses_acp_transport_and_wsl_falls_back_to_child() {
+        assert!(AgyEngine.drives_own_transport());
+        assert!(AgyEngine.transport_for(false) == Transport::Own);
+        assert!(AgyEngine.transport_for(true) == Transport::Child);
+    }
+
+    #[test]
+    fn host_command_launches_agy_acp_with_dirs_and_bypass() {
+        let mut request = req(Some("bypass"));
+        request.additional_dirs = vec!["/tmp/ws".into(), "/extra".into()];
+        let built = AgyEngine.host_command(&request, "agy").unwrap();
+        assert!(built.keep_stdin_open);
+        let args: Vec<String> = built
+            .command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(&args[..2], ["acp", "--stdio"]);
+        assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "--add-dir").count(), 2);
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/tmp/ws"]));
+        assert!(args.windows(2).any(|w| w == ["--add-dir", "/extra"]));
+
+        let auto_args: Vec<String> = AgyEngine
+            .host_command(&req(Some("auto")), "agy")
+            .unwrap()
+            .command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(!auto_args.contains(&"--dangerously-skip-permissions".to_string()));
     }
 }

@@ -1,6 +1,7 @@
 mod acp_turn;
 mod activity;
 pub mod agy;
+mod agy_acp;
 pub mod claude;
 mod claude_channel;
 mod launch_signature;

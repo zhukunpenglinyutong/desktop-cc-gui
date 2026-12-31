@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { mergeUsage, parseUsage, reportedContextWindow } from "./usage";
+import { mergeUsage, occupancyUsageOf, parseUsage, reportedContextWindow } from "./usage";
 import { usageBreakdown } from "./components/usage-breakdown";
 
 describe("parseUsage", () => {
@@ -154,6 +154,45 @@ describe("usageBreakdown", () => {
     // 分段相加必须等于 total (10000 + 2000 = 12000)
     const sumSegments = breakdown?.parts.reduce((sum, p) => sum + p.tokens, 0);
     expect(sumSegments).toBe(12000);
+  });
+
+  it("parses agy stream-json cache_read_tokens and separates ACP context_usage", () => {
+    const streamParsed = parseUsage({
+      input_tokens: 19321,
+      output_tokens: 127,
+      cache_read_tokens: 400,
+      total_tokens: 19848,
+    });
+    expect(streamParsed?.cacheRead).toBe(400);
+
+    const acpFinal = {
+      inputTokens: 40000,
+      outputTokens: 500,
+      cacheRead: 1000,
+      totalTokens: 41500,
+      model_context_window: 1_048_576,
+      context_usage: {
+        input_tokens: 18370,
+        total_tokens: 18370,
+        model_context_window: 1_048_576,
+      },
+    };
+    const occ = occupancyUsageOf(acpFinal);
+    expect(reportedContextWindow(occ)).toBe(1_048_576);
+    expect(usageBreakdown(occ, 1_048_576)).toEqual({
+      pct: 2,
+      parts: [{ kind: "input", tokens: 18370 }],
+    });
+  });
+
+  /** 验证零用量但带真实窗口的 usage_update 返回 0% */
+  it("reports 0% for a zero-token usage_update with a real window", () => {
+    const usage = { input_tokens: 0, total_tokens: 0, model_context_window: 1_048_576 };
+    expect(reportedContextWindow(usage)).toBe(1_048_576);
+    expect(usageBreakdown(usage, 1_048_576)).toEqual({
+      pct: 0,
+      parts: [{ kind: "total", tokens: 0 }],
+    });
   });
 
   /** 验证畸形 payload 的负 token 不会得到负百分比 */

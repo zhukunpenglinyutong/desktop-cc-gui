@@ -4,8 +4,9 @@
  *
  * It is a last resort, not a default. Every engine that knows its window
  * reports it — Codex through its rollout/`debug models`, Claude through the
- * `modelUsage` map on its result line — so a value here means the engine said
- * nothing, and the gauge is a guess (pi, agy and dsh today).
+ * `modelUsage` map on its result line, Antigravity through ACP `usage_update` —
+ * so a value here means the engine said nothing, and the gauge is a guess
+ * (pi and dsh today).
  */
 export const ASSUMED_CONTEXT_WINDOW = 200_000;
 
@@ -78,6 +79,7 @@ export function parseUsage(usage: unknown): ParsedUsage | null {
   // in the ledger as zero.
   const cacheRead =
     num(u, "cache_read_input_tokens") ||
+    num(u, "cache_read_tokens") ||
     num(u, "cacheRead") ||
     num(u, "cached_input_tokens") ||
     num(u, "cacheReadTokens");

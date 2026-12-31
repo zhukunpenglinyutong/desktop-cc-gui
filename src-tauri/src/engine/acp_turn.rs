@@ -15,8 +15,8 @@ use super::qoder_session::{
     SESSION_NEW_TIMEOUT, SESSION_RESUME_TIMEOUT,
 };
 use super::{
-    grok_acp, kimi_acp, minimax_acp, BuiltCommand, EngineEvent, SendRequest, TurnCore, TurnState,
-    VirtualRunGuard,
+    agy_acp, grok_acp, kimi_acp, minimax_acp, BuiltCommand, EngineEvent, SendRequest, TurnCore,
+    TurnState, VirtualRunGuard,
 };
 
 /// Setup requests never park a card or send a cancellation frame. Only the
@@ -89,6 +89,10 @@ pub(super) async fn run_acp_turn(
         req.model = kimi_acp::selected_model(req.model.as_deref(), &built.command);
     }
     let mut state = TurnState::new(if plan { None } else { req.session_id.clone() });
+    #[cfg(any(windows, test))]
+    {
+        state.new_agy_workspace = super::agy::creation_workspace(&core.engine_id, &req, false);
+    }
     // OMP approval waits cannot be restored across processes. Also reject
     // here, before spawn, even if command construction was bypassed.
     let result = if plan && req.session_id.is_some() {
@@ -124,6 +128,7 @@ async fn drive(
         .set_stdin(&core.run_id, Arc::clone(&spawned.acp.stdin));
     let acp = &mut spawned.acp;
     let result = match core.engine_id.as_str() {
+        "agy" => agy_acp::handshake_and_prompt(acp, core, state, req, killed).await,
         "omp" => omp_acp::handshake_and_prompt(acp, core, state, req, killed).await,
         "grok" => ChatDriver::Grok.prompt(acp, core, state, req, killed).await,
         "kimi" => ChatDriver::Kimi.prompt(acp, core, state, req, killed).await,

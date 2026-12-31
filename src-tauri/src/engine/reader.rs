@@ -73,7 +73,7 @@ pub(crate) struct TurnState {
     slash_catalog: Option<Arc<crate::slash_commands::snapshot::Catalog>>,
     pub(crate) native_session_id: Option<String>,
     #[cfg(any(windows, test))]
-    new_agy_workspace: Option<String>,
+    pub(crate) new_agy_workspace: Option<String>,
     pub(crate) saw_done: bool,
     pub(crate) saw_error: bool,
     attempt_error: Option<String>,

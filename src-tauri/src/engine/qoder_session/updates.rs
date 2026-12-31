@@ -265,9 +265,8 @@ pub(crate) fn usage_update(params: &Value) -> Option<Value> {
     if update["sessionUpdate"] != "usage_update" {
         return None;
     }
-    Some(
-        json!({"input_tokens": update["used"].as_u64()?, "model_context_window": update["size"].as_u64()?}),
-    )
+    let size = update["size"].as_u64().filter(|&n| n > 0)?;
+    Some(json!({"input_tokens": update["used"].as_u64()?, "model_context_window": size}))
 }
 
 /// Keep tool names by id across updates. Some completions omit the name.
