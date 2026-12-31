@@ -66,8 +66,7 @@ function ActiveMonitorRow({
         <span aria-hidden className="flex h-[1lh] shrink-0 items-center">
           <span className={cx("sidebar-thread-status sidebar-thread-status-monitor", pending && "sidebar-thread-status-awaiting")} />
         </span>
-        {/* Share one grid cell so the measured reveal includes wrapped title
-            lines. The compact label takes over as soon as closing starts. */}
+        {/* Share one grid cell so the compact label takes over as soon as the details start closing. */}
         <span className="grid min-w-0 flex-1 grid-cols-1">
           {!selected && (
             <span className="col-start-1 row-start-1 flex flex-wrap content-start items-baseline gap-x-2 gap-y-0.5">
@@ -79,7 +78,7 @@ function ActiveMonitorRow({
           )}
           <SidebarDisclosure as="span" expanded={selected} className="col-start-1 row-start-1 min-h-[1lh]">
             <span className={cx("block", !selected && "invisible")}>
-              <span className="block text-body-2-medium wrap-anywhere">{title}</span>
+              <span className="block truncate text-body-2-medium">{title}</span>
               <span className="flex flex-wrap items-center gap-x-[5px] gap-y-0.5 pt-1 pb-0.5 text-caption-2-regular text-text-primary/60">
                 <span className={cx("flex min-w-0 items-center gap-[5px] wrap-anywhere", pending && "text-caption-2-medium text-status-yellow-text")}>
                   <EngineIcon engine={item.engine} size={12} className="text-foreground-icon-secondary" />

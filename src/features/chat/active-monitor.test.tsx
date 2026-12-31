@@ -289,6 +289,21 @@ describe("sidebar active monitor", () => {
     expect(approval.getAttribute("aria-description")).toBe("Codex CLI · Awaiting approval · /work/api");
   });
 
+  it("truncates the selected title while keeping the full title in the tooltip and accessible name", async () => {
+    const title = "检查 iOS 和 Android 应用的自动更新流程以及版本发布说明";
+    useChatStore.setState({
+      active: review,
+      sessions: [{ ...review, customTitle: title }],
+      streamingByKey: { "codex/review": true },
+    });
+    await render();
+
+    const selected = row(title);
+    expect(selected.getAttribute("aria-current")).toBe("page");
+    expect(selected.querySelector(".truncate")?.textContent).toBe(title);
+    expect(selected.title).toBe(`${title}\nCodex CLI · Running · /work/api`);
+  });
+
   it("counts actionable sessions once and updates the collapsed header as requests settle", async () => {
     showPendingSessions();
     await act(async () => i18n.changeLanguage("zh"));
