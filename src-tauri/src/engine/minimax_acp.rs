@@ -172,6 +172,18 @@ pub(super) fn park_permission(
     rpc_id: &Value,
     params: &Value,
 ) -> Option<Value> {
+    park_permission_for(core, state, rpc_id, params, "MiniMax")
+}
+
+/// Park a standard ACP `session/request_permission` ask as a question card
+/// labelled with `brand` (shared by ACP engines such as MiniMax and Antigravity).
+pub(super) fn park_permission_for(
+    core: &TurnCore,
+    state: &mut TurnState,
+    rpc_id: &Value,
+    params: &Value,
+    brand: &str,
+) -> Option<Value> {
     let cancel =
         || jsonrpc_result_response(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }));
     // A malformed ask (no options array) must release the CLI inline — a
@@ -204,10 +216,10 @@ pub(super) fn park_permission(
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| "MiniMax 请求执行一个操作".to_string());
+        .unwrap_or_else(|| format!("{brand} 请求执行一个操作"));
     let questions = vec![json!({
         "question": question,
-        "header": "MiniMax",
+        "header": brand,
         "multiSelect": false,
         "options": choices,
     })];
@@ -226,7 +238,7 @@ pub(super) fn park_permission(
     None
 }
 
-/// Build the JSON-RPC response frame that releases one parked permission
+/// Build the JSON-RPC response frame that releases one parked ACP permission
 /// ask. `parked` is the `minimaxAcp` context stored with the question,
 /// `answers` the frontend's map (question text → option label). Dismissing
 /// the card answers `cancelled`, which the CLI turns into "don't run it".
@@ -234,7 +246,7 @@ pub(super) fn answer_frame(parked: &Value, answers: Option<&Value>) -> Result<Va
     let id = parked
         .get("rpcId")
         .filter(|id| !id.is_null())
-        .ok_or_else(|| "MiniMax permission context is missing the request id".to_string())?;
+        .ok_or_else(|| "ACP permission context is missing the request id".to_string())?;
     let Some(answers) = answers else {
         return Ok(jsonrpc_result_response(
             id,
@@ -242,20 +254,20 @@ pub(super) fn answer_frame(parked: &Value, answers: Option<&Value>) -> Result<Va
         ));
     };
     let map = answers.as_object().ok_or_else(|| {
-        "MiniMax answers must be an object keyed by the question text".to_string()
+        "ACP permission answers must be an object keyed by the question text".to_string()
     })?;
     let option_ids = parked
         .get("options")
         .and_then(Value::as_object)
-        .ok_or_else(|| "MiniMax permission context is missing its option map".to_string())?;
+        .ok_or_else(|| "ACP permission context is missing its option map".to_string())?;
     let label = map
         .values()
         .filter_map(Value::as_str)
         .next()
-        .ok_or_else(|| "MiniMax answer must carry the chosen option label".to_string())?;
+        .ok_or_else(|| "ACP permission answer must carry the chosen option label".to_string())?;
     let Some(option_id) = option_ids.get(label).and_then(Value::as_str) else {
         return Err(format!(
-            "MiniMax only accepts the declared options for this ask (unknown `{label}`)"
+            "ACP permission only accepts the declared options for this ask (unknown `{label}`)"
         ));
     };
     Ok(jsonrpc_result_response(

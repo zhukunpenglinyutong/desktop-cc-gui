@@ -19,6 +19,8 @@
 //! - Conversations still persist to `~/.gemini/antigravity-cli/conversations/<id>.db`,
 //!   so existing history reading in `history/agy.rs` works unchanged.
 
+use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use serde_json::{json, Map, Value};
@@ -36,22 +38,38 @@ use super::{Engine, EngineEvent, SendRequest, TurnCore, TurnState};
 struct AgyTurnView {
     acp_view: AcpTurnView,
     context_window: Option<i64>,
+    emitted_window: Option<i64>,
     context_usage: Option<Value>,
     meta_turn_usage: Option<Value>,
-    usage_dirty: bool,
 }
 
-/// Grant only existing directories so a stale workspace grant cannot fail
-/// `session/new`.
-async fn existing_additional_dirs(dirs: &[String]) -> Vec<String> {
+/// Grant only existing, deduplicated additional directories (excluding the
+/// primary workspace) so a stale or duplicate grant cannot fail session setup.
+async fn existing_additional_dirs(workspace: &Path, dirs: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let workspace_raw = workspace.to_string_lossy().trim().to_string();
+    if !workspace_raw.is_empty() {
+        seen.insert(workspace_raw);
+    }
+    if let Ok(canon) = tokio::fs::canonicalize(workspace).await {
+        seen.insert(canon.to_string_lossy().into_owned());
+    }
     let mut out = Vec::new();
     for dir in dirs {
         let trimmed = dir.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
             continue;
         }
         match tokio::fs::metadata(trimmed).await {
-            Ok(metadata) if metadata.is_dir() => out.push(trimmed.to_string()),
+            Ok(metadata) if metadata.is_dir() => {
+                if let Ok(canon) = tokio::fs::canonicalize(trimmed).await {
+                    let canon_str = canon.to_string_lossy().into_owned();
+                    if canon_str != trimmed && !seen.insert(canon_str) {
+                        continue;
+                    }
+                }
+                out.push(trimmed.to_string());
+            }
             _ => eprintln!("[agy] skipping a granted root that is not a directory"),
         }
     }
@@ -80,19 +98,21 @@ pub(super) async fn handshake_and_prompt(
 
     let (session_id, mut config) = attach_session(acp, req, killed, &mut view).await?;
     core.dispatch_event(state, EngineEvent::SessionId(session_id.clone()));
-    flush_pending_usage(core, state, &mut view);
+    flush_early_window(core, state, &mut view);
 
     configure_session(acp, core, state, req, &session_id, &mut config, killed, &mut view).await?;
-    flush_pending_usage(core, state, &mut view);
+    flush_early_window(core, state, &mut view);
 
     let blocks = prompt_blocks(&req.prompt, &req.images, &req.workspace)?;
     let workspace = req.workspace.clone();
     let result = {
         let mut router = |line: &AcpLine| match line {
             AcpLine::Notification { method, params } if method == "session/update" => {
-                if let Some(usage) = record_usage_update(&mut view, params) {
-                    view.usage_dirty = false;
-                    core.dispatch_event(state, EngineEvent::Usage(usage));
+                // Record `usage_update` in turn view without emitting a
+                // mid-turn token report: frontend `addTurnUsage` sums every
+                // non-zero `usage` event of a run, and backend `take_gen_ms`
+                // consumes generation time on the first `Usage` event.
+                if record_usage_update(&mut view, params).is_some() {
                     return None;
                 }
                 project_session_update(core, state, &mut view.acp_view, params);
@@ -100,7 +120,7 @@ pub(super) async fn handshake_and_prompt(
             }
             AcpLine::AgentRequest { id, method, params } => match method.as_str() {
                 "session/request_permission" => {
-                    minimax_acp::park_permission(core, state, id, params)
+                    minimax_acp::park_permission_for(core, state, id, params, "Antigravity")
                 }
                 _ => Some(answer_agent_request(&workspace, id, method, params)),
             },
@@ -131,6 +151,7 @@ async fn attach_session(
     view: &mut AgyTurnView,
 ) -> Result<(String, Value), String> {
     let cwd = req.workspace.to_string_lossy().into_owned();
+    let dirs = existing_additional_dirs(&req.workspace, &req.additional_dirs).await;
     let mut handshake_router = |line: &AcpLine| {
         // Capture early `usage_update` frames without projecting replayed
         // history chunks from `session/load` into the current turn.
@@ -148,14 +169,18 @@ async fn attach_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        let mut params = json!({
+            "sessionId": id,
+            "cwd": cwd,
+            "mcpServers": [],
+        });
+        if !dirs.is_empty() {
+            params["additionalDirectories"] = json!(dirs);
+        }
         let result = acp
             .routed(
                 "session/load",
-                json!({
-                    "sessionId": id,
-                    "cwd": cwd,
-                    "mcpServers": [],
-                }),
+                params,
                 SESSION_RESUME_TIMEOUT,
                 killed,
                 None,
@@ -171,7 +196,6 @@ async fn attach_session(
         "cwd": cwd,
         "mcpServers": [],
     });
-    let dirs = existing_additional_dirs(&req.additional_dirs).await;
     if !dirs.is_empty() {
         params["additionalDirectories"] = json!(dirs);
     }
@@ -213,14 +237,17 @@ async fn configure_session(
     }
 
     if let Some(requested_thought) = raw_thought {
-        let mapped = map_thought_level(&requested_thought, config);
-        let current = current_config_value(config, "thought_level");
-        if current.as_deref() != Some(mapped.as_str()) {
-            let reply =
-                set_config_option(acp, session_id, "thought_level", &mapped, killed, view).await?;
-            merge_config_reply(config, reply);
+        if supports_thought_level(config) {
+            let mapped = map_thought_level(&requested_thought, config);
+            let current = current_config_value(config, "thought_level");
+            if current.as_deref() != Some(mapped.as_str()) {
+                let reply =
+                    set_config_option(acp, session_id, "thought_level", &mapped, killed, view)
+                        .await?;
+                merge_config_reply(config, reply);
+            }
+            core.dispatch_event(state, EngineEvent::Effort(mapped));
         }
-        core.dispatch_event(state, EngineEvent::Effort(mapped));
     }
 
     let permission = AgyEngine.resolve_permission(req.permission.as_deref());
@@ -293,25 +320,46 @@ async fn set_mode(
     .map(drop)
 }
 
-fn flush_pending_usage(core: &TurnCore, state: &mut TurnState, view: &mut AgyTurnView) {
-    if !view.usage_dirty {
+/// Emit a window-only `Usage` event during handshake (before generation
+/// starts) so the gauge updates its denominator to 1M immediately without
+/// adding tokens to `addTurnUsage` or consuming `gen_ms`.
+fn flush_early_window(core: &TurnCore, state: &mut TurnState, view: &mut AgyTurnView) {
+    let Some(window) = view.context_window else {
+        return;
+    };
+    if view.emitted_window == Some(window) {
         return;
     }
-    view.usage_dirty = false;
-    if let Some(usage) = view.context_usage.clone() {
-        core.dispatch_event(state, EngineEvent::Usage(usage));
-    }
+    view.emitted_window = Some(window);
+    core.dispatch_event(
+        state,
+        EngineEvent::Usage(json!({ "model_context_window": window })),
+    );
 }
 
 fn merge_config_reply(config: &mut Value, reply: Value) {
-    if let Some(options) = reply.get("configOptions").filter(|v| v.is_array()).cloned() {
-        if let Some(obj) = config.as_object_mut() {
-            obj.insert("configOptions".to_string(), options);
-            return;
-        }
+    let Some(obj) = config.as_object_mut() else {
+        return;
+    };
+    if let Some(options) = reply
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        obj.insert("configOptions".to_string(), Value::Array(options.clone()));
     }
-    if reply.is_object() {
-        *config = reply;
+    if let Some(modes) = reply.get("modes").filter(|v| v.is_object()) {
+        obj.insert("modes".to_string(), modes.clone());
+    }
+}
+
+/// Whether the advertised `configOptions` support `thought_level`.
+/// When `configOptions` is present and non-empty, only send `thought_level` if
+/// that option is advertised; when absent/empty, stay permissive for older CLIs.
+fn supports_thought_level(config: &Value) -> bool {
+    match config.get("configOptions").and_then(Value::as_array) {
+        Some(options) if !options.is_empty() => config_option(config, "thought_level").is_some(),
+        _ => true,
     }
 }
 
@@ -492,7 +540,6 @@ fn record_usage_update(view: &mut AgyTurnView, params: &Value) -> Option<Value> 
     }
     let payload = Value::Object(occ);
     view.context_usage = Some(payload.clone());
-    view.usage_dirty = true;
     Some(payload)
 }
 
@@ -676,7 +723,134 @@ mod tests {
         assert_eq!(emitted["total_tokens"], 0);
         assert_eq!(emitted["model_context_window"], 1_048_576);
         assert_eq!(view.context_window, Some(1_048_576));
-        assert!(view.usage_dirty);
+    }
+
+    #[test]
+    fn merge_config_reply_preserves_modes_and_options_on_empty_replies() {
+        let mut cfg = sample_session_new();
+        let original = cfg.clone();
+
+        merge_config_reply(&mut cfg, json!({}));
+        assert_eq!(cfg, original);
+
+        merge_config_reply(&mut cfg, json!({ "configOptions": [] }));
+        assert_eq!(cfg, original);
+
+        merge_config_reply(
+            &mut cfg,
+            json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "gemini-pro-orchestrator-neon",
+                        "options": [{ "value": "gemini-pro-orchestrator-neon" }]
+                    }
+                ]
+            }),
+        );
+        assert_eq!(
+            current_config_value(&cfg, "model").as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        // modes survive when set_config_option returns only configOptions.
+        assert_eq!(current_mode_id(&cfg).as_deref(), Some("default"));
+        assert!(!supports_thought_level(&cfg));
+    }
+
+    #[test]
+    fn supports_thought_level_respects_advertised_config_options() {
+        assert!(supports_thought_level(&sample_session_new()));
+        assert!(supports_thought_level(&json!({})));
+        assert!(supports_thought_level(&json!({ "configOptions": [] })));
+        assert!(!supports_thought_level(&json!({
+            "configOptions": [
+                { "id": "model", "currentValue": "gemini-pro-orchestrator-neon" },
+                { "id": "mode", "currentValue": "default" }
+            ]
+        })));
+    }
+
+    #[tokio::test]
+    async fn permission_ask_labels_antigravity_and_round_trips_answer() {
+        use crate::engine::acp_turn::tests::test_core;
+
+        let (core, _registry, emitter) = test_core("agy");
+        let mut state = TurnState::new(Some("sid-perm".into()));
+        let params = json!({
+            "toolCall": { "toolCallId": "tc-1" },
+            "options": [
+                { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+                { "optionId": "reject", "name": "Reject", "kind": "reject_once" }
+            ]
+        });
+        assert!(minimax_acp::park_permission_for(
+            &core,
+            &mut state,
+            &json!(7),
+            &params,
+            "Antigravity"
+        )
+        .is_none());
+        core.sink.flush();
+
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+        let ask = events
+            .iter()
+            .find(|e| e["kind"] == "question")
+            .expect("question card emitted");
+        let q = &ask["data"]["input"]["questions"][0];
+        assert_eq!(q["header"], "Antigravity");
+        assert_eq!(q["question"], "Antigravity 请求执行一个操作");
+
+        let parked = &ask["data"]["input"]["minimaxAcp"];
+        let selected = minimax_acp::answer_frame(
+            parked,
+            Some(&json!({ "Antigravity 请求执行一个操作": "Allow once" })),
+        )
+        .expect("selected response");
+        assert_eq!(selected["id"], 7);
+        assert_eq!(
+            selected["result"],
+            json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })
+        );
+
+        let cancelled = minimax_acp::answer_frame(parked, None).expect("cancelled response");
+        assert_eq!(
+            cancelled["result"],
+            json!({ "outcome": { "outcome": "cancelled" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_additional_dirs_deduplicates_and_excludes_workspace() {
+        let root = std::env::temp_dir().join(format!("ccgui-agy-dirs-{}", uuid::Uuid::new_v4()));
+        let ws = root.join("ws");
+        let extra = root.join("extra");
+        let missing = root.join("missing");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+
+        let extra_str = extra.to_string_lossy().into_owned();
+        let result = existing_additional_dirs(
+            &ws,
+            &[
+                ws.to_string_lossy().into_owned(),
+                extra_str.clone(),
+                format!("  {extra_str}  "),
+                missing.to_string_lossy().into_owned(),
+                String::new(),
+            ],
+        )
+        .await;
+        assert_eq!(result, vec![extra_str]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -857,9 +1031,28 @@ done"#,
             .iter()
             .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
             .collect();
-        assert!(events
+        let usage_events: Vec<&Value> = events.iter().filter(|e| e["kind"] == "usage").collect();
+        // Handshake emits a window-only frame (no tokens -> never added to addTurnUsage).
+        assert!(usage_events.iter().any(|e| {
+            e["data"]["model_context_window"] == 1_048_576
+                && e["data"].get("input_tokens").is_none()
+                && e["data"].get("total_tokens").is_none()
+                && e["data"].get("totalTokens").is_none()
+        }));
+        // Exactly one token-bearing usage event is emitted per turn (no double-counting).
+        let billed_events: Vec<&&Value> = usage_events
             .iter()
-            .any(|e| e["kind"] == "usage" && e["data"]["input_tokens"] == 0 && e["data"]["model_context_window"] == 1_048_576));
+            .filter(|e| {
+                e["data"].get("totalTokens").is_some()
+                    || e["data"]
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+            })
+            .collect();
+        assert_eq!(billed_events.len(), 1, "unexpected usage events: {usage_events:?}");
+        assert_eq!(billed_events[0]["data"]["totalTokens"], 40500);
         assert!(events
             .iter()
             .any(|e| e["kind"] == "thinking" && e["data"] == "thinking..."));
@@ -872,38 +1065,139 @@ done"#,
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn switching_to_model_without_thought_level_skips_thought_option() {
+        use crate::engine::acp_turn::tests::test_core;
+        use crate::engine::qoder_session::{spawn_piped_acp, teardown};
+        use tokio::process::Command;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ccgui-agy-acp-no-thought-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let session_new_reply = sample_session_new().to_string();
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{session_new}}}\n'
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"configOptions":[{{"id":"model","currentValue":"gemini-pro-orchestrator-neon","options":[{{"value":"gemini-pro-orchestrator-neon"}}]}}]}}}}\n'
+      ;;
+    *'"method":"session/set_mode"'*)
+      printf '{{"jsonrpc":"2.0","id":4,"result":{{}}}}\n'
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":5,"result":{{"stopReason":"end_turn"}}}}\n'
+      ;;
+  esac
+done"#,
+            log = req_log.display(),
+            session_new = session_new_reply,
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
+        let (core, _registry, emitter) = test_core("agy");
+        let mut state = TurnState::new(None);
+        let killed = AtomicBool::new(false);
+        let req = SendRequest {
+            workspace: dir.clone(),
+            prompt: "hi".into(),
+            model: Some("gemini-pro-orchestrator-neon".into()),
+            effort: Some("high".into()),
+            permission: Some("auto".into()),
+            ..Default::default()
+        };
+
+        let _ = handshake_and_prompt(&mut spawned.acp, &core, &mut state, &req, &killed)
+            .await
+            .expect("model without thought_level should succeed");
+        core.sink.flush();
+        teardown(&mut spawned.child).await;
+
+        let sent: Vec<Value> = std::fs::read_to_string(&req_log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(sent.iter().any(|req| {
+            req["method"] == "session/set_config_option"
+                && req["params"]["configId"] == "model"
+                && req["params"]["value"] == "gemini-pro-orchestrator-neon"
+        }));
+        assert!(!sent.iter().any(|req| {
+            req["method"] == "session/set_config_option"
+                && req["params"]["configId"] == "thought_level"
+        }));
+        assert!(sent.iter().any(|req| {
+            req["method"] == "session/set_mode" && req["params"]["modeId"] == "accept-edits"
+        }));
+        let events: Vec<Value> = emitter
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+        assert!(!events.iter().any(|e| e["kind"] == "effort"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn session_load_ignores_replayed_chunks_but_keeps_window() {
         use crate::engine::acp_turn::tests::test_core;
         use crate::engine::qoder_session::{spawn_piped_acp, teardown};
         use tokio::process::Command;
 
         let dir = std::env::temp_dir().join(format!("ccgui-agy-acp-load-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = r#"while IFS= read -r line; do
+        let extra = dir.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let req_log = dir.join("requests.jsonl");
+        let script = format!(
+            r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> '{log}'
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}\n'
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
       ;;
     *'"method":"session/load"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OLD_HISTORY"}}}}\n'
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-old","update":{"sessionUpdate":"usage_update","used":5000,"size":1048576}}}\n'
-      printf '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sid-old","modes":{"currentModeId":"accept-edits"},"configOptions":[]}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"OLD_HISTORY"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"usage_update","used":5000,"size":1048576}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sid-old","modes":{{"currentModeId":"accept-edits"}},"configOptions":[]}}}}\n'
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-old","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"NEW_REPLY"}}}}\n'
-      printf '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sid-old","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"NEW_REPLY"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"stopReason":"end_turn"}}}}\n'
       ;;
   esac
-done"#;
+done"#,
+            log = req_log.display(),
+        );
         let mut command = Command::new("sh");
-        command.args(["-c", script]);
+        command.args(["-c", &script]);
         let mut spawned = spawn_piped_acp(&mut command, "agy", &dir).unwrap();
         let (core, _registry, emitter) = test_core("agy");
         let mut state = TurnState::new(Some("sid-old".into()));
         let killed = AtomicBool::new(false);
+        let extra_str = extra.to_string_lossy().into_owned();
         let req = SendRequest {
             session_id: Some("sid-old".into()),
             workspace: dir.clone(),
+            additional_dirs: vec![
+                dir.to_string_lossy().into_owned(),
+                extra_str.clone(),
+                extra_str.clone(),
+            ],
             prompt: "continue".into(),
             permission: Some("auto".into()),
             ..Default::default()
@@ -919,16 +1213,44 @@ done"#;
         assert_eq!(final_usage["input_tokens"], 5000);
         assert_eq!(final_usage["model_context_window"], 1_048_576);
 
-        let deltas: Vec<String> = emitter
+        let sent: Vec<Value> = std::fs::read_to_string(&req_log)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let load_req = sent
+            .iter()
+            .find(|r| r["method"] == "session/load")
+            .expect("session/load sent");
+        assert_eq!(load_req["params"]["additionalDirectories"], json!([extra_str]));
+
+        let events: Vec<Value> = emitter
             .0
             .lock()
             .unwrap()
             .iter()
             .flat_map(|raw| serde_json::from_str::<Vec<Value>>(raw).unwrap())
+            .collect();
+        let deltas: Vec<String> = events
+            .iter()
             .filter(|e| e["kind"] == "delta")
             .filter_map(|e| e["data"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(deltas, vec!["NEW_REPLY"]);
+
+        let token_usage_count = events
+            .iter()
+            .filter(|e| {
+                e["kind"] == "usage"
+                    && e["data"]
+                        .get("input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+            })
+            .count();
+        assert_eq!(token_usage_count, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
