@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/lib/i18n";
 import { copyText } from "@/lib/clipboard";
+import { pickDirectory } from "@/lib/platform";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { useBrowserStore } from "@/features/browser/store";
 import { useFilesStore } from "@/features/files/store";
@@ -11,6 +12,7 @@ import { useGitStore } from "@/features/git/store";
 import { resetMissionStore, useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
 import { usePluginTabsStore } from "@/features/plugins/runtime/center-tabs";
+import { focusComposerWhenVisible } from "./focus-composer";
 import { useChatStore } from "./store";
 import { EMPTY_SESSION, routeRun, runRouting, untrackRun } from "./store/stream";
 import { sessionFileLocation, useChatSidebar } from "./use-chat-sidebar";
@@ -243,35 +245,63 @@ describe("sidebar refresh keeps the current view until the refresh is accepted",
     expect(useBrowserStore.getState().activeId).toBe("b1");
   });
 
-  it.each(["chat", "browser", "picker"])("keeps the newer %s selection while the host checks B", async mode => {
+  it.each(["chat", "browser", "directory"])("keeps the newer %s selection while the host checks B", async mode => {
     const check = Promise.withResolvers<string[]>();
     vi.mocked(ipc.liveRuns).mockReturnValueOnce(check.promise);
     const key = "codex/s-b";
+    const directory = Promise.withResolvers<string | null>();
     routeRun("checking", key);
     try {
       await act(async () => useChatStore.setState({
-        workspaces: [WS, { ...WS, id: "other", path: "/other" }],
         bySession: { [key]: { ...EMPTY_SESSION, streaming: true } },
         streamingByKey: { [key]: true },
       }));
       await act(async () => handle.handleThreadAction(key, "refresh"));
+      if (mode === "directory") {
+        vi.mocked(pickDirectory).mockReturnValueOnce(directory.promise);
+        act(() => useChatStore.setState({ workspaceGroups: [{ id: "empty", name: "Empty", sortOrder: 0 }] }));
+      }
       await act(async () => {
         if (mode === "chat") await useChatStore.getState().selectSession("codex", "s-c", WS.path);
-        else if (mode === "picker") handle.handleNewSession();
+        else if (mode === "directory") handle.handleGroupAction("empty", "newSession");
         else useBrowserStore.setState({ activeId: "b2" });
       });
       await act(async () => check.resolve([]));
       const state = useChatStore.getState();
       expect(state.active?.sessionId).toBe(mode === "chat" ? "s-c" : "s-a");
       expect(useBrowserStore.getState().activeId).toBe(mode === "browser" ? "b2" : "b1");
-      if (mode === "picker") expect(handle.workspacePicker).not.toBeNull();
       expect(state.unseen[key]).toBe(true);
       expect(state.bySession[key].streaming).toBe(false);
     } finally {
       check.resolve([]);
+      if (mode === "directory") {
+        await act(async () => directory.resolve(null));
+        act(() => useChatStore.setState({ workspaceGroups: [] }));
+      }
       runRouting.delete("checking");
       untrackRun("checking");
     }
+  });
+
+  it("keeps the same pending chat in front when a previous refresh finishes", async () => {
+    const draft = { ...tabA, sessionId: null };
+    const accepted = Promise.withResolvers<void>();
+    act(() => {
+      useBrowserStore.setState({ activeId: null });
+      useChatStore.setState({
+        workspaces: [WS, { ...WS, id: "other", path: "/other" }],
+        active: draft, openTabs: [draft],
+        reloadSession: async (_session, options) => {
+          await accepted.promise;
+          options?.onAccepted?.();
+        },
+      });
+    });
+    act(() => handle.handleThreadAction("codex/s-b", "refresh"));
+    await act(async () => handle.handleNewSession());
+    await act(async () => accepted.resolve());
+    expect(useChatStore.getState().active).toBe(draft);
+    expect(useChatStore.getState().unseen["codex/s-b"]).toBe(true);
   });
 
   it("selects B and leaves the other surface once the refresh is accepted", async () => {
@@ -311,7 +341,7 @@ describe("sidebar refresh keeps the current view until the refresh is accepted",
   });
 });
 
-describe("新建会话按工作区选择", () => {
+describe("新建会话直接使用可用工作区", () => {
   const group = { id: "g", name: "线上服务器", sortOrder: 0 };
   const ops = { ...WS, id: "ops", path: "/srv/ops", name: "运维", groupId: group.id };
   beforeEach(async () => {
@@ -328,93 +358,90 @@ describe("新建会话按工作区选择", () => {
     await act(async () => root.unmount());
     container.remove();
     useChatStore.setState({ workspaceGroups: [], archivedWorkspaces: [], workspaceDefaultEngines: {}, unavailableNewChat: null });
-    useFilesStore.setState({ activeFilePath: null, fileSplit: null, openFiles: [], fileStates: {} });
+    useFilesStore.setState({ activeFilePath: null });
   });
 
-  it("同一文件从整页改为分栏也会退出工作区选择", async () => {
-    const path = "/ws/a/main.ts";
-    act(() => useFilesStore.setState({
-      activeFilePath: path,
-      openFiles: [path],
-      fileStates: { [path]: { path, content: null, loading: false, error: null, loadNonce: 1 } },
-    }));
-    await act(async () => sidebar.handleNewSession());
-    expect(sidebar.workspacePicker).not.toBeNull();
-    act(() => useFilesStore.getState().activateFile(path, "right"));
-    expect(useFilesStore.getState().fileSplit?.side).toBe("right");
-    expect(sidebar.workspacePicker).toBeNull();
-  });
-
-  it("不沿用之前的工作区，取消不切换中心，确认才打开所选目录", async () => {
+  it("有分组和多个工作区时沿用当前目录，切回对话并保留原会话草稿", async () => {
+    const active = { engine: "codex", sessionId: "ops-session", workspacePath: ops.path };
     act(() => {
-      sidebar.handleNewSessionInWorkspace(WS.id);
-      useFilesStore.setState({ activeFilePath: "/ws/a/index.ts" });
+      useChatStore.setState({ active, openTabs: [active], drafts: { "codex/ops-session": "原会话草稿" } });
+      useFilesStore.setState({ activeFilePath: "/srv/ops/index.ts" });
     });
-    const previous = useChatStore.getState().active;
+    vi.mocked(focusComposerWhenVisible).mockClear();
     await act(async () => sidebar.handleNewSession());
-    expect(useChatStore.getState().active).toBe(previous);
-    expect(sidebar.workspacePicker).toEqual({ groupId: null });
-    act(() => sidebar.closeWorkspacePicker());
-    expect(useFilesStore.getState().activeFilePath).toBe("/ws/a/index.ts");
-    expect(useChatStore.getState().openTabs).toHaveLength(1);
-    await act(async () => sidebar.handleNewSession());
-    act(() => sidebar.handleNewSessionInWorkspace(ops.id));
-    expect(sidebar.workspacePicker).toBeNull();
+    const draft = { ...active, sessionId: null };
+    expect(useChatStore.getState().active).toEqual(draft);
+    expect(useChatStore.getState().openTabs).toEqual([active, draft]);
+    expect(useChatStore.getState().drafts["codex/ops-session"]).toBe("原会话草稿");
+    expect(sidebar.revealWorkspace?.id).toBe(ops.id);
     expect(useFilesStore.getState().activeFilePath).toBeNull();
-    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
-  });
-
-  it("分组右键只在组内选择，归档后单个可见项目直开", async () => {
-    act(() => useChatStore.setState({ workspaces: [ops, { ...WS, groupId: group.id }] }));
-    act(() => sidebar.handleGroupAction(group.id, "newSession"));
-    expect(sidebar.workspacePicker).toEqual({ groupId: group.id });
-    expect(useChatStore.getState().active).toBeNull();
-    act(() => useChatStore.setState({ archivedWorkspaces: [WS.id] }));
+    expect(focusComposerWhenVisible).toHaveBeenCalledOnce();
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().openTabs).toEqual([active, draft]);
     act(() => sidebar.handleNewSessionInWorkspace(WS.id));
-    expect(useChatStore.getState().active).toBeNull();
-    act(() => sidebar.handleGroupAction(group.id, "newSession"));
-    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
-  });
-
-  it("无分组的多个工作区仍需选择，单个可用工作区则直接新建", async () => {
-    act(() => useChatStore.setState({ workspaceGroups: [], workspaces: [WS, { ...ops, groupId: null }] }));
-    await act(async () => sidebar.handleNewSession());
-    expect(sidebar.workspacePicker).toEqual({ groupId: null });
-    expect(useChatStore.getState().openTabs).toHaveLength(0);
-    act(() => {
-      sidebar.closeWorkspacePicker();
-      useChatStore.setState({ archivedWorkspaces: [ops.id] });
-    });
-    await act(async () => sidebar.handleNewSession());
-    expect(sidebar.workspacePicker).toBeNull();
     expect(useChatStore.getState().active?.workspacePath).toBe(WS.path);
   });
 
-  it("选择期间分组被删除，退出该分组的选择页并保留之前的会话", () => {
-    act(() => useChatStore.setState({ workspaces: [ops, { ...WS, groupId: group.id }] }));
+  it("右键分组时只在组内沿用当前目录，归档后使用首个可见项目", () => {
+    const other = { ...WS, id: "second", path: "/srv/second", groupId: group.id };
+    act(() => useChatStore.setState({ workspaces: [WS, ops, other] }));
+    act(() => sidebar.handleNewSessionInWorkspace(WS.id));
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
+    act(() => sidebar.handleNewSessionInWorkspace(other.id));
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    expect(useChatStore.getState().active?.workspacePath).toBe(other.path);
+    act(() => useChatStore.setState({ archivedWorkspaces: [other.id] }));
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
+    act(() => sidebar.handleNewSessionInWorkspace(other.id));
+    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
+  });
+
+  it.each(["全局", "分组"])("%s新建会话沿用当前 worktree，不回到父工作区", async mode => {
+    const child = { ...WS, id: "child", path: "/srv/child", parentId: ops.id };
+    const active = { engine: "codex", sessionId: "branch-chat", workspacePath: child.path };
+    act(() => useChatStore.setState({ workspaces: [WS, ops, child], active, openTabs: [active] }));
+    await act(async () => mode === "全局" ? sidebar.handleNewSession() : sidebar.handleGroupAction(group.id, "newSession"));
+    expect(useChatStore.getState().active).toEqual({ ...active, sessionId: null });
+    expect(sidebar.revealWorkspace?.id).toBe(child.id);
+  });
+
+  it("没有当前会话时取侧栏首项，当前目录归档后跳过它", async () => {
+    act(() => useChatStore.setState({ workspaceGroups: [], workspaces: [WS, { ...ops, pinned: true, groupId: null }] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active?.workspacePath).toBe(ops.path);
+    act(() => useChatStore.setState({ archivedWorkspaces: [ops.id] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active?.workspacePath).toBe(WS.path);
+  });
+
+  it("已删除的分组不能在其他工作区新建会话", () => {
     act(() => sidebar.handleNewSessionInWorkspace(WS.id));
     const previous = useChatStore.getState().active;
-    act(() => sidebar.handleGroupAction(group.id, "newSession"));
-    expect(sidebar.workspacePicker).toEqual({ groupId: group.id });
     act(() => useChatStore.setState({ workspaceGroups: [] }));
-    expect(sidebar.workspacePicker).toBeNull();
+    act(() => sidebar.handleGroupAction(group.id, "newSession"));
     expect(useChatStore.getState().active).toBe(previous);
+    expect(useChatStore.getState().openTabs).toHaveLength(1);
   });
 
-  it("有空分组时即使只剩一个工作区也不能默认回到它", async () => {
+  it("存在空分组也直接打开唯一的工作区", async () => {
     act(() => useChatStore.setState({ workspaces: [WS] }));
     await act(async () => sidebar.handleNewSession());
-    expect(useChatStore.getState().active).toBeNull();
-    expect(sidebar.workspacePicker).toEqual({ groupId: null });
+    expect(useChatStore.getState().active?.workspacePath).toBe(WS.path);
   });
 
-  it("默认引擎不可用时保留选择页，取消引擎选择也不建草稿", async () => {
-    act(() => useChatStore.setState({ workspaceDefaultEngines: { [ops.id]: "no-engine" } }));
+  it("默认引擎不可用时保留当前文件，取消引擎选择也不建草稿", async () => {
+    act(() => {
+      useChatStore.setState({ workspaces: [ops, WS], workspaceDefaultEngines: { [WS.id]: "no-engine" } });
+      useFilesStore.setState({ activeFilePath: "/ws/a/index.ts" });
+    });
+    vi.mocked(focusComposerWhenVisible).mockClear();
     await act(async () => sidebar.handleNewSession());
-    act(() => sidebar.handleNewSessionInWorkspace(ops.id));
-    expect(useChatStore.getState().unavailableNewChat?.workspacePath).toBe(ops.path);
+    expect(useChatStore.getState().unavailableNewChat?.workspacePath).toBe(WS.path);
     act(() => useChatStore.getState().dismissUnavailableNewChat());
-    expect(sidebar.workspacePicker).not.toBeNull();
+    expect(useFilesStore.getState().activeFilePath).toBe("/ws/a/index.ts");
     expect(useChatStore.getState().active).toBeNull();
+    expect(useChatStore.getState().openTabs).toEqual([]);
+    expect(focusComposerWhenVisible).not.toHaveBeenCalled();
   });
 });

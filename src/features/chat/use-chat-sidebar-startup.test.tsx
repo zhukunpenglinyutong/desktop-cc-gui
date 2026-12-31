@@ -1,11 +1,11 @@
-import { Harness, sidebar } from "./use-chat-sidebar-fixture";
+import { Harness, sidebar, sidebarPlatform } from "./use-chat-sidebar-fixture";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ipc } from "@/lib/ipc";
 import { useChatStore } from "./store";
-import { UNBOUND_DRAFT_KEY } from "./store/persistence";
 import { moveComposerState } from "./store/attachments";
+import { UNBOUND_DRAFT_KEY } from "./store/persistence";
 import * as platform from "@/lib/platform";
 
 let container: HTMLDivElement;
@@ -257,34 +257,57 @@ describe("空分组添加并新建会话", () => {
     container = document.createElement("div");
     root = createRoot(container);
     await act(async () => root.render(<Harness />));
-    await act(async () => sidebar.handleNewSession());
   });
 
   afterEach(async () => {
     await act(async () => root.unmount());
+    sidebarPlatform.isWeb = false;
     useChatStore.setState({ workspaceGroups: [], archivedWorkspaces: [] });
   });
 
-  it("新建分组成功后定位到该空组，取消选择不会在旧工作区建草稿", async () => {
-    act(() => sidebar.closeWorkspacePicker());
+  it("新建分组只更新侧栏，不在旧工作区建草稿", async () => {
     expect(sidebar.handleCreateGroup("  线上服务器  ")).toBeTruthy();
     expect(ipc.updateAppSettings).not.toHaveBeenCalled();
     await act(async () => { expect(sidebar.handleCreateGroup("  测试环境  ")).toBeNull(); });
     const created = sidebar.sections?.find(section => section.name === "测试环境");
     expect(created?.id).toBeTruthy();
-    expect(sidebar.workspacePicker).toEqual({ groupId: null, createdGroupId: created!.id });
-    act(() => sidebar.closeWorkspacePicker());
+    expect(created?.repos).toEqual([]);
+    expect(platform.pickDirectory).not.toHaveBeenCalled();
+    expect(platform.pickDirectories).not.toHaveBeenCalled();
     expect(useChatStore.getState().openTabs).toHaveLength(0);
   });
 
-  it("新建分组保存期间离开选择页，回执不抢走前台", async () => {
+  it("新建分组保存期间打开会话，回执不抢走前台", async () => {
     const saved = Promise.withResolvers<void>();
     vi.mocked(ipc.updateAppSettings).mockReturnValueOnce(saved.promise);
     await act(async () => { sidebar.handleCreateGroup("测试环境"); });
-    act(() => sidebar.closeWorkspacePicker());
+    await act(async () => sidebar.handleNewSession());
+    const active = useChatStore.getState().active;
+    expect(active?.workspacePath).toBe(old.path);
     await act(async () => saved.resolve());
     expect(sidebar.sections?.some(s => s.name === "测试环境")).toBe(true);
-    expect(sidebar.workspacePicker).toBeNull();
+    expect(useChatStore.getState().active).toBe(active);
+  });
+
+  it("只剩空分组和已归档目录时，全局新建直接登记目录并打开会话", async () => {
+    act(() => useChatStore.setState({ archivedWorkspaces: [old.id] }));
+    vi.mocked(platform.pickDirectories).mockResolvedValueOnce([picked.path]);
+    await act(async () => sidebar.handleNewSession());
+    expect(platform.pickDirectories).toHaveBeenCalledOnce();
+    expect(ipc.setWorkspaceGroup).not.toHaveBeenCalled();
+    expect(useChatStore.getState().active?.workspacePath).toBe(picked.path);
+  });
+
+  it("网页端直接使用已有目录，空组或无可用目录时不弹本地选择框", async () => {
+    sidebarPlatform.isWeb = true;
+    await act(async () => sidebar.handleNewSession());
+    expect(useChatStore.getState().active?.workspacePath).toBe(old.path);
+    await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
+    act(() => useChatStore.setState({ archivedWorkspaces: [old.id], active: null, openTabs: [] }));
+    await act(async () => sidebar.handleNewSession());
+    expect(platform.pickDirectory).not.toHaveBeenCalled();
+    expect(platform.pickDirectories).not.toHaveBeenCalled();
+    expect(useChatStore.getState().openTabs).toEqual([]);
   });
 
   it("先用重新读取的 id 归组，成功后才打开对应目录", async () => {
@@ -295,29 +318,28 @@ describe("空分组添加并新建会话", () => {
     expect(useChatStore.getState().active).toBeNull();
     await act(async () => saved.resolve());
     expect(useChatStore.getState().active?.workspacePath).toBe(picked.path);
-    expect(sidebar.workspacePicker).toBeNull();
+    expect(sidebar.revealWorkspace?.id).toBe(picked.id);
     expect(sidebar.sections?.find(s => s.id === g.id)?.repos[0].id).toBe(picked.id);
   });
 
-  it("取消、重复点击和迟到的目录回执不登记、不抢焦点", async () => {
+  it("重复点击只选择一次，转到其他会话后迟到的目录回执不登记、不抢焦点", async () => {
     const response = Promise.withResolvers<string | null>();
     vi.mocked(platform.pickDirectory).mockReturnValueOnce(response.promise);
     act(() => {
       sidebar.handleGroupAction(g.id, "newSession");
       sidebar.handleGroupAction(g.id, "newSession");
-      sidebar.closeWorkspacePicker();
+      sidebar.handleNewSessionInWorkspace(old.id);
     });
     await act(async () => response.resolve(picked.path));
     expect(platform.pickDirectory).toHaveBeenCalledTimes(1);
     expect(ipc.addWorkspace).not.toHaveBeenCalled();
-    expect(useChatStore.getState().active).toBeNull();
+    expect(useChatStore.getState().active?.workspacePath).toBe(old.path);
   });
 
   it.each([true, false])("首条消息取得正式会话 ID 时保留目录选择，主动切换则取消（迁移 %s）", async (adopting) => {
     const pending = { engine: "codex", sessionId: null, workspacePath: old.path };
     const native = { ...pending, sessionId: "native" };
     act(() => useChatStore.setState({ active: pending, openTabs: [pending] }));
-    await act(async () => sidebar.handleNewSession());
     const response = Promise.withResolvers<string | null>();
     vi.mocked(platform.pickDirectory).mockReturnValueOnce(response.promise);
     act(() => { sidebar.handleGroupAction(g.id, "newSession"); });
@@ -325,18 +347,19 @@ describe("空分组添加并新建会话", () => {
       active: native, openTabs: [native],
       ...(adopting ? moveComposerState(s, "new:codex:/old", "codex/native") : {}),
     })));
-    expect(Boolean(sidebar.workspacePicker)).toBe(adopting);
     await act(async () => response.resolve(picked.path));
     expect(ipc.addWorkspace).toHaveBeenCalledTimes(adopting ? 1 : 0);
     expect(useChatStore.getState().active?.workspacePath).toBe(adopting ? picked.path : old.path);
   });
 
-  it("目录对话框取消时保留选择页和先前目录", async () => {
+  it("目录对话框取消时保留原会话，不在其他目录新建", async () => {
+    const active = { engine: "codex", sessionId: "previous", workspacePath: old.path };
+    act(() => useChatStore.setState({ active, openTabs: [active] }));
     vi.mocked(platform.pickDirectory).mockResolvedValueOnce(null);
     await act(async () => sidebar.handleGroupAction(g.id, "newSession"));
     expect(ipc.addWorkspace).not.toHaveBeenCalled();
-    expect(sidebar.workspacePicker).toEqual({ groupId: null });
-    expect(useChatStore.getState().openTabs).toEqual([]);
+    expect(useChatStore.getState().active).toBe(active);
+    expect(useChatStore.getState().openTabs).toEqual([active]);
   });
 
   it("归组失败时不新建会话，不偷偷回退到之前的工作区", async () => {
@@ -345,7 +368,7 @@ describe("空分组添加并新建会话", () => {
     expect(useChatStore.getState().actionError).toContain("cannot move");
     expect(useChatStore.getState().active).toBeNull();
     expect(sidebar.sections?.find(s => s.id === g.id)?.repos).toEqual([]);
-    expect(sidebar.workspacePicker).not.toBeNull();
+    expect(useChatStore.getState().openTabs).toEqual([]);
   });
 
   it("添加已有工作区不能擅自移动其会话", async () => {

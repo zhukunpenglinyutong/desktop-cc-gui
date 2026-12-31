@@ -64,7 +64,6 @@ function NavItem({
   icon: Icon,
   label,
   badge,
-  workspaceChoice,
   onClick,
   drag,
   dragLabel,
@@ -72,26 +71,17 @@ function NavItem({
   icon: IconComponent;
   label: string;
   badge?: string | null;
-  workspaceChoice?: "available" | "open";
   onClick?: () => void;
   drag?: RepoDragChrome | null;
   dragLabel?: string;
 }) {
-  const { t } = useTranslation();
   const rowClass = cx(
-    workspaceChoice === "open" && "bg-background-secondary-hover",
     "flex w-full cursor-pointer items-center gap-2 rounded-2lg p-2 transition-colors duration-150 ease",
     "hover:bg-background-secondary-hover",
   );
   const labelContent = (
     <>
       <span className="text-body-2-medium whitespace-nowrap text-text-secondary">{label}</span>
-      {workspaceChoice && (
-        <span className="ml-auto flex min-w-0 items-center gap-1 text-caption-2-regular text-text-tertiary">
-          <span className="truncate">{t("chat.chooseWorkspace")}</span>
-          <ChevronRight className="size-3 shrink-0" aria-hidden />
-        </span>
-      )}
       {badge != null && (
         <span className="ml-auto shrink-0 rounded-full bg-background-tertiary-default px-1.5 py-px text-caption-2-medium text-text-tertiary">
           {badge}
@@ -226,13 +216,11 @@ export function SidebarBrandRow({ onOpenSearch }: { onOpenSearch?: () => void })
 /** 两个及以上插件入口收进插件中心下方；零个或一个时维持原布局。 */
 export function SidebarPrimaryNav({
   onNewSession,
-  workspaceChoice,
   onNewBrowser,
   onOpenPlugins,
   onOpenMission,
 }: {
   onNewSession?: () => void;
-  workspaceChoice?: "available" | "open";
   onNewBrowser?: () => void;
   onOpenPlugins?: () => void;
   onOpenMission?: () => void;
@@ -278,7 +266,7 @@ export function SidebarPrimaryNav({
   );
   return (
     <nav className="flex w-full shrink-0 flex-col gap-1">
-      <NavItem workspaceChoice={workspaceChoice} icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} />
+      <NavItem icon={MessageSquarePlus} label={t("chat.newSession")} onClick={onNewSession} />
       <div className="flex items-center">
         <NavItem icon={LayoutGrid} label={t("plugins.hub.title")} onClick={onOpenPlugins} />
         {collapsible && (

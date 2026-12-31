@@ -38,9 +38,10 @@ vi.mock("@/lib/events", () => ({
 // 整个 mock 掉会把它的其它导出（含 isWeb）一并抹掉——handleAddWorkspace
 // 第一行就读 isWeb，读不到会抛错并被它自己的 try/catch 吞掉，测试就会
 // 误判成「没调用 addWorkspace」。
+const sidebarPlatform = vi.hoisted(() => ({ isWeb: false }));
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
-  isWeb: false,
+  get isWeb() { return sidebarPlatform.isWeb; },
   pickDirectories: vi.fn(async () => []),
   pickDirectory: vi.fn(async () => null),
 }));
@@ -89,4 +90,4 @@ function Harness() {
   return null;
 }
 
-export { WS, SESSION, Harness, captured, sidebar };
+export { WS, SESSION, Harness, captured, sidebar, sidebarPlatform };

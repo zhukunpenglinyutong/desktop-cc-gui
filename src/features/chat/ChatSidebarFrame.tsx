@@ -34,7 +34,6 @@ interface ChatSidebarFrameProps {
   onDeleteWorktree: (workspaceId: string) => void;
   onNewSessionInWorkspace: (workspaceId: string) => void;
   onNewSession: () => void;
-  workspaceChoice?: "open" | "available";
   revealWorkspace?: { id: string } | null;
   onGroupAction?: WorkspaceGroupHandler;
   /** 新建浏览器 nav entry (desktop only; omitted in web-access mode). */
@@ -97,7 +96,7 @@ export const ChatSidebarFrame = memo(function ChatSidebarFrame({
   const navigate = useNavigate();
   const handleOpenSettings = useCallback(() => navigate("/settings"), [navigate]);
   const index = useChatStore((s) => sessionsByKey(s.sessions));
-  const activeThreadId = active && sidebar.workspaceChoice !== "open"
+  const activeThreadId = active
     ? sessionKey(active.engine, active.sessionId, active.workspacePath)
     : undefined;
   return (

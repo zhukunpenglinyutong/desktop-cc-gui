@@ -9,7 +9,7 @@
 - 修复部分略小于 1 MB 的图片大小显示为「1024.0 KB」的问题（#1695）。
 
 🗂️ 工作区与侧栏
-- **新建会话时可以先选工作区**。有分组或多个可用工作区时，从侧栏、页签栏「＋」或快捷键新建，都能按分组名、工作区名或路径搜索。按 Esc 返回原页面，草稿会保留。
+- **新建会话直接沿用当前工作区**。从侧栏、页签栏「＋」或快捷键新建时，当前工作区不可用就使用侧栏首个可用工作区。要在其他目录新建，点击对应工作区或 Worktree 行的「＋」。
 - **右键点击分组**可以移入已有工作区、重命名或删除分组。删除分组后，工作区移回「未分组」，文件和会话都会保留。桌面端还可以在空分组里添加目录并直接新建会话。
 - 在侧栏或「设置 → 工作区」新建分组时，输入有效名称后点击空白处即可保存，留空则取消。侧栏里，组内工作区与未分组工作区左对齐，空分组展开后只占一行。
 - **会话可按「创建时间」或「最后更新」正序或倒序排列**。按创建时间排序时，续聊不会改变会话的位置。所有工作区共用排序偏好，同一菜单还可筛选引擎或按引擎分组。
@@ -35,7 +35,7 @@
 - Fixed an issue where some images just under 1 MB appeared as “1024.0 KB” (#1695).
 
 🗂️ Workspaces and sidebar
-- **Choose a workspace when starting a chat.** If you have groups or multiple available workspaces, use the sidebar, the tab bar’s + button or the keyboard shortcut to search by group, workspace name or path. Press Esc to return to your previous view with your draft intact.
+- **New chats open in your current workspace** from the sidebar, the tab bar’s + button or the keyboard shortcut. If the current workspace is unavailable, CC GUI uses the first available one in the sidebar. To start elsewhere, click + next to a workspace or worktree.
 - **Right-click a group** to move existing workspaces into it, rename it or delete it. Deleting a group moves its workspaces to “Ungrouped” and keeps files and conversations intact. On desktop, you can also add a folder to an empty group and start a chat there in one step.
 - When creating a group in the sidebar or Settings → Workspaces, enter a valid name and click outside the field to save. Leave it blank to cancel. Grouped and ungrouped workspaces now line up, and expanded empty groups show just one row.
 - **Sort conversations by creation time or last update**, newest or oldest first. Sorting by creation time keeps chats in place when you resume them. All workspaces share the sort order. The same menu lets you filter or group chats by engine.

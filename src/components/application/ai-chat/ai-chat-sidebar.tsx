@@ -136,7 +136,6 @@ interface AiChatSidebarProps {
   /** Blank-area menu「新建分组」commit: returns a localized validation error
    *  (keeps the composer open), or null when the name was accepted. */
   onCreateGroup?: (name: string) => string | null;
-  workspaceChoice?: "open" | "available";
   revealWorkspace?: { id: string } | null;
   onGroupAction?: WorkspaceGroupHandler;
   onNewSession?: () => void;
@@ -393,7 +392,6 @@ export const AiChatSidebar = memo(function AiChatSidebar(options: AiChatSidebarP
 
         <SidebarPrimaryNav
           onNewSession={onNewSession}
-          workspaceChoice={options.workspaceChoice}
           onNewBrowser={onNewBrowser}
           onOpenPlugins={onOpenPlugins}
           onOpenMission={onOpenMission}

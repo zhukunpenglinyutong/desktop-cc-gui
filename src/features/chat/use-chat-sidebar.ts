@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useShallow } from "zustand/react/shallow";
 import type { ComposerInputHandle } from "@/components/application/ai-chat/ai-chat-composer";
@@ -120,7 +120,6 @@ function useThreadActions(
   { pinSession, archiveSession, reloadSession, selectSession, closeTab, focusTab }: SidebarActions,
   t: TFunction,
   navigation: React.MutableRefObject<number>,
-  closeWorkspacePicker: () => void,
 ) {
   const thread = useCallback((id: string) => {
     const rows = useChatStore.getState().sessions;
@@ -137,7 +136,7 @@ function useThreadActions(
   }, [sessionById, t]);
   const handleThreadSelect = useCallback(
     (id: string) => {
-      closeWorkspacePicker();
+      navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
       dismissCenterSurfaces("keepSplit");
@@ -153,7 +152,7 @@ function useThreadActions(
       }
       collapseSidebarOnMobile();
     },
-    [thread, selectSession, focusTab, collapseSidebarOnMobile, closeWorkspacePicker],
+    [thread, selectSession, focusTab, collapseSidebarOnMobile, navigation],
   );
 
   const refresh = useCallback(
@@ -167,13 +166,12 @@ function useThreadActions(
       void reloadSession(session, {
         onAccepted: () => {
           if (request !== navigation.current || !sameSurface()) return;
-          closeWorkspacePicker();
           dismissCenterSurfaces("keepSplit");
           void selectSession(session.engine, session.sessionId, session.workspacePath);
         },
       });
     },
-    [reloadSession, selectSession, navigation, closeWorkspacePicker],
+    [reloadSession, selectSession, navigation],
   );
 
   const handleThreadAction = useCallback(
@@ -325,32 +323,32 @@ function useWorkspaceActions(
   };
 }
 
-function useCenterActions(collapseSidebarOnMobile: () => void, closeWorkspacePicker: () => void) {
+function useCenterActions(collapseSidebarOnMobile: () => void, cancelPendingNavigation: () => void) {
   // Sidebar 新建浏览器 nav entry: open a fresh browser tab in the center
   // strip. Other center surfaces step aside (same mutual exclusion as
   // handleTabSelect) — otherwise an active plugin hub/workbench keeps the
   // center in place while the strip already highlights the new tab.
   const handleNewBrowser = useCallback(() => {
-    closeWorkspacePicker();
+    cancelPendingNavigation();
     dismissCenterSurfaces();
     useBrowserStore.getState().openTab();
     collapseSidebarOnMobile();
-  }, [collapseSidebarOnMobile, closeWorkspacePicker]);
+  }, [collapseSidebarOnMobile, cancelPendingNavigation]);
   // Sidebar 任务工作台 nav entry（原生）：打开中心页签的工作台，其他
   // 中心面（浏览器/文件/插件页/差异）暂时让位；数据留在 mission store。
   const handleOpenMission = useCallback(() => {
-    closeWorkspacePicker();
+    cancelPendingNavigation();
     dismissCenterSurfaces();
     useMissionStore.getState().openWorkbench();
     collapseSidebarOnMobile();
-  }, [collapseSidebarOnMobile, closeWorkspacePicker]);
+  }, [collapseSidebarOnMobile, cancelPendingNavigation]);
   // Sidebar 插件 nav entry（原生）：打开插件中心中心页签（市场 + 已安装管理）。
   const handleOpenPlugins = useCallback(() => {
-    closeWorkspacePicker();
+    cancelPendingNavigation();
     dismissCenterSurfaces();
     usePluginHubStore.getState().openHub();
     collapseSidebarOnMobile();
-  }, [collapseSidebarOnMobile, closeWorkspacePicker]);
+  }, [collapseSidebarOnMobile, cancelPendingNavigation]);
   return { handleNewBrowser, handleOpenPlugins, handleOpenMission };
 }
 
@@ -362,14 +360,22 @@ export function useChatSidebar(options: SidebarOptions) {
   const data = useSidebarData();
   const actions = useSidebarActions();
   const tree = useChatSidebarRepos(data, t, i18n.language);
-  // Directory dialogs, workspace choices and refreshes share one order.
-  // Superseded requests may finish, but cannot take over the center.
+  // Reopening the same draft is a new selection even when its tab key
+  // stays the same. Older refreshes and directory dialogs must yield to it.
   const navigation = useRef(0);
-  useEffect(() => () => { navigation.current++; }, []);
+  const cancelPendingNavigation = useCallback(() => { navigation.current++; }, []);
+  useEffect(() => cancelPendingNavigation, [cancelPendingNavigation]);
+  useLayoutEffect(() => {
+    const unchanged = captureCenterSelection();
+    return () => {
+      // Adopting a native session ID changes the tab key without navigation.
+      if (!unchanged()) cancelPendingNavigation();
+    };
+  }, [options.activeTabKey, cancelPendingNavigation]);
+  const threads = useThreadActions(options, actions, t, navigation);
   const workspaces = useWorkspaceActions(data, actions, options.setDialog);
-  const create = useNewChatActions(options, tree.sections, tree.visibleWorkspaces.length, navigation);
-  const threads = useThreadActions(options, actions, t, navigation, create.closeWorkspacePicker);
-  const center = useCenterActions(options.collapseSidebarOnMobile, create.closeWorkspacePicker);
+  const create = useNewChatActions(options, tree.sections, tree.firstWorkspaceId, navigation);
+  const center = useCenterActions(options.collapseSidebarOnMobile, cancelPendingNavigation);
 
   return {
     active: data.active,
@@ -378,6 +384,7 @@ export function useChatSidebar(options: SidebarOptions) {
     repos: tree.repos,
     sections: tree.sections,
     archivedRepos: tree.archivedRepos,
+    cancelPendingNavigation,
     ...threads,
     ...workspaces,
     ...create,

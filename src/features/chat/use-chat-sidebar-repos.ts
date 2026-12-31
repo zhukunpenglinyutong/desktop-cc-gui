@@ -213,7 +213,7 @@ export function useChatSidebarRepos(
     if (ungrouped.length && sections.length) sections.unshift({ id: null, name: "", repos: ungrouped });
     const first = sections.find(section => section.repos.length)?.repos[0] ?? repos[0];
     if (first) first.defaultOpen = true;
-    return { repos, sections: sections.length ? sections : undefined };
+    return { repos, sections: sections.length ? sections : undefined, firstWorkspaceId: first?.id };
   }, [visibleWorkspaces, workspaceGroups, workspaceAliases, threadLimit, threadsFor, uiHooks]);
-  return { ...tree, archivedRepos, archivedIds, visibleWorkspaces };
+  return { ...tree, archivedRepos };
 }
