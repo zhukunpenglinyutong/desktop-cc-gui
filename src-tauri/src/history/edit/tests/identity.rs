@@ -338,3 +338,45 @@ fn remote_identity_transport_and_shell_boundaries() {
     );
     assert!(remote_write_script("omp", "sid-one", path, &omp_text("sid-one", "x"), "").is_err());
 }
+
+#[test]
+fn opencode_v2_editor_reloads_saved_history_and_rejects_external_changes() {
+    let scratch = Scratch::new();
+    let db = scratch.db();
+    let file = scratch.path("opencode.db");
+    let native = rusqlite::Connection::open(&file).unwrap();
+    native.execute_batch(r#"PRAGMA journal_mode=WAL;
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY, title TEXT);
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);
+        INSERT INTO session_v2 VALUES('ses_one','original');
+        INSERT INTO session_message VALUES('msg_one','ses_one','user',1,1,'{"text":"before"}');"#).unwrap();
+    let source = crate::history::opencode_v2_db_session_path(&file, "ses_one");
+    register(&db, "opencode", "ses_one", &source);
+    let page = || {
+        crate::history::reader::load_session_page_blocking(
+            &db, "opencode", "ses_one", None, None, false,
+        )
+        .unwrap()
+    };
+    assert_eq!(page().messages[0].text, "before");
+    let doc = read_local(&db, "opencode", "ses_one").unwrap();
+    assert_eq!(doc.path, file.to_string_lossy());
+    let saved = write_local_document(
+        &db,
+        "opencode",
+        "ses_one",
+        doc.text.replace("before", "保存成功"),
+        &doc.version,
+    )
+    .unwrap();
+    assert_eq!(page().messages[0].text, "保存成功");
+    native
+        .execute(
+            "UPDATE session_message SET data=?1",
+            [r#"{"text":"external"}"#],
+        )
+        .unwrap();
+    let conflict = write_local_document(&db, "opencode", "ses_one", doc.text, &saved.version);
+    assert_eq!(conflict.err().as_deref(), Some(SESSION_EDIT_CONFLICT));
+    assert_eq!(page().messages[0].text, "external");
+}

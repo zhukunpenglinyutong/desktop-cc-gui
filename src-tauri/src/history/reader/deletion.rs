@@ -176,10 +176,11 @@ fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     // OpenCode ≥1.18: one SQLite file holds every session; the virtual address
     // carries the session id. Delete the row (FK cascades clear message/part).
     if let Some((db, session_id)) = crate::history::split_opencode_db_path(path) {
-        if crate::history::is_opencode_v2_address(path) {
-            return Ok(DeleteOutcome::Refused);
-        }
-        return delete_opencode_db_session(&db, &session_id);
+        return delete_opencode_db_session(
+            &db,
+            &session_id,
+            crate::history::is_opencode_v2_address(path),
+        );
     }
     let session_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let storage = path
@@ -237,11 +238,15 @@ fn delete_opencode_session_disk(path: &Path) -> Result<DeleteOutcome, String> {
     })
 }
 
-/// Remove one SQLite-backed OpenCode session: delete its `session` row and let
-/// the schema's `ON DELETE CASCADE` foreign keys take the message, part, todo
-/// and share rows with it. The filename + id-shape guard mirrors the storage
+/// Delete only the addressed generation. SQLite cascades handle related rows;
+/// 2.x messages and parts are also removed on schemas without those cascades.
+/// The filename + id-shape guard mirrors the storage
 /// arm so a corrupt history row can never point a delete at an arbitrary db.
-fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutcome, String> {
+fn delete_opencode_db_session(
+    db: &Path,
+    session_id: &str,
+    v2: bool,
+) -> Result<DeleteOutcome, String> {
     let structure_ok = session_id.starts_with("ses_")
         && db.file_name().and_then(|n| n.to_str()) == Some("opencode.db");
     if !structure_ok {
@@ -260,7 +265,8 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutco
         Ok(_) => {}
     }
     let mut conn =
-        rusqlite::Connection::open(db).map_err(|e| format!("open {}: {e}", db.display()))?;
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(|e| format!("open {}: {e}", db.display()))?;
     // Cascades are off by default per connection; without this the child rows
     // would orphan rather than follow the session.
     conn.execute_batch("PRAGMA foreign_keys=ON;")
@@ -268,15 +274,47 @@ fn delete_opencode_db_session(db: &Path, session_id: &str) -> Result<DeleteOutco
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if crate::history::opencode_db::has_v2_session(&tx, session_id).map_err(|e| e.to_string())? {
-        return Ok(DeleteOutcome::Refused);
+    let has_v2 =
+        crate::history::opencode_db::has_v2_session(&tx, session_id).map_err(|e| e.to_string())?;
+    if v2 != has_v2 {
+        // 旧地址不能删除迁移后的会话，过期的 2.x 地址也不能回退到旧表。
+        return Ok(if v2 {
+            DeleteOutcome::AlreadyAbsent
+        } else {
+            DeleteOutcome::Refused
+        });
     }
-    let deleted = tx
-        .execute(
-            "DELETE FROM session WHERE id=?1",
-            rusqlite::params![session_id],
+    let sql = if v2 {
+        if !crate::history::opencode_db::has_table(&tx, "session_message")
+            .map_err(|e| e.to_string())?
+        {
+            return Ok(DeleteOutcome::Refused);
+        }
+        if crate::history::opencode_db::has_table(&tx, "session_part").map_err(|e| e.to_string())? {
+            let foreign: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_part p JOIN session_message m ON m.id=p.message_id
+                 WHERE (m.session_id=?1 AND p.session_id IS NOT ?1)
+                    OR (p.session_id=?1 AND m.session_id IS NOT ?1))", [session_id], |r| r.get(0)
+            ).map_err(|e| e.to_string())?;
+            if foreign {
+                return Ok(DeleteOutcome::Refused);
+            }
+            tx.execute("DELETE FROM session_part WHERE session_id=?1", [session_id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "DELETE FROM session_message WHERE session_id=?1",
+            [session_id],
         )
         .map_err(|e| e.to_string())?;
+        "DELETE FROM session_v2 WHERE id=?1"
+    } else {
+        "DELETE FROM session WHERE id=?1"
+    };
+    let deleted = tx.execute(sql, [session_id]).map_err(|e| e.to_string())?;
+    if v2 && deleted != 1 {
+        return Ok(DeleteOutcome::Refused);
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(if deleted > 0 {
         DeleteOutcome::Deleted
@@ -315,6 +353,12 @@ pub(super) fn delete_session_with_backups(
     session_id: &str,
     path: &Path,
 ) -> Result<(), String> {
+    if engine == "opencode"
+        && crate::history::split_opencode_db_path(path)
+            .is_some_and(|(_, stored_id)| stored_id != session_id)
+    {
+        return Err("CCGUI_SESSION_DELETE_REFUSED".into());
+    }
     let alternate = crate::history::scanner::alternate_rollout(engine, path);
     // Codex may be packing or resuming a rollout independently of SCAN_LOCK.
     // Never report success while another form can bring the session back.

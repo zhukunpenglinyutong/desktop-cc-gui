@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 mod tree;
+mod v2;
 use tree::{tree_snapshot, write_tree};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -15,10 +16,14 @@ pub(super) fn read(path: &Path, session_id: &str) -> Result<(String, String), St
     check_session_id(session_id)?;
     let value = match crate::history::split_opencode_db_path(path) {
         Some((db, address_id)) => {
-            check_address(path, &db, &address_id, session_id)?;
+            check_address(&db, &address_id, session_id)?;
             let mut conn = open_db(&db, false)?;
             let tx = conn.transaction().map_err(db_error)?;
-            let view = db_view(&tx, session_id)?;
+            let view = if crate::history::is_opencode_v2_address(path) {
+                v2::view(&tx, session_id)?
+            } else {
+                db_view(&tx, session_id)?
+            };
             tx.commit().map_err(db_error)?;
             view
         }
@@ -42,8 +47,12 @@ pub(super) fn write(
     canonicalize_view(&mut view);
     match crate::history::split_opencode_db_path(path) {
         Some((db, address_id)) => {
-            check_address(path, &db, &address_id, session_id)?;
-            write_db(&db, session_id, &view, expected_version)
+            check_address(&db, &address_id, session_id)?;
+            if crate::history::is_opencode_v2_address(path) {
+                v2::write(&db, session_id, &view, expected_version)
+            } else {
+                write_db(&db, session_id, &view, expected_version)
+            }
         }
         None => write_tree(path, session_id, &view, expected_version),
     }
@@ -63,10 +72,7 @@ fn safe_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn check_address(path: &Path, db: &Path, address_id: &str, session_id: &str) -> Result<(), String> {
-    if crate::history::is_opencode_v2_address(path) {
-        return Err("OpenCode 2.x native session editing is unsupported".into());
-    }
+fn check_address(db: &Path, address_id: &str, session_id: &str) -> Result<(), String> {
     if address_id != session_id || db.file_name().and_then(|n| n.to_str()) != Some("opencode.db") {
         return Err("OpenCode database address does not match this session".into());
     }
@@ -124,10 +130,13 @@ fn versioned_document(value: &Value) -> Result<(String, String), String> {
 }
 
 fn canonicalize_view(view: &mut Value) {
+    let v2 = view["format"] == v2::FORMAT;
     let sqlite = view["format"] == "opencode-sqlite";
     let compare = |a: &Value, b: &Value| {
         let created = |v: &Value| {
-            if sqlite {
+            if v2 {
+                v["seq"].as_i64().or_else(|| v["ordinal"].as_i64())
+            } else if sqlite {
                 v["time_created"].as_i64()
             } else {
                 Some(v["time"]["created"].as_i64().unwrap_or(i64::MAX))
@@ -141,7 +150,7 @@ fn canonicalize_view(view: &mut Value) {
         messages.sort_by(|a, b| compare(&a["message"], &b["message"]));
         for message in messages {
             if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
-                if sqlite {
+                if sqlite || v2 {
                     parts.sort_by(&compare);
                 } else {
                     parts.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -161,6 +170,14 @@ fn db_backup_source(path: &Path, session_id: &str) -> PathBuf {
 /// and part backups live in the per-session directories).
 pub(super) fn backup_files(path: &Path) -> Vec<PathBuf> {
     match crate::history::split_opencode_db_path(path) {
+        Some((db, session_id)) if crate::history::is_opencode_v2_address(path) => {
+            super::backup_path(
+                &v2::backup_source(&db, &session_id),
+                super::BackupName::Beside,
+            )
+            .into_iter()
+            .collect()
+        }
         Some((db, session_id)) => super::backup_path(
             &db_backup_source(&db, &session_id),
             super::BackupName::Beside,
@@ -371,7 +388,7 @@ fn check_db_data(row: &Value, session_id: &str, message_id: Option<&str>) -> Res
 
 fn db_view(conn: &Connection, session_id: &str) -> Result<Value, String> {
     if crate::history::opencode_db::has_v2_session(conn, session_id).map_err(db_error)? {
-        return Err("OpenCode 2.x native session editing is unsupported".into());
+        return Err(super::SESSION_EDIT_CONFLICT.into());
     }
     let mut budget = Budget(0);
     let mut sessions = db_rows(

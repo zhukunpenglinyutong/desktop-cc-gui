@@ -620,3 +620,62 @@ fn opencode_delete_blocking_removes_tree_and_sqlite_backups_only_after_delete() 
     assert!(db_path.exists());
     assert!(refused_backup.exists(), "SQLite refusal removed its backup");
 }
+
+#[test]
+fn opencode_v2_delete_rolls_back_then_removes_only_v2_and_its_backup() {
+    let scratch = Scratch::new();
+    let app = scratch.db();
+    let file = scratch.path("opencode.db");
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    conn.execute_batch("CREATE TABLE session(id TEXT PRIMARY KEY);
+        INSERT INTO session VALUES('ses_one');
+        CREATE TABLE session_v2(id TEXT PRIMARY KEY);
+        INSERT INTO session_v2 VALUES('ses_one'),('ses_keep');
+        CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT);
+        INSERT INTO session_message VALUES('msg_one','ses_one'),('msg_keep','ses_keep');
+        CREATE TABLE session_part(message_id TEXT,session_id TEXT);
+        INSERT INTO session_part VALUES('msg_one','ses_one'),('msg_keep','ses_keep');
+        CREATE TABLE session_inbox(session_id TEXT REFERENCES session_v2(id) ON DELETE CASCADE);
+        INSERT INTO session_inbox VALUES('ses_one'),('ses_keep');
+        CREATE TRIGGER fail_delete BEFORE DELETE ON session_v2 BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
+    let address = crate::history::opencode_v2_db_session_path(&file, "ses_one");
+    register_history_source(&app, "opencode", "ses_one", &address);
+    let backup = scratch.path("opencode.db.v2.ses_one.json.ccgui-backup");
+    let legacy = scratch.path("opencode.db.ses_one.json.ccgui-backup");
+    std::fs::write(&backup, "v2").unwrap();
+    std::fs::write(&legacy, "v1").unwrap();
+    let delete = || delete_session_blocking(&app, "opencode", "ses_one");
+    let count = |table: &str| {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert!(delete().is_err());
+    assert!(backup.exists());
+    assert_eq!(count("session_message"), 2);
+    assert_eq!(count("session_part"), 2);
+    conn.execute_batch("DROP TRIGGER fail_delete;").unwrap();
+    delete().unwrap();
+    assert!(!backup.exists());
+    assert!(legacy.exists());
+    for table in [
+        "session",
+        "session_v2",
+        "session_message",
+        "session_part",
+        "session_inbox",
+    ] {
+        assert_eq!(count(table), 1, "{table}");
+    }
+    assert_eq!(
+        conn.query_row("SELECT id FROM session_v2", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ses_keep"
+    );
+    assert!(matches!(
+        delete_session_disk("opencode", &address).unwrap(),
+        DeleteOutcome::AlreadyAbsent
+    ));
+    assert_eq!(count("session"), 1);
+}
