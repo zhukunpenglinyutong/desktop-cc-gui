@@ -377,10 +377,10 @@ export function chatMessages(text: Localize) {
       "The name syncs to Claude CLI. Leave it blank to restore the default title. Stop any external CLI using this session first.",
       "이름이 Claude CLI에 동기화됩니다. 비워두면 기본 제목으로 돌아갑니다. 먼저 이 세션을 사용하는 외부 CLI를 중지하세요.",
     ),
-    confirmDeleteClaudeSession: text(
-      "确定删除该 Claude 会话？原生会话文件及对应的子代理、工具结果目录将一并删除，无法撤销。请先停止该会话的外部 CLI。",
-      "Delete this Claude session? Its native transcript, subagent files, and tool-result directory will be permanently deleted. Stop any external CLI using this session first.",
-      "이 Claude 세션을 삭제할까요? 원본 대화, 하위 에이전트 파일 및 도구 결과 디렉터리가 영구 삭제됩니다. 먼저 이 세션을 사용하는 외부 CLI를 중지하세요.",
+    deleteClaudeSessionWarning: text(
+      "Claude 原生会话文件及对应的子代理、工具结果目录将一并删除，无法撤销。请先停止该会话的外部 CLI。",
+      "The native Claude transcript, subagent files, and tool-result directory will be permanently deleted. Stop any external CLI using this session first.",
+      "Claude 원본 대화, 하위 에이전트 파일 및 도구 결과 디렉터리가 영구 삭제됩니다. 먼저 이 세션을 사용하는 외부 CLI를 중지하세요.",
     ),
     renameSessionMissing: text(
       "会话尚未入库或已被移除，未能保存名称。请刷新会话列表后重试。",
@@ -872,9 +872,14 @@ export function chatMessages(text: Localize) {
     planUsageLimits: text("套餐用量上限", "Plan usage limits", "요금제 사용 한도"),
     managePlan: text("管理套餐", "Manage plan", "요금제 관리"),
     confirmDeleteSession: text(
-      "确定删除该会话？原生会话文件将被删除。",
-      "Delete this session? The native session file will be removed.",
-      "이 세션을 삭제할까요? 네이티브 세션 파일이 삭제됩니다.",
+      "确定删除会话「{{name}}」？",
+      "Delete session “{{name}}”?",
+      "‘{{name}}’ 세션을 삭제할까요?",
+    ),
+    deleteSessionWarning: text(
+      "原生会话文件将被删除，无法撤销。",
+      "The native session file will be permanently deleted.",
+      "네이티브 세션 파일이 영구 삭제됩니다.",
     ),
     confirmRemoveWorkspace: text(
       "确定移除该工作区？仅移除记录，不删除磁盘文件。",

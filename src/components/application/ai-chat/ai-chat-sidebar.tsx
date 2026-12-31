@@ -20,10 +20,10 @@ import { SidebarBrandRow, SidebarContextMenus, SidebarDragStrip, SidebarFooter, 
 import { SessionSearchPalette } from "@/components/application/ai-chat/session-search-palette";
 import { SessionEngineFilterContext, useSessionEngineFilter } from "@/components/application/ai-chat/session-engine-filter";
 import { SessionEngineFilterMenu } from "@/components/application/ai-chat/session-engine-filter-menu";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
-export type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+export type { AiChatRepo, AiChatRepoSection, ThreadAction, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 
 /**
  * Board UI → "ai_chat" → Sidebar (node 4030:5910, 260×876), adapted to live
@@ -103,7 +103,7 @@ interface AiChatSidebarProps {
   rootRef?: Ref<HTMLElement>;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   /** Thread context-menu action: copy the session id to the clipboard. */
   onCopyThreadId?: (id: string) => void;
   onAddWorkspace?: () => void;

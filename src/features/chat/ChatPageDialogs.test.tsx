@@ -143,6 +143,37 @@ it("保存失败保留原列表并显示错误，随后可重试", async () => {
   expect(useChatStore.getState().actionError).toBeNull();
 });
 
+it.each([
+  { engine: "codex", remote: false, customTitle: "  整理发布脚本 ✅  ", title: "旧名称", expected: "整理发布脚本 ✅" },
+  { engine: "claude", remote: false, customTitle: " ", title: "本地问答", expected: "本地问答" },
+  { engine: "claude", remote: true, customTitle: null, title: " ", expected: i18n.t("chat.untitledSession") },
+])("删除确认沿用侧栏标题并说明实际删除范围（$engine，remote=$remote）", async ({ engine, remote, customTitle, title, expected }) => {
+  const session = {
+    engine, remote, customTitle, title, sessionId: "target", workspacePath: "/ws", filePath: "/ws/target.jsonl",
+    fileSize: 1, fileMtimeMs: 1, preview: "", createdAt: null, updatedAt: null, messageCount: 1, pinned: false,
+  };
+  const remove = vi.spyOn(useChatStore.getState(), "deleteSession").mockResolvedValue(undefined);
+  const root = createRoot(document.createElement("div"));
+  const close = vi.fn();
+  try {
+    await act(async () => root.render(
+      <ChatPageDialogs dialog={{ kind: "delete", session }} onClose={close} />,
+    ));
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain(`「${expected}」`);
+    expect(dialog.textContent).not.toContain("旧名称");
+    expect(dialog.textContent).toContain("原生会话文件");
+    expect(dialog.textContent?.includes("子代理")).toBe(engine === "claude" && !remote);
+    const buttons = [...dialog.querySelectorAll("button")];
+    expect(buttons.map((b) => b.textContent)).toEqual([i18n.t("common.cancel"), i18n.t("common.delete")]);
+    await act(async () => buttons[0].click());
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 it("refuses a stale delete confirmation if a remote row was replaced by a local transcript", async () => {
   const session = {
     engine: "codex", sessionId: "reused", workspacePath: "/external", filePath: "",
@@ -162,7 +193,7 @@ it("refuses a stale delete confirmation if a remote row was replaced by a local 
     const replaced = { ...session, remote: false, remotePath: undefined, workspacePath: "/local" };
     await act(async () => useChatStore.setState({ sessions: [replaced] }));
     const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
-      .find((button) => button.textContent === i18n.t("common.confirm"));
+      .find((button) => button.textContent === i18n.t("common.delete"));
     expect(confirm).toBeDefined();
     await act(async () => confirm!.click());
     expect(deleteLocal).not.toHaveBeenCalled();

@@ -6,14 +6,13 @@ import { useBrowserStore } from "@/features/browser/store";
 import { useFilesStore } from "@/features/files/store";
 import { useMissionStore } from "@/features/mission/store";
 import { usePluginHubStore } from "@/features/plugins/hub/store";
-import type { ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
+import type { ThreadActionHandler } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { ARCHIVED_SECTION_ID } from "@/components/application/ai-chat/use-sidebar-state";
 import { copyText } from "@/lib/clipboard";
 import { errorText } from "@/lib/errors";
 import { isCompressedCodexSession } from "@/lib/session-file";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import { isWeb, pickDirectories } from "@/lib/platform";
-import { recentPointerAnchor } from "@/lib/pointer-anchor";
 import { matchesHistorySource, sessionsByKey } from "./store/session-utils";
 import { resolveExportTarget } from "./export-target";
 import { parseDraftSessionKey, sessionKey, useChatStore } from "./store";
@@ -180,8 +179,8 @@ function useThreadActions(
     [reloadSession, selectSession],
   );
 
-  const handleThreadAction = useCallback(
-    (id: string, action: ThreadAction) => {
+  const handleThreadAction = useCallback<ThreadActionHandler>(
+    (id, action, rowElement) => {
       const session = action === "copyClaudeResume" || action === "copyPath" || action === "reveal"
         ? sessionById.get(id) : thread(id);
       if (session) {
@@ -219,7 +218,7 @@ function useThreadActions(
         } else if (action === "archive") {
           void archiveSession(session);
         } else if (action === "delete") {
-          setDialog({ kind: "delete", session, anchor: recentPointerAnchor() ?? undefined });
+          setDialog({ kind: "delete", session, anchor: rowElement?.isConnected ? rowElement : undefined });
         }
         return;
       }

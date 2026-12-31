@@ -10,7 +10,7 @@ import type {
   WorkspaceMenuState,
 } from "@/components/application/ai-chat/workspace-context-menu";
 import type { AiChatRepo } from "./ai-chat-sidebar";
-import type { ThreadAction } from "./sidebar-types";
+import type { ThreadActionHandler } from "./sidebar-types";
 import { registerShortcutHandler } from "@/features/shortcuts/runtime";
 import { useRegistry, workspaceMenuRegistry } from "@ccgui/plugin-sdk";
 
@@ -206,7 +206,7 @@ export function useBlankMenu() {
 /** Thread right-click menu: pointer-anchored, one open at a time. Opens only
  *  when at least one entry has a handler. */
 export function useThreadMenu(
-  onThreadAction?: (id: string, action: ThreadAction) => void,
+  onThreadAction?: ThreadActionHandler,
   onCopyThreadId?: (id: string) => void,
 ) {
   const [threadMenu, setThreadMenu] = useState<ThreadMenuState | null>(null);
@@ -215,7 +215,10 @@ export function useThreadMenu(
     (event: ReactMouseEvent<HTMLElement>, threadId: string) => {
       if (!onThreadAction && !onCopyThreadId) return;
       event.preventDefault();
-      setThreadMenu({ x: event.clientX, y: event.clientY, threadId, source: catalog.get(threadId) });
+      setThreadMenu({
+        x: event.clientX, y: event.clientY, threadId,
+        source: catalog.get(threadId), rowElement: event.currentTarget,
+      });
     },
     [onThreadAction, onCopyThreadId, catalog],
   );

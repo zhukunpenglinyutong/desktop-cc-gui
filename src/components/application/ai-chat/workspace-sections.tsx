@@ -8,7 +8,7 @@ import FolderSymlink from "lucide-react/dist/esm/icons/folder-symlink";
 import { WORKSPACE_DROP_TARGET_ATTR, WorkspaceSortableList } from "@/components/application/ai-chat/workspace-sortable-list";
 import { Input } from "@/components/base/input/input";
 import { RepoItem, SidebarDisclosure } from "@/components/application/ai-chat/repo-tree";
-import type { AiChatRepo, AiChatRepoSection, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, AiChatRepoSection, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 
 /** Drop-target container chrome: the drag layer marks the hovered section
@@ -162,7 +162,7 @@ interface WorkspaceSectionProps {
   onToggleRepo: (repo: AiChatRepo) => void;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   /** Right-click on a thread row (thread context menu). */
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, threadId: string) => void;
   onRemoveWorkspace?: (id: string) => void;

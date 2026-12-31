@@ -10,7 +10,7 @@ import Pin from "lucide-react/dist/esm/icons/pin";
 import Plus from "lucide-react/dist/esm/icons/plus";
 import X from "lucide-react/dist/esm/icons/x";
 import { WorkspaceAvatar } from "@/components/application/ai-chat/workspace-avatar";
-import type { AiChatRepo, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { threadMatchesEngines, useSessionEngineFilterView } from "@/components/application/ai-chat/session-engine-filter";
 import { RepoThreadList } from "./repo-thread-list";
@@ -217,7 +217,7 @@ interface RepoItemProps {
   onToggleOpen?: () => void;
   activeThreadId?: string;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   /** Right-click on a thread row: opens the thread context menu. */
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
   onRemove?: (id: string) => void;

@@ -1,7 +1,7 @@
 import { memo, useCallback } from "react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router-dom";
-import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadAction } from "@/components/application/ai-chat/ai-chat-sidebar";
+import { AiChatSidebar, type AiChatRepo, type AiChatRepoSection, type ThreadActionHandler } from "@/components/application/ai-chat/ai-chat-sidebar";
 import { cx } from "@/utils/cx";
 import { catalogThreadId, sessionsByKey } from "./store/session-utils";
 import { sessionKey, useChatStore, type ActiveSession } from "./store";
@@ -20,7 +20,7 @@ interface ChatSidebarFrameProps {
   /** Grouped repo tree (工作区二级分类); undefined = flat list. */
   sections?: AiChatRepoSection[];
   onThreadSelect: (id: string) => void;
-  onThreadAction: (id: string, action: ThreadAction) => void;
+  onThreadAction: ThreadActionHandler;
   onCopyThreadId: (id: string) => void;
   onAddWorkspace: () => void;
   onRemoveWorkspace: (workspaceId: string) => void;

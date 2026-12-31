@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import { WorkspaceEngineDialog } from "./WorkspaceEngineDialog";
 import { ExportSessionDialog } from "./ExportSessionDialog";
 import { useTranslation } from "react-i18next";
@@ -8,16 +9,14 @@ import { WorktreeCreateDialog } from "@/features/worktree/WorktreeCreateDialog";
 import { DeleteWorktreeDialog } from "@/features/worktree/DeleteWorktreeDialog";
 import { useTerminalStore } from "@/features/terminal/store";
 import { worktreeMetaOf, type SessionMeta } from "@/lib/ipc";
+import { sessionTitle } from "@/lib/session-title";
 import { useChatStore } from "./store";
 
 /** Modal dialogs owned by the chat page. */
 export type ChatPageDialog =
   | { kind: "rename"; session: SessionMeta }
   | { kind: "exportMarkdown"; session: SessionMeta }
-  // anchor: pointer position of the delete click — the confirmation opens
-  // next to the cursor (ConfirmPopover) instead of screen center; absent
-  // (keyboard/no recent pointer) falls back to the centered ConfirmDialog.
-  | { kind: "delete"; session: SessionMeta; anchor?: { x: number; y: number } }
+  | { kind: "delete"; session: SessionMeta; anchor?: HTMLElement }
   | { kind: "removeWorkspace"; workspaceId: string }
   | { kind: "workspaceAlias"; workspaceId: string }
   /** 新建 worktree（目标是该 id 对应的父仓库工作区）。 */
@@ -231,9 +230,8 @@ function ArchiveWorkspaceDialog({ workspaceId, onClose }: WorkspaceDialogProps) 
     />
   );
 }
-/** Session delete confirmation: pointer-anchored popover when the delete
- *  came from a pointer click (the cursor is already there), centered modal
- *  as the keyboard/no-anchor fallback. */
+
+/** 仅标记发起删除的那一行，不改变当前选中的会话。没有行可定位时使用居中确认框。 */
 function DeleteSessionConfirm({
   dialog,
   onClose,
@@ -243,18 +241,35 @@ function DeleteSessionConfirm({
 }) {
   const { t } = useTranslation();
   const deleteSession = useChatStore((s) => s.deleteSession);
+  const { session, anchor } = dialog;
+  useLayoutEffect(() => {
+    if (!anchor) return;
+    anchor.setAttribute("data-confirming-delete", "");
+    return () => anchor.removeAttribute("data-confirming-delete");
+  }, [anchor]);
+
+  const localClaude = session.engine === "claude" && !session.remote;
   const props = {
     danger: true,
-    confirmLabel: t("common.confirm"),
-    message: t(dialog.session.engine === "claude" && !dialog.session.remote ? "chat.confirmDeleteClaudeSession" : "chat.confirmDeleteSession"),
+    confirmLabel: t("common.delete"),
+    message: (
+      <span className="block max-h-[min(6.25rem,30vh)] overflow-y-auto [overflow-wrap:anywhere]">
+        {t("chat.confirmDeleteSession", { name: sessionTitle(session, t("chat.untitledSession")) })}
+      </span>
+    ),
+    children: (
+      <p className="mt-1 text-body-2-regular text-text-secondary">
+        {t(localClaude ? "chat.deleteClaudeSessionWarning" : "chat.deleteSessionWarning")}
+      </p>
+    ),
     onConfirm: () => {
       onClose();
-      void deleteSession(dialog.session.engine, dialog.session.sessionId, dialog.session);
+      void deleteSession(session.engine, session.sessionId, session);
     },
     onCancel: onClose,
   };
-  return dialog.anchor ? (
-    <ConfirmPopover anchor={dialog.anchor} {...props} />
+  return anchor ? (
+    <ConfirmPopover anchor={anchor} {...props} />
   ) : (
     <ConfirmDialog {...props} />
   );

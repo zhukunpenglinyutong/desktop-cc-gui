@@ -12,7 +12,7 @@ import { useWorktreeStore } from "@/features/worktree/store";
 import { WorktreeProgressRow } from "@/features/worktree/WorktreeProgressRow";
 import { WorktreeBadgeChips, WorktreeGitBadge, WorktreePrBadge } from "./worktree-badge-chips";
 import { useWorktreeBadges } from "@/features/plugins/runtime/worktree-badges";
-import type { AiChatRepo, ThreadAction } from "@/components/application/ai-chat/sidebar-types";
+import type { AiChatRepo, ThreadActionHandler } from "@/components/application/ai-chat/sidebar-types";
 import { cx } from "@/utils/cx";
 import { useSessionEngineFilterView } from "@/components/application/ai-chat/session-engine-filter";
 import { SidebarDisclosure } from "./sidebar-disclosure";
@@ -136,7 +136,7 @@ interface WorktreeGroupProps {
   isRepoExpanded: (repo: AiChatRepo) => boolean;
   onToggleRepo: (repo: AiChatRepo) => void;
   onThreadSelect?: (id: string) => void;
-  onThreadAction?: (id: string, action: ThreadAction) => void;
+  onThreadAction?: ThreadActionHandler;
   onThreadContextMenu?: (event: ReactMouseEvent<HTMLElement>, id: string) => void;
   onRepoContextMenu?: (event: ReactMouseEvent<HTMLElement>, workspaceId: string) => void;
   onNewWorktree?: (workspaceId: string) => void;
