@@ -4,12 +4,10 @@ import { paneComposerHandle } from "@/features/chat/split/composer-bridge";
 import { useSplitStore } from "@/features/chat/split/store";
 import i18n from "@/lib/i18n";
 import type { VisibleNode } from "./FileTreeRow";
+import { createFileSplitDrop } from "./file-split-drop";
+import { useFilesStore } from "./store";
 
 const DRAG_THRESHOLD = 5;
-
-function targetAt({ clientX, clientY }: PointerEvent) {
-  return document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>("[data-file-mention-target]") ?? null;
-}
 
 function dropMention(target: HTMLElement, path: string) {
   const paneId = target.closest<HTMLElement>("[data-split-pane]")?.dataset.splitPane;
@@ -42,7 +40,7 @@ function previewPosition({ clientX, clientY }: PointerEvent) {
 
 /** Tauri owns native file drops. Track internal rows with a captured pointer,
  * leaving touch scrolling and the row's sibling action buttons untouched. */
-export function useFileTreeMentionDrag({ path, name }: VisibleNode) {
+export function useFileTreeMentionDrag({ path, name, isDir }: VisibleNode) {
   const cancel = useRef<(() => void) | null>(null);
   const suppressClick = useRef(false);
   useLayoutEffect(() => () => cancel.current?.(), [path]);
@@ -59,12 +57,21 @@ export function useFileTreeMentionDrag({ path, name }: VisibleNode) {
     const { signal } = controller;
     let preview: HTMLElement | null = null;
     let target: HTMLElement | null = null;
+    const split = isDir ? null : createFileSplitDrop();
+
+    function targetAt({ clientX, clientY }: PointerEvent) {
+      const hit = document.elementFromPoint(clientX, clientY);
+      const mention = hit?.closest<HTMLElement>("[data-file-mention-target]") ?? null;
+      const side = split?.update(mention ? null : hit, clientX);
+      return { mention, side };
+    }
 
     function finish() {
       controller.abort();
       cancel.current = null;
       if (button.hasPointerCapture(pointerId)) button.releasePointerCapture(pointerId);
       preview?.remove();
+      split?.clear();
       target?.removeAttribute("data-file-mention-over");
     }
 
@@ -81,7 +88,7 @@ export function useFileTreeMentionDrag({ path, name }: VisibleNode) {
         suppressClick.current = true;
         preview = createPreview(name);
       }
-      const next = targetAt(e);
+      const { mention: next } = targetAt(e);
       if (target !== next) {
         target?.removeAttribute("data-file-mention-over");
         target = next;
@@ -95,7 +102,8 @@ export function useFileTreeMentionDrag({ path, name }: VisibleNode) {
       if (e.pointerId !== pointerId) return;
       const drop = preview && targetAt(e);
       finish();
-      if (drop) dropMention(drop, path);
+      if (drop?.mention) dropMention(drop.mention, path);
+      else if (drop?.side) void useFilesStore.getState().openFile(path, undefined, drop.side);
     }, { signal });
     const onCancel = (e: PointerEvent) => {
       if (e.pointerId === pointerId) abortDrag();

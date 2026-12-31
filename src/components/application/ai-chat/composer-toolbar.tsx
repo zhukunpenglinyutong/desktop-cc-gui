@@ -43,7 +43,7 @@ export function ComposerToolbar({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-2 select-none">
+    <div className="@container/toolbar flex items-center gap-2 select-none">
       {addMenu}
 
       {cliMenu}

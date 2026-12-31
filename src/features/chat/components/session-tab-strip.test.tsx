@@ -256,6 +256,7 @@ it("renders file actions when right clicking a file tab", async () => {
   });
 
   const items = menuItems();
+  expect(items).toContain("files.openSplitRight");
   expect(items).toContain("files.copyPath");
   expect(items).toContain("files.sendPathToComposer");
   expect(items.some((label) => label.startsWith("files.revealIn"))).toBe(true);

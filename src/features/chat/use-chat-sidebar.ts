@@ -144,7 +144,7 @@ function useThreadActions(
       navigation.current++;
       // Selecting a conversation brings the chat surface back; other center
       // surfaces step aside (their tabs stay in the strip).
-      dismissCenterSurfaces();
+      dismissCenterSurfaces("keepSplit");
       const row = thread(id);
       if (row === null) return;
       const session = row ?? sessionFromThreadId(id) ??
@@ -172,7 +172,7 @@ function useThreadActions(
       void reloadSession(session, {
         onAccepted: () => {
           if (request !== navigation.current || useChatStore.getState().active !== selected || !sameSurface()) return;
-          dismissCenterSurfaces();
+          dismissCenterSurfaces("keepSplit");
           void selectSession(session.engine, session.sessionId, session.workspacePath);
         },
       });
@@ -396,7 +396,7 @@ function useNewChatActions(
     const targetPath = workspace?.path ?? (await handleAddWorkspace());
     if (!targetPath) return;
     // Surfaces clear only once the chat opens; cancelling the engine dialog keeps them.
-    startNewChat(targetPath, undefined, dismissCenterSurfaces);
+    startNewChat(targetPath, undefined, () => dismissCenterSurfaces("keepSplit"));
     // 中心面可能刚从别处（插件中心/浏览器）切回来，那时直接 focus() 会被
     // 浏览器忽略（隐藏元素），交给等可见的助手。
     focusComposerWhenVisible(composerInputRef);
@@ -409,7 +409,7 @@ function useNewChatActions(
     (workspaceId: string) => {
       const workspace = workspaces.find((w) => w.id === workspaceId);
       if (!workspace) return;
-      startNewChat(workspace.path, undefined, dismissCenterSurfaces);
+      startNewChat(workspace.path, undefined, () => dismissCenterSurfaces("keepSplit"));
       focusComposerWhenVisible(composerInputRef);
       collapseSidebarOnMobile();
     },

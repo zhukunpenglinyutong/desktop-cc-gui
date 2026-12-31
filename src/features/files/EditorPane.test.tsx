@@ -66,7 +66,7 @@ describe("session editor recovery and wrapping", () => {
     vi.resetAllMocks();
     platform.isWeb = false;
     await i18n.changeLanguage("zh");
-    useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, dirtyPaths: {}, externalEditorLaunches: {} });
+    useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, fileSplit: null, dirtyPaths: {}, externalEditorLaunches: {} });
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -75,7 +75,7 @@ describe("session editor recovery and wrapping", () => {
   afterEach(() => {
     act(() => root.unmount());
     container.remove();
-    useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, dirtyPaths: {}, externalEditorLaunches: {} });
+    useFilesStore.setState({ openFiles: [], fileStates: {}, activeFilePath: null, fileSplit: null, dirtyPaths: {}, externalEditorLaunches: {} });
   });
 
   const button = (key: string) =>
@@ -387,6 +387,39 @@ describe("session editor recovery and wrapping", () => {
     await act(async () => useFilesStore.setState({ activeFilePath: nextPath }));
     expect(panel!.classList.contains("hidden")).toBe(true);
     expect(searchPanelOpen(view.state)).toBe(false);
+  });
+
+  it("keeps the same editor and unsaved selection beside chat through quoting, swapping and hiding", async () => {
+    const path = "/repo/notes.ts";
+    const active = { engine: "claude", sessionId: "target", workspacePath: "/repo" };
+    const previous = useChatStore.getState();
+    useChatStore.setState({ active, drafts: { "claude/target": "请检查" } });
+    try {
+      mocks.readFile.mockResolvedValue({ kind: "text", text: "old", dataUrl: null, truncated: false });
+      await useFilesStore.getState().openFile(path);
+      await act(async () => root.render(<Center />));
+      const editor = () => EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+      const view = editor();
+      await act(async () => view.dispatch({
+        changes: { from: 0, to: 3, insert: "中文🙂" }, selection: { anchor: 0, head: 4 },
+      }));
+      await act(async () => button("files.openSplitRight")!.click());
+      expect(container.querySelector("[data-split-divider]")).not.toBeNull();
+      await act(async () => button("files.swapSplit")!.click());
+      expect(useFilesStore.getState().fileSplit?.side).toBe("left");
+      await act(async () => button("files.quoteSelection")!.click());
+      expect(useChatStore.getState().drafts["claude/target"]).toBe("请检查\n\n./notes.ts#L1\n> 中文🙂\n\n");
+      expect(useFilesStore.getState()).toMatchObject({ activeFilePath: path, fileSplit: { focus: "chat", side: "left" } });
+      expect(focusComposer).toHaveBeenCalledWith(composerBridgeRef);
+      await act(async () => button("files.closeSplit")!.click());
+      expect(container.querySelector("[data-split-divider]")).toBeNull();
+      expect(useFilesStore.getState().dirtyPaths[path]).toBe(true);
+      await act(async () => useFilesStore.getState().activateFile(path));
+      expect(editor()).toBe(view);
+      expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe("中文🙂");
+    } finally {
+      await act(async () => useChatStore.setState({ active: previous.active, drafts: previous.drafts }));
+    }
   });
 
   it("appends the unsaved selection to the active draft and can locate it again", async () => {

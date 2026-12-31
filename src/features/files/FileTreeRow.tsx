@@ -4,6 +4,7 @@ import ChevronsDown from "lucide-react/dist/esm/icons/chevrons-down";
 import ChevronsUp from "lucide-react/dist/esm/icons/chevrons-up";
 import Loader2 from "lucide-react/dist/esm/icons/loader-2";
 import Plus from "lucide-react/dist/esm/icons/plus";
+import Columns2 from "lucide-react/dist/esm/icons/columns-2";
 import RefreshCw from "lucide-react/dist/esm/icons/refresh-cw";
 import { ActionFeedbackIcon, useRunningFeedback } from "@/components/base/action-feedback";
 import { formatShortcutForPlatform } from "@/features/shortcuts/shortcuts";
@@ -231,6 +232,7 @@ function TreeNodeButton({ node, onSelectDir, onToggleDir, onOpenFile }: Pick<
 }
 
 export const TreeRow = memo(function TreeRow(props: TreeRowProps) {
+  const { t } = useTranslation();
   const { node, selected, isRoot, onContextMenu, onMention, mentionLabel } = props;
   return (
     <div
@@ -245,6 +247,17 @@ export const TreeRow = memo(function TreeRow(props: TreeRowProps) {
       style={{ paddingLeft: 14 + node.depth * 14 }}
     >
       <TreeNodeButton {...props} />
+      {!node.isDir && (
+        <button
+          type="button"
+          className={ROOT_ACTION_CLASSES}
+          title={t("files.openSplitRight")}
+          aria-label={t("files.openSplitRight")}
+          onClick={() => void useFilesStore.getState().openFile(node.path, undefined, "right")}
+        >
+          <Columns2 className="size-3.5" aria-hidden />
+        </button>
+      )}
       {isRoot && (
         <>
           <TreeRootRefreshButton />

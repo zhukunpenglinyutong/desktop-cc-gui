@@ -15,6 +15,8 @@ import { ContextMenu, type ContextMenuEntry } from "@/components/context-menu";
 import { useSplitStore, openSessionBeside } from "../split/store";
 import { canExportActiveSession, matchesHistorySource, resolveExportTargetByIdentity } from "../export-target";
 import { useChatStore } from "../store";
+import { useFilesStore } from "@/features/files/store";
+import { FILE_TAB_PREFIX } from "../use-chat-tab-handlers";
 import { copyText } from "@/lib/clipboard";
 import { ipc, type SessionMeta } from "@/lib/ipc";
 import type { SessionTabItem } from "./SessionTab";
@@ -171,7 +173,7 @@ function splitActions(targetTab: SessionTabItem, split: boolean, resetLayout: ()
 }
 
 function fileActions(targetTab: SessionTabItem, t: Translate) {
-  const isFile = targetTab.key.startsWith("file:");
+  const isFile = targetTab.key.startsWith(FILE_TAB_PREFIX);
 
   const isMac = typeof navigator !== "undefined" && navigator.platform.includes("Mac");
   const isWindows = typeof navigator !== "undefined" && navigator.platform.includes("Win");
@@ -183,8 +185,16 @@ function fileActions(targetTab: SessionTabItem, t: Translate) {
 
   const fileEntries: ContextMenuEntry[] = [];
   if (isFile) {
-    const filePath = targetTab.title ?? targetTab.key.slice("file:".length);
+    // Transcript labels can point to a shared database. Activate the actual tab key.
+    const editorKey = targetTab.key.slice(FILE_TAB_PREFIX.length);
+    const filePath = targetTab.title ?? editorKey;
     fileEntries.push(
+      {
+        id: "file-split-right",
+        label: t("files.openSplitRight"),
+        icon: <Columns2 className="size-4" aria-hidden />,
+        onSelect: () => useFilesStore.getState().activateFile(editorKey, "right"),
+      },
       {
         id: "copy-path",
         label: t("files.copyPath"),

@@ -9,6 +9,7 @@ import { useSplitStore } from "@/features/chat/split/store";
 import { makeBranch, makePane, SOLO_PANE_ID } from "@/features/chat/split/tree";
 import { useChatStore } from "@/features/chat/store";
 import { TreeRow, type VisibleNode } from "./FileTreeRow";
+import { useFilesStore } from "./store";
 
 const a = { engine: "claude", workspacePath: "/ws", sessionId: "a" };
 const b = { ...a, sessionId: "b" };
@@ -93,6 +94,41 @@ afterEach(() => {
   useChatStore.setState(originalChat, true);
   useSplitStore.setState(originalSplit, true);
   vi.unstubAllGlobals();
+});
+
+it("opens a file only at a center edge and prioritizes the composer over that edge", () => {
+  const openFile = vi.spyOn(useFilesStore.getState(), "openFile").mockResolvedValue(undefined);
+  try {
+    render();
+    host.dataset.fileSplitArea = "";
+    host.getBoundingClientRect = () => new DOMRect(0, 0, 800, 600);
+    hit = host;
+    pointer("pointerdown", 0);
+    pointer("pointermove", 790);
+    expect(host.dataset.fileDrop).toBe("right");
+    pointer("pointermove", 400);
+    expect(host.dataset.fileDrop).toBeUndefined();
+    pointer("pointerup", 10);
+    click();
+    expect(host.dataset.fileDrop).toBeUndefined();
+    expect(openFile).toHaveBeenCalledWith(file.path, undefined, "left");
+    expect(open).not.toHaveBeenCalled();
+
+    hit = box("a");
+    pointer("pointerdown", 0);
+    pointer("pointermove", 10);
+    expect(host.dataset.fileDrop).toBeUndefined();
+    pointer("pointerup", 10);
+    expect(extractText(box("a"))).toContain(file.path);
+    render({ ...file, isDir: true });
+    hit = host;
+    pointer("pointerdown", 0);
+    pointer("pointermove", 790);
+    pointer("pointerup", 790);
+    expect(openFile).toHaveBeenCalledTimes(1);
+  } finally {
+    openFile.mockRestore();
+  }
 });
 
 it("accepts a file in an empty solo composer even when send is disabled", () => {
